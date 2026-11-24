@@ -44,3 +44,7 @@ class IterationStats:
     host_kv_stored_blocks: int = 0
     host_kv_offloads: int = 0
     host_kv_promotions: int = 0
+    spec_draft_tokens: int = 0
+    spec_accepted_tokens: int = 0
+    spec_rounds: int = 0
+    spec_disabled: tuple[tuple[str, int], ...] = ()
