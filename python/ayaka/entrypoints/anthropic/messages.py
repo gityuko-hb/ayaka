@@ -306,13 +306,21 @@ async def create_message(request: web.Request) -> web.StreamResponse:
 async def count_tokens(request: web.Request) -> web.Response:
     """``POST /v1/messages/count_tokens``: the prompt's length, without running the model."""
     serving = request.app[SERVING]
-    model, conversation = parse_count_tokens_request(await read_body(request))
-    serving.check_model(model)
-    prompt = await serving.tokenize_chat(
-        serving.normalized(conversation, request.headers, request_id=request[REQUEST_ID]),
+    count_req = parse_count_tokens_request(await read_body(request))
+    serving.check_model(count_req.model)
+    conversation = serving.normalized(
+        count_req.conversation, request.headers, request_id=request[REQUEST_ID]
+    )
+    rendered = await serving.render_chat(
+        RenderRequest(
+            conversation=conversation,
+            thinking=count_req.thinking,
+            continue_final_message=count_req.continue_final_message,
+            named_tool_choice=count_req.named_tool_choice,
+        ),
         vouch=False,
     )
-    return web.json_response({"input_tokens": len(prompt)})
+    return web.json_response({"input_tokens": len(rendered.token_ids)})
 
 
 def models_listing(names: tuple[str, ...], created: int) -> dict[str, object]:

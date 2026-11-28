@@ -306,3 +306,56 @@ def test_expanded_image_exceeding_context_is_refused(
         assert engine.requests == []
 
     _run_with_server(short_checkpoint, _OVERSIZED_VISION_SPEC, body)
+
+
+def test_anthropic_count_tokens_matches_expanded_image_prompt_without_running_engine(
+    checkpoint: Path,
+) -> None:
+    png_bytes = make_ide_screenshot_png(64, 64)
+    b64 = base64.b64encode(png_bytes).decode("ascii")
+
+    async def body(client: TestClient[Any, Any], engine: FakeEngine) -> None:
+        count_resp = await client.post("/v1/messages/count_tokens", json=_messages_body(b64))
+        assert count_resp.status == 200, await count_resp.text()
+        assert engine.requests == []
+        count_data = await count_resp.json()
+
+        msg_resp = await client.post("/v1/messages", json=_messages_body(b64))
+        assert msg_resp.status == 200, await msg_resp.text()
+        assert len(engine.requests) == 1
+        prompt = engine.requests[0].prompt
+        assert isinstance(prompt, tuple)
+        assert count_data == {"input_tokens": len(prompt)}
+
+    _run_with_server(checkpoint, _VISION_SPEC, body)
+
+
+def test_anthropic_count_tokens_refuses_image_on_non_vision_model(checkpoint: Path) -> None:
+    b64 = base64.b64encode(make_ide_screenshot_png(64, 64)).decode("ascii")
+
+    async def body(client: TestClient[Any, Any], engine: FakeEngine) -> None:
+        response = await client.post("/v1/messages/count_tokens", json=_messages_body(b64))
+        assert response.status == 400
+        assert "vision" in (await response.text()).lower()
+        assert engine.requests == []
+
+    _run_with_server(checkpoint, None, body)
+
+
+def test_anthropic_count_tokens_counts_oversized_image_prompt_exceeding_context(
+    short_checkpoint: Path,
+) -> None:
+    b64 = base64.b64encode(make_ide_screenshot_png(64, 64)).decode("ascii")
+    expected_tokens, _ = image_token_count(64, 64, _OVERSIZED_VISION_SPEC)
+
+    async def body(client: TestClient[Any, Any], engine: FakeEngine) -> None:
+        count_resp = await client.post("/v1/messages/count_tokens", json=_messages_body(b64))
+        assert count_resp.status == 200, await count_resp.text()
+        count_data = await count_resp.json()
+        assert count_data["input_tokens"] > expected_tokens
+        assert engine.requests == []
+
+        msg_resp = await client.post("/v1/messages", json=_messages_body(b64))
+        assert msg_resp.status == 400
+
+    _run_with_server(short_checkpoint, _OVERSIZED_VISION_SPEC, body)

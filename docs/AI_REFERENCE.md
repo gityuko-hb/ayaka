@@ -192,6 +192,7 @@ ignored with a debug log line. The tables below are generated from the table the
 | `system` | read | the conversation and the system prompt |
 | `tools` | read | client tools; a call needs --tool-call-parser |
 | `tool_choice` | read | client tools; a call needs --tool-call-parser |
+| `thinking` | read | type disabled, enabled, or adaptive controls request-scoped thinking; budget_tokens is checked |
 | `n` | read | one answer per request; 1 only |
 | `max_tokens` | read | required; capped by the room the prompt leaves |
 | `stop_sequences` | read | sampling |
@@ -199,7 +200,6 @@ ignored with a debug log line. The tables below are generated from the table the
 | `top_p` | read | sampling |
 | `top_k` | read | sampling |
 | `stream` | read | answer with server-sent events |
-| `thinking` | read | type disabled or enabled controls request-scoped thinking; budget_tokens is checked |
 | `output_format` | read | json_schema output, enforced |
 | `output_config` | read | json_schema output, enforced |
 | `metadata` | ignore | accounting fields; the prefix cache works without cache_control |
@@ -218,6 +218,7 @@ ignored with a debug log line. The tables below are generated from the table the
 | `system` | read | the conversation and the system prompt |
 | `tools` | read | client tools; a call needs --tool-call-parser |
 | `tool_choice` | read | client tools; a call needs --tool-call-parser |
+| `thinking` | read | type disabled, enabled, or adaptive controls request-scoped thinking; budget_tokens is checked |
 | `n` | read | one answer per request; 1 only |
 | `max_tokens` | ignore | counting reads only the prompt |
 | `stop_sequences` | ignore | counting reads only the prompt |
@@ -225,7 +226,6 @@ ignored with a debug log line. The tables below are generated from the table the
 | `top_p` | ignore | counting reads only the prompt |
 | `top_k` | ignore | counting reads only the prompt |
 | `stream` | ignore | counting reads only the prompt |
-| `thinking` | ignore | counting reads only the prompt |
 | `output_format` | ignore | counting reads only the prompt |
 | `output_config` | ignore | counting reads only the prompt |
 | `metadata` | ignore | accounting fields; the prefix cache works without cache_control |
