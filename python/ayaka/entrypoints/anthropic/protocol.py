@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from ayaka.entrypoints.failures import ApiFailure
 
 __all__ = [
+    "CountTokensRequest",
     "MessagesRequest",
     "anthropic_error",
     "anthropic_usage",
@@ -111,6 +112,17 @@ class MessagesRequest:
     named_tool_choice: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class CountTokensRequest:
+    """A ``count_tokens`` request: the model and prompt-shaping inputs."""
+
+    model: str | None
+    conversation: Conversation
+    thinking: ThinkingRequest = dataclasses.field(default_factory=ThinkingRequest)
+    continue_final_message: bool = False
+    named_tool_choice: bool = False
+
+
 def _output_format(body: JsonObject) -> tuple[ConstraintKind | None, Mapping[str, object] | None]:
     """A JSON answer from ``output_format`` or ``output_config.format`` (``json_schema``)."""
     output_config = body.child("output_config")
@@ -129,8 +141,8 @@ def _output_format(body: JsonObject) -> tuple[ConstraintKind | None, Mapping[str
     return ConstraintKind.JSON_SCHEMA, schema.data
 
 
-def _conversation(body: JsonObject) -> tuple[Conversation, bool, bool, bool]:
-    """The conversation, whether the model may call tools, parallel flag, and prefill flag."""
+def _conversation(body: JsonObject) -> tuple[Conversation, bool, bool, bool, str]:
+    """The conversation, tool flags, prefill flag, and resolved ``tool_choice``."""
     if body.has("n") and body.raw("n") != 1:
         raise _unsupported("n", "Messages returns one answer per request")
     builder = ConversationBuilder()
@@ -145,8 +157,8 @@ def _conversation(body: JsonObject) -> tuple[Conversation, bool, bool, bool]:
     for message in messages:
         _message(message, builder)
     continue_final = messages[-1].string("role") == "assistant"
-    tools, parallel, _, _ = _tools(body, builder)
-    return builder.build(), tools, parallel, continue_final
+    tools, parallel, choice, _ = _tools(body, builder)
+    return builder.build(), tools, parallel, continue_final, choice
 
 
 def parse_messages_request(body: JsonObject) -> MessagesRequest:
@@ -162,9 +174,9 @@ def parse_messages_request(body: JsonObject) -> MessagesRequest:
     if max_tokens < 1:
         raise _invalid("max_tokens", "must be >= 1")
     thinking = _thinking(body.child("thinking"), max_tokens)
-    conversation, tools, parallel, continue_final = _conversation(body)
+    conversation, tools, parallel, continue_final, choice = _conversation(body)
     response, schema = _output_format(body)
-    _, _, choice, strict = _tools(body, ConversationBuilder())
+    _, _, _, strict = _tools(body, ConversationBuilder())
     stop = body.array("stop_sequences")
     if stop is not None and not all(isinstance(item, str) for item in stop):
         raise _invalid("stop_sequences", "must be an array of strings")
@@ -191,24 +203,34 @@ def parse_messages_request(body: JsonObject) -> MessagesRequest:
     )
 
 
-def parse_count_tokens_request(body: JsonObject) -> tuple[str | None, Conversation]:
-    """Read a ``count_tokens`` request: the model and the conversation to count."""
+def parse_count_tokens_request(body: JsonObject) -> CountTokensRequest:
+    """Read a ``count_tokens`` request: the model and prompt-shaping inputs."""
     apply_policy(body, "/v1/messages/count_tokens")
-    conversation, _, _, _ = _conversation(body)
-    return body.string("model"), conversation
+    thinking = _thinking(body.child("thinking"), max_tokens=None)
+    conversation, _, _, continue_final, choice = _conversation(body)
+    return CountTokensRequest(
+        model=body.string("model"),
+        conversation=conversation,
+        thinking=thinking,
+        continue_final_message=continue_final,
+        named_tool_choice=choice not in ("auto", "required"),
+    )
 
 
-def _thinking(thinking: JsonObject | None, max_tokens: int) -> ThinkingRequest:
+def _thinking(thinking: JsonObject | None, max_tokens: int | None) -> ThinkingRequest:
     if thinking is None:
         return ThinkingRequest()
     kind = thinking.string("type")
     if kind == "enabled":
         budget = thinking.integer("budget_tokens", required=True)
         assert budget is not None  # noqa: S101  # required
-        if budget < 1024 or budget >= max_tokens:
-            raise _invalid(
-                thinking.where("budget_tokens"), "must be at least 1024 and less than max_tokens"
+        if budget < 1024 or (max_tokens is not None and budget >= max_tokens):
+            why = (
+                "must be at least 1024 and less than max_tokens"
+                if max_tokens is not None
+                else "must be at least 1024"
             )
+            raise _invalid(thinking.where("budget_tokens"), why)
         return ThinkingRequest(enabled=True, budget_tokens=budget)
     if kind == "disabled":
         return ThinkingRequest(enabled=False)

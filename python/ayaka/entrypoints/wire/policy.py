@@ -263,6 +263,12 @@ _MESSAGES_PROMPT: Final = (
     *_rules(Rule.READ, "the model the request is for; another name is 404", "model"),
     *_rules(Rule.READ, "the conversation and the system prompt", "messages", "system"),
     *_rules(Rule.READ, "client tools; a call needs --tool-call-parser", "tools", "tool_choice"),
+    *_rules(
+        Rule.READ,
+        "type disabled, enabled, or adaptive controls request-scoped thinking; "
+        "budget_tokens is checked",
+        "thinking",
+    ),
     *_rules(Rule.READ, "one answer per request; 1 only", "n"),
     *_rules(Rule.REFUSE, _UNAVAILABLE, "container", "mcp_servers"),
 )
@@ -275,7 +281,6 @@ _MESSAGES_ANSWER: Final = (
     "top_p",
     "top_k",
     "stream",
-    "thinking",
     "output_format",
     "output_config",
 )
@@ -303,11 +308,6 @@ _MESSAGES: Final = EndpointPolicy(
         *_rules(Rule.READ, "required; capped by the room the prompt leaves", "max_tokens"),
         *_rules(Rule.READ, "sampling", "stop_sequences", "temperature", "top_p", "top_k"),
         *_rules(Rule.READ, "answer with server-sent events", "stream"),
-        *_rules(
-            Rule.READ,
-            "type disabled or enabled controls request-scoped thinking; budget_tokens is checked",
-            "thinking",
-        ),
         *_rules(
             Rule.READ,
             "json_schema output, enforced",

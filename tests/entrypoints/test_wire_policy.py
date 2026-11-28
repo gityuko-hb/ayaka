@@ -94,7 +94,7 @@ def test_count_tokens_reads_the_prompt_fields_of_messages_and_ignores_the_rest()
     messages, count = ENDPOINTS["/v1/messages"], ENDPOINTS["/v1/messages/count_tokens"]
     assert count.names == messages.names
     read = {rule.name for rule in count.rules if rule.rule is Rule.READ}
-    assert read == {"model", "messages", "system", "tools", "tool_choice", "n"}
+    assert read == {"model", "messages", "system", "tools", "tool_choice", "thinking", "n"}
 
 
 def test_every_generation_route_has_a_policy() -> None:

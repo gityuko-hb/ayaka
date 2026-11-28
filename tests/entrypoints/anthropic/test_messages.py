@@ -24,19 +24,20 @@ from ayaka.entrypoints.conversation import (
     ToolCallStart,
     UsageEvent,
 )
-from tokenizer_fakes import FakeTokenizer
+from tokenizer_fakes import FakeTokenizer, loaded_for
 
 pytest.importorskip("torch")
 pytest.importorskip("aiohttp")
 
 from ayaka.entrypoints.anthropic.messages import MessagesStreamEncoder
-from ayaka.entrypoints.anthropic.protocol import parse_messages_request
+from ayaka.entrypoints.anthropic.protocol import parse_count_tokens_request, parse_messages_request
 from ayaka.entrypoints.parsers.output import OutputFormat
 from ayaka.entrypoints.wire.reader import JsonObject
 from serving_support import parse_sse, read_sse, script, serve, write_long_gpt2
 from tiny_model import TinyCheckpoint, greedy_reference, write_tiny_gpt2
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
     from pathlib import Path
 
     from fake_engine import FakeEngine
@@ -443,3 +444,125 @@ def test_one_conversation_in_two_protocols_gives_one_prompt(tmp_path: Path) -> N
             assert b"[t1:get_weather]" in rendered
 
     asyncio.run(main())
+
+
+class _Qwen3CountTokenizer(FakeTokenizer):
+    """Fake tokenizer exposing Qwen3-style ``enable_thinking`` and ``continue_final_message``."""
+
+    chat_template = "{% if enable_thinking is defined and enable_thinking is false %}off{% endif %}"
+
+    def apply_chat_template(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        add_generation_prompt: bool = True,
+        chat_template: str | None = None,
+        **kwargs: Any,
+    ) -> str:
+        del tools, chat_template
+        body = "".join(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in messages)
+        if kwargs.get("continue_final_message"):
+            return body.removesuffix("<|im_end|>\n")
+        if not add_generation_prompt:
+            return body
+        if kwargs.get("enable_thinking") is False:
+            return body + "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        return body + "<|im_start|>assistant\n<think>\n"
+
+
+def test_count_tokens_matches_render_for_thinking_prefill_and_named_tool_choice(
+    tmp_path: Path,
+) -> None:
+    directory = write_long_gpt2(tmp_path)
+
+    async def main() -> None:
+        async with serve(
+            directory,
+            output_format=_TOOLS,
+            tokenizer=loaded_for(_Qwen3CountTokenizer()),
+            scripts=[script("ok")] * 4,
+            num_blocks=None,
+        ) as (client, _, llm):
+            cases: list[tuple[dict[str, Any], dict[str, Any]]] = [
+                (
+                    {
+                        "model": "tiny",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "thinking": {"type": "disabled"},
+                    },
+                    {"max_tokens": 8},
+                ),
+                (
+                    {
+                        "model": "tiny",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "thinking": {"type": "enabled", "budget_tokens": 1024},
+                    },
+                    {"max_tokens": 2048},
+                ),
+                (
+                    {
+                        "model": "tiny",
+                        "messages": [
+                            {"role": "user", "content": "hi"},
+                            {"role": "assistant", "content": "partial"},
+                        ],
+                    },
+                    {"max_tokens": 8},
+                ),
+                (
+                    {
+                        "model": "tiny",
+                        "messages": [{"role": "user", "content": "weather?"}],
+                        "tools": [_WEATHER],
+                        "tool_choice": {"type": "tool", "name": "get_weather"},
+                    },
+                    {"max_tokens": 8},
+                ),
+            ]
+            counts: list[int] = []
+            for count_body, msg_extra in cases:
+                count_resp = await client.post("/v1/messages/count_tokens", json=count_body)
+                assert count_resp.status == 200, await count_resp.text()
+                counts.append((await count_resp.json())["input_tokens"])
+                msg_resp = await client.post(_MESSAGES, json={**count_body, **msg_extra})
+                assert msg_resp.status == 200, await msg_resp.text()
+
+            scripted: FakeEngine = llm
+            assert [len(req.prompt) for req in scripted.requests] == counts
+            assert counts[0] != counts[1]
+
+            bad = await client.post(
+                "/v1/messages/count_tokens",
+                json={
+                    "model": "tiny",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "thinking": {"type": "enabled", "budget_tokens": 512},
+                },
+            )
+            assert bad.status == 400
+            assert (await bad.json())["error"]["type"] == "invalid_request_error"
+
+    asyncio.run(main())
+
+
+def test_parse_count_tokens_request_reads_prompt_shaping_fields() -> None:
+    parsed = parse_count_tokens_request(
+        JsonObject(
+            {
+                "model": "tiny",
+                "thinking": {"type": "disabled"},
+                "messages": [
+                    {"role": "user", "content": "weather?"},
+                    {"role": "assistant", "content": "let me"},
+                ],
+                "tools": [_WEATHER],
+                "tool_choice": {"type": "tool", "name": "get_weather"},
+            }
+        )
+    )
+    assert parsed.model == "tiny"
+    assert parsed.thinking.enabled is False
+    assert parsed.continue_final_message is True
+    assert parsed.named_tool_choice is True

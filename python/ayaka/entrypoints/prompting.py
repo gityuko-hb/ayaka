@@ -80,7 +80,7 @@ class PromptPreparation:
             token_ids, conversation.images, self.vision_spec
         )
         wanted = max(max_tokens or 1, 1)
-        if len(expanded) + wanted > self.max_model_len:
+        if vouch and len(expanded) + wanted > self.max_model_len:
             raise ContextLengthError(
                 prompt_tokens=len(expanded),
                 output_tokens=wanted,

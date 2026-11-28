@@ -203,7 +203,7 @@ class PromptRenderer:
                 token_ids, conversation.images, self._vision_spec
             )
             wanted = max(max_tokens or 1, 1)
-            if len(token_ids) + wanted > self._service.max_model_len:
+            if vouch and len(token_ids) + wanted > self._service.max_model_len:
                 raise ContextLengthError(
                     prompt_tokens=len(token_ids),
                     output_tokens=wanted,
