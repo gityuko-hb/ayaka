@@ -1,0 +1,17 @@
+### ayaka run Qwen/Qwen3-1.7B --device cuda --dtype bf16 --backends flashinfer,torch --offline 
+ayaka: running Qwen/Qwen3-1.7B on cuda in bf16 (ops backends: flashinfer, torch, decode in CUDA graphs)
+2026-11-28T16:25:57.544Z INFO     ayaka.engine.build: memory plan: 9617 KV blocks fit across 1 group(s), 2561 allocated for up to 1 running requests (40960 tokens each at most)
+2026-11-28T16:26:01.792Z INFO     ayaka.engine.profile: startup run: 2048-token prefill peaked 302044160 bytes above its inputs in 0.224s; sampling 1 rows peaked 0 bytes; the allocator holds 820525056 bytes beyond weights and KV; runtime outside the allocator 
+2026-11-28T16:26:03.521Z INFO     ayaka.execution.graph: captured CUDA graphs for decode buckets [1] and verify buckets []: 50331648 bytes in 1.7s
+2026-11-28T16:26:03.522Z INFO     ayaka.engine.startup: memory ledger 9263120384 bytes, allocator plus runtime 9263120384 bytes (difference 0, tolerance 463156019); the driver reports 9357492224 bytes lost since the baseline (diagnostic difference 94371840); p
+### ayaka run Qwen/Qwen3-1.7B --device cuda --dtype bf16 --backends flashinfer,torch --offline --no-cuda-graph
+ayaka: running Qwen/Qwen3-1.7B on cuda in bf16 (ops backends: flashinfer, torch)
+2026-11-28T16:26:11.051Z INFO     ayaka.engine.build: memory plan: 9591 KV blocks fit across 1 group(s), 2561 allocated for up to 1 running requests (40960 tokens each at most)
+2026-11-28T16:26:15.342Z INFO     ayaka.engine.profile: startup run: 2048-token prefill peaked 302044160 bytes above its inputs in 0.228s; sampling 1 rows peaked 0 bytes; the allocator holds 820525056 bytes beyond weights and KV; runtime outside the allocator 
+2026-11-28T16:26:15.343Z INFO     ayaka.engine.startup: memory ledger 9212788736 bytes, allocator plus runtime 9212788736 bytes (difference 0, tolerance 460639436); the driver reports 9212788736 bytes lost since the baseline (diagnostic difference 0); plan: 21
+### ayaka serve Qwen/Qwen3-1.7B --device cuda --dtype bf16 --backends flashinfer,torch --offline  --port 0
+ayaka: serving Qwen/Qwen3-1.7B as Qwen/Qwen3-1.7B on cuda in bf16 (ops backends: flashinfer, torch, decode in CUDA graphs)
+ayaka: listening on http://127.0.0.1:38523; loading Qwen/Qwen3-1.7B
+### ayaka serve Qwen/Qwen3-1.7B --device cuda --dtype bf16 --backends flashinfer,torch --offline --no-cuda-graph --port 0
+ayaka: serving Qwen/Qwen3-1.7B as Qwen/Qwen3-1.7B on cuda in bf16 (ops backends: flashinfer, torch)
+ayaka: listening on http://127.0.0.1:45699; loading Qwen/Qwen3-1.7B

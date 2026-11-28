@@ -1291,8 +1291,8 @@ reconciliation with the default buckets, on this card.
 - **Qwen3-8B at its full context does not fit, with or without graphs.** The first Qwen3-8B run
   kept the default `kv_reserve_tokens` (the model's 40,960 tokens) and the planner refused it
   before loading anything: `KV floor: need 22627051520 bytes, have 21293236224`
-  (`startup_qwen3-8b.log`). That is the planner's check, not the graphs; the table uses 8,192.
-- **The command line, Qwen3-1.7B** (`startup_cli.log`): `ayaka run` with no graph flag prints
+  (`startup_qwen3-8b.txt`). That is the planner's check, not the graphs; the table uses 8,192.
+- **The command line, Qwen3-1.7B** (`startup_cli.txt`): `ayaka run` with no graph flag prints
   `(ops backends: flashinfer, torch, decode in CUDA graphs)`, captures decode bucket 1 (50,331,648
   bytes in 1.7 s; `run` holds one request) and reconciles with a difference of 0; with
   `--no-cuda-graph` it prints `(ops backends: flashinfer, torch)` and captures nothing (difference
