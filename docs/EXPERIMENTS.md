@@ -1259,6 +1259,51 @@ canonical geometry (`kv_lora_rank = 512`, `qk_rope_head_dim = 64`, `qk_nope_head
 - **Greedy parity vs Hugging Face**: `16/16` exact token match on a 32-token prompt (`exact_greedy_match_vs_hf = true`).
 - **Warm prefix cache + CUDA graphs**: `16` cached tokens reused, generating `16` warm decode tokens in `60.3 ms`.
 - **Latent KV cache sizing**: `4,608 B/tok` for the 4-layer model (`69,120 B/tok` scaled to 60 layers vs `491,520 B/tok` standard 16-head bf16 KV, `0.140625x`, an 85.94% reduction).
+## Decode steps in CUDA graphs by default: start-up on NVIDIA L4 24 GB (2026-11-28) (#135)
+
+### Setup
+
+Native Linux (kernel `6.6.159+`), **NVIDIA L4** (`sm_89`, 22.0 GiB usable of 23,659,151,360 bytes),
+driver `580.82.07`, CUDA `13.0`, Python `3.13.16`, `torch 2.14.1+cu130`, `flashinfer-python 0.7.4`,
+Intel Xeon @ 2.20 GHz (12 vCPUs). bf16, `--backends flashinfer,torch`. Raw files:
+`benchmarks/results/2026-11-28-nvidia-l4/cuda-graph-default/`.
+
+`benchmarks/e2e/cuda_graph_default_check.py` builds an engine from `DeviceConfig(device="cuda")`
+with **no** `cuda_graph` (the new default) and again with `cuda_graph=False`, at `max_running` 8 so
+every default bucket (1, 2, 4, 8) can be captured, generates 64 greedy tokens of one prompt with
+each, and records the start-up memory reconciliation. The exit check of this item (#62) is that
+reconciliation with the default buckets, on this card.
+
+### Result
+
+| Model | Engine | Buckets captured (bytes) | Graph bytes | Ledger − allocator (tolerance) | Match | Same ids |
+| --- | --- | --- | ---: | ---: | --- | --- |
+| Qwen3-1.7B | default | 1 (25,165,824), 2 (0), 4 (20,971,520), 8 (104,857,600) | 150,994,944 | 0 (1,119,457,203) | yes | yes |
+| Qwen3-1.7B | `cuda_graph=False` | none | 0 | −302,044,160 (1,001,114,547) | yes | |
+| Qwen3-8B, `kv_reserve_tokens` 8,192 | default | 1 (23,068,672), 2 (0), 4 (20,971,520), 8 (106,954,752) | 150,994,944 | −382,352,384 (1,087,276,057) | yes | yes |
+| Qwen3-8B, `kv_reserve_tokens` 8,192 | `cuda_graph=False` | none | 0 | −599,931,904 (1,016,397,644) | yes | |
+
+- **The exit check passes on the L4 for both models**: an engine that does not name `cuda_graph`
+  captures all four default buckets and its ledger matches the allocator within the tolerance;
+  the eager engine matches too, and both give the same 64 greedy ids. Each bucket took 1.7 to 1.9 s
+  to capture. Bucket 2 adds no bytes because the buckets are captured largest first in one shared
+  pool, and bucket 2 fits in what the larger ones reserved.
+- **Qwen3-8B at its full context does not fit, with or without graphs.** The first Qwen3-8B run
+  kept the default `kv_reserve_tokens` (the model's 40,960 tokens) and the planner refused it
+  before loading anything: `KV floor: need 22627051520 bytes, have 21293236224`
+  (`startup_qwen3-8b.log`). That is the planner's check, not the graphs; the table uses 8,192.
+- **The command line, Qwen3-1.7B** (`startup_cli.log`): `ayaka run` with no graph flag prints
+  `(ops backends: flashinfer, torch, decode in CUDA graphs)`, captures decode bucket 1 (50,331,648
+  bytes in 1.7 s; `run` holds one request) and reconciles with a difference of 0; with
+  `--no-cuda-graph` it prints `(ops backends: flashinfer, torch)` and captures nothing (difference
+  0). `ayaka serve` prints the same two banners. The serve check was stopped once the server
+  listened, before its model finished loading, so for `serve` only the banner is checked here.
+
+### Not run
+
+The 4 GB RTX 3050 (WSL2) the roadmap also names: not on this machine. The decode-step speedups
+that justify the default are #99's (on this card, batch 1, fp16); nothing here re-measures them.
+
 ## Speculative decoding: the foundation and the lookup drafter, on NVIDIA L4 24 GB (2026-11-24) (#127)
 
 ### Setup and thresholds
