@@ -6,13 +6,19 @@ import pytest
 from prometheus_client import generate_latest
 
 from ayaka.configs.scheduler import SchedulerConfig
-from ayaka.core.types import FinishReason, ForwardMode, RequestId
+from ayaka.core.types import FinishReason, ForwardMode, KVLayoutKind, RequestId
+from ayaka.kvcache.manager import KVCacheManager
+from ayaka.kvcache.prefix.hash_cache import HashPrefixCache
+from ayaka.kvcache.prefix.hashing import ChainRoot
+from ayaka.kvcache.state_slots import StateCheckpointStore, StateSlotPool
+from ayaka.kvcache.storage.spec import KVGroup, KVSpec
 from ayaka.metrics.loggers import PrometheusStatLogger
 from ayaka.metrics.stats import IterationStats
 from ayaka.scheduler.preemption import select_victim
 from ayaka.scheduler.request import Request, RequestStatus
 from ayaka.scheduler.scheduler import Scheduler
-from fake_runner import FakeRunner, StepLoop, expected_tokens, make_kv, make_request
+from ayaka.utils.dtypes import DType
+from fake_runner import BLOCK_SIZE, FakeRunner, StepLoop, expected_tokens, make_kv, make_request
 
 pytestmark = pytest.mark.unit
 
@@ -192,3 +198,162 @@ def test_prometheus_logger_records_preemptions_and_pressure() -> None:
     assert "ayaka_engine_preemptions_total 3.0" in text
     assert "ayaka_engine_kv_pressure_level 2.0" in text
     assert "ayaka_engine_oom_recoveries_total 2.0" in text
+
+
+def _make_hybrid_kv(num_blocks: int = 7, *, stride_blocks: int = 1) -> KVCacheManager:
+    kv_groups = [
+        KVGroup(
+            layer_ids=(0, 1),
+            spec=KVSpec(
+                num_layers=2,
+                num_kv_heads=2,
+                head_dim=4,
+                block_size=BLOCK_SIZE,
+                dtype=DType.FP32,
+                layout=KVLayoutKind.NHD,
+            ),
+        )
+    ]
+    return KVCacheManager(
+        kv_groups,
+        [num_blocks],
+        max_requests=4,
+        max_blocks_per_request=16,
+        prefix=HashPrefixCache(
+            ChainRoot(model_id="fake-hybrid", dtype="fp32", codec="raw", block_size=BLOCK_SIZE)
+        ),
+        state_slots=StateSlotPool(5),
+        state_checkpoints=StateCheckpointStore(1024 * 1024, stride_blocks=stride_blocks),
+    )
+
+
+def test_hybrid_preemption_resume_sets_state_restore_digest_on_prefix_hit() -> None:
+    # 6 usable blocks (24 tokens). victim uses 2 blocks (8-tok prompt) + 1 decode block = 3 blocks;
+    # keep (16-tok prompt, max_tokens=1, priority=1) shrinks to 3 blocks, then forces preemption
+    # on its remaining 4-token chunk, leaving victim's 2 prompt prefix blocks in cache.
+    kv = _make_hybrid_kv(num_blocks=7, stride_blocks=1)
+    assert kv.state_checkpoints is not None
+    clock = _Clock()
+    scheduler = Scheduler(
+        SchedulerConfig(
+            max_running=2,
+            max_tokens_per_step=128,
+            preemption_policy="lowest_progress",
+            pressure_high=0.90,
+            pressure_critical=0.95,
+        ),
+        kv,
+        clock=clock,
+    )
+    runner = FakeRunner(kv)
+    victim = make_request("victim", 8, max_tokens=8, priority=0)
+    keep = make_request("keep", 16, max_tokens=1, priority=1)
+    scheduler.add_request(victim)
+
+    # Step 1 (prefill 8 tok = 2 blocks) + Step 2 (decode 1 tok -> 3 blocks held).
+    for _ in range(2):
+        step = scheduler.schedule()
+        assert step is not None
+        for targets in step.state_checkpoint_targets:
+            for _, digest in targets:
+                kv.state_checkpoints.put(digest, b"state", 5)
+        scheduler.update(runner.execute(step))
+        scheduler.take_events()
+
+    # Admit high-priority keep (16 tok = 4 blocks); after its 12-tok chunk, its final 4-tok chunk
+    # forces preemption of victim.
+    clock.now += 1.0
+    scheduler.add_request(keep)
+    for _ in range(10):
+        step = scheduler.schedule()
+        if step is not None:
+            scheduler.update(runner.execute(step))
+            scheduler.take_events()
+        if scheduler.num_preempted == 1:
+            break
+    assert scheduler.num_preempted == 1
+
+    # Let keep finish so victim can resume with its cached prefix intact.
+    while scheduler.get(keep.request_id) is not None:
+        s = scheduler.schedule()
+        assert s is not None
+        scheduler.update(runner.execute(s))
+        scheduler.take_events()
+
+    resume_step = scheduler.schedule()
+    assert resume_step is not None
+    assert resume_step.mode is ForwardMode.PREFILL
+    assert resume_step.request_ids == (victim.request_id,)
+    assert resume_step.start_positions == (8,)
+    assert len(resume_step.state_slots) == 1
+    assert resume_step.state_slots[0] >= 1
+    live_victim = scheduler.get(victim.request_id)
+    assert live_victim is not None
+    expected_match = kv.match_prefix(live_victim.prefill_tokens(), victim.cache_salt)
+    assert expected_match is not None
+    assert expected_match.checkpoint_digest is not None
+    assert resume_step.state_restore_digests == (expected_match.checkpoint_digest,)
+    scheduler.update(runner.execute(resume_step))
+    StepLoop(scheduler, runner, kv).run()
+    kv.check_integrity()
+
+
+def test_hybrid_preemption_resume_clears_state_restore_digest_on_miss() -> None:
+    kv = _make_hybrid_kv(num_blocks=7, stride_blocks=1)
+    assert kv.state_checkpoints is not None
+    clock = _Clock()
+    scheduler = Scheduler(
+        SchedulerConfig(
+            max_running=2,
+            max_tokens_per_step=128,
+            preemption_policy="lowest_progress",
+            pressure_high=0.90,
+            pressure_critical=0.95,
+        ),
+        kv,
+        clock=clock,
+    )
+    runner = FakeRunner(kv)
+    victim = make_request("victim", 8, max_tokens=8, priority=0)
+    keep = make_request("keep", 16, max_tokens=1, priority=1)
+    scheduler.add_request(victim)
+
+    for _ in range(2):
+        step = scheduler.schedule()
+        assert step is not None
+        for targets in step.state_checkpoint_targets:
+            for _, digest in targets:
+                kv.state_checkpoints.put(digest, b"state", 5)
+        scheduler.update(runner.execute(step))
+        scheduler.take_events()
+
+    clock.now += 1.0
+    scheduler.add_request(keep)
+    for _ in range(10):
+        step = scheduler.schedule()
+        if step is not None:
+            scheduler.update(runner.execute(step))
+            scheduler.take_events()
+        if scheduler.num_preempted == 1:
+            break
+    assert scheduler.num_preempted == 1
+
+    # Evict state checkpoints before victim resumes: match falls back to start == 0.
+    kv.state_checkpoints.clear()
+    while scheduler.get(keep.request_id) is not None:
+        s = scheduler.schedule()
+        assert s is not None
+        scheduler.update(runner.execute(s))
+        scheduler.take_events()
+
+    resume_step = scheduler.schedule()
+    assert resume_step is not None
+    assert resume_step.mode is ForwardMode.PREFILL
+    assert resume_step.request_ids == (victim.request_id,)
+    assert resume_step.start_positions == (0,)
+    assert len(resume_step.state_slots) == 1
+    assert resume_step.state_slots[0] >= 1
+    assert resume_step.state_restore_digests == (None,)
+    scheduler.update(runner.execute(resume_step))
+    StepLoop(scheduler, runner, kv).run()
+    kv.check_integrity()

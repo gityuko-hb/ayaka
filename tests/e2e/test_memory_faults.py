@@ -98,7 +98,7 @@ def test_injected_step_oom_keeps_async_llm_alive_and_finishes_unrelated_streams(
     checkpoint: TinyCheckpoint,
 ) -> None:
     engine = build_engine(tiny_engine_config(checkpoint.directory), tokenizer=tiny_tokenizer())
-    runner = engine._runner
+    runner = engine.runner
     original_forward = runner._forward
     injected = {"count": 0}
 
@@ -182,7 +182,7 @@ def test_gpu_step_oom_recovery_smoke(checkpoint: TinyCheckpoint) -> None:
     base = tiny_engine_config(checkpoint.directory)
     cfg = dataclasses.replace(base, device=dataclasses.replace(base.device, device="cuda"))
     engine = build_engine(cfg, tokenizer=tiny_tokenizer())
-    runner = engine._runner
+    runner = engine.runner
     original_forward = runner._forward
     tripped = {"done": False}
 

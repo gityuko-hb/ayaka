@@ -1,4 +1,4 @@
-"""The KV cache: block geometry and storage, and who owns which block.
+"""The KV and recurrent-state cache: block/slot geometry, storage, and ownership.
 
 Public names are resolved from the module that defines them on first access, so
 importing this package never loads torch.
@@ -16,12 +16,26 @@ if TYPE_CHECKING:
     from ayaka.kvcache.prefix.base import PrefixCache, PrefixMatch
     from ayaka.kvcache.prefix.hash_cache import HashPrefixCache
     from ayaka.kvcache.pressure import PressureLevel, PressureThresholds, evaluate_pressure
-    from ayaka.kvcache.storage.pool import KVPool
-    from ayaka.kvcache.storage.spec import PADDING_BLOCK_ID, KVGroup, KVSpec
+    from ayaka.kvcache.state_slots import (
+        PADDING_STATE_SLOT,
+        StateCheckpointStore,
+        StateSlotPool,
+    )
+    from ayaka.kvcache.storage.pool import KVPool, LatentKVPool, RecurrentStatePool
+    from ayaka.kvcache.storage.spec import (
+        PADDING_BLOCK_ID,
+        KVGroup,
+        KVSpec,
+        LatentKVGroup,
+        LatentKVSpec,
+        RecurrentStateGroup,
+        RecurrentStateSpec,
+    )
     from ayaka.kvcache.table import BlockTable
 
 __all__ = [
     "PADDING_BLOCK_ID",
+    "PADDING_STATE_SLOT",
     "Block",
     "BlockPool",
     "BlockTable",
@@ -31,10 +45,18 @@ __all__ = [
     "KVGroup",
     "KVPool",
     "KVSpec",
+    "LatentKVGroup",
+    "LatentKVPool",
+    "LatentKVSpec",
     "PrefixCache",
     "PrefixMatch",
     "PressureLevel",
     "PressureThresholds",
+    "RecurrentStateGroup",
+    "RecurrentStatePool",
+    "RecurrentStateSpec",
+    "StateCheckpointStore",
+    "StateSlotPool",
     "evaluate_pressure",
 ]
 
@@ -44,8 +66,17 @@ _EXPORTS = {
     "prefix.base": ("PrefixCache", "PrefixMatch"),
     "prefix.hash_cache": ("HashPrefixCache",),
     "pressure": ("PressureLevel", "PressureThresholds", "evaluate_pressure"),
-    "storage.pool": ("KVPool",),
-    "storage.spec": ("PADDING_BLOCK_ID", "KVGroup", "KVSpec"),
+    "state_slots": ("PADDING_STATE_SLOT", "StateCheckpointStore", "StateSlotPool"),
+    "storage.pool": ("KVPool", "LatentKVPool", "RecurrentStatePool"),
+    "storage.spec": (
+        "PADDING_BLOCK_ID",
+        "KVGroup",
+        "KVSpec",
+        "LatentKVGroup",
+        "LatentKVSpec",
+        "RecurrentStateGroup",
+        "RecurrentStateSpec",
+    ),
     "table": ("BlockTable",),
 }
 

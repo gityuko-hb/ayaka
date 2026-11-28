@@ -38,6 +38,7 @@ call that found out and from every call after it, rather than keep running on st
 
 from __future__ import annotations
 
+import gc
 import time
 from dataclasses import replace
 from typing import TYPE_CHECKING
@@ -107,9 +108,13 @@ class EngineCore:
         stats: StatLoggerManager | None = None,
         recorder: SessionRecorder | None = None,
         clock: Callable[[], float] = time.perf_counter,
+        device: str = "",
+        dtype: str = "",
+        backends: tuple[str, ...] = (),
+        cuda_graph: bool = False,
     ) -> None:
         self._scheduler = scheduler
-        self._runner = runner
+        self._runner: ModelRunner | None = runner
         self._kv = kv
         self._input = input_processor
         self._output = output_processor
@@ -119,6 +124,10 @@ class EngineCore:
         self.startup = startup
         self._stats = stats
         self._clock = clock
+        self._device = device
+        self._dtype = dtype
+        self._backends = backends
+        self._cuda_graph = cuda_graph
         self._families: dict[RequestId, tuple[RequestId, ...]] = {}
         self._recorder = recorder
         self._dead: EngineDeadError | None = None
@@ -137,6 +146,11 @@ class EngineCore:
             max_model_len=longest,
             max_context_tokens=min(longest, self._kv.max_context_tokens),
             prefix_caching=self._kv.prefix_caching,
+            device=self._device,
+            dtype=self._dtype,
+            backends=self._backends,
+            cuda_graph=self._cuda_graph,
+            vision=self.model_config.vision_spec,
         )
 
     @property
@@ -147,6 +161,8 @@ class EngineCore:
     @property
     def runner(self) -> ModelRunner:
         """The model runner, for reading what it captured; steps go through the engine."""
+        if self._runner is None:
+            raise EngineError("the engine is shut down")
         return self._runner
 
     @property
@@ -249,7 +265,7 @@ class EngineCore:
         self._scheduler.add_request(request)
         try:
             self._output.register(request, stream=stream)
-            self._runner.penalties.admit(
+            self.runner.penalties.admit(
                 request.request_id, request.prompt_token_ids, request.sampling
             )
             self._admit_constraint(request)
@@ -263,7 +279,7 @@ class EngineCore:
         """Start the request's output constraint from its compiled grammar, if it has one."""
         if request.constraint_id is not None and request.structured is not None:
             matcher = self._input.compiler.matcher(request.constraint_id, request.structured)
-            self._runner.constraints.admit(request.request_id, matcher)
+            self.runner.constraints.admit(request.request_id, matcher)
 
     def _admit_family(self, request: TokenizedRequest, stream: bool) -> None:
         """Queue the ``n`` sequences of a request as siblings; all of them or none."""
@@ -290,7 +306,7 @@ class EngineCore:
                 added.append(child.request_id)
             self._output.register_family(parent, children, stream=stream)
             for child in children:
-                self._runner.penalties.admit(
+                self.runner.penalties.admit(
                     child.request_id, child.prompt_token_ids, child.sampling
                 )
                 self._admit_constraint(child)
@@ -324,7 +340,8 @@ class EngineCore:
 
     def _cycle(self) -> list[RequestOutput]:
         scheduler = self._scheduler
-        step = scheduler.schedule(self._runner.plan_lookahead())
+        runner = self.runner
+        step = scheduler.schedule(runner.plan_lookahead())
         outputs = self._deliver()
         if step is None:
             if not outputs and self.has_unfinished:
@@ -334,7 +351,7 @@ class EngineCore:
                 )
             return outputs
         started = self._clock()
-        answer = self._runner.execute(step)
+        answer = runner.execute(step)
         seconds = self._clock() - started
         if answer.error is not None and answer.error.code == "out_of_memory":
             scheduler.recover_from_oom(answer.error)
@@ -362,8 +379,8 @@ class EngineCore:
         taken and ignored in the same cycle instead of surfacing a cycle later.
         """
         outputs: list[RequestOutput] = []
-        penalties = self._runner.penalties
-        constraints = self._runner.constraints
+        penalties = self.runner.penalties
+        constraints = self.runner.constraints
         while events := self._scheduler.take_events():
             if len(penalties) or len(constraints):
                 for event in events:
@@ -386,7 +403,7 @@ class EngineCore:
     # -- life cycle ------------------------------------------------------------------------
 
     def shutdown(self) -> None:
-        """Stop accepting work and close the tokenizer; safe to call more than once."""
+        """Stop accepting work, release device buffers and close the tokenizer."""
         if self._closed:
             return
         self._closed = True
@@ -394,6 +411,14 @@ class EngineCore:
             self._recorder.close()
         self._input.compiler.close()
         self._tokenizer.close()
+        runner = self._runner
+        self._runner = None
+        if runner is not None:
+            runner.release()
+            runner_cls = type(runner)
+            del runner
+            gc.collect()
+            runner_cls.clear_device_cache()
 
     def _require_running(self) -> None:
         if self._dead is not None:

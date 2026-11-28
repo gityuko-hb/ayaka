@@ -17,8 +17,10 @@ from ayaka.core.errors import (
     CapacityError,
     ContextLengthError,
     InvalidRequestError,
+    UnsupportedFeatureError,
 )
 from ayaka.entrypoints.truncation import encode_truncated_chat, render_truncated_chat
+from ayaka.multimodal.tokens import expand_image_placeholders
 from ayaka.tokenizers.contracts import EncodeOptions, TextInput, TokenIdsInput
 
 if TYPE_CHECKING:
@@ -27,6 +29,7 @@ if TYPE_CHECKING:
 
     from ayaka.configs.server import ServerConfig
     from ayaka.configs.tokenizer import EncodeResult
+    from ayaka.core.multimodal import ImageSpan, VisionSpec
     from ayaka.engine.seam import EngineClient
     from ayaka.entrypoints.conversation import Conversation
     from ayaka.entrypoints.render.selection import PromptRenderer, RenderedChat, RenderRequest
@@ -52,11 +55,38 @@ class PromptPreparation:
     renderer: PromptRenderer | None
     max_model_len: int
     max_context_tokens: int
+    vision_spec: VisionSpec | None
     _preprocess: ThreadPoolExecutor
 
     def require_ready(self) -> EngineClient:
         """The engine, or an error a client can read; :class:`Serving` defines it."""
         raise NotImplementedError
+
+    async def prepare_chat(
+        self, conversation: Conversation, *, max_tokens: int | None = None, vouch: bool = True
+    ) -> tuple[tuple[int, ...], tuple[ImageSpan, ...]]:
+        """Render and tokenize ``conversation``, expanding any attached image placeholders."""
+        self.require_ready()
+        if conversation.images and self.vision_spec is None:
+            raise UnsupportedFeatureError(
+                "image input requires a vision-capable model",
+                context={"features": ("image_url",)},
+            )
+        token_ids = await self._encode(conversation.template_data, max_tokens, vouch=vouch)
+        if not conversation.images:
+            return token_ids, ()
+        assert self.vision_spec is not None  # noqa: S101  # checked above
+        expanded, spans = expand_image_placeholders(
+            token_ids, conversation.images, self.vision_spec
+        )
+        wanted = max(max_tokens or 1, 1)
+        if len(expanded) + wanted > self.max_model_len:
+            raise ContextLengthError(
+                prompt_tokens=len(expanded),
+                output_tokens=wanted,
+                max_context_tokens=self.max_model_len,
+            )
+        return expanded, spans
 
     async def tokenize_chat(
         self,
@@ -87,7 +117,7 @@ class PromptPreparation:
         should_truncate = vouch and (truncate or self.config.overlong_policy == "truncate")
         if should_truncate:
             return await self._encode_truncated(conversation, max_tokens, vouch=vouch)
-        token_ids = await self._encode(conversation.template_data, max_tokens, vouch=vouch)
+        token_ids, _ = await self.prepare_chat(conversation, max_tokens=max_tokens, vouch=vouch)
         if vouch and self.max_context_tokens > 0 and len(token_ids) > self.max_context_tokens:
             raise CapacityError(
                 f"prompt ({len(token_ids)} tokens) exceeds the {self.max_context_tokens} tokens "

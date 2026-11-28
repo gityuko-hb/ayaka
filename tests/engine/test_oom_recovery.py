@@ -58,7 +58,7 @@ def test_decode_oom_preempts_victim_retries_and_preserves_tokens(
         tokenizer=tiny_tokenizer(),
         stat_loggers=(logger,),
     )
-    runner = engine._runner
+    runner = engine.runner
     original_forward = runner._forward
     injected = {"done": False}
 
@@ -102,7 +102,7 @@ def test_single_request_large_prefill_oom_halves_chunk_budget_and_recovers(
         scheduler=dataclasses.replace(cfg.scheduler, max_tokens_per_step=64),
     )
     engine = build_engine(cfg, tokenizer=tiny_tokenizer())
-    runner = engine._runner
+    runner = engine.runner
     original_forward = runner._forward
     seen_chunks: list[int] = []
     injected = {"done": False}
@@ -139,7 +139,7 @@ def test_persistent_minimal_oom_fails_only_bad_request_and_keeps_async_llm_alive
     checkpoint: TinyCheckpoint,
 ) -> None:
     engine = build_engine(tiny_engine_config(checkpoint.directory), tokenizer=tiny_tokenizer())
-    runner = engine._runner
+    runner = engine.runner
     original_forward = runner._forward
 
     def always_oom_for_bad(step: Any, inputs: Any) -> Any:
@@ -180,7 +180,7 @@ def test_one_transient_oom_of_a_lone_decode_is_retried_not_failed(
     # One request alone in its decode steps, one OOM: the runner released the cache, so the
     # step runs again instead of ending the request with out_of_memory.
     engine = build_engine(tiny_engine_config(checkpoint.directory), tokenizer=tiny_tokenizer())
-    runner = engine._runner
+    runner = engine.runner
     original_forward = runner._forward
     tripped = {"count": 0}
 
