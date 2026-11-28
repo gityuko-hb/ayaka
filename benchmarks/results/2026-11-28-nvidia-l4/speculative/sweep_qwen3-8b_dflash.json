@@ -1,0 +1,1317 @@
+{
+  "machine": {
+    "date": "2026-11-28T20:22:06+00:00",
+    "gpu": "NVIDIA L4",
+    "capability": [
+      8,
+      9
+    ],
+    "vram_bytes": 23659151360,
+    "driver": "580.82.07",
+    "os": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "cpu": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+    "cpu_count": 12,
+    "wsl2": false,
+    "python": "3.13.16",
+    "torch": "2.14.1+cu130",
+    "torch_cuda": "13.0",
+    "flashinfer": "0.7.4",
+    "ayaka": "0.1.0",
+    "commit": "b46822b78e8dd309df8cc5923fe0c328bfa7b504"
+  },
+  "model": "Qwen/Qwen3-8B",
+  "protocol": {
+    "pairs": 5,
+    "order": "pair p: fresh engines, plain first when p is even, the arm first when odd",
+    "context_tokens": 1000,
+    "prefix_cache": false,
+    "max_tokens": 256,
+    "greedy": true,
+    "dtype": "bf16",
+    "backends": [
+      "flashinfer",
+      "torch"
+    ],
+    "cuda_graph": true,
+    "num_blocks": 512,
+    "prompt_tokens": {
+      "code_edit": [
+        1252,
+        1252,
+        1252,
+        1252
+      ],
+      "rag_extract": [
+        1338,
+        1338,
+        1338,
+        1338
+      ],
+      "creative_chat": [
+        1092,
+        1092,
+        1092,
+        1092
+      ],
+      "json_tools": [
+        1204,
+        1204,
+        1204,
+        1204
+      ]
+    }
+  },
+  "arms": {
+    "dflash": {
+      "enabled": true,
+      "method": "dflash",
+      "max_draft_tokens": 15,
+      "controller": "fixed",
+      "fixed_k": 15,
+      "min_gain": 0.05,
+      "ema": 0.05,
+      "lookup_min_match": 3,
+      "lookup_max_match": 32,
+      "lookup_candidates": 4,
+      "accept_prediction": true,
+      "draft_model": "z-lab/Qwen3-8B-DFlash-b16",
+      "draft_confidence_threshold": 0.0,
+      "draft_context_cap": 0,
+      "mtp_depth": 1,
+      "mtp_vocab_limit": 0,
+      "lookup_override_match": 0
+    }
+  },
+  "results": {
+    "dflash": {
+      "code_edit/c1": {
+        "pairs": [
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 14.52,
+            "arm_tok_per_sec": 99.91,
+            "ratio": 6.8809,
+            "drafted": 308,
+            "accepted": 234,
+            "rounds": 21,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 29
+              }
+            ]
+          },
+          {
+            "order": [
+              "arm",
+              "plain"
+            ],
+            "plain_tok_per_sec": 14.54,
+            "arm_tok_per_sec": 99.26,
+            "ratio": 6.8267,
+            "drafted": 308,
+            "accepted": 234,
+            "rounds": 21,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 29
+              }
+            ]
+          },
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 14.53,
+            "arm_tok_per_sec": 99.2,
+            "ratio": 6.8273,
+            "drafted": 308,
+            "accepted": 234,
+            "rounds": 21,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 29
+              }
+            ]
+          },
+          {
+            "order": [
+              "arm",
+              "plain"
+            ],
+            "plain_tok_per_sec": 14.55,
+            "arm_tok_per_sec": 99.17,
+            "ratio": 6.8158,
+            "drafted": 308,
+            "accepted": 234,
+            "rounds": 21,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 29
+              }
+            ]
+          },
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 14.56,
+            "arm_tok_per_sec": 99.27,
+            "ratio": 6.818,
+            "drafted": 308,
+            "accepted": 234,
+            "rounds": 21,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 29
+              }
+            ]
+          }
+        ],
+        "ratio": 6.8267,
+        "worst_pair": 6.8158,
+        "best_pair": 6.8809,
+        "noise": 0.02,
+        "median_plain_tok_per_sec": 14.54,
+        "median_arm_tok_per_sec": 99.26,
+        "acceptance_rate": 0.7597,
+        "accepted_per_round": 11.143,
+        "requests_differing_from_plain": 5,
+        "requests_compared": 5
+      },
+      "code_edit/c2": {
+        "pairs": [
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 26.35,
+            "arm_tok_per_sec": 135.43,
+            "ratio": 5.1397,
+            "drafted": 590,
+            "accepted": 470,
+            "rounds": 40,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 29
+              }
+            ]
+          },
+          {
+            "order": [
+              "arm",
+              "plain"
+            ],
+            "plain_tok_per_sec": 26.47,
+            "arm_tok_per_sec": 135.54,
+            "ratio": 5.1205,
+            "drafted": 590,
+            "accepted": 470,
+            "rounds": 40,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 29
+              }
+            ]
+          },
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 26.44,
+            "arm_tok_per_sec": 135.28,
+            "ratio": 5.1165,
+            "drafted": 590,
+            "accepted": 470,
+            "rounds": 40,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 29
+              }
+            ]
+          },
+          {
+            "order": [
+              "arm",
+              "plain"
+            ],
+            "plain_tok_per_sec": 26.44,
+            "arm_tok_per_sec": 135.68,
+            "ratio": 5.1316,
+            "drafted": 590,
+            "accepted": 470,
+            "rounds": 40,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 29
+              }
+            ]
+          },
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 26.46,
+            "arm_tok_per_sec": 135.54,
+            "ratio": 5.1224,
+            "drafted": 590,
+            "accepted": 470,
+            "rounds": 40,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 29
+              }
+            ]
+          }
+        ],
+        "ratio": 5.1263,
+        "worst_pair": 5.1165,
+        "best_pair": 5.1397,
+        "noise": 0.02,
+        "median_plain_tok_per_sec": 26.44,
+        "median_arm_tok_per_sec": 135.54,
+        "acceptance_rate": 0.7966,
+        "accepted_per_round": 11.75,
+        "requests_differing_from_plain": 5,
+        "requests_compared": 10
+      },
+      "code_edit/c4": {
+        "pairs": [
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 48.12,
+            "arm_tok_per_sec": 161.13,
+            "ratio": 3.3485,
+            "drafted": 1149,
+            "accepted": 941,
+            "rounds": 79,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 29
+              }
+            ]
+          },
+          {
+            "order": [
+              "arm",
+              "plain"
+            ],
+            "plain_tok_per_sec": 48.18,
+            "arm_tok_per_sec": 161.82,
+            "ratio": 3.3587,
+            "drafted": 1149,
+            "accepted": 941,
+            "rounds": 79,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 29
+              }
+            ]
+          },
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 48.2,
+            "arm_tok_per_sec": 161.26,
+            "ratio": 3.3456,
+            "drafted": 1149,
+            "accepted": 941,
+            "rounds": 79,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 29
+              }
+            ]
+          },
+          {
+            "order": [
+              "arm",
+              "plain"
+            ],
+            "plain_tok_per_sec": 48.09,
+            "arm_tok_per_sec": 160.92,
+            "ratio": 3.3462,
+            "drafted": 1149,
+            "accepted": 941,
+            "rounds": 79,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 29
+              }
+            ]
+          },
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 48.2,
+            "arm_tok_per_sec": 161.28,
+            "ratio": 3.3461,
+            "drafted": 1149,
+            "accepted": 941,
+            "rounds": 79,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 29
+              }
+            ]
+          }
+        ],
+        "ratio": 3.347,
+        "worst_pair": 3.3456,
+        "best_pair": 3.3587,
+        "noise": 0.02,
+        "median_plain_tok_per_sec": 48.18,
+        "median_arm_tok_per_sec": 161.26,
+        "acceptance_rate": 0.819,
+        "accepted_per_round": 11.911,
+        "requests_differing_from_plain": 5,
+        "requests_compared": 20
+      },
+      "rag_extract/c1": {
+        "pairs": [
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 14.52,
+            "arm_tok_per_sec": 60.15,
+            "ratio": 4.1426,
+            "drafted": 566,
+            "accepted": 217,
+            "rounds": 38,
+            "requests_differing_from_plain": []
+          },
+          {
+            "order": [
+              "arm",
+              "plain"
+            ],
+            "plain_tok_per_sec": 14.5,
+            "arm_tok_per_sec": 60.01,
+            "ratio": 4.1386,
+            "drafted": 566,
+            "accepted": 217,
+            "rounds": 38,
+            "requests_differing_from_plain": []
+          },
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 14.49,
+            "arm_tok_per_sec": 59.94,
+            "ratio": 4.1366,
+            "drafted": 566,
+            "accepted": 217,
+            "rounds": 38,
+            "requests_differing_from_plain": []
+          },
+          {
+            "order": [
+              "arm",
+              "plain"
+            ],
+            "plain_tok_per_sec": 14.51,
+            "arm_tok_per_sec": 60.0,
+            "ratio": 4.1351,
+            "drafted": 566,
+            "accepted": 217,
+            "rounds": 38,
+            "requests_differing_from_plain": []
+          },
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 14.52,
+            "arm_tok_per_sec": 59.91,
+            "ratio": 4.126,
+            "drafted": 566,
+            "accepted": 217,
+            "rounds": 38,
+            "requests_differing_from_plain": []
+          }
+        ],
+        "ratio": 4.1351,
+        "worst_pair": 4.126,
+        "best_pair": 4.1426,
+        "noise": 0.02,
+        "median_plain_tok_per_sec": 14.51,
+        "median_arm_tok_per_sec": 60.0,
+        "acceptance_rate": 0.3834,
+        "accepted_per_round": 5.711,
+        "requests_differing_from_plain": 0,
+        "requests_compared": 5
+      },
+      "rag_extract/c2": {
+        "pairs": [
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 26.41,
+            "arm_tok_per_sec": 59.41,
+            "ratio": 2.2495,
+            "drafted": 1481,
+            "accepted": 406,
+            "rounds": 104,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 26
+              }
+            ]
+          },
+          {
+            "order": [
+              "arm",
+              "plain"
+            ],
+            "plain_tok_per_sec": 26.38,
+            "arm_tok_per_sec": 59.35,
+            "ratio": 2.2498,
+            "drafted": 1481,
+            "accepted": 406,
+            "rounds": 104,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 26
+              }
+            ]
+          },
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 26.36,
+            "arm_tok_per_sec": 59.16,
+            "ratio": 2.2443,
+            "drafted": 1481,
+            "accepted": 406,
+            "rounds": 104,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 26
+              }
+            ]
+          },
+          {
+            "order": [
+              "arm",
+              "plain"
+            ],
+            "plain_tok_per_sec": 26.34,
+            "arm_tok_per_sec": 59.48,
+            "ratio": 2.2582,
+            "drafted": 1481,
+            "accepted": 406,
+            "rounds": 104,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 26
+              }
+            ]
+          },
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 26.35,
+            "arm_tok_per_sec": 59.4,
+            "ratio": 2.2543,
+            "drafted": 1481,
+            "accepted": 406,
+            "rounds": 104,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 26
+              }
+            ]
+          }
+        ],
+        "ratio": 2.2534,
+        "worst_pair": 2.2443,
+        "best_pair": 2.2582,
+        "noise": 0.02,
+        "median_plain_tok_per_sec": 26.36,
+        "median_arm_tok_per_sec": 59.4,
+        "acceptance_rate": 0.2741,
+        "accepted_per_round": 3.904,
+        "requests_differing_from_plain": 5,
+        "requests_compared": 10
+      },
+      "rag_extract/c4": {
+        "pairs": [
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 47.76,
+            "arm_tok_per_sec": 86.32,
+            "ratio": 1.8074,
+            "drafted": 2605,
+            "accepted": 840,
+            "rounds": 179,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 199
+              }
+            ]
+          },
+          {
+            "order": [
+              "arm",
+              "plain"
+            ],
+            "plain_tok_per_sec": 47.66,
+            "arm_tok_per_sec": 86.17,
+            "ratio": 1.808,
+            "drafted": 2605,
+            "accepted": 840,
+            "rounds": 179,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 199
+              }
+            ]
+          },
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 47.71,
+            "arm_tok_per_sec": 86.5,
+            "ratio": 1.813,
+            "drafted": 2605,
+            "accepted": 840,
+            "rounds": 179,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 199
+              }
+            ]
+          },
+          {
+            "order": [
+              "arm",
+              "plain"
+            ],
+            "plain_tok_per_sec": 47.67,
+            "arm_tok_per_sec": 86.61,
+            "ratio": 1.8169,
+            "drafted": 2605,
+            "accepted": 840,
+            "rounds": 179,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 199
+              }
+            ]
+          },
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 47.69,
+            "arm_tok_per_sec": 86.73,
+            "ratio": 1.8186,
+            "drafted": 2605,
+            "accepted": 840,
+            "rounds": 179,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 199
+              }
+            ]
+          }
+        ],
+        "ratio": 1.8138,
+        "worst_pair": 1.8074,
+        "best_pair": 1.8186,
+        "noise": 0.02,
+        "median_plain_tok_per_sec": 47.69,
+        "median_arm_tok_per_sec": 86.5,
+        "acceptance_rate": 0.3225,
+        "accepted_per_round": 4.693,
+        "requests_differing_from_plain": 5,
+        "requests_compared": 20
+      },
+      "creative_chat/c1": {
+        "pairs": [
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 14.59,
+            "arm_tok_per_sec": 21.14,
+            "ratio": 1.4489,
+            "drafted": 1772,
+            "accepted": 133,
+            "rounds": 122,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 36
+              }
+            ]
+          },
+          {
+            "order": [
+              "arm",
+              "plain"
+            ],
+            "plain_tok_per_sec": 14.58,
+            "arm_tok_per_sec": 21.22,
+            "ratio": 1.4554,
+            "drafted": 1772,
+            "accepted": 133,
+            "rounds": 122,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 36
+              }
+            ]
+          },
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 14.59,
+            "arm_tok_per_sec": 21.22,
+            "ratio": 1.4544,
+            "drafted": 1772,
+            "accepted": 133,
+            "rounds": 122,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 36
+              }
+            ]
+          },
+          {
+            "order": [
+              "arm",
+              "plain"
+            ],
+            "plain_tok_per_sec": 14.59,
+            "arm_tok_per_sec": 21.2,
+            "ratio": 1.4531,
+            "drafted": 1772,
+            "accepted": 133,
+            "rounds": 122,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 36
+              }
+            ]
+          },
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 14.59,
+            "arm_tok_per_sec": 21.22,
+            "ratio": 1.4544,
+            "drafted": 1772,
+            "accepted": 133,
+            "rounds": 122,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 36
+              }
+            ]
+          }
+        ],
+        "ratio": 1.4544,
+        "worst_pair": 1.4489,
+        "best_pair": 1.4554,
+        "noise": 0.02,
+        "median_plain_tok_per_sec": 14.59,
+        "median_arm_tok_per_sec": 21.22,
+        "acceptance_rate": 0.0751,
+        "accepted_per_round": 1.09,
+        "requests_differing_from_plain": 5,
+        "requests_compared": 5
+      },
+      "creative_chat/c2": {
+        "pairs": [
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 26.67,
+            "arm_tok_per_sec": 31.73,
+            "ratio": 1.1897,
+            "drafted": 3457,
+            "accepted": 271,
+            "rounds": 238,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 36
+              },
+              {
+                "request": 1,
+                "first_difference": 36
+              }
+            ]
+          },
+          {
+            "order": [
+              "arm",
+              "plain"
+            ],
+            "plain_tok_per_sec": 26.67,
+            "arm_tok_per_sec": 31.82,
+            "ratio": 1.1931,
+            "drafted": 3457,
+            "accepted": 271,
+            "rounds": 238,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 36
+              },
+              {
+                "request": 1,
+                "first_difference": 36
+              }
+            ]
+          },
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 26.66,
+            "arm_tok_per_sec": 31.78,
+            "ratio": 1.192,
+            "drafted": 3457,
+            "accepted": 271,
+            "rounds": 238,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 36
+              },
+              {
+                "request": 1,
+                "first_difference": 36
+              }
+            ]
+          },
+          {
+            "order": [
+              "arm",
+              "plain"
+            ],
+            "plain_tok_per_sec": 26.67,
+            "arm_tok_per_sec": 31.74,
+            "ratio": 1.1901,
+            "drafted": 3457,
+            "accepted": 271,
+            "rounds": 238,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 36
+              },
+              {
+                "request": 1,
+                "first_difference": 36
+              }
+            ]
+          },
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 26.67,
+            "arm_tok_per_sec": 31.73,
+            "ratio": 1.1897,
+            "drafted": 3457,
+            "accepted": 271,
+            "rounds": 238,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 36
+              },
+              {
+                "request": 1,
+                "first_difference": 36
+              }
+            ]
+          }
+        ],
+        "ratio": 1.1901,
+        "worst_pair": 1.1897,
+        "best_pair": 1.1931,
+        "noise": 0.02,
+        "median_plain_tok_per_sec": 26.67,
+        "median_arm_tok_per_sec": 31.74,
+        "acceptance_rate": 0.0784,
+        "accepted_per_round": 1.139,
+        "requests_differing_from_plain": 10,
+        "requests_compared": 10
+      },
+      "creative_chat/c4": {
+        "pairs": [
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 48.8,
+            "arm_tok_per_sec": 43.1,
+            "ratio": 0.8832,
+            "drafted": 7183,
+            "accepted": 527,
+            "rounds": 491,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 36
+              },
+              {
+                "request": 1,
+                "first_difference": 114
+              },
+              {
+                "request": 2,
+                "first_difference": 53
+              },
+              {
+                "request": 3,
+                "first_difference": 43
+              }
+            ]
+          },
+          {
+            "order": [
+              "arm",
+              "plain"
+            ],
+            "plain_tok_per_sec": 48.84,
+            "arm_tok_per_sec": 43.16,
+            "ratio": 0.8837,
+            "drafted": 7183,
+            "accepted": 527,
+            "rounds": 491,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 36
+              },
+              {
+                "request": 1,
+                "first_difference": 114
+              },
+              {
+                "request": 2,
+                "first_difference": 53
+              },
+              {
+                "request": 3,
+                "first_difference": 43
+              }
+            ]
+          },
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 48.75,
+            "arm_tok_per_sec": 43.06,
+            "ratio": 0.8833,
+            "drafted": 7183,
+            "accepted": 527,
+            "rounds": 491,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 36
+              },
+              {
+                "request": 1,
+                "first_difference": 114
+              },
+              {
+                "request": 2,
+                "first_difference": 53
+              },
+              {
+                "request": 3,
+                "first_difference": 43
+              }
+            ]
+          },
+          {
+            "order": [
+              "arm",
+              "plain"
+            ],
+            "plain_tok_per_sec": 48.79,
+            "arm_tok_per_sec": 43.08,
+            "ratio": 0.883,
+            "drafted": 7183,
+            "accepted": 527,
+            "rounds": 491,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 36
+              },
+              {
+                "request": 1,
+                "first_difference": 114
+              },
+              {
+                "request": 2,
+                "first_difference": 53
+              },
+              {
+                "request": 3,
+                "first_difference": 43
+              }
+            ]
+          },
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 48.77,
+            "arm_tok_per_sec": 43.06,
+            "ratio": 0.8829,
+            "drafted": 7183,
+            "accepted": 527,
+            "rounds": 491,
+            "requests_differing_from_plain": [
+              {
+                "request": 0,
+                "first_difference": 36
+              },
+              {
+                "request": 1,
+                "first_difference": 114
+              },
+              {
+                "request": 2,
+                "first_difference": 53
+              },
+              {
+                "request": 3,
+                "first_difference": 43
+              }
+            ]
+          }
+        ],
+        "ratio": 0.883,
+        "worst_pair": 0.8829,
+        "best_pair": 0.8837,
+        "noise": 0.02,
+        "median_plain_tok_per_sec": 48.79,
+        "median_arm_tok_per_sec": 43.08,
+        "acceptance_rate": 0.0734,
+        "accepted_per_round": 1.073,
+        "requests_differing_from_plain": 20,
+        "requests_compared": 20
+      },
+      "json_tools/c1": {
+        "pairs": [
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 14.57,
+            "arm_tok_per_sec": 22.73,
+            "ratio": 1.5601,
+            "drafted": 1620,
+            "accepted": 142,
+            "rounds": 113,
+            "requests_differing_from_plain": []
+          },
+          {
+            "order": [
+              "arm",
+              "plain"
+            ],
+            "plain_tok_per_sec": 14.55,
+            "arm_tok_per_sec": 22.69,
+            "ratio": 1.5595,
+            "drafted": 1620,
+            "accepted": 142,
+            "rounds": 113,
+            "requests_differing_from_plain": []
+          },
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 14.54,
+            "arm_tok_per_sec": 22.7,
+            "ratio": 1.5612,
+            "drafted": 1620,
+            "accepted": 142,
+            "rounds": 113,
+            "requests_differing_from_plain": []
+          },
+          {
+            "order": [
+              "arm",
+              "plain"
+            ],
+            "plain_tok_per_sec": 14.56,
+            "arm_tok_per_sec": 22.73,
+            "ratio": 1.5611,
+            "drafted": 1620,
+            "accepted": 142,
+            "rounds": 113,
+            "requests_differing_from_plain": []
+          },
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 14.57,
+            "arm_tok_per_sec": 22.71,
+            "ratio": 1.5587,
+            "drafted": 1620,
+            "accepted": 142,
+            "rounds": 113,
+            "requests_differing_from_plain": []
+          }
+        ],
+        "ratio": 1.5598,
+        "worst_pair": 1.5587,
+        "best_pair": 1.5612,
+        "noise": 0.02,
+        "median_plain_tok_per_sec": 14.56,
+        "median_arm_tok_per_sec": 22.71,
+        "acceptance_rate": 0.0877,
+        "accepted_per_round": 1.257,
+        "requests_differing_from_plain": 0,
+        "requests_compared": 5
+      },
+      "json_tools/c2": {
+        "pairs": [
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 26.55,
+            "arm_tok_per_sec": 33.33,
+            "ratio": 1.2554,
+            "drafted": 3255,
+            "accepted": 283,
+            "rounds": 227,
+            "requests_differing_from_plain": []
+          },
+          {
+            "order": [
+              "arm",
+              "plain"
+            ],
+            "plain_tok_per_sec": 26.54,
+            "arm_tok_per_sec": 33.34,
+            "ratio": 1.2562,
+            "drafted": 3255,
+            "accepted": 283,
+            "rounds": 227,
+            "requests_differing_from_plain": []
+          },
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 26.54,
+            "arm_tok_per_sec": 33.3,
+            "ratio": 1.2547,
+            "drafted": 3255,
+            "accepted": 283,
+            "rounds": 227,
+            "requests_differing_from_plain": []
+          },
+          {
+            "order": [
+              "arm",
+              "plain"
+            ],
+            "plain_tok_per_sec": 26.54,
+            "arm_tok_per_sec": 33.37,
+            "ratio": 1.2573,
+            "drafted": 3255,
+            "accepted": 283,
+            "rounds": 227,
+            "requests_differing_from_plain": []
+          },
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 26.53,
+            "arm_tok_per_sec": 33.38,
+            "ratio": 1.2582,
+            "drafted": 3255,
+            "accepted": 283,
+            "rounds": 227,
+            "requests_differing_from_plain": []
+          }
+        ],
+        "ratio": 1.2562,
+        "worst_pair": 1.2547,
+        "best_pair": 1.2582,
+        "noise": 0.02,
+        "median_plain_tok_per_sec": 26.54,
+        "median_arm_tok_per_sec": 33.34,
+        "acceptance_rate": 0.0869,
+        "accepted_per_round": 1.247,
+        "requests_differing_from_plain": 0,
+        "requests_compared": 10
+      },
+      "json_tools/c4": {
+        "pairs": [
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 48.44,
+            "arm_tok_per_sec": 46.01,
+            "ratio": 0.9498,
+            "drafted": 6525,
+            "accepted": 565,
+            "rounds": 455,
+            "requests_differing_from_plain": []
+          },
+          {
+            "order": [
+              "arm",
+              "plain"
+            ],
+            "plain_tok_per_sec": 48.38,
+            "arm_tok_per_sec": 45.99,
+            "ratio": 0.9506,
+            "drafted": 6525,
+            "accepted": 565,
+            "rounds": 455,
+            "requests_differing_from_plain": []
+          },
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 48.39,
+            "arm_tok_per_sec": 45.93,
+            "ratio": 0.9492,
+            "drafted": 6525,
+            "accepted": 565,
+            "rounds": 455,
+            "requests_differing_from_plain": []
+          },
+          {
+            "order": [
+              "arm",
+              "plain"
+            ],
+            "plain_tok_per_sec": 48.35,
+            "arm_tok_per_sec": 45.96,
+            "ratio": 0.9506,
+            "drafted": 6525,
+            "accepted": 565,
+            "rounds": 455,
+            "requests_differing_from_plain": []
+          },
+          {
+            "order": [
+              "plain",
+              "arm"
+            ],
+            "plain_tok_per_sec": 48.37,
+            "arm_tok_per_sec": 46.02,
+            "ratio": 0.9514,
+            "drafted": 6525,
+            "accepted": 565,
+            "rounds": 455,
+            "requests_differing_from_plain": []
+          }
+        ],
+        "ratio": 0.9506,
+        "worst_pair": 0.9492,
+        "best_pair": 0.9514,
+        "noise": 0.02,
+        "median_plain_tok_per_sec": 48.38,
+        "median_arm_tok_per_sec": 45.99,
+        "acceptance_rate": 0.0866,
+        "accepted_per_round": 1.242,
+        "requests_differing_from_plain": 0,
+        "requests_compared": 20
+      }
+    }
+  }
+}
