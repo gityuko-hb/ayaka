@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from ayaka.kvcache.manager import KVCacheManager, KVCacheStats
     from ayaka.kvcache.prefix.base import PrefixCache, PrefixMatch
     from ayaka.kvcache.prefix.hash_cache import HashPrefixCache
+    from ayaka.kvcache.pressure import PressureLevel, PressureThresholds, evaluate_pressure
     from ayaka.kvcache.state_slots import (
         PADDING_STATE_SLOT,
         StateCheckpointStore,
@@ -49,11 +50,14 @@ __all__ = [
     "LatentKVSpec",
     "PrefixCache",
     "PrefixMatch",
+    "PressureLevel",
+    "PressureThresholds",
     "RecurrentStateGroup",
     "RecurrentStatePool",
     "RecurrentStateSpec",
     "StateCheckpointStore",
     "StateSlotPool",
+    "evaluate_pressure",
 ]
 
 _EXPORTS = {
@@ -61,6 +65,7 @@ _EXPORTS = {
     "manager": ("KVCacheManager", "KVCacheStats"),
     "prefix.base": ("PrefixCache", "PrefixMatch"),
     "prefix.hash_cache": ("HashPrefixCache",),
+    "pressure": ("PressureLevel", "PressureThresholds", "evaluate_pressure"),
     "state_slots": ("PADDING_STATE_SLOT", "StateCheckpointStore", "StateSlotPool"),
     "storage.pool": ("KVPool", "LatentKVPool", "RecurrentStatePool"),
     "storage.spec": (

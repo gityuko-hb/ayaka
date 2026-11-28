@@ -457,6 +457,7 @@ def encode_chat_event(event: OutputEvent) -> dict[str, object]:
             "kind": "finish",
             "reason": str(event.reason),
             "tool_calls": event.tool_calls,
+            "limit": event.limit,
         }
     if isinstance(event, ErrorEvent):
         return {"kind": "error", "code": event.code, "message": event.message}
@@ -488,9 +489,11 @@ def decode_chat_event(data: dict[str, object]) -> OutputEvent | None:
             cached_tokens=as_int(data.get("cached_tokens"), 0),
         )
     if kind == "finish":
+        limit_raw = data.get("limit")
         return FinishEvent(
             reason=FinishReason(str(data["reason"])),
             tool_calls=bool(data.get("tool_calls", False)),
+            limit="memory" if limit_raw == "memory" else None,
         )
     if kind == "error":
         return ErrorEvent(code=str(data["code"]), message=str(data["message"]))

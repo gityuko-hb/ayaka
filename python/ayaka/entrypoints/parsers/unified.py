@@ -214,10 +214,18 @@ class CombinedParser:
         reason = completion.finish_reason if completion is not None else None
         if reason is FinishReason.STOP or reason is FinishReason.LENGTH:
             stop = completion.stop_reason if completion is not None else None
+            limit = (
+                "memory"
+                if reason is FinishReason.LENGTH
+                and output.error is not None
+                and output.error.code in ("capacity_exceeded", "out_of_memory")
+                else None
+            )
             return FinishEvent(
                 reason=reason,
                 stop_sequence=stop if isinstance(stop, str) else None,
                 tool_calls=self._calls is not None and self._calls.num_calls > 0,
+                limit=limit,
             )
         error = output.error
         if error is not None:
