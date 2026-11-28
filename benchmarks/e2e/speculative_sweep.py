@@ -210,8 +210,10 @@ def _engine(args: argparse.Namespace, snapshot: Path, speculative: SpeculativeCo
     )
 
 
-def _run(llm: LLM, prompts: list[tuple[int, ...]], max_tokens: int) -> dict[str, Any]:
-    params = SamplingParams(temperature=0.0, max_tokens=max_tokens, ignore_eos=True)
+def _run(
+    llm: LLM, prompts: list[tuple[int, ...]], max_tokens: int, *, stop_at_eos: bool = False
+) -> dict[str, Any]:
+    params = SamplingParams(temperature=0.0, max_tokens=max_tokens, ignore_eos=not stop_at_eos)
     controller = llm.engine.runner.controller
     if not isinstance(controller, (CostAwareController, FixedController)):
         controller = None
@@ -228,6 +230,7 @@ def _run(llm: LLM, prompts: list[tuple[int, ...]], max_tokens: int) -> dict[str,
     run: dict[str, Any] = {
         "seconds": round(seconds, 4),
         "tokens": sum(len(ids) for ids in tokens),
+        "lengths": [len(ids) for ids in tokens],
         "tok_per_sec": round(sum(len(ids) for ids in tokens) / seconds, 2),
         "ids": tokens,
     }
@@ -257,6 +260,12 @@ def main() -> None:
     parser.add_argument("--kv-reserve", type=int, default=8192)
     parser.add_argument("--context-tokens", type=int, default=0)
     parser.add_argument("--no-prefix-cache", dest="prefix_cache", action="store_false")
+    parser.add_argument(
+        "--stop-at-eos",
+        action="store_true",
+        help="end each answer at the model's end of turn instead of generating --max-tokens "
+        "past it, so only the answer's own tokens are timed",
+    )
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
     args.concurrency = [int(c) for c in args.concurrency.split(",")]
@@ -276,6 +285,7 @@ def main() -> None:
             "order": "pair p: fresh engines, plain first when p is even, the arm first when odd",
             "context_tokens": args.context_tokens,
             "prefix_cache": args.prefix_cache,
+            "stop_at_eos": args.stop_at_eos,
             "max_tokens": args.max_tokens,
             "greedy": True,
             "dtype": "bf16",
@@ -303,7 +313,7 @@ def main() -> None:
                     for prompt_class, concurrency in cells:
                         batch = prompts[prompt_class][:concurrency]
                         runs[which].setdefault((prompt_class, concurrency), []).append(
-                            _run(llm, batch, args.max_tokens)
+                            _run(llm, batch, args.max_tokens, stop_at_eos=args.stop_at_eos)
                         )
                 torch.cuda.empty_cache()
         report["results"][arm_name] = {
@@ -333,6 +343,8 @@ def _cell(
             {
                 "order": order,
                 "plain_tok_per_sec": base["tok_per_sec"],
+                "plain_lengths": base.get("lengths", []),
+                "arm_lengths": run.get("lengths", []),
                 "arm_tok_per_sec": run["tok_per_sec"],
                 "ratio": round(run["tok_per_sec"] / base["tok_per_sec"], 4),
                 "drafted": run.get("total_drafts", 0),
@@ -363,6 +375,12 @@ def _cell(
             len(p["requests_differing_from_plain"]) for p in pairs
         ),
         "requests_compared": concurrency * len(pairs),
+        # Tokens per answer of plain decoding: --max-tokens unless --stop-at-eos ends it sooner.
+        "median_plain_answer_tokens": statistics.median(
+            length for p in pairs for length in p["plain_lengths"]
+        )
+        if all(p["plain_lengths"] for p in pairs)
+        else None,
     }
     print(
         f"{arm_name} {prompt_class} c={concurrency}: {cell['ratio']}x (worst pair "
