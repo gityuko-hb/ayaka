@@ -1391,3 +1391,131 @@ Five alternating pairs per arm on fresh engines; concurrency 2, 4 and 8 with a m
 the controller sweep over k; the verify-window graph gate on a real model; the three unexplained
 differing rows above; a reserve in the memory plan for the widest verify window; an agent session
 class.
+
+## Lookup on NVIDIA L4 24 GB: five alternating pairs, exactness in float32, rebased on Serving Core v2 (2026-11-28) (#127)
+
+### Setup
+
+Native Linux (kernel `6.6.159+`), **NVIDIA L4** (`sm_89`, 23,659,151,360 bytes), driver `580.82.07`,
+CUDA `13.0`, Python `3.13.16`, `torch 2.14.1+cu130`, `flashinfer-python 0.7.4`,
+`transformers 5.22.2`, Intel Xeon @ 2.20 GHz (12 vCPUs). The code is this branch rebased onto `main`
+at `86cfd2c` (Serving Core v2), commit `b3ea438` (the later commits of the branch change benchmark scripts only). Raw files: `benchmarks/results/2026-11-28-nvidia-l4/speculative/`.
+
+The protocol is the one this issue fixed before any run: `benchmarks/e2e/speculative_sweep.py`,
+**5 alternating pairs** of fresh engines (plain first in even pairs, lookup first in odd ones), every
+run kept. Qwen/Qwen3-8B in bf16, `--backends flashinfer,torch`, CUDA graphs, 1,024 KV blocks of 16
+tokens. Every prompt follows about 1,000 tokens of repository code (the shape of a coding agent's
+request); the **prefix cache is off** in both engines, so every prompt is computed. Four prompt classes
+(`code_edit`, `rag_extract`, `creative_chat`, `json_tools`; about 1,100 to 1,340 prompt tokens), at
+concurrency 1, 2 and 4, each request with its own first line. Lookup: cost controller, `max_draft_tokens`
+8. Ratio = median tok/s of lookup over the median of plain; the bracket is the worst and best pair;
+`noise` = max(0.02, 2 × (max − min) / median of the plain runs).
+
+### Speed, 256 tokens with `ignore_eos` (`sweep_qwen3-8b_lookup.json`)
+
+| Class | c=1 | c=2 | c=4 | Accepted per draft |
+| --- | ---: | ---: | ---: | ---: |
+| code_edit | 4.027× (3.969–4.050; 14.5 → 58.5 tok/s) | 3.705× (3.682–3.725) | 2.865× (2.812–2.875) | 0.89–0.90 |
+| rag_extract | 1.996× (1.990–2.037; 14.5 → 28.9) | 1.968× (1.947–1.973) | 1.803× (1.740–1.807) | 0.63–0.66 |
+| creative_chat | 1.002× (1.000–1.010; 14.6 → 14.6) | 1.003× (1.002–1.005) | 1.001× (1.001–1.003) | 0.04–0.07 |
+| json_tools | 2.054× (2.038–2.057; 14.6 → 29.9) | 2.005× (2.001–2.013) | 1.851× (1.840–1.856) | 0.60–0.72 |
+
+The noise band is ±0.020 to ±0.021 in every cell (plain varied by less than 1% across its pairs).
+
+### Speed, 512 tokens (`sweep_qwen3-8b_lookup_512_tokens.json`)
+
+A second run of the same protocol was meant to end every answer at its end of turn
+(`--stop-at-eos`, at most 512 tokens), to see how much of the gain above comes from the tokens a
+model writes after its answer, which `ignore_eos` times too. **It did not do that**: every answer
+ran to 512 tokens. The sweep's engines skip the tokenizer (token ids in and out), so the engine knew
+no end-of-turn id, and the flag only dropped `ignore_eos`. The file records `stop_at_eos: true`; read
+it as a 512-token run with `ignore_eos` (commit `305f9a1`):
+
+| Class | c=1 | c=2 | c=4 | Accepted per draft |
+| --- | ---: | ---: | ---: | ---: |
+| code_edit | 4.974× (4.960–5.062; 14.7 → 73.3 tok/s) | 4.602× | 3.567× | 0.93–0.94 |
+| rag_extract | 3.134× (3.080–3.156; 14.7 → 46.1) | 2.514× | 2.316× | 0.78–0.81 |
+| creative_chat | 1.036× (1.036–1.038; 14.8 → 15.3) | 1.026× | 1.030× | 0.14–0.53 |
+| json_tools | 2.648× (2.646–2.654; 14.8 → 39.1) | 2.622× | 2.447× | 0.78–0.86 |
+
+The longer the run, the larger the ratio on every class but prose, which is what text after the
+answer that is easy to draft would do. **How much of the 256-token gain is the answers' own is
+therefore not measured.** The fix passes the checkpoint's end-of-turn ids (151645 and 151643 for
+Qwen3-8B) as stop tokens (`813b14a`). **One pair** with it at one request
+(`sweep_qwen3-8b_lookup_stop_at_eos_1pair.json`; its commit reads `305f9a1-dirty`, the tree of
+`813b14a`), each answer ending at its end of turn:
+
+| Class | Answer tokens, plain / lookup | Ratio (one pair) | 256 tokens, `ignore_eos` (five pairs) |
+| --- | ---: | ---: | ---: |
+| code_edit | 146 / 146 | 3.918× | 4.027× |
+| rag_extract | 198 / 198 | 1.713× | 1.996× |
+| creative_chat | 331 / 491 | 1.010× | 1.002× |
+| json_tools | 104 / 104 | 1.330× | 2.054× |
+
+One pair is not the protocol, so these are no gate numbers, but they point the same way: on
+`code_edit` the gain is the answer's own, while part of the `ignore_eos` gain on `rag_extract` and
+most of it on `json_tools` came from text after the answer. (The two `creative_chat` answers differ
+in length because their greedy ids part at a near tie and the stories end at different places.)
+The five-pair run with the fix was **not run**.
+
+### Exactness (`divergence_probe_*.json`, `tests/speculative/test_exact_output_float32.py`)
+
+- **Float32: zero differing ids.** `spec_divergence_probe.py` with `PROBE_FP32=1` on Qwen3-1.7B
+  (torch kernels): plain decoding repeated, eager, with logprobs and four requests in one batch, and
+  lookup at k = 4 and 8 and with the cost controller in a batch of four, 256 greedy tokens on four
+  prompts each: **0 of 32** pairs differ from plain decoding of one request. The GPU test
+  `test_speculation_emits_the_ids_of_plain_decoding_in_float32` on Qwen3-1.7B (window sizes 1 to 15,
+  the cost controller, a ragged batch of four prompt classes): **passed, greedy and seeded at
+  temperature 0.8** (1,886 s and 1,885 s).
+- **bf16: near ties move, in plain decoding too.** The same probe in bf16 on Qwen3-8B (flashinfer),
+  with the float32 reference on the CPU: plain decoding one request at a time on other code paths
+  (repeated, eager, with logprobs) never differs (0 of 16); plain decoding of **four requests in one
+  batch differs on 3 of 4 prompts**, at float32 margins of 0.008 to 0.456 nats; lookup differs on 8
+  of 12, at 0.045 to 0.272 nats. At every first difference the two tokens are exactly the float32
+  top two (the top-two margin equals the difference between them), and the float32 argmax is
+  sometimes the reference's token and sometimes the arm's. That is the kernels' reduction order
+  meeting a near tie, which changing the batch alone also produces; an error in the acceptance rule
+  would pick tokens outside the top two. The "differing" counts of the speed tables are this case.
+- **The three differing rows the run of 2026-11-24 left unexplained** were not re-run as they were
+  (that script is not the probe), but all 8 lookup differences of this probe are of the near-tie kind.
+
+### Graphs and the rest of the GPU tests
+
+`AYAKA_REQUIRE_GPU=1 uv run pytest -m gpu tests/speculative tests/execution` (`305f9a1`): **22
+passed**, among them `test_verify_graph_replay_matches_eager_and_one_sync` and
+`test_launch_verify_has_no_implicit_synchronization` for torch fp32 and fp16 and flashinfer fp16.
+
+### Memory (`memory_plan_qwen3-8b.json`)
+
+Measured with `benchmarks/e2e/spec_memory_plan_check.py` on #133's code at the same base (`b46822b`,
+whose lookup path is this branch's), `kv_reserve_tokens` 2,048 and 8 requests at once:
+
+| Arm | Plan (KV tokens) | Engine built | Graph bytes | Reserve for the widest sampling step |
+| --- | ---: | ---: | ---: | ---: |
+| plain | 31,920 | 32,048 | 150,994,944 | 77,353,472 |
+| lookup | 27,920 (0.875) | 27,904 (0.871) | 763,363,328 | 683,872,768 |
+
+Lookup has no weights, but the verify-window graphs and the scratch of sampling the widest step (8
+requests of 9 rows) take about 612 MB that the KV cache would otherwise hold: **12.9% of the context
+capacity** at eight requests on this card, planned and built alike.
+
+### Grammar requests
+
+Requests with structured output now speculate (the grammar masks every row of the verify window after
+the drafts before it, proposals are cut where the grammar refuses a token, and only accepted tokens
+advance it); the unit tests cover it on CPU. No GPU number here measures grammar requests.
+
+### Decisions
+
+- **Lookup passes the speed part of the default-on rule written in this issue**, at one request and
+  at four, and the roadmap's lookup gate (at least 1.15× on `code_edit` at one request, at least 0.98×
+  at four or more), on both the 256-token and the 512-token runs. Exactness passes in float32 (the
+  probe and the GPU test), the verify-window graph tests pass, and the controller keeps prose at
+  1.00×. **It stays off by default in this pull request**: the default change belongs to a pull request
+  of its own (CONTRIBUTING.md), and before it the five-pair run that ends answers at their end of turn
+  should settle how much of the gain is the answers' own (one pair says: on `code_edit` nearly all of
+  it, on `json_tools` about a third).
+- **Cap on k**: 8, unchanged. **Controller**: the cost controller; the sweep over fixed k this issue
+  asks for (1, 2, 3, 4, 6, 8) was **not run**. **Token recycling**: not run here, no verdict.
+- **Not run**: concurrency 8 (this run measured 1, 2 and 4); the agent-session class; FP8 Qwen3-8B
+  with a drafter; the GPU of the RTX 3050; the host memory manager (#141, #142 are not on `main`).
