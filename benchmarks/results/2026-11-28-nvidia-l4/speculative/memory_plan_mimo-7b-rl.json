@@ -1,0 +1,145 @@
+{
+  "machine": {
+    "date": "2026-11-28T19:12:40+00:00",
+    "gpu": "NVIDIA L4",
+    "capability": [
+      8,
+      9
+    ],
+    "vram_bytes": 23659151360,
+    "driver": "580.82.07",
+    "os": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "cpu": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+    "cpu_count": 12,
+    "wsl2": false,
+    "python": "3.13.16",
+    "torch": "2.14.1+cu130",
+    "torch_cuda": "13.0",
+    "flashinfer": "0.7.4",
+    "ayaka": "0.1.0",
+    "commit": "ff21f649f598722b9b8486c7985a8f1bae43bdaf"
+  },
+  "model": "XiaomiMiMo/MiMo-7B-RL",
+  "kv_reserve_tokens": 2048,
+  "max_running": 8,
+  "arms": {
+    "plain": "off",
+    "mtp": "mtp"
+  },
+  "results": {
+    "plain": {
+      "plan_cold": {
+        "kv_blocks": 2477,
+        "kv_tokens": 39632,
+        "max_running": 8,
+        "max_context_tokens": 32768,
+        "displaced_kv_blocks": 0,
+        "loaded_drafts": [],
+        "skipped_drafts": [],
+        "profiled": false,
+        "kv_tokens_vs_plain": 0,
+        "kv_ratio_vs_plain": 1.0
+      },
+      "engine": {
+        "kv_blocks": 2484,
+        "kv_tokens": 39744,
+        "max_context_tokens": 32768,
+        "planned_kv_blocks": [
+          2485
+        ],
+        "draft_bytes": 0,
+        "proposer": null,
+        "ledger": {
+          "weights": 15245238272,
+          "kv": 5862850560,
+          "state": 0,
+          "vision": 0,
+          "expert_cache": 0,
+          "workspace": 546362368,
+          "graph": 150994944,
+          "draft": 0,
+          "runtime": 48234496,
+          "reserve": 77868544
+        },
+        "reconciliation": {
+          "matches": true,
+          "difference_bytes": -341095424,
+          "tolerance_bytes": 1079522688
+        },
+        "kv_tokens_vs_plain": 0,
+        "kv_ratio_vs_plain": 1.0
+      },
+      "plan_warm": {
+        "kv_blocks": 2236,
+        "kv_tokens": 35776,
+        "max_running": 8,
+        "max_context_tokens": 32768,
+        "displaced_kv_blocks": 0,
+        "loaded_drafts": [],
+        "skipped_drafts": [],
+        "profiled": true,
+        "kv_tokens_vs_plain": 0,
+        "kv_ratio_vs_plain": 1.0
+      }
+    },
+    "mtp": {
+      "plan_cold": {
+        "kv_blocks": 2022,
+        "kv_tokens": 32352,
+        "max_running": 8,
+        "max_context_tokens": 32336,
+        "displaced_kv_blocks": 235,
+        "loaded_drafts": [
+          "mtp"
+        ],
+        "skipped_drafts": [],
+        "profiled": false,
+        "kv_tokens_vs_plain": -7280,
+        "kv_ratio_vs_plain": 0.8163
+      },
+      "engine": {
+        "kv_blocks": 2021,
+        "kv_tokens": 32336,
+        "max_context_tokens": 32336,
+        "planned_kv_blocks": [
+          2022
+        ],
+        "draft_bytes": 421580800,
+        "proposer": "MTPProposer",
+        "ledger": {
+          "weights": 15245238272,
+          "kv": 4903010304,
+          "state": 0,
+          "vision": 0,
+          "expert_cache": 0,
+          "workspace": 546362368,
+          "graph": 830472192,
+          "draft": 421580800,
+          "runtime": 0,
+          "reserve": 152503808
+        },
+        "reconciliation": {
+          "matches": true,
+          "difference_bytes": -545227776,
+          "tolerance_bytes": 1077696998
+        },
+        "kv_tokens_vs_plain": -7408,
+        "kv_ratio_vs_plain": 0.8136
+      },
+      "plan_warm": {
+        "kv_blocks": 1801,
+        "kv_tokens": 28816,
+        "max_running": 8,
+        "max_context_tokens": 28800,
+        "displaced_kv_blocks": 228,
+        "loaded_drafts": [
+          "mtp"
+        ],
+        "skipped_drafts": [],
+        "profiled": true,
+        "kv_tokens_vs_plain": -6960,
+        "kv_ratio_vs_plain": 0.8055
+      }
+    }
+  }
+}

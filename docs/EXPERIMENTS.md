@@ -1691,7 +1691,7 @@ float32 test (about 31 minutes per mode) was not run again; it passed on 2026-11
 
 ## Speculative decoding with MiMo's multi-token-prediction layer, on NVIDIA L4 24 GB (2026-11-24) (#128)
 
-Same machine, settings and caveats as the section above: one run per variant, so no `noise` band. Raw results: `mtp_bench.json`, `kv_plan.json`, `exactness_diagnostic.jsonl`.
+Same machine, settings and caveats as the foundation's section of 2026-11-24 above: one run per variant, so no `noise` band. Raw results: `mtp_bench.json`, `kv_plan.json`, `exactness_diagnostic.jsonl`.
 
 ### Result
 
@@ -1755,3 +1755,97 @@ The ablations #128 names (hidden state before and after the final norm, position
 `i + 1`) to find why acceptance is 0.64 to 0.74 against the card's 0.90; the MiMo `math`
 divergence; five alternating pairs; concurrency 2, 4 and 8; the draft head's share of a round; the
 plan's memory figure, which understates the running engine's loss.
+
+## MiMo-7B-RL's prediction layer against plain decoding and lookup: five alternating pairs on NVIDIA L4 24 GB (2026-11-28) (#128)
+
+### Setup
+
+Native Linux (kernel `6.6.159+`), **NVIDIA L4** (`sm_89`, 23,659,151,360 bytes), driver `580.82.07`,
+CUDA `13.0`, Python `3.13.16`, `torch 2.14.1+cu130`, `flashinfer-python 0.7.4`, Intel Xeon @ 2.20 GHz
+(12 vCPUs). The code is this branch rebased onto `main` at `86cfd2c` (commit `ff21f64`). Raw files:
+`benchmarks/results/2026-11-28-nvidia-l4/speculative/`.
+
+`benchmarks/e2e/speculative_sweep.py`, the protocol of #127 for both arms against plain decoding:
+**5 alternating pairs** of fresh engines (plain first in even pairs, the arm first in odd ones),
+`XiaomiMiMo/MiMo-7B-RL` in bf16 with `--backends flashinfer,torch` and CUDA graphs, about 1,000 tokens
+of repository code before every prompt, **prefix cache off** in both engines, 256 greedy tokens with
+`ignore_eos`, 1,024 KV blocks of 16 tokens. Four prompt classes (`code_edit`, `rag_extract`,
+`creative_chat`, `json_tools`) at concurrency 1, 2 and 4. Arms: `mtp` (depth 1, fixed k=1) and
+`lookup` (cost controller, `max_draft_tokens` 8). Ratio = median tok/s of the arm over the median
+of plain; the bracket is the worst and best pair; `noise` = max(0.02, 2 × spread of plain / median).
+
+### Speed (`sweep_mimo-7b-rl_mtp_lookup.json`)
+
+Multi-token prediction:
+
+| Class | c=1 | c=2 | c=4 | Accepted per draft |
+| --- | ---: | ---: | ---: | ---: |
+| code_edit | 1.365× (1.364–1.370; 15.8 → 21.6 tok/s) | 1.375× (1.308–1.384) | 1.327× (1.302–1.335) | 0.64–0.67 |
+| rag_extract | 1.423× (1.406–1.428; 15.8 → 22.4) | 1.425× (1.423–1.427) | 1.375× (1.374–1.381) | 0.71–0.73 |
+| creative_chat | 1.304× (1.298–1.310; 15.8 → 20.7) | 1.286× (1.284–1.291) | 1.205× (1.204–1.209) | 0.51–0.55 |
+| json_tools | 1.379× (1.376–1.384; 15.8 → 21.8) | 1.380× (1.374–1.383) | 1.304× (1.304–1.308) | 0.64–0.66 |
+
+Lookup on the same model and prompts:
+
+| Class | c=1 | c=2 | c=4 | Accepted per draft |
+| --- | ---: | ---: | ---: | ---: |
+| code_edit | 1.154× (1.154–1.155) | 1.127× (1.123–1.133) | 1.093× (1.059–1.113) | 0.25–0.29 |
+| rag_extract | 1.607× (1.595–1.619) | 1.331× (1.328–1.333) | 1.292× (1.287–1.295) | 0.41–0.53 |
+| creative_chat | 1.048× (1.048–1.050) | 1.039× (1.038–1.040) | 1.040× (1.038–1.042) | 0.21–0.25 |
+| json_tools | 1.176× (1.174–1.181) | 1.173× (1.164–1.179) | 1.133× (1.128–1.135) | 0.31–0.34 |
+
+The noise band is ±0.020 in every cell (plain varied by less than 1% across its pairs).
+
+- **MTP pays on every class, prose included, at every concurrency.** Its worst cell is
+  `creative_chat` at four requests, 1.205×; at one request it is 1.30× to 1.42×. With the speed
+  rule of #127 (no class below `1 − noise`, one class at 1.10 or more with its worst pair above
+  1.0, none below `1 − noise` at the highest concurrency measured) it passes.
+- **MTP beats lookup on this model on three classes of four**; lookup is ahead only on
+  `rag_extract` at one request (1.61× against 1.42×), where the answer quotes the document.
+- **Lookup gains far less on MiMo-7B-RL than on Qwen3-8B with the same prompts and protocol**
+  (`code_edit` 1.15× here, 4.03× on Qwen3-8B, see #127's section): its drafts are accepted 0.25 to
+  0.29 of the time against 0.89. I have not looked at why; MiMo's answers may copy less of the prompt.
+- **Acceptance is still below what #128 asks for.** 0.51 to 0.55 on `creative_chat` is below the
+  0.70 that #128 treats as an implementation defect, and 0.64 to 0.73 elsewhere is below 0.85. The
+  model card's figure of about 0.90 is not reproduced. The one ablation run so far (the final norm's
+  output against the residual stream before it, recorded by `ff21f64` on the A100) found more drafts
+  accepted reading the final norm's output, which is what the code reads; the position ablation
+  (`i` against `i + 1`) was not run.
+- **Exactness in bf16.** Some greedy ids differ from plain decoding of the same pair (all 20
+  requests at four requests on three classes). The float32 probes of #127 show that plain decoding
+  itself moves near ties when the step's shape changes and that lookup matches plain exactly in
+  float32, but **no float32 run of MTP was made**, so for MTP the near-tie explanation is not measured.
+
+### Memory (`memory_plan_mimo-7b-rl.json`, `ayaka_plan_mimo_*.json`)
+
+`benchmarks/e2e/spec_memory_plan_check.py`, `kv_reserve_tokens` 2,048 and 8 requests at once, in a
+fresh start-up profile directory: the plan before any start-up, the engine it builds, and the plan
+again from the profile that start-up saved.
+
+| Arm | Plan, cold (KV tokens) | Engine built | Plan, warm | Drafter weights |
+| --- | ---: | ---: | ---: | ---: |
+| plain | 39,632 | 39,744 | 35,776 | |
+| MTP | 32,352 (0.816) | 32,336 (0.814) | 28,816 (0.805) | 421,580,800 bytes |
+
+- **The plan now predicts what the drafter takes.** The prediction layer's weights and KV take
+  18.4% of the KV capacity in the plan and 18.6% in the engine built from it; the start-up
+  reconciliation matched for both arms. The run of 2026-11-24 found the plan understating it by
+  more than three times (5.8% planned, 18.8% in the running engine); that gap is gone on this code.
+- **`ayaka plan` depends on the start-up profile saved on the machine.** The same flags through the
+  command line, with the profile an earlier engine of different settings had saved, planned 39,632
+  tokens plain and 35,776 with the drafter (−9.7%; it logged "saved startup profile measured 0
+  bytes of runtime memory, below the 203423744-byte NVML/CUDA gap observed now"). Planned and built agree when they share a profile, as above.
+
+### GPU test
+
+`AYAKA_REQUIRE_GPU=1 uv run pytest -m gpu tests/speculative/test_mtp.py` (`ff21f64`): **1 passed**
+in 205 s. It checks that the plan loads the drafter, that start-up reconciliation matches, that
+greedy ids equal plain decoding's on three prompts of 48 tokens, that pooled acceptance is at least
+0.70 on them, and that the draft step replays its graph.
+
+### Decisions
+
+- **The default stays off for MTP.** The speed rule passes, but the alignment gate of #128 does
+  not (prose 0.51 to 0.55, below 0.70), and MTP's exactness has not been checked in float32.
+- **Open:** the position ablation; a float32 run of MTP against plain; the draft head's share of a
+  round; FP8 MiMo.
