@@ -14,6 +14,7 @@ from ayaka.kvcache.host_store import HostKVStore
 from ayaka.kvcache.manager import KVCacheManager
 from ayaka.kvcache.prefix.hash_cache import HashPrefixCache
 from ayaka.kvcache.prefix.hashing import ChainRoot
+from ayaka.kvcache.state_slots import StateCheckpointStore, StateSlotPool
 from ayaka.kvcache.storage.pool import KVPool
 from ayaka.kvcache.storage.spec import KVGroup, KVSpec
 from ayaka.utils.dtypes import DType
@@ -302,6 +303,115 @@ def test_promoting_the_tail_never_reuses_a_head_block_matched_in_vram() -> None:
             assert torch.equal(
                 pools[0]._v[:, block], torch.full_like(pools[0]._v[:, 0], -(index + 1))
             )
+        kv.check_integrity()
+    finally:
+        host.close()
+
+
+def _setup_hybrid_host_prefix(
+    seed_tokens: list[int],
+    evict_tokens: list[int],
+    *,
+    num_vram_blocks: int = 6,
+    stride_blocks: int = 2,
+    full_tokens: list[int] | None = None,
+) -> tuple[KVCacheManager, HostKVStore, StateCheckpointStore, tuple[bytes, ...]]:
+    group = _group(block_size=4)
+    pools = [KVPool(group, num_vram_blocks, device="cpu")]
+    host = HostKVStore([group], capacity_blocks=16, pinned=False, allow_pageable=True)
+    ckpts = StateCheckpointStore(1024 * 1024, stride_blocks=stride_blocks)
+    prefix = HashPrefixCache(_root(4))
+    kv = KVCacheManager(
+        [group],
+        [num_vram_blocks],
+        max_requests=4,
+        max_blocks_per_request=8,
+        prefix=prefix,
+        host_store=host,
+        pools=pools,
+        state_slots=StateSlotPool(5),
+        state_checkpoints=ckpts,
+    )
+    digests = prefix.digests(prefix.root(None), full_tokens or seed_tokens)
+    m = kv.match_and_promote_prefix(seed_tokens, None)
+    assert m is not None
+    assert kv.allocate(RequestId("seed"), len(seed_tokens), m)
+    kv.commit(RequestId("seed"), len(seed_tokens))
+    kv.cache_blocks(RequestId("seed"), seed_tokens[: (len(seed_tokens) // 4) * 4])
+    kv.free(RequestId("seed"))
+
+    m2 = kv.match_and_promote_prefix(evict_tokens, None)
+    assert kv.allocate(RequestId("evict"), len(evict_tokens), m2)
+    kv.commit(RequestId("evict"), len(evict_tokens))
+    kv.cache_blocks(RequestId("evict"), evict_tokens[: (len(evict_tokens) // 4) * 4])
+    kv.free(RequestId("evict"))
+    host.flush()
+    return kv, host, ckpts, tuple(digests)
+
+
+def test_hybrid_host_promotion_never_outpaces_checkpoint_or_drops_digest() -> None:
+    tokens = [*range(10, 26), 99]  # 4 full blocks + tail token (5 blocks in 5-usable VRAM)
+    evict = [*range(50, 58), 98]  # evicts blocks 2..3 to host; leaves blocks 0..1 in VRAM
+    kv, host, ckpts, digests = _setup_hybrid_host_prefix(
+        tokens, evict, num_vram_blocks=6, stride_blocks=2
+    )
+    try:
+        ckpts.put(digests[1], b"ckpt1", 5)
+        resident = kv.match_prefix(tokens, None)
+        assert resident is not None
+        assert resident.num_blocks == 2
+        assert resident.checkpoint_digest == digests[1]
+
+        match = kv.match_and_promote_prefix(tokens, None)
+        assert match is not None
+        assert match.num_blocks == 2
+        assert match.checkpoint_digest == digests[1]
+        kv.check_integrity()
+    finally:
+        host.close()
+
+
+def test_hybrid_host_promotion_advances_to_checkpoint_on_promoted_block() -> None:
+    tokens = [*range(10, 26), 99]  # 4 full blocks
+    evict = [*range(50, 58), 98]  # evicts blocks 2..3 to host; leaves blocks 0..1 in VRAM
+    kv, host, ckpts, digests = _setup_hybrid_host_prefix(
+        tokens, evict, num_vram_blocks=6, stride_blocks=2
+    )
+    try:
+        ckpts.put(digests[1], b"ckpt1", 5)
+        ckpts.put(digests[3], b"ckpt3", 5)
+        resident = kv.match_prefix(tokens, None)
+        assert resident is not None
+        assert resident.num_blocks == 2
+
+        match = kv.match_and_promote_prefix(tokens, None)
+        assert match is not None
+        assert match.num_blocks == 4
+        assert match.checkpoint_digest == digests[3]
+        kv.check_integrity()
+    finally:
+        host.close()
+
+
+def test_hybrid_host_promotion_realigns_when_next_checkpoint_block_missing_from_host() -> None:
+    # Seed 3 full blocks (0..2) so block 2 is evicted to host while block 3 is never cached.
+    tokens = [*range(10, 26), 99]
+    evict = [*range(50, 54), 98]  # 2 blocks on 4-usable VRAM evicts only block 2
+    kv, host, ckpts, digests = _setup_hybrid_host_prefix(
+        tokens[:13], evict, num_vram_blocks=5, stride_blocks=2, full_tokens=tokens
+    )
+    try:
+        ckpts.put(digests[1], b"ckpt1", 5)
+        ckpts.put(digests[3], b"ckpt3", 5)
+        resident = kv.match_prefix(tokens, None)
+        assert resident is not None
+        assert resident.num_blocks == 2
+        assert resident.checkpoint_digest == digests[1]
+
+        match = kv.match_and_promote_prefix(tokens, None)
+        assert match is not None
+        assert match.num_blocks == 2
+        assert match.checkpoint_digest == digests[1]
         kv.check_integrity()
     finally:
         host.close()

@@ -1,17 +1,10 @@
-"""The one object the scheduler asks for KV blocks.
+"""The one object the scheduler asks for KV blocks and recurrent state slots.
 
-:class:`KVCacheManager` joins a :class:`~ayaka.kvcache.blocks.BlockPool` per group to one
-:class:`~ayaka.kvcache.table.BlockTable`. It is bookkeeping: it decides which block ids a
-request holds and never touches a tensor, so it runs and is tested without torch. The
-engine builds the matching :class:`~ayaka.kvcache.storage.pool.KVPool` tensors from the
-same groups and block counts.
-
-With a :class:`~ayaka.kvcache.prefix.base.PrefixCache`, full blocks are shared. A new request
-attaches the blocks of the longest prefix an earlier request computed (:meth:`match_prefix`,
-then :meth:`allocate` with the match), and every block a request fills completely is registered
-under its chain digest (:meth:`cache_blocks`) so later requests can attach it. A shared block
-holds one reference per request. When the last one frees it, it returns to the free queue still
-matchable, and it loses its digest only when the queue hands it out again.
+:class:`KVCacheManager` joins a :class:`~ayaka.kvcache.blocks.BlockPool` per KV
+(or latent KV) group to one :class:`~ayaka.kvcache.table.BlockTable`, and
+optionally pairs them with a :class:`~ayaka.kvcache.state_slots.StateSlotPool`
+and :class:`~ayaka.kvcache.state_slots.StateCheckpointStore` for hybrid
+linear-attention models. It is pure bookkeeping: it never touches a tensor.
 """
 
 from __future__ import annotations
@@ -20,9 +13,11 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from ayaka.core.errors import EngineError, OutOfMemoryError
+from ayaka.kvcache._integrity import verify_cache_integrity
 from ayaka.kvcache.blocks import BlockPool
 from ayaka.kvcache.prefix.base import PrefixMatch
 from ayaka.kvcache.resize import plan_pool_resize
+from ayaka.kvcache.state_slots import PADDING_STATE_SLOT, StateCheckpointStore, StateSlotPool
 from ayaka.kvcache.table import BlockTable
 from ayaka.utils.math_utils import div_ceil
 from ayaka.utils.validation import require_int
@@ -34,24 +29,14 @@ if TYPE_CHECKING:
     from ayaka.kvcache.host_store import HostKVStore
     from ayaka.kvcache.prefix.base import PrefixCache
     from ayaka.kvcache.storage.pool import KVPool
-    from ayaka.kvcache.storage.spec import KVGroup
+    from ayaka.kvcache.storage.spec import KVGroup, LatentKVGroup
 
 __all__ = ["KVCacheManager", "KVCacheStats"]
 
 
 @dataclass(frozen=True, slots=True)
 class KVCacheStats:
-    """A snapshot of the cache's occupancy.
-
-    Attributes:
-        num_requests: Requests that hold blocks.
-        usable_blocks: Blocks a request can own, per group (the padding block excluded).
-        free_blocks: Blocks not held by any request, per group; cached blocks included.
-        evictions: Cached blocks handed out again and so forgotten.
-        cached_blocks: Free blocks that can still be matched, per group.
-        lookups: Requests admitted with a prefix lookup.
-        hit_tokens: Prompt tokens those requests reused, in total.
-    """
+    """A snapshot of the cache's occupancy."""
 
     num_requests: int
     usable_blocks: tuple[int, ...]
@@ -60,6 +45,11 @@ class KVCacheStats:
     cached_blocks: tuple[int, ...] = ()
     lookups: int = 0
     hit_tokens: int = 0
+    state_slots_used: int = 0
+    state_slots_free: int = 0
+    state_checkpoint_bytes: int = 0
+    state_checkpoint_hits: int = 0
+    state_checkpoint_misses: int = 0
 
     @property
     def used_blocks(self) -> tuple[int, ...]:
@@ -90,30 +80,11 @@ class _Chain:
 
 
 class KVCacheManager:
-    """Hands blocks to requests, all groups or none.
-
-    A request's cache grows in blocks. ``allocate`` makes sure the request has room for
-    the tokens a step is about to write; ``commit`` records that tokens became real;
-    ``free`` gives everything back. All groups share the block size, so every group
-    holds the same number of blocks for a request, but each has its own pool and ids.
-
-    Args:
-        groups: The KV groups, one per distinct :class:`~ayaka.kvcache.storage.spec.KVSpec`.
-            All must use the same ``block_size``.
-        num_blocks: Blocks per group, the padding block included; one entry per group,
-            normally ``BudgetPlan.kv_blocks``.
-        max_requests: Requests that can hold blocks at once.
-        max_blocks_per_request: Longest context a request can reach, in blocks.
-        prefix: The prefix cache that names full blocks, or ``None`` for no reuse.
-
-    Raises:
-        ValueError: If there is no group, the counts do not match the groups, the block
-            sizes differ, or a number is out of range.
-    """
+    """Hands blocks and recurrent state slots to requests, all groups or none."""
 
     def __init__(
         self,
-        groups: Sequence[KVGroup],
+        groups: Sequence[KVGroup | LatentKVGroup],
         num_blocks: Sequence[int],
         *,
         max_requests: int,
@@ -121,6 +92,8 @@ class KVCacheManager:
         prefix: PrefixCache | None = None,
         host_store: HostKVStore | None = None,
         pools: Sequence[KVPool] | None = None,
+        state_slots: StateSlotPool | None = None,
+        state_checkpoints: StateCheckpointStore | None = None,
     ) -> None:
         if not groups:
             raise ValueError("at least one KV group is required")
@@ -142,12 +115,19 @@ class KVCacheManager:
             raise ValueError(
                 f"{len(groups)} groups need {len(groups)} storage pools, got {len(pools)}"
             )
+        if state_slots is not None and state_slots.usable_slots < max_requests:
+            raise ValueError(
+                f"state slot pool has {state_slots.usable_slots} usable slots, "
+                f"fewer than max_requests={max_requests}"
+            )
         self._pools = tuple(BlockPool(count) for count in num_blocks)
         self._storage_pools: tuple[KVPool, ...] | None = tuple(pools) if pools is not None else None
         self._host_store: HostKVStore | None = host_store
         self._table = BlockTable(len(self._groups), max_requests, max_blocks_per_request)
         self._committed: dict[RequestId, int] = {}
         self._prefix = prefix
+        self._state_slots = state_slots
+        self._state_checkpoints = state_checkpoints
         self._chains: dict[RequestId, _Chain] = {}
         self._lookups = 0
         self._hit_tokens = 0
@@ -202,8 +182,8 @@ class KVCacheManager:
     # -- reading ---------------------------------------------------------------------------
 
     @property
-    def groups(self) -> tuple[KVGroup, ...]:
-        """The KV groups, in the order every per-group value uses."""
+    def groups(self) -> tuple[KVGroup | LatentKVGroup, ...]:
+        """The KV or latent KV groups, in the order every per-group value uses."""
         return self._groups
 
     @property
@@ -222,14 +202,23 @@ class KVCacheManager:
         return self._prefix is not None
 
     @property
+    def state_slots(self) -> StateSlotPool | None:
+        """Recurrent state slot allocator for hybrid linear-attention models, or ``None``."""
+        return self._state_slots
+
+    @property
+    def state_checkpoints(self) -> StateCheckpointStore | None:
+        """Host checkpoint store for recurrent state prefix hits, or ``None``."""
+        return self._state_checkpoints
+
+    @property
     def max_tokens_per_request(self) -> int:
         """Longest context one request can hold: ``max_blocks_per_request * block_size``."""
         return self._table.max_blocks_per_request * self._block_size
 
     @property
     def max_context_tokens(self) -> int:
-        """Longest context one request can reach: its table row, or every usable block of the
-        scarcest pool (the padding block is never given out), whichever is shorter."""
+        """Longest context one request can reach."""
         usable = min(pool.num_blocks for pool in self._pools) - 1
         return min(self.max_tokens_per_request, usable * self._block_size)
 
@@ -240,7 +229,7 @@ class KVCacheManager:
 
     @property
     def free_counts(self) -> tuple[int, ...]:
-        """Free blocks per group; cheap, unlike :meth:`stats`, which walks the free queues."""
+        """Free blocks per group."""
         return tuple(pool.free_count for pool in self._pools)
 
     @property
@@ -264,29 +253,74 @@ class KVCacheManager:
         """Whether a request holds a block table row."""
         return request_id in self._committed
 
-    def num_committed(self, request_id: RequestId) -> int:
-        """Tokens of the request that are real, as recorded by :meth:`commit`.
+    def state_slot(self, request_id: RequestId) -> int:
+        """The recurrent state slot owned by ``request_id``, or padding slot 0 when unused."""
+        if self._state_slots is None:
+            return PADDING_STATE_SLOT
+        return self._state_slots.slot_of(request_id)
 
-        Raises:
-            KeyError: If the request is unknown.
-        """
+    def num_committed(self, request_id: RequestId) -> int:
+        """Tokens of the request that are real, as recorded by :meth:`commit`."""
         return self._committed[request_id]
 
     def blocks(self, request_id: RequestId) -> tuple[tuple[int, ...], ...]:
-        """The block ids a request holds, per group, in token order.
-
-        Raises:
-            KeyError: If the request is unknown.
-        """
+        """The block ids a request holds, per group, in token order."""
         return tuple(self._table.blocks(request_id, group) for group in range(len(self._groups)))
 
-    def blocks_needed(self, request_id: RequestId, num_tokens: int) -> int:
-        """How many new blocks per group :meth:`allocate` would take; changes nothing.
+    def chain_digests(self, request_id: RequestId) -> tuple[bytes, ...]:
+        """Registered/known block chain digests for ``request_id`` (empty if uncached)."""
+        chain = self._chains.get(request_id)
+        return tuple(chain.digests) if chain is not None else ()
 
-        Args:
-            request_id: A known request or a new one.
-            num_tokens: Tokens to make room for beyond those already committed.
+    def preview_state_checkpoints(
+        self,
+        request_id: RequestId,
+        prefix_tokens: Sequence[TokenId],
+        start_position: int,
+        chunk_len: int,
+    ) -> tuple[tuple[int, bytes], ...]:
+        """Return ``(chunk_offset, digest)`` pairs where recurrent state should snapshot.
+
+        Extends the request's internal block digest chain up to
+        ``(start_position + chunk_len) // block_size`` so every checkpoint boundary
+        aligned to ``state_checkpoints.stride_blocks`` can be captured during the
+        prefill forward pass.
         """
+        if (
+            self._state_slots is None
+            or self._state_checkpoints is None
+            or self._prefix is None
+            or chunk_len <= 0
+        ):
+            return ()
+        chain = self._chains.get(request_id)
+        if chain is None:
+            return ()
+        block_size = self._block_size
+        stop_pos = start_position + chunk_len
+        last_full = stop_pos // block_size
+        first_block = start_position // block_size
+        if last_full <= first_block:
+            return ()
+        known = len(chain.digests)
+        if known < last_full:
+            parent = chain.digests[known - 1] if known else chain.parent
+            chain.digests.extend(
+                self._prefix.digests(
+                    parent, prefix_tokens[known * block_size : last_full * block_size]
+                )
+            )
+        targets: list[tuple[int, bytes]] = []
+        for block_idx in range(first_block, last_full):
+            end_pos = (block_idx + 1) * block_size
+            if start_position < end_pos <= stop_pos and self._state_checkpoints.should_checkpoint(
+                block_idx
+            ):
+                targets.append((end_pos - start_position, chain.digests[block_idx]))
+        return tuple(targets)
+
+    def blocks_needed(self, request_id: RequestId, num_tokens: int) -> int:
+        """How many new blocks per group :meth:`allocate` would take; changes nothing."""
         require_int(num_tokens, "num_tokens")
         if request_id in self._committed:
             wanted = div_ceil(self._committed[request_id] + num_tokens, self._block_size)
@@ -295,6 +329,13 @@ class KVCacheManager:
 
     def stats(self) -> KVCacheStats:
         """The current occupancy."""
+        slots_used = self._state_slots.used_count if self._state_slots is not None else 0
+        slots_free = self._state_slots.free_count if self._state_slots is not None else 0
+        ckpt_bytes = (
+            self._state_checkpoints.current_bytes if self._state_checkpoints is not None else 0
+        )
+        ckpt_hits = self._state_checkpoints.hits if self._state_checkpoints is not None else 0
+        ckpt_misses = self._state_checkpoints.misses if self._state_checkpoints is not None else 0
         return KVCacheStats(
             num_requests=len(self._committed),
             usable_blocks=tuple(pool.num_blocks - 1 for pool in self._pools),
@@ -303,21 +344,41 @@ class KVCacheManager:
             cached_blocks=tuple(pool.cached_count for pool in self._pools),
             lookups=self._lookups,
             hit_tokens=self._hit_tokens,
+            state_slots_used=slots_used,
+            state_slots_free=slots_free,
+            state_checkpoint_bytes=ckpt_bytes,
+            state_checkpoint_hits=ckpt_hits,
+            state_checkpoint_misses=ckpt_misses,
         )
 
     def match_prefix(self, token_ids: Sequence[TokenId], salt: str | None) -> PrefixMatch | None:
-        """The longest prefix of ``token_ids`` whose blocks are cached; changes no block.
+        """The longest prefix of ``token_ids`` whose blocks (and state checkpoint) are cached.
 
-        The match is valid until the next call that allocates or frees, so pass it to
-        :meth:`allocate` in the same scheduling pass.
-
-        Returns:
-            ``None`` without a prefix cache; otherwise a match, possibly of zero blocks, that
-            also carries the digests of every full prompt block.
+        When the manager carries recurrent state slots, a KV prefix hit is
+        aligned back to the longest cached block whose digest also holds a
+        recurrent-state checkpoint in :attr:`state_checkpoints`, guaranteeing exact
+        recurrent state equivalence on warm prefix hits.
         """
         if self._prefix is None:
             return None
-        return self._prefix.match(self._pools, token_ids, salt)
+        match = self._prefix.match(self._pools, token_ids, salt)
+        if self._state_slots is None:
+            return match
+        if self._state_checkpoints is None or match.num_blocks == 0:
+            return PrefixMatch.miss(match.root, match.digests, len(self._pools))
+        for idx in range(match.num_blocks - 1, -1, -1):
+            digest = match.digests[idx]
+            if self._state_checkpoints.contains(digest):
+                count = idx + 1
+                return PrefixMatch(
+                    num_tokens=count * self._block_size,
+                    num_blocks=count,
+                    root=match.root,
+                    digests=match.digests,
+                    blocks=tuple(ids[:count] for ids in match.blocks),
+                    checkpoint_digest=digest,
+                )
+        return PrefixMatch.miss(match.root, match.digests, len(self._pools))
 
     def match_and_promote_prefix(
         self, token_ids: Sequence[TokenId], salt: str | None
@@ -330,10 +391,22 @@ class KVCacheManager:
         match = self.match_prefix(token_ids, salt)
         if match is None or self._host_store is None or self._storage_pools is None:
             return match
+        if self._state_slots is not None and self._state_checkpoints is None:
+            return match
         digests = match.digests
         limit = (
             len(digests) - 1 if len(digests) * self._block_size >= len(token_ids) else len(digests)
         )
+        if self._state_slots is not None:
+            assert self._state_checkpoints is not None  # noqa: S101  # checked above
+            last_ckpt = -1
+            for k in range(limit - 1, match.num_blocks - 1, -1):
+                if self._state_checkpoints.contains(digests[k]):
+                    last_ckpt = k
+                    break
+            if last_ckpt < 0:
+                return match
+            limit = last_ckpt + 1
         matched = [list(ids) for ids in match.blocks]
         # Hold the VRAM-matched blocks: unreferenced, allocate() could hand one out to a promotion.
         to_release = [(p, b) for p, ids in zip(self._pools, matched, strict=True) for b in ids]
@@ -363,8 +436,26 @@ class KVCacheManager:
         for pool, block_id in to_release:
             pool.free(block_id)
         count = len(matched[0]) if matched else 0
-        if count == match.num_blocks:
+        if count <= match.num_blocks:
             return match
+        if self._state_slots is not None:
+            assert self._state_checkpoints is not None  # noqa: S101  # checked above
+            aligned = 0
+            for k in range(count - 1, -1, -1):
+                if self._state_checkpoints.contains(digests[k]):
+                    aligned = k + 1
+                    break
+            if aligned <= match.num_blocks:
+                return match
+            matched = [ids[:aligned] for ids in matched]
+            return PrefixMatch(
+                num_tokens=aligned * self._block_size,
+                num_blocks=aligned,
+                root=match.root,
+                digests=match.digests,
+                blocks=tuple(tuple(ids) for ids in matched),
+                checkpoint_digest=digests[aligned - 1],
+            )
         return PrefixMatch(
             num_tokens=count * self._block_size,
             num_blocks=count,
@@ -415,36 +506,7 @@ class KVCacheManager:
     def allocate(
         self, request_id: RequestId, num_tokens: int, prefix: PrefixMatch | None = None
     ) -> bool:
-        """Make room for ``num_tokens`` more tokens of a request, in every group or in none.
-
-        ``num_tokens`` counts every row the coming step will write, **look-ahead rows of
-        a speculative step included**: ``1 + k`` for a decode step with ``k`` drafts. The
-        room is measured from the committed length, so asking again before
-        :meth:`commit` does not allocate twice. A new request gets a block table row.
-
-        ``prefix``, a result of :meth:`match_prefix`, is only for a request that holds nothing
-        yet. Its matched blocks are attached first and count as committed, and ``num_tokens``
-        is measured after them. It also makes the request's full blocks cacheable through
-        :meth:`cache_blocks`; a request admitted without one never registers a block.
-
-        The call never evicts, never waits and never raises for a shortage. It returns
-        ``False`` when any group has too few free blocks, when the request would outgrow a
-        table row (:attr:`max_tokens_per_request`) or when no row is free; in every
-        such case nothing has changed, and the scheduler decides what to do.
-
-        Args:
-            request_id: The request.
-            num_tokens: Rows to make room for beyond the committed tokens; may be 0.
-            prefix: The match to attach to a new request.
-
-        Returns:
-            ``True`` once the request has room; ``False`` if it could not be given.
-
-        Raises:
-            TypeError: If ``num_tokens`` is not an ``int``.
-            ValueError: If ``num_tokens`` is negative.
-            EngineError: If ``prefix`` is passed for a request that already holds blocks.
-        """
+        """Make room for ``num_tokens`` more tokens of a request, in every group/slot or none."""
         known = request_id in self._committed
         if prefix is not None and known:
             raise EngineError(f"request {request_id!r} already holds blocks; a prefix needs none")
@@ -454,20 +516,26 @@ class KVCacheManager:
             need = div_ceil(shared * self._block_size + num_tokens, self._block_size) - shared
         if not known and self._table.free_rows == 0:
             return False
+        if not known and self._state_slots is not None and self._state_slots.free_count == 0:
+            return False
         have = self._table.num_blocks(request_id, 0) if known else shared
         if have + need > self._table.max_blocks_per_request:
             return False
         if prefix is not None and shared:
-            # Attaching a cached block takes it out of the free queue, so it no longer counts.
             for pool, ids in zip(self._pools, prefix.blocks, strict=True):
                 revived = sum(1 for block_id in ids if pool.is_free(block_id))
                 if pool.free_count - revived < need:
                     return False
         elif any(pool.free_count < need for pool in self._pools):
             return False
-        # Every check is done: from here on the call cannot fail, so no group is left half done.
+        # Every check is done: from here on the call cannot fail.
         if not known:
             self._table.acquire(request_id)
+            if self._state_slots is not None:
+                assigned = self._state_slots.allocate(request_id)
+                if assigned is None:  # pragma: no cover - guarded above
+                    self._table.release(request_id)
+                    return False
             self._committed[request_id] = 0
             if prefix is not None and self._prefix is not None:
                 self._lookups += 1
@@ -487,16 +555,7 @@ class KVCacheManager:
         return True
 
     def commit(self, request_id: RequestId, num_tokens: int) -> None:
-        """Record that ``num_tokens`` more tokens of the request are real.
-
-        Call it after a step with the number of tokens that stuck: a prefill chunk's length,
-        1 for a decode step, the accepted drafts plus one for a speculative step. Rows past
-        the committed length may hold rejected draft values; the next step overwrites them.
-
-        Raises:
-            KeyError: If the request is unknown.
-            EngineError: If the tokens would exceed the room :meth:`allocate` made.
-        """
+        """Record that ``num_tokens`` more tokens of the request are real."""
         require_int(num_tokens, "num_tokens")
         committed = self._committed[request_id] + num_tokens
         room = self._table.num_blocks(request_id, 0) * self._block_size
@@ -507,16 +566,7 @@ class KVCacheManager:
         self._committed[request_id] = committed
 
     def cacheable_blocks(self, request_id: RequestId) -> tuple[int, int]:
-        """``(registered, full)``: blocks of the request already named, and blocks now full.
-
-        A block is full once all its tokens are committed. When ``full`` passes ``registered``,
-        the caller hands :meth:`cache_blocks` the tokens of blocks ``registered .. full``. A
-        request that cannot cache (no prefix cache, or admitted without a match) gives
-        ``(0, 0)``.
-
-        Raises:
-            KeyError: If the request is unknown.
-        """
+        """``(registered, full)``: blocks already named, and blocks now full."""
         committed = self._committed[request_id]
         chain = self._chains.get(request_id)
         if chain is None:
@@ -524,21 +574,7 @@ class KVCacheManager:
         return chain.registered, committed // self._block_size
 
     def cache_blocks(self, request_id: RequestId, token_ids: Sequence[TokenId]) -> int:
-        """Register the request's newly full blocks so later requests can attach them.
-
-        Args:
-            request_id: The request.
-            token_ids: The tokens of blocks ``registered .. full`` (see :meth:`cacheable_blocks`),
-                from the first block not yet registered. A partial last block is ignored.
-
-        Returns:
-            Blocks registered by this call. A block whose digest another block already holds
-            stays private to the request: there is no deduplication.
-
-        Raises:
-            KeyError: If the request is unknown.
-            EngineError: If ``token_ids`` cover blocks that are not full yet.
-        """
+        """Register the request's newly full blocks so later requests can attach them."""
         chain = self._chains.get(request_id)
         if chain is None or self._prefix is None:
             return 0
@@ -572,16 +608,14 @@ class KVCacheManager:
         return added
 
     def free(self, request_id: RequestId) -> None:
-        """Give back every block of a request, last block first, and its table row.
-
-        A request the manager does not know is ignored, so an abort of a request that was
-        never admitted needs no special case.
-        """
+        """Give back every block and state slot of a request, and its table row."""
         if request_id not in self._committed:
             return
         for group, pool in enumerate(self._pools):
             pool.free_chain(self._table.blocks(request_id, group))
         self._table.release(request_id)
+        if self._state_slots is not None:
+            self._state_slots.release(request_id)
         del self._committed[request_id]
         self._chains.pop(request_id, None)
 
@@ -637,64 +671,14 @@ class KVCacheManager:
     # -- checking --------------------------------------------------------------------------
 
     def check_integrity(self) -> None:
-        """Verify the books against the table.
-
-        Runs each pool's own check, then confirms that every group's reference counts equal
-        how often each block appears in the table (a shared block once per request holding
-        it), that no request holds a block twice, that a request's registered blocks carry its
-        chain digests in every group, that each request holds the same number of blocks in
-        every group and enough room for its committed tokens, and that the table and the
-        request set agree. It is for tests and debug builds, not the hot path.
-
-        Raises:
-            EngineError: Listing every problem found.
-        """
-        problems: list[str] = []
-        for group, pool in enumerate(self._pools):
-            try:
-                pool.check_integrity()
-            except EngineError as exc:
-                problems.append(f"group {group}: {exc}")
-            seen: dict[int, int] = {}
-            for request_id in self._committed:
-                chain = self._table.blocks(request_id, group)
-                if len(set(chain)) != len(chain):
-                    problems.append(f"group {group}: request {request_id!r} holds a block twice")
-                for block_id in chain:
-                    seen[block_id] = seen.get(block_id, 0) + 1
-            for block_id in range(1, pool.num_blocks):
-                if pool.ref_count(block_id) != seen.get(block_id, 0):
-                    problems.append(
-                        f"group {group} block {block_id}: {pool.ref_count(block_id)} references, "
-                        f"{seen.get(block_id, 0)} in the table"
-                    )
-        for request_id, committed in self._committed.items():
-            counts = {self._table.num_blocks(request_id, g) for g in range(len(self._groups))}
-            if len(counts) != 1:
-                problems.append(f"request {request_id!r} holds uneven blocks across groups")
-            elif committed > counts.pop() * self._block_size:
-                problems.append(
-                    f"request {request_id!r} committed more tokens than it has room for"
-                )
-        for request_id, chain in self._chains.items():
-            if request_id not in self._committed:
-                problems.append(f"request {request_id!r} has a digest chain but no blocks")
-                continue
-            rows = self.blocks(request_id)
-            for index in range(min(chain.registered, len(chain.digests))):
-                held = {
-                    pool.digest_of(ids[index]) for pool, ids in zip(self._pools, rows, strict=True)
-                }
-                if len(held) != 1:
-                    problems.append(
-                        f"request {request_id!r} block {index} has different digests per group"
-                    )
-                elif None not in held and held != {chain.digests[index]}:
-                    problems.append(
-                        f"request {request_id!r} block {index} is registered under another digest"
-                    )
-        in_use = self._table.max_requests - self._table.free_rows
-        if in_use != len(self._committed):
-            problems.append(f"{in_use} table rows in use for {len(self._committed)} requests")
-        if problems:
-            raise EngineError("KV cache is inconsistent: " + "; ".join(problems))
+        """Verify the books, state slots, and checkpoint store against the table."""
+        verify_cache_integrity(
+            num_groups=len(self._groups),
+            block_size=self._block_size,
+            pools=self._pools,
+            table=self._table,
+            committed=self._committed,
+            chains={rid: (c.registered, c.digests) for rid, c in self._chains.items()},
+            state_slots=self._state_slots,
+            state_checkpoints=self._state_checkpoints,
+        )

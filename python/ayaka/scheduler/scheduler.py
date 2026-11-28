@@ -44,18 +44,19 @@ from ayaka.core.types import FinishReason, ForwardMode
 from ayaka.kvcache.inflight import InFlightPrefixTracker
 from ayaka.kvcache.pressure import PressureLevel, PressureThresholds, evaluate_pressure
 from ayaka.scheduler.planning import (
+    build_step_input,
     check_context,
     check_kv_capacity,
     grant_chunk,
     grant_rows,
     next_chunk,
+    waits_for_inflight_prefix,
 )
 from ayaka.scheduler.preemption import select_victim
 from ayaka.scheduler.queue import RequestQueue, resolve_policy
 from ayaka.scheduler.request import Request, RequestEvent, RequestStatus
 from ayaka.scheduler.roster import InFlight, Roster, timeout_error
 from ayaka.scheduler.stats import SchedulerStats
-from ayaka.scheduler.step import StepInput
 from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
@@ -67,8 +68,7 @@ if TYPE_CHECKING:
     from ayaka.core.request import TokenizedRequest
     from ayaka.core.types import RequestId, TokenId
     from ayaka.kvcache.manager import KVCacheManager
-    from ayaka.kvcache.prefix.base import PrefixMatch
-    from ayaka.scheduler.step import StepOutput
+    from ayaka.scheduler.step import StepInput, StepOutput
 
 __all__ = ["Scheduler"]
 
@@ -309,7 +309,13 @@ class Scheduler:
             for request in partial:
                 if budget <= 0:
                     break
-                chunk = next_chunk(request.prefill_target, request.computed, budget, block_size)
+                chunk = next_chunk(
+                    request.prefill_target,
+                    request.computed,
+                    budget,
+                    block_size,
+                    request.image_spans,
+                )
                 size = grant_chunk(self._kv, request, chunk)
                 if size:
                     chunks.append((request, size))
@@ -328,13 +334,22 @@ class Scheduler:
                 size = grant_chunk(
                     self._kv,
                     resuming,
-                    next_chunk(resuming.prefill_target, start, budget, self._kv.block_size),
+                    next_chunk(
+                        resuming.prefill_target,
+                        start,
+                        budget,
+                        self._kv.block_size,
+                        resuming.image_spans,
+                    ),
                     match,
                 )
                 if not size:
                     break
                 self._roster.preempted.pop(0)
                 resuming.computed = start
+                resuming.pending_state_restore = (
+                    match.checkpoint_digest if match is not None and match.num_tokens > 0 else None
+                )
                 if resuming.preempted_since is not None:
                     resuming.preempted_seconds += max(0.0, now - resuming.preempted_since)
                     resuming.preempted_since = None
@@ -356,18 +371,30 @@ class Scheduler:
                     if head.prefix_cache
                     else None
                 )
-                if self._waits_for_inflight_prefix(head, match, now):
+                if waits_for_inflight_prefix(
+                    head,
+                    match,
+                    now,
+                    inflight_prefixes=self._inflight_prefixes,
+                    requests=self._requests,
+                    timeout=self._config.prefix_wait_timeout,
+                ):
                     break
                 start = match.num_tokens if match is not None else 0
                 size = grant_chunk(
                     self._kv,
                     head,
-                    next_chunk(head.prompt_length, start, budget, self._kv.block_size),
+                    next_chunk(
+                        head.prompt_length, start, budget, self._kv.block_size, head.image_spans
+                    ),
                     match,
                 )
                 if not size:
                     break
                 head.computed = head.cached_tokens = start
+                head.pending_state_restore = (
+                    match.checkpoint_digest if match is not None and match.num_tokens > 0 else None
+                )
                 head.blocked_on = None
                 self._admit_delay = max(self._admit_delay, now - head.arrival)
                 self._queue.pop()
@@ -406,25 +433,6 @@ class Scheduler:
             or sibling.is_prefilling
         )
 
-    def _waits_for_inflight_prefix(
-        self,
-        head: Request,
-        match: PrefixMatch | None,
-        now: float,
-    ) -> bool:
-        if head.blocked_on is not None or match is None:
-            return False
-        uncached = match.digests[match.num_blocks :]
-        leader_id = self._inflight_prefixes.leader_for(uncached)
-        if leader_id is None or leader_id == head.request_id:
-            return False
-        leader = self._requests.get(leader_id)
-        if leader is None or leader.status is not RequestStatus.RUNNING or not leader.is_prefilling:
-            self._inflight_prefixes.complete(leader_id)
-            return False
-        timeout = self._config.prefix_wait_timeout
-        return timeout is None or now - head.arrival <= timeout
-
     def _plan_decode(self, lookahead: Mapping[RequestId, int]) -> StepInput | None:
         entries: list[tuple[Request, int, tuple[TokenId, ...], bool]] = []
         for request in self._running.values():
@@ -453,20 +461,7 @@ class Scheduler:
     ) -> StepInput:
         """Freeze the entries into a ``StepInput`` and remember it as the step in flight."""
         self._steps += 1
-        step = StepInput(
-            step_id=self._steps,
-            mode=mode,
-            request_ids=tuple(r.request_id for r, _, _, _ in entries),
-            batch_rows=tuple(r.row for r, _, _, _ in entries),
-            rows_per_request=tuple(rows for _, rows, _, _ in entries),
-            start_positions=tuple(r.computed for r, _, _, _ in entries),
-            tokens=tuple(known for _, _, known, _ in entries),
-            need_logits=tuple(logits for _, _, _, logits in entries),
-            sampling_params=tuple(r.params for r, _, _, _ in entries),
-            table_updates=tuple(self._kv.table.take_dirty()),
-            sequence_indices=tuple(r.sequence_index for r, _, _, _ in entries),
-            output_lengths=tuple(len(r.output) for r, _, _, _ in entries),
-        )
+        step = build_step_input(self._steps, mode, entries, self._kv)
         self._flight = InFlight(
             step_id=step.step_id,
             mode=mode,

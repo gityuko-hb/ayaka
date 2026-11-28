@@ -146,6 +146,7 @@ class Roster:
         self.running.pop(request_id, None)
         request.row = -1
         request.computed = 0
+        request.pending_state_restore = None
         request.resuming = True
         request.preempted_count += 1
         request.preempted_since = now

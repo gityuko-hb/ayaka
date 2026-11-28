@@ -5,20 +5,30 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from ayaka.core.errors import InvalidRequestError
+from ayaka.core.types import ForwardMode
+from ayaka.scheduler.request import RequestStatus
+from ayaka.scheduler.step import StepInput
 from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from ayaka.core.multimodal import ImageSpan
     from ayaka.core.request import TokenizedRequest
+    from ayaka.core.types import RequestId, TokenId
+    from ayaka.kvcache.inflight import InFlightPrefixTracker
     from ayaka.kvcache.manager import KVCacheManager
     from ayaka.kvcache.prefix.base import PrefixMatch
     from ayaka.scheduler.request import Request
 
 __all__ = [
+    "build_step_input",
     "check_context",
     "check_kv_capacity",
     "grant_chunk",
     "grant_rows",
     "next_chunk",
+    "waits_for_inflight_prefix",
 ]
 
 
@@ -56,13 +66,77 @@ def check_kv_capacity(request: TokenizedRequest, kv: KVCacheManager) -> None:
         )
 
 
-def next_chunk(prompt_length: int, computed: int, budget: int, block_size: int) -> int:
+def next_chunk(
+    prompt_length: int,
+    computed: int,
+    budget: int,
+    block_size: int,
+    image_spans: tuple[ImageSpan, ...] = (),
+) -> int:
     """The next chunk of a prompt from ``computed``: ends on a block boundary unless the last."""
     remaining = prompt_length - computed
     if remaining <= budget:
         return remaining
     size = budget - ((computed + budget) % block_size)
-    return size if size > 0 else budget
+    size = size if size > 0 else budget
+    end = computed + size
+    for span in image_spans:
+        span_end = span.token_offset + span.token_count
+        if span.token_offset < end < span_end and span.token_offset > computed:
+            return span.token_offset - computed
+    return size
+
+
+def build_step_input(
+    step_id: int,
+    mode: ForwardMode,
+    entries: list[tuple[Request, int, tuple[TokenId, ...], bool]],
+    kv: KVCacheManager,
+) -> StepInput:
+    """Freeze scheduled entries into a :class:`StepInput` with state and vision metadata."""
+    has_state = kv.state_slots is not None
+    state_slots: tuple[int, ...] = ()
+    restore_digests: tuple[bytes | None, ...] = ()
+    ckpt_targets: tuple[tuple[tuple[int, bytes], ...], ...] = ()
+    if has_state:
+        state_slots = tuple(kv.state_slot(r.request_id) for r, _, _, _ in entries)
+        if mode is ForwardMode.PREFILL:
+            restore_list: list[bytes | None] = []
+            target_list: list[tuple[tuple[int, bytes], ...]] = []
+            for req, rows, _, _ in entries:
+                restore_list.append(req.pending_state_restore)
+                req.pending_state_restore = None
+                target_list.append(
+                    kv.preview_state_checkpoints(
+                        req.request_id,
+                        req.prefill_tokens()[: req.computed + rows],
+                        req.computed,
+                        rows,
+                    )
+                )
+            restore_digests = tuple(restore_list)
+            ckpt_targets = tuple(target_list)
+    has_vision = any(r.images for r, _, _, _ in entries)
+    return StepInput(
+        step_id=step_id,
+        mode=mode,
+        request_ids=tuple(r.request_id for r, _, _, _ in entries),
+        batch_rows=tuple(r.row for r, _, _, _ in entries),
+        rows_per_request=tuple(rows for _, rows, _, _ in entries),
+        start_positions=tuple(r.computed for r, _, _, _ in entries),
+        tokens=tuple(known for _, _, known, _ in entries),
+        need_logits=tuple(logits for _, _, _, logits in entries),
+        sampling_params=tuple(r.params for r, _, _, _ in entries),
+        table_updates=tuple(kv.table.take_dirty()),
+        sequence_indices=tuple(r.sequence_index for r, _, _, _ in entries),
+        output_lengths=tuple(len(r.output) for r, _, _, _ in entries),
+        state_slots=state_slots,
+        state_restore_digests=restore_digests,
+        state_checkpoint_targets=ckpt_targets,
+        images=tuple(r.images for r, _, _, _ in entries) if has_vision else (),
+        image_spans=tuple(r.image_spans for r, _, _, _ in entries) if has_vision else (),
+        prompt_lengths=tuple(r.prompt_length for r, _, _, _ in entries) if has_vision else (),
+    )
 
 
 def grant_chunk(
@@ -112,3 +186,26 @@ def grant_rows(kv: KVCacheManager, request: Request, drafts: int, left: int) -> 
     if k > 0 and kv.allocate(request.request_id, 1):
         return 1
     return 0
+
+
+def waits_for_inflight_prefix(
+    head: Request,
+    match: PrefixMatch | None,
+    now: float,
+    *,
+    inflight_prefixes: InFlightPrefixTracker,
+    requests: Mapping[RequestId, Request],
+    timeout: float | None,
+) -> bool:
+    """Return True if ``head`` should wait in queue for an in-flight prefix leader."""
+    if head.blocked_on is not None or match is None:
+        return False
+    uncached = match.digests[match.num_blocks :]
+    leader_id = inflight_prefixes.leader_for(uncached)
+    if leader_id is None or leader_id == head.request_id:
+        return False
+    leader = requests.get(leader_id)
+    if leader is None or leader.status is not RequestStatus.RUNNING or not leader.is_prefilling:
+        inflight_prefixes.complete(leader_id)
+        return False
+    return timeout is None or now - head.arrival <= timeout
