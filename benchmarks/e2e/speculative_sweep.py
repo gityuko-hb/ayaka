@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import json
 import random
 import statistics
 import sys
@@ -210,10 +211,37 @@ def _engine(args: argparse.Namespace, snapshot: Path, speculative: SpeculativeCo
     )
 
 
+def _eos_ids(snapshot: Path) -> frozenset[int]:
+    """The end-of-turn ids of a checkpoint: ``eos_token_id`` of its generation or model config.
+
+    The sweep's engines skip the tokenizer (token ids in, token ids out), so the engine knows no
+    end-of-sequence id of its own; an answer that should end at its end of turn is given them as
+    stop tokens.
+    """
+    for name in ("generation_config.json", "config.json"):
+        path = snapshot / name
+        if path.is_file():
+            value = json.loads(path.read_text(encoding="utf-8")).get("eos_token_id")
+            if isinstance(value, int):
+                return frozenset({value})
+            if isinstance(value, list) and value:
+                return frozenset(int(token) for token in value)
+    raise ValueError(f"{snapshot} names no eos_token_id")
+
+
 def _run(
-    llm: LLM, prompts: list[tuple[int, ...]], max_tokens: int, *, stop_at_eos: bool = False
+    llm: LLM,
+    prompts: list[tuple[int, ...]],
+    max_tokens: int,
+    *,
+    stop_tokens: frozenset[int] = frozenset(),
 ) -> dict[str, Any]:
-    params = SamplingParams(temperature=0.0, max_tokens=max_tokens, ignore_eos=not stop_at_eos)
+    params = SamplingParams(
+        temperature=0.0,
+        max_tokens=max_tokens,
+        ignore_eos=not stop_tokens,
+        stop_token_ids=stop_tokens,
+    )
     controller = llm.engine.runner.controller
     if not isinstance(controller, (CostAwareController, FixedController)):
         controller = None
@@ -273,6 +301,7 @@ def main() -> None:
     arms = dict(_parse_arm(text) for text in args.arm)
 
     snapshot = resolve_source(ModelSourceConfig(args.model, offline=True))
+    stop_tokens = _eos_ids(snapshot) if args.stop_at_eos else frozenset[int]()
     prompts = {
         name: _prompts(snapshot, name, max(args.concurrency), args.context_tokens)
         for name in classes
@@ -286,6 +315,7 @@ def main() -> None:
             "context_tokens": args.context_tokens,
             "prefix_cache": args.prefix_cache,
             "stop_at_eos": args.stop_at_eos,
+            "stop_token_ids": sorted(stop_tokens),
             "max_tokens": args.max_tokens,
             "greedy": True,
             "dtype": "bf16",
@@ -313,7 +343,7 @@ def main() -> None:
                     for prompt_class, concurrency in cells:
                         batch = prompts[prompt_class][:concurrency]
                         runs[which].setdefault((prompt_class, concurrency), []).append(
-                            _run(llm, batch, args.max_tokens, stop_at_eos=args.stop_at_eos)
+                            _run(llm, batch, args.max_tokens, stop_tokens=stop_tokens)
                         )
                 torch.cuda.empty_cache()
         report["results"][arm_name] = {
