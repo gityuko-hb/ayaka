@@ -406,6 +406,8 @@ def build_engine(
         CapacityError: If the weights and a context of KV do not fit the memory the config allows;
             raised by the plan, before a weight is read.
     """
+    from ayaka.core.errors import UnsupportedFeatureError
+    from ayaka.engine.memory_setup import configure_host_kv
     from ayaka.execution.runner import ModelRunner
     from ayaka.kvcache.storage.pool import KVPool, LatentKVPool, RecurrentStatePool
     from ayaka.model_loader.loader import load_model
@@ -473,6 +475,14 @@ def build_engine(
         else KVPool(grp, blocks, device=device.device)
         for grp in groups
     ]
+    kv_pools = [pool for pool in pools if isinstance(pool, KVPool)]
+    if len(kv_pools) == len(pools):
+        configure_host_kv(kv, kv_pools, config)
+    elif config.host_memory.enabled:
+        raise UnsupportedFeatureError(
+            "host KV tiering is not supported for MLA latent KV caches yet",
+            context={"features": ("host_kv",)},
+        )
 
     service = tokenizer_service(config, model_config.vocab_size, context, tokenizer)
     scheduler = Scheduler(

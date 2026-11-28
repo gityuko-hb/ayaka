@@ -12,10 +12,13 @@ from ayaka.utils.lazy_exports import build_lazy_exports
 
 if TYPE_CHECKING:
     from ayaka.kvcache.blocks import Block, BlockPool
+    from ayaka.kvcache.host_store import HostKVStats, HostKVStore
+    from ayaka.kvcache.inflight import InFlightPrefixTracker
     from ayaka.kvcache.manager import KVCacheManager, KVCacheStats
     from ayaka.kvcache.prefix.base import PrefixCache, PrefixMatch
     from ayaka.kvcache.prefix.hash_cache import HashPrefixCache
     from ayaka.kvcache.pressure import PressureLevel, PressureThresholds, evaluate_pressure
+    from ayaka.kvcache.resize import ResizePlan, plan_pool_resize
     from ayaka.kvcache.state_slots import (
         PADDING_STATE_SLOT,
         StateCheckpointStore,
@@ -40,6 +43,9 @@ __all__ = [
     "BlockPool",
     "BlockTable",
     "HashPrefixCache",
+    "HostKVStats",
+    "HostKVStore",
+    "InFlightPrefixTracker",
     "KVCacheManager",
     "KVCacheStats",
     "KVGroup",
@@ -55,17 +61,22 @@ __all__ = [
     "RecurrentStateGroup",
     "RecurrentStatePool",
     "RecurrentStateSpec",
+    "ResizePlan",
     "StateCheckpointStore",
     "StateSlotPool",
     "evaluate_pressure",
+    "plan_pool_resize",
 ]
 
 _EXPORTS = {
     "blocks": ("Block", "BlockPool"),
+    "host_store": ("HostKVStats", "HostKVStore"),
+    "inflight": ("InFlightPrefixTracker",),
     "manager": ("KVCacheManager", "KVCacheStats"),
     "prefix.base": ("PrefixCache", "PrefixMatch"),
     "prefix.hash_cache": ("HashPrefixCache",),
     "pressure": ("PressureLevel", "PressureThresholds", "evaluate_pressure"),
+    "resize": ("ResizePlan", "plan_pool_resize"),
     "state_slots": ("PADDING_STATE_SLOT", "StateCheckpointStore", "StateSlotPool"),
     "storage.pool": ("KVPool", "LatentKVPool", "RecurrentStatePool"),
     "storage.spec": (

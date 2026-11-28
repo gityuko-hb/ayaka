@@ -228,9 +228,6 @@ def _make_hybrid_kv(num_blocks: int = 7, *, stride_blocks: int = 1) -> KVCacheMa
 
 
 def test_hybrid_preemption_resume_sets_state_restore_digest_on_prefix_hit() -> None:
-    # 6 usable blocks (24 tokens). victim uses 2 blocks (8-tok prompt) + 1 decode block = 3 blocks;
-    # keep (16-tok prompt, max_tokens=1, priority=1) shrinks to 3 blocks, then forces preemption
-    # on its remaining 4-token chunk, leaving victim's 2 prompt prefix blocks in cache.
     kv = _make_hybrid_kv(num_blocks=7, stride_blocks=1)
     assert kv.state_checkpoints is not None
     clock = _Clock()
@@ -250,7 +247,6 @@ def test_hybrid_preemption_resume_sets_state_restore_digest_on_prefix_hit() -> N
     keep = make_request("keep", 16, max_tokens=1, priority=1)
     scheduler.add_request(victim)
 
-    # Step 1 (prefill 8 tok = 2 blocks) + Step 2 (decode 1 tok -> 3 blocks held).
     for _ in range(2):
         step = scheduler.schedule()
         assert step is not None
@@ -260,8 +256,6 @@ def test_hybrid_preemption_resume_sets_state_restore_digest_on_prefix_hit() -> N
         scheduler.update(runner.execute(step))
         scheduler.take_events()
 
-    # Admit high-priority keep (16 tok = 4 blocks); after its 12-tok chunk, its final 4-tok chunk
-    # forces preemption of victim.
     clock.now += 1.0
     scheduler.add_request(keep)
     for _ in range(10):
@@ -273,7 +267,6 @@ def test_hybrid_preemption_resume_sets_state_restore_digest_on_prefix_hit() -> N
             break
     assert scheduler.num_preempted == 1
 
-    # Let keep finish so victim can resume with its cached prefix intact.
     while scheduler.get(keep.request_id) is not None:
         s = scheduler.schedule()
         assert s is not None
@@ -338,7 +331,6 @@ def test_hybrid_preemption_resume_clears_state_restore_digest_on_miss() -> None:
             break
     assert scheduler.num_preempted == 1
 
-    # Evict state checkpoints before victim resumes: match falls back to start == 0.
     kv.state_checkpoints.clear()
     while scheduler.get(keep.request_id) is not None:
         s = scheduler.schedule()

@@ -123,7 +123,6 @@ class ResponsesRequest:
     output: OutputRequest = dataclasses.field(default_factory=OutputRequest)
     truncation: Literal["disabled", "auto"] = "disabled"
     thinking: ThinkingRequest = dataclasses.field(default_factory=ThinkingRequest)
-    thinking: ThinkingRequest = dataclasses.field(default_factory=ThinkingRequest)
     named_tool_choice: bool = False
 
 

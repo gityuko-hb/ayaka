@@ -6,13 +6,17 @@ from typing import TYPE_CHECKING
 
 from ayaka.core.errors import InvalidRequestError
 from ayaka.core.types import ForwardMode
+from ayaka.scheduler.request import RequestStatus
 from ayaka.scheduler.step import StepInput
 from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from ayaka.core.multimodal import ImageSpan
     from ayaka.core.request import TokenizedRequest
-    from ayaka.core.types import TokenId
+    from ayaka.core.types import RequestId, TokenId
+    from ayaka.kvcache.inflight import InFlightPrefixTracker
     from ayaka.kvcache.manager import KVCacheManager
     from ayaka.kvcache.prefix.base import PrefixMatch
     from ayaka.scheduler.request import Request
@@ -24,6 +28,7 @@ __all__ = [
     "grant_chunk",
     "grant_rows",
     "next_chunk",
+    "waits_for_inflight_prefix",
 ]
 
 
@@ -181,3 +186,26 @@ def grant_rows(kv: KVCacheManager, request: Request, drafts: int, left: int) -> 
     if k > 0 and kv.allocate(request.request_id, 1):
         return 1
     return 0
+
+
+def waits_for_inflight_prefix(
+    head: Request,
+    match: PrefixMatch | None,
+    now: float,
+    *,
+    inflight_prefixes: InFlightPrefixTracker,
+    requests: Mapping[RequestId, Request],
+    timeout: float | None,
+) -> bool:
+    """Return True if ``head`` should wait in queue for an in-flight prefix leader."""
+    if head.blocked_on is not None or match is None:
+        return False
+    uncached = match.digests[match.num_blocks :]
+    leader_id = inflight_prefixes.leader_for(uncached)
+    if leader_id is None or leader_id == head.request_id:
+        return False
+    leader = requests.get(leader_id)
+    if leader is None or leader.status is not RequestStatus.RUNNING or not leader.is_prefilling:
+        inflight_prefixes.complete(leader_id)
+        return False
+    return timeout is None or now - head.arrival <= timeout
