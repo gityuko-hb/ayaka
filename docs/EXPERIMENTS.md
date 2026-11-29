@@ -2075,3 +2075,41 @@ reference). The Llama-3.1-8B case was **not run**: that checkpoint is not on thi
   context capacity on this card.
 - **Open:** DFlash with the cost controller at several concurrencies; the agent-session and reasoning
   classes #129's rule names; the prefix-cache defect; Llama-3.1-8B; the plan's displaced-KV field.
+
+### Again after the rebase on the memory stack (2026-11-29)
+
+The same machine profile (NVIDIA L4, 23,659,151,360 bytes, driver `580.82.07`, CUDA `13.0`, Python
+`3.13.16`, `torch 2.14.1+cu130`, `flashinfer-python 0.7.4`, kernel `6.6.159+`, 12 vCPUs), with this
+branch rebased onto `main` at `fd3b9a8` (#141 and #142). Raw files:
+`benchmarks/results/2026-11-29-nvidia-l4/speculative/`. The speed tables above were **not** run again.
+
+- **Parity on both checkpoints** (`gpu_tests_dflash.txt`):
+  `test_dflash_real_checkpoints_draft_like_the_reference_without_changing_the_ids` **passed** for
+  Qwen/Qwen3-8B with z-lab/Qwen3-8B-DFlash-b16 (194 s) and, for the first time, for
+  unsloth/Llama-3.1-8B-Instruct with z-lab/LLaMA3.1-8B-Instruct-DFlash-UltraChat (166 s): greedy ids
+  equal plain decoding's, at least two tokens per round, and the hidden states and drafts agree with
+  the vendored float32 reference.
+- **The displaced-KV field, fixed.** It priced the drafter against a "plain" budget computed from the
+  drafter's own start-up profile, so the verify windows' graphs and sampling peak cancelled out and
+  only the weights were counted (15,360 tokens). It now uses plain decoding's own start-up profile
+  when the machine has one (the profile key no longer lets lookup or a drafter share it) and says
+  which it used (`displaced_kv_basis`). `spec_memory_plan_check.py --shared-profiles`
+  (`memory_plan_qwen3-8b_dflash_shared_profiles.json`; `kv_reserve_tokens` 2,048, 8 requests):
+
+  | Arm | Plan, cold (KV tokens) | Engine built | Plan, warm | Displaced, cold plan | Displaced, warm plan |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | plain | 31,920 | 32,048 | 27,584 | | |
+  | DFlash | 12,016 | 12,000 | 8,272 | 973 blocks, plain profile | 940 blocks, plain profile |
+
+  The cold field (973 blocks = 15,568 tokens) is exactly the plain warm plan less DFlash's cold plan.
+  The warm one is computed in the same process right after the DFlash engine closed, and its plain
+  side came out at 1,457 blocks instead of 1,724: about 630 MB less free memory. I attribute that to
+  memory a closed DFlash engine still leaves on the device (its verify graphs took 604,704,256 bytes
+  on 2026-11-28) but have **not** measured it; a fresh `ayaka plan` process does not see it. The
+  warm-to-warm difference of the two engines is 1,207 blocks (19,312 tokens): DFlash leaves **30%**
+  of plain decoding's context on this card, the same 8,272 tokens as on 2026-11-28.
+- **Profile directories matter.** Without `--shared-profiles` (`memory_plan_qwen3-8b_dflash.json`)
+  each arm runs in a fresh directory, the drafter's plan finds no plain profile, and the field says
+  so (`draft only`, 960 blocks warm).
+- **Open:** what a closed DFlash engine leaves on the device; DFlash with the cost controller; the
+  agent-session and reasoning classes; the prefix-cache defect.

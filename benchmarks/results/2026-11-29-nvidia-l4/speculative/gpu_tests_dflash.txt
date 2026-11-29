@@ -1,0 +1,25 @@
+============================= test session starts ==============================
+platform linux -- Python 3.13.16, pytest-9.2.0, pluggy-1.7.0
+rootdir: /content/wt/dflash
+configfile: pyproject.toml
+plugins: platformdirs-4.14.5, cov-7.1.0, anyio-4.16.0
+collected 6 items / 4 deselected / 2 selected
+
+tests/speculative/test_dflash.py ..                                      [100%]
+
+==================================== PASSES ====================================
+_ test_dflash_real_checkpoints_draft_like_the_reference_without_changing_the_ids[Qwen/Qwen3-8B-z-lab/Qwen3-8B-DFlash-b16-15-2.0] _
+----------------------------- Captured stdout call -----------------------------
+z-lab/Qwen3-8B-DFlash-b16: hidden-state cosine 0.9996, draft agreement 1.0000 (1274/1274 positions with a float32 margin >= 0.25), tau 8.55
+_ test_dflash_real_checkpoints_draft_like_the_reference_without_changing_the_ids[unsloth/Llama-3.1-8B-Instruct-z-lab/LLaMA3.1-8B-Instruct-DFlash-UltraChat-9-2.0] _
+----------------------------- Captured stdout call -----------------------------
+z-lab/LLaMA3.1-8B-Instruct-DFlash-UltraChat: hidden-state cosine 0.9995, draft agreement 1.0000 (1315/1315 positions with a float32 margin >= 0.25), tau 5.88
+============================= slowest 10 durations =============================
+193.95s call     tests/speculative/test_dflash.py::test_dflash_real_checkpoints_draft_like_the_reference_without_changing_the_ids[Qwen/Qwen3-8B-z-lab/Qwen3-8B-DFlash-b16-15-2.0]
+165.86s call     tests/speculative/test_dflash.py::test_dflash_real_checkpoints_draft_like_the_reference_without_changing_the_ids[unsloth/Llama-3.1-8B-Instruct-z-lab/LLaMA3.1-8B-Instruct-DFlash-UltraChat-9-2.0]
+
+(4 durations < 0.005s hidden.  Use -vv to show these durations.)
+=========================== short test summary info ============================
+PASSED tests/speculative/test_dflash.py::test_dflash_real_checkpoints_draft_like_the_reference_without_changing_the_ids[Qwen/Qwen3-8B-z-lab/Qwen3-8B-DFlash-b16-15-2.0]
+PASSED tests/speculative/test_dflash.py::test_dflash_real_checkpoints_draft_like_the_reference_without_changing_the_ids[unsloth/Llama-3.1-8B-Instruct-z-lab/LLaMA3.1-8B-Instruct-DFlash-UltraChat-9-2.0]
+================= 2 passed, 4 deselected in 361.72s (0:06:01) ==================

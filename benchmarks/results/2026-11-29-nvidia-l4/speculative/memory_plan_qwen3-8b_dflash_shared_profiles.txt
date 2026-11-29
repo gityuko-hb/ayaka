@@ -1,0 +1,153 @@
+wrote benchmarks/results/2026-11-29-nvidia-l4/speculative/memory_plan_qwen3-8b_dflash_shared_profiles.json
+plain {'plan_cold': 31920, 'engine': 32048, 'plan_warm': 27584}
+dflash {'plan_cold': 12016, 'engine': 12000, 'plan_warm': 8272}
+{
+  "machine": {
+    "date": "2026-11-29T15:00:29+00:00",
+    "gpu": "NVIDIA L4",
+    "capability": [
+      8,
+      9
+    ],
+    "vram_bytes": 23659151360,
+    "driver": "580.82.07",
+    "os": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "cpu": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+    "cpu_count": 12,
+    "wsl2": false,
+    "python": "3.13.16",
+    "torch": "2.14.1+cu130",
+    "torch_cuda": "13.0",
+    "flashinfer": "0.7.4",
+    "ayaka": "0.1.0",
+    "commit": "a946b4f3c28b39a3d809ecf5e6b06834e9bd9764-dirty"
+  },
+  "model": "Qwen/Qwen3-8B",
+  "kv_reserve_tokens": 2048,
+  "max_running": 8,
+  "shared_profiles": true,
+  "arms": {
+    "plain": "off",
+    "dflash": "dflash"
+  },
+  "results": {
+    "plain": {
+      "plan_cold": {
+        "kv_blocks": 1995,
+        "kv_tokens": 31920,
+        "max_running": 8,
+        "max_context_tokens": 31904,
+        "displaced_kv_blocks": 0,
+        "displaced_kv_basis": "",
+        "loaded_drafts": [],
+        "skipped_drafts": [],
+        "profiled": false,
+        "kv_tokens_vs_plain": 0,
+        "kv_ratio_vs_plain": 1.0
+      },
+      "engine": {
+        "kv_blocks": 2003,
+        "kv_tokens": 32048,
+        "max_context_tokens": 32048,
+        "planned_kv_blocks": [
+          2004
+        ],
+        "draft_bytes": 0,
+        "proposer": null,
+        "ledger": {
+          "weights": 16381470720,
+          "kv": 4728029184,
+          "state": 0,
+          "vision": 0,
+          "expert_cache": 0,
+          "workspace": 604034048,
+          "graph": 150994944,
+          "draft": 0,
+          "runtime": 48234496,
+          "reserve": 77353472
+        },
+        "reconciliation": {
+          "matches": true,
+          "difference_bytes": -381303808,
+          "tolerance_bytes": 1080440652
+        },
+        "kv_tokens_vs_plain": 0,
+        "kv_ratio_vs_plain": 1.0
+      },
+      "plan_warm": {
+        "kv_blocks": 1724,
+        "kv_tokens": 27584,
+        "max_running": 8,
+        "max_context_tokens": 27568,
+        "displaced_kv_blocks": 0,
+        "displaced_kv_basis": "",
+        "loaded_drafts": [],
+        "skipped_drafts": [],
+        "profiled": true,
+        "kv_tokens_vs_plain": 0,
+        "kv_ratio_vs_plain": 1.0
+      }
+    },
+    "dflash": {
+      "plan_cold": {
+        "kv_blocks": 751,
+        "kv_tokens": 12016,
+        "max_running": 8,
+        "max_context_tokens": 12000,
+        "displaced_kv_blocks": 973,
+        "displaced_kv_basis": "plain profile",
+        "loaded_drafts": [
+          "dflash"
+        ],
+        "skipped_drafts": [],
+        "profiled": false,
+        "kv_tokens_vs_plain": -19904,
+        "kv_ratio_vs_plain": 0.3764
+      },
+      "engine": {
+        "kv_blocks": 750,
+        "kv_tokens": 12000,
+        "max_context_tokens": 12000,
+        "planned_kv_blocks": [
+          751
+        ],
+        "draft_bytes": 2343012864,
+        "proposer": "DFlashProposer",
+        "ledger": {
+          "weights": 16381470720,
+          "kv": 1771831296,
+          "state": 0,
+          "vision": 0,
+          "expert_cache": 0,
+          "workspace": 604034048,
+          "graph": 753077760,
+          "draft": 2097252864,
+          "runtime": 0,
+          "reserve": 1168583680
+        },
+        "reconciliation": {
+          "matches": true,
+          "difference_bytes": -556454912,
+          "tolerance_bytes": 1110989772
+        },
+        "kv_tokens_vs_plain": -20048,
+        "kv_ratio_vs_plain": 0.3744
+      },
+      "plan_warm": {
+        "kv_blocks": 517,
+        "kv_tokens": 8272,
+        "max_running": 8,
+        "max_context_tokens": 8256,
+        "displaced_kv_blocks": 940,
+        "displaced_kv_basis": "plain profile",
+        "loaded_drafts": [
+          "dflash"
+        ],
+        "skipped_drafts": [],
+        "profiled": true,
+        "kv_tokens_vs_plain": -19312,
+        "kv_ratio_vs_plain": 0.2999
+      }
+    }
+  }
+}
