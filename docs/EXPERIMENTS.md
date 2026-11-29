@@ -1876,3 +1876,240 @@ speed table above was **not** run again: the rebase does not touch the decode st
   are displaced. `--host-kv` changes none of these numbers, as it should: the tier is host RAM.
   `ayaka plan` does not print the host tier's size at all, so the flag leaves no trace in its
   output; that is the memory milestone's plan, not this drafter's.
+
+## DFlash block drafting, and Ayaka against other engines, on NVIDIA L4 24 GB (2026-11-24) (#129)
+
+Same machine, settings and caveats as the foundation's section of 2026-11-24 above: one run per arm, so no `noise` band. Raw results: `dflash_bench.json`, `external_compare.json`, `kv_plan.json`, `plain_6543176.json`, `exactness_diagnostic.jsonl`.
+
+### Result
+
+Three prompts (`code`, `math`, `chat`), one request at a time, one run each. τ is tokens emitted per
+verify step, the bonus token included.
+
+| Target and arm | tok/s (mean of the 3 prompts) | Ratio over plain | τ (code / math / chat) |
+| --- | ---: | ---: | --- |
+| Qwen3-8B plain | 15.27 | 1.00× | |
+| Qwen3-8B, full block (k=15) | 23.05 | 1.51× | 2.21 / 2.76 / 1.74 |
+| Qwen3-8B, confidence cut 0.5 | 20.39 | 1.34× | 2.88 / 2.58 / 2.29 |
+| Qwen3-8B, context cap 256 | 23.06 | 1.51× | 2.21 / 2.76 / 1.74 |
+| Qwen3-8B, DFlash with lookup override at 6 | 23.27 | 1.52× | 2.25 / 2.76 / 1.74 |
+| Llama-3.1-8B plain | 15.74 | 1.00× | |
+| Llama-3.1-8B, full block (k=9) | 36.29 | 2.31× | 3.73 / 3.63 / 2.52 |
+| Llama-3.1-8B, confidence cut 0.5 | 30.33 | 1.93× | 3.56 / 3.66 / 2.41 |
+| Llama-3.1-8B, context cap 256 | 36.28 | 2.31× | 3.73 / 3.63 / 2.52 |
+
+- **Gate 1 (the drafter is right), on the real checkpoints.** `tests/speculative/test_dflash.py`
+  (GPU) passes for both: against the vendored reference run in float32, the cosine similarity of
+  the hidden states is at least 0.9996 (Qwen3-8B) and 0.9995 (Llama-3.1-8B), and the draft token
+  agrees at 1,274 of 1,274 (Qwen3-8B) and 1,315 of 1,315 (Llama-3.1-8B) of the 2,010 (Qwen3-8B) and
+  2,007 (Llama-3.1-8B) positions compared whose float32 margin between the best two logits is at least 0.25. **The test as I first
+  ran it failed**: it compared the bf16 engine with a bf16 reference at a margin of 0.05 and got
+  97.6% (1,784 of 1,828, Qwen3-8B) and 98.2% (1,883 of 1,918, Llama-3.1-8B) against the 99% bar.
+  bf16 logits near 16 to 32 move in steps of 0.0625 to 0.125, so a 0.05 margin is below the
+  rounding, and the reference itself, when compared with a float32 run, differs from it at no
+  position with a margin of 0.25. **I changed the test** (a float32 reference, a margin of 0.25,
+  and at least 1,000 positions instead of 1,500 because the larger margin keeps fewer of the positions)
+  and I report the first result as the one that failed the literal criterion.
+- **Gate 2 (the taps are right).** τ in the engine test (code and JSON prompts, 48 tokens, k=15 and
+  k=9): 8.55 on Qwen3-8B and 5.88 on Llama-3.1-8B, well above the 2.0 defect line. In the benchmark
+  (other prompts), τ is 2.21 on `code` and 2.76 on `math` for Qwen3-8B, above 2.0; `chat` is 1.74,
+  but the line applies to the edit and write classes.
+- **Memory (the displaced KV).** The plan's capacity (`kv_plan.json`, `kv_reserve_tokens` 2,048, one
+  request at a time):
+
+  | Target | Plain | With the drafter | Lost |
+  | --- | ---: | ---: | ---: |
+  | Qwen3-8B, DFlash | 30,368 tokens | 14,592 | 15,776 (52%) |
+  | Llama-3.1-8B-Instruct, DFlash | 37,136 | 18,288 | 18,848 (51%) |
+  | MiMo-7B-RL, MTP | 36,864 | 34,720 | 2,144 (5.8%) |
+  | Qwen3-8B, lookup | 30,368 | 29,152 | 1,216 (4.0%) |
+
+  The drafter's weights are 2.40 GB (Qwen3-8B) and 2.47 GB (Llama-3.1-8B). **DFlash gives up about
+  half of the context capacity of this card.** The plan's own "displaced" figures differ from these
+  differences (16,240, 18,848, 3,824 tokens) and I did not find out why; I report the capacities,
+  which are measured by the planner on both configurations. The lookup row means that even a drafter
+  with no weights costs 4% of the capacity, which I attribute to its verify scratch and have not
+  separated. Gate 4 of #129 (the context length lost is the one the plan says, within 5%) was not
+  run.
+- **Speed over plain, one request:** 1.51× (Qwen3-8B) and 2.31× (Llama-3.1-8B) with the full block.
+  The confidence cut loses to the full block on both (1.34× and 1.93×) at this card, so it is not
+  adopted. The context cap of 256 matches the full context (the prompts are short) and frees about
+  2,000 tokens of KV; its benefit on long contexts was not measured.
+
+### Against other engines (`external_compare.json`, `plain_6543176.json`)
+
+Qwen3-8B, bf16, greedy, 128 tokens, tok/s, one run each, on the same machine and the same prompts.
+`code_edit` copies and rewrites code in the prompt; `reasoning` is a short arithmetic question.
+
+| Runner | `code_edit` | `reasoning` |
+| --- | ---: | ---: |
+| Ayaka plain, commit `6543176` (no speculative code) | 15.29 | 15.27 |
+| Ayaka plain, this branch, speculation off | 15.27 | 15.26 |
+| `transformers` 5.22.1 plain (`generate`) | 15.08 | 15.10 |
+| `transformers` `prompt_lookup_num_tokens=4` | 21.13 | 16.82 |
+| Ayaka lookup (cost controller, k ≤ 8) | 23.49 | 17.54 |
+| z-lab/dflash reference loop (`tests/_support/dflash_reference.py`, `transformers`) | 37.18 | 16.54 |
+| Ayaka DFlash (full block, k=15) | 27.88 | 16.39 |
+
+- Ayaka's plain path did not change between `6543176` and this branch (15.29 against 15.27, 15.27
+  against 15.26) and is level with `transformers` (15.08, 15.10).
+- Ayaka's lookup is 1.11× `transformers`' prompt lookup on `code_edit` (23.49 against 21.13) and
+  1.04× on `reasoning`.
+- **The reference DFlash loop is faster than Ayaka's DFlash on `code_edit`** (37.18 against 27.88,
+  so Ayaka reaches 0.75× of it), with a mean of 3.43 tokens per step in the reference, and level on
+  `reasoning` (16.54 against 16.39). I did not measure where Ayaka's time goes (Gate 7, the draft
+  step's share of the round, was not run). The reference is not z-lab's code run as published (the
+  project does not run remote code): it is the vendored reproduction used by the parity test.
+- On `reasoning`, DFlash (16.39) is **below Ayaka's lookup (17.54)**, a ratio of 0.93.
+- MiMo-7B-RL: Ayaka plain 16.62 and 16.64, MTP 24.10 and 25.50. **The `transformers` baseline for
+  MiMo was not measured**: the checkpoint needs `trust_remote_code`, which the script does not set.
+
+### Exactness (`exactness_diagnostic.jsonl`)
+
+`exact_match_plain` is false for every DFlash arm in `dflash_bench.json`. I re-ran the full-block
+arm on Qwen3-8B (all three prompts) and found every sequence identical to plain; the Llama-3.1-8B
+arms and the other Qwen3-8B arms were not re-run, so their differences are **unexplained**.
+
+### Decisions
+
+- **The default stays off for DFlash.** The speed gates cannot be passed (one run per arm, no
+  concurrency 2, 4 or 8, and the two-request rows divide by the one-request plain run), and its
+  memory cost is large. At one request the single-run ratios are 1.51× (Qwen3-8B) and 2.31×
+  (Llama-3.1-8B) over plain.
+- **The confidence cut** (0.5) loses to the full block on both targets: not adopted. The context
+  cap matches the full context on these short prompts; its benefit on long contexts is unmeasured.
+- **DFlash in the roadmap.** The rule for moving it earlier needs a ratio over lookup of at least
+  1.20 on the agent session or the reasoning class at one request, and 1.0 at four. Measured:
+  0.93 on `reasoning` (16.39 against 17.54 tok/s); no agent session was run; four requests was not
+  run. **No evidence to move it.** The memory cost (about half the KV capacity) is a reason to keep
+  it opt-in.
+
+### Open before a default can be considered
+
+Five alternating pairs per arm; concurrency 2, 4 and 8 with a matching plain arm; why Ayaka's
+DFlash is 0.75× of the reference loop on `code_edit` (the draft step's share of a round was not
+measured); the memory gate (the context length lost against the plan); the unexplained
+differences above; an agent session class.
+
+## DFlash against plain decoding and lookup: five alternating pairs on NVIDIA L4 24 GB (2026-11-28) (#129)
+
+### Setup
+
+Native Linux (kernel `6.6.159+`), **NVIDIA L4** (`sm_89`, 23,659,151,360 bytes), driver `580.82.07`,
+CUDA `13.0`, Python `3.13.16`, `torch 2.14.1+cu130`, `flashinfer-python 0.7.4`, Intel Xeon @ 2.20 GHz
+(12 vCPUs). The code is this branch rebased onto `main` at `86cfd2c` (commit `b46822b`). Raw files:
+`benchmarks/results/2026-11-28-nvidia-l4/speculative/`.
+
+The protocol of #127 (`benchmarks/e2e/speculative_sweep.py`): 5 alternating pairs of fresh engines,
+Qwen/Qwen3-8B in bf16 with `--backends flashinfer,torch` and CUDA graphs, about 1,000 tokens of
+repository code before every prompt, **prefix cache off** in both engines (the drafter has no context
+for prompt positions the cache serves, the defect recorded above, not fixed), 256 greedy tokens with
+`ignore_eos`, the four prompt classes at concurrency 1, 2 and 4. Arm: `z-lab/Qwen3-8B-DFlash-b16`,
+fixed k = 15 (the full block), no confidence cut. Both engines of every pair use **512 KV blocks**
+and `kv_reserve_tokens` 4,096: the first attempt with the sweep's 1,024 blocks did not fit beside
+the drafter (`KV blocks fixed by the user: need 21229859328 bytes, have 20596772044`,
+`sweep_qwen3-8b_dflash_1024_blocks_refused.txt`) and measured nothing.
+
+### Speed (`sweep_qwen3-8b_dflash.json`)
+
+| Class | c=1 | c=2 | c=4 | Accepted per draft token |
+| --- | ---: | ---: | ---: | ---: |
+| code_edit | 6.827× (6.816–6.881; 14.5 → 99.3 tok/s) | 5.126× (5.117–5.140) | 3.347× (3.346–3.359) | 0.76–0.82 |
+| rag_extract | 4.135× (4.126–4.143; 14.5 → 60.0) | 2.253× (2.244–2.258) | 1.814× (1.807–1.819) | 0.27–0.38 |
+| creative_chat | 1.454× (1.449–1.455; 14.6 → 21.2) | 1.190× (1.190–1.193) | **0.883×** (0.883–0.884) | 0.07–0.08 |
+| json_tools | 1.560× (1.559–1.561; 14.6 → 22.7) | 1.256× (1.255–1.258) | **0.951×** (0.949–0.951) | 0.09 |
+
+The noise band is ±0.020 in every cell. Against lookup on the same model and protocol (#127's section;
+lookup ran with 1,024 blocks, each arm against its own plain engines):
+
+| Class | DFlash c=1 | Lookup c=1 | DFlash over lookup, c=1 | DFlash c=4 | Lookup c=4 | DFlash over lookup, c=4 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| code_edit | 6.827× | 4.027× | 1.70 | 3.347× | 2.865× | 1.17 |
+| rag_extract | 4.135× | 1.996× | 2.07 | 1.814× | 1.803× | 1.01 |
+| creative_chat | 1.454× | 1.002× | 1.45 | 0.883× | 1.001× | 0.88 |
+| json_tools | 1.560× | 2.054× | 0.76 | 0.951× | 1.851× | 0.51 |
+
+- **At one request DFlash is the fastest drafter measured on this card**: 99.3 tok/s on `code_edit`
+  against plain's 14.5, and above lookup on three classes of four.
+- **At four requests it slows two classes below plain** (`creative_chat` 0.883×, `json_tools`
+  0.951×), so the speed rule of #127 is **not met**. With a fixed full block every request carries 15
+  draft rows, a 64-row verify step at four requests, while only 7% to 9% of the drafts on those two
+  classes are accepted. Whether the cost controller avoids that, as it does for lookup on prose, was
+  **not measured**: this run used the fixed block.
+- **#129's rule for moving DFlash earlier** asks for 1.20 over lookup on the agent session or the
+  reasoning class at one request, and 1.0 at four. Neither class is in this protocol. On the four
+  classes run, DFlash is above 1.20 over lookup at one request on three, and below 1.0 at four on two.
+
+### Memory (`memory_plan_qwen3-8b.json`, `ayaka_plan_qwen3-8b_*.json`)
+
+`benchmarks/e2e/spec_memory_plan_check.py`, `kv_reserve_tokens` 2,048 and 8 requests at once, in a
+fresh start-up profile directory:
+
+| Arm | Plan, cold (KV tokens) | Engine built | Longest request | Drafter weights | Graph bytes | Sampling reserve |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| plain | 31,920 | 32,048 | 31,600 | | 150,994,944 | 77,353,472 |
+| DFlash | 8,272 (0.259) | 8,256 (0.258) | 8,256 | 2,097,252,864 | 604,704,256 | 1,168,583,680 |
+
+- **DFlash leaves a quarter of the context capacity on this card**: the drafter's weights, its
+  per-token context cache, the graphs of 16-row verify windows and the scratch of sampling 8 × 16
+  rows take the rest. The plan predicts the total (8,272 planned, 8,256 built; start-up reconciliation
+  matched) where the run of 2026-11-24 planned about half.
+- **The plan's breakdown understates what the drafter displaces.** Its `displaced_kv_blocks` is 960
+  (15,360 tokens), while the arm has 23,648 fewer tokens than plain: the field counts the drafter's
+  weights and cache and leaves out the wider verify windows' graphs and sampling reserve.
+- `ayaka plan` through the command line, with the start-up profile an engine of other settings had
+  saved on this machine, planned 15,536 tokens for DFlash and 31,616 plain: the plan depends on the
+  saved profile, as #128's section records.
+
+### GPU test
+
+`AYAKA_REQUIRE_GPU=1 uv run pytest -m gpu tests/speculative/test_dflash.py -k Qwen3-8B` (`b46822b`):
+**1 passed** in 165 s (the plan loads the drafter, greedy ids equal plain decoding's, at least 2
+tokens accepted per round, hidden-state cosine and draft agreement with the vendored float32
+reference). The Llama-3.1-8B case was **not run**: that checkpoint is not on this machine.
+
+### Decisions
+
+- **The default stays off for DFlash.** It is the fastest drafter at one request, but it slows two
+  classes below plain at four requests with the full block, and it takes three quarters of the
+  context capacity on this card.
+- **Open:** DFlash with the cost controller at several concurrencies; the agent-session and reasoning
+  classes #129's rule names; the prefix-cache defect; Llama-3.1-8B; the plan's displaced-KV field.
+
+### Again after the rebase on the memory stack (2026-11-29)
+
+The same machine profile (NVIDIA L4, 23,659,151,360 bytes, driver `580.82.07`, CUDA `13.0`, Python
+`3.13.16`, `torch 2.14.1+cu130`, `flashinfer-python 0.7.4`, kernel `6.6.159+`, 12 vCPUs), with this
+branch rebased onto `main` at `fd3b9a8` (#141 and #142). Raw files:
+`benchmarks/results/2026-11-29-nvidia-l4/speculative/`. The speed tables above were **not** run again.
+
+- **Parity on both checkpoints** (`gpu_tests_dflash.txt`):
+  `test_dflash_real_checkpoints_draft_like_the_reference_without_changing_the_ids` **passed** for
+  Qwen/Qwen3-8B with z-lab/Qwen3-8B-DFlash-b16 (194 s) and, for the first time, for
+  unsloth/Llama-3.1-8B-Instruct with z-lab/LLaMA3.1-8B-Instruct-DFlash-UltraChat (166 s): greedy ids
+  equal plain decoding's, at least two tokens per round, and the hidden states and drafts agree with
+  the vendored float32 reference.
+- **The displaced-KV field, fixed.** It priced the drafter against a "plain" budget computed from the
+  drafter's own start-up profile, so the verify windows' graphs and sampling peak cancelled out and
+  only the weights were counted (15,360 tokens). It now uses plain decoding's own start-up profile
+  when the machine has one (the profile key no longer lets lookup or a drafter share it) and says
+  which it used (`displaced_kv_basis`). `spec_memory_plan_check.py --shared-profiles`
+  (`memory_plan_qwen3-8b_dflash_shared_profiles.json`; `kv_reserve_tokens` 2,048, 8 requests):
+
+  | Arm | Plan, cold (KV tokens) | Engine built | Plan, warm | Displaced, cold plan | Displaced, warm plan |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | plain | 31,920 | 32,048 | 27,584 | | |
+  | DFlash | 12,016 | 12,000 | 8,272 | 973 blocks, plain profile | 940 blocks, plain profile |
+
+  The cold field (973 blocks = 15,568 tokens) is exactly the plain warm plan less DFlash's cold plan.
+  The warm one is computed in the same process right after the DFlash engine closed, and its plain
+  side came out at 1,457 blocks instead of 1,724: about 630 MB less free memory. I attribute that to
+  memory a closed DFlash engine still leaves on the device (its verify graphs took 604,704,256 bytes
+  on 2026-11-28) but have **not** measured it; a fresh `ayaka plan` process does not see it. The
+  warm-to-warm difference of the two engines is 1,207 blocks (19,312 tokens): DFlash leaves **30%**
+  of plain decoding's context on this card, the same 8,272 tokens as on 2026-11-28.
+- **Profile directories matter.** Without `--shared-profiles` (`memory_plan_qwen3-8b_dflash.json`)
+  each arm runs in a fresh directory, the drafter's plan finds no plain profile, and the field says
+  so (`draft only`, 960 blocks warm).
+- **Open:** what a closed DFlash engine leaves on the device; DFlash with the cost controller; the
+  agent-session and reasoning classes; the prefix-cache defect.

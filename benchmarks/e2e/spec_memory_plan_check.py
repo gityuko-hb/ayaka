@@ -1,6 +1,7 @@
 """What a speculative drafter takes from the KV cache: the plan, the running engine, the plan again.
 
-For each arm (plain decoding first, then the drafter), in a fresh start-up profile directory:
+For each arm (plain decoding first, then the drafter), in a fresh start-up profile directory
+(``--shared-profiles``: one directory for every arm, so the drafter's plans see plain decoding's):
 
 1. ``plan_engine`` cold, which is what ``ayaka plan`` prints (no profile saved yet);
 2. the engine that plan builds: the KV blocks it allocated, the drafter's bytes in its ledger and
@@ -64,13 +65,16 @@ def _plan_row(config: EngineConfig) -> dict[str, Any]:
         "max_running": plan.max_running,
         "max_context_tokens": plan.max_context_tokens,
         "displaced_kv_blocks": plan.displaced_kv_blocks,
+        "displaced_kv_basis": plan.displaced_kv_basis,
         "loaded_drafts": list(plan.budget.loaded_drafts),
         "skipped_drafts": [list(item) for item in plan.budget.skipped],
         "profiled": plan.profiled,
     }
 
 
-def _arm(model: str, spec: SpeculativeConfig, args: argparse.Namespace) -> dict[str, Any]:
+def _arm(
+    model: str, spec: SpeculativeConfig, args: argparse.Namespace, shared: str | None
+) -> dict[str, Any]:
     config = EngineConfig(
         source=ModelSourceConfig(model, offline=True),
         device=DeviceConfig(
@@ -80,8 +84,8 @@ def _arm(model: str, spec: SpeculativeConfig, args: argparse.Namespace) -> dict[
         scheduler=SchedulerConfig(max_running=args.max_running),
         speculative=spec,
     )
-    with tempfile.TemporaryDirectory(prefix="ayaka-profile-") as profiles:
-        os.environ["AYAKA_CACHE_DIR"] = profiles
+    with tempfile.TemporaryDirectory(prefix="ayaka-profile-") as fresh:
+        os.environ["AYAKA_CACHE_DIR"] = shared or fresh
         cold = _plan_row(config)
         with LLM.from_config(config) as llm:
             engine = llm.engine
@@ -118,9 +122,17 @@ def main() -> None:
     parser.add_argument("--arm", action="append", default=[], help="name=field:value,...")
     parser.add_argument("--kv-reserve", type=int, default=2048)
     parser.add_argument("--max-running", type=int, default=8)
+    parser.add_argument(
+        "--shared-profiles",
+        action="store_true",
+        help="run every arm in one profile directory, plain first, so a drafter's warm plan sees "
+        "the profile plain decoding saved (what a machine that ran plain decoding once has)",
+    )
     args = parser.parse_args()
     arms = [("plain", SpeculativeConfig()), *(_parse_arm(text) for text in args.arm)]
-    results = {name: _arm(args.model, spec, args) for name, spec in arms}
+    with tempfile.TemporaryDirectory(prefix="ayaka-profiles-") as shared:
+        directory = shared if args.shared_profiles else None
+        results = {name: _arm(args.model, spec, args, directory) for name, spec in arms}
     plain = results["plain"]
     for name, row in results.items():
         for stage in ("plan_cold", "engine", "plan_warm"):
@@ -136,6 +148,7 @@ def main() -> None:
             "model": args.model,
             "kv_reserve_tokens": args.kv_reserve,
             "max_running": args.max_running,
+            "shared_profiles": args.shared_profiles,
             "arms": {name: spec.method if spec.enabled else "off" for name, spec in arms},
             "results": results,
         },
