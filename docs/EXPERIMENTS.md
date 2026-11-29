@@ -1304,6 +1304,26 @@ reconciliation with the default buckets, on this card.
 The 4 GB RTX 3050 (WSL2) the roadmap also names: not on this machine. The decode-step speedups
 that justify the default are #99's (on this card, batch 1, fp16); nothing here re-measures them.
 
+### Again after the rebase on the memory stack (2026-11-29)
+
+The same machine profile (NVIDIA L4, 23,659,151,360 bytes, driver `580.82.07`, CUDA `13.0`, Python
+`3.13.16`, `torch 2.14.1+cu130`, `flashinfer-python 0.7.4`, kernel `6.6.159+`, 12 vCPUs), with this
+branch rebased onto `main` at `fd3b9a8` (the host KV tier, pool resize and OOM recovery of #141 and
+#142). Raw files: `benchmarks/results/2026-11-29-nvidia-l4/cuda-graph-default/`.
+
+- **Qwen3-1.7B, `cuda_graph_default_check.py`** (`qwen3-1.7b.json`): the engine with no graph flag
+  captures buckets 1, 2, 4 and 8 (25,165,824, 0, 20,971,520 and 104,857,600 bytes, 1.6 to 1.7 s
+  each) and reconciles with a difference of 0 (tolerance 1,119,457,203); with `cuda_graph=False` it
+  captures nothing and reconciles at −302,044,160 (tolerance 992,123,008); both give the same 64
+  greedy ids. Every number equals the 2026-11-28 row above. The Qwen3-8B row was not run again.
+- **The command line** (`startup_cli.txt`): `ayaka run` prints `decode in CUDA graphs` with no flag
+  and leaves it out with `--no-cuda-graph`, both exiting 0. This time `ayaka serve` ran until
+  `/health` answered 200 before it was stopped: with no flag it captured decode buckets 1 and 2
+  (92,274,688 bytes in 3.4 s) and reconciled with a difference of 0; with `--no-cuda-graph` it
+  captured nothing and reconciled with a difference of 0. Both stopped cleanly on SIGINT.
+- **The gates on this branch**: `ruff check`, `ruff format --check` and `pyright` clean;
+  `pytest -m "not gpu and not integration"`: 6,012 passed, 13 skipped.
+
 ## Speculative decoding: the foundation and the lookup drafter, on NVIDIA L4 24 GB (2026-11-24) (#127)
 
 ### Setup and thresholds
