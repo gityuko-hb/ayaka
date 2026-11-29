@@ -402,10 +402,11 @@ class CausalLM(nn.Module, ABC):
     ) -> None:
         """Fill the rows of a quantized layer's parameter that the stored tensor ``name`` covers."""
         method, local, in_features, out_features = quantized
+        dim = method.part_dim(local)
         if target is None:
             parameter = self.get_parameter(name)
             rows = out_features
-            span, first = int(parameter.shape[0]), 0
+            span, first = int(parameter.shape[dim]), 0
         else:
             fused, _, rows, position = self._part_index()[name]
             parameter = self.get_parameter(fused)
@@ -418,7 +419,7 @@ class CausalLM(nn.Module, ABC):
                 f"{list(tensor.shape)}",
                 context={"parameter": name},
             )
-        method.fill(local, parameter[first : first + span], tensor)
+        method.fill(local, parameter.narrow(dim, first, span), tensor)
 
     def _quantized_owner(self, name: str) -> tuple[QuantMethod, str, int, int] | None:
         """``(method, local name, in, out features)`` of a parameter of a quantized layer."""

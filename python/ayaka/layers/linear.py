@@ -56,6 +56,11 @@ class Linear(nn.Module):
         self.weight = weight
         self.weight_scale: nn.Parameter | None
         self.register_parameter("weight_scale", scale)
+        extra = self.method.create_extra(in_features, out_features, dtype=dtype, device=device)
+        self.weight_zero_point: nn.Parameter | None
+        self.register_parameter("weight_zero_point", extra.get("weight_zero_point"))
+        self.input_scale: nn.Parameter | None
+        self.register_parameter("input_scale", extra.get("input_scale"))
         self.bias: nn.Parameter | None = (
             nn.Parameter(torch.empty(out_features, dtype=dtype, device=device), requires_grad=False)
             if bias
@@ -66,5 +71,14 @@ class Linear(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Project ``x`` of shape ``[..., in_features]`` to ``[..., out_features]``."""
         out = x.new_empty((*x.shape[:-1], self.out_features))
-        self.method.apply(self._ops, x, self.weight, self.weight_scale, self.bias, out)
+        self.method.apply(
+            self._ops,
+            x,
+            self.weight,
+            self.weight_scale,
+            self.bias,
+            out,
+            zero_point=self.weight_zero_point,
+            input_scale=self.input_scale,
+        )
         return out
