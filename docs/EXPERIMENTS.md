@@ -1849,3 +1849,30 @@ greedy ids equal plain decoding's on three prompts of 48 tokens, that pooled acc
   not (prose 0.51 to 0.55, below 0.70), and MTP's exactness has not been checked in float32.
 - **Open:** the position ablation; a float32 run of MTP against plain; the draft head's share of a
   round; FP8 MiMo.
+
+### Again after the rebase on the memory stack (2026-11-29)
+
+The same machine profile (NVIDIA L4, 23,659,151,360 bytes, driver `580.82.07`, CUDA `13.0`, Python
+`3.13.16`, `torch 2.14.1+cu130`, `flashinfer-python 0.7.4`, kernel `6.6.159+`, 12 vCPUs), with this
+branch rebased onto `main` at `fd3b9a8`, which has the host KV tier, the KV pool resize and the OOM
+recovery of #141 and #142. Raw files: `benchmarks/results/2026-11-29-nvidia-l4/speculative/`. The
+speed table above was **not** run again: the rebase does not touch the decode step.
+
+- **A defect the rebase brought in, fixed.** The drafter kept the KV buffers it was given at
+  start-up, and #142's `resize_kv_pool` reallocates the pool and remaps its blocks: after a resize
+  the drafter wrote and read the old storage while the target used the new one. Verification kept
+  the ids right, but the drafts were made from the wrong KV and the old pool stayed allocated. The
+  runner now hands the new buffers to a drafter that reads the paged KV (`KVReadingProposer`), and
+  the drafter drops the graphs it captured over the old ones.
+  `test_a_kv_pool_resize_rebinds_the_prediction_layer_to_the_new_storage` checks it on the tiny
+  MiMo checkpoint (and fails without the fix).
+- **GPU test** (`gpu_tests_mtp.txt`): `test_mimo_7b_rl_drafts_from_its_prediction_layer_without_changing_the_ids`
+  **passed** in 147 s on XiaomiMiMo/MiMo-7B-RL (revision `732bc55`).
+- **The plan with the host KV tier** (`ayaka_plan_mimo_mtp.txt`, `ayaka plan XiaomiMiMo/MiMo-7B-RL
+  --speculative mtp [--host-kv] --output json`): the drafter's 421,580,800 bytes are counted as
+  `draft_bytes`, apart from the 15,245,238,272 bytes of the target; `bytes_per_token` is 151,552,
+  which is 37 layers of 8 KV heads of 128 in bf16, so the prediction layer's KV is in every block of
+  the one paged group (and a block the host tier offloads carries it); 238 blocks (3,808 tokens)
+  are displaced. `--host-kv` changes none of these numbers, as it should: the tier is host RAM.
+  `ayaka plan` does not print the host tier's size at all, so the flag leaves no trace in its
+  output; that is the memory milestone's plan, not this drafter's.

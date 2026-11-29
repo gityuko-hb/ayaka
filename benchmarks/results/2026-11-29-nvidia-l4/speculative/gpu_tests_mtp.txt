@@ -1,0 +1,17 @@
+============================= test session starts ==============================
+platform linux -- Python 3.13.16, pytest-9.2.0, pluggy-1.7.0
+rootdir: /content/wt/mtp
+configfile: pyproject.toml
+plugins: platformdirs-4.14.5, cov-7.1.0, anyio-4.16.0
+collected 4 items / 3 deselected / 1 selected
+
+tests/speculative/test_mtp.py .                                          [100%]
+
+==================================== PASSES ====================================
+============================= slowest 10 durations =============================
+146.57s call     tests/speculative/test_mtp.py::test_mimo_7b_rl_drafts_from_its_prediction_layer_without_changing_the_ids
+
+(2 durations < 0.005s hidden.  Use -vv to show these durations.)
+=========================== short test summary info ============================
+PASSED tests/speculative/test_mtp.py::test_mimo_7b_rl_drafts_from_its_prediction_layer_without_changing_the_ids
+================= 1 passed, 3 deselected in 148.44s (0:02:28) ==================
