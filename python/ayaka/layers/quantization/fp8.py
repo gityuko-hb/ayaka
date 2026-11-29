@@ -22,9 +22,9 @@ from ayaka.utils.dtypes import DType
 from ayaka.utils.math_utils import div_ceil
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
-    from ayaka.ops.linear import LinearOps
+    from ayaka.ops.linear import LinearOps, W4Packing
     from ayaka.weights.quant import QuantFormat
 
 __all__ = ["Fp8Method"]
@@ -69,6 +69,23 @@ class Fp8Method:
         )
         return weight, scale
 
+    def create_extra(
+        self,
+        in_features: int,
+        out_features: int,
+        *,
+        dtype: torch.dtype,
+        device: torch.device | str | None,
+    ) -> Mapping[str, nn.Parameter]:
+        """FP8 layers use dynamic per-token activation scaling (no extra stored parameters)."""
+        del in_features, out_features, dtype, device
+        return {}
+
+    def part_dim(self, parameter: str) -> int:
+        """FP8 weights and scales stack fused parts along dimension 0."""
+        del parameter
+        return 0
+
     def stored_shape(self, parameter: str, rows: int, in_features: int) -> tuple[int, ...]:
         """The weight and bias as stored; the scale in the recipe's own layout."""
         if parameter != _SCALE:
@@ -80,6 +97,8 @@ class Fp8Method:
                 return (rows, 1)
             case "block":
                 return self._scale_shape(rows, in_features)
+            case "group":
+                raise ModelLoadError("Fp8Method does not support group-quantized scales")
 
     def part_rows(self, parameter: str, rows: Sequence[int]) -> tuple[int, ...]:
         """Scale rows of block parts: every part but the last must be whole blocks.
@@ -120,11 +139,16 @@ class Fp8Method:
         scale: torch.Tensor | None,
         bias: torch.Tensor | None,
         out: torch.Tensor,
+        *,
+        zero_point: torch.Tensor | None = None,
+        input_scale: torch.Tensor | None = None,
+        packing: W4Packing | None = None,
     ) -> None:
-        """``ops.scaled_linear`` with this recipe's block."""
+        """``ops.scaled_linear`` with this recipe's block and optional activation scale."""
+        del zero_point, packing
         if scale is None:  # create() always makes one; this narrows the type
             raise ModelLoadError("an 8-bit linear layer has no weight_scale")
-        ops.scaled_linear(x, weight, scale, bias, out, block=self._block)
+        ops.scaled_linear(x, weight, scale, bias, out, block=self._block, input_scale=input_scale)
 
     def _scale_shape(self, rows: int, in_features: int) -> tuple[int, ...]:
         if self._block is None:

@@ -113,7 +113,7 @@ class CausalLM(nn.Module, ABC):
     #: that does not refuses a quantized checkpoint instead of misreading it.
     quantizable: ClassVar[bool] = False
     #: Supported quantization producers when ``quantizable`` is True.
-    supported_quants: ClassVar[tuple[str, ...]] = ("fp8", "compressed-tensors")
+    supported_quants: ClassVar[tuple[str, ...]] = ("fp8", "compressed-tensors", "awq", "gptq")
 
     def __init__(
         self,
@@ -199,6 +199,14 @@ class CausalLM(nn.Module, ABC):
         for module in self.modules():
             if isinstance(module, RotaryEmbedding):
                 module.reset_cache()
+
+    def finalize_weights(self) -> None:
+        """Prepare loaded weights for execution (e.g. W4A16 GPU repacking) outside CUDA graphs."""
+        from ayaka.layers.linear import Linear
+
+        for module in self.modules():
+            if isinstance(module, Linear):
+                module.finalize_weights()
 
     def stored_parts(self, name: str) -> tuple[tuple[str, int], ...]:
         """The checkpoint tensors that parameter ``name`` is fused from, with their rows.
@@ -402,10 +410,11 @@ class CausalLM(nn.Module, ABC):
     ) -> None:
         """Fill the rows of a quantized layer's parameter that the stored tensor ``name`` covers."""
         method, local, in_features, out_features = quantized
+        dim = method.part_dim(local)
         if target is None:
             parameter = self.get_parameter(name)
             rows = out_features
-            span, first = int(parameter.shape[0]), 0
+            span, first = int(parameter.shape[dim]), 0
         else:
             fused, _, rows, position = self._part_index()[name]
             parameter = self.get_parameter(fused)
@@ -418,7 +427,7 @@ class CausalLM(nn.Module, ABC):
                 f"{list(tensor.shape)}",
                 context={"parameter": name},
             )
-        method.fill(local, parameter[first : first + span], tensor)
+        method.fill(local, parameter.narrow(dim, first, span), tensor)
 
     def _quantized_owner(self, name: str) -> tuple[QuantMethod, str, int, int] | None:
         """``(method, local name, in, out features)`` of a parameter of a quantized layer."""

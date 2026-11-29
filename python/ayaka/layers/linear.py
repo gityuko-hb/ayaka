@@ -12,6 +12,7 @@ from ayaka.layers.quantization.method import UNQUANTIZED
 if TYPE_CHECKING:
     from ayaka.layers.quantization.method import QuantMethod
     from ayaka.ops.backend import OpsBackend
+    from ayaka.ops.linear import W4Packing
 
 __all__ = ["Linear"]
 
@@ -56,15 +57,51 @@ class Linear(nn.Module):
         self.weight = weight
         self.weight_scale: nn.Parameter | None
         self.register_parameter("weight_scale", scale)
+        extra = self.method.create_extra(in_features, out_features, dtype=dtype, device=device)
+        self.weight_zero_point: nn.Parameter | None
+        self.register_parameter("weight_zero_point", extra.get("weight_zero_point"))
+        self.input_scale: nn.Parameter | None
+        self.register_parameter("input_scale", extra.get("input_scale"))
         self.bias: nn.Parameter | None = (
             nn.Parameter(torch.empty(out_features, dtype=dtype, device=device), requires_grad=False)
             if bias
             else None
         )
         self._ops = ops.linear
+        self._runtime_packing: W4Packing | None = None
+
+    def finalize_weights(self) -> None:
+        """Repack quantized weights into the fast GPU layout at startup, outside CUDA graphs."""
+        from ayaka.layers.quantization.w4a16 import W4A16Method, repack_w4a16_tensors
+
+        if not isinstance(self.method, W4A16Method) or self.weight_scale is None:
+            return
+        if not self.weight.is_cuda or self._runtime_packing == "marlin":
+            return
+        new_w, new_s, new_z = repack_w4a16_tensors(
+            self.weight.data,
+            self.weight_scale.data,
+            None if self.weight_zero_point is None else self.weight_zero_point.data,
+            packing=self.method.packing,
+        )
+        self.weight = nn.Parameter(new_w, requires_grad=False)
+        self.weight_scale = nn.Parameter(new_s, requires_grad=False)
+        if new_z is not None:
+            self.weight_zero_point = nn.Parameter(new_z, requires_grad=False)
+        self._runtime_packing = "marlin"
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Project ``x`` of shape ``[..., in_features]`` to ``[..., out_features]``."""
         out = x.new_empty((*x.shape[:-1], self.out_features))
-        self.method.apply(self._ops, x, self.weight, self.weight_scale, self.bias, out)
+        self.method.apply(
+            self._ops,
+            x,
+            self.weight,
+            self.weight_scale,
+            self.bias,
+            out,
+            zero_point=self.weight_zero_point,
+            input_scale=self.input_scale,
+            packing=self._runtime_packing,
+        )
         return out

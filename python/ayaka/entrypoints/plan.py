@@ -187,11 +187,31 @@ def plan_lines(plan: EnginePlan, model: str) -> list[str]:
             "loads safetensors checkpoints only."
         )
     if plan.quantization is not None:
-        lines.insert(
-            -1,
-            f"quantized  {plan.quantization}: weights stay 8 bit and are dequantized in slices "
-            "before each product, slower than 16-bit weights (no FP8 matrix kernel yet)",
-        )
+        if plan.quantization.startswith("int4/"):
+            detail = (
+                "4-bit group-quantized weights (W4A16 Triton/Marlin kernel)"
+                if plan.capabilities.supports_w4a16_kernel
+                else "4-bit group-quantized weights (dequantized on host)"
+            )
+            lines.insert(-1, f"quantized  {plan.quantization}: {detail}")
+        elif plan.capabilities.supports_fp8_gemm:
+            lines.insert(
+                -1,
+                f"quantized  {plan.quantization}: weights stay 8 bit and run through native "
+                f"FP8 Tensor Core kernels on {plan.capabilities.arch}",
+            )
+        elif plan.capabilities.supports_w4a16_kernel:
+            lines.insert(
+                -1,
+                f"quantized  {plan.quantization}: weights stay 8 bit and run through weight-only "
+                f"W8A16 kernels on {plan.capabilities.arch} (no native FP8 tensor cores)",
+            )
+        else:
+            lines.insert(
+                -1,
+                f"quantized  {plan.quantization}: weights stay 8 bit and are dequantized in slices "
+                "before each product, slower than 16-bit weights (no FP8 matrix kernel yet)",
+            )
     return lines
 
 

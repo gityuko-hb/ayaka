@@ -167,6 +167,41 @@ machine = "NVIDIA A100-SXM4-80GB, Linux"
 status = "runs"
 result = "benchmarks/results/2026-11-27-nvidia-a100-sxm4-80gb/bench-gpt-oss-20b/results.json"
 
+[[row]]
+model = "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8"
+precision = "FP8 per-tensor (native sm_89 _scaled_mm), bf16 compute, --kv-reserve-tokens 16384 (round 1 of 3)"
+machine = "NVIDIA L4 24 GB, Linux"
+status = "runs"
+result = "benchmarks/results/2026-11-29-nvidia-l4/m07-quant/llama-3.1-8b-fp8-r1/results.json"
+
+[[row]]
+model = "RedHatAI/phi-4-FP8-dynamic"
+precision = "FP8 per-row (native sm_89 _scaled_mm), bf16 compute (quick run)"
+machine = "NVIDIA L4 24 GB, Linux"
+status = "runs"
+result = "benchmarks/results/2026-11-29-nvidia-l4/m07-quant/phi-4-fp8-dynamic/results.json"
+
+[[row]]
+model = "Qwen/Qwen3-8B-FP8"
+precision = "FP8 128x128 block (Triton sm_89), bf16 compute, --kv-reserve-tokens 16384 (round 1 of 3)"
+machine = "NVIDIA L4 24 GB, Linux"
+status = "runs"
+result = "benchmarks/results/2026-11-29-nvidia-l4/m07-quant/qwen3-8b-fp8-r1/results.json"
+
+[[row]]
+model = "Qwen/Qwen3-8B-AWQ"
+precision = "W4A16 INT4 AWQ g128 (Triton sm_89), bf16 compute, --kv-reserve-tokens 16384 (round 1 of 3)"
+machine = "NVIDIA L4 24 GB, Linux"
+status = "runs"
+result = "benchmarks/results/2026-11-29-nvidia-l4/m07-quant/qwen3-8b-awq-r1/results.json"
+
+[[row]]
+model = "casperhansen/llama-3.2-3b-instruct-awq"
+precision = "W4A16 INT4 AWQ g128 (Triton sm_89), fp16 compute, --kv-reserve-tokens 16384 (quick run)"
+machine = "NVIDIA L4 24 GB, Linux"
+status = "runs"
+result = "benchmarks/results/2026-11-29-nvidia-l4/m07-quant/llama-3.2-3b-awq/results.json"
+
 [[quality]]
 model = "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8"
 precision = "FP8 weights (one scale per tensor), bf16 compute"
@@ -180,3 +215,24 @@ precision = "FP8 weights (128 x 128 blocks), bf16 compute"
 machine = "NVIDIA L4 24 GB, Linux"
 reference = "Qwen/Qwen3-8B, bf16"
 result = "benchmarks/results/2026-11-24-nvidia-l4/quant-kl-qwen3-8b.json"
+
+[[quality]]
+model = "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8"
+precision = "FP8 per-tensor (native sm_89 _scaled_mm), bf16 compute"
+machine = "NVIDIA L4 24 GB, Linux"
+reference = "unsloth/Llama-3.1-8B-Instruct, bf16"
+result = "benchmarks/results/2026-11-29-nvidia-l4/m07-quant/quant-kl-llama-3.1-8b-fp8.json"
+
+[[quality]]
+model = "Qwen/Qwen3-8B-FP8"
+precision = "FP8 128x128 block (Triton sm_89), bf16 compute"
+machine = "NVIDIA L4 24 GB, Linux"
+reference = "Qwen/Qwen3-8B, bf16"
+result = "benchmarks/results/2026-11-29-nvidia-l4/m07-quant/quant-kl-qwen3-8b-fp8.json"
+
+[[quality]]
+model = "Qwen/Qwen3-8B-AWQ"
+precision = "W4A16 INT4 AWQ g128 (Triton sm_89), bf16 compute"
+machine = "NVIDIA L4 24 GB, Linux"
+reference = "Qwen/Qwen3-8B, bf16"
+result = "benchmarks/results/2026-11-29-nvidia-l4/m07-quant/quant-kl-qwen3-8b-awq.json"

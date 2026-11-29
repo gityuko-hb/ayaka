@@ -30,13 +30,27 @@ if TYPE_CHECKING:
     from ayaka.configs.device import DeviceConfig
     from ayaka.device.info import DeviceInfo, DeviceKind
 
-__all__ = ["DeviceCapabilities", "device_capabilities", "running_on_wsl"]
+__all__ = ["DeviceCapabilities", "device_capabilities", "parse_sm_arch", "running_on_wsl"]
 
 #: The first architecture with bf16 arithmetic (Ampere).
 _BF16_FROM: Final = (8, 0)
+#: The first architecture with native FP8 Tensor Core GEMM (Ada Lovelace).
+_FP8_GEMM_FROM: Final = (8, 9)
+#: The first architecture with native W4A16 INT4/Marlin/Triton kernels (Ampere).
+_W4A16_KERNEL_FROM: Final = (8, 0)
 #: CUDA graphs need a GPU the driver can capture on; every architecture CUDA 12+ supports can.
 _GRAPH_FROM: Final = (5, 0)
 _OSRELEASE: Final = Path("/proc/sys/kernel/osrelease")
+
+
+def parse_sm_arch(arch: str) -> tuple[int, int] | None:
+    """Parse ``"sm_<major><minor>"`` into ``(major, minor)``, or ``None`` for ``"cpu"``."""
+    if not arch.startswith("sm_"):
+        return None
+    digits = arch.removeprefix("sm_")
+    if len(digits) < 2 or not digits.isdigit():
+        return None
+    return int(digits[:-1]), int(digits[-1])
 
 
 @cache
@@ -76,6 +90,17 @@ class DeviceCapabilities:
     platform: str
     wsl: bool
     total_bytes: int
+    compute_capability: tuple[int, int] = (0, 0)
+
+    @property
+    def supports_fp8_gemm(self) -> bool:
+        """Whether this device has native FP8 Tensor Core GEMM (``sm_89`` and newer)."""
+        return self.kind == "cuda" and self.compute_capability >= _FP8_GEMM_FROM
+
+    @property
+    def supports_w4a16_kernel(self) -> bool:
+        """Whether this device supports fast W4A16 INT4/Marlin/Triton kernels (``sm_80``+)."""
+        return self.kind == "cuda" and self.compute_capability >= _W4A16_KERNEL_FROM
 
     def problems(self, config: DeviceConfig) -> list[str]:
         """Everything ``config`` asks for that this device lacks; empty when it fits."""
@@ -149,4 +174,5 @@ def device_capabilities(
         platform=sys.platform if platform is None else platform,
         wsl=running_on_wsl() if wsl is None else wsl,
         total_bytes=info.total_bytes,
+        compute_capability=info.compute_capability if info.kind == "cuda" else (0, 0),
     )

@@ -49,7 +49,7 @@ from typing import IO, Any, Final
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 SCHEMA: Final = "ayaka.compare/1"
-QUANTIZED: Final = ("q2", "q3", "q4", "q5", "q6", "q8", "iq")
+QUANTIZED: Final = ("q2", "q3", "q4", "q5", "q6", "q8", "iq", "fp8", "int4", "w4", "awq", "gptq")
 #: Names of one precision: Ayaka says fp16, llama.cpp says f16.
 _PRECISIONS: Final = {"fp16": "f16", "float16": "f16", "fp32": "f32", "float32": "f32"}
 

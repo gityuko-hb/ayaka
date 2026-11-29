@@ -2,15 +2,33 @@
 
 from __future__ import annotations
 
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 import torch
 from torch.nn import functional
 
 from ayaka.core.errors import BackendError
 from ayaka.ops.backends.torch._checks import require_compute_dtype, require_like
+from ayaka.ops.backends.torch.fp8_gemm import can_use_scaled_mm, has_triton, scaled_mm_linear
 
-__all__ = ["SLICE_BYTES", "dequantize_rows", "linear", "scaled_linear", "slice_rows"]
+if TYPE_CHECKING:
+    from ayaka.ops.linear import W4Packing
+
+__all__ = [
+    "SLICE_BYTES",
+    "dequantize_rows",
+    "dequantize_w4a16",
+    "linear",
+    "scaled_linear",
+    "slice_rows",
+    "w4a16_linear",
+]
+
+#: Bit shifts to unpack AWQ-interleaved 4-bit nibbles in output order [0..7].
+_AWQ_SHIFTS: Final[tuple[int, ...]] = (0, 16, 4, 20, 8, 24, 12, 28)
+#: Bit shifts to unpack sequential 4-bit nibbles in order [0..7].
+_SEQ_SHIFTS: Final[tuple[int, ...]] = (0, 4, 8, 12, 16, 20, 24, 28)
+_VALID_W4_PACKINGS: Final = frozenset({"awq", "gptq", "packed_k", "marlin"})
 
 
 def linear(
@@ -39,6 +57,17 @@ SLICE_BYTES: Final = 64 * 2**20
 _FP8_DTYPES: Final = (torch.float8_e4m3fn, torch.float8_e5m2)
 #: One float32 buffer and one compute-dtype buffer per device, compute dtype and size.
 _workspaces: dict[tuple[torch.device, torch.dtype, int], tuple[torch.Tensor, torch.Tensor]] = {}
+#: Cached int32 shift tensors per (device, shifts) so unpack never reallocates inside a call.
+_shift_cache: dict[tuple[torch.device, tuple[int, ...]], torch.Tensor] = {}
+
+
+def _shifts(device: torch.device, values: tuple[int, ...]) -> torch.Tensor:
+    key = (device, values)
+    found = _shift_cache.get(key)
+    if found is None:
+        found = torch.tensor(values, dtype=torch.int32, device=device)
+        _shift_cache[key] = found
+    return found
 
 
 def _workspace(
@@ -62,23 +91,15 @@ def _workspace(
     return found
 
 
-def scaled_linear(
+def _validate_scaled_args(
     x: torch.Tensor,
     weight: torch.Tensor,
     scale: torch.Tensor,
     bias: torch.Tensor | None,
     out: torch.Tensor,
-    *,
     block: tuple[int, int] | None,
-) -> None:
-    """Dequantize a bounded slice of rows at a time into the compute dtype and multiply.
-
-    No PyTorch op multiplies an 8-bit weight by a 16-bit activation on every device, so the
-    weight stays 8 bit in memory and each slice of at most :data:`SLICE_BYTES` (in float32) is
-    turned into the compute dtype for its product. Every slice starts on a block boundary, so
-    a row is dequantized with the same scale whichever slice holds it: the dequantized weight
-    does not depend on the slicing, and the product only by the rounding of the matrix kernel.
-    """
+    input_scale: torch.Tensor | None,
+) -> tuple[int, int]:
     op = "linear.scaled_linear"
     require_compute_dtype(op, "x", x)
     if weight.ndim != 2 or weight.dtype not in _FP8_DTYPES:
@@ -105,14 +126,57 @@ def scaled_linear(
             (-(-out_features // rows), -(-in_features // columns)),
             torch.float32,
         )
+    if input_scale is not None and (
+        input_scale.dtype != torch.float32
+        or input_scale.device != x.device
+        or input_scale.numel() != 1
+    ):
+        raise BackendError(
+            f"{op}: input_scale must be a 1-element float32 tensor on {x.device}, got "
+            f"{list(input_scale.shape)} {input_scale.dtype} on {input_scale.device}",
+            context={"op": op, "argument": "input_scale"},
+        )
     if bias is not None:
         require_like(op, "bias", bias, (out_features,), x.dtype)
     require_like(op, "out", out, (*x.shape[:-1], out_features), x.dtype)
     if not out.is_contiguous():
         raise BackendError(f"{op}: out must be contiguous", context={"op": op, "argument": "out"})
+    return out_features, in_features
 
+
+def scaled_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    bias: torch.Tensor | None,
+    out: torch.Tensor,
+    *,
+    block: tuple[int, int] | None,
+    input_scale: torch.Tensor | None = None,
+) -> None:
+    """Run an 8-bit floating linear projection: fast FP8 on ``sm_89``+, slice fallback elsewhere."""
+    out_features, in_features = _validate_scaled_args(
+        x, weight, scale, bias, out, block, input_scale
+    )
     flat_x = x.reshape(-1, in_features)
     flat_out = out.view(-1, out_features)
+    if can_use_scaled_mm(flat_x, weight, scale, block=block):
+        scaled_mm_linear(flat_x, weight, scale, bias, flat_out, input_scale=input_scale)
+        return
+    if flat_x.is_cuda and has_triton():
+        from ayaka.ops.backends.triton.fp8_block import (
+            can_use_triton_block_fp8,
+            can_use_triton_w8a16,
+            triton_block_fp8_linear,
+            triton_w8a16_rowwise_linear,
+        )
+
+        if block is not None and can_use_triton_block_fp8(flat_x, weight, scale, block=block):
+            triton_block_fp8_linear(flat_x, weight, scale, bias, flat_out, block=block)
+            return
+        if block is None and can_use_triton_w8a16(flat_x, weight, scale, block=None):
+            triton_w8a16_rowwise_linear(flat_x, weight, scale, bias, flat_out)
+            return
     step = slice_rows(out_features, in_features, block)
     exact, rounded = _workspace(x.device, x.dtype, max(step * in_features, SLICE_BYTES // 4))
     for start in range(0, out_features, step):
@@ -166,3 +230,249 @@ def dequantize_rows(
     expanded = scales.repeat_interleave(block_rows, dim=0)[:count]
     expanded = expanded.repeat_interleave(block_columns, dim=1)[:, :in_features]
     return rows.mul_(expanded)
+
+
+def _unpack_u4_last_dim(packed: torch.Tensor, shifts: tuple[int, ...]) -> torch.Tensor:
+    """Unpack 8 unsigned 4-bit values from each int32 along the last dimension."""
+    sh = _shifts(packed.device, shifts)
+    return ((packed.unsqueeze(-1) >> sh) & 0xF).reshape(*packed.shape[:-1], packed.shape[-1] * 8)
+
+
+def _unpack_u4_first_dim(packed: torch.Tensor, shifts: tuple[int, ...]) -> torch.Tensor:
+    """Unpack 8 unsigned 4-bit values from each int32 along dimension 0."""
+    sh = _shifts(packed.device, shifts).view(1, 8, 1)
+    unpacked = ((packed.unsqueeze(1) >> sh) & 0xF).reshape(packed.shape[0] * 8, packed.shape[1])
+    return unpacked
+
+
+def dequantize_w4a16(
+    qweight: torch.Tensor,
+    scales: torch.Tensor,
+    qzeros: torch.Tensor | None,
+    *,
+    group_size: int = 128,
+    packing: W4Packing = "awq",
+    symmetric: bool = False,
+    zp_offset: int = 0,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Dequantize a packed W4A16 weight into ``[out_features, in_features]`` in ``dtype``."""
+    op = "linear.w4a16_linear"
+    if packing not in _VALID_W4_PACKINGS:
+        raise BackendError(
+            f"{op}: unknown W4A16 packing {packing!r}",
+            context={"op": op, "argument": "packing"},
+        )
+    if group_size < 1:
+        raise BackendError(
+            f"{op}: group_size must be positive, got {group_size}",
+            context={"op": op, "argument": "group_size"},
+        )
+
+    if packing == "awq":
+        # qweight: [K, N // 8], scales: [K // G, N], qzeros: [K // G, N // 8]
+        w_u4 = _unpack_u4_last_dim(qweight, _AWQ_SHIFTS).to(torch.float32)  # [K, N]
+        if symmetric or qzeros is None:
+            zeros = torch.full_like(scales, 8.0, dtype=torch.float32)
+        else:
+            zeros = _unpack_u4_last_dim(qzeros, _AWQ_SHIFTS).to(torch.float32) + float(zp_offset)
+        z_exp = zeros.repeat_interleave(group_size, dim=0)
+        s_exp = scales.to(torch.float32).repeat_interleave(group_size, dim=0)
+        return ((w_u4 - z_exp) * s_exp).t().to(dtype)
+
+    if packing in ("gptq", "marlin"):
+        # qweight: [K // 8, N], scales: [K // G, N], qzeros: [K // G, N // 8]
+        w_u4 = _unpack_u4_first_dim(qweight, _SEQ_SHIFTS).to(torch.float32)  # [K, N]
+        if symmetric or qzeros is None:
+            zeros = torch.full_like(scales, 8.0, dtype=torch.float32)
+        else:
+            zeros = _unpack_u4_last_dim(qzeros, _SEQ_SHIFTS).to(torch.float32) + float(zp_offset)
+        z_exp = zeros.repeat_interleave(group_size, dim=0)
+        s_exp = scales.to(torch.float32).repeat_interleave(group_size, dim=0)
+        return ((w_u4 - z_exp) * s_exp).t().to(dtype)
+
+    # packing == "packed_k": qweight [N, K // 8], scales [N, K // G], qzeros [N, (K // G) // 8]
+    w_u4 = _unpack_u4_last_dim(qweight, _SEQ_SHIFTS).to(torch.float32)  # [N, K]
+    if symmetric or qzeros is None:
+        zeros = torch.full_like(scales, 8.0, dtype=torch.float32)
+    elif qzeros.dtype == torch.int32 and qzeros.shape[-1] * 8 == scales.shape[-1]:
+        zeros = _unpack_u4_last_dim(qzeros, _SEQ_SHIFTS).to(torch.float32) + float(zp_offset)
+    else:
+        zeros = qzeros.to(torch.float32) + float(zp_offset)
+    z_exp = zeros.repeat_interleave(group_size, dim=1)
+    s_exp = scales.to(torch.float32).repeat_interleave(group_size, dim=1)
+    return ((w_u4 - z_exp) * s_exp).to(dtype)
+
+
+def _w4a16_dims(
+    qweight: torch.Tensor,
+    scales: torch.Tensor,
+    qzeros: torch.Tensor | None,
+    *,
+    group_size: int,
+    packing: W4Packing,
+    symmetric: bool,
+) -> tuple[int, int]:
+    op = "linear.w4a16_linear"
+    if packing not in _VALID_W4_PACKINGS:
+        raise BackendError(
+            f"{op}: unknown W4A16 packing {packing!r}",
+            context={"op": op, "argument": "packing"},
+        )
+    if qweight.ndim != 2 or qweight.dtype != torch.int32:
+        raise BackendError(
+            f"{op}: qweight must be a 2-d int32 tensor, got {list(qweight.shape)} {qweight.dtype}",
+            context={"op": op, "argument": "qweight"},
+        )
+    if group_size < 1:
+        raise BackendError(
+            f"{op}: group_size must be positive, got {group_size}",
+            context={"op": op, "argument": "group_size"},
+        )
+    if packing == "awq":
+        in_features = int(qweight.shape[0])
+        out_features = int(qweight.shape[1]) * 8
+        if in_features % group_size != 0:
+            raise BackendError(
+                f"{op}: in_features ({in_features}) must be divisible by group_size ({group_size})",
+                context={"op": op, "argument": "group_size"},
+            )
+        num_groups = in_features // group_size
+        if tuple(scales.shape) != (num_groups, out_features):
+            raise BackendError(
+                f"{op}: scales must be [{num_groups}, {out_features}], got {list(scales.shape)}",
+                context={"op": op, "argument": "scales"},
+            )
+        if (
+            not symmetric
+            and qzeros is not None
+            and tuple(qzeros.shape)
+            != (
+                num_groups,
+                out_features // 8,
+            )
+        ):
+            raise BackendError(
+                f"{op}: qzeros must be [{num_groups}, {out_features // 8}], got "
+                f"{list(qzeros.shape)}",
+                context={"op": op, "argument": "qzeros"},
+            )
+        return out_features, in_features
+
+    if packing in ("gptq", "marlin"):
+        in_features = int(qweight.shape[0]) * 8
+        out_features = int(qweight.shape[1])
+        if in_features % group_size != 0:
+            raise BackendError(
+                f"{op}: in_features ({in_features}) must be divisible by group_size ({group_size})",
+                context={"op": op, "argument": "group_size"},
+            )
+        num_groups = in_features // group_size
+        if tuple(scales.shape) != (num_groups, out_features):
+            raise BackendError(
+                f"{op}: scales must be [{num_groups}, {out_features}], got {list(scales.shape)}",
+                context={"op": op, "argument": "scales"},
+            )
+        if (
+            not symmetric
+            and qzeros is not None
+            and tuple(qzeros.shape)
+            != (
+                num_groups,
+                out_features // 8,
+            )
+        ):
+            raise BackendError(
+                f"{op}: qzeros must be [{num_groups}, {out_features // 8}], got "
+                f"{list(qzeros.shape)}",
+                context={"op": op, "argument": "qzeros"},
+            )
+        return out_features, in_features
+
+    # packed_k
+    out_features = int(qweight.shape[0])
+    in_features = int(qweight.shape[1]) * 8
+    if in_features % group_size != 0:
+        raise BackendError(
+            f"{op}: in_features ({in_features}) must be divisible by group_size ({group_size})",
+            context={"op": op, "argument": "group_size"},
+        )
+    num_groups = in_features // group_size
+    if tuple(scales.shape) != (out_features, num_groups):
+        raise BackendError(
+            f"{op}: scales must be [{out_features}, {num_groups}], got {list(scales.shape)}",
+            context={"op": op, "argument": "scales"},
+        )
+    return out_features, in_features
+
+
+def w4a16_linear(
+    x: torch.Tensor,
+    qweight: torch.Tensor,
+    scales: torch.Tensor,
+    qzeros: torch.Tensor | None,
+    bias: torch.Tensor | None,
+    out: torch.Tensor,
+    *,
+    group_size: int = 128,
+    packing: W4Packing = "awq",
+    symmetric: bool = False,
+    zp_offset: int = 0,
+) -> None:
+    """Reference W4A16 linear: unpack 4-bit group-quantized weights and multiply."""
+    op = "linear.w4a16_linear"
+    require_compute_dtype(op, "x", x)
+    out_features, in_features = _w4a16_dims(
+        qweight, scales, qzeros, group_size=group_size, packing=packing, symmetric=symmetric
+    )
+    if x.shape[-1] != in_features:
+        raise BackendError(
+            f"{op}: x has {x.shape[-1]} features but weight takes {in_features}",
+            context={"op": op, "argument": "x"},
+        )
+    if qweight.device != x.device or scales.device != x.device:
+        raise BackendError(
+            f"{op}: qweight and scales must live on {x.device}",
+            context={"op": op, "argument": "qweight"},
+        )
+    if qzeros is not None and qzeros.device != x.device:
+        raise BackendError(
+            f"{op}: qzeros must live on {x.device}",
+            context={"op": op, "argument": "qzeros"},
+        )
+    if bias is not None:
+        require_like(op, "bias", bias, (out_features,), x.dtype)
+    require_like(op, "out", out, (*x.shape[:-1], out_features), x.dtype)
+    if not out.is_contiguous():
+        raise BackendError(f"{op}: out must be contiguous", context={"op": op, "argument": "out"})
+
+    if x.is_cuda and has_triton():
+        from ayaka.ops.backends.triton.w4a16 import can_use_triton_w4a16, triton_w4a16_linear
+
+        flat_x = x.reshape(-1, in_features)
+        flat_out = out.view(-1, out_features)
+        if can_use_triton_w4a16(flat_x, qweight, group_size=group_size, packing=packing):
+            triton_w4a16_linear(
+                flat_x,
+                qweight,
+                scales,
+                qzeros,
+                bias,
+                flat_out,
+                group_size=group_size,
+                symmetric=symmetric,
+                zp_offset=zp_offset,
+            )
+            return
+
+    dense = dequantize_w4a16(
+        qweight,
+        scales,
+        qzeros,
+        group_size=group_size,
+        packing=packing,
+        symmetric=symmetric,
+        zp_offset=zp_offset,
+        dtype=x.dtype,
+    )
+    out.copy_(functional.linear(x, dense, bias))
