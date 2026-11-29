@@ -1,0 +1,46 @@
+### ayaka run Qwen/Qwen3-1.7B --device cuda --dtype bf16 --backends flashinfer,torch --offline  -p 'Say hello.' --max-tokens 16
+ayaka: running Qwen/Qwen3-1.7B on cuda in bf16 (ops backends: flashinfer, torch, decode in CUDA graphs)
+saved startup profile measured 0 bytes of runtime memory, below the 200409088-byte NVML/CUDA gap observed now; planning with 200409088 bytes
+ I'm a new user. I'm trying to understand how to use the API
+### exit 0
+### ayaka run Qwen/Qwen3-1.7B --device cuda --dtype bf16 --backends flashinfer,torch --offline --no-cuda-graph -p 'Say hello.' --max-tokens 16
+ayaka: running Qwen/Qwen3-1.7B on cuda in bf16 (ops backends: flashinfer, torch)
+ I'm a new user. I'm trying to understand how to use the API
+### exit 0
+### ayaka serve Qwen/Qwen3-1.7B --device cuda --dtype bf16 --backends flashinfer,torch --offline  --port 18431 (stopped once /health is 200)
+ayaka: serving Qwen/Qwen3-1.7B as Qwen/Qwen3-1.7B on cuda in bf16 (ops backends: flashinfer, torch, decode in CUDA graphs)
+ayaka: reasoning parser: none; tool-call parser: none (requests with tools get 400); API key: none; CORS: off
+ayaka: listening on http://127.0.0.1:18431; loading Qwen/Qwen3-1.7B
+2026-11-29T13:35:53.897Z INFO     ayaka.engine.build: device: cuda:0 NVIDIA L4 sm_89 22.5 GiB
+2026-11-29T13:35:55.573Z INFO     ayaka.ops.backend: ops backends for cuda bf16 (cuda graph): norm=torch, activation=torch, embedding=torch, linear=torch, rope=torch, kvcache=torch, attention=flashinfer, sampling=torch, moe=torch, linear_attention=flashinfer, mla=flashinfer
+2026-11-29T13:35:55.673Z INFO     ayaka.engine.build: device free cross-check: NVML 23455727616 bytes before the backend, CUDA 23255318528 bytes after it (200409088 bytes runtime gap)
+2026-11-29T13:35:55.696Z INFO     ayaka.engine.build: planning with the startup profile measured before: 248643584 bytes of runtime memory, 147483 activation bytes per token, 0 bytes of graphs
+2026-11-29T13:35:57.176Z INFO     ayaka.model_loader.loader: loaded Qwen3ForCausalLM from /root/.cache/huggingface/hub/models--Qwen--Qwen3-1.7B/snapshots/70d244cc86ccca08cf5af4e1e306ecf908b1ad5e onto cuda:0 as bf16 in 1.5s
+2026-11-29T13:35:57.176Z INFO     ayaka.engine.build: memory plan: 9493 KV blocks fit across 1 group(s), 7681 allocated for up to 3 running requests (40960 tokens each at most)
+2026-11-29T13:36:01.683Z INFO     ayaka.engine.profile: startup run: 2048-token prefill peaked 302044160 bytes above its inputs in 0.224s; sampling 3 rows peaked 32382464 bytes; the allocator holds 820525056 bytes beyond weights and KV; runtime outside the allocator 248643584 bytes; eager decode {1: '54.32ms', 2: '57.33ms'}
+2026-11-29T13:36:05.085Z INFO     ayaka.execution.graph: captured CUDA graphs for decode buckets [1, 2] and verify buckets []: 92274688 bytes in 3.4s
+2026-11-29T13:36:05.086Z INFO     ayaka.engine.startup: memory ledger 18729672192 bytes, allocator plus runtime 18729672192 bytes (difference 0, tolerance 936483609); the driver reports 18867159040 bytes lost since the baseline (diagnostic difference 137486848); plan: 21110154854 usable, 2345572762 headroom
+ayaka: froze 537515 start-up objects out of the garbage collector's view
+ayaka: ready: Qwen/Qwen3-1.7B on http://127.0.0.1:18431
+### /health answered 200
+ayaka: stopping: new requests get 503; requests in flight have 30 s to finish (a second signal exits at once)
+ayaka: stopped
+### exit 0
+### ayaka serve Qwen/Qwen3-1.7B --device cuda --dtype bf16 --backends flashinfer,torch --offline --no-cuda-graph --port 18431 (stopped once /health is 200)
+ayaka: serving Qwen/Qwen3-1.7B as Qwen/Qwen3-1.7B on cuda in bf16 (ops backends: flashinfer, torch)
+ayaka: reasoning parser: none; tool-call parser: none (requests with tools get 400); API key: none; CORS: off
+ayaka: listening on http://127.0.0.1:18431; loading Qwen/Qwen3-1.7B
+2026-11-29T13:36:09.329Z INFO     ayaka.engine.build: device: cuda:0 NVIDIA L4 sm_89 22.5 GiB
+2026-11-29T13:36:11.071Z INFO     ayaka.ops.backend: ops backends for cuda bf16: norm=torch, activation=torch, embedding=torch, linear=torch, rope=torch, kvcache=torch, attention=flashinfer, sampling=torch, moe=torch, linear_attention=flashinfer, mla=flashinfer
+2026-11-29T13:36:11.176Z INFO     ayaka.engine.build: device free cross-check: NVML 23455727616 bytes before the backend, CUDA 23255318528 bytes after it (200409088 bytes runtime gap)
+2026-11-29T13:36:11.199Z INFO     ayaka.engine.build: planning with the startup profile measured before: 248643584 bytes of runtime memory, 147483 activation bytes per token, 92274688 bytes of graphs
+2026-11-29T13:36:12.766Z INFO     ayaka.model_loader.loader: loaded Qwen3ForCausalLM from /root/.cache/huggingface/hub/models--Qwen--Qwen3-1.7B/snapshots/70d244cc86ccca08cf5af4e1e306ecf908b1ad5e onto cuda:0 as bf16 in 1.6s
+2026-11-29T13:36:12.766Z INFO     ayaka.engine.build: memory plan: 9493 KV blocks fit across 1 group(s), 7681 allocated for up to 3 running requests (40960 tokens each at most)
+2026-11-29T13:36:17.314Z INFO     ayaka.engine.profile: startup run: 2048-token prefill peaked 302044160 bytes above its inputs in 0.223s; sampling 3 rows peaked 32382464 bytes; the allocator holds 820525056 bytes beyond weights and KV; runtime outside the allocator 248643584 bytes; eager decode {1: '53.25ms', 2: '54.96ms'}
+2026-11-29T13:36:17.314Z INFO     ayaka.engine.startup: memory ledger 18637397504 bytes, allocator plus runtime 18637397504 bytes (difference 0, tolerance 931869875); the driver reports 18605015040 bytes lost since the baseline (diagnostic difference -32382464); plan: 21110154854 usable, 2345572762 headroom
+ayaka: froze 537304 start-up objects out of the garbage collector's view
+ayaka: ready: Qwen/Qwen3-1.7B on http://127.0.0.1:18431
+### /health answered 200
+ayaka: stopping: new requests get 503; requests in flight have 30 s to finish (a second signal exits at once)
+ayaka: stopped
+### exit 0
