@@ -786,7 +786,7 @@ The raw files of the three sections above record the revisions they ran by the h
 branches were rewritten to correct the commit author (same trees): `c6259e7` is `002bf86`, `4906553` is `e3ac2fc`,
 `ac99081` is `264e068`, `25b195c` is `3e5cf60`, `745760b` is `dd44f6b`.
 
-## M1 decision gates and FP8 KV check on NVIDIA L4 24 GB (`sm_89`, native Linux) (#62)
+## GPU execution decision gates and FP8 KV check on NVIDIA L4 24 GB (`sm_89`, native Linux) (#62)
 
 ### Setup and thresholds, written before the run
 
@@ -845,9 +845,9 @@ Pre-registration commit: `07a85e3` (before any run below). Raw JSON files:
 | prefill | 64 | 256 / 2048 | 2.79e-4 | 0.03889 | 0.1336 | 0.1679 | 1.26× |
 | prefill | 128 | 256 / 2048 | 2.80e-4 | 0.03830 | 0.2125 | 0.2109 | 0.99× |
 
-  **Implication for 0.2 / M3:** FlashInfer `0.7.4` on `sm_89` can read `e4m3fn` KV for capacity
-  (halving KV memory, opt-in with quality gating in M6), but it is slower than `fp16` KV at batch 1
-  up to 8K context, so the 0.2 release statement keeps the host-tier conversation-switching claim
+  **Implication for 0.2 and the models and quantization milestone:** FlashInfer `0.7.4` on
+  `sm_89` can read `e4m3fn` KV for capacity (halving KV memory, opt-in with quality gating in the
+  fast quantized kernels milestone), but it is slower than `fp16` KV at batch 1 up to 8K context, so the 0.2 release statement keeps the host-tier conversation-switching claim
   rather than promising an 8-bit KV speedup before `kops`.
 
 **2. Attention per op (`attention-fp16.json`, `attention-bf16.json`, warmup 5, repeat 50, ms):**
@@ -1259,3 +1259,367 @@ canonical geometry (`kv_lora_rank = 512`, `qk_rope_head_dim = 64`, `qk_nope_head
 - **Greedy parity vs Hugging Face**: `16/16` exact token match on a 32-token prompt (`exact_greedy_match_vs_hf = true`).
 - **Warm prefix cache + CUDA graphs**: `16` cached tokens reused, generating `16` warm decode tokens in `60.3 ms`.
 - **Latent KV cache sizing**: `4,608 B/tok` for the 4-layer model (`69,120 B/tok` scaled to 60 layers vs `491,520 B/tok` standard 16-head bf16 KV, `0.140625x`, an 85.94% reduction).
+## Speculative decoding: the foundation and the lookup drafter, on NVIDIA L4 24 GB (2026-11-24) (#127)
+
+### Setup and thresholds
+
+The thresholds are the ones fixed in #127 before any run. Machine: native Linux
+(kernel `6.6.159+`), **NVIDIA L4** (`sm_89`), driver `580.82.07`, CUDA `13.0`, Python `3.13.16`,
+`torch 2.14.1+cu130`, `flashinfer-python 0.7.4`, `transformers 5.22.1`. Every run is bf16 with
+`--backends flashinfer,torch --cuda-graph`, greedy, 128 generated tokens with `ignore_eos`. Raw
+results: `benchmarks/results/2026-11-24-nvidia-l4/speculative/` (`cost_table.json`,
+`lookup_bench.json`, `kv_plan.json`, `plain_6543176.json`, `exactness_diagnostic.jsonl`,
+`cost_table_oom_default_kv.txt`). The code was the working tree on top of `6543176`
+(`cost_table.json` records `6543176…-dirty`).
+
+**What these runs are not.** The issues require at least five alternating pairs of arms, each on a
+fresh engine, with every run kept, and a `noise` band taken from the spread of the baseline runs.
+**The scripts here run each configuration once** (one value per prompt), so no `noise` band, no
+"worst pair" and no median exist, and the ratios below are single-run ratios. The speed gates cannot
+be passed or failed on this evidence; they are reported as measured and **every default stays off**.
+Concurrency 2 and 8 were not measured for lookup.
+
+### Gate 0: what a step with more rows costs (`cost_table.json`)
+
+Median of eight repeats, in ms per step, 32-token prompts, B requests each with `1 + k` rows. `*`
+means a captured graph was replayed. The same positions are re-run on every repeat.
+
+| Model | Mode | B | k=0 | k=1 | k=2 | k=3 | k=4 | k=8 | k=15 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3-8B bf16 | graph | 1 | 65.0* | 73.2 | 73.5 | 73.6 | 73.9 | 74.9 | 76.6 |
+| Qwen3-8B bf16 | graph | 2 | 68.8* | 73.6 | 73.8 | 74.4 | 74.9 | 82.3 | 84.5 |
+| Qwen3-8B bf16 | graph | 4 | 69.5* | 75.0 | 75.5 | 76.5 | 82.8 | 85.5 | 90.2 |
+| Qwen3-8B bf16 | graph | 8 | 70.6* | 76.9 | 83.6 | 84.9 | 86.4 | 92.6 | 103.5 |
+| Qwen3-8B bf16 | eager | 1 | 69.6 | 73.2 | 73.3 | 73.4 | 73.4 | 74.3 | 76.1 |
+| Qwen3-8B bf16 | eager | 8 | 74.3 | 76.5 | 83.2 | 84.5 | 86.0 | 92.1 | 102.7 |
+| Qwen3-8B-FP8 | graph | 1 | 562.7* | 574.5 | 575.0 | 575.4 | 575.6 | 577.1 | 579.0 |
+| Qwen3-8B-FP8 | graph | 8 | 571.5* | 579.1 | 582.6 | 583.8 | 584.6 | 597.6 | 607.7 |
+| MiMo-7B-RL bf16 | graph | 1 | 59.7* | 65.8 | 65.9 | 66.0 | 66.2 | 67.2 | 68.4 |
+| MiMo-7B-RL bf16 | graph | 8 | 63.4* | 69.0 | 75.0 | 76.3 | 77.3 | 84.3 | 94.7 |
+
+(The full 112-row table, with 2 and 4 requests, is in the JSON.)
+
+- **Extra rows are nearly free at one request, and cost more as requests multiply.** Qwen3-8B, one
+  request: going from 2 rows (k=1) to 16 rows (k=15) adds 4.6% (73.2 to 76.6 ms). At eight requests
+  the same step adds 35% (76.9 to 103.5 ms), a 128-row step.
+- **A step with drafts does not use the decode graph here.** In every row with k ≥ 1 no captured
+  graph was replayed (`replayed_graph` is false), so the 2-row step costs 73.2 ms against 65.0 ms
+  for the graphed 1-row step, 12.6% more, and the same as the eager runs. A round must therefore
+  accept about 0.13 tokens on average just to break even on Qwen3-8B at one request. This harness
+  calls the runner directly with synthetic drafts, so it shows that the verify step was not replayed
+  *in this harness*; it does not show what the engine does for lookup requests. **Gate 3 is
+  only partly covered.** `tests/execution/test_graph.py::test_verify_graph_replay_matches_eager_and_one_sync`
+  (GPU, tiny model, torch fp32 and fp16, flashinfer fp16) passes: a replayed verify window draws the
+  tokens of eager decode, with one synchronization. It was not run for a real 8B model, for every
+  bucket it captures, or for the memory the verify graphs take.
+- **The FP8 hypothesis, on the cost side, holds.** On Qwen3-8B-FP8 a 2-row step costs 574.5 ms
+  against 562.7 ms for one row (+2.1%), and a 16-row step 579.0 ms (+2.9%): the dequantization
+  dominates and the rows are nearly free. **Whether lookup gains much more on FP8 end to end was not
+  measured**: no FP8 generation was run with a drafter.
+- **First run: invalid, then fixed.** The first cost-table run wrote 4 rows that were all errors
+  (`schedule() called while a step is in flight`): the script called the scheduler again without
+  completing a step, and passed a `StepInput` field that does not exist. It was rewritten to build
+  every timed step from one scheduled template. The Qwen3-8B graph row then ran out of memory in the
+  sampler on the 128-row step with the default cache sizing (`cost_table_oom_default_kv.txt`: the
+  start-up logged "planning with 200409088 bytes" for the largest step, and float32 copies of
+  128 × 151,936 logits are 77 MB each). The published table uses a fixed 130-block cache so the step
+  fits. **This is a finding about the memory plan: a wide verify window (eight requests at k=15)
+  needs more scratch than the plan reserved with that cached start-up profile.**
+
+### Lookup (#127), Qwen3-8B (`lookup_bench.json`)
+
+Three prompts (`code_edit` copies and edits code in the prompt, `rag_extract` copies a block, then
+summarizes, `creative_chat` is prose). Tokens per second, one run each; ratio over the plain run of
+the same prompt (plain: 15.23, 15.19, 15.25 tok/s).
+
+| Arm | code_edit | rag_extract | creative_chat | Acceptance (draft tokens accepted / drafted) |
+| --- | ---: | ---: | ---: | --- |
+| lookup, cost controller, k ≤ 8 | 22.37 (1.47×) | 17.00 (1.12×) | 16.75 (1.10×) | 0.58 / 0.42 / 0.21 |
+| lookup, fixed k=4 | 21.67 (1.42×) | 16.72 (1.10×) | 16.33 (1.07×) | 0.65 / 0.48 / 0.25 |
+| lookup with the request's `prediction` (cost, k ≤ 8) | 28.55 (1.88×) | 16.56 (1.09×) | 16.31 (1.07×) | 0.67 / 0.34 / 0.21 |
+| token recycling, cost, k ≤ 6 | 20.39 (1.34×) | 16.40 (1.08×) | 18.65 (1.22×) | 0.21 / 0.08 / 0.21 |
+| plain, 4 requests (total tok/s) | 57.53 | 56.58 | 57.51 | |
+| lookup, cost, 4 requests | 78.43 (1.36×) | 61.58 (1.09×) | 60.90 (1.06×) | 0.67 / 0.55 / 0.29 |
+
+With a prediction, 50 of the 61 accepted draft tokens on `code_edit` came from it.
+
+- **Direction.** No class is below plain in any lookup arm, one request or four. At least one class
+  is at least 1.10 (`code_edit`, 1.47× and 1.36×). That is the shape the default-on rule asks for,
+  but with one run per arm the rule's "worst pair above 1.0" and the noise band cannot be computed.
+- **Token recycling** wins on `creative_chat` (1.22× against lookup's 1.10×) and loses on the other
+  two classes. No verdict: it stays experimental and is neither dropped nor promoted until a paired
+  run.
+- **Controller (Gate 5).** The cost controller is at or above fixed k=4 on all three classes (22.37
+  against 21.67, 17.00 against 16.72, 16.75 against 16.33), but the sweep over k in 1, 2, 3, 4, 6, 8
+  the gate asks for was not run, so it is **not decided** whether the cost controller beats the best
+  fixed k.
+- **Exactness (Gate 1, GPU).** Greedy token ids differed from plain in four of the twelve
+  single-request rows (`exact_match_plain` false: `lookup_cost_b1` on `rag_extract` and
+  `creative_chat`, `lookup_fixed4_b1` on `code_edit` and `rag_extract`). The script only compares
+  whole sequences, so I re-ran the cost arm and, at the first differing token, read the plain run's
+  two best logprobs (`exactness_diagnostic.jsonl`): on `rag_extract` the sequences first differ at
+  token 117, where plain's two best tokens have the same logprob (-0.6932 and -0.6932, a margin of
+  0.0 nats, an exact tie in bf16) and the speculative run took the second one. `code_edit` and
+  `creative_chat` were identical in that re-run. That is the near-tie case Gate 1 sets apart, and
+  it is **not** "zero differing token ids"; the other three differing rows were not re-run, so
+  they are **unexplained**. The one-point χ² tests and the KV equality checks of Gate 1 are unit
+  tests (`tests/speculative`, CPU), not GPU runs in this section.
+
+### Memory (`kv_plan.json`)
+
+The plan's KV capacity for Qwen3-8B with `kv_reserve_tokens` 2,048: 30,368 tokens plain and 29,152
+with the lookup drafter, **4.0% fewer**, although the drafter has no weights. I attribute it to the
+scratch of the verify window and have not separated it.
+
+### Decisions
+
+- **The default stays off for lookup.** The speed gates cannot be passed (one run per arm, no
+  concurrency 2 or 8), and Gate 3 (graphs) was checked only on tiny models. This is the "otherwise it
+  stays off" branch of Gate 4; it is not a finding that lookup does not pay: at one request the
+  single-run ratios are 1.07× to 1.88× over plain on Qwen3-8B, and no class is below plain.
+- **Cap on k.** Unchanged at 8 for lookup (6 for token recycling). The cost table shows a 128-row
+  step (8 requests at k=15) costs 35% more than a 16-row one and needs more scratch than the plan
+  reserves; a cap on the total rows of a step is a follow-up, not decided here.
+- **Controller.** The cost controller stays the config default, unproven against the best fixed k.
+- **Token recycling** stays experimental: no verdict until a paired run.
+- **Cross-request corpus.** Nothing measured, no decision. The multi-token-prediction drafter is
+  #128 and the block drafter #129.
+
+### Open before a default can be considered
+
+Five alternating pairs per arm on fresh engines; concurrency 2, 4 and 8 with a matching plain arm;
+the controller sweep over k; the verify-window graph gate on a real model; the three unexplained
+differing rows above; a reserve in the memory plan for the widest verify window; an agent session
+class.
+
+## Lookup on NVIDIA L4 24 GB: five alternating pairs, exactness in float32, rebased on Serving Core v2 (2026-11-28) (#127)
+
+### Setup
+
+Native Linux (kernel `6.6.159+`), **NVIDIA L4** (`sm_89`, 23,659,151,360 bytes), driver `580.82.07`,
+CUDA `13.0`, Python `3.13.16`, `torch 2.14.1+cu130`, `flashinfer-python 0.7.4`,
+`transformers 5.22.2`, Intel Xeon @ 2.20 GHz (12 vCPUs). The code is this branch rebased onto `main`
+at `86cfd2c` (Serving Core v2), commit `b3ea438` (the later commits of the branch change benchmark scripts only). Raw files: `benchmarks/results/2026-11-28-nvidia-l4/speculative/`.
+
+The protocol is the one this issue fixed before any run: `benchmarks/e2e/speculative_sweep.py`,
+**5 alternating pairs** of fresh engines (plain first in even pairs, lookup first in odd ones), every
+run kept. Qwen/Qwen3-8B in bf16, `--backends flashinfer,torch`, CUDA graphs, 1,024 KV blocks of 16
+tokens. Every prompt follows about 1,000 tokens of repository code (the shape of a coding agent's
+request); the **prefix cache is off** in both engines, so every prompt is computed. Four prompt classes
+(`code_edit`, `rag_extract`, `creative_chat`, `json_tools`; about 1,100 to 1,340 prompt tokens), at
+concurrency 1, 2 and 4, each request with its own first line. Lookup: cost controller, `max_draft_tokens`
+8. Ratio = median tok/s of lookup over the median of plain; the bracket is the worst and best pair;
+`noise` = max(0.02, 2 × (max − min) / median of the plain runs).
+
+### Speed, 256 tokens with `ignore_eos` (`sweep_qwen3-8b_lookup.json`)
+
+| Class | c=1 | c=2 | c=4 | Accepted per draft |
+| --- | ---: | ---: | ---: | ---: |
+| code_edit | 4.027× (3.969–4.050; 14.5 → 58.5 tok/s) | 3.705× (3.682–3.725) | 2.865× (2.812–2.875) | 0.89–0.90 |
+| rag_extract | 1.996× (1.990–2.037; 14.5 → 28.9) | 1.968× (1.947–1.973) | 1.803× (1.740–1.807) | 0.63–0.66 |
+| creative_chat | 1.002× (1.000–1.010; 14.6 → 14.6) | 1.003× (1.002–1.005) | 1.001× (1.001–1.003) | 0.04–0.07 |
+| json_tools | 2.054× (2.038–2.057; 14.6 → 29.9) | 2.005× (2.001–2.013) | 1.851× (1.840–1.856) | 0.60–0.72 |
+
+The noise band is ±0.020 to ±0.021 in every cell (plain varied by less than 1% across its pairs).
+
+### Speed, 512 tokens (`sweep_qwen3-8b_lookup_512_tokens.json`)
+
+A second run of the same protocol was meant to end every answer at its end of turn
+(`--stop-at-eos`, at most 512 tokens), to see how much of the gain above comes from the tokens a
+model writes after its answer, which `ignore_eos` times too. **It did not do that**: every answer
+ran to 512 tokens. The sweep's engines skip the tokenizer (token ids in and out), so the engine knew
+no end-of-turn id, and the flag only dropped `ignore_eos`. The file records `stop_at_eos: true`; read
+it as a 512-token run with `ignore_eos` (commit `305f9a1`):
+
+| Class | c=1 | c=2 | c=4 | Accepted per draft |
+| --- | ---: | ---: | ---: | ---: |
+| code_edit | 4.974× (4.960–5.062; 14.7 → 73.3 tok/s) | 4.602× | 3.567× | 0.93–0.94 |
+| rag_extract | 3.134× (3.080–3.156; 14.7 → 46.1) | 2.514× | 2.316× | 0.78–0.81 |
+| creative_chat | 1.036× (1.036–1.038; 14.8 → 15.3) | 1.026× | 1.030× | 0.14–0.53 |
+| json_tools | 2.648× (2.646–2.654; 14.8 → 39.1) | 2.622× | 2.447× | 0.78–0.86 |
+
+The longer the run, the larger the ratio on every class but prose, which is what text after the
+answer that is easy to draft would do. **How much of the 256-token gain is the answers' own is
+therefore not measured.** The fix passes the checkpoint's end-of-turn ids (151645 and 151643 for
+Qwen3-8B) as stop tokens (`813b14a`). **One pair** with it at one request
+(`sweep_qwen3-8b_lookup_stop_at_eos_1pair.json`; its commit reads `305f9a1-dirty`, the tree of
+`813b14a`), each answer ending at its end of turn:
+
+| Class | Answer tokens, plain / lookup | Ratio (one pair) | 256 tokens, `ignore_eos` (five pairs) |
+| --- | ---: | ---: | ---: |
+| code_edit | 146 / 146 | 3.918× | 4.027× |
+| rag_extract | 198 / 198 | 1.713× | 1.996× |
+| creative_chat | 331 / 491 | 1.010× | 1.002× |
+| json_tools | 104 / 104 | 1.330× | 2.054× |
+
+One pair is not the protocol, so these are no gate numbers, but they point the same way: on
+`code_edit` the gain is the answer's own, while part of the `ignore_eos` gain on `rag_extract` and
+most of it on `json_tools` came from text after the answer. (The two `creative_chat` answers differ
+in length because their greedy ids part at a near tie and the stories end at different places.)
+The five-pair run with the fix was **not run**.
+
+### Exactness (`divergence_probe_*.json`, `tests/speculative/test_exact_output_float32.py`)
+
+- **Float32: zero differing ids.** `spec_divergence_probe.py` with `PROBE_FP32=1` on Qwen3-1.7B
+  (torch kernels): plain decoding repeated, eager, with logprobs and four requests in one batch, and
+  lookup at k = 4 and 8 and with the cost controller in a batch of four, 256 greedy tokens on four
+  prompts each: **0 of 32** pairs differ from plain decoding of one request. The GPU test
+  `test_speculation_emits_the_ids_of_plain_decoding_in_float32` on Qwen3-1.7B (window sizes 1 to 15,
+  the cost controller, a ragged batch of four prompt classes): **passed, greedy and seeded at
+  temperature 0.8** (1,886 s and 1,885 s).
+- **bf16: near ties move, in plain decoding too.** The same probe in bf16 on Qwen3-8B (flashinfer),
+  with the float32 reference on the CPU: plain decoding one request at a time on other code paths
+  (repeated, eager, with logprobs) never differs (0 of 16); plain decoding of **four requests in one
+  batch differs on 3 of 4 prompts**, at float32 margins of 0.008 to 0.456 nats; lookup differs on 8
+  of 12, at 0.045 to 0.272 nats. At every first difference the two tokens are exactly the float32
+  top two (the top-two margin equals the difference between them), and the float32 argmax is
+  sometimes the reference's token and sometimes the arm's. That is the kernels' reduction order
+  meeting a near tie, which changing the batch alone also produces; an error in the acceptance rule
+  would pick tokens outside the top two. The "differing" counts of the speed tables are this case.
+- **The three differing rows the run of 2026-11-24 left unexplained** were not re-run as they were
+  (that script is not the probe), but all 8 lookup differences of this probe are of the near-tie kind.
+
+### Graphs and the rest of the GPU tests
+
+`AYAKA_REQUIRE_GPU=1 uv run pytest -m gpu tests/speculative tests/execution` (`305f9a1`): **22
+passed**, among them `test_verify_graph_replay_matches_eager_and_one_sync` and
+`test_launch_verify_has_no_implicit_synchronization` for torch fp32 and fp16 and flashinfer fp16.
+
+### Memory (`memory_plan_qwen3-8b.json`)
+
+Measured with `benchmarks/e2e/spec_memory_plan_check.py` on #133's code at the same base (`b46822b`,
+whose lookup path is this branch's), `kv_reserve_tokens` 2,048 and 8 requests at once:
+
+| Arm | Plan (KV tokens) | Engine built | Graph bytes | Reserve for the widest sampling step |
+| --- | ---: | ---: | ---: | ---: |
+| plain | 31,920 | 32,048 | 150,994,944 | 77,353,472 |
+| lookup | 27,920 (0.875) | 27,904 (0.871) | 763,363,328 | 683,872,768 |
+
+Lookup has no weights, but the verify-window graphs and the scratch of sampling the widest step (8
+requests of 9 rows) take about 612 MB that the KV cache would otherwise hold: **12.9% of the context
+capacity** at eight requests on this card, planned and built alike.
+
+### Grammar requests
+
+Requests with structured output now speculate (the grammar masks every row of the verify window after
+the drafts before it, proposals are cut where the grammar refuses a token, and only accepted tokens
+advance it); the unit tests cover it on CPU. No GPU number here measures grammar requests.
+
+### Decisions
+
+- **Lookup passes the speed part of the default-on rule written in this issue**, at one request and
+  at four, and the roadmap's lookup gate (at least 1.15× on `code_edit` at one request, at least 0.98×
+  at four or more), on both the 256-token and the 512-token runs. Exactness passes in float32 (the
+  probe and the GPU test), the verify-window graph tests pass, and the controller keeps prose at
+  1.00×. **It stays off by default in this pull request**: the default change belongs to a pull request
+  of its own (CONTRIBUTING.md), and before it the five-pair run that ends answers at their end of turn
+  should settle how much of the gain is the answers' own (one pair says: on `code_edit` nearly all of
+  it, on `json_tools` about a third).
+- **Cap on k**: 8, unchanged. **Controller**: the cost controller; the sweep over fixed k this issue
+  asks for (1, 2, 3, 4, 6, 8) was **not run**. **Token recycling**: not run here, no verdict.
+- **Not run**: concurrency 8 (this run measured 1, 2 and 4); the agent-session class; FP8 Qwen3-8B
+  with a drafter; the GPU of the RTX 3050; the host memory manager (#141, #142 are not on `main`).
+
+## Lookup after the rebase on the memory stack: answers that end at their end of turn, and the three rows explained, on NVIDIA L4 24 GB (2026-11-29) (#127)
+
+### Setup
+
+Native Linux (kernel `6.6.159+`), **NVIDIA L4** (`sm_89`, 23,659,151,360 bytes), driver `580.82.07`,
+CUDA `13.0`, Python `3.13.16`, `torch 2.14.1+cu130`, `flashinfer-python 0.7.4`, Intel Xeon @ 2.20 GHz
+(12 vCPUs). This branch rebased onto `main` at `fd3b9a8`, which adds the host KV tier, the KV pool
+resize, preemption and OOM recovery of #141 and #142. Raw files:
+`benchmarks/results/2026-11-29-nvidia-l4/speculative/`. The 256-token sweep of 2026-11-28 above was
+**not** run again.
+
+### Speed when answers end at their end of turn (`sweep_qwen3-8b_lookup_stop_at_eos.json`)
+
+The protocol of the 2026-11-28 section (5 alternating pairs of fresh engines, Qwen/Qwen3-8B in bf16,
+`--backends flashinfer,torch`, CUDA graphs, about 1,000 tokens of repository code before every
+prompt, prefix cache off, 1,024 KV blocks, concurrency 1, 2 and 4, lookup with the cost controller
+and k ≤ 8), with `--stop-at-eos`: every answer ends at Qwen3's end-of-turn ids (151643, 151645) or
+at 256 tokens, so only the answer's own tokens are timed. Commit `7051616`.
+
+| Class (median answer) | c=1 | c=2 | c=4 | Accepted per draft |
+| --- | ---: | ---: | ---: | ---: |
+| code_edit (152 tokens) | **4.027×** (3.841–4.057; 14.24 → 57.34 tok/s) | 3.465× (3.316–3.488) | 2.672× (2.629–2.677) | 0.89–0.91 |
+| rag_extract (198) | **1.693×** (1.681–1.696; 14.32 → 24.24) | 1.677× (1.663–1.683) | 1.552× (1.517–1.554) | 0.52–0.54 |
+| creative_chat (256) | 1.003× (1.001–1.003) | 1.004× (1.003–1.006) | 1.004× (1.003–1.004) | 0.04–0.06 |
+| json_tools (104) | **1.327×** (1.325–1.330; 13.94 → 18.50) | 1.292× (1.288–1.296) | 1.223× (1.218–1.228) | 0.24–0.30 |
+
+The noise band is ±0.020 in every cell but `code_edit` at two and four requests (±0.028, ±0.034);
+every worst pair is within 5% of its cell's median.
+
+- **How much of the 256-token gain was the answer's own.** On `code_edit` all of it (4.03× in both
+  runs at one request); on `rag_extract` about 70% of it (1.69× against 2.00×); on `json_tools` about
+  a third (1.33× against 2.05×). The single pair of 2026-11-28 said the same.
+- **Lookup still passes the speed part of #127's default-on rule** on these numbers: no class below
+  `1 − noise` at one request or at four, and three classes at 1.10× or more with the worst pair above
+  1.0. The roadmap's lookup gate (≥ 1.15× on `code_edit` at one request, ≥ 0.98× at four) passes.
+- **Ids against plain decoding, bf16.** `creative_chat` differs in 31 of 35 requests (long prose, where
+  a near tie comes early), `code_edit` in 6 of 35, the other two classes in none. The next subsection
+  is what such a difference is.
+
+### The three rows of 2026-11-24 (`divergence_probe_bf16_qwen3-8b_lookup_bench_prompts.json`)
+
+`spec_divergence_probe.py` with `PROBE_PROMPTS=lookup_bench` (the prompts of the 2026-11-24 script,
+`spec_lookup_bench.py`), Qwen3-8B in bf16 with flashinfer, 1,024 KV blocks, 256 greedy tokens, and the
+float32 reference on the CPU. Every arm is compared with plain decoding of one request at a time with
+CUDA graphs; at the first differing position the float32 forward pass gives the margin.
+
+| Arm | code_edit | rag_extract | creative_chat |
+| --- | --- | --- | --- |
+| plain, repeated / eager / with logprobs | same ×3 | same ×3 | same ×3 |
+| plain, the three prompts in one batch | same | 159 (0.161) | 157 (0.106, fp32 picks the arm's) |
+| lookup, fixed k=4 | same | 117 (0.116, fp32 picks the arm's) | 157 (0.106, fp32 picks the arm's) |
+| lookup, fixed k=8 | 242 (0.177) | 117 (0.116, fp32 picks the arm's) | 105 (0.066, fp32 picks the arm's) |
+| lookup, cost controller | 242 (0.177) | same | 105 (0.066, fp32 picks the arm's) |
+| lookup, cost controller, one batch | same | 159 (0.161) | 105 (0.066, fp32 picks the arm's) |
+
+Each entry is the first differing position and the float32 margin in nats between the two tokens.
+
+- **Every difference is a near tie between the float32 top two**: the reference's and the arm's
+  tokens are exactly the two best, 0.066 to 0.177 nats apart, and in 5 of the 9 lookup differences the
+  float32 argmax is lookup's token, not plain decoding's. Plain decoding alone moves the same way
+  when only the batch changes (2 of 3 prompts); at one request on its other code paths it never does
+  (9 of 9 same).
+- **The three rows the 2026-11-24 run left unexplained are now explained**: `lookup_cost_b1` on
+  `creative_chat` parts at position 105, a 0.066-nat tie; `lookup_fixed4_b1` on `rag_extract` at 117,
+  a 0.116-nat tie; `lookup_fixed4_b1` on `code_edit` emits plain decoding's ids in this run.
+- What Exit Condition 1 asks ("the same tokens, for every window size and for ragged batches") holds
+  where it can be checked without the kernels' reduction order: in float32
+  (`test_speculation_emits_the_ids_of_plain_decoding_in_float32`, 2026-11-28 above). In bf16 it cannot
+  hold for any engine that batches, since plain decoding itself changes at these ties when the batch
+  changes; removing them would take batch-invariant kernels, which no part of #127 proposes.
+
+### Defects the rebase brought in, fixed in this pull request
+
+- **A closed engine kept its whole KV cache while still referenced.** #142 binds the storage pools to
+  the KV manager, and `shutdown` did not drop them, so the sweep's next engine (built while the name
+  `llm` of a `with` block still held the closed one) found 2.58 GB less: the first `--stop-at-eos`
+  attempt was refused at its first lookup engine (`KV blocks fixed by the user: need 18797389824
+  bytes, have 18422444851`). `spec_engine_release_check.py` (`engine_release_qwen3-8b.json`, run after
+  the fix): a closed Qwen3-8B engine leaves 168,169,984 bytes allocated (it left 2,584,089,088), and
+  the lookup engine's plan after it gets its 1,024 blocks.
+- **Lookup and plain decoding shared a start-up profile.** The profile key named a drafter only when
+  it had weights, so a lookup engine and a plain one saved over each other's graphs and sampling peak
+  (lookup's are 763 MB and 684 MB against 151 MB and 77 MB at eight requests). The key now carries the
+  speculative method and window cap.
+- **The runner and the KV manager passed the 700-line limit** after the merge; the recurrent state of
+  a prefill and the storage steps of a resize moved to modules of their own.
+- **Grammar rollback**: verified, not changed. A new test drives drafts the grammar allows and the
+  target rejects, and fails if `window_masks` leaves a step of the grammar behind.
+
+### GPU tests
+
+`AYAKA_REQUIRE_GPU=1 uv run pytest -m gpu tests/speculative tests/execution -k 'not
+test_speculation_emits_the_ids_of_plain_decoding_in_float32'` (`gpu_tests_foundation.txt`): **20
+passed** in 105 s, the verify-graph replay and no-implicit-synchronization tests among them. The
+float32 test (about 31 minutes per mode) was not run again; it passed on 2026-11-28.
+
+### Decision
+
+- **Lookup qualifies for on-by-default** on every gate measured: speed at one and four requests with
+  answers that end at their end of turn, exactness in float32, the verify-graph tests. It stays off
+  in this pull request: the default changes in a pull request of its own (CONTRIBUTING.md).
+- **Not run**: concurrency 8; the controller sweep over fixed k; the agent-session class; FP8
+  Qwen3-8B with a drafter; any GPU but the L4.

@@ -1,0 +1,128 @@
+{
+  "machine": {
+    "date": "2026-11-29T14:29:21+00:00",
+    "gpu": "NVIDIA L4",
+    "capability": [
+      8,
+      9
+    ],
+    "vram_bytes": 23659151360,
+    "driver": "580.82.07",
+    "os": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "cpu": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+    "cpu_count": 12,
+    "wsl2": false,
+    "python": "3.13.16",
+    "torch": "2.14.1+cu130",
+    "torch_cuda": "13.0",
+    "flashinfer": "0.7.4",
+    "ayaka": "0.1.0",
+    "commit": "7051616fb31b11dc590cc9f037567de0687b8c4a-dirty"
+  },
+  "model": "Qwen/Qwen3-8B",
+  "readings": [
+    {
+      "point": "start",
+      "device_free_bytes": 23455727616,
+      "device_total_bytes": 23659151360,
+      "torch_allocated_bytes": 0,
+      "torch_reserved_bytes": 0
+    },
+    {
+      "point": "after the clean plan",
+      "device_free_bytes": 23455727616,
+      "device_total_bytes": 23659151360,
+      "torch_allocated_bytes": 0,
+      "torch_reserved_bytes": 0
+    },
+    {
+      "point": "plain engine running",
+      "device_free_bytes": 3971088384,
+      "device_total_bytes": 23659151360,
+      "torch_allocated_bytes": 19022755840,
+      "torch_reserved_bytes": 19123929088
+    },
+    {
+      "point": "plain engine closed",
+      "device_free_bytes": 22885302272,
+      "device_total_bytes": 23659151360,
+      "torch_allocated_bytes": 168169984,
+      "torch_reserved_bytes": 209715200
+    },
+    {
+      "point": "after gc.collect and empty_cache",
+      "device_free_bytes": 22885302272,
+      "device_total_bytes": 23659151360,
+      "torch_allocated_bytes": 168169984,
+      "torch_reserved_bytes": 209715200
+    }
+  ],
+  "plans": {
+    "lookup_on_a_clean_device": {
+      "kv_blocks": 1024,
+      "profiled": true,
+      "profile_model": "65ac73a0450438783d8f643f5aec33aa99463c7aac7ee2ff2ad0e8b2bf912c09+spec:lookup:k8",
+      "budget": {
+        "usable_bytes": 21110154854,
+        "headroom_bytes": 2345572762,
+        "kv_tokens": 16368,
+        "expert_slots": 0,
+        "max_chunk_tokens": 4624,
+        "max_running": 1,
+        "kv_bytes": 2415919104,
+        "draft_bytes": 0,
+        "expert_bytes": 0,
+        "graph_bytes": 723517440,
+        "state_bytes": 0,
+        "vision_bytes": 0
+      }
+    },
+    "lookup_after_close": {
+      "kv_blocks": 1024,
+      "profiled": true,
+      "profile_model": "65ac73a0450438783d8f643f5aec33aa99463c7aac7ee2ff2ad0e8b2bf912c09+spec:lookup:k8",
+      "budget": {
+        "usable_bytes": 20596772044,
+        "headroom_bytes": 2288530228,
+        "kv_tokens": 16368,
+        "expert_slots": 0,
+        "max_chunk_tokens": 4431,
+        "max_running": 1,
+        "kv_bytes": 2415919104,
+        "draft_bytes": 0,
+        "expert_bytes": 0,
+        "graph_bytes": 723517440,
+        "state_bytes": 0,
+        "vision_bytes": 0
+      }
+    },
+    "lookup_after_gc": {
+      "kv_blocks": 1024,
+      "profiled": true,
+      "profile_model": "65ac73a0450438783d8f643f5aec33aa99463c7aac7ee2ff2ad0e8b2bf912c09+spec:lookup:k8",
+      "budget": {
+        "usable_bytes": 20596772044,
+        "headroom_bytes": 2288530228,
+        "kv_tokens": 16368,
+        "expert_slots": 0,
+        "max_chunk_tokens": 4431,
+        "max_running": 1,
+        "kv_bytes": 2415919104,
+        "draft_bytes": 0,
+        "expert_bytes": 0,
+        "graph_bytes": 723517440,
+        "state_bytes": 0,
+        "vision_bytes": 0
+      }
+    }
+  }
+}
+wrote benchmarks/results/2026-11-29-nvidia-l4/speculative/engine_release_qwen3-8b.json
+{'point': 'start', 'device_free_bytes': 23455727616, 'device_total_bytes': 23659151360, 'torch_allocated_bytes': 0, 'torch_reserved_bytes': 0}
+{'point': 'after the clean plan', 'device_free_bytes': 23455727616, 'device_total_bytes': 23659151360, 'torch_allocated_bytes': 0, 'torch_reserved_bytes': 0}
+{'point': 'plain engine running', 'device_free_bytes': 3971088384, 'device_total_bytes': 23659151360, 'torch_allocated_bytes': 19022755840, 'torch_reserved_bytes': 19123929088}
+{'point': 'plain engine closed', 'device_free_bytes': 22885302272, 'device_total_bytes': 23659151360, 'torch_allocated_bytes': 168169984, 'torch_reserved_bytes': 209715200}
+{'point': 'after gc.collect and empty_cache', 'device_free_bytes': 22885302272, 'device_total_bytes': 23659151360, 'torch_allocated_bytes': 168169984, 'torch_reserved_bytes': 209715200}
+lookup_on_a_clean_device (1024, True)
+lookup_after_close (1024, True)
+lookup_after_gc (1024, True)

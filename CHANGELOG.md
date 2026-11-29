@@ -43,6 +43,19 @@
     validation and rollback, and guided speculative verification windows.
   - Optional remote procedure call transport (`grpc` extra): `ayaka engine-server`, `ayaka serve --engine-grpc`, and
     the engine-free `ayaka render-server` (without `torch`).
+- Speculative decoding that does not change the output (#127), **off by default**. `--speculative lookup`
+  drafts by copying from the prompt and the output so far, and `--speculative token_recycling` is an
+  experiment; a cost-aware or fixed controller (`--spec-controller`) picks how many draft tokens each
+  request carries, and the `prediction` field of the chat API is read as a hint for the lookup. On an
+  NVIDIA L4, Qwen3-8B, five alternating pairs at concurrency 1, 2 and 4: 1.00× to 4.03× over plain
+  decoding at one request and no class below plain at four, so the speed part of the default-on rule
+  passes; in float32 speculation emits exactly the ids of plain decoding, and in bf16 its differences
+  are near ties that plain decoding also moves when the batch changes. It stays off by default until a
+  pull request of its own changes that; `docs/EXPERIMENTS.md` has every number and what was not run.
+- Speculative decoding on requests with structured output (#127, #136): each row of a verify window is
+  masked by the request's grammar after the drafts before it, a draft is cut before the first token the
+  grammar refuses, and only accepted tokens advance the grammar. Requests with a repetition, frequency
+  or presence penalty still do not speculate.
 
 ### Fixed
 

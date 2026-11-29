@@ -456,6 +456,28 @@ class TestQuantizedPlan:
         assert "+fp8_e4m3/block-16x16" in plan.profile_key.model
 
 
+def test_a_speculative_plan_does_not_share_the_start_up_profile_of_plain_decoding(
+    checkpoint: TinyCheckpoint,
+) -> None:
+    # Verify windows change the graphs and the sampling peak a start-up measures, so a lookup
+    # engine (no drafter weights) and a plain one, or two window caps, keep separate profiles.
+    from ayaka.configs.speculative import SpeculativeConfig
+
+    plain = tiny_engine_config(checkpoint.directory)
+    lookup = dataclasses.replace(
+        plain, speculative=SpeculativeConfig(enabled=True, method="lookup", max_draft_tokens=8)
+    )
+    narrow = dataclasses.replace(
+        lookup, speculative=dataclasses.replace(lookup.speculative, max_draft_tokens=4)
+    )
+
+    keys = {plan_engine(config).profile_key for config in (plain, lookup, narrow)}
+
+    assert len(keys) == 3
+    assert "+spec:lookup:k8" in plan_engine(lookup).profile_key.model
+    assert "+spec" not in plan_engine(plain).profile_key.model
+
+
 class TestGGUFPlan:
     @staticmethod
     def _gguf(directory: Path) -> Path:

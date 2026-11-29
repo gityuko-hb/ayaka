@@ -1,0 +1,289 @@
+{
+ "machine": {
+  "date": "2026-11-28T16:39:19+00:00",
+  "gpu": "NVIDIA L4",
+  "capability": [
+   8,
+   9
+  ],
+  "vram_bytes": 23659151360,
+  "driver": "580.82.07",
+  "os": "Linux-6.6.159+-x86_64-with-glibc2.39",
+  "cpu": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+  "cpu_count": 12,
+  "wsl2": false,
+  "python": "3.13.16",
+  "torch": "2.14.1+cu130",
+  "torch_cuda": "13.0",
+  "flashinfer": "0.7.4",
+  "ayaka": "0.1.0",
+  "commit": "b3ea4382749befc0bfb386e65ce025ebf8c1c9bc"
+ },
+ "model": "Qwen/Qwen3-8B",
+ "dtype": "bf16",
+ "backends": [
+  "flashinfer",
+  "torch"
+ ],
+ "reference_device": "cpu",
+ "max_tokens": 256,
+ "divergences": [
+  {
+   "arm": "plain_graph_b1",
+   "prompt": "code_edit",
+   "first_difference": null,
+   "reference_token": null,
+   "arm_token": null
+  },
+  {
+   "arm": "plain_graph_b1",
+   "prompt": "prose",
+   "first_difference": null,
+   "reference_token": null,
+   "arm_token": null
+  },
+  {
+   "arm": "plain_graph_b1",
+   "prompt": "json_tools",
+   "first_difference": null,
+   "reference_token": null,
+   "arm_token": null
+  },
+  {
+   "arm": "plain_graph_b1",
+   "prompt": "random",
+   "first_difference": null,
+   "reference_token": null,
+   "arm_token": null
+  },
+  {
+   "arm": "plain_graph_b1_repeat",
+   "prompt": "code_edit",
+   "first_difference": null,
+   "reference_token": null,
+   "arm_token": null
+  },
+  {
+   "arm": "plain_graph_b1_repeat",
+   "prompt": "prose",
+   "first_difference": null,
+   "reference_token": null,
+   "arm_token": null
+  },
+  {
+   "arm": "plain_graph_b1_repeat",
+   "prompt": "json_tools",
+   "first_difference": null,
+   "reference_token": null,
+   "arm_token": null
+  },
+  {
+   "arm": "plain_graph_b1_repeat",
+   "prompt": "random",
+   "first_difference": null,
+   "reference_token": null,
+   "arm_token": null
+  },
+  {
+   "arm": "plain_eager_b1",
+   "prompt": "code_edit",
+   "first_difference": null,
+   "reference_token": null,
+   "arm_token": null
+  },
+  {
+   "arm": "plain_eager_b1",
+   "prompt": "prose",
+   "first_difference": null,
+   "reference_token": null,
+   "arm_token": null
+  },
+  {
+   "arm": "plain_eager_b1",
+   "prompt": "json_tools",
+   "first_difference": null,
+   "reference_token": null,
+   "arm_token": null
+  },
+  {
+   "arm": "plain_eager_b1",
+   "prompt": "random",
+   "first_difference": null,
+   "reference_token": null,
+   "arm_token": null
+  },
+  {
+   "arm": "plain_graph_b1_logprobs",
+   "prompt": "code_edit",
+   "first_difference": null,
+   "reference_token": null,
+   "arm_token": null
+  },
+  {
+   "arm": "plain_graph_b1_logprobs",
+   "prompt": "prose",
+   "first_difference": null,
+   "reference_token": null,
+   "arm_token": null
+  },
+  {
+   "arm": "plain_graph_b1_logprobs",
+   "prompt": "json_tools",
+   "first_difference": null,
+   "reference_token": null,
+   "arm_token": null
+  },
+  {
+   "arm": "plain_graph_b1_logprobs",
+   "prompt": "random",
+   "first_difference": null,
+   "reference_token": null,
+   "arm_token": null
+  },
+  {
+   "arm": "plain_graph_batch4",
+   "prompt": "code_edit",
+   "first_difference": 162,
+   "reference_token": 773,
+   "arm_token": 1741,
+   "fp32_reference_minus_arm": -0.00808,
+   "fp32_top2_margin": 0.00808,
+   "fp32_argmax": 1741
+  },
+  {
+   "arm": "plain_graph_batch4",
+   "prompt": "prose",
+   "first_difference": null,
+   "reference_token": null,
+   "arm_token": null
+  },
+  {
+   "arm": "plain_graph_batch4",
+   "prompt": "json_tools",
+   "first_difference": 99,
+   "reference_token": 1376,
+   "arm_token": 1265,
+   "fp32_reference_minus_arm": 0.45583,
+   "fp32_top2_margin": 0.45583,
+   "fp32_argmax": 1376
+  },
+  {
+   "arm": "plain_graph_batch4",
+   "prompt": "random",
+   "first_difference": 99,
+   "reference_token": 525,
+   "arm_token": 323,
+   "fp32_reference_minus_arm": 0.09728,
+   "fp32_top2_margin": 0.09728,
+   "fp32_argmax": 525
+  },
+  {
+   "arm": "lookup_fixed4_b1",
+   "prompt": "code_edit",
+   "first_difference": 93,
+   "reference_token": 576,
+   "arm_token": 1565,
+   "fp32_reference_minus_arm": -0.20961,
+   "fp32_top2_margin": 0.20961,
+   "fp32_argmax": 1565
+  },
+  {
+   "arm": "lookup_fixed4_b1",
+   "prompt": "prose",
+   "first_difference": null,
+   "reference_token": null,
+   "arm_token": null
+  },
+  {
+   "arm": "lookup_fixed4_b1",
+   "prompt": "json_tools",
+   "first_difference": 62,
+   "reference_token": 22956,
+   "arm_token": 3263,
+   "fp32_reference_minus_arm": 0.0727,
+   "fp32_top2_margin": 0.0727,
+   "fp32_argmax": 22956
+  },
+  {
+   "arm": "lookup_fixed4_b1",
+   "prompt": "random",
+   "first_difference": null,
+   "reference_token": null,
+   "arm_token": null
+  },
+  {
+   "arm": "lookup_fixed8_b1",
+   "prompt": "code_edit",
+   "first_difference": 176,
+   "reference_token": 2176,
+   "arm_token": 279,
+   "fp32_reference_minus_arm": 0.07569,
+   "fp32_top2_margin": 0.07569,
+   "fp32_argmax": 2176
+  },
+  {
+   "arm": "lookup_fixed8_b1",
+   "prompt": "prose",
+   "first_difference": null,
+   "reference_token": null,
+   "arm_token": null
+  },
+  {
+   "arm": "lookup_fixed8_b1",
+   "prompt": "json_tools",
+   "first_difference": 62,
+   "reference_token": 22956,
+   "arm_token": 3263,
+   "fp32_reference_minus_arm": 0.0727,
+   "fp32_top2_margin": 0.0727,
+   "fp32_argmax": 22956
+  },
+  {
+   "arm": "lookup_fixed8_b1",
+   "prompt": "random",
+   "first_difference": 20,
+   "reference_token": 3897,
+   "arm_token": 702,
+   "fp32_reference_minus_arm": 0.09255,
+   "fp32_top2_margin": 0.09255,
+   "fp32_argmax": 3897
+  },
+  {
+   "arm": "lookup_cost_batch4",
+   "prompt": "code_edit",
+   "first_difference": null,
+   "reference_token": null,
+   "arm_token": null
+  },
+  {
+   "arm": "lookup_cost_batch4",
+   "prompt": "prose",
+   "first_difference": 11,
+   "reference_token": 9106,
+   "arm_token": 1992,
+   "fp32_reference_minus_arm": 0.04469,
+   "fp32_top2_margin": 0.04469,
+   "fp32_argmax": 9106
+  },
+  {
+   "arm": "lookup_cost_batch4",
+   "prompt": "json_tools",
+   "first_difference": 118,
+   "reference_token": 438,
+   "arm_token": 11,
+   "fp32_reference_minus_arm": 0.27155,
+   "fp32_top2_margin": 0.27155,
+   "fp32_argmax": 438
+  },
+  {
+   "arm": "lookup_cost_batch4",
+   "prompt": "random",
+   "first_difference": 20,
+   "reference_token": 3897,
+   "arm_token": 702,
+   "fp32_reference_minus_arm": 0.09255,
+   "fp32_top2_margin": 0.09255,
+   "fp32_argmax": 3897
+  }
+ ]
+}
