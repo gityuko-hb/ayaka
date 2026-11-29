@@ -6,6 +6,7 @@ The oracle is ``greedy_reference``, GPT-2's formulas with no cache, and the byte
 
 from __future__ import annotations
 
+import gc
 import subprocess
 import sys
 from dataclasses import replace
@@ -505,6 +506,25 @@ class TestFailures:
 
         with pytest.raises(EngineError, match="shut down"):
             llm.generate("late", _greedy(2))
+
+    def test_a_shut_down_engine_holds_no_kv_storage_while_still_referenced(
+        self, checkpoint: TinyCheckpoint
+    ) -> None:
+        # A caller that keeps the object (a ``with`` block in a loop does) must not keep the
+        # cache: the next engine on the device plans from the memory this one leaves.
+        import weakref
+
+        llm = LLM.from_config(tiny_engine_config(checkpoint.directory), tokenizer=tiny_tokenizer())
+        llm.generate("warm", _greedy(2))
+        storage = llm.engine.kv.storage_pools
+        assert storage
+        pool = weakref.ref(storage[0])
+        del storage
+        llm.close()
+        gc.collect()
+
+        assert llm.engine.kv.storage_pools is None
+        assert pool() is None
 
 
 class TestEngineCore:

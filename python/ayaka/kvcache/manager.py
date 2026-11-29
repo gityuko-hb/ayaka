@@ -169,6 +169,11 @@ class KVCacheManager:
             self._host_store = host_store
         self._wire_eviction_hooks()
 
+    def detach_storage(self) -> None:
+        """Drop the storage pools, so a shut-down engine holds no KV memory while referenced."""
+        self._storage_pools = None
+        self._wire_eviction_hooks()
+
     @property
     def host_store(self) -> HostKVStore | None:
         """Attached host-RAM KV cache store, or ``None`` when disabled."""
