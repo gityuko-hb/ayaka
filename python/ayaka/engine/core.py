@@ -484,6 +484,7 @@ class EngineCore:
         host_store = self._kv.host_store
         if host_store is not None:
             host_store.close()
+        self._kv.detach_storage()
         self._input.compiler.close()
         self._tokenizer.close()
         runner = self._runner
