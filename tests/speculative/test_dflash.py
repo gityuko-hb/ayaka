@@ -172,6 +172,8 @@ def test_engine_dflash_matches_plain_generation(
     plan = plan_engine(dflash_cfg)
     assert plan.budget.draft_bytes > 0
     assert plan.budget.loaded_drafts == ("dflash",)
+    # No start-up profile on the CPU: what the drafter displaces is priced by its weights alone.
+    assert plan.displaced_kv_basis == "draft only"
 
     prompts = [(1, 4, 5, 6, 4, 5, 6), (1, 7, 8, 9, 10)]
     with LLM.from_config(plain_cfg, tokenizer=tiny_tokenizer()) as plain_llm:

@@ -75,6 +75,7 @@ def plan_report(plan: EnginePlan, model: str) -> dict[str, object]:
             "skipped": list(budget.skipped),
             "displaced_kv_blocks": plan.displaced_kv_blocks,
             "displaced_kv_tokens": plan.displaced_kv_blocks * plan.block_size,
+            "displaced_kv_basis": plan.displaced_kv_basis,
         },
         "kv": {
             "groups": plan.kv_groups,
@@ -149,6 +150,11 @@ def plan_lines(plan: EnginePlan, model: str) -> list[str]:
                 + (
                     f"; displaces {plan.displaced_kv_blocks:,} KV blocks = "
                     f"{plan.displaced_kv_blocks * plan.block_size:,} tokens"
+                    + (
+                        " against plain decoding's start-up profile"
+                        if plan.displaced_kv_basis == "plain profile"
+                        else " by its weights and cache alone; run plain decoding once for the rest"
+                    )
                     if plan.displaced_kv_blocks
                     else ""
                 )

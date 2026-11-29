@@ -120,6 +120,11 @@ class EnginePlan:
             (:attr:`~ayaka.weights.quant.QuantFormat.name`), or ``None`` for 16- or 32-bit weights.
         stored_types: For a GGUF file, the tensors of each GGML type (its ``weights_bytes`` are
             the header's tensor sizes); ``None`` for a safetensors checkpoint.
+        displaced_kv_blocks: KV blocks the loaded drafters take from plain decoding's plan.
+        displaced_kv_basis: What ``displaced_kv_blocks`` counts: ``"plain profile"`` when plain
+            decoding's own start-up profile was saved, so its verify-window graphs and sampling
+            peak are in it; ``"draft only"`` when it was not, so only the drafters' weights and
+            cache are; empty when no drafter is loaded.
     """
 
     directory: Path
@@ -154,6 +159,7 @@ class EnginePlan:
             object.__setattr__(self, "groups", (self.group,))
 
     displaced_kv_blocks: int = 0
+    displaced_kv_basis: str = ""
 
     @property
     def block_size(self) -> int:
@@ -316,20 +322,25 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int]:
     model_fp = base_fp if kv_codec == RAW_CODEC else f"{base_fp}+kv:{kv_codec}"
     if model_config.has_vision:
         model_fp = f"{model_fp}+vision:{device.vision_load}"
+    plain_fp = model_fp
     if draft_costs:
         model_fp += "+" + "+".join(cost.name for cost in draft_costs)
     if config.speculative.enabled:
         # Verify windows change the graphs and the widest sampling step a start-up measures,
         # weights or none: lookup must not share plain decoding's profile, nor k=4 share k=8's.
         model_fp += f"+spec:{config.speculative.method}:k{config.speculative.max_draft_tokens}"
-    key = ProfileKey.build(
-        device=f"{info.name} {capabilities.arch}",
-        model=model_fp,
-        dtype=device.dtype.label,
-        providers=ops.providers.items(),
-        block_size=block_size,
-        libraries=library_versions(ops.providers.values()),
-    )
+
+    def profile_key(fingerprint: str) -> ProfileKey:
+        return ProfileKey.build(
+            device=f"{info.name} {capabilities.arch}",
+            model=fingerprint,
+            dtype=device.dtype.label,
+            providers=ops.providers.items(),
+            block_size=block_size,
+            libraries=library_versions(ops.providers.values()),
+        )
+
+    key = profile_key(model_fp)
     previous = load_profile(key) if device.device_type == "cuda" else None
     if previous is not None:
         if initial_runtime_bytes > previous.runtime_bytes:
@@ -391,8 +402,15 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int]:
             initial_runtime_bytes=initial_runtime_bytes,
             drafts=(),
         )
+    # What the drafter displaces is measured against plain decoding: the plain engine's own
+    # start-up profile, whose graphs and sampling peak have no verify windows, when one was saved.
+    # Without it only the drafter's weights and cache can be priced, and the plan says so.
     displaced_blocks = 0
+    displaced_basis = ""
     if budget.loaded_drafts:
+        plain_previous = (
+            load_profile(profile_key(plain_fp)) if device.device_type == "cuda" else None
+        )
         try:
             plain_budget = compute_budget(
                 config,
@@ -401,11 +419,12 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int]:
                 weights,
                 baseline,
                 reserve_tokens,
-                previous,
+                plain_previous if plain_previous is not None else previous,
                 initial_runtime_bytes=initial_runtime_bytes,
                 drafts=(),
             )
             displaced_blocks = max(plain_budget.kv_blocks[0] - budget.kv_blocks[0], 0)
+            displaced_basis = "plain profile" if plain_previous is not None else "draft only"
         except CapacityError:
             displaced_blocks = 0
 
@@ -448,6 +467,7 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int]:
         vision_activation_bytes=model.vision_activation_bytes(),
         vision_load=device.vision_load,
         displaced_kv_blocks=displaced_blocks,
+        displaced_kv_basis=displaced_basis,
     )
     return plan, ops, baseline_reserved
 
