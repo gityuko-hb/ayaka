@@ -2113,3 +2113,67 @@ branch rebased onto `main` at `fd3b9a8` (#141 and #142). Raw files:
   so (`draft only`, 960 blocks warm).
 - **Open:** what a closed DFlash engine leaves on the device; DFlash with the cost controller; the
   agent-session and reasoning classes; the prefix-cache defect.
+
+## Fast quantized kernels (FP8 & W4A16) on NVIDIA L4 24 GB (2026-11-29) (#144)
+
+### Setup
+
+- **Hardware:** NVIDIA L4 (`sm_89`, 23,659,151,360 bytes VRAM), driver `580.82.07`, CUDA `13.0`,
+  Linux `6.6.159+`, 12 vCPUs.
+- **Software:** Ayaka commit `c44e0ba`, Python `3.13.16`, PyTorch `2.14.1+cu130`, Triton `3.8.0`,
+  FlashInfer `0.7.4`, `llama.cpp` `1.1.0-dev` (`b80ec40`, CUDA `sm_89`).
+- **Backends & flags:** `--device cuda --dtype bf16 --backends flashinfer,torch --kv-reserve-tokens 16384 --offline --quick`
+  (CUDA graphs on by default; `llama-3.2-3b-awq` in `fp16`; `phi-4-FP8-dynamic` at full 16,384-token context).
+- **Raw files:** `benchmarks/results/2026-11-29-nvidia-l4/m07-quant/`.
+
+### Speed: 3 alternating rounds (`ayaka bench --quick`)
+
+Every run passed both sanity checks (`tool call` and `structured output`, `valid: true`).
+
+| Model | Quantization / Kernel | Weights | Round 1 / 2 / 3 gen (1K) | Median gen (1K) | Median gen (4K) | Median read (4K) | Ratio vs bf16 (1K) | Gate |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | --- |
+| `unsloth/Llama-3.1-8B-Instruct` | bf16 baseline | 15,317 MiB | 15.50 / 15.50 / 15.47 | **15.50 tok/s** | 15.12 tok/s | 2,320 tok/s | 1.00x | baseline |
+| `RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8` | FP8 per-tensor (`_scaled_mm`) | 8,666 MiB | 24.77 / 24.83 / 24.67 | **24.77 tok/s** | 23.78 tok/s | 1,641 tok/s | **1.60x** (1.598 / 1.602 / 1.595) | >= 1.2x PASS |
+| `Qwen/Qwen3-8B` | bf16 baseline | 15,623 MiB | 14.99 / 15.08 / 15.08 | **15.08 tok/s** | 14.65 tok/s | 2,282 tok/s | 1.00x | baseline |
+| `Qwen/Qwen3-8B-FP8` | FP8 128x128 block (Triton) | 9,000 MiB | 22.85 / 22.80 / 22.97 | **22.85 tok/s** | 21.92 tok/s | 2,150 tok/s | **1.52x** (1.524 / 1.511 / 1.523) | >= 1.2x PASS |
+| `Qwen/Qwen3-8B-AWQ` | W4A16 AWQ g128 (Triton) | 5,816 MiB | 34.75 / 34.69 / 35.26 | **34.75 tok/s** | 32.71 tok/s | 1,830 tok/s | **2.32x** (2.319 / 2.300 / 2.338) | >= 1.8x PASS |
+| `RedHatAI/phi-4-FP8-dynamic` (14B) | FP8 per-row (`_scaled_mm`) | 14,969 MiB | 14.24 (single quick) | **14.24 tok/s** | 13.67 tok/s | 925 tok/s | — (up from 0.9 tok/s) | >= 10 tok/s PASS |
+| `casperhansen/llama-3.2-3b-instruct-awq` | W4A16 AWQ g128 (Triton, fp16) | 2,148 MiB | 66.02 (single quick) | **66.02 tok/s** | 59.95 tok/s | 4,648 tok/s | — | 4 GB fit PASS |
+
+Compared against the #121 sliced-dequant baseline on the same NVIDIA L4 (`1.78 tok/s` Llama-3.1-8B-FP8,
+`1.77 tok/s` Qwen3-8B-FP8, `0.9 tok/s` Phi-4-14B-FP8), native FP8 kernels improved decode throughput by
+**13.9x** (Llama-3.1-8B-FP8), **12.9x** (Qwen3-8B-FP8), and **15.8x** (Phi-4-14B-FP8).
+
+### Quality: First-token KL (`benchmarks/e2e/quant_kl.py`, 32 prompts)
+
+| Quantized checkpoint | Reference (bf16) | Mean KL (nats) | Max KL (nats) | Top-1 agreement | Gate | Result |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| `RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8` | `unsloth/Llama-3.1-8B-Instruct` | **0.01261** | 0.09491 | 96.9% (31/32) | <= 0.05 PASS | `quant-kl-llama-3.1-8b-fp8.json` |
+| `Qwen/Qwen3-8B-FP8` | `Qwen/Qwen3-8B` | **0.01339** | 0.16472 | 100.0% (32/32) | <= 0.05 PASS | `quant-kl-qwen3-8b-fp8.json` |
+| `Qwen/Qwen3-8B-AWQ` | `Qwen/Qwen3-8B` | **0.09056** | 0.53449 | 90.6% (29/32) | <= 0.10 PASS | `quant-kl-qwen3-8b-awq.json` |
+
+### Head-to-head vs `llama.cpp` (`compare_llama_cpp.py`, 4 alternating rounds)
+
+`llama-server` (`b80ec40`, CUDA `sm_89`, `-ngl 99 -c 16384 -fa on`) with official `Qwen/Qwen3-8B-GGUF`
+(`Q8_0` and `Q4_K_M`) against `ayaka serve` (`bf16`, `flashinfer,torch`, CUDA graphs):
+
+| Pair | Prompt | Ayaka read | llama.cpp read | Read ratio | Ayaka gen | llama.cpp gen | Gen ratio |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3-8B FP8 vs `Q8_0` | prose-1024 | 2,467 tok/s | 2,713 tok/s | 0.91x | **23.02 tok/s** | 29.01 tok/s | **0.79x** |
+| Qwen3-8B FP8 vs `Q8_0` | prose-4096 | 2,132 tok/s | 2,721 tok/s | 0.79x | **21.99 tok/s** | 27.55 tok/s | **0.80x** |
+| Qwen3-8B AWQ vs `Q4_K_M` | prose-1024 | 2,097 tok/s | 2,657 tok/s | 0.79x | **35.37 tok/s** | 47.08 tok/s | **0.75x** |
+| Qwen3-8B AWQ vs `Q4_K_M` | prose-4096 | 1,840 tok/s | 2,691 tok/s | 0.68x | **33.19 tok/s** | 43.51 tok/s | **0.76x** |
+
+Ayaka reaches 75–80% of `llama.cpp` decode throughput on both 8-bit and 4-bit without any custom `csrc/`
+CUDA code while keeping `embed_tokens` and `lm_head` in 16-bit (2,374 MiB on Qwen3-8B's 152K vocabulary).
+
+### Low-VRAM fit & hardware not tested
+
+- **Simulated VRAM ceilings on L4:** `Qwen/Qwen3-8B-AWQ` (`5,816 MiB` weights) planned and generated end-to-end
+  under `--memory-ratio 0.35 --kv-reserve-tokens 4096` (~7.8 GiB usable, 13,392-token context, 3 concurrent);
+  `casperhansen/llama-3.2-3b-instruct-awq` (`2,148 MiB` weights) planned and generated end-to-end under
+  `--memory-ratio 0.17 --kv-reserve-tokens 2048` (~3.8 GiB usable, 13,632-token context, 6 concurrent).
+- **Not run:** No physical RTX 3050 (`sm_86`, 4 GB WSL2) or NVIDIA A100 (`sm_80`) GPU was attached to this
+  host. Their dispatch policies (`select_fp8_route`, `select_w4a16_route`), W8A16 fallback kernels, and W4A16
+  Triton kernels are covered by unit/GPU tests, while physical RTX 3050 / A100 throughput numbers remain
+  unverified until measured on those cards.
