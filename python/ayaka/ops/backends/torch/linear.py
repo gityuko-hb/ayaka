@@ -446,6 +446,25 @@ def w4a16_linear(
     if not out.is_contiguous():
         raise BackendError(f"{op}: out must be contiguous", context={"op": op, "argument": "out"})
 
+    if x.is_cuda and has_triton():
+        from ayaka.ops.backends.triton.w4a16 import can_use_triton_w4a16, triton_w4a16_linear
+
+        flat_x = x.reshape(-1, in_features)
+        flat_out = out.view(-1, out_features)
+        if can_use_triton_w4a16(flat_x, qweight, group_size=group_size, packing=packing):
+            triton_w4a16_linear(
+                flat_x,
+                qweight,
+                scales,
+                qzeros,
+                bias,
+                flat_out,
+                group_size=group_size,
+                symmetric=symmetric,
+                zp_offset=zp_offset,
+            )
+            return
+
     dense = dequantize_w4a16(
         qweight,
         scales,

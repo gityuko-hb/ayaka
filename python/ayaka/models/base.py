@@ -113,7 +113,7 @@ class CausalLM(nn.Module, ABC):
     #: that does not refuses a quantized checkpoint instead of misreading it.
     quantizable: ClassVar[bool] = False
     #: Supported quantization producers when ``quantizable`` is True.
-    supported_quants: ClassVar[tuple[str, ...]] = ("fp8", "compressed-tensors")
+    supported_quants: ClassVar[tuple[str, ...]] = ("fp8", "compressed-tensors", "awq", "gptq")
 
     def __init__(
         self,
@@ -199,6 +199,14 @@ class CausalLM(nn.Module, ABC):
         for module in self.modules():
             if isinstance(module, RotaryEmbedding):
                 module.reset_cache()
+
+    def finalize_weights(self) -> None:
+        """Prepare loaded weights for execution (e.g. W4A16 GPU repacking) outside CUDA graphs."""
+        from ayaka.layers.linear import Linear
+
+        for module in self.modules():
+            if isinstance(module, Linear):
+                module.finalize_weights()
 
     def stored_parts(self, name: str) -> tuple[tuple[str, int], ...]:
         """The checkpoint tensors that parameter ``name`` is fused from, with their rows.

@@ -12,6 +12,7 @@ from ayaka.layers.quantization.method import UNQUANTIZED
 if TYPE_CHECKING:
     from ayaka.layers.quantization.method import QuantMethod
     from ayaka.ops.backend import OpsBackend
+    from ayaka.ops.linear import W4Packing
 
 __all__ = ["Linear"]
 
@@ -67,6 +68,27 @@ class Linear(nn.Module):
             else None
         )
         self._ops = ops.linear
+        self._runtime_packing: W4Packing | None = None
+
+    def finalize_weights(self) -> None:
+        """Repack quantized weights into the fast GPU layout at startup, outside CUDA graphs."""
+        from ayaka.layers.quantization.w4a16 import W4A16Method, repack_w4a16_tensors
+
+        if not isinstance(self.method, W4A16Method) or self.weight_scale is None:
+            return
+        if not self.weight.is_cuda or self._runtime_packing == "marlin":
+            return
+        new_w, new_s, new_z = repack_w4a16_tensors(
+            self.weight.data,
+            self.weight_scale.data,
+            None if self.weight_zero_point is None else self.weight_zero_point.data,
+            packing=self.method.packing,
+        )
+        self.weight = nn.Parameter(new_w, requires_grad=False)
+        self.weight_scale = nn.Parameter(new_s, requires_grad=False)
+        if new_z is not None:
+            self.weight_zero_point = nn.Parameter(new_z, requires_grad=False)
+        self._runtime_packing = "marlin"
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Project ``x`` of shape ``[..., in_features]`` to ``[..., out_features]``."""
@@ -80,5 +102,6 @@ class Linear(nn.Module):
             out,
             zero_point=self.weight_zero_point,
             input_scale=self.input_scale,
+            packing=self._runtime_packing,
         )
         return out

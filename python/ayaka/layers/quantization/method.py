@@ -24,7 +24,7 @@ from torch import nn
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from ayaka.ops.linear import LinearOps
+    from ayaka.ops.linear import LinearOps, W4Packing
     from ayaka.utils.dtypes import DType
     from ayaka.weights.quant import QuantFormat
 
@@ -96,6 +96,7 @@ class QuantMethod(Protocol):
         *,
         zero_point: torch.Tensor | None = None,
         input_scale: torch.Tensor | None = None,
+        packing: W4Packing | None = None,
     ) -> None:
         """Write ``x``'s projection into ``out`` with the op of this format."""
         ...
@@ -170,9 +171,10 @@ class Unquantized:
         *,
         zero_point: torch.Tensor | None = None,
         input_scale: torch.Tensor | None = None,
+        packing: W4Packing | None = None,
     ) -> None:
         """``ops.linear``."""
-        del scale, zero_point, input_scale
+        del scale, zero_point, input_scale, packing
         ops.linear(x, weight, bias, out)
 
 
@@ -184,6 +186,10 @@ def quant_method(format: QuantFormat | None) -> QuantMethod:  # noqa: A002  # th
     """The method that reads and runs checkpoints of ``format``; ``None`` is :data:`UNQUANTIZED`."""
     if format is None or format.producer == "mxfp4":
         return UNQUANTIZED
+    if format.is_w4a16:
+        from ayaka.layers.quantization.w4a16 import W4A16Method
+
+        return W4A16Method(format)
     from ayaka.layers.quantization.fp8 import Fp8Method
 
     return Fp8Method(format)

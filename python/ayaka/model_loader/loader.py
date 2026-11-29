@@ -135,6 +135,7 @@ def load_model(
     model.tie_weights()
     model.initialize_buffers()
     _stream(model, bound)
+    model.finalize_weights()
     model.attach_vision_source(directory, lazy=(device.vision_load == "lazy"))
     model.eval()
     logger.info(
@@ -176,9 +177,9 @@ def describe_model(
     )
     model = model_class(config, ops=backend, dtype=device.dtype, device="meta", quant=quant)
     model.tie_weights()
-    if quant is not None:
+    if quant is not None and device.device_type == "cpu":
         logger.warning(
-            "%s weights (%s): kept 8 bit and dequantized in slices before each product, "
+            "%s weights (%s): running on CPU via dequantization fallback, "
             "which is slower than 16-bit weights",
             quant.name,
             quant.producer,
@@ -246,6 +247,7 @@ def load_weights(model: CausalLM, directory: str | Path) -> None:
             ``error.context``.
     """
     _stream(model, _bind(model, Path(directory)))
+    model.finalize_weights()
 
 
 def _require_readable_format(source: ModelSourceConfig) -> None:
@@ -319,9 +321,15 @@ def _mapping(model: CausalLM) -> WeightMapping:
     quant = model.quant_format
     if quant is None or quant.producer == "mxfp4":
         return mapping
+    extra_suffixes: list[tuple[str, str]] = []
+    if quant.weight_name != "weight":
+        extra_suffixes.append((quant.weight_name, "weight"))
+    extra_suffixes.append((quant.scale_name, "weight_scale"))
+    if quant.zero_point_name is not None:
+        extra_suffixes.append((quant.zero_point_name, "weight_zero_point"))
     return dataclasses.replace(
         mapping,
-        suffixes=(*mapping.suffixes, (quant.scale_name, "weight_scale")),
+        suffixes=(*mapping.suffixes, *extra_suffixes),
         ignore=(*mapping.ignore, *(rf".*\.{re.escape(suffix)}" for suffix in quant.ignored)),
     )
 

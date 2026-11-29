@@ -24,7 +24,7 @@ from ayaka.utils.math_utils import div_ceil
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from ayaka.ops.linear import LinearOps
+    from ayaka.ops.linear import LinearOps, W4Packing
     from ayaka.weights.quant import QuantFormat
 
 __all__ = ["Fp8Method"]
@@ -97,6 +97,8 @@ class Fp8Method:
                 return (rows, 1)
             case "block":
                 return self._scale_shape(rows, in_features)
+            case "group":
+                raise ModelLoadError("Fp8Method does not support group-quantized scales")
 
     def part_rows(self, parameter: str, rows: Sequence[int]) -> tuple[int, ...]:
         """Scale rows of block parts: every part but the last must be whole blocks.
@@ -140,9 +142,10 @@ class Fp8Method:
         *,
         zero_point: torch.Tensor | None = None,
         input_scale: torch.Tensor | None = None,
+        packing: W4Packing | None = None,
     ) -> None:
         """``ops.scaled_linear`` with this recipe's block and optional activation scale."""
-        del zero_point
+        del zero_point, packing
         if scale is None:  # create() always makes one; this narrows the type
             raise ModelLoadError("an 8-bit linear layer has no weight_scale")
         ops.scaled_linear(x, weight, scale, bias, out, block=self._block, input_scale=input_scale)
