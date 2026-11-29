@@ -1322,7 +1322,7 @@ branch rebased onto `main` at `fd3b9a8` (the host KV tier, pool resize and OOM r
   (92,274,688 bytes in 3.4 s) and reconciled with a difference of 0; with `--no-cuda-graph` it
   captured nothing and reconciled with a difference of 0. Both stopped cleanly on SIGINT.
 - **The gates on this branch**: `ruff check`, `ruff format --check` and `pyright` clean;
-  `pytest -m "not gpu and not integration"`: 6,012 passed, 13 skipped.
+  `pytest -m "not gpu and not integration"`: 6,014 passed, 13 skipped (`12a1028`).
 
 ## Speculative decoding: the foundation and the lookup drafter, on NVIDIA L4 24 GB (2026-11-24) (#127)
 
