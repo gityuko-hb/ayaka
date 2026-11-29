@@ -66,6 +66,7 @@ from ayaka.sampling.penalties import PenaltyStates
 from ayaka.sampling.sampler import Sampler
 from ayaka.sampling.structured.runtime import ConstraintRuntime
 from ayaka.scheduler.step import StepOutput
+from ayaka.speculative.proposer import KVReadingProposer
 from ayaka.utils.torch_memory import empty_cache
 from ayaka.utils.validation import require_int
 
@@ -286,6 +287,9 @@ class ModelRunner:
         self._buffers = buffers
         self._graph = None
         self._builder.mark_stale()
+        proposer = self._spec.proposer
+        if isinstance(proposer, KVReadingProposer):
+            proposer.rebind_kv_buffers(buffers)
 
     def release(self) -> None:
         """Drop captured graphs, cache tensor views, and state pools."""

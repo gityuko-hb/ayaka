@@ -218,6 +218,56 @@ def test_engine_mtp_matches_plain_and_prefix_cache(
         assert len(again.outputs[0].token_ids) == 6
 
 
+def test_a_kv_pool_resize_rebinds_the_prediction_layer_to_the_new_storage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ayaka.core.request import GenerateRequest
+    from ayaka.core.types import RequestId
+    from ayaka.engine.build import build_engine
+    from ayaka.speculative.mtp import MTPProposer
+
+    patch_tokenizer_loading(monkeypatch)
+    d = tmp_path / "mimo-mtp-resize"
+    _tiny_mimo_checkpoint(d)
+    cache = CacheConfig(block_size=4, num_blocks=65)
+    spec = SpeculativeConfig(
+        enabled=True, method="mtp", controller="fixed", fixed_k=1, max_draft_tokens=1
+    )
+    source = ModelSourceConfig(str(d), offline=True)
+    prompt = (1, 3, 5, 7, 9, 11)
+    greedy = SamplingParams(temperature=0.0, max_tokens=10)
+    with LLM.from_config(
+        EngineConfig(source=source, cache=cache), tokenizer=tiny_tokenizer()
+    ) as llm:
+        plain = llm.generate(prompt, greedy)
+        assert not isinstance(plain, list)
+
+    engine = build_engine(
+        EngineConfig(source=source, cache=cache, speculative=spec), tokenizer=tiny_tokenizer()
+    )
+    try:
+        proposer = engine.runner.proposer
+        assert isinstance(proposer, MTPProposer)
+        layer_id = proposer._layer_id  # pyright: ignore[reportPrivateUsage]
+        before = proposer._kv_buffers[layer_id]  # pyright: ignore[reportPrivateUsage]
+        engine.resize_kv_pool(engine.kv.usable_counts[0] + 1 + 8)
+        after = proposer._kv_buffers[layer_id]  # pyright: ignore[reportPrivateUsage]
+        assert after is not before
+        assert after is engine.runner.kv_buffers[layer_id]
+
+        engine.add_request(
+            GenerateRequest(request_id=RequestId("resized"), prompt=prompt, sampling=greedy)
+        )
+        tokens: list[int] = []
+        while engine.has_unfinished:
+            for out in engine.step():
+                if out.outputs and out.outputs[0].token_ids:
+                    tokens.extend(out.outputs[0].token_ids)
+        assert tuple(tokens) == tuple(plain.outputs[0].token_ids)
+    finally:
+        engine.shutdown()
+
+
 @pytest.mark.gpu
 def test_mimo_7b_rl_drafts_from_its_prediction_layer_without_changing_the_ids() -> None:
     """XiaomiMiMo/MiMo-7B-RL with its prediction layer as the drafter, three prompts, 48 tokens.

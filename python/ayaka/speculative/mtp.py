@@ -174,6 +174,18 @@ class MTPProposer:
         after = torch.cuda.memory_reserved(self._device)
         return max(after - before, 0)
 
+    def rebind_kv_buffers(self, kv_buffers: Mapping[int, KVBuffers]) -> None:
+        """Read and write the prediction layer's KV in ``kv_buffers`` from now on.
+
+        A KV pool resize reallocates the storage and remaps its blocks, so the buffers taken at
+        start-up are stale. The graphs captured over them are dropped too: drafting runs eagerly
+        afterwards, as the target's decode does once its own graphs are dropped.
+        """
+        self._kv_buffers = {self._layer_id: kv_buffers[self._layer_id]}
+        self._graphs.clear()
+        self._graph_meta.clear()
+        self._graph_buckets = ()
+
     def _capture_bucket(
         self,
         bucket: int,
