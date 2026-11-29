@@ -13,6 +13,10 @@ flashinfer; there every arm should match the reference exactly.
 weights do not fit the GPU (Qwen3-8B on a 24 GB card); ``PROBE_NUM_BLOCKS`` sizes the engines'
 KV cache (4096 blocks of 16 tokens by default).
 
+``PROBE_PROMPTS=lookup_bench`` uses the prompts of ``spec_lookup_bench.py`` (``code_edit``,
+``rag_extract``, ``creative_chat``) instead of this probe's own, so the rows that script reported
+as differing from plain decoding can be explained by their margins.
+
 Usage::
 
     uv run python benchmarks/e2e/spec_divergence_probe.py Qwen/Qwen3-8B out.json
@@ -65,6 +69,13 @@ PROMPTS = {
     'tool named read_file that reads "src/main.py" lines 10 to 40.',
     "random": "qz vex plinth 83 orbweaver lacquer +=? manifold kestrel 0x7f umbra drizzle tenet",
 }
+
+
+if os.environ.get("PROBE_PROMPTS") == "lookup_bench":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from spec_lookup_bench import WORKLOADS
+
+    PROMPTS = dict(WORKLOADS)
 
 
 def engine_config(snap: Path, spec: SpeculativeConfig, *, graphs: bool, rows: int) -> EngineConfig:
@@ -128,6 +139,12 @@ def main() -> None:
             "batch": False,
             "logprobs": None,
         },
+        "lookup_cost_b1": {
+            "spec": SpeculativeConfig(enabled=True, method="lookup"),
+            "graphs": True,
+            "batch": False,
+            "logprobs": None,
+        },
         "lookup_cost_batch4": {
             "spec": SpeculativeConfig(enabled=True, method="lookup"),
             "graphs": True,
@@ -180,6 +197,7 @@ def main() -> None:
                 "dtype": DTYPE.label,
                 "backends": list(BACKENDS),
                 "reference_device": REFERENCE_DEVICE,
+                "prompts": os.environ.get("PROBE_PROMPTS", "probe"),
                 "max_tokens": MAX_TOKENS,
                 "divergences": divergences,
             },
