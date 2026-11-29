@@ -370,6 +370,12 @@ def _load_flashinfer() -> BackendFamilies:
     return load()
 
 
+def _load_triton() -> BackendFamilies:
+    from ayaka.ops.backends.triton import load
+
+    return load()
+
+
 register_backend(
     BackendCaps(
         name="torch",
@@ -396,4 +402,17 @@ register_backend(
         attention_head_dims=FLASHINFER_HEAD_DIMS,
     ),
     _load_flashinfer,
+)
+
+register_backend(
+    BackendCaps(
+        name="triton",
+        families=frozenset({"linear"}),
+        platforms=frozenset({"linux"}),
+        devices=frozenset({"cuda"}),
+        dtypes=frozenset({DType.FP16, DType.BF16}),
+        graph_safe=frozenset({"linear"}),
+        min_compute_capability=(8, 0),
+    ),
+    _load_triton,
 )

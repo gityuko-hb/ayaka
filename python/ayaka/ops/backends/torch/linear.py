@@ -9,7 +9,7 @@ from torch.nn import functional
 
 from ayaka.core.errors import BackendError
 from ayaka.ops.backends.torch._checks import require_compute_dtype, require_like
-from ayaka.ops.backends.torch.fp8_gemm import can_use_scaled_mm, scaled_mm_linear
+from ayaka.ops.backends.torch.fp8_gemm import can_use_scaled_mm, has_triton, scaled_mm_linear
 
 if TYPE_CHECKING:
     from ayaka.ops.linear import W4Packing
@@ -163,6 +163,20 @@ def scaled_linear(
     if can_use_scaled_mm(flat_x, weight, scale, block=block):
         scaled_mm_linear(flat_x, weight, scale, bias, flat_out, input_scale=input_scale)
         return
+    if flat_x.is_cuda and has_triton():
+        from ayaka.ops.backends.triton.fp8_block import (
+            can_use_triton_block_fp8,
+            can_use_triton_w8a16,
+            triton_block_fp8_linear,
+            triton_w8a16_rowwise_linear,
+        )
+
+        if block is not None and can_use_triton_block_fp8(flat_x, weight, scale, block=block):
+            triton_block_fp8_linear(flat_x, weight, scale, bias, flat_out, block=block)
+            return
+        if block is None and can_use_triton_w8a16(flat_x, weight, scale, block=None):
+            triton_w8a16_rowwise_linear(flat_x, weight, scale, bias, flat_out)
+            return
     step = slice_rows(out_features, in_features, block)
     exact, rounded = _workspace(x.device, x.dtype, max(step * in_features, SLICE_BYTES // 4))
     for start in range(0, out_features, step):
