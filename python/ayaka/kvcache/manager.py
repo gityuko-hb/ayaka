@@ -12,11 +12,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from ayaka.core.errors import EngineError, OutOfMemoryError
+from ayaka.core.errors import EngineError
 from ayaka.kvcache._integrity import verify_cache_integrity
 from ayaka.kvcache.blocks import BlockPool
 from ayaka.kvcache.prefix.base import PrefixMatch
-from ayaka.kvcache.resize import plan_pool_resize
+from ayaka.kvcache.resize import offload_evicted, plan_pool_resize, reallocate_storage
 from ayaka.kvcache.state_slots import PADDING_STATE_SLOT, StateCheckpointStore, StateSlotPool
 from ayaka.kvcache.table import BlockTable
 from ayaka.utils.math_utils import div_ceil
@@ -664,28 +664,10 @@ class KVCacheManager:
             for pool, target in zip(self._pools, new_num_blocks_per_group, strict=True)
         ]
         if self._storage_pools is not None and self._host_store is not None:
-            any_evicted = False
-            for group_idx, (plan, kv_pool) in enumerate(
-                zip(plans, self._storage_pools, strict=True)
-            ):
-                for old_id, digest in plan.evicted_digests:
-                    self._host_store.offload(group_idx, old_id, digest, kv_pool)
-                    any_evicted = True
-            if any_evicted:
-                self._host_store.flush()
-
+            offload_evicted(plans, self._storage_pools, self._host_store)
         new_pools: tuple[KVPool, ...] = ()
         if self._storage_pools is not None:
-            allocated: list[KVPool] = []
-            try:
-                for kv_pool, plan in zip(self._storage_pools, plans, strict=True):
-                    allocated.append(kv_pool.reallocate(plan.new_num_blocks, plan.remap))
-            except Exception as exc:
-                allocated.clear()
-                if "out of memory" in str(exc).lower() or type(exc).__name__ == "OutOfMemoryError":
-                    raise OutOfMemoryError(f"KV pool resize ran out of memory: {exc}") from exc
-                raise
-            new_pools = tuple(allocated)
+            new_pools = reallocate_storage(self._storage_pools, plans)
 
         for group_idx, (pool, plan) in enumerate(zip(self._pools, plans, strict=True)):
             pool.apply_resize(plan.new_num_blocks, plan.remap)

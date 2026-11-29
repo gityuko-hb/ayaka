@@ -42,7 +42,7 @@ import gc
 import hashlib
 import time
 from collections import OrderedDict
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Final
 
 import torch
 
@@ -57,6 +57,7 @@ from ayaka.execution.drafts import (
 from ayaka.execution.graph import GraphRunner
 from ayaka.execution.inputs import InputBuilder
 from ayaka.execution.measurement import draw_for_measurement
+from ayaka.execution.prefill_states import prepare_prefill_states, save_prefill_checkpoints
 from ayaka.execution.speculation import SpeculationState
 from ayaka.kvcache.storage.pool import KVPool, LatentKVPool
 from ayaka.layers.context import ForwardContext, StateCheckpointCapture
@@ -474,60 +475,6 @@ class ModelRunner:
         observe_step(self._spec.controller, step, output, used_proposals, elapsed)
         return output
 
-    def _prepare_prefill_states(self, step: StepInput) -> None:
-        """Zero fresh state slots or restore checkpoints from prefix hits before prefill."""
-        if self._state_pool is None or step.mode is not ForwardMode.PREFILL:
-            return
-        restores = step.state_restore_digests
-        for idx, slot in enumerate(step.state_slots):
-            if slot == 0:
-                continue
-            digest = restores[idx] if restores else None
-            if digest is not None:
-                if self._state_checkpoints is None:
-                    raise EngineError("step requests a state restore with no checkpoint store")
-                payload = self._state_checkpoints.get(digest)
-                if payload is None:
-                    raise EngineError(
-                        f"missing recurrent state checkpoint for prefix digest {digest.hex()}"
-                    )
-                ssm, conv = cast("tuple[torch.Tensor, torch.Tensor]", payload)
-                self._state_pool.restore_slot(slot, (ssm, conv))
-            elif step.start_positions[idx] == 0:
-                self._state_pool.zero_slot(slot)
-
-    def _save_prefill_checkpoints(
-        self, step: StepInput, capture: StateCheckpointCapture | None
-    ) -> None:
-        """Persist captured per-layer recurrent states into the bounded checkpoint store."""
-        if (
-            capture is None
-            or self._state_pool is None
-            or self._state_checkpoints is None
-            or not capture.snapshots
-        ):
-            return
-        layer_ids = self._state_pool.group.layer_ids
-        seen: set[bytes] = set()
-        for targets in step.state_checkpoint_targets:
-            for _, digest in targets:
-                if digest in seen:
-                    continue
-                seen.add(digest)
-                if not all((layer_id, digest) in capture.snapshots for layer_id in layer_ids):
-                    continue
-                ssm_stack = torch.stack(
-                    [capture.snapshots[(layer_id, digest)][0] for layer_id in layer_ids], dim=0
-                )
-                conv_stack = torch.stack(
-                    [capture.snapshots[(layer_id, digest)][1] for layer_id in layer_ids], dim=0
-                )
-                nbytes = int(
-                    ssm_stack.numel() * ssm_stack.element_size()
-                    + conv_stack.numel() * conv_stack.element_size()
-                )
-                self._state_checkpoints.put(digest, (ssm_stack, conv_stack), nbytes)
-
     def _forward(
         self, step: StepInput, inputs: ModelInputs
     ) -> tuple[list[TokenId], list[TokenLogprob | None], torch.Tensor]:
@@ -536,7 +483,7 @@ class ModelRunner:
         Returns:
             The drawn token ids, per logit row its logprobs, and final post-norm hidden states.
         """
-        self._prepare_prefill_states(step)
+        prepare_prefill_states(step, self._state_pool, self._state_checkpoints)
         capture = (
             StateCheckpointCapture(boundaries=step.state_checkpoint_targets, snapshots={})
             if (
@@ -560,7 +507,7 @@ class ModelRunner:
                 bidirectional_spans=bidir_spans,
             ),
         )
-        self._save_prefill_checkpoints(step, capture)
+        save_prefill_checkpoints(step, capture, self._state_pool, self._state_checkpoints)
         count = int(inputs.logit_rows.shape[0])
         if count == 0:
             return [], [], hidden

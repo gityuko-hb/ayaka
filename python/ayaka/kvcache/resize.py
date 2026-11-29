@@ -5,14 +5,18 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from ayaka.core.errors import CapacityError
+from ayaka.core.errors import CapacityError, OutOfMemoryError
 from ayaka.kvcache.storage.spec import PADDING_BLOCK_ID
 from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
-    from ayaka.kvcache.blocks import BlockPool
+    from collections.abc import Sequence
 
-__all__ = ["ResizePlan", "plan_pool_resize"]
+    from ayaka.kvcache.blocks import BlockPool
+    from ayaka.kvcache.host_store import HostKVStore
+    from ayaka.kvcache.storage.pool import KVPool
+
+__all__ = ["ResizePlan", "offload_evicted", "plan_pool_resize", "reallocate_storage"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,3 +98,36 @@ def plan_pool_resize(pool: BlockPool, new_num_blocks: int) -> ResizePlan:
         remap=shrink_remap,
         evicted_digests=tuple(evicted),
     )
+
+
+def offload_evicted(
+    plans: Sequence[ResizePlan], storage_pools: Sequence[KVPool], host_store: HostKVStore
+) -> None:
+    """Write the cached blocks a shrink drops to the host tier, before their tensors go."""
+    any_evicted = False
+    for group_idx, (plan, kv_pool) in enumerate(zip(plans, storage_pools, strict=True)):
+        for old_id, digest in plan.evicted_digests:
+            host_store.offload(group_idx, old_id, digest, kv_pool)
+            any_evicted = True
+    if any_evicted:
+        host_store.flush()
+
+
+def reallocate_storage(
+    storage_pools: Sequence[KVPool], plans: Sequence[ResizePlan]
+) -> tuple[KVPool, ...]:
+    """New storage for every group, per its plan; the old pools stay intact if any fails.
+
+    Raises:
+        OutOfMemoryError: If the device has no room for the new pools.
+    """
+    allocated: list[KVPool] = []
+    try:
+        for kv_pool, plan in zip(storage_pools, plans, strict=True):
+            allocated.append(kv_pool.reallocate(plan.new_num_blocks, plan.remap))
+    except Exception as exc:
+        allocated.clear()
+        if "out of memory" in str(exc).lower() or type(exc).__name__ == "OutOfMemoryError":
+            raise OutOfMemoryError(f"KV pool resize ran out of memory: {exc}") from exc
+        raise
+    return tuple(allocated)
