@@ -1,0 +1,264 @@
+### ayaka plan XiaomiMiMo/MiMo-7B-RL --device cuda --dtype bf16 --backends flashinfer,torch --offline --speculative mtp  --output json
+saved startup profile measured 0 bytes of runtime memory, below the 200409088-byte NVML/CUDA gap observed now; planning with 200409088 bytes
+{
+  "fits": true,
+  "model": "XiaomiMiMo/MiMo-7B-RL",
+  "architecture": "MiMoForCausalLM",
+  "directory": "/root/.cache/huggingface/hub/models--XiaomiMiMo--MiMo-7B-RL/snapshots/732bc55e9159c2f11dd049a700af0a3dbf916668",
+  "device": {
+    "name": "NVIDIA L4",
+    "kind": "cuda",
+    "description": "cuda:0 NVIDIA L4 sm_89 22.5 GiB"
+  },
+  "memory": {
+    "free_bytes": 23455727616,
+    "usable_bytes": 21110154854,
+    "headroom_bytes": 2345572762,
+    "weights_bytes": 15245238272,
+    "draft_bytes": 421580800,
+    "kv_bytes": 4968480768,
+    "state_bytes": 0,
+    "latent_kv_bytes": 0,
+    "vision_weights_bytes": 0,
+    "vision_activation_bytes": 0,
+    "vision_load": "eager",
+    "graph_bytes": 830472192
+  },
+  "drafts": {
+    "loaded": [
+      "mtp"
+    ],
+    "skipped": [],
+    "displaced_kv_blocks": 238,
+    "displaced_kv_tokens": 3808
+  },
+  "kv": {
+    "groups": 1,
+    "blocks": 2049,
+    "fit_blocks": 2162,
+    "block_size": 16,
+    "dtype": "bf16",
+    "bytes_per_token": 151552
+  },
+  "context": {
+    "max_tokens_per_request": 32768,
+    "model_context": 32768,
+    "reserve_tokens": 32768
+  },
+  "quantization": null,
+  "gguf_types": null,
+  "max_running": 1,
+  "chunk_tokens": 2048,
+  "ops": {
+    "norm": "torch",
+    "activation": "torch",
+    "embedding": "torch",
+    "linear": "torch",
+    "rope": "torch",
+    "kvcache": "torch",
+    "attention": "flashinfer",
+    "sampling": "torch",
+    "moe": "torch",
+    "linear_attention": "flashinfer",
+    "mla": "flashinfer"
+  },
+  "profiled": true,
+  "speed": null
+}
+### same, --speculative off 
+saved startup profile measured 48168960 bytes of runtime memory, below the 200409088-byte NVML/CUDA gap observed now; planning with 200409088 bytes
+{
+  "fits": true,
+  "model": "XiaomiMiMo/MiMo-7B-RL",
+  "architecture": "MiMoForCausalLM",
+  "directory": "/root/.cache/huggingface/hub/models--XiaomiMiMo--MiMo-7B-RL/snapshots/732bc55e9159c2f11dd049a700af0a3dbf916668",
+  "device": {
+    "name": "NVIDIA L4",
+    "kind": "cuda",
+    "description": "cuda:0 NVIDIA L4 sm_89 22.5 GiB"
+  },
+  "memory": {
+    "free_bytes": 23455727616,
+    "usable_bytes": 21110154854,
+    "headroom_bytes": 2345572762,
+    "weights_bytes": 15245238272,
+    "draft_bytes": 0,
+    "kv_bytes": 4834197504,
+    "state_bytes": 0,
+    "latent_kv_bytes": 0,
+    "vision_weights_bytes": 0,
+    "vision_activation_bytes": 0,
+    "vision_load": "eager",
+    "graph_bytes": 153092096
+  },
+  "drafts": {
+    "loaded": [],
+    "skipped": [],
+    "displaced_kv_blocks": 0,
+    "displaced_kv_tokens": 0
+  },
+  "kv": {
+    "groups": 1,
+    "blocks": 2049,
+    "fit_blocks": 2400,
+    "block_size": 16,
+    "dtype": "bf16",
+    "bytes_per_token": 147456
+  },
+  "context": {
+    "max_tokens_per_request": 32768,
+    "model_context": 32768,
+    "reserve_tokens": 32768
+  },
+  "quantization": null,
+  "gguf_types": null,
+  "max_running": 1,
+  "chunk_tokens": 2048,
+  "ops": {
+    "norm": "torch",
+    "activation": "torch",
+    "embedding": "torch",
+    "linear": "torch",
+    "rope": "torch",
+    "kvcache": "torch",
+    "attention": "flashinfer",
+    "sampling": "torch",
+    "moe": "torch",
+    "linear_attention": "flashinfer",
+    "mla": "flashinfer"
+  },
+  "profiled": true,
+  "speed": null
+}
+### ayaka plan XiaomiMiMo/MiMo-7B-RL --device cuda --dtype bf16 --backends flashinfer,torch --offline --speculative mtp --host-kv --output json
+saved startup profile measured 0 bytes of runtime memory, below the 200409088-byte NVML/CUDA gap observed now; planning with 200409088 bytes
+{
+  "fits": true,
+  "model": "XiaomiMiMo/MiMo-7B-RL",
+  "architecture": "MiMoForCausalLM",
+  "directory": "/root/.cache/huggingface/hub/models--XiaomiMiMo--MiMo-7B-RL/snapshots/732bc55e9159c2f11dd049a700af0a3dbf916668",
+  "device": {
+    "name": "NVIDIA L4",
+    "kind": "cuda",
+    "description": "cuda:0 NVIDIA L4 sm_89 22.5 GiB"
+  },
+  "memory": {
+    "free_bytes": 23455727616,
+    "usable_bytes": 21110154854,
+    "headroom_bytes": 2345572762,
+    "weights_bytes": 15245238272,
+    "draft_bytes": 421580800,
+    "kv_bytes": 4968480768,
+    "state_bytes": 0,
+    "latent_kv_bytes": 0,
+    "vision_weights_bytes": 0,
+    "vision_activation_bytes": 0,
+    "vision_load": "eager",
+    "graph_bytes": 830472192
+  },
+  "drafts": {
+    "loaded": [
+      "mtp"
+    ],
+    "skipped": [],
+    "displaced_kv_blocks": 238,
+    "displaced_kv_tokens": 3808
+  },
+  "kv": {
+    "groups": 1,
+    "blocks": 2049,
+    "fit_blocks": 2162,
+    "block_size": 16,
+    "dtype": "bf16",
+    "bytes_per_token": 151552
+  },
+  "context": {
+    "max_tokens_per_request": 32768,
+    "model_context": 32768,
+    "reserve_tokens": 32768
+  },
+  "quantization": null,
+  "gguf_types": null,
+  "max_running": 1,
+  "chunk_tokens": 2048,
+  "ops": {
+    "norm": "torch",
+    "activation": "torch",
+    "embedding": "torch",
+    "linear": "torch",
+    "rope": "torch",
+    "kvcache": "torch",
+    "attention": "flashinfer",
+    "sampling": "torch",
+    "moe": "torch",
+    "linear_attention": "flashinfer",
+    "mla": "flashinfer"
+  },
+  "profiled": true,
+  "speed": null
+}
+### same, --speculative off --host-kv
+saved startup profile measured 48168960 bytes of runtime memory, below the 200409088-byte NVML/CUDA gap observed now; planning with 200409088 bytes
+{
+  "fits": true,
+  "model": "XiaomiMiMo/MiMo-7B-RL",
+  "architecture": "MiMoForCausalLM",
+  "directory": "/root/.cache/huggingface/hub/models--XiaomiMiMo--MiMo-7B-RL/snapshots/732bc55e9159c2f11dd049a700af0a3dbf916668",
+  "device": {
+    "name": "NVIDIA L4",
+    "kind": "cuda",
+    "description": "cuda:0 NVIDIA L4 sm_89 22.5 GiB"
+  },
+  "memory": {
+    "free_bytes": 23455727616,
+    "usable_bytes": 21110154854,
+    "headroom_bytes": 2345572762,
+    "weights_bytes": 15245238272,
+    "draft_bytes": 0,
+    "kv_bytes": 4834197504,
+    "state_bytes": 0,
+    "latent_kv_bytes": 0,
+    "vision_weights_bytes": 0,
+    "vision_activation_bytes": 0,
+    "vision_load": "eager",
+    "graph_bytes": 153092096
+  },
+  "drafts": {
+    "loaded": [],
+    "skipped": [],
+    "displaced_kv_blocks": 0,
+    "displaced_kv_tokens": 0
+  },
+  "kv": {
+    "groups": 1,
+    "blocks": 2049,
+    "fit_blocks": 2400,
+    "block_size": 16,
+    "dtype": "bf16",
+    "bytes_per_token": 147456
+  },
+  "context": {
+    "max_tokens_per_request": 32768,
+    "model_context": 32768,
+    "reserve_tokens": 32768
+  },
+  "quantization": null,
+  "gguf_types": null,
+  "max_running": 1,
+  "chunk_tokens": 2048,
+  "ops": {
+    "norm": "torch",
+    "activation": "torch",
+    "embedding": "torch",
+    "linear": "torch",
+    "rope": "torch",
+    "kvcache": "torch",
+    "attention": "flashinfer",
+    "sampling": "torch",
+    "moe": "torch",
+    "linear_attention": "flashinfer",
+    "mla": "flashinfer"
+  },
+  "profiled": true,
+  "speed": null
+}

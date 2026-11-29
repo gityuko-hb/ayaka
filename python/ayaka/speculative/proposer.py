@@ -11,15 +11,16 @@ This module imports no torch.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar, Final, Protocol
+from typing import TYPE_CHECKING, ClassVar, Final, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Collection, Mapping, Sequence
 
     from ayaka.configs.model import ModelConfig
     from ayaka.core.types import RequestId, TokenId
+    from ayaka.ops.kvcache import KVBuffers
 
-__all__ = ["EMPTY_PROPOSAL", "Proposal", "Proposer"]
+__all__ = ["EMPTY_PROPOSAL", "KVReadingProposer", "Proposal", "Proposer"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,7 +31,7 @@ class Proposal:
         tokens: Draft token ids ``d_1 .. d_k``; may be empty.
         confidence: Integer confidence score (e.g., n-gram match length for lookup).
         source: Short label identifying the draft origin (e.g., ``"lookup"``, ``"prediction"``,
-            ``"token_recycling"``).
+            ``"mtp"``, ``"token_recycling"``).
         probs: Optional per-token draft probabilities in ``[0, 1]`` for confidence-based window
             trimming (used by drafters that report them).
     """
@@ -75,4 +76,17 @@ class Proposer(Protocol):
 
     def release(self, request_id: RequestId) -> None:
         """Free all per-request state when ``request_id`` finishes."""
+        ...
+
+
+@runtime_checkable
+class KVReadingProposer(Protocol):
+    """A proposer that reads and writes layers of the target's paged KV pool.
+
+    The runner hands it the new buffers whenever the pool's storage is reallocated, so it never
+    reads a pool that a resize replaced.
+    """
+
+    def rebind_kv_buffers(self, kv_buffers: Mapping[int, KVBuffers]) -> None:
+        """Use ``kv_buffers`` (layer id to buffers) from now on; drop what the old ones built."""
         ...
