@@ -327,6 +327,35 @@ def test_grammar_requests_speculate_and_emit_what_plain_constrained_decoding_emi
         assert all(r == 1 for r in verify_rows)
 
 
+@pytest.mark.parametrize("letter", ["a", "b", "c"])
+def test_grammar_valid_drafts_the_target_rejects_roll_the_window_back(letter: str) -> None:
+    # Every draft is a token the grammar allows, so none is cut before verification: the
+    # window's masks advance the grammar through the drafts and roll it back, and only the
+    # accepted prefix advances the committed state. Any leak would change the later masks.
+    pytest.importorskip("llguidance")
+    prompt = [ord(ch) for ch in "abcabcabcabcabcabcabc"]
+    request = [_req("gram", prompt, max_tokens=12)]
+    plain = _build_spec_stack(None, max_k=0, fixed_k=0)
+    plain_compiler = _admit_grammar(plain, "gram")
+    try:
+        plain_out, _, _ = _run_stack(plain, request, has_constraint={RequestId("gram")})
+    finally:
+        plain_compiler.close()
+
+    spec = _build_spec_stack(AlwaysWrongProposer(bad_token=ord(letter)), max_k=4, fixed_k=4)
+    spec_compiler = _admit_grammar(spec, "gram")
+    try:
+        spec_out, verify_rows, disabled = _run_stack(
+            spec, request, has_constraint={RequestId("gram")}
+        )
+    finally:
+        spec_compiler.close()
+
+    assert spec_out == plain_out
+    assert any(rows > 1 for rows in verify_rows)
+    assert "grammar" not in {reason for reason, count in disabled if count > 0}
+
+
 def test_a_grammar_cuts_a_proposal_before_its_first_refused_token() -> None:
     pytest.importorskip("llguidance")
     from ayaka.execution.speculation import SpeculationState
