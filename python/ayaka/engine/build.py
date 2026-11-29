@@ -273,6 +273,10 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int]:
         model_fp = f"{model_fp}+vision:{device.vision_load}"
     if draft_costs:
         model_fp += "+" + "+".join(cost.name for cost in draft_costs)
+    if config.speculative.enabled:
+        # Verify windows change the graphs and the widest sampling step a start-up measures,
+        # weights or none: lookup must not share plain decoding's profile, nor k=4 share k=8's.
+        model_fp += f"+spec:{config.speculative.method}:k{config.speculative.max_draft_tokens}"
     key = ProfileKey.build(
         device=f"{info.name} {capabilities.arch}",
         model=model_fp,
