@@ -9,6 +9,7 @@ from torch.nn import functional
 
 from ayaka.core.errors import BackendError
 from ayaka.ops.backends.torch._checks import require_compute_dtype, require_like
+from ayaka.ops.backends.torch.fp8_gemm import can_use_scaled_mm, scaled_mm_linear
 
 if TYPE_CHECKING:
     from ayaka.ops.linear import W4Packing
@@ -153,19 +154,15 @@ def scaled_linear(
     block: tuple[int, int] | None,
     input_scale: torch.Tensor | None = None,
 ) -> None:
-    """Dequantize a bounded slice of rows at a time into the compute dtype and multiply.
-
-    No PyTorch op multiplies an 8-bit weight by a 16-bit activation on every device, so the
-    weight stays 8 bit in memory and each slice of at most :data:`SLICE_BYTES` (in float32) is
-    turned into the compute dtype for its product. Every slice starts on a block boundary, so
-    a row is dequantized with the same scale whichever slice holds it: the dequantized weight
-    does not depend on the slicing, and the product only by the rounding of the matrix kernel.
-    """
+    """Run an 8-bit floating linear projection: fast FP8 on ``sm_89``+, slice fallback elsewhere."""
     out_features, in_features = _validate_scaled_args(
         x, weight, scale, bias, out, block, input_scale
     )
     flat_x = x.reshape(-1, in_features)
     flat_out = out.view(-1, out_features)
+    if can_use_scaled_mm(flat_x, weight, scale, block=block):
+        scaled_mm_linear(flat_x, weight, scale, bias, flat_out, input_scale=input_scale)
+        return
     step = slice_rows(out_features, in_features, block)
     exact, rounded = _workspace(x.device, x.dtype, max(step * in_features, SLICE_BYTES // 4))
     for start in range(0, out_features, step):
