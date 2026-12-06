@@ -18,6 +18,8 @@ from ayaka.core.types import KVLayoutKind
 from ayaka.utils.torch_utils import require_torch
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from torch import Tensor
 
 __all__ = [
@@ -30,6 +32,7 @@ __all__ = [
     "paged_ragged_attention",
     "reshape_and_cache",
     "sphere_topk_cofetch",
+    "symm_allreduce_1shot",
     "wht_int4_decode",
     "wht_int4_encode",
 ]
@@ -189,6 +192,9 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         c_vp,
     ]
     lib.ayaka_build_decode_metadata_gpu.restype = c_i32
+
+    lib.ayaka_symm_allreduce_1shot.argtypes = [c_vp, c_vp, c_i32, c_i64, c_i32, c_vp]
+    lib.ayaka_symm_allreduce_1shot.restype = c_i32
 
 
 def _load_library() -> ctypes.CDLL | None:
@@ -577,3 +583,24 @@ def build_decode_metadata_gpu(
     )
     if rc != 0:
         raise BackendError(f"ayaka_build_decode_metadata_gpu failed with status {rc}")
+
+
+def symm_allreduce_1shot(peer_tensors: Sequence[Tensor], out: Tensor) -> None:
+    """CUDA-Graph-safe 1-shot symmetric AllReduce (sum) across 2, 4, or 8 peer device buffers."""
+    lib = _require_lib()
+    world_size = len(peer_tensors)
+    if world_size not in (2, 4, 8):
+        raise BackendError(f"symm_allreduce_1shot requires 2, 4, or 8 peers, got {world_size}")
+    ptrs_arr = (ctypes.c_void_p * world_size)(*(t.data_ptr() for t in peer_tensors))
+    rc = int(
+        lib.ayaka_symm_allreduce_1shot(
+            ctypes.byref(ptrs_arr),
+            ctypes.c_void_p(out.data_ptr()),
+            world_size,
+            int(out.numel()),
+            _dtype_code(out),
+            ctypes.c_void_p(_current_stream_ptr(out)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_symm_allreduce_1shot failed with status {rc}")

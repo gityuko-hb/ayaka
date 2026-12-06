@@ -235,6 +235,16 @@ AYAKA_API int32_t ayaka_build_decode_metadata_gpu(
     void* stream
 );
 
+/* CUDA-Graph-safe 1-shot symmetric IPC AllReduce (sum) across world_size in {2, 4, 8}. */
+AYAKA_API int32_t ayaka_symm_allreduce_1shot(
+    const void* const* peer_ptrs,
+    void* out,
+    int32_t world_size,
+    int64_t numel,
+    int32_t dtype,
+    void* stream
+);
+
 #ifdef __cplusplus
 }
 #endif
