@@ -26,6 +26,11 @@ class IterationStats:
 
     Counts are per step (not cumulative); loggers aggregate. ``step_id`` is the
     scheduler report identity (-1 when the step produced no scheduler report).
+
+    ``step_seconds`` is the runner's step (inputs, forward, sampling, reading the tokens back);
+    ``schedule_seconds`` the scheduler's plan before it and ``output_seconds`` the update and the
+    output processing (detokenizing included) after it. The last two are the host time the device
+    waits through, since the loop runs them while no step is in flight.
     """
 
     step_id: int
@@ -39,6 +44,8 @@ class IterationStats:
     num_failed: int = 0
     num_settled: int = 0
     step_seconds: float = 0.0
+    schedule_seconds: float = 0.0
+    output_seconds: float = 0.0
     pressure_level: str = "normal"
     num_oom_recoveries: int = 0
     host_kv_stored_blocks: int = 0

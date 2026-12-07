@@ -413,7 +413,9 @@ class EngineCore:
     def _cycle(self) -> list[RequestOutput]:
         scheduler = self._scheduler
         runner = self.runner
+        planned = self._clock()
         step = scheduler.schedule(runner.plan_lookahead())
+        schedule_seconds = self._clock() - planned
         outputs = self._deliver()
         if step is None:
             if not outputs and self.has_unfinished:
@@ -431,15 +433,29 @@ class EngineCore:
             outputs += self._deliver()
             self._kv.check_integrity()
             return outputs
+        applied = self._clock()
         scheduler.update(answer)
-        self._record_iteration(scheduler.take_stats(), seconds, answer)
+        counts = scheduler.take_stats()
         outputs += self._deliver()
+        self._record_iteration(
+            counts,
+            seconds,
+            answer,
+            schedule_seconds=schedule_seconds,
+            output_seconds=self._clock() - applied,
+        )
         if answer.error is not None:
             self._kv.check_integrity()
         return outputs
 
     def _record_iteration(
-        self, counts: SchedulerStats | None, seconds: float, answer: StepOutput | None = None
+        self,
+        counts: SchedulerStats | None,
+        seconds: float,
+        answer: StepOutput | None = None,
+        *,
+        schedule_seconds: float = 0.0,
+        output_seconds: float = 0.0,
     ) -> None:
         if self._stats is None or counts is None:
             return
@@ -460,6 +476,8 @@ class EngineCore:
                 host_stored=host_stored,
                 host_offloads=offloads_delta,
                 host_promotions=promotions_delta,
+                schedule_seconds=schedule_seconds,
+                output_seconds=output_seconds,
             )
         )
         self._stats.maybe_log()
@@ -542,6 +560,8 @@ def _iteration(
     host_stored: int = 0,
     host_offloads: int = 0,
     host_promotions: int = 0,
+    schedule_seconds: float = 0.0,
+    output_seconds: float = 0.0,
 ) -> IterationStats:
     """The loggers' record of a step: the scheduler's counts and the runner's time."""
     spec_drafted = sum(answer.spec_drafted) if answer is not None and answer.spec_drafted else 0
@@ -560,6 +580,8 @@ def _iteration(
         num_failed=counts.num_failed,
         num_settled=counts.num_settled,
         step_seconds=seconds,
+        schedule_seconds=schedule_seconds,
+        output_seconds=output_seconds,
         pressure_level=counts.pressure_level,
         num_oom_recoveries=counts.num_oom_recoveries,
         host_kv_stored_blocks=host_stored,
