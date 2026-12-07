@@ -210,7 +210,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run FlashInfer MLA GPU parity and capacity eval.")
     parser.add_argument(
         "--out",
-        default="benchmarks/results/2026-11-27-nvidia-a100-sxm4-80gb/mla-gpu-parity-and-capacity.json",
+        default="benchmarks/results/mla-gpu-parity-and-capacity.json",
     )
     args = parser.parse_args()
 

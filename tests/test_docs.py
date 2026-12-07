@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
 import re
 import sys
 from pathlib import Path
@@ -18,6 +19,8 @@ pytestmark = pytest.mark.unit
 ROOT = Path(__file__).resolve().parents[1]
 PAGES = sorted([ROOT / "README.md", ROOT / "CHANGELOG.md", *(ROOT / "docs").glob("*.md")])
 PUBLIC = ("INSTALL.md", "TROUBLESHOOTING.md", "CAPABILITIES.md", "SAFETY.md", "AI_SETUP.md")
+_PR = "https://github.com/gityuko-hb/ayaka/pull/105"
+_BRANCH_FILE = "https://github.com/gityuko-hb/ayaka/blob/main/benchmarks/results/x.json"
 
 
 def _generator() -> Any:
@@ -66,7 +69,7 @@ class TestCapabilities:
             "run uv run python tools/generate_capabilities.py"
         )
 
-    def test_every_number_names_its_result_and_version(self) -> None:
+    def test_every_number_names_its_evidence_and_version(self) -> None:
         for row in generator.load():
             line = next(
                 x
@@ -74,7 +77,7 @@ class TestCapabilities:
                 if x.startswith(f"| {row['model']} | {row['precision']} |")
             )
             if row["status"] == "runs":
-                assert row["result"] in line
+                assert f"({row['evidence']})" in line
                 assert "ayaka " in line
             else:
                 assert not re.search(r"\d tok/s", line)
@@ -82,53 +85,78 @@ class TestCapabilities:
     @pytest.mark.parametrize(
         ("row", "message"),
         [
-            ({"status": "runs"}, "needs the result file"),
-            ({"status": "untested", "result": "x"}, "untested row has no result"),
-            ({"status": "does-not-run", "result": "README.md"}, "needs its reason"),
+            ({"status": "runs"}, "needs the evidence"),
+            ({"status": "untested", "evidence": _PR}, "untested row has no evidence"),
+            ({"status": "untested", "context_tokens": 9}, "untested row has no evidence"),
+            ({"status": "does-not-run", "evidence": _PR}, "needs its reason"),
             ({"status": "supported"}, "status must be one of"),
             ({"status": "untested", "speed": 9}, "unknown keys"),
-            ({"status": "runs", "result": "no/such/file.json"}, "does not exist"),
+            ({"status": "runs", "evidence": "benchmarks/results/x.json"}, "evidence must link"),
+            ({"status": "runs", "evidence": _BRANCH_FILE}, "evidence must link"),
+            ({"status": "runs", "evidence": _PR}, "needs the version"),
+            ({"status": "runs", "evidence": _PR, "version": "v", "tool_call": "ok"}, "must be one"),
+            (
+                {"status": "runs", "evidence": _PR, "version": "v", "context_tokens": "9"},
+                "wrong type",
+            ),
         ],
     )
     def test_the_source_refuses_rows_that_break_its_rules(
         self, tmp_path: Path, row: dict[str, Any], message: str
     ) -> None:
         fields = {"model": "m", "precision": "fp16", "machine": "x", **row}
-        body = "\n".join(
-            f"{key} = {value!r}" if isinstance(value, str) else f"{key} = {value}"
-            for key, value in fields.items()
-        ).replace("'", '"')
+        body = "\n".join(f"{key} = {json.dumps(value)}" for key, value in fields.items())
         source = tmp_path / "capabilities.toml"
         source.write_text(f"version = 1\n\n[[row]]\n{body}\n", encoding="utf-8")
 
         with pytest.raises(ValueError, match=message):
             generator.load(source)
 
-    def test_a_quality_entry_shows_its_kl_and_its_file(self, tmp_path: Path) -> None:
+    def test_a_pull_request_shows_as_its_number(self) -> None:
+        row = {"model": "m", "precision": "p", "machine": "x", "status": "runs"}
+
+        page = generator.render([{**row, "evidence": _PR, "version": "ayaka 0.1.0"}])
+
+        assert f"[#105]({_PR}), ayaka 0.1.0" in page
+
+    def test_a_quality_entry_shows_its_kl_and_its_evidence(self) -> None:
         for entry in generator.load_quality():
             page = generator.render([], [entry])
 
-            assert entry["result"] in page
+            assert f"({entry['evidence']})" in page
             assert " nats: " in page
 
     @pytest.mark.parametrize(
         ("entry", "message"),
         [
-            ({}, "reference is required"),
-            ({"reference": "x", "result": "README.md", "speed": "9"}, "unknown keys"),
-            ({"reference": "x", "result": "no/such/file.json"}, "does not exist"),
-            ({"reference": "x", "result": "pyproject.toml"}, "not a quant_kl result"),
+            ({"reference": None}, "reference is required"),
+            ({"speed": "9"}, "unknown keys"),
+            ({"evidence": "benchmarks/results/quant-kl.json"}, "evidence must link"),
+            ({"prompts": "32"}, "wrong type"),
+            ({"passes": 1}, "wrong type"),
         ],
     )
     def test_the_source_refuses_quality_entries_that_break_its_rules(
-        self, tmp_path: Path, entry: dict[str, str], message: str
+        self, tmp_path: Path, entry: dict[str, Any], message: str
     ) -> None:
-        if entry.get("result") == "pyproject.toml":
-            result = tmp_path / "other.json"
-            result.write_text('{"benchmark": "decode"}', encoding="utf-8")
-            entry = {**entry, "result": str(result)}
-        fields = {"model": "m", "precision": "fp8", "machine": "x", "result": "README.md", **entry}
-        body = "\n".join(f'{key} = "{value}"' for key, value in fields.items())
+        fields: dict[str, Any] = {
+            "model": "m",
+            "precision": "fp8",
+            "machine": "x",
+            "reference": "r",
+            "evidence": _PR,
+            "commit": "abc1234",
+            "prompts": 32,
+            "mean_kl_nats": 0.01,
+            "max_kl_nats": 0.02,
+            "top1_agreement": 1.0,
+            "threshold_nats": 0.05,
+            "passes": True,
+            **entry,
+        }
+        body = "\n".join(
+            f"{key} = {json.dumps(value)}" for key, value in fields.items() if value is not None
+        )
         row = 'model = "m"\nprecision = "fp16"\nmachine = "x"\nstatus = "untested"'
         source = tmp_path / "capabilities.toml"
         source.write_text(f"version = 1\n\n[[row]]\n{row}\n\n[[quality]]\n{body}\n", "utf-8")

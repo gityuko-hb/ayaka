@@ -112,7 +112,7 @@ Its prompt read at 4K came out at 0.37x llama.cpp (2,025 against 5,429 tok/s), h
 The over-committed run is kept as `compare-llama-cpp-f16-oversubscribed.json`, not used for the
 table. The planning fault is a separate bug, written up for an issue.
 
-### Result (`benchmarks/results/2026-11-19-rtx-3050-laptop-gpu/compare-llama-cpp-f16.json`)
+### Result ([`benchmarks/results/2026-11-19-rtx-3050-laptop-gpu/compare-llama-cpp-f16.json`](https://github.com/gityuko-hb/ayaka/blob/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results/2026-11-19-rtx-3050-laptop-gpu/compare-llama-cpp-f16.json))
 
 Same flags, the profile in its honest state (681 MB after the run):
 
@@ -168,7 +168,7 @@ next to a blocked write. The ratio is discarded; the run is not committed as a r
 
 ### Second run: result
 
-`benchmarks/results/2026-11-19-rtx-3050-laptop-gpu/slow-client.json`, at `7cb60f9`, on mains.
+[`benchmarks/results/2026-11-19-rtx-3050-laptop-gpu/slow-client.json`](https://github.com/gityuko-hb/ayaka/blob/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results/2026-11-19-rtx-3050-laptop-gpu/slow-client.json), at `7cb60f9`, on mains.
 
 - Valid: in all 10 B phases the server was blocked from 29.5 to 32.4 s after the stuck client
   opened, the readers ran from 40.0 to 41.2 s, and the cancellations came at 59.5 to 62.4 s; the
@@ -420,17 +420,17 @@ Pre-registered setups and thresholds were written to #77 before any benchmark ra
 
 ### 1. SSE frame encoding and concurrent serving overhead
 
-- **CPU micro-benchmark (`benchmarks/results/2026-11-20-windows-cpu/sse-encode.json`):**
+- **CPU micro-benchmark ([`benchmarks/results/2026-11-20-windows-cpu/sse-encode.json`](https://github.com/gityuko-hb/ayaka/blob/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results/2026-11-20-windows-cpu/sse-encode.json)):**
   Windows 11, Python 3.13.5, Torch `2.14.1+cpu`; 5 rounds x 20,000 iterations of short 1-8 char
   `TextDelta` encoding (`"a"`, `"hi"`, `"token "`, `'quote"'`, `"a\\b"`, `"xin chao"` with UTF-8
   diacritic, `'{"k":1}'`, `"12345678"`).
 - **Fake-engine overhead harness
-  (`benchmarks/results/2026-11-20-windows-cpu/serving-overhead-fake.json`):** same Windows host,
+  ([`benchmarks/results/2026-11-20-windows-cpu/serving-overhead-fake.json`](https://github.com/gityuko-hb/ayaka/blob/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results/2026-11-20-windows-cpu/serving-overhead-fake.json)):** same Windows host,
   `benchmarks/e2e/serving_overhead.py --mode fake --streams 4 --tokens 64 --rounds 5 --step-ms 0.5 --burst --burst-requests 20 --burst-prompt-chars 8000`
   with raw-socket clients in a separate OS process. Note Windows `time.process_time()` updates in
   `15.625 ms` ticks.
 - **Live GPU overhead harness
-  (`benchmarks/results/2026-11-20-rtx-3050-laptop-gpu/serving-overhead-smollm2.json`):** WSL2
+  ([`benchmarks/results/2026-11-20-rtx-3050-laptop-gpu/serving-overhead-smollm2.json`](https://github.com/gityuko-hb/ayaka/blob/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results/2026-11-20-rtx-3050-laptop-gpu/serving-overhead-smollm2.json)):** WSL2
   Ubuntu 24.04 on `NVIDIA GeForce RTX 3050 Laptop GPU` (`sm_86`, 4.0 GiB, driver `591.59`, CUDA
   `13.0`, Torch `2.14.1+cu130`, `flashinfer-python 0.7.4`), `ayaka serve HuggingFaceTB/SmolLM2-135M`
   with `--device cuda --dtype fp16 --backends flashinfer,torch --cuda-graph --memory-ratio 0.75`.
@@ -473,7 +473,7 @@ contention, and stream overhead as the real burst bottlenecks.
 
 ### 2. Long coding-agent prompt render and encode vs cold TTFT
 
-- **Cold prefill baseline (`benchmarks/results/2026-11-20-rtx-3050-laptop-gpu/cold-ttft-llama3.json`):**
+- **Cold prefill baseline ([`benchmarks/results/2026-11-20-rtx-3050-laptop-gpu/cold-ttft-llama3.json`](https://github.com/gityuko-hb/ayaka/blob/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results/2026-11-20-rtx-3050-laptop-gpu/cold-ttft-llama3.json)):**
   same WSL2 RTX 3050 4.0 GiB card, `ayaka serve unsloth/Llama-3.2-1B-Instruct --device cuda --dtype fp16 --backends flashinfer,torch --cuda-graph --memory-ratio 0.80 --kv-reserve-tokens 2048`
   (248 KV blocks allocated, `3,952` max context tokens). Unique nonce prefixes forced cold prefill on
   alternating 958-token and 2,778-token prompts across 5 rounds (only the fixed 32-token Llama
@@ -482,7 +482,7 @@ contention, and stream overhead as the real burst bottlenecks.
   - `2,778` tokens: `[761.64, 750.83, 753.71, 757.93, 759.04] ms`, median **`757.93 ms`**
   - Marginal cold prefill slope: `(757.93 - 255.43) / (2778 - 958) =` **`0.27610 ms/token`**
     (`3,622 tok/s`; direct `2,778`-token ratio `0.27283 ms/token`).
-- **Prompt render & encode (`benchmarks/results/2026-11-20-rtx-3050-laptop-gpu/encode-long-llama3.json`):**
+- **Prompt render & encode ([`benchmarks/results/2026-11-20-rtx-3050-laptop-gpu/encode-long-llama3.json`](https://github.com/gityuko-hb/ayaka/blob/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results/2026-11-20-rtx-3050-laptop-gpu/encode-long-llama3.json)):**
   `benchmarks/tokenizers/encode_long.py` using the `unsloth/Llama-3.2-1B-Instruct` HF tokenizer over
   the 23-tool Claude Code fixture (`tests/entrypoints/fixtures/claude-code-2.1.327/004-anthropic.json`)
   padded to 13,779 and 50,069 tokens (5 rounds). Note that 13.6K and 50K prefill times on this
@@ -615,7 +615,7 @@ A missed threshold is reported as missed; the change is then not described as a 
 
 ### Result
 
-Raw files: `benchmarks/results/2026-11-22-tesla-t4/admission/` (one JSON per slot, named `<pair>-<side><slot>`). The
+Raw files: [`benchmarks/results/2026-11-22-tesla-t4/admission/`](https://github.com/gityuko-hb/ayaka/tree/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results/2026-11-22-tesla-t4/admission) (one JSON per slot, named `<pair>-<side><slot>`). The
 first attempt at these runs was discarded before any number was read: the driver named the second A and B slot of
 each pair like the first, so they were skipped; gate 2 then stopped at its first slot because `ninja` was not on the
 driver's `PATH` (flashinfer compiles its kernels with it). The flashinfer kernels were then compiled once by a
@@ -701,7 +701,7 @@ The linear merge is checked by tests (a backlog of 1,000 outputs read in order),
 
 ### Result
 
-Raw files: `benchmarks/results/2026-11-22-tesla-t4/stream-watchdog/` (`slow-B.json`, `slow-A.json`, and
+Raw files: [`benchmarks/results/2026-11-22-tesla-t4/stream-watchdog/`](https://github.com/gityuko-hb/ayaka/tree/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results/2026-11-22-tesla-t4/stream-watchdog) (`slow-B.json`, `slow-A.json`, and
 `fake-<pair>-<slot>.json`).
 
 **1. The slow-client clock.** With B, the ten stuck phases were cancelled 10.60, 11.04, 10.22, 10.98, 11.03, 11.07,
@@ -756,7 +756,7 @@ Rendering from the values equals rendering from the JSON on every recorded reque
 
 ### Result
 
-Raw files: `benchmarks/results/2026-11-22-tesla-t4/loop-delay/` (one JSON per slot). Per-slot medians over the 20
+Raw files: [`benchmarks/results/2026-11-22-tesla-t4/loop-delay/`](https://github.com/gityuko-hb/ayaka/tree/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results/2026-11-22-tesla-t4/loop-delay) (one JSON per slot). Per-slot medians over the 20
 requests, slots A1 B1 B2 A2:
 
 | Pair | largest overrun (ms) | B/A | total overrun (ms) | B/A | round trip (ms) | B/A |
@@ -793,7 +793,7 @@ branches were rewritten to correct the commit author (same trees): `c6259e7` is 
 Machine: native Linux (Ubuntu 24.04.4 LTS, kernel `6.6.159+`, `wsl2 = false`), **NVIDIA L4**
 (`23,034 MiB`, `sm_89`), driver `580.82.07`, CUDA `13.0`, `nvcc 13.0.88`, Python `3.13.16`,
 `torch 2.14.1+cu130`, `flashinfer-python 0.7.4`, 12 CPU cores, 52 GiB RAM. Revision: `main` at
-`6c0eb45`. Raw JSON outputs are saved under `benchmarks/results/2026-11-22-nvidia-l4/`. Product
+`6c0eb45`. Raw JSON outputs are saved under [`benchmarks/results/2026-11-22-nvidia-l4/`](https://github.com/gityuko-hb/ayaka/tree/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results/2026-11-22-nvidia-l4). Product
 defaults are **not** changed by this run; each gate records what its measurement implies for
 defaults and for the 0.2 release statement.
 
@@ -811,7 +811,7 @@ defaults and for the 0.2 release statement.
 ### Result
 
 Pre-registration commit: `07a85e3` (before any run below). Raw JSON files:
-`benchmarks/results/2026-11-22-nvidia-l4/` (`ops-b2-fp8-kv.json`, `attention-fp16.json`,
+[`benchmarks/results/2026-11-22-nvidia-l4/`](https://github.com/gityuko-hb/ayaka/tree/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results/2026-11-22-nvidia-l4) (`ops-b2-fp8-kv.json`, `attention-fp16.json`,
 `attention-bf16.json`, `decode-smollm2.json`, `decode-llama3-1b.json`, `memory-plan-check.json`).
 
 **1. `OPS-B2` #1–#4 (`ops-b2-fp8-kv.json`):**
@@ -928,7 +928,7 @@ Machine: native Linux (kernel `6.6.159+`), **NVIDIA L4** (`sm_89`, 22.5 GiB usab
 `llguidance 1.9.1`, `transformers 5.22.2`. Revision `main` at `46437b4`. Every model in fp16 with
 `--backends flashinfer,torch --cuda-graph --memory-ratio 0.90`; `--kv-reserve-tokens 32768` for the
 Llama 3.x models, and the model's own context for SmolLM2-1.7B (8,192) and TinyLlama (2,048), which
-refuse a larger reserve. Raw results: `benchmarks/results/2026-11-23-nvidia-l4/`. The
+refuse a larger reserve. Raw results: [`benchmarks/results/2026-11-23-nvidia-l4/`](https://github.com/gityuko-hb/ayaka/tree/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results/2026-11-23-nvidia-l4). The
 `dirty: true` of some runs in `benchmarks/history/bench.jsonl` is the result files of the earlier
 runs, not code.
 
@@ -989,7 +989,7 @@ boolean (#103). The request is the fixture `codex-0.171.0/002-openai-responses.j
 Fixed in #111, #112 and #113 on 2026-11-23, before any of the runs below. Machine: native Linux
 (kernel `6.6.159+`), **NVIDIA L4** (`sm_89`, 22.5 GiB usable), driver `580.82.07`, CUDA `13.0`,
 Python `3.13.16`, `torch 2.14.1+cu130`, `flashinfer-python 0.7.4`, `transformers 5.22.2`, 12 CPU
-cores, 56.9 GB RAM. Raw results: `benchmarks/results/2026-11-24-nvidia-l4/`.
+cores, 56.9 GB RAM. Raw results: [`benchmarks/results/2026-11-24-nvidia-l4/`](https://github.com/gityuko-hb/ayaka/tree/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results/2026-11-24-nvidia-l4).
 
 | Question | Measurement | Threshold or rule, written before the run |
 | --- | --- | --- |
@@ -1174,7 +1174,7 @@ Machine: native Linux (kernel `6.6.159+`), **NVIDIA A100-SXM4-80GB** (`sm_80`, 8
 ~71.3 GiB usable at 0.90 memory ratio), driver `580.82.07`, CUDA `13.0`, Python `3.13.16`,
 `torch 2.14.1+cu130`, `flashinfer-python 0.7.4`, `llguidance 1.9.1`, `transformers 5.22.2`. Every
 run below uses bf16 compute with `--backends flashinfer,torch --cuda-graph` unless noted otherwise.
-Raw result files live under `benchmarks/results/2026-11-27-nvidia-a100-sxm4-80gb/`.
+Raw result files live under [`benchmarks/results/2026-11-27-nvidia-a100-sxm4-80gb/`](https://github.com/gityuko-hb/ayaka/tree/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results/2026-11-27-nvidia-a100-sxm4-80gb).
 
 ### Opt-in FP8 KV cache (`kv-fp8-qwen3-8b.json`)
 
@@ -1244,9 +1244,9 @@ and HTTP `400` refusal of remote HTTPS image URLs:
 
 | Model | Planned context (`max_running`) | KV groups (`bytes/tok`) | State / Vision (weights + workspace) | Prose 4K read | Gen after 4K | Long 32K read / gen | `1024x768` image (`cold / warm`) | Sanity checks | Result |
 | --- | --- | ---: | --- | ---: | ---: | ---: | --- | --- | --- |
-| `Qwen/Qwen3.5-9B` | 262,144 (`6`) | 1 (`32,768`) | 346 MiB state / 870 MiB + 81 MiB | 9,352 tok/s | 60.7 tok/s | 8,311 tok/s / 54.1 tok/s | 378 ms / 297 ms (`801` tok) | pass / pass | [results.json](../benchmarks/results/2026-11-27-nvidia-a100-sxm4-80gb/bench-qwen35-9b/results.json) |
-| `google/gemma-4-E2B-it` | 131,072 (`27`) | 2 (`12,288`) | 0 B state / 321 MiB + 44 MiB | 15,225 tok/s | 36.6 tok/s | 6,912 tok/s / 33.9 tok/s | 183 ms / 180 ms (`297` tok) | pass / pass | [results.json](../benchmarks/results/2026-11-27-nvidia-a100-sxm4-80gb/bench-gemma4-e2b/results.json) |
-| `openai/gpt-oss-20b` | 131,072 (`9`) | 2 (`24,576`) | 0 B / 0 B (MXFP4 sliced dequant) | 2,582 tok/s | 13.0 tok/s | 2,483 tok/s / 12.6 tok/s | — | pass / pass | [results.json](../benchmarks/results/2026-11-27-nvidia-a100-sxm4-80gb/bench-gpt-oss-20b/results.json) |
+| `Qwen/Qwen3.5-9B` | 262,144 (`6`) | 1 (`32,768`) | 346 MiB state / 870 MiB + 81 MiB | 9,352 tok/s | 60.7 tok/s | 8,311 tok/s / 54.1 tok/s | 378 ms / 297 ms (`801` tok) | pass / pass | [results.json](https://github.com/gityuko-hb/ayaka/blob/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results/2026-11-27-nvidia-a100-sxm4-80gb/bench-qwen35-9b/results.json) |
+| `google/gemma-4-E2B-it` | 131,072 (`27`) | 2 (`12,288`) | 0 B state / 321 MiB + 44 MiB | 15,225 tok/s | 36.6 tok/s | 6,912 tok/s / 33.9 tok/s | 183 ms / 180 ms (`297` tok) | pass / pass | [results.json](https://github.com/gityuko-hb/ayaka/blob/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results/2026-11-27-nvidia-a100-sxm4-80gb/bench-gemma4-e2b/results.json) |
+| `openai/gpt-oss-20b` | 131,072 (`9`) | 2 (`24,576`) | 0 B / 0 B (MXFP4 sliced dequant) | 2,582 tok/s | 13.0 tok/s | 2,483 tok/s / 12.6 tok/s | — | pass / pass | [results.json](https://github.com/gityuko-hb/ayaka/blob/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results/2026-11-27-nvidia-a100-sxm4-80gb/bench-gpt-oss-20b/results.json) |
 
 ### DeepSeek-V2 Multi-head Latent Attention on NVIDIA A100 (`mla-gpu-parity-and-capacity.json`)
 
@@ -1266,7 +1266,7 @@ canonical geometry (`kv_lora_rank = 512`, `qk_rope_head_dim = 64`, `qk_nope_head
 Native Linux (kernel `6.6.159+`), **NVIDIA L4** (`sm_89`, 22.0 GiB usable of 23,659,151,360 bytes),
 driver `580.82.07`, CUDA `13.0`, Python `3.13.16`, `torch 2.14.1+cu130`, `flashinfer-python 0.7.4`,
 Intel Xeon @ 2.20 GHz (12 vCPUs). bf16, `--backends flashinfer,torch`. Raw files:
-`benchmarks/results/2026-11-28-nvidia-l4/cuda-graph-default/`.
+[`benchmarks/results/2026-11-28-nvidia-l4/cuda-graph-default/`](https://github.com/gityuko-hb/ayaka/tree/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results/2026-11-28-nvidia-l4/cuda-graph-default).
 
 `benchmarks/e2e/cuda_graph_default_check.py` builds an engine from `DeviceConfig(device="cuda")`
 with **no** `cuda_graph` (the new default) and again with `cuda_graph=False`, at `max_running` 8 so
@@ -1309,7 +1309,7 @@ that justify the default are #99's (on this card, batch 1, fp16); nothing here r
 The same machine profile (NVIDIA L4, 23,659,151,360 bytes, driver `580.82.07`, CUDA `13.0`, Python
 `3.13.16`, `torch 2.14.1+cu130`, `flashinfer-python 0.7.4`, kernel `6.6.159+`, 12 vCPUs), with this
 branch rebased onto `main` at `fd3b9a8` (the host KV tier, pool resize and OOM recovery of #141 and
-#142). Raw files: `benchmarks/results/2026-11-29-nvidia-l4/cuda-graph-default/`.
+#142). Raw files: [`benchmarks/results/2026-11-29-nvidia-l4/cuda-graph-default/`](https://github.com/gityuko-hb/ayaka/tree/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results/2026-11-29-nvidia-l4/cuda-graph-default).
 
 - **Qwen3-1.7B, `cuda_graph_default_check.py`** (`qwen3-1.7b.json`): the engine with no graph flag
   captures buckets 1, 2, 4 and 8 (25,165,824, 0, 20,971,520 and 104,857,600 bytes, 1.6 to 1.7 s
@@ -1332,7 +1332,7 @@ The thresholds are the ones fixed in #127 before any run. Machine: native Linux
 (kernel `6.6.159+`), **NVIDIA L4** (`sm_89`), driver `580.82.07`, CUDA `13.0`, Python `3.13.16`,
 `torch 2.14.1+cu130`, `flashinfer-python 0.7.4`, `transformers 5.22.1`. Every run is bf16 with
 `--backends flashinfer,torch --cuda-graph`, greedy, 128 generated tokens with `ignore_eos`. Raw
-results: `benchmarks/results/2026-11-24-nvidia-l4/speculative/` (`cost_table.json`,
+results: [`benchmarks/results/2026-11-24-nvidia-l4/speculative/`](https://github.com/gityuko-hb/ayaka/tree/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results/2026-11-24-nvidia-l4/speculative) (`cost_table.json`,
 `lookup_bench.json`, `kv_plan.json`, `plain_6543176.json`, `exactness_diagnostic.jsonl`,
 `cost_table_oom_default_kv.txt`). The code was the working tree on top of `6543176`
 (`cost_table.json` records `6543176…-dirty`).
@@ -1464,7 +1464,7 @@ class.
 Native Linux (kernel `6.6.159+`), **NVIDIA L4** (`sm_89`, 23,659,151,360 bytes), driver `580.82.07`,
 CUDA `13.0`, Python `3.13.16`, `torch 2.14.1+cu130`, `flashinfer-python 0.7.4`,
 `transformers 5.22.2`, Intel Xeon @ 2.20 GHz (12 vCPUs). The code is this branch rebased onto `main`
-at `86cfd2c` (Serving Core v2), commit `b3ea438` (the later commits of the branch change benchmark scripts only). Raw files: `benchmarks/results/2026-11-28-nvidia-l4/speculative/`.
+at `86cfd2c` (Serving Core v2), commit `b3ea438` (the later commits of the branch change benchmark scripts only). Raw files: [`benchmarks/results/2026-11-28-nvidia-l4/speculative/`](https://github.com/gityuko-hb/ayaka/tree/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results/2026-11-28-nvidia-l4/speculative).
 
 The protocol is the one this issue fixed before any run: `benchmarks/e2e/speculative_sweep.py`,
 **5 alternating pairs** of fresh engines (plain first in even pairs, lookup first in odd ones), every
@@ -1593,7 +1593,7 @@ Native Linux (kernel `6.6.159+`), **NVIDIA L4** (`sm_89`, 23,659,151,360 bytes),
 CUDA `13.0`, Python `3.13.16`, `torch 2.14.1+cu130`, `flashinfer-python 0.7.4`, Intel Xeon @ 2.20 GHz
 (12 vCPUs). This branch rebased onto `main` at `fd3b9a8`, which adds the host KV tier, the KV pool
 resize, preemption and OOM recovery of #141 and #142. Raw files:
-`benchmarks/results/2026-11-29-nvidia-l4/speculative/`. The 256-token sweep of 2026-11-28 above was
+[`benchmarks/results/2026-11-29-nvidia-l4/speculative/`](https://github.com/gityuko-hb/ayaka/tree/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results/2026-11-29-nvidia-l4/speculative). The 256-token sweep of 2026-11-28 above was
 **not** run again.
 
 ### Speed when answers end at their end of turn (`sweep_qwen3-8b_lookup_stop_at_eos.json`)
@@ -1763,7 +1763,7 @@ plan's memory figure, which understates the running engine's loss.
 Native Linux (kernel `6.6.159+`), **NVIDIA L4** (`sm_89`, 23,659,151,360 bytes), driver `580.82.07`,
 CUDA `13.0`, Python `3.13.16`, `torch 2.14.1+cu130`, `flashinfer-python 0.7.4`, Intel Xeon @ 2.20 GHz
 (12 vCPUs). The code is this branch rebased onto `main` at `86cfd2c` (commit `ff21f64`). Raw files:
-`benchmarks/results/2026-11-28-nvidia-l4/speculative/`.
+[`benchmarks/results/2026-11-28-nvidia-l4/speculative/`](https://github.com/gityuko-hb/ayaka/tree/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results/2026-11-28-nvidia-l4/speculative).
 
 `benchmarks/e2e/speculative_sweep.py`, the protocol of #127 for both arms against plain decoding:
 **5 alternating pairs** of fresh engines (plain first in even pairs, the arm first in odd ones),
@@ -1855,7 +1855,7 @@ greedy ids equal plain decoding's on three prompts of 48 tokens, that pooled acc
 The same machine profile (NVIDIA L4, 23,659,151,360 bytes, driver `580.82.07`, CUDA `13.0`, Python
 `3.13.16`, `torch 2.14.1+cu130`, `flashinfer-python 0.7.4`, kernel `6.6.159+`, 12 vCPUs), with this
 branch rebased onto `main` at `fd3b9a8`, which has the host KV tier, the KV pool resize and the OOM
-recovery of #141 and #142. Raw files: `benchmarks/results/2026-11-29-nvidia-l4/speculative/`. The
+recovery of #141 and #142. Raw files: [`benchmarks/results/2026-11-29-nvidia-l4/speculative/`](https://github.com/gityuko-hb/ayaka/tree/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results/2026-11-29-nvidia-l4/speculative). The
 speed table above was **not** run again: the rebase does not touch the decode step.
 
 - **A defect the rebase brought in, fixed.** The drafter kept the KV buffers it was given at
@@ -1998,7 +1998,7 @@ differences above; an agent session class.
 Native Linux (kernel `6.6.159+`), **NVIDIA L4** (`sm_89`, 23,659,151,360 bytes), driver `580.82.07`,
 CUDA `13.0`, Python `3.13.16`, `torch 2.14.1+cu130`, `flashinfer-python 0.7.4`, Intel Xeon @ 2.20 GHz
 (12 vCPUs). The code is this branch rebased onto `main` at `86cfd2c` (commit `b46822b`). Raw files:
-`benchmarks/results/2026-11-28-nvidia-l4/speculative/`.
+[`benchmarks/results/2026-11-28-nvidia-l4/speculative/`](https://github.com/gityuko-hb/ayaka/tree/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results/2026-11-28-nvidia-l4/speculative).
 
 The protocol of #127 (`benchmarks/e2e/speculative_sweep.py`): 5 alternating pairs of fresh engines,
 Qwen/Qwen3-8B in bf16 with `--backends flashinfer,torch` and CUDA graphs, about 1,000 tokens of
@@ -2081,7 +2081,7 @@ reference). The Llama-3.1-8B case was **not run**: that checkpoint is not on thi
 The same machine profile (NVIDIA L4, 23,659,151,360 bytes, driver `580.82.07`, CUDA `13.0`, Python
 `3.13.16`, `torch 2.14.1+cu130`, `flashinfer-python 0.7.4`, kernel `6.6.159+`, 12 vCPUs), with this
 branch rebased onto `main` at `fd3b9a8` (#141 and #142). Raw files:
-`benchmarks/results/2026-11-29-nvidia-l4/speculative/`. The speed tables above were **not** run again.
+[`benchmarks/results/2026-11-29-nvidia-l4/speculative/`](https://github.com/gityuko-hb/ayaka/tree/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results/2026-11-29-nvidia-l4/speculative). The speed tables above were **not** run again.
 
 - **Parity on both checkpoints** (`gpu_tests_dflash.txt`):
   `test_dflash_real_checkpoints_draft_like_the_reference_without_changing_the_ids` **passed** for
@@ -2124,7 +2124,7 @@ branch rebased onto `main` at `fd3b9a8` (#141 and #142). Raw files:
   FlashInfer `0.7.4`, `llama.cpp` `1.1.0-dev` (`b80ec40`, CUDA `sm_89`).
 - **Backends & flags:** `--device cuda --dtype bf16 --backends flashinfer,torch --kv-reserve-tokens 16384 --offline --quick`
   (CUDA graphs on by default; `llama-3.2-3b-awq` in `fp16`; `phi-4-FP8-dynamic` at full 16,384-token context).
-- **Raw files:** `benchmarks/results/2026-11-29-nvidia-l4/m07-quant/`.
+- **Raw files:** [`benchmarks/results/2026-11-29-nvidia-l4/m07-quant/`](https://github.com/gityuko-hb/ayaka/tree/c12a14f2a90b3e75dfad568201bda81d26d2d0bc/benchmarks/results/2026-11-29-nvidia-l4/m07-quant).
 
 ### Speed: 3 alternating rounds (`ayaka bench --quick`)
 

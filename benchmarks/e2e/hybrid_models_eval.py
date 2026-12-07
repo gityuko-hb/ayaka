@@ -285,7 +285,7 @@ def main() -> None:
     parser.add_argument("--gen-tokens", type=int, default=16)
     parser.add_argument(
         "--out",
-        default="benchmarks/results/2026-11-27-nvidia-a100-sxm4-80gb/hybrid-models-parity-and-stride.json",
+        default="benchmarks/results/hybrid-models-parity-and-stride.json",
     )
     args = parser.parse_args()
 

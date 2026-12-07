@@ -128,7 +128,7 @@ def _bench_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser])
         "--out",
         type=Path,
         metavar="DIR",
-        help="where results.json goes (benchmarks/results/<date>-<machine>/)",
+        help="where results.json goes (benchmarks/results/<date>-<machine>/, ignored by git)",
     )
     bench.add_argument(
         "--history",

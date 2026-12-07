@@ -110,7 +110,7 @@
 - **Deliverable:**
   - Run Ayaka, **Strata**, and **FreeToken** side-by-side on the same machine, model, and
     recommended config (alternating rounds), update `docs/CAPABILITIES.md`, and tag `v0.2.0-a6`.
-- **Exit Check:** All 5 M9 exit conditions green; raw results committed; tag `v0.2.0-a6`.
+- **Exit Check:** All 5 M9 exit conditions green; results and their individual runs reported in the PRs; tag `v0.2.0-a6`.
 
 ## Risks
 

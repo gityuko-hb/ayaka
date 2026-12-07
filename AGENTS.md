@@ -15,7 +15,7 @@ python/ayaka/     the package (ships py.typed); python/ayaka/__version__.py is t
 tests/            pytest tests, outside the package
 docs/             the public pages (INSTALL, TROUBLESHOOTING, CAPABILITIES, SAFETY, AI_SETUP, AI_REFERENCE) and
                   EXPERIMENTS; .gitignore tracks them by name, everything else under docs/ is internal and ignored
-benchmarks/       benchmark scripts, results/ (one folder per run) and history/
+benchmarks/       benchmark scripts; their output (results/, history/) is ignored: results go into PRs and issues
 tools/            generate_capabilities.py writes docs/CAPABILITIES.md from docs/capabilities.toml
 .github/          issue forms, PR template, CI, SECURITY.md
 pyproject.toml    metadata, build backend and all tool configuration (ruff, pyright, pytest, coverage)
@@ -52,8 +52,9 @@ CI runs the same commands on Ubuntu only for now. All of them must pass before r
 ## Documentation
 
 The public pages under `docs/` describe what the code does, nothing it does not. `docs/CAPABILITIES.md` is generated:
-edit `docs/capabilities.toml` (a row is `runs` only with a result file, `does-not-run` only with a result file and a
-reason, otherwise `untested`) and run `uv run python tools/generate_capabilities.py`; `tests/test_docs.py` fails when
+edit `docs/capabilities.toml` (a row is `runs` only with `evidence` and its numbers, `does-not-run` only with
+`evidence` and a reason, otherwise `untested`; `evidence` links the PR or issue that reports the result, or a
+permalink to a file at a commit) and run `uv run python tools/generate_capabilities.py`; `tests/test_docs.py` fails when
 the page drifts, when a link breaks or when a page names an `ayaka` command or flag that does not exist. The
 "Request fields" section of `docs/AI_REFERENCE.md` is generated too: change the table in
 `python/ayaka/entrypoints/wire/policy.py` and run `uv run python tools/generate_wire_reference.py`. A new public
@@ -115,6 +116,11 @@ does not export it.
   searched. Reading with `gh` is fine; creating or editing issues, PRs and labels needs the user's request.
 - Never report a measurement, test result or log you did not produce. Separate what you ran from what you did
   not run, and say so for GPU and CUDA checks in particular.
+- Benchmark results are not committed: `benchmarks/results/` and `benchmarks/history/` are ignored. Put the numbers
+  that matter into the PR (or the issue) the measurement belongs to, as CONTRIBUTING.md describes: the environment,
+  a before/after table with the spread, the command, and the individual runs in a collapsed block. Results that
+  were committed before stay readable through permalinks to the commit that held them (for example
+  `https://github.com/gityuko-hb/ayaka/tree/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results`).
 
 ## Native code (planned, not started)
 

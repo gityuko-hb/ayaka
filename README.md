@@ -16,7 +16,7 @@ uv run ayaka serve HuggingFaceTB/SmolLM2-135M --device cuda --dtype fp16
 
 The server answers OpenAI and Anthropic clients on `127.0.0.1:8000`. On the development machine (an RTX 3050 Laptop
 GPU with 4 GB, under WSL2), `ayaka bench` measured Llama-3.2-1B-Instruct in fp16 reading a 4K-token prompt at
-3,668 tok/s and generating 53.4 tok/s after it ([result](benchmarks/results/2026-11-18-rtx-3050-laptop-gpu/results.json)).
+3,668 tok/s and generating 53.4 tok/s after it ([result](https://github.com/gityuko-hb/ayaka/blob/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results/2026-11-18-rtx-3050-laptop-gpu/results.json)).
 
 - [Install](docs/INSTALL.md): extras, WSL2, first run.
 - [Troubleshooting](docs/TROUBLESHOOTING.md): symptom, cause, fix.
@@ -59,7 +59,9 @@ With it, a request that offers tools also gets its calls checked by a grammar wh
 It also runs two sanity checks: a forced tool call and a JSON answer, each checked against its schema. Every raw run
 goes to `results.json` (`benchmarks/results/<date>-<machine>/` unless `--out` says otherwise), together with the
 machine, the versions, the power source and the GPU temperature. One summary line goes to `benchmarks/history/` when
-that folder exists. A failed sanity check marks the result invalid and exits 2; the speed numbers stay, marked.
+that folder exists. Both folders are ignored by git: to share a result, put its numbers in the pull request or issue
+(see [CONTRIBUTING.md](CONTRIBUTING.md#report-benchmark-results-in-the-pull-request)). A failed sanity check marks the
+result invalid and exits 2; the speed numbers stay, marked.
 `--quick` measures 1K and 4K only.
 
 `--record DIR` on `bench` or `serve` writes every request's prompt and output token ids, sampling parameters, times and

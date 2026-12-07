@@ -158,7 +158,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Verify step latency cost table T(B, k).")
     parser.add_argument(
         "--out",
-        default="benchmarks/results/2026-11-24-nvidia-l4/speculative/cost_table.json",
+        default="benchmarks/results/cost_table.json",
     )
     parser.add_argument("--repeats", type=int, default=8)
     args = parser.parse_args()

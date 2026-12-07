@@ -31,7 +31,7 @@ for example Phi-4 (14B) in bf16, 29 GB, on a 24 GB GPU, or an 8B model in bf16 o
   `RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8` and `RedHatAI/phi-4-FP8-dynamic`). On NVIDIA `sm_89`+ GPUs
   (L4, RTX 40-series and newer), Ayaka executes FP8 weights natively through `torch._scaled_mm` and Triton
   block-FP8 kernels inside CUDA graphs (1.52x to 1.60x bf16 decode on 8B models, and 14.2 tok/s on Phi-4 14B
-  on an NVIDIA L4; [results](../benchmarks/results/2026-11-29-nvidia-l4/m07-quant/), [record](EXPERIMENTS.md)).
+  on an NVIDIA L4; [results](https://github.com/gityuko-hb/ayaka/tree/c12a14f2a90b3e75dfad568201bda81d26d2d0bc/benchmarks/results/2026-11-29-nvidia-l4/m07-quant), [record](EXPERIMENTS.md)).
 - **W4A16** (safetensors 4-bit AWQ, GPTQ, or `compressed-tensors` `pack-quantized` INT4, such as
   `Qwen/Qwen3-8B-AWQ` or `casperhansen/llama-3.2-3b-instruct-awq`). On NVIDIA `sm_80`+ GPUs (A100, RTX 30-series,
   L4, RTX 40-series) with the optional `triton` extra (`uv sync --extra cu130 --extra triton`), Ayaka repacks

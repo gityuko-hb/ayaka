@@ -81,7 +81,7 @@
 - **Deliverable:**
   - Multi-node coordination & 2-machine benchmark; `Kimi K3`-class model support running on 8 GPUs
     or 1× 128 GB workstation + NVMe SSD.
-- **Exit Check:** 2-machine benchmark and `Kimi K3`-class run committed with raw `results.json`.
+- **Exit Check:** 2-machine benchmark and `Kimi K3`-class run reported in their PRs with the individual runs.
 
 ### `M12-N06` — Conditional Non-CUDA Backends (Vulkan / Metal) & `v0.3.0-a1` *(GATED)*
 - **Status:** `GATED`
