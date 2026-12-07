@@ -32,7 +32,7 @@ __all__ = [
 nvml: Final[Any] = LazyModule(
     "pynvml",
     capability="nvml",
-    remedy="pip install pynvml",
+    remedy="uv sync --extra cu130 (it installs nvidia-ml-py, which provides pynvml)",
 )
 
 

@@ -50,7 +50,9 @@ ayaka = "ayaka.entrypoints.cli:main"
 # `uv sync` with no extra installs no torch at all, which keeps the lint/build jobs light.
 # The upper bound keeps both extras on the same torch version; widen it on purpose, not by accident.
 cpu = ["torch>=2.14,<2.15"]
-cu130 = ["torch>=2.14,<2.15"]
+# nvidia-ml-py (module pynvml) is how ayaka finds an NVIDIA GPU and reads its free memory
+# (ayaka.device.info); without it a cu130 install plans for the CPU and refuses `--device cuda`.
+cu130 = ["torch>=2.14,<2.15", "nvidia-ml-py>=13"]
 # The GPU attention backend (ayaka.ops.backends.flashinfer), for Linux and WSL2 only. It takes torch
 # from the cu130 index, like the cu130 extra, so on a GPU machine either of these works:
 #   uv sync --extra flashinfer      or      uv sync --extra cu130 --extra flashinfer
