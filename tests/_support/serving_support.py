@@ -26,8 +26,8 @@ from aiohttp.test_utils import TestClient, TestServer
 from ayaka.configs.server import ServerConfig
 from ayaka.engine.async_llm import AsyncLLM
 from ayaka.engine.build import build_engine
-from ayaka.entrypoints.http import create_app
-from ayaka.entrypoints.serving import Serving
+from ayaka.entrypoints.server.http import create_app
+from ayaka.entrypoints.server.serving import Serving
 from fake_engine import FakeEngine, script
 from gpt2_support import hf_state, tiny_config, write_checkpoint
 from tiny_model import tiny_engine_config, tiny_tokenizer

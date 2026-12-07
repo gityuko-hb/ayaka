@@ -14,10 +14,10 @@ from ayaka.core.outputs import CompletionOutput, RequestOutput, Usage
 from ayaka.core.params import SamplingParams
 from ayaka.core.request import GenerateRequest
 from ayaka.core.types import FinishReason, RequestId
-from ayaka.entrypoints.cli import _parser, main  # pyright: ignore[reportPrivateUsage]
+from ayaka.entrypoints.cli.command import _parser, main  # pyright: ignore[reportPrivateUsage]
 from ayaka.entrypoints.conversation import UsageEvent
-from ayaka.entrypoints.openai.protocol import openai_usage, parse_chat_request
 from ayaka.entrypoints.parsers.output import OutputFormat
+from ayaka.entrypoints.server.openai.protocol import openai_usage, parse_chat_request
 from ayaka.entrypoints.wire.reader import JsonObject
 
 pytest.importorskip("torch")
@@ -29,8 +29,8 @@ from ayaka.configs.server import ServerConfig
 from ayaka.engine.async_llm import AsyncLLM
 from ayaka.engine.build import build_engine
 from ayaka.engine.llm import LLM
-from ayaka.entrypoints.http import create_app
-from ayaka.entrypoints.serving import Serving
+from ayaka.entrypoints.server.http import create_app
+from ayaka.entrypoints.server.serving import Serving
 from tiny_model import (
     TinyCheckpoint,
     patch_tokenizer_loading,

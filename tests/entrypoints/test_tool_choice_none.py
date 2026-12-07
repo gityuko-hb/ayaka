@@ -17,10 +17,10 @@ import pytest
 pytest.importorskip("torch")
 pytest.importorskip("aiohttp")
 
-from ayaka.entrypoints.anthropic.protocol import parse_messages_request
-from ayaka.entrypoints.openai.protocol import parse_chat_request
-from ayaka.entrypoints.openai.responses import parse_responses_request
 from ayaka.entrypoints.parsers.output import OutputFormat
+from ayaka.entrypoints.server.anthropic.protocol import parse_messages_request
+from ayaka.entrypoints.server.openai.protocol import parse_chat_request
+from ayaka.entrypoints.server.openai.responses import parse_responses_request
 from ayaka.entrypoints.wire.reader import JsonObject
 from serving_support import script, serve, write_long_gpt2
 from tokenizer_fakes import FakeTokenizer, ToolTokenizer, loaded_for

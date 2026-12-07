@@ -1,11 +1,11 @@
 """The prompt normalizer: the client's churn rules, their boundaries and their measured gain.
 
-The rules are data (:mod:`ayaka.entrypoints.normalize`), justified by the recorded sessions of
-#50: only the metadata a client reports about itself is rewritten, never text the model will
-act on. These tests check the rules against their fixtures, the boundaries (which fields are
-touched, idempotence, the off switch, an unknown client), the token positions at the replacement,
-the handlers' wiring, and -- on the real engine -- that a second session with a different
-billing header reclaims the cached prefix only when normalization is on.
+The rules are data (:mod:`ayaka.entrypoints.server._normalize`), justified by the recorded sessions
+of #50: only the metadata a client reports about itself is rewritten, never text the model will act
+on. These tests check the rules against their fixtures, the boundaries (which fields are touched,
+idempotence, the off switch, an unknown client), the token positions at the replacement, the
+handlers' wiring, and -- on the real engine -- that a second session with a different billing header
+reclaims the cached prefix only when normalization is on.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ import pytest
 
 from ayaka.configs.server import ServerConfig
 from ayaka.entrypoints.conversation import Conversation, ConversationBuilder, ToolSpec, Turn
-from ayaka.entrypoints.normalize import RULES, Normalizer, NormalizeRule, identify_client
+from ayaka.entrypoints.server._normalize import RULES, Normalizer, NormalizeRule, identify_client
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -232,7 +232,7 @@ class TestRules:
             replacement="[ayaka:normalized:boom:v1]",
         )
         monkeypatch.setattr(
-            "ayaka.entrypoints.normalize._substitute",
+            "ayaka.entrypoints.server._normalize._substitute",
             lambda *_args: (_ for _ in ()).throw(RuntimeError("bad rule")),
         )
         conversation = _claude_session(_BILLING_V1)

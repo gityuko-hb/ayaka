@@ -10,9 +10,9 @@ import pytest
 aiohttp: Any = pytest.importorskip("aiohttp")
 
 from ayaka.core.errors import InvalidRequestError  # noqa: E402
-from ayaka.entrypoints.anthropic.protocol import parse_messages_request  # noqa: E402
-from ayaka.entrypoints.openai.protocol import parse_chat_request  # noqa: E402
-from ayaka.entrypoints.openai.responses import parse_responses_request  # noqa: E402
+from ayaka.entrypoints.server.anthropic.protocol import parse_messages_request  # noqa: E402
+from ayaka.entrypoints.server.openai.protocol import parse_chat_request  # noqa: E402
+from ayaka.entrypoints.server.openai.responses import parse_responses_request  # noqa: E402
 from ayaka.entrypoints.wire.reader import JsonObject  # noqa: E402
 from ayaka.multimodal.png import make_ide_screenshot_png  # noqa: E402
 

@@ -17,7 +17,7 @@ import pytest
 from ayaka.core.errors import CapabilityError, ErrorInfo
 from ayaka.core.outputs import CompletionOutput, RequestOutput
 from ayaka.core.types import FinishReason, RequestId
-from ayaka.entrypoints.cli import main
+from ayaka.entrypoints.cli.command import main
 from ayaka.scheduler.step import StepOutput
 from ayaka.tokenizers.factory import DefaultTokenizerFactory
 from tokenizer_fakes import BOS, FakeTokenizer
@@ -354,7 +354,7 @@ class TestAsAProgram:
     def test_help_does_not_load_torch(self) -> None:
         code = (
             "import sys\n"
-            "from ayaka.entrypoints.cli import main\n"
+            "from ayaka.entrypoints.cli.command import main\n"
             "for argv in (['--help'], ['run', '--help'], ['run', 'm', '--dtype', 'nope']):\n"
             "    try:\n"
             "        main(argv)\n"

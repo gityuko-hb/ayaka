@@ -29,8 +29,8 @@ from ayaka.entrypoints.conversation import (
     ToolSpec,
     parse_arguments,
 )
-from ayaka.entrypoints.openai.prediction import parse_prediction
 from ayaka.entrypoints.render.reasoning import ThinkingRequest, parse_reasoning_effort
+from ayaka.entrypoints.server.openai.prediction import parse_prediction
 from ayaka.entrypoints.wire.policy import apply_policy
 from ayaka.entrypoints.wire.reader import JsonObject, SamplingFields
 from ayaka.multimodal.png import decode_data_url_image
@@ -46,7 +46,7 @@ if TYPE_CHECKING:
         FinishEvent,
         UsageEvent,
     )
-    from ayaka.entrypoints.failures import ApiFailure
+    from ayaka.entrypoints.server.failures import ApiFailure
 
 __all__ = [
     "ChatRequest",

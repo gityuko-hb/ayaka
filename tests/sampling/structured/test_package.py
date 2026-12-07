@@ -26,7 +26,7 @@ def test_all_matches_the_export_table() -> None:
         "import ayaka",
         "import ayaka.engine.input",
         "from ayaka.sampling.structured.compiler import GrammarCompiler",
-        "import ayaka.entrypoints.http",
+        "import ayaka.entrypoints.server.http",
     ],
 )
 def test_nothing_loads_llguidance_before_a_compile(statement: str) -> None:

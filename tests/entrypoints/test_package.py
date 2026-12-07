@@ -21,7 +21,7 @@ def test_all_matches_the_export_table() -> None:
 
 
 def test_main_is_the_function_of_the_cli_module() -> None:
-    from ayaka.entrypoints import cli
+    from ayaka.entrypoints.cli import command as cli
 
     assert entrypoints.main is cli.main
 
@@ -34,7 +34,7 @@ def test_importing_the_package_does_not_load_torch() -> None:
     code = (
         "import sys\n"
         "import ayaka.entrypoints\n"
-        "from ayaka.entrypoints.cli import main\n"
+        "from ayaka.entrypoints.cli.command import main\n"
         "assert 'torch' not in sys.modules, 'torch was imported'\n"
     )
 
@@ -49,7 +49,7 @@ def test_importing_ayaka_and_the_protocol_facades_loads_neither_torch_nor_aiohtt
     code = (
         "import sys\n"
         "import ayaka, ayaka.engine, ayaka.configs, ayaka.entrypoints\n"
-        "import ayaka.entrypoints.openai, ayaka.entrypoints.parsers\n"
+        "import ayaka.entrypoints.server.openai, ayaka.entrypoints.parsers\n"
         "from ayaka.entrypoints.conversation import Conversation\n"
         "from ayaka.configs.server import ServerConfig\n"
         "loaded = sorted({'torch', 'aiohttp'} & set(sys.modules))\n"

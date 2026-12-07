@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from ayaka.entrypoints.cli import _parser  # pyright: ignore[reportPrivateUsage]
+from ayaka.entrypoints.cli.command import _parser  # pyright: ignore[reportPrivateUsage]
 
 pytestmark = pytest.mark.unit
 

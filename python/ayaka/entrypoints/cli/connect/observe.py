@@ -18,8 +18,8 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Final, cast
 
-from ayaka.entrypoints.connect.tools import Protocol, ToolRecord, json_object
-from ayaka.entrypoints.connect.write import make_private
+from ayaka.entrypoints.cli.connect.tools import Protocol, ToolRecord, json_object
+from ayaka.entrypoints.cli.connect.write import make_private
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence

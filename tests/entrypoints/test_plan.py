@@ -17,9 +17,9 @@ from ayaka.configs.device import DeviceConfig
 from ayaka.core.errors import CapacityError
 from ayaka.device.info import DeviceInfo
 from ayaka.engine.profile import StartupProfile, save_profile
-from ayaka.entrypoints.cli import main
+from ayaka.entrypoints.cli._plan import shortfall_lines, shortfall_of
+from ayaka.entrypoints.cli.command import main
 from ayaka.entrypoints.console import EXIT_LOAD, EXIT_MEMORY, EXIT_OK
-from ayaka.entrypoints.plan import shortfall_lines, shortfall_of
 from ayaka.memory.budget import BudgetInputs, KVCost, plan_budget
 from ayaka.utils.dtypes import DType
 
@@ -126,7 +126,7 @@ class TestCommand:
     def test_hybrid_mla_and_vision_fields_surface_in_plan_json_and_lines(
         self, checkpoint: TinyCheckpoint
     ) -> None:
-        from ayaka.entrypoints.plan import plan_lines, plan_report
+        from ayaka.entrypoints.cli._plan import plan_lines, plan_report
 
         base = plan_engine(dataclasses.replace(tiny_engine_config(checkpoint.directory)))
         enriched = dataclasses.replace(
@@ -181,8 +181,8 @@ class TestCommand:
         assert fit["context_tokens"] == report["context"]["max_tokens_per_request"]
 
     def test_a_tool_fit_reads_the_plans_context(self) -> None:
-        from ayaka.entrypoints.connect.tools import TOOLS
-        from ayaka.entrypoints.plan import ToolFit, tool_fit_lines
+        from ayaka.entrypoints.cli._plan import ToolFit, tool_fit_lines
+        from ayaka.entrypoints.cli.connect.tools import TOOLS
 
         record = TOOLS["codex"]
         assert record.min_context_tokens is not None

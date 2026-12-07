@@ -18,14 +18,14 @@ import pytest
 
 from ayaka.configs.server import ServerConfig
 from ayaka.core.errors import ConfigError, InvalidRequestError
-from ayaka.entrypoints.cli import _parser, main  # pyright: ignore[reportPrivateUsage]
-from ayaka.entrypoints.settings import describe_server, server_config
+from ayaka.entrypoints.cli._settings import describe_server, server_config
+from ayaka.entrypoints.cli.command import _parser, main  # pyright: ignore[reportPrivateUsage]
 
 torch: Any = pytest.importorskip("torch")
 aiohttp = pytest.importorskip("aiohttp")
 
 from ayaka.engine.build import build_engine  # noqa: E402
-from ayaka.entrypoints.serve import serve  # noqa: E402
+from ayaka.entrypoints.cli.serve import serve  # noqa: E402
 from serving_support import parse_sse  # noqa: E402
 from tiny_model import (  # noqa: E402
     TinyCheckpoint,

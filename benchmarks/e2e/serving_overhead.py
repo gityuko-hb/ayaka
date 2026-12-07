@@ -520,8 +520,8 @@ async def _run_fake_server(args: argparse.Namespace) -> dict[str, Any]:
     from ayaka.configs.server import ServerConfig
     from ayaka.configs.tokenizer import TokenizerConfig
     from ayaka.engine.async_llm import AsyncLLM
-    from ayaka.entrypoints.http import create_app
-    from ayaka.entrypoints.serving import Serving
+    from ayaka.entrypoints.server.http import create_app
+    from ayaka.entrypoints.server.serving import Serving
     from ayaka.tokenizers.contracts import LoadedTokenizer, TokenizerCapabilities
     from ayaka.tokenizers.service import TokenizerService
 

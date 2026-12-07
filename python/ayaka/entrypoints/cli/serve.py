@@ -36,10 +36,10 @@ from ayaka.core.request import GenerateRequest
 from ayaka.core.types import FinishReason, RequestId
 from ayaka.engine.async_llm import AsyncLLM
 from ayaka.engine.recorder import SessionRecorder
-from ayaka.entrypoints.http import create_app
+from ayaka.entrypoints.cli._settings import describe_remote_engine
 from ayaka.entrypoints.parsers.output import OutputFormat
-from ayaka.entrypoints.serving import Serving
-from ayaka.entrypoints.settings import describe_remote_engine
+from ayaka.entrypoints.server.http import create_app
+from ayaka.entrypoints.server.serving import Serving
 from ayaka.tokenizers.contracts import EncodeOptions, TextInput
 from ayaka.utils.gc_control import freeze_startup_objects
 

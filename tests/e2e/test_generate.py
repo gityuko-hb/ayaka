@@ -21,7 +21,7 @@ from ayaka.core.errors import InvalidRequestError
 from ayaka.core.params import SamplingParams
 from ayaka.core.request import GenerateRequest
 from ayaka.core.types import FinishReason, RequestId
-from ayaka.entrypoints.cli import main
+from ayaka.entrypoints.cli.command import main
 from tokenizer_fakes import FakeTokenizer
 
 torch: Any = pytest.importorskip("torch")

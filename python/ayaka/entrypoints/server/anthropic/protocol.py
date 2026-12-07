@@ -49,7 +49,7 @@ if TYPE_CHECKING:
 
     from ayaka.core.multimodal import ImageInput
     from ayaka.entrypoints.conversation import Conversation, FinishEvent, UsageEvent
-    from ayaka.entrypoints.failures import ApiFailure
+    from ayaka.entrypoints.server.failures import ApiFailure
 
 __all__ = [
     "CountTokensRequest",

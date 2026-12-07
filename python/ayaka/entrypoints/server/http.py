@@ -1,9 +1,9 @@
 """The HTTP server: routes, request ids, keys, CORS, readiness and request bodies.
 
 :func:`create_app` builds an aiohttp application around a
-:class:`~ayaka.entrypoints.serving.Serving`, the state every handler shares. The server can listen
-before the engine is ready: until :meth:`~ayaka.entrypoints.serving.Serving.attach` is called every
-generation route answers 503 and ``/health`` says ``starting``.
+:class:`~ayaka.entrypoints.server.serving.Serving`, the state every handler shares. The server can
+listen before the engine is ready: until :meth:`~ayaka.entrypoints.server.serving.Serving.attach`
+is called every generation route answers 503 and ``/health`` says ``starting``.
 
 Routes::
 
@@ -17,9 +17,10 @@ Routes::
     POST /v1/messages           Anthropic Messages
     POST /v1/messages/count_tokens   the prompt length of a Messages request
 
-The middleware maps every exception through :func:`~ayaka.entrypoints.failures.failure_for` and
-renders it in the shape of the route's protocol; an error on an Anthropic route also carries its
-request id in a ``request-id`` header, as Anthropic's API does.
+The middleware maps every exception through
+:func:`~ayaka.entrypoints.server.failures.failure_for` and renders it in the shape of the route's
+protocol; an error on an Anthropic route also carries its request id in a ``request-id`` header,
+as Anthropic's API does.
 
 This module imports aiohttp, from the ``serve`` extra; ``import ayaka`` does not load it.
 """
@@ -38,8 +39,8 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from ayaka.core.errors import EngineError, InvalidRequestError
 from ayaka.engine.seam import EngineState
-from ayaka.entrypoints.failures import AnswerFailedError, ErrorRenderer, failure_for
-from ayaka.entrypoints.serving import REQUEST_ID, SERVING, Readiness
+from ayaka.entrypoints.server.failures import AnswerFailedError, ErrorRenderer, failure_for
+from ayaka.entrypoints.server.serving import REQUEST_ID, SERVING, Readiness
 from ayaka.entrypoints.wire.reader import JsonObject
 from ayaka.utils.parsing import parse_json_strict
 
@@ -47,7 +48,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from ayaka.configs.server import ServerConfig
-    from ayaka.entrypoints.serving import Serving
+    from ayaka.entrypoints.server.serving import Serving
 
 __all__ = ["create_app", "read_body"]
 
@@ -98,10 +99,10 @@ def _is_anthropic(path: str) -> bool:
 def _renderer(path: str) -> ErrorRenderer:
     """Errors on the Anthropic routes in Anthropic's shape, everywhere else in OpenAI's."""
     if _is_anthropic(path):
-        from ayaka.entrypoints.anthropic.protocol import anthropic_error
+        from ayaka.entrypoints.server.anthropic.protocol import anthropic_error
 
         return anthropic_error
-    from ayaka.entrypoints.openai.protocol import openai_error
+    from ayaka.entrypoints.server.openai.protocol import openai_error
 
     return openai_error
 
@@ -209,7 +210,7 @@ async def _metrics(request: web.Request) -> web.Response:
 async def _models(request: web.Request) -> web.Response:
     serving = request.app[SERVING]
     if "anthropic-version" in request.headers:
-        from ayaka.entrypoints.anthropic.messages import models_listing
+        from ayaka.entrypoints.server.anthropic.messages import models_listing
 
         return web.json_response(models_listing(serving.model_names, serving.created))
     data: list[dict[str, object]] = []
@@ -237,9 +238,9 @@ def create_app(serving: Serving) -> web.Application:
     Args:
         serving: The shared state; attach an engine to it to start answering.
     """
-    from ayaka.entrypoints.anthropic import messages as anthropic_messages
-    from ayaka.entrypoints.openai import chat as openai_chat
-    from ayaka.entrypoints.openai import responses as openai_responses
+    from ayaka.entrypoints.server.anthropic import messages as anthropic_messages
+    from ayaka.entrypoints.server.openai import chat as openai_chat
+    from ayaka.entrypoints.server.openai import responses as openai_responses
 
     app = web.Application(middlewares=[_middleware], client_max_size=serving.config.max_body_bytes)
     app[SERVING] = serving

@@ -12,7 +12,7 @@ from ayaka.core.types import FinishReason, RequestId
 from ayaka.engine.async_llm import RequestStream
 from ayaka.entrypoints.conversation import ErrorEvent, FinishEvent
 from ayaka.entrypoints.parsers.output import OutputFormat
-from ayaka.entrypoints.stream import SlowClientError, StreamWatchdog, pump
+from ayaka.entrypoints.server.stream import SlowClientError, StreamWatchdog, pump
 
 if TYPE_CHECKING:
     from ayaka.entrypoints.conversation import OutputEvent

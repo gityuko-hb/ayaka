@@ -36,9 +36,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, cast
 
 from ayaka.core.errors import AyakaError
-from ayaka.entrypoints._bench_probes import measure_extended_probes
-from ayaka.entrypoints.bench_machine import MemorySampler, gpu_state, machine_info, power_source
-from ayaka.entrypoints.bench_prompts import (
+from ayaka.entrypoints.bench._machine import MemorySampler, gpu_state, machine_info, power_source
+from ayaka.entrypoints.bench._probes import measure_extended_probes
+from ayaka.entrypoints.bench._prompts import (
     GROUPS,
     PROMPT_SET_VERSION,
     build_prompt,
@@ -632,7 +632,7 @@ def _measure(
 
 def bench_command(args: argparse.Namespace, config: EngineConfig) -> int:
     """``ayaka bench``: run, validate, write and summarise; exit 2 when a sanity check failed."""
-    from ayaka.entrypoints.bench_results import (
+    from ayaka.entrypoints.bench._results import (
         default_out,
         summary_lines,
         validate_results,

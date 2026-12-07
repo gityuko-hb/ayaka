@@ -14,13 +14,13 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from ayaka.entrypoints.cli import main
-from ayaka.entrypoints.connect.check import (
+from ayaka.entrypoints.cli.command import main
+from ayaka.entrypoints.cli.connect.check import (
     _cache_share,  # pyright: ignore[reportPrivateUsage]
     check_lines,
     run_check,
 )
-from ayaka.entrypoints.connect.observe import (
+from ayaka.entrypoints.cli.connect.observe import (
     agent_version,
     count_parts,
     largest,
@@ -30,8 +30,8 @@ from ayaka.entrypoints.connect.observe import (
     save_observation,
     serve_proxy,
 )
-from ayaka.entrypoints.connect.tools import TOOLS, ServerInfo, render_config
-from ayaka.entrypoints.connect.write import write_config
+from ayaka.entrypoints.cli.connect.tools import TOOLS, ServerInfo, render_config
+from ayaka.entrypoints.cli.connect.write import write_config
 from ayaka.entrypoints.console import EXIT_OK, EXIT_USAGE
 
 if TYPE_CHECKING:

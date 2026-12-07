@@ -12,8 +12,8 @@ import statistics
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Final, cast
 
-from ayaka.entrypoints.bench import SCHEMA
-from ayaka.entrypoints.bench_machine import machine_slug
+from ayaka.entrypoints.bench._machine import machine_slug
+from ayaka.entrypoints.bench.command import SCHEMA
 
 if TYPE_CHECKING:
     from collections.abc import Mapping

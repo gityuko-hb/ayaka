@@ -18,8 +18,8 @@ from aiohttp.test_utils import TestClient, TestServer
 from ayaka.configs.server import ServerConfig
 from ayaka.core.multimodal import VisionSpec
 from ayaka.engine.build import build_engine
-from ayaka.entrypoints.http import create_app
-from ayaka.entrypoints.serving import Serving
+from ayaka.entrypoints.server.http import create_app
+from ayaka.entrypoints.server.serving import Serving
 from ayaka.multimodal.png import make_ide_screenshot_png
 from ayaka.multimodal.preprocess import image_token_count
 from fake_engine import FakeEngine, script
