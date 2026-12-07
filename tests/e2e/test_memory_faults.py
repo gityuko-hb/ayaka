@@ -178,21 +178,43 @@ def test_sustained_preemption_timeout_under_synthetic_clock() -> None:
 
 
 @pytest.mark.gpu
-def test_gpu_step_oom_recovery_smoke(checkpoint: TinyCheckpoint) -> None:
+@pytest.mark.parametrize("cuda_graph", [True, False], ids=["graphs", "eager"])
+def test_gpu_step_oom_recovery_smoke(checkpoint: TinyCheckpoint, cuda_graph: bool) -> None:
+    """The first decode step runs out of memory, on the path that step takes.
+
+    With CUDA graphs (the default on a GPU) a decode step replays a graph and never calls
+    ``_forward``, so the failure is injected into the replay as well as the eager forward.
+    """
     base = tiny_engine_config(checkpoint.directory)
-    cfg = dataclasses.replace(base, device=dataclasses.replace(base.device, device="cuda"))
+    cfg = dataclasses.replace(
+        base, device=dataclasses.replace(base.device, device="cuda", cuda_graph=cuda_graph)
+    )
     engine = build_engine(cfg, tokenizer=tiny_tokenizer())
     runner = engine.runner
-    original_forward = runner._forward
     tripped = {"done": False}
 
-    def inject_gpu_oom(step: Any, inputs: Any) -> Any:
+    def trip(step: Any) -> None:
         if not tripped["done"] and step.mode is ForwardMode.DECODE:
             tripped["done"] = True
             raise torch.OutOfMemoryError("CUDA out of memory")
+
+    original_forward = runner._forward
+
+    def forward(step: Any, inputs: Any) -> Any:
+        trip(step)
         return original_forward(step, inputs)
 
-    runner._forward = inject_gpu_oom  # type: ignore[method-assign]
+    runner._forward = forward  # type: ignore[method-assign]
+    graph = runner.graph
+    assert (graph is not None) is cuda_graph
+    if graph is not None:
+        original_run = graph.run
+
+        def run(step: Any, masks: Any = None) -> Any:
+            trip(step)
+            return original_run(step, masks)
+
+        graph.run = run  # type: ignore[method-assign]
     try:
         engine.add_request(_request("gpu-1", "hello cuda", 4))
         engine.add_request(_request("gpu-2", "hello recovery", 4))
