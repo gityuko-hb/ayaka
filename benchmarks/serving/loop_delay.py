@@ -1,11 +1,11 @@
 """How long a large request holds up the server's event loop.
 
-An in-process server (the real HTTP application and :class:`~ayaka.entrypoints.serving.Serving`,
-a real tokenizer, an engine that makes no model calls) answers Anthropic Messages requests of
-about ``--body-kb`` KB, built from the recorded Claude Code session, one at a time from a client
-in a separate process. A probe on the server's loop sleeps 1 ms over and over and records by how
-much each sleep overran: that overrun is time the loop could not run anything else, such as
-another stream's frames.
+An in-process server (the real HTTP application and
+:class:`~ayaka.entrypoints.server.serving.Serving`, a real tokenizer, an engine that makes no model
+calls) answers Anthropic Messages requests of about ``--body-kb`` KB, built from the recorded Claude
+Code session, one at a time from a client in a separate process. A probe on the server's loop sleeps
+1 ms over and over and records by how much each sleep overran: that overrun is time the loop could
+not run anything else, such as another stream's frames.
 
 Per request the result keeps the largest overrun and the total overrun (both in ms) and the
 client's round-trip time. One run measures whatever ``ayaka`` is importable, so a before and
@@ -100,9 +100,9 @@ async def _serve(args: argparse.Namespace) -> dict[str, Any]:
     from ayaka.configs.server import ServerConfig
     from ayaka.configs.tokenizer import TokenizerConfig
     from ayaka.engine.async_llm import AsyncLLM
-    from ayaka.entrypoints.http import create_app
     from ayaka.entrypoints.parsers.output import OutputFormat
-    from ayaka.entrypoints.serving import Serving
+    from ayaka.entrypoints.server.http import create_app
+    from ayaka.entrypoints.server.serving import Serving
     from ayaka.tokenizers.factory import DefaultTokenizerFactory
     from ayaka.tokenizers.service import TokenizerService
 

@@ -11,12 +11,12 @@ from typing import TYPE_CHECKING
 from ayaka.utils.lazy_exports import build_lazy_exports
 
 if TYPE_CHECKING:
-    from ayaka.entrypoints.anthropic.messages import (
+    from ayaka.entrypoints.server.anthropic.messages import (
         MessagesStreamEncoder,
         count_tokens,
         create_message,
     )
-    from ayaka.entrypoints.anthropic.protocol import MessagesRequest, parse_messages_request
+    from ayaka.entrypoints.server.anthropic.protocol import MessagesRequest, parse_messages_request
 
 __all__ = [
     "MessagesRequest",

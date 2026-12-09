@@ -12,7 +12,7 @@ license = { file = "./LICENSE" }
 dependencies = [
     # The unconditional runtime set: what the always-loaded engine path imports at module level.
     # numpy: host arrays, logits post-processing, KV block tables and prefix hashing (reached from
-    # the CLI already: entrypoints.plan -> utils.math_utils). prometheus-client: the metrics layer
+    # the CLI already: entrypoints.cli._plan -> utils.math_utils). prometheus-client: the metrics layer
     # that engine build wires on every start (engine/build.py -> metrics/loggers.py). torch is
     # deliberately NOT here: it is picked per accelerator below, so `uv build` and the no-torch CI
     # jobs stay light (lazy-imports architecture, see AGENTS.md).
@@ -34,7 +34,7 @@ Homepage = "https://github.com/gityuko-hb/ayaka"
 Issues = "https://github.com/gityuko-hb/ayaka/issues"
 
 [project.scripts]
-ayaka = "ayaka.entrypoints.cli:main"
+ayaka = "ayaka.entrypoints.cli.command:main"
 
 [project.optional-dependencies]
 # Extras fall into three groups — one extra per real install decision:
@@ -87,7 +87,7 @@ tiktoken = [
 ]
 
 # --- Server ------------------------------------------------------------------
-# The HTTP server (`ayaka serve`, ayaka.entrypoints.http). aiohttp is one package for the server,
+# The HTTP server (`ayaka serve`, ayaka.entrypoints.server.http). aiohttp is one package for the server,
 # streaming with backpressure, graceful shutdown and a test client; `import ayaka` never loads it.
 #   uv sync --extra cpu --extra serve
 serve = [

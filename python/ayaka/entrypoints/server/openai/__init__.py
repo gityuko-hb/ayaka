@@ -11,19 +11,19 @@ from typing import TYPE_CHECKING
 from ayaka.utils.lazy_exports import build_lazy_exports
 
 if TYPE_CHECKING:
-    from ayaka.entrypoints.openai.chat import (
+    from ayaka.entrypoints.server.openai.chat import (
         ChatStreamEncoder,
         CompletionStreamEncoder,
         create_chat_completion,
         create_completion,
     )
-    from ayaka.entrypoints.openai.protocol import (
+    from ayaka.entrypoints.server.openai.protocol import (
         ChatRequest,
         CompletionRequest,
         parse_chat_request,
         parse_completion_request,
     )
-    from ayaka.entrypoints.openai.responses import (
+    from ayaka.entrypoints.server.openai.responses import (
         ResponsesRequest,
         ResponsesStreamEncoder,
         create_response,

@@ -1,11 +1,11 @@
 """Turning a request's conversation into prompt token ids, within the server's limits.
 
-:class:`PromptPreparation` is the part of :class:`~ayaka.entrypoints.serving.Serving` that renders
-and tokenizes: every chat endpoint goes through :meth:`~PromptPreparation.render_chat` (with the
-request's own thinking) or :meth:`~PromptPreparation.tokenize_chat`, and both hold the over-long
+:class:`PromptPreparation` is the part of :class:`~ayaka.entrypoints.server.serving.Serving` that
+renders and tokenizes: every chat endpoint goes through :meth:`~PromptPreparation.render_chat` (with
+the request's own thinking) or :meth:`~PromptPreparation.tokenize_chat`, and both hold the over-long
 policy. A prompt beyond one request's KV capacity is refused; with ``truncate`` (or the server's
-``overlong_policy="truncate"``) the oldest non-system turns are dropped until it fits. Rendering
-and encoding run on the server's one preprocess thread, in arrival order.
+``overlong_policy="truncate"``) the oldest non-system turns are dropped until it fits. Rendering and
+encoding run on the server's one preprocess thread, in arrival order.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from ayaka.core.errors import (
     InvalidRequestError,
     UnsupportedFeatureError,
 )
-from ayaka.entrypoints.truncation import encode_truncated_chat, render_truncated_chat
+from ayaka.entrypoints.server._truncation import encode_truncated_chat, render_truncated_chat
 from ayaka.multimodal.tokens import expand_image_placeholders
 from ayaka.tokenizers.contracts import EncodeOptions, TextInput, TokenIdsInput
 

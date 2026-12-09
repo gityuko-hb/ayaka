@@ -29,9 +29,12 @@ from tokenizer_fakes import FakeTokenizer, loaded_for
 pytest.importorskip("torch")
 pytest.importorskip("aiohttp")
 
-from ayaka.entrypoints.anthropic.messages import MessagesStreamEncoder
-from ayaka.entrypoints.anthropic.protocol import parse_count_tokens_request, parse_messages_request
 from ayaka.entrypoints.parsers.output import OutputFormat
+from ayaka.entrypoints.server.anthropic.messages import MessagesStreamEncoder
+from ayaka.entrypoints.server.anthropic.protocol import (
+    parse_count_tokens_request,
+    parse_messages_request,
+)
 from ayaka.entrypoints.wire.reader import JsonObject
 from serving_support import parse_sse, read_sse, script, serve, write_long_gpt2
 from tiny_model import TinyCheckpoint, greedy_reference, write_tiny_gpt2

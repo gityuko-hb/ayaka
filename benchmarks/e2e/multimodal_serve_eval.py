@@ -24,7 +24,7 @@ from ayaka.configs.engine import EngineConfig
 from ayaka.configs.model_source import ModelSourceConfig
 from ayaka.configs.scheduler import SchedulerConfig
 from ayaka.configs.server import ServerConfig
-from ayaka.entrypoints.serve import serve
+from ayaka.entrypoints.cli.serve import serve
 from ayaka.multimodal.png import make_ide_screenshot_png
 from ayaka.utils.dtypes import DType
 

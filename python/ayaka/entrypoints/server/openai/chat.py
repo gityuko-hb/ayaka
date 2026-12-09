@@ -38,9 +38,11 @@ from ayaka.entrypoints.conversation import (
     ToolCallStart,
     UsageEvent,
 )
-from ayaka.entrypoints.failures import failure_for_event
-from ayaka.entrypoints.http import read_body
-from ayaka.entrypoints.openai.protocol import (
+from ayaka.entrypoints.parsers.parameters import ToolSchemas
+from ayaka.entrypoints.render.selection import RenderRequest
+from ayaka.entrypoints.server.failures import failure_for_event
+from ayaka.entrypoints.server.http import read_body
+from ayaka.entrypoints.server.openai.protocol import (
     chat_finish_reason,
     chat_logprobs,
     chat_message,
@@ -50,15 +52,13 @@ from ayaka.entrypoints.openai.protocol import (
     parse_chat_request,
     parse_completion_request,
 )
-from ayaka.entrypoints.parsers.parameters import ToolSchemas
-from ayaka.entrypoints.render.selection import RenderRequest
-from ayaka.entrypoints.serving import REQUEST_ID, SERVING
-from ayaka.entrypoints.stream import KEEPALIVE_COMMENT, sse_json
+from ayaka.entrypoints.server.serving import REQUEST_ID, SERVING
+from ayaka.entrypoints.server.stream import KEEPALIVE_COMMENT, sse_json
 
 if TYPE_CHECKING:
     from ayaka.core.outputs import TokenLogprob
     from ayaka.entrypoints.conversation import Collected, OutputEvent
-    from ayaka.entrypoints.serving import Generation, Serving
+    from ayaka.entrypoints.server.serving import Generation, Serving
 
 __all__ = [
     "ChatStreamEncoder",

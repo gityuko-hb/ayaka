@@ -15,14 +15,14 @@ from typing import TYPE_CHECKING, cast
 from ayaka.configs.model_source import ModelSourceConfig
 from ayaka.configs.server import ServerConfig, user_config_path
 from ayaka.core.errors import InvalidRequestError
+from ayaka.entrypoints.cli._settings import read_config_file, read_key
 from ayaka.entrypoints.console import EXIT_BUG, EXIT_OK, EXIT_USAGE, say
-from ayaka.entrypoints.settings import read_config_file, read_key
 
 if TYPE_CHECKING:
     import argparse
     from collections.abc import Mapping, Sequence
 
-    from ayaka.entrypoints.connect.tools import ServerInfo, ToolRecord
+    from ayaka.entrypoints.cli.connect.tools import ServerInfo, ToolRecord
 
 
 __all__ = ["connect_command"]
@@ -35,7 +35,7 @@ def _connect_server(args: argparse.Namespace) -> ServerInfo:
     tokens one request may hold, which ``--write`` puts into the tool's configuration
     (``model_context_window`` for Codex, ``limit.context`` for OpenCode).
     """
-    from ayaka.entrypoints.connect.tools import ServerInfo
+    from ayaka.entrypoints.cli.connect.tools import ServerInfo
 
     file = args.config if args.config is not None else user_config_path()
     values = read_config_file(file) if file is not None and file.is_file() else {}
@@ -95,15 +95,15 @@ def connect_command(args: argparse.Namespace) -> int:
     """Print, write, check or observe a tool's configuration."""
     import json
 
-    from ayaka.entrypoints.connect.check import check_lines, run_check
-    from ayaka.entrypoints.connect.tools import (
+    from ayaka.entrypoints.cli.connect.check import check_lines, run_check
+    from ayaka.entrypoints.cli.connect.tools import (
         generic_setup,
         redact,
         render_config,
         tool_record,
         tool_version,
     )
-    from ayaka.entrypoints.connect.write import write_config
+    from ayaka.entrypoints.cli.connect.write import write_config
 
     server = _connect_server(args)
     record = tool_record(args.tool) if args.tool else None
@@ -175,7 +175,7 @@ def _observe(args: argparse.Namespace, record: ToolRecord, server: ServerInfo) -
     from dataclasses import replace
 
     from ayaka.configs.tokenizer import tokenizer_config_from_source
-    from ayaka.entrypoints.connect.observe import (
+    from ayaka.entrypoints.cli.connect.observe import (
         ObservedPrompt,
         largest,
         observer,
@@ -183,7 +183,7 @@ def _observe(args: argparse.Namespace, record: ToolRecord, server: ServerInfo) -
         save_observation,
         serve_proxy,
     )
-    from ayaka.entrypoints.connect.tools import redact, render_config, tool_version
+    from ayaka.entrypoints.cli.connect.tools import redact, render_config, tool_version
     from ayaka.tokenizers.factory import DefaultTokenizerFactory
 
     if not args.tokenizer:

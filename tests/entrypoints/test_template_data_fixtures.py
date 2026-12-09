@@ -14,8 +14,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from ayaka.entrypoints.anthropic.protocol import parse_messages_request
-from ayaka.entrypoints.openai.protocol import parse_chat_request
+from ayaka.entrypoints.server.anthropic.protocol import parse_messages_request
+from ayaka.entrypoints.server.openai.protocol import parse_chat_request
 from ayaka.entrypoints.wire.reader import JsonObject
 from ayaka.tokenizers.service import TokenizerService
 from real_tokenizers import build_hf_dir, hf_config
@@ -51,7 +51,7 @@ def _conversations() -> list[tuple[str, Conversation]]:
             found.append((name, parse_chat_request(body).conversation))
         elif route == "/v1/responses":
             pytest.importorskip("aiohttp")
-            from ayaka.entrypoints.openai.responses import parse_responses_request
+            from ayaka.entrypoints.server.openai.responses import parse_responses_request
 
             found.append((name, parse_responses_request(body).conversation))
     return found

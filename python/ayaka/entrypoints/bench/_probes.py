@@ -1,4 +1,4 @@
-"""Long-context and multimodal image probes used by :mod:`ayaka.entrypoints.bench`."""
+"""Long-context and multimodal image probes used by :mod:`ayaka.entrypoints.bench.command`."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import statistics
 import time
 from typing import TYPE_CHECKING, Protocol
 
-from ayaka.entrypoints.bench_prompts import build_image_prompt, build_prompt, prompt_digest
+from ayaka.entrypoints.bench._prompts import build_image_prompt, build_prompt, prompt_digest
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -18,7 +18,7 @@ __all__ = ["BenchProbeHost", "measure_extended_probes"]
 
 
 class BenchProbeHost(Protocol):
-    """Minimal surface :mod:`ayaka.entrypoints.bench` passes to extended probes."""
+    """Minimal surface :mod:`ayaka.entrypoints.bench.command` passes to extended probes."""
 
     seed: int
     repeats: int

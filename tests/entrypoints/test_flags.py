@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from ayaka.configs.device import DeviceConfig
-from ayaka.entrypoints._cli_parsers import build_parser
+from ayaka.entrypoints.cli._flags import build_parser
 
 pytestmark = pytest.mark.unit
 

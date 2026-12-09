@@ -34,8 +34,6 @@ from ayaka.core.errors import (
 )
 from ayaka.core.outputs import TokenLogprob
 from ayaka.core.types import FinishReason
-from ayaka.entrypoints.anthropic.messages import MessagesStreamEncoder, message_body
-from ayaka.entrypoints.anthropic.protocol import anthropic_error
 from ayaka.entrypoints.conversation import (
     ChoiceEvent,
     ErrorEvent,
@@ -50,16 +48,18 @@ from ayaka.entrypoints.conversation import (
     collect,
     collect_choices,
 )
-from ayaka.entrypoints.failures import NotReadyError, failure_for, failure_for_event
-from ayaka.entrypoints.openai.chat import (
+from ayaka.entrypoints.server.anthropic.messages import MessagesStreamEncoder, message_body
+from ayaka.entrypoints.server.anthropic.protocol import anthropic_error
+from ayaka.entrypoints.server.failures import NotReadyError, failure_for, failure_for_event
+from ayaka.entrypoints.server.openai.chat import (
     ChatStreamEncoder,
     CompletionStreamEncoder,
     _Meta,  # pyright: ignore[reportPrivateUsage]
     chat_completion_body,
     completion_body,
 )
-from ayaka.entrypoints.openai.protocol import openai_error
-from ayaka.entrypoints.openai.responses import (
+from ayaka.entrypoints.server.openai.protocol import openai_error
+from ayaka.entrypoints.server.openai.responses import (
     ResponsesStreamEncoder,
     _Snapshot,  # pyright: ignore[reportPrivateUsage]
     response_body,
@@ -70,7 +70,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from ayaka.entrypoints.conversation import OutputEvent
-    from ayaka.entrypoints.stream import StreamEncoder
+    from ayaka.entrypoints.server.stream import StreamEncoder
 
 pytestmark = pytest.mark.unit
 

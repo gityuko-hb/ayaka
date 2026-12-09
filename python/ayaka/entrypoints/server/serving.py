@@ -46,10 +46,6 @@ from ayaka.entrypoints.conversation import (
     FinishEvent,
     UsageEvent,
 )
-from ayaka.entrypoints.delivery import ResponseDelivery
-from ayaka.entrypoints.failures import NotReadyError
-from ayaka.entrypoints.metrics import ServingMetrics
-from ayaka.entrypoints.normalize import Normalizer, identify_client
 from ayaka.entrypoints.parsers.formats import suggest_tool_call_parser
 from ayaka.entrypoints.parsers.output import ChoicesParser, OutputFormat
 from ayaka.entrypoints.parsers.output_grammar import (
@@ -59,8 +55,12 @@ from ayaka.entrypoints.parsers.output_grammar import (
 )
 from ayaka.entrypoints.parsers.parameters import ToolSchemas
 from ayaka.entrypoints.parsers.unified import OutputInterpretation
-from ayaka.entrypoints.prompting import PromptPreparation
 from ayaka.entrypoints.render.selection import PromptRenderer
+from ayaka.entrypoints.server._delivery import ResponseDelivery
+from ayaka.entrypoints.server._metrics import ServingMetrics
+from ayaka.entrypoints.server._normalize import Normalizer, identify_client
+from ayaka.entrypoints.server._prompting import PromptPreparation
+from ayaka.entrypoints.server.failures import NotReadyError
 from ayaka.utils.import_utils import has_module
 
 if TYPE_CHECKING:
@@ -74,7 +74,7 @@ if TYPE_CHECKING:
     from ayaka.entrypoints.conversation import Collected, OutputEvent, OutputRequest
     from ayaka.entrypoints.parsers.output import EventParser
     from ayaka.entrypoints.render.selection import RenderedChat
-    from ayaka.entrypoints.stream import StreamEncoder
+    from ayaka.entrypoints.server.stream import StreamEncoder
     from ayaka.tokenizers.service import TokenizerService
 
 

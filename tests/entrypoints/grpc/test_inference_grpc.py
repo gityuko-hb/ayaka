@@ -18,11 +18,11 @@ from ayaka.core.params import SamplingParams
 from ayaka.core.request import GenerateRequest
 from ayaka.core.types import FinishReason, RequestId
 from ayaka.engine.seam import EngineClient, EngineInfo
-from ayaka.entrypoints._cli_parsers import build_parser
+from ayaka.entrypoints.cli._flags import build_parser
+from ayaka.entrypoints.cli._settings import describe_remote_engine, describe_server
 from ayaka.entrypoints.grpc.client import GrpcEngineClient
 from ayaka.entrypoints.grpc.inference import InferenceGrpcServer
 from ayaka.entrypoints.parsers.output import OutputFormat
-from ayaka.entrypoints.settings import describe_remote_engine, describe_server
 from ayaka.tokenizers.factory import DefaultTokenizerFactory
 from ayaka.utils.dtypes import DType
 from fake_engine import FakeEngine, script
@@ -142,8 +142,8 @@ def test_http_openai_and_anthropic_serve_over_grpc_engine_client() -> None:
     pytest.importorskip("aiohttp")
     from aiohttp.test_utils import TestClient, TestServer
 
-    from ayaka.entrypoints.http import create_app
-    from ayaka.entrypoints.serving import Serving
+    from ayaka.entrypoints.server.http import create_app
+    from ayaka.entrypoints.server.serving import Serving
 
     async def main() -> None:
         info = EngineInfo(max_model_len=1024, max_context_tokens=1024, prefix_caching=True)
@@ -231,7 +231,7 @@ def test_engine_grpc_startup_logs_remote_device_and_dtype(
     pytest.importorskip("grpc")
     pytest.importorskip("google.protobuf")
     pytest.importorskip("aiohttp")
-    from ayaka.entrypoints.serve import serve
+    from ayaka.entrypoints.cli.serve import serve
 
     loaded = loaded_for(FakeTokenizer())
     monkeypatch.setattr(DefaultTokenizerFactory, "from_config", staticmethod(lambda _cfg: loaded))

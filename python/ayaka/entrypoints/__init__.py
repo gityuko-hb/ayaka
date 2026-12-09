@@ -14,16 +14,16 @@ from typing import TYPE_CHECKING
 from ayaka.utils.lazy_exports import build_lazy_exports
 
 if TYPE_CHECKING:
-    from ayaka.entrypoints.cli import main
+    from ayaka.entrypoints.cli.command import main
     from ayaka.entrypoints.conversation import Conversation, OutputEvent
-    from ayaka.entrypoints.http import create_app
+    from ayaka.entrypoints.server.http import create_app
 
 __all__ = ["Conversation", "OutputEvent", "create_app", "main"]
 
 _EXPORTS = {
-    "cli": ("main",),
+    "cli.command": ("main",),
     "conversation": ("Conversation", "OutputEvent"),
-    "http": ("create_app",),
+    "server.http": ("create_app",),
 }
 
 __getattr__, __dir__ = build_lazy_exports(__name__, _EXPORTS, globals())

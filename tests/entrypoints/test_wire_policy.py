@@ -118,8 +118,8 @@ def test_a_field_with_two_rules_is_refused() -> None:
     [
         "ayaka.entrypoints.wire",
         "ayaka.entrypoints.wire.policy",
-        "ayaka.entrypoints.openai.protocol",
-        "ayaka.entrypoints.anthropic.protocol",
+        "ayaka.entrypoints.server.openai.protocol",
+        "ayaka.entrypoints.server.anthropic.protocol",
     ],
 )
 def test_reading_a_request_does_not_load_aiohttp(module: str) -> None:

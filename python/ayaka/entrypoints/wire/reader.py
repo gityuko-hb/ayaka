@@ -5,8 +5,8 @@ checked, naming the field's path in every error (``messages[2].content``). A rea
 the sampling fields in :class:`SamplingFields`, which becomes one ``SamplingParams`` once.
 
 Nothing here imports aiohttp, so the protocol readers that use it can be imported and tested
-without the ``serve`` extra; the server reads the body (``ayaka.entrypoints.http.read_body``) and
-hands it here.
+without the ``serve`` extra; the server reads the body
+(``ayaka.entrypoints.server.http.read_body``) and hands it here.
 """
 
 from __future__ import annotations

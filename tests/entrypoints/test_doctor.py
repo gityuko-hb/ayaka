@@ -12,13 +12,13 @@ import pytest
 
 from ayaka.device.info import DeviceInfo
 from ayaka.engine.profile import ProfileKey, StartupProfile
-from ayaka.entrypoints.cli import main
-from ayaka.entrypoints.doctor import (
+from ayaka.entrypoints.cli._doctor import (
     DoctorCheck,
     DoctorProbes,
     doctor_lines,
     run_doctor,
 )
+from ayaka.entrypoints.cli.command import main
 from ayaka.utils.host_info import CgroupMemory
 
 if TYPE_CHECKING:
@@ -217,7 +217,7 @@ def test_disk_space_and_startup_profile_validation(tmp_path: Path) -> None:
 def test_cli_doctor_json_and_text_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from ayaka.entrypoints import doctor as doctor_module
+    from ayaka.entrypoints.cli import _doctor as doctor_module
 
     probes = _healthy_probes(tmp_path, gpu=True)
     monkeypatch.setattr(doctor_module, "DoctorProbes", lambda: probes)
@@ -238,7 +238,7 @@ def test_cli_doctor_json_and_text_output(
 def test_doctor_help_does_not_load_torch() -> None:
     code = (
         "import sys\n"
-        "from ayaka.entrypoints.cli import main\n"
+        "from ayaka.entrypoints.cli.command import main\n"
         "try:\n"
         "    main(['doctor', '--help'])\n"
         "except SystemExit:\n"

@@ -14,7 +14,7 @@ import pytest
 
 from ayaka.core import errors
 from ayaka.entrypoints.conversation import ErrorEvent
-from ayaka.entrypoints.failures import (
+from ayaka.entrypoints.server.failures import (
     ERROR_CODES,
     ApiFailure,
     NotReadyError,
@@ -81,7 +81,7 @@ def test_the_table_is_read_only() -> None:
 
 
 def test_importing_the_table_does_not_load_aiohttp() -> None:
-    code = "import sys, ayaka.entrypoints.failures; print('aiohttp' in sys.modules)"
+    code = "import sys, ayaka.entrypoints.server.failures; print('aiohttp' in sys.modules)"
     result = subprocess.run(  # noqa: S603  # our own interpreter and a fixed program
         [sys.executable, "-c", code], capture_output=True, text=True, check=True
     )

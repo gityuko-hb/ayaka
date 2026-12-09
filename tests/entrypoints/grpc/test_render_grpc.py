@@ -311,7 +311,7 @@ def test_render_server_imports_zero_torch() -> None:
     code = (
         "import sys\n"
         "from ayaka.entrypoints.grpc.render import RenderGrpcServer, RenderGrpcClient\n"
-        "from ayaka.entrypoints.cli import main\n"
+        "from ayaka.entrypoints.cli.command import main\n"
         "assert 'torch' not in sys.modules, 'torch must not load in render-server modules'\n"
     )
     subprocess.check_call([sys.executable, "-c", code])  # noqa: S603  # fixed python probe

@@ -44,7 +44,14 @@ from ayaka.core.errors import (
 from ayaka.core.params import SamplingParams
 from ayaka.core.types import FinishReason
 from ayaka.engine.llm import LLM
-from ayaka.entrypoints._cli_parsers import build_parser
+from ayaka.entrypoints.cli._flags import build_parser
+from ayaka.entrypoints.cli._settings import (
+    config_file_path,
+    describe_server,
+    flag_values,
+    read_config_file,
+    server_config,
+)
 from ayaka.entrypoints.console import (
     EXIT_BUG,
     EXIT_ENGINE,
@@ -55,13 +62,6 @@ from ayaka.entrypoints.console import (
     EXIT_OK,
     EXIT_USAGE,
     say,
-)
-from ayaka.entrypoints.settings import (
-    config_file_path,
-    describe_server,
-    flag_values,
-    read_config_file,
-    server_config,
 )
 from ayaka.tokenizers.contracts import ChatMessage
 from ayaka.utils.dtypes import COMPUTE_DTYPES
@@ -125,14 +125,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def _bench(args: argparse.Namespace) -> int:
-    from ayaka.entrypoints.bench import bench_command
+    from ayaka.entrypoints.bench.command import bench_command
 
     return bench_command(args, _engine_config(args, max_running=args.max_running))
 
 
 def _replay(args: argparse.Namespace) -> int:
     """Replay a recorded session trace and verify token parity and cache hit rate."""
-    from ayaka.entrypoints.replay import replay_command
+    from ayaka.entrypoints.cli._replay import replay_command
 
     return replay_command(args, _engine_config(args, max_running=args.max_running))
 
@@ -224,7 +224,7 @@ def _serve(args: argparse.Namespace) -> int:
     config = server_config(args)
     engine = _engine_config(args, max_running=args.max_running)
     require_module("aiohttp", capability="ayaka serve", remedy="uv sync --extra serve")
-    from ayaka.entrypoints.serve import serve
+    from ayaka.entrypoints.cli.serve import serve
 
     for line in describe_server(config, engine, args.model):
         say(line)
@@ -237,8 +237,7 @@ def _plan(args: argparse.Namespace) -> int:
     from dataclasses import asdict, replace
 
     from ayaka.engine.build import plan_engine
-    from ayaka.entrypoints.connect.tools import tool_record
-    from ayaka.entrypoints.plan import (
+    from ayaka.entrypoints.cli._plan import (
         plan_lines,
         plan_report,
         shortfall_lines,
@@ -246,6 +245,7 @@ def _plan(args: argparse.Namespace) -> int:
         tool_fit,
         tool_fit_lines,
     )
+    from ayaka.entrypoints.cli.connect.tools import tool_record
 
     config = _engine_config(args, max_running=args.max_running)
     config = replace(config, source=replace(config.source, offline=True))
@@ -275,7 +275,7 @@ def _plan(args: argparse.Namespace) -> int:
 
 def _doctor(args: argparse.Namespace) -> int:
     """Run environment and memory diagnostics."""
-    from ayaka.entrypoints.doctor import doctor_command
+    from ayaka.entrypoints.cli._doctor import doctor_command
 
     return doctor_command(args)
 
@@ -283,7 +283,7 @@ def _doctor(args: argparse.Namespace) -> int:
 def _info(args: argparse.Namespace) -> int:
     import json
 
-    from ayaka.entrypoints.info import info_lines, info_report
+    from ayaka.entrypoints.cli._info import info_lines, info_report
 
     report = info_report()
     if args.output == "json":
@@ -295,7 +295,7 @@ def _info(args: argparse.Namespace) -> int:
 
 
 def _config_show(args: argparse.Namespace) -> int:
-    from ayaka.entrypoints.info import config_rows
+    from ayaka.entrypoints.cli._info import config_rows
 
     server_config(args)
     file = config_file_path(args)
@@ -308,7 +308,7 @@ def _config_show(args: argparse.Namespace) -> int:
 
 
 def _connect(args: argparse.Namespace) -> int:
-    from ayaka.entrypoints.connect.command import connect_command
+    from ayaka.entrypoints.cli.connect.command import connect_command
 
     return connect_command(args)
 

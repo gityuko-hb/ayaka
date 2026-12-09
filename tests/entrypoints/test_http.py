@@ -30,7 +30,7 @@ from ayaka.engine.async_llm import AsyncLLM  # noqa: E402
 from ayaka.engine.build import build_engine  # noqa: E402
 from ayaka.entrypoints.conversation import ErrorEvent, FinishEvent  # noqa: E402
 from ayaka.entrypoints.parsers.output import OutputFormat  # noqa: E402
-from ayaka.entrypoints.stream import SlowClientError, StreamWatchdog, pump  # noqa: E402
+from ayaka.entrypoints.server.stream import SlowClientError, StreamWatchdog, pump  # noqa: E402
 from serving_support import parse_sse, read_sse, script, serve  # noqa: E402
 from tiny_model import (  # noqa: E402  # needs the importorskip above
     TinyCheckpoint,
@@ -46,7 +46,7 @@ if TYPE_CHECKING:
 
     from aiohttp.test_utils import TestClient
 
-    from ayaka.entrypoints.serving import Serving
+    from ayaka.entrypoints.server.serving import Serving
     from fake_engine import FakeEngine
 
 pytestmark = pytest.mark.unit
@@ -605,7 +605,7 @@ class TestDisconnectsAndSlowClients:
             async def write(self, data: bytes) -> None:
                 self.data += data
 
-        from ayaka.entrypoints.openai.chat import CompletionStreamEncoder, _Meta  # pyright: ignore[reportPrivateUsage]
+        from ayaka.entrypoints.server.openai.chat import CompletionStreamEncoder, _Meta  # pyright: ignore[reportPrivateUsage]
 
         def request(name: str, ids: tuple[int, ...]) -> GenerateRequest:
             sampling = SamplingParams(temperature=0, max_tokens=30)

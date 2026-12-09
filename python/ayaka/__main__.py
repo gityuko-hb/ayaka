@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ayaka.entrypoints.cli import main
+from ayaka.entrypoints.cli.command import main
 
 if __name__ == "__main__":
     raise SystemExit(main())

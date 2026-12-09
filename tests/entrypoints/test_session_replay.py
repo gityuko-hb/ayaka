@@ -10,8 +10,8 @@ import pytest
 from ayaka.configs.model_source import ModelSourceConfig
 from ayaka.core.params import SamplingParams
 from ayaka.engine.recorder import SessionRecorder
-from ayaka.entrypoints.cli import _engine_config, _parser, main
-from ayaka.entrypoints.replay import replay_lines, replay_session
+from ayaka.entrypoints.cli._replay import replay_lines, replay_session
+from ayaka.entrypoints.cli.command import _engine_config, _parser, main
 
 torch: Any = pytest.importorskip("torch")
 

@@ -309,7 +309,7 @@ class TestMessages:
         """
         import types
 
-        from ayaka.entrypoints import http as http_module
+        from ayaka.entrypoints.server import http as http_module
 
         fixed = types.SimpleNamespace(hex="0" * 32)
         monkeypatch.setattr(http_module, "uuid", types.SimpleNamespace(uuid4=lambda: fixed))

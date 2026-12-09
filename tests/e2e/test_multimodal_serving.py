@@ -22,7 +22,7 @@ from ayaka.configs.engine import EngineConfig  # noqa: E402
 from ayaka.configs.model_source import ModelSourceConfig  # noqa: E402
 from ayaka.configs.scheduler import SchedulerConfig  # noqa: E402
 from ayaka.configs.server import ServerConfig  # noqa: E402
-from ayaka.entrypoints.serve import serve  # noqa: E402
+from ayaka.entrypoints.cli.serve import serve  # noqa: E402
 from ayaka.multimodal.png import make_ide_screenshot_png  # noqa: E402
 from ayaka.utils.dtypes import DType  # noqa: E402
 

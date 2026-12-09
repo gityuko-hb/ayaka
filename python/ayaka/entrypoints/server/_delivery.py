@@ -11,8 +11,8 @@ from typing import TYPE_CHECKING
 from aiohttp import web
 
 from ayaka.entrypoints.conversation import collect, collect_choices
-from ayaka.entrypoints.failures import AnswerFailedError
-from ayaka.entrypoints.stream import (
+from ayaka.entrypoints.server.failures import AnswerFailedError
+from ayaka.entrypoints.server.stream import (
     WRITE_BUFFER_HIGH,
     SlowClientError,
     StreamWatchdog,
@@ -26,9 +26,9 @@ if TYPE_CHECKING:
     from ayaka.configs.server import ServerConfig
     from ayaka.engine.seam import EngineClient
     from ayaka.entrypoints.conversation import Collected, OutputEvent
-    from ayaka.entrypoints.metrics import ServingMetrics
-    from ayaka.entrypoints.serving import Generation
-    from ayaka.entrypoints.stream import StreamEncoder
+    from ayaka.entrypoints.server._metrics import ServingMetrics
+    from ayaka.entrypoints.server.serving import Generation
+    from ayaka.entrypoints.server.stream import StreamEncoder
 
 __all__ = ["ResponseDelivery"]
 
@@ -36,7 +36,8 @@ _LOG = logging.getLogger("ayaka.serve")
 
 
 class ResponseDelivery:
-    """Delivers admitted :class:`~ayaka.entrypoints.serving.Generation` answers to HTTP clients."""
+    """Delivers admitted :class:`~ayaka.entrypoints.server.serving.Generation` answers to HTTP
+    clients."""
 
     def __init__(self, config: ServerConfig, metrics: ServingMetrics) -> None:
         self._config = config

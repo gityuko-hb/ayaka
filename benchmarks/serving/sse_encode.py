@@ -18,10 +18,10 @@ from typing import Any, Final
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from ayaka.entrypoints.anthropic.messages import MessagesStreamEncoder
 from ayaka.entrypoints.conversation import TextDelta
-from ayaka.entrypoints.openai.chat import ChatStreamEncoder, _Meta
-from ayaka.entrypoints.openai.responses import ResponsesStreamEncoder, _Snapshot
+from ayaka.entrypoints.server.anthropic.messages import MessagesStreamEncoder
+from ayaka.entrypoints.server.openai.chat import ChatStreamEncoder, _Meta
+from ayaka.entrypoints.server.openai.responses import ResponsesStreamEncoder, _Snapshot
 
 SCHEMA: Final = "ayaka.sse-encode/1"
 

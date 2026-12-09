@@ -164,9 +164,9 @@ class TestReplay:
         """
         import types
 
-        from ayaka.entrypoints import http as http_module
-        from ayaka.entrypoints.openai import chat as chat_module
-        from ayaka.entrypoints.openai import responses as responses_module
+        from ayaka.entrypoints.server import http as http_module
+        from ayaka.entrypoints.server.openai import chat as chat_module
+        from ayaka.entrypoints.server.openai import responses as responses_module
         from golden import check_golden
         from tokenizer_fakes import ToolTokenizer
 
@@ -250,7 +250,7 @@ class TestReplay:
         assert field in caplog.text
 
     def test_codex_function_call_output_round_trip_parses_with_matching_call_id(self) -> None:
-        from ayaka.entrypoints.openai.responses import parse_responses_request
+        from ayaka.entrypoints.server.openai.responses import parse_responses_request
         from ayaka.entrypoints.wire.reader import JsonObject
 
         recording = _load(FIXTURES / "codex-0.171.0" / "002-openai-responses.json")
@@ -264,7 +264,7 @@ class TestReplay:
         assert tool_turns[0].tool_call_id == assistant_turns[0].tool_calls[0].id
 
     def test_opencode_tool_round_trips_parse_with_matching_call_ids(self) -> None:
-        from ayaka.entrypoints.openai.protocol import parse_chat_request
+        from ayaka.entrypoints.server.openai.protocol import parse_chat_request
         from ayaka.entrypoints.wire.reader import JsonObject
 
         recording = _load(FIXTURES / "opencode-1.19.6" / "004-openai-chat.json")
@@ -278,7 +278,7 @@ class TestReplay:
         assert calls[0].id != calls[1].id
 
     def test_claude_code_tool_result_round_trip_parses_with_matching_tool_name(self) -> None:
-        from ayaka.entrypoints.anthropic.protocol import parse_messages_request
+        from ayaka.entrypoints.server.anthropic.protocol import parse_messages_request
         from ayaka.entrypoints.wire.reader import JsonObject
 
         recording = _load(FIXTURES / "claude-code-2.1.330" / "002-anthropic.json")

@@ -662,7 +662,7 @@ _CHILD = textwrap.dedent(
         return real(self, step, drafts)
 
     ModelRunner.execute = slowed
-    from ayaka.entrypoints.cli import main
+    from ayaka.entrypoints.cli.command import main
     sys.exit(main(sys.argv[1:]))
     """
 )

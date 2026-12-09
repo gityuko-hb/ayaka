@@ -498,7 +498,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from _machine import machine
 
-    from ayaka.entrypoints.bench_prompts import PROMPT_SET_VERSION, material_ids
+    from ayaka.entrypoints.bench._prompts import PROMPT_SET_VERSION, material_ids
 
     engines = [
         Engine(
@@ -533,7 +533,7 @@ def main(argv: list[str] | None = None) -> int:
     plan = Plan(prompts, args.rounds, args.max_tokens, args.timeout, args.api_key)
     for engine in engines:
         engine.version = _version(engine.command)
-    from ayaka.entrypoints.bench_machine import power_source
+    from ayaka.entrypoints.bench._machine import power_source
 
     power_start = power_source()
     if power_start == "battery":

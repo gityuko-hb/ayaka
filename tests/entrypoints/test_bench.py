@@ -9,10 +9,9 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from ayaka.entrypoints import bench
-from ayaka.entrypoints.bench import SCHEMA, BenchOptions
-from ayaka.entrypoints.bench_machine import machine_slug, power_source
-from ayaka.entrypoints.bench_prompts import (
+from ayaka.entrypoints.bench import command as bench
+from ayaka.entrypoints.bench._machine import machine_slug, power_source
+from ayaka.entrypoints.bench._prompts import (
     EXTRA_GROUPS,
     GROUPS,
     build_image_prompt,
@@ -20,12 +19,13 @@ from ayaka.entrypoints.bench_prompts import (
     material_text,
     prompt_digest,
 )
-from ayaka.entrypoints.bench_results import (
+from ayaka.entrypoints.bench._results import (
     summary_line,
     summary_lines,
     validate_results,
     write_results,
 )
+from ayaka.entrypoints.bench.command import SCHEMA, BenchOptions
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -201,7 +201,7 @@ class TestResults:
 
 class TestMachine:
     def test_a_hub_cache_path_is_named_by_its_repo_id(self) -> None:
-        from ayaka.entrypoints.bench import model_label
+        from ayaka.entrypoints.bench.command import model_label
 
         path = "/home/someone/.cache/huggingface/hub/models--unsloth--Llama-3.2-1B/snapshots/5a8"
 
@@ -317,8 +317,8 @@ class TestRun:
         tmp_path: Path,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        from ayaka.entrypoints.bench import SanityItem
-        from ayaka.entrypoints.cli import main
+        from ayaka.entrypoints.bench.command import SanityItem
+        from ayaka.entrypoints.cli.command import main
 
         def failing(self: Any) -> list[SanityItem]:
             del self

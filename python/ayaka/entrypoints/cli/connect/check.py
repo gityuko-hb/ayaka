@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Final, cast
 
 from ayaka.__version__ import __version__
-from ayaka.entrypoints.connect.tools import (
+from ayaka.entrypoints.cli.connect.tools import (
     CONTEXT_MARGIN_TOKENS,
     Protocol,
     ServerInfo,

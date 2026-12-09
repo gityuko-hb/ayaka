@@ -130,7 +130,7 @@ def test_main_runs_with_control_reader_and_writes_schema(
         return mod.Phase([0.010, 0.010], readers_started=0.0, readers_ended=2.0)
 
     monkeypatch.setattr(mod, "phase", fake_phase)
-    monkeypatch.setattr("ayaka.entrypoints.bench_machine.power_source", lambda: {"source": "test"})
+    monkeypatch.setattr("ayaka.entrypoints.bench._machine.power_source", lambda: {"source": "test"})
     out = tmp_path / "slow.json"
     code = mod.main(
         [
