@@ -10,8 +10,10 @@
 
 :class:`EngineCore` is not thread safe and is driven from exactly one thread. :class:`AsyncLLM`
 owns that thread. Callers on the event loop never touch the engine: they send commands (add,
-abort, stop) through a queue, and the engine thread hands the outputs of each step back to the
-loop in one batch. A request is validated and tokenized on a worker thread
+abort, stop) through a queue. With ``output_thread=True``, outputs are made on a third thread
+(:meth:`EngineCore.start_output_thread`): the engine thread hands each step's events over and goes
+back to scheduling, and the output thread detokenizes them and hands the outputs to the loop in one
+batch per step. A request is validated and tokenized on a worker thread
 (:meth:`EngineCore.prepare`) before its add command is sent, so the engine thread only queues it
 and the time between two steps does not grow with the length of a prompt that arrives. Each
 request reads its outputs from its own :class:`RequestStream`.
@@ -275,6 +277,9 @@ class AsyncLLM:
         engine: A built engine; this object owns it from now on and shuts it down.
         max_pending: Undelivered outputs each stream keeps before merging (see
             :class:`RequestStream`).
+        output_thread: Make outputs on a thread of their own, so detokenizing does not delay the
+            next step; opt-in (``False`` by default) until L4/A100 before/after measurements
+            clear the default gate (#156).
     """
 
     def __init__(
@@ -283,8 +288,10 @@ class AsyncLLM:
         *,
         max_pending: int = DEFAULT_MAX_PENDING,
         registry: CollectorRegistry | None = None,
+        output_thread: bool = False,
     ) -> None:
         self._engine = engine
+        self._use_output_thread = output_thread
         self._info = engine.info
         self._max_pending = max_pending
         self.registry = registry if registry is not None else CollectorRegistry()
@@ -315,7 +322,10 @@ class AsyncLLM:
         self._idle.set()
         self._idle_lock = threading.Lock()
         self._streams: dict[RequestId, RequestStream] = {}
-        self._admitted: set[RequestId] = set()  # engine thread only: admitted, not yet finished
+        # Admitted, not yet finished: added by the engine thread, removed by the thread that
+        # makes the outputs (the engine thread, or the output thread).
+        self._admitted: set[RequestId] = set()
+        self._admitted_lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._accepting = True
@@ -384,6 +394,8 @@ class AsyncLLM:
         if self._thread is not None:
             raise RuntimeError("the engine thread was already started")
         self._loop = asyncio.get_running_loop()
+        if self._use_output_thread:
+            self._engine.start_output_thread(self._outputs_made)
         self._thread = threading.Thread(target=self._run, name="ayaka-engine", daemon=True)
         self._thread.start()
 
@@ -509,6 +521,14 @@ class AsyncLLM:
         self._commands.put(command)
         self._wake.set()
 
+    def _outputs_made(self, outputs: list[RequestOutput]) -> None:
+        """Send outputs to the loop (on the thread that made them)."""
+        with self._admitted_lock:
+            for output in outputs:
+                if output.finished:
+                    self._admitted.discard(output.request_id)
+        self._post(self._deliver, outputs)
+
     def _deliver(self, outputs: list[RequestOutput]) -> None:
         """Hand the outputs of a step to their streams (on the loop thread)."""
         for output in outputs:
@@ -552,17 +572,18 @@ class AsyncLLM:
                 if stopping and not engine.has_unfinished:
                     break
                 if engine.has_unfinished:
-                    if last_step_end is not None:
-                        self._step_gap.observe(max(0.0, time.monotonic() - last_step_end))
+                    began = time.monotonic()
                     outputs = engine.step()
                     now = time.monotonic()
                     self._progress_at = now
-                    last_step_end = now
+                    if engine.ran_step:
+                        if last_step_end is not None:
+                            self._step_gap.observe(max(0.0, began - last_step_end))
+                        last_step_end = now
+                    # A cycle that only waited for the output thread is not a step; it does not
+                    # end the run of steps either.
                     if outputs:
-                        for output in outputs:
-                            if output.finished:
-                                self._admitted.discard(output.request_id)
-                        self._post(self._deliver, outputs)
+                        self._outputs_made(outputs)
                     continue
                 last_step_end = None
                 with self._idle_lock:
@@ -606,12 +627,15 @@ class AsyncLLM:
                     except Exception as exc:
                         future.set_exception(exc)
                     else:
-                        self._admitted.add(request.request_id)
+                        with self._admitted_lock:
+                            self._admitted.add(request.request_id)
                         future.set_result(None)
                 case _Abort(request_id):
                     engine.abort(request_id)
                 case _AbortAll():
-                    for request_id in tuple(self._admitted):
+                    with self._admitted_lock:
+                        admitted = tuple(self._admitted)
+                    for request_id in admitted:
                         engine.abort(request_id)
                 case _Stop():
                     stop = True

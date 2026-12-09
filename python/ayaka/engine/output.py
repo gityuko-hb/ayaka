@@ -148,6 +148,11 @@ class OutputProcessor:
         self._clock = clock
         self._sequences: dict[RequestId, _Sequence] = {}
 
+    def redirect_abort(self, abort: Callable[[RequestId, FinishReason], bool]) -> None:
+        """Send the aborts this processor asks for to ``abort`` from now on (a worker thread
+        queues them for the engine thread, see :mod:`ayaka.engine.output_thread`)."""
+        self._abort = abort
+
     @property
     def num_active(self) -> int:
         """Sequences registered and not yet finished."""
