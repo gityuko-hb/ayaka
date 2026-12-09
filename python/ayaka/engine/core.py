@@ -39,14 +39,16 @@ call that found out and from every call after it, rather than keep running on st
 from __future__ import annotations
 
 import gc
+import threading
 import time
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from ayaka.core.errors import EngineDeadError, EngineError, InvalidRequestError
 from ayaka.core.params import SamplingParams
 from ayaka.core.request import TokenizedRequest
 from ayaka.core.types import FinishReason, RequestId
+from ayaka.engine.output_thread import OutputThread
 from ayaka.engine.seam import EngineInfo
 from ayaka.metrics.stats import IterationStats
 from ayaka.sampling.rng import resolve_seed
@@ -73,6 +75,9 @@ if TYPE_CHECKING:
     from ayaka.tokenizers.service import TokenizerService
 
 __all__ = ["EngineCore"]
+
+#: Seconds an idle cycle waits for the output thread before the loop looks at its commands again.
+_OUTPUT_WAIT_SECONDS: Final = 0.05
 
 
 class EngineCore:
@@ -132,11 +137,70 @@ class EngineCore:
         self._backends = backends
         self._cuda_graph = cuda_graph
         self._families: dict[RequestId, tuple[RequestId, ...]] = {}
+        self._families_lock = threading.Lock()
         self._recorder = recorder
+        self._record_lock = threading.Lock()
+        self._output_thread: OutputThread | None = None
+        self._on_outputs: Callable[[list[RequestOutput]], None] | None = None
         self._last_host_offloads = 0
         self._last_host_promotions = 0
         self._dead: EngineDeadError | None = None
         self._closed = False
+        self._ran_step = False
+
+    @property
+    def ran_step(self) -> bool:
+        """Whether the last :meth:`step` ran a step on the model (an idle cycle did not)."""
+        return self._ran_step
+
+    def start_output_thread(self, deliver: Callable[[list[RequestOutput]], None]) -> None:
+        """Process outputs on a worker thread from now on (detokenizing, stop strings).
+
+        :meth:`step` then returns no outputs: each batch goes to ``deliver``, called on the
+        worker. The tokens, the text and the usage of every request are the ones :meth:`step`
+        would have returned; a request cut by a stop string may run a step or two longer before
+        its abort reaches the scheduler. See :mod:`ayaka.engine.output_thread`.
+
+        Raises:
+            EngineError: If the thread was already started, or the engine is shut down.
+        """
+        self._require_running()
+        if self._output_thread is not None:
+            raise EngineError("the output thread was already started")
+        self._on_outputs = deliver
+        self._output_thread = OutputThread(self._output, self._settled_on_worker)
+
+    def _settled_on_worker(self, outputs: list[RequestOutput]) -> None:
+        self._settle(outputs)
+        deliver = self._on_outputs
+        if deliver is not None:
+            deliver(outputs)
+
+    def _settle(self, outputs: list[RequestOutput]) -> None:
+        """Forget finished families and record what was delivered."""
+        with self._families_lock:
+            if self._families:
+                for output in outputs:
+                    if output.finished:
+                        self._families.pop(output.request_id, None)
+        if self._recorder is not None:
+            with self._record_lock:
+                for output in outputs:
+                    self._recorder.observed(output)
+
+    def _register_output(
+        self, parent: RequestId, sequences: Sequence[TokenizedRequest], stream: bool
+    ) -> None:
+        if self._output_thread is not None:
+            self._output_thread.register(parent, sequences, stream=stream)
+        else:
+            self._output.register_family(parent, sequences, stream=stream)
+
+    def _discard_output(self, request_id: RequestId) -> None:
+        if self._output_thread is not None:
+            self._output_thread.discard(request_id)
+        else:
+            self._output.discard(request_id)
 
     @property
     def tokenizer(self) -> TokenizerService:
@@ -183,7 +247,12 @@ class EngineCore:
     @property
     def has_unfinished(self) -> bool:
         """Whether any request is waiting, running or has output still to be delivered."""
-        return self._scheduler.has_unfinished or self._output.num_active > 0
+        thread = self._output_thread
+        return (
+            self._scheduler.has_unfinished
+            or self._output.num_active > 0
+            or (thread is not None and thread.busy)
+        )
 
     # -- requests --------------------------------------------------------------------------
 
@@ -253,7 +322,8 @@ class EngineCore:
             ``False`` if the request is unknown or already finished.
         """
         self._require_running()
-        siblings = self._families.get(request_id)
+        with self._families_lock:
+            siblings = self._families.get(request_id)
         if siblings is None:
             return self._scheduler.abort(request_id, FinishReason.CANCELLED)
         found = [self._scheduler.abort(sibling, FinishReason.CANCELLED) for sibling in siblings]
@@ -263,13 +333,14 @@ class EngineCore:
         if request.sampling.n > 1:
             self._admit_family(request, stream)
             return
-        if request.request_id in self._families:
-            raise InvalidRequestError(f"request id {request.request_id!r} is already in use")
+        with self._families_lock:
+            if request.request_id in self._families:
+                raise InvalidRequestError(f"request id {request.request_id!r} is already in use")
         # The scheduler checks the id first: registering a duplicate would replace the output
         # state of the request that already has it.
         self._scheduler.add_request(request)
         try:
-            self._output.register(request, stream=stream)
+            self._register_output(request.request_id, (request,), stream)
             self.runner.penalties.admit(
                 request.request_id, request.prompt_token_ids, request.sampling
             )
@@ -284,9 +355,11 @@ class EngineCore:
         except BaseException:
             self.runner.release_speculative(request.request_id)
             self._scheduler.abort(request.request_id, FinishReason.CANCELLED)
+            self._discard_output(request.request_id)
             raise
         if self._recorder is not None:
-            self._recorder.admitted(request)
+            with self._record_lock:
+                self._recorder.admitted(request)
 
     def _admit_constraint(self, request: TokenizedRequest) -> None:
         """Start the request's output constraint from its compiled grammar, if it has one."""
@@ -297,7 +370,9 @@ class EngineCore:
     def _admit_family(self, request: TokenizedRequest, stream: bool) -> None:
         """Queue the ``n`` sequences of a request as siblings; all of them or none."""
         parent = request.request_id
-        if parent in self._families or self._scheduler.get(parent) is not None:
+        with self._families_lock:
+            in_families = parent in self._families
+        if in_families or self._scheduler.get(parent) is not None:
             raise InvalidRequestError(f"request id {parent!r} is already in use")
         sampling = replace(request.sampling, n=1, seed=resolve_seed(parent, request.sampling.seed))
         sibling_sampling = (
@@ -322,7 +397,7 @@ class EngineCore:
                 blocked_on = children[0].request_id if wait and added else None
                 self._scheduler.add_request(child, blocked_on=blocked_on)
                 added.append(child.request_id)
-            self._output.register_family(parent, children, stream=stream)
+            self._register_output(parent, children, stream)
             for child in children:
                 self.runner.penalties.admit(
                     child.request_id, child.prompt_token_ids, child.sampling
@@ -339,11 +414,13 @@ class EngineCore:
             for child_id in added:
                 self.runner.release_speculative(child_id)
                 self._scheduler.abort(child_id, FinishReason.CANCELLED)
-            self._output.discard(children[0].request_id)
+            self._discard_output(children[0].request_id)
             raise
-        self._families[parent] = tuple(added)
+        with self._families_lock:
+            self._families[parent] = tuple(added)
         if self._recorder is not None:
-            self._recorder.admitted(request)  # the family's outputs carry the parent's id
+            with self._record_lock:
+                self._recorder.admitted(request)  # the family's outputs carry the parent's id
 
     # -- the loop --------------------------------------------------------------------------
 
@@ -418,17 +495,31 @@ class EngineCore:
     def _cycle(self) -> list[RequestOutput]:
         scheduler = self._scheduler
         runner = self.runner
+        thread = self._output_thread
+        if thread is not None:
+            thread.raise_if_failed()
+            for request_id, reason in thread.take_aborts():
+                scheduler.abort(request_id, reason)
+        self._ran_step = False
         planned = self._clock()
         step = scheduler.schedule(runner.plan_lookahead())
         schedule_seconds = self._clock() - planned
         outputs = self._deliver()
         if step is None:
+            if thread is not None:
+                thread.raise_if_failed()
+                if thread.busy:
+                    # The worker still has outputs to make, or aborts to hand back: wait for it.
+                    thread.wait_idle(_OUTPUT_WAIT_SECONDS)
+                    thread.raise_if_failed()
+                    return outputs
             if not outputs and self.has_unfinished:
                 raise EngineError(
                     f"the scheduler has nothing to run but {self._output.num_active} "
                     "requests are unfinished"
                 )
             return outputs
+        self._ran_step = True
         started = self._clock()
         answer = runner.execute(step)
         seconds = self._clock() - started
@@ -509,14 +600,11 @@ class EngineCore:
                         penalties.commit(event.request_id, event.token_ids)
                         constraints.accept(event.request_id, event.token_ids)
                         runner.commit_speculative(event.request_id, event.token_ids)
-            outputs += self._output.process(events)
-        if self._families:
-            for output in outputs:
-                if output.finished:
-                    self._families.pop(output.request_id, None)
-        if self._recorder is not None:
-            for output in outputs:
-                self._recorder.observed(output)
+            if self._output_thread is not None:
+                self._output_thread.submit(events)
+            else:
+                outputs += self._output.process(events)
+        self._settle(outputs)
         return outputs
 
     # -- life cycle ------------------------------------------------------------------------
@@ -526,6 +614,8 @@ class EngineCore:
         if self._closed:
             return
         self._closed = True
+        if self._output_thread is not None:
+            self._output_thread.close(drain=self._dead is None)
         if self._runner is not None:
             self._runner.release_all_speculative()
         if self._recorder is not None:

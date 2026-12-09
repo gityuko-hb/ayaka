@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from ayaka.core.outputs import RequestOutput
     from ayaka.core.request import GenerateRequest
@@ -356,6 +356,8 @@ class _FakeCore:
         )
         self._active: list[_FakeRequest] = []
         self._step_sleep_s = step_sleep_s
+        self._ran_step = False
+        self._deliver: Callable[[list[RequestOutput]], None] | None = None
 
     @property
     def info(self) -> EngineInfo:
@@ -364,6 +366,13 @@ class _FakeCore:
     @property
     def has_unfinished(self) -> bool:
         return bool(self._active)
+
+    @property
+    def ran_step(self) -> bool:
+        return self._ran_step
+
+    def start_output_thread(self, deliver: Callable[[list[RequestOutput]], None]) -> None:
+        self._deliver = deliver
 
     def prepare(self, request: GenerateRequest) -> GenerateRequest:
         return request
@@ -386,6 +395,7 @@ class _FakeCore:
         from ayaka.core.outputs import CompletionOutput, RequestOutput, Usage
         from ayaka.core.types import FinishReason
 
+        self._ran_step = bool(self._active)
         if self._step_sleep_s > 0:
             time.sleep(self._step_sleep_s)
         outputs: list[RequestOutput] = []
@@ -411,10 +421,14 @@ class _FakeCore:
             if not done:
                 kept.append(req)
         self._active = kept
+        if self._deliver is not None and outputs:
+            self._deliver(outputs)
+            return []
         return outputs
 
     def shutdown(self) -> None:
         self._active.clear()
+        self._deliver = None
 
 
 # -- round orchestration & summary -------------------------------------------------------------

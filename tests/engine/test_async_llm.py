@@ -484,8 +484,10 @@ class TestStepGapMetric:
 
             def counted_step() -> list[RequestOutput]:
                 nonlocal steps
-                steps += 1
-                return real_step()
+                outputs = real_step()
+                # A cycle that only waited for the output thread runs no step.
+                steps += llm.engine.ran_step
+                return outputs
 
             llm.engine.step = counted_step  # type: ignore[method-assign]  # count engine steps
             first = await llm.add(_request("first", "x", 5))
