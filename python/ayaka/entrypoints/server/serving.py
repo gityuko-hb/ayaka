@@ -47,7 +47,7 @@ from ayaka.entrypoints.conversation import (
     UsageEvent,
 )
 from ayaka.entrypoints.parsers.formats import suggest_tool_call_parser
-from ayaka.entrypoints.parsers.output import ChoicesParser, OutputFormat
+from ayaka.entrypoints.parsers.output import ChoicesParser, OutputFormat, TokenParser
 from ayaka.entrypoints.parsers.output_grammar import (
     OutputGrammarContext,
     ToolStrictLevel,
@@ -380,13 +380,15 @@ class Serving(PromptPreparation):
         tool_schemas: ToolSchemas | None = None,
         prediction: str | None = None,
         priority: int = 0,
+        raw_tokens: bool = False,
     ) -> Generation:
         """Admit a tokenized request; ``sampling.n`` choices get one output parser each.
 
         ``tools_in_prompt`` without ``tools`` is ``tool_choice: none``: the prompt shows the tools
         but the model may not call them, so the answer ends where it opens a call (see
         :meth:`_stop_at_tool_call`). ``priority`` orders the engine's queue when it runs with the
-        ``priority`` scheduling policy.
+        ``priority`` scheduling policy. ``raw_tokens`` answers with the plain text and the token
+        ids of every sequence, without reasoning or tool-call parsing (the native ``/generate``).
 
         Raises:
             UnsupportedFeatureError, InvalidRequestError, OverloadedError: As the engine's
@@ -428,7 +430,12 @@ class Serving(PromptPreparation):
             if self.status is not Readiness.READY or llm.health().state is not EngineState.RUNNING:
                 raise NotReadyError(f"the server is {self.status.value}; retry later") from exc
             raise
-        if rendered is not None:
+        if raw_tokens:
+            plain = OutputFormat()
+            parsers = [
+                TokenParser(plain.parser(call_id_prefix="", tools=False)) for _ in range(sampling.n)
+            ]
+        elif rendered is not None:
             resolved_schemas = (
                 tool_schemas
                 if tool_schemas is not None

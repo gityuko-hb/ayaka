@@ -16,6 +16,9 @@ Routes::
     POST /v1/responses          OpenAI Responses
     POST /v1/messages           Anthropic Messages
     POST /v1/messages/count_tokens   the prompt length of a Messages request
+    POST /tokenize              a prompt or a chat conversation to token ids (vLLM's shape)
+    POST /detokenize            token ids to text (vLLM's shape)
+    POST /generate              Ayaka's native API: token ids (or text) in, text and token ids out
 
 The middleware maps every exception through
 :func:`~ayaka.entrypoints.server.failures.failure_for` and renders it in the shape of the route's
@@ -87,6 +90,9 @@ _ROUTE_LABELS: Final = (
     "/v1/messages",
     "/v1/messages/count_tokens",
     "/v1/responses",
+    "/tokenize",
+    "/detokenize",
+    "/generate",
 )
 
 type Handler = Callable[[web.Request], Awaitable[web.StreamResponse]]
@@ -239,8 +245,10 @@ def create_app(serving: Serving) -> web.Application:
         serving: The shared state; attach an engine to it to start answering.
     """
     from ayaka.entrypoints.server.anthropic import messages as anthropic_messages
+    from ayaka.entrypoints.server.generate import create_generate
     from ayaka.entrypoints.server.openai import chat as openai_chat
     from ayaka.entrypoints.server.openai import responses as openai_responses
+    from ayaka.entrypoints.server.tokenize import create_detokenize, create_tokenize
 
     app = web.Application(middlewares=[_middleware], client_max_size=serving.config.max_body_bytes)
     app[SERVING] = serving
@@ -252,4 +260,7 @@ def create_app(serving: Serving) -> web.Application:
     app.router.add_post("/v1/responses", openai_responses.create_response)
     app.router.add_post("/v1/messages", anthropic_messages.create_message)
     app.router.add_post("/v1/messages/count_tokens", anthropic_messages.count_tokens)
+    app.router.add_post("/tokenize", create_tokenize)
+    app.router.add_post("/detokenize", create_detokenize)
+    app.router.add_post("/generate", create_generate)
     return app
