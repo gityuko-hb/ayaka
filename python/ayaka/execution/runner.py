@@ -16,13 +16,14 @@ that follows its input, with the random number of its own position, so the token
 not depend on the window it sits in. A draft is accepted while it equals the token the row before
 it drew; the request then emits the tokens up to and including the first draw that no draft
 matched. This is exactly what plain decoding would have emitted, so a verified step may only be
-faster, never different. No draft proposer exists yet, so the scheduler is never asked for
-look-ahead rows and :meth:`ModelRunner.plan_lookahead` returns none; the shape of the contract is
-what the tests keep.
+faster, never different. The draft rows come from the speculative proposer the engine was built
+with (n-gram lookup, MTP or DFlash, all off by default): :meth:`ModelRunner.plan_lookahead` asks
+it and its cost-aware controller how many rows each request gets, and with no proposer it plans
+none.
 
-With :meth:`ModelRunner.capture_graphs`, plain decode steps that fit a captured bucket replay a
-CUDA graph (:class:`~ayaka.execution.graph.GraphRunner`) instead of running eagerly; every other
-step runs as before. Both paths draw the same tokens.
+With :meth:`ModelRunner.capture_graphs`, decode and verify steps that fit a captured bucket replay
+a CUDA graph (:class:`~ayaka.execution.graph.GraphRunner`) instead of running eagerly; prefill
+steps always run eagerly. Both paths draw the same tokens.
 
 A request that asks for allowed ids, a logit bias, ``min_tokens``, a penalty or logprobs gets them
 from :mod:`ayaka.sampling.logits` in its step; such a step runs eagerly, never in a graph. The

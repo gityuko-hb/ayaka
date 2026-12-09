@@ -49,10 +49,7 @@ from ayaka.engine._plan_helpers import (
 from ayaka.engine.core import EngineCore
 from ayaka.engine.input import InputProcessor
 from ayaka.engine.output import OutputProcessor
-from ayaka.engine.profile import (
-    ProfileKey,
-    load_profile,
-)
+from ayaka.engine.profile import ProfileKey, load_profile
 from ayaka.engine.startup import startup_run
 from ayaka.kvcache.manager import KVCacheManager
 from ayaka.kvcache.prefix.hash_cache import HashPrefixCache
@@ -74,6 +71,7 @@ if TYPE_CHECKING:
     from ayaka.configs.model import ModelConfig
     from ayaka.device.capabilities import DeviceCapabilities
     from ayaka.device.info import DeviceInfo
+    from ayaka.engine.profile import StartupProfile
     from ayaka.engine.recorder import SessionRecorder
     from ayaka.kvcache.storage.pool import KVPool, LatentKVPool, RecurrentStatePool
     from ayaka.memory.budget import BudgetPlan
@@ -194,9 +192,21 @@ def plan_engine(config: EngineConfig) -> EnginePlan:
     return plan
 
 
-def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int]:
-    """The plan, the ops backend it was made for, and the bytes torch held before it."""
-    from ayaka.model_loader.loader import describe_model, read_model_config, stored_weights
+@dataclass(frozen=True, slots=True)
+class _Device:
+    """The device as the plan found it, before the model was described."""
+
+    info: DeviceInfo
+    baseline: int
+    baseline_reserved: int
+    capabilities: DeviceCapabilities
+    ops: OpsBackend
+    initial_runtime_bytes: int
+
+
+def _open_device(config: EngineConfig) -> _Device:
+    """Read the free memory, check the device can run the config, and load the ops backend."""
+    from ayaka.model_loader.loader import read_model_config
     from ayaka.ops.backend import load_backend
 
     device = config.device
@@ -229,48 +239,36 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int]:
             cuda_free,
             initial_runtime_bytes,
         )
-    directory, model = describe_model(config.source, device, ops=ops)
-    model_config = model.config
-    quant = model.quant_format
-    kv_codec, kv_scale = resolve_kv_codec(config)
+    return _Device(info, baseline, baseline_reserved, capabilities, ops, initial_runtime_bytes)
 
-    groups = model.kv_specs(
-        block_size=config.cache.block_size,
-        layout=ops.kvcache.layout(),
-        codec=kv_codec,
-        kv_scale=kv_scale,
-    )
-    if not groups:
-        raise ModelLoadError(
-            f"{model_config.architecture} declared zero KV cache groups",
-            context={"groups": 0},
-        )
+
+def _draft_groups(
+    config: EngineConfig, model_config: ModelConfig, groups: tuple[KVGroup | LatentKVGroup, ...]
+) -> tuple[tuple[KVGroup | LatentKVGroup, ...], tuple[DraftCost, ...]]:
+    """The KV groups with the drafter's layers, and what the drafter costs the memory plan.
+
+    MTP keeps its KV as one more layer of the model's single KV group; a DFlash drafter has its
+    own weights and cache. With no drafter, the groups are unchanged and the costs empty.
+    """
+    spec = config.speculative
+    dtype = config.device.dtype
     group = groups[0]
-    plain_groups = groups
-    state_group = model.state_spec()
-    draft_costs: tuple[DraftCost, ...] = ()
     if (
-        config.speculative.enabled
-        and config.speculative.method == "mtp"
+        spec.enabled
+        and spec.method == "mtp"
         and model_config.num_nextn_predict_layers >= 1
         and len(groups) == 1
         and isinstance(group, KVGroup)
     ):
         from ayaka.models.mimo import describe_mimo_mtp_bytes
 
-        # The prediction layer keeps its KV as one more layer of the model's single KV group.
-        mtp_bytes = describe_mimo_mtp_bytes(model_config, dtype=device.dtype)
-        draft_costs = (DraftCost(name="mtp", fixed_bytes=mtp_bytes, bytes_per_kv_token=0),)
-        group = KVGroup(
+        mtp_bytes = describe_mimo_mtp_bytes(model_config, dtype=dtype)
+        widened = KVGroup(
             layer_ids=(*group.layer_ids, model_config.num_layers),
             spec=replace(group.spec, num_layers=group.spec.num_layers + 1),
         )
-        groups = (group,)
-    elif (
-        config.speculative.enabled
-        and config.speculative.method == "dflash"
-        and config.speculative.draft_model
-    ):
+        return (widened,), (DraftCost(name="mtp", fixed_bytes=mtp_bytes, bytes_per_kv_token=0),)
+    if spec.enabled and spec.method == "dflash" and spec.draft_model:
         from ayaka.configs.model_source import ModelSourceConfig
         from ayaka.model_loader.source import resolve_source
         from ayaka.models.dflash import (
@@ -281,20 +279,29 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int]:
 
         draft_dir = resolve_source(
             ModelSourceConfig(
-                config.speculative.draft_model,
-                revision=config.source.revision,
-                offline=config.source.offline,
+                spec.draft_model, revision=config.source.revision, offline=config.source.offline
             )
         )
         dflash_cfg = DFlashConfig.from_directory(draft_dir)
-        kv_per_tok = describe_dflash_kv_bytes_per_token(dflash_cfg, dtype=device.dtype)
-        fixed = describe_dflash_bytes(dflash_cfg, dtype=device.dtype)
-        if config.speculative.draft_context_cap > 0:
+        kv_per_tok = describe_dflash_kv_bytes_per_token(dflash_cfg, dtype=dtype)
+        fixed = describe_dflash_bytes(dflash_cfg, dtype=dtype)
+        if spec.draft_context_cap > 0:
             est_running = max(config.scheduler.max_running or 1, 1)
-            fixed += config.speculative.draft_context_cap * kv_per_tok * est_running
+            fixed += spec.draft_context_cap * kv_per_tok * est_running
             kv_per_tok = 0
-        draft_costs = (DraftCost(name="dflash", fixed_bytes=fixed, bytes_per_kv_token=kv_per_tok),)
-    block_size = group.spec.block_size
+        return groups, (DraftCost(name="dflash", fixed_bytes=fixed, bytes_per_kv_token=kv_per_tok),)
+    return groups, ()
+
+
+def _serving_context(
+    config: EngineConfig, model_config: ModelConfig, groups: tuple[KVGroup | LatentKVGroup, ...]
+) -> tuple[int, int]:
+    """``(context, reserve_tokens)``: the longest sequence served and the KV one must hold.
+
+    Raises:
+        ConfigError: If the reserve exceeds the context.
+    """
+    group = groups[0]
     context = model_config.context_length
     if (
         len(groups) == 1
@@ -317,23 +324,73 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int]:
             "RESERVE_EXCEEDS_CONTEXT",
             f"kv_reserve_tokens={reserve_tokens} exceeds the model context of {context} tokens",
         )
-    base_fp = (
-        model_config.fingerprint if quant is None else f"{model_config.fingerprint}+{quant.name}"
-    )
-    model_fp = base_fp if kv_codec == RAW_CODEC else f"{base_fp}+kv:{kv_codec}"
+    return context, reserve_tokens
+
+
+def _fingerprints(
+    config: EngineConfig,
+    model_config: ModelConfig,
+    *,
+    quant: str | None,
+    kv_codec: str,
+    drafts: Sequence[DraftCost],
+) -> tuple[str, str]:
+    """``(engine, plain)``: the model fingerprints of the start-up profile, with and without the
+    drafters and verify windows."""
+    base = model_config.fingerprint if quant is None else f"{model_config.fingerprint}+{quant}"
+    plain = base if kv_codec == RAW_CODEC else f"{base}+kv:{kv_codec}"
     if model_config.has_vision:
-        model_fp = f"{model_fp}+vision:{device.vision_load}"
-    plain_fp = model_fp
-    if draft_costs:
-        model_fp += "+" + "+".join(cost.name for cost in draft_costs)
+        plain = f"{plain}+vision:{config.device.vision_load}"
+    engine = plain
+    if drafts:
+        engine += "+" + "+".join(cost.name for cost in drafts)
     if config.speculative.enabled:
         # Verify windows change the graphs and the widest sampling step a start-up measures,
         # weights or none: lookup must not share plain decoding's profile, nor k=4 share k=8's.
-        model_fp += f"+spec:{config.speculative.method}:k{config.speculative.max_draft_tokens}"
+        engine += f"+spec:{config.speculative.method}:k{config.speculative.max_draft_tokens}"
+    return engine, plain
+
+
+def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int]:
+    """The plan, the ops backend it was made for, and the bytes torch held before it."""
+    from ayaka.model_loader.loader import describe_model, stored_weights
+
+    device = config.device
+    found = _open_device(config)
+    info, baseline, ops = found.info, found.baseline, found.ops
+    initial_runtime_bytes = found.initial_runtime_bytes
+    directory, model = describe_model(config.source, device, ops=ops)
+    model_config = model.config
+    quant = model.quant_format
+    kv_codec, kv_scale = resolve_kv_codec(config)
+
+    plain_groups = model.kv_specs(
+        block_size=config.cache.block_size,
+        layout=ops.kvcache.layout(),
+        codec=kv_codec,
+        kv_scale=kv_scale,
+    )
+    if not plain_groups:
+        raise ModelLoadError(
+            f"{model_config.architecture} declared zero KV cache groups",
+            context={"groups": 0},
+        )
+    groups, draft_costs = _draft_groups(config, model_config, plain_groups)
+    group = groups[0]
+    state_group = model.state_spec()
+    block_size = group.spec.block_size
+    context, reserve_tokens = _serving_context(config, model_config, groups)
+    model_fp, plain_fp = _fingerprints(
+        config,
+        model_config,
+        quant=None if quant is None else quant.name,
+        kv_codec=kv_codec,
+        drafts=draft_costs,
+    )
 
     def profile_key(fingerprint: str) -> ProfileKey:
         return ProfileKey.build(
-            device=f"{info.name} {capabilities.arch}",
+            device=f"{info.name} {found.capabilities.arch}",
             model=fingerprint,
             dtype=device.dtype.label,
             providers=ops.providers.items(),
@@ -363,18 +420,26 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int]:
     vision_weights = model.vision_weight_bytes()
     base_weights = weights_bytes(model) if stored is None else stored[0]
     weights = base_weights + (vision_weights if device.vision_load == "eager" else 0)
-    try:
-        budget = compute_budget(
+
+    def budget_for(
+        planned: tuple[KVGroup | LatentKVGroup, ...],
+        profile: StartupProfile | None,
+        drafts: tuple[DraftCost, ...],
+    ) -> BudgetPlan:
+        return compute_budget(
             config,
-            groups,
+            planned,
             state_group,
             weights,
             baseline,
             reserve_tokens,
-            previous,
+            profile,
             initial_runtime_bytes=initial_runtime_bytes,
-            drafts=draft_costs,
+            drafts=drafts,
         )
+
+    try:
+        budget = budget_for(groups, previous, draft_costs)
     except CapacityError as exc:
         # The facts a reader needs to choose a fix: what one token of KV and the weights cost.
         bytes_per_token = sum(g.spec.bytes_per_token() for g in groups)
@@ -392,17 +457,7 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int]:
     if any(name == "mtp" for name, _ in budget.skipped) and groups is not plain_groups:
         groups = plain_groups
         group = groups[0]
-        budget = compute_budget(
-            config,
-            groups,
-            state_group,
-            weights,
-            baseline,
-            reserve_tokens,
-            previous,
-            initial_runtime_bytes=initial_runtime_bytes,
-            drafts=(),
-        )
+        budget = budget_for(groups, previous, ())
     # What the drafter displaces is measured against plain decoding: the plain engine's own
     # start-up profile, whose graphs and sampling peak have no verify windows, when one was saved.
     # Without it only the drafter's weights and cache can be priced, and the plan says so.
@@ -413,16 +468,8 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int]:
             load_profile(profile_key(plain_fp)) if device.device_type == "cuda" else None
         )
         try:
-            plain_budget = compute_budget(
-                config,
-                plain_groups,
-                state_group,
-                weights,
-                baseline,
-                reserve_tokens,
-                plain_previous if plain_previous is not None else previous,
-                initial_runtime_bytes=initial_runtime_bytes,
-                drafts=(),
+            plain_budget = budget_for(
+                plain_groups, plain_previous if plain_previous is not None else previous, ()
             )
             displaced_blocks = max(plain_budget.kv_blocks[0] - budget.kv_blocks[0], 0)
             displaced_basis = "plain profile" if plain_previous is not None else "draft only"
@@ -444,7 +491,7 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int]:
         directory=directory,
         device=info,
         baseline_bytes=baseline,
-        capabilities=capabilities,
+        capabilities=found.capabilities,
         providers={str(family): name for family, name in ops.providers.items()},
         model_config=model_config,
         group=group,
@@ -470,7 +517,79 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int]:
         displaced_kv_blocks=displaced_blocks,
         displaced_kv_basis=displaced_basis,
     )
-    return plan, ops, baseline_reserved
+    return plan, ops, found.baseline_reserved
+
+
+@dataclass(frozen=True, slots=True)
+class _KVStorage:
+    """The KV cache of an engine: its bookkeeping, its tensors and the recurrent state."""
+
+    kv: KVCacheManager
+    pools: list[KVPool | LatentKVPool]
+    state_pool: RecurrentStatePool | None
+    state_checkpoints: StateCheckpointStore | None
+
+
+def _kv_storage(config: EngineConfig, plan: EnginePlan, *, mtp_active: bool) -> _KVStorage:
+    """Allocate the KV cache the plan sized: the prefix cache, the block bookkeeping, the pools
+    of every group, the recurrent state of a hybrid model and the host tier.
+
+    Raises:
+        UnsupportedFeatureError: If the host tier is asked for a latent (MLA) KV cache.
+    """
+    from ayaka.core.errors import UnsupportedFeatureError
+    from ayaka.engine.memory_setup import configure_host_kv
+    from ayaka.kvcache.storage.pool import KVPool, LatentKVPool, RecurrentStatePool
+
+    device = config.device
+    group, groups, state_group = plan.group, plan.groups, plan.state_group
+    running, blocks = plan.max_running, plan.kv_blocks
+    prefix = None
+    if config.cache.prefix_cache:
+        prefix = HashPrefixCache(
+            ChainRoot(
+                model_id=f"{config.source.fingerprint}/{plan.model_config.fingerprint}",
+                dtype=group.spec.dtype.label,
+                codec=group.spec.codec,
+                block_size=plan.block_size,
+                lookahead=1 if mtp_active else 0,
+            )
+        )
+    state_slots: StateSlotPool | None = None
+    state_checkpoints: StateCheckpointStore | None = None
+    state_pool: RecurrentStatePool | None = None
+    if state_group is not None:
+        state_slots = StateSlotPool(running + 1)
+        state_pool = RecurrentStatePool(state_group, running + 1, device=device.device)
+        if prefix is not None:
+            state_checkpoints = StateCheckpointStore(
+                config.cache.state_checkpoint_max_bytes,
+                stride_blocks=config.cache.state_checkpoint_stride,
+            )
+    kv = KVCacheManager(
+        groups,
+        [blocks] * len(groups),
+        max_requests=running,
+        max_blocks_per_request=plan.max_blocks_per_request,
+        prefix=prefix,
+        state_slots=state_slots,
+        state_checkpoints=state_checkpoints,
+    )
+    pools: list[KVPool | LatentKVPool] = [
+        LatentKVPool(grp, blocks, device=device.device)
+        if isinstance(grp, LatentKVGroup)
+        else KVPool(grp, blocks, device=device.device)
+        for grp in groups
+    ]
+    kv_pools = [pool for pool in pools if isinstance(pool, KVPool)]
+    if len(kv_pools) == len(pools):
+        configure_host_kv(kv, kv_pools, config)
+    elif config.host_memory.enabled:
+        raise UnsupportedFeatureError(
+            "host KV tiering is not supported for MLA latent KV caches yet",
+            context={"features": ("host_kv",)},
+        )
+    return _KVStorage(kv, pools, state_pool, state_checkpoints)
 
 
 def build_engine(
@@ -509,11 +628,8 @@ def build_engine(
         CapacityError: If the weights and a context of KV do not fit the memory the config allows;
             raised by the plan, before a weight is read.
     """
-    from ayaka.core.errors import UnsupportedFeatureError
-    from ayaka.engine.memory_setup import configure_host_kv
     from ayaka.engine.speculation import build_speculation
     from ayaka.execution.runner import ModelRunner
-    from ayaka.kvcache.storage.pool import KVPool, LatentKVPool, RecurrentStatePool
     from ayaka.model_loader.loader import load_model
 
     device = config.device
@@ -523,12 +639,10 @@ def build_engine(
     group = engine_plan.group
     groups = engine_plan.groups
     state_group = engine_plan.state_group
-    block_size = engine_plan.block_size
     context = model_config.context_length
     plan = engine_plan.budget
     key = engine_plan.profile_key
     baseline = engine_plan.baseline_bytes
-    max_blocks = engine_plan.max_blocks_per_request
     running = engine_plan.max_running
     blocks = engine_plan.kv_blocks
     logger.info(
@@ -548,53 +662,9 @@ def build_engine(
         and model_config.num_nextn_predict_layers >= 1
         and "mtp" in plan.loaded_drafts
     )
-    prefix = None
-    if config.cache.prefix_cache:
-        prefix = HashPrefixCache(
-            ChainRoot(
-                model_id=f"{config.source.fingerprint}/{model_config.fingerprint}",
-                dtype=group.spec.dtype.label,
-                codec=group.spec.codec,
-                block_size=block_size,
-                lookahead=1 if mtp_active else 0,
-            )
-        )
-    state_slots: StateSlotPool | None = None
-    state_checkpoints: StateCheckpointStore | None = None
-    state_pool: RecurrentStatePool | None = None
-    if state_group is not None:
-        state_slots = StateSlotPool(running + 1)
-        state_pool = RecurrentStatePool(state_group, running + 1, device=device.device)
-        if prefix is not None:
-            state_checkpoints = StateCheckpointStore(
-                config.cache.state_checkpoint_max_bytes,
-                stride_blocks=config.cache.state_checkpoint_stride,
-            )
-
-    block_counts = [blocks] * len(groups)
-    kv = KVCacheManager(
-        groups,
-        block_counts,
-        max_requests=running,
-        max_blocks_per_request=max_blocks,
-        prefix=prefix,
-        state_slots=state_slots,
-        state_checkpoints=state_checkpoints,
-    )
-    pools: list[KVPool | LatentKVPool] = [
-        LatentKVPool(grp, blocks, device=device.device)
-        if isinstance(grp, LatentKVGroup)
-        else KVPool(grp, blocks, device=device.device)
-        for grp in groups
-    ]
-    kv_pools = [pool for pool in pools if isinstance(pool, KVPool)]
-    if len(kv_pools) == len(pools):
-        configure_host_kv(kv, kv_pools, config)
-    elif config.host_memory.enabled:
-        raise UnsupportedFeatureError(
-            "host KV tiering is not supported for MLA latent KV caches yet",
-            context={"features": ("host_kv",)},
-        )
+    storage = _kv_storage(config, engine_plan, mtp_active=mtp_active)
+    kv, pools, state_pool = storage.kv, storage.pools, storage.state_pool
+    state_checkpoints = storage.state_checkpoints
 
     service = tokenizer_service(config, model_config.vocab_size, context, tokenizer)
     speculation = build_speculation(
