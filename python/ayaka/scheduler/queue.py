@@ -41,7 +41,13 @@ def by_priority(request: Request, /) -> tuple[int, ...]:
     return (-request.priority,)
 
 
-_POLICIES: dict[str, SchedulingPolicy] = {"fcfs": fcfs, "priority": by_priority}
+# ``cache_aware`` keeps the queue in arrival order; the scheduler picks near its head by the
+# prefix cache, which changes while requests wait, so it cannot be a sort key.
+_POLICIES: dict[str, SchedulingPolicy] = {
+    "fcfs": fcfs,
+    "priority": by_priority,
+    "cache_aware": fcfs,
+}
 
 
 def resolve_policy(name: SchedulingPolicyName) -> SchedulingPolicy:
@@ -99,6 +105,23 @@ class RequestQueue:
         if not self._heap:
             return None
         return self._live[self._heap[0][2]][2]
+
+    def first(self, count: int) -> list[Request]:
+        """Up to ``count`` waiting requests, in the order they would be served."""
+        if count < 1:
+            return []
+        self._drop_stale()
+        wanted = count
+        while True:
+            entries = heapq.nsmallest(wanted, self._heap)
+            live = [
+                self._live[request_id][2]
+                for _key, seq, request_id in entries
+                if (entry := self._live.get(request_id)) is not None and entry[1] == seq
+            ]
+            if len(live) >= count or len(entries) == len(self._heap):
+                return live[:count]
+            wanted *= 2
 
     def pop(self) -> Request:
         """Remove and return the request that is served next.

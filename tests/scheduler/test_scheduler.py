@@ -966,3 +966,64 @@ def test_a_lagging_runner_still_produces_the_expected_tokens() -> None:
 
     for request in requests:
         assert r.loop.tokens(request.request_id) == expected_tokens(request)[0]
+
+
+class TestMixedBatches:
+    """``mixed_batches``: decoding requests ride along in prefill steps."""
+
+    @staticmethod
+    def _loop(*, mixed: bool, budget: int = 16) -> StepLoop:
+        kv = make_kv(65)
+        config = SchedulerConfig(max_tokens_per_step=budget, mixed_batches=mixed)
+        return StepLoop(Scheduler(config, kv), FakeRunner(kv), kv)
+
+    def test_a_prefill_step_carries_one_row_of_each_decoding_request(self) -> None:
+        loop = self._loop(mixed=True)
+        loop.scheduler.add_request(make_request("a", 5, max_tokens=20))
+        loop.step()  # "a" prefills and emits its first token
+        loop.scheduler.add_request(make_request("bb", 30, max_tokens=4))
+
+        step = loop.step()
+
+        assert step is not None
+        assert step.mode is ForwardMode.PREFILL
+        assert step.request_ids == (rid("a"), rid("bb"))
+        # 15 tokens of budget are left after a's row; the chunk ends on a block boundary
+        assert step.rows_per_request == (1, 12)
+
+    def test_the_tokens_are_the_ones_alternating_steps_give(self) -> None:
+        def run(mixed: bool) -> dict[str, list[int]]:
+            loop = self._loop(mixed=mixed)
+            loop.scheduler.add_request(make_request("a", 5, max_tokens=12))
+            loop.step()
+            loop.scheduler.add_request(make_request("bb", 40, max_tokens=6))
+            loop.scheduler.add_request(make_request("ccc", 23, max_tokens=6))
+            loop.run()
+            tokens: dict[str, list[int]] = {}
+            for event in loop.events:
+                tokens.setdefault(str(event.request_id), []).extend(event.token_ids)
+            return tokens
+
+        assert run(mixed=True) == run(mixed=False)
+
+    def test_mixing_takes_fewer_steps(self) -> None:
+        def steps(mixed: bool) -> int:
+            loop = self._loop(mixed=mixed)
+            loop.scheduler.add_request(make_request("a", 5, max_tokens=12))
+            loop.step()
+            loop.scheduler.add_request(make_request("bb", 60, max_tokens=2))
+            return 1 + loop.run()
+
+        assert steps(mixed=True) < steps(mixed=False)
+
+    def test_draft_rows_turn_mixing_off(self) -> None:
+        loop = self._loop(mixed=True)
+        loop.scheduler.add_request(make_request("a", 5, max_tokens=20))
+        loop.step()
+        loop.scheduler.add_request(make_request("bb", 30, max_tokens=4))
+        loop.lookahead = {rid("a"): 2}
+
+        step = loop.step()
+
+        assert step is not None
+        assert rid("a") not in step.request_ids or rid("bb") not in step.request_ids

@@ -135,3 +135,18 @@ def test_random_operations_match_a_sorted_reference(seed: int, policy: object) -
         reference.sort(key=lambda entry: entry[:2])
         assert [r.request_id for r in queue] == [e[2].request_id for e in reference]
         assert len(queue) == len(reference)
+
+
+def test_first_lists_the_head_in_service_order_and_skips_removed_requests() -> None:
+    queue = RequestQueue(by_priority)
+    for name, priority in (("a", 0), ("b", 2), ("c", 1)):
+        queue.push(_request(name, priority))
+    queue.remove(rid("c"))
+
+    assert [str(r.request_id) for r in queue.first(5)] == ["b", "a"]
+    assert [str(r.request_id) for r in queue.first(1)] == ["b"]
+    assert queue.first(0) == []
+
+
+def test_cache_aware_keeps_the_queue_in_arrival_order() -> None:
+    assert resolve_policy("cache_aware") is fcfs

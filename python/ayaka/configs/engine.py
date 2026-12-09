@@ -30,6 +30,7 @@ from ayaka.configs.scheduler import SchedulerConfig
 from ayaka.configs.speculative import SpeculativeConfig
 from ayaka.configs.tokenizer import TokenizerConfig, tokenizer_config_from_source
 from ayaka.core.errors import ConfigError
+from ayaka.utils.validation import require_int
 
 __all__ = ["EngineConfig"]
 
@@ -47,6 +48,9 @@ class EngineConfig(ConfigMixin):
         cache: KV cache sizing.
         scheduler: Scheduling limits.
         speculative: Speculative decoding settings.
+        max_model_len: The longest sequence (prompt and output) the engine serves, below the
+            model's own context; ``None`` serves the model's whole context. A shorter context
+            plans less KV per request, so more requests run at once.
 
     Raises:
         TypeError: If a field is not an instance of its record type.
@@ -67,8 +71,11 @@ class EngineConfig(ConfigMixin):
     host_memory: HostMemoryConfig = field(default_factory=HostMemoryConfig)
     structured_backend: Literal["llguidance", "xgrammar"] = "llguidance"
     speculative: SpeculativeConfig = field(default_factory=SpeculativeConfig)
+    max_model_len: int | None = None
 
     def __post_init__(self) -> None:
+        if self.max_model_len is not None:
+            require_int(self.max_model_len, "engine.max_model_len", minimum=1)
         if self.structured_backend not in ("llguidance", "xgrammar"):  # pyright: ignore[reportUnnecessaryComparison]
             raise ConfigError(
                 "engine.structured_backend",
@@ -85,6 +92,13 @@ class EngineConfig(ConfigMixin):
         ):
             if not isinstance(cast("object", getattr(self, name)), kind):
                 raise TypeError(f"engine.{name} must be a {kind.__name__}")
+        if self.scheduler.mixed_batches and self.speculative.enabled:
+            raise ConfigError(
+                "scheduler.mixed_batches",
+                "MIXED_BATCHES_WITH_SPECULATION",
+                "mixed prefill and decode steps do not combine with speculative decoding yet; "
+                "turn one of them off",
+            )
         tokenizer = cast("object", self.tokenizer)
         if tokenizer is not None and not isinstance(tokenizer, TokenizerConfig):
             raise TypeError("engine.tokenizer must be a TokenizerConfig or None")

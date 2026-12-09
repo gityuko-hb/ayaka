@@ -9,10 +9,11 @@ it never touches a tensor and never calls a runner. The engine loop is one threa
     scheduler.update(output)
     events = scheduler.take_events()
 
-A step is a prefill of one chunk per request or a decode of every ready request, never a
-mix. KV pressure watermarks pause new waiting admissions before exhaustion; when no running
-request can advance, a victim is preempted by releasing its blocks and recomputing its prefix
-once capacity frees up, or a single stalled request ends with ``LENGTH`` and a memory note.
+A step is a prefill of one chunk per request or a decode of every ready request; with
+``mixed_batches`` a prefill step also carries one row of every decoding request. KV pressure
+watermarks pause new waiting admissions before exhaustion; when no running request can advance,
+a victim is preempted by releasing its blocks and recomputing its prefix once capacity frees up,
+or a single stalled request ends with ``LENGTH`` and a memory note.
 Step-level out-of-memory failures preempt a victim or halve prefill chunks without crashing.
 
 With a prefix cache, a request is matched when it leaves the queue, not when it arrives, so the
@@ -20,7 +21,9 @@ blocks it attaches cannot be evicted in between: its prefill starts after the ma
 every commit the request's newly full blocks are registered so later requests can attach them.
 The sequences of a request with ``n > 1`` arrive as sibling requests; a sibling may wait in the
 queue until the first one has prefilled the shared prompt (``blocked_on``), the one exception to
-strict queue order, so it attaches the prompt instead of computing it again.
+strict queue order, so it attaches the prompt instead of computing it again. The ``cache_aware``
+policy is the other: of the first waiting requests it admits the one whose prompt prefix is most
+in the prefix cache, so requests that share a prefix run while its blocks are still cached.
 
 Every :meth:`Scheduler.update` leaves a :class:`~ayaka.scheduler.stats.SchedulerStats` for
 :meth:`Scheduler.take_stats`.
@@ -32,7 +35,7 @@ sets the reason, frees the KV, releases the batch row and queues the last event.
 from __future__ import annotations
 
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from ayaka.core.errors import (
     CapacityError,
@@ -70,7 +73,15 @@ if TYPE_CHECKING:
     from ayaka.kvcache.manager import KVCacheManager
     from ayaka.scheduler.step import StepInput, StepOutput
 
-__all__ = ["Scheduler"]
+__all__ = ["CACHE_AWARE_MAX_PASSES", "CACHE_AWARE_WINDOW", "Scheduler"]
+
+#: Under the ``cache_aware`` policy, how many waiting requests at the head of the queue are
+#: compared by their cached prefix.
+CACHE_AWARE_WINDOW: Final = 16
+
+#: Under the ``cache_aware`` policy, how often the oldest waiting request may be passed over
+#: before it goes next whatever is cached.
+CACHE_AWARE_MAX_PASSES: Final = 8
 
 
 class Scheduler:
@@ -296,12 +307,87 @@ class Scheduler:
 
     def _plan(self, lookahead: Mapping[RequestId, int]) -> StepInput | None:
         ready = any(not r.is_prefilling for r in self._running.values())
+        if ready and self._mixes(lookahead):
+            mixed = self._plan_mixed()
+            if mixed is not None:
+                return mixed
         if ready and self._prefill_streak >= self._config.max_consecutive_prefills:
             return self._plan_decode(lookahead) or self._plan_prefill()
         return self._plan_prefill() or self._plan_decode(lookahead)
 
+    def _mixes(self, lookahead: Mapping[RequestId, int]) -> bool:
+        """Whether decode rows may share a step with prefill chunks now.
+
+        Only with ``mixed_batches``, and not while a request asked for draft rows (a mixed step
+        gives every decoding request one row), the model keeps recurrent state, or a running
+        request has images (their positions are laid out by the step's mode).
+        """
+        return (
+            self._config.mixed_batches
+            and not any(lookahead.values())
+            and self._kv.state_slots is None
+            and not any(r.images for r in self._running.values())
+        )
+
+    def _plan_mixed(self) -> StepInput | None:
+        """One prefill step that also carries a row for every decoding request.
+
+        The decoding requests come first and take one token of the budget each; prefill chunks
+        fill the rest. With no chunk to add, there is nothing to mix and the plain steps decide.
+        """
+        decoding = [
+            r for r in self._running.values() if not r.is_prefilling and r.pending is not None
+        ]
+        if not decoding:
+            return None
+        has_prefill_work = (
+            any(r.is_prefilling for r in self._running.values())
+            or any(not r.images for r in self._roster.preempted)
+            or self._queue.peek() is not None
+        )
+        if not has_prefill_work:
+            return None
+        entries: list[tuple[Request, int, tuple[TokenId, ...], bool]] = []
+        for request in decoding:
+            assert request.pending is not None  # noqa: S101  # filtered above
+            if grant_rows(self._kv, request, 0, request.tokens_left(self._max_model_len)):
+                entries.append((request, 1, (request.pending,), True))
+        if not entries:
+            return None
+        budget = self._effective_budget - len(entries)
+        if budget <= 0:
+            return None
+        chunks = self._prefill_chunks(budget, allow_images=False)
+        if not chunks:
+            return None
+        self._prefill_streak = 0
+        return self._issue(ForwardMode.PREFILL, [*entries, *self._chunk_entries(chunks)])
+
     def _plan_prefill(self) -> StepInput | None:
-        budget = self._effective_budget
+        chunks = self._prefill_chunks(self._effective_budget)
+        if not chunks:
+            return None
+        self._prefill_streak += 1
+        return self._issue(ForwardMode.PREFILL, self._chunk_entries(chunks))
+
+    @staticmethod
+    def _chunk_entries(
+        chunks: list[tuple[Request, int]],
+    ) -> list[tuple[Request, int, tuple[TokenId, ...], bool]]:
+        return [
+            (
+                r,
+                size,
+                r.tokens_between(r.computed, r.computed + size),
+                r.computed + size >= r.prefill_target,
+            )
+            for r, size in chunks
+        ]
+
+    def _prefill_chunks(
+        self, budget: int, *, allow_images: bool = True
+    ) -> list[tuple[Request, int]]:
+        """Continue the prefills that are half done, else resume or admit requests, in budget."""
         chunks: list[tuple[Request, int]] = []
         partial = [r for r in self._running.values() if r.is_prefilling]
         if partial:
@@ -309,6 +395,8 @@ class Scheduler:
             for request in partial:
                 if budget <= 0:
                     break
+                if not allow_images and request.images:
+                    continue
                 chunk = next_chunk(
                     request.prefill_target,
                     request.computed,
@@ -324,6 +412,8 @@ class Scheduler:
             now = self._clock()
             while self._roster.preempted and budget > 0 and len(self._running) < self._max_running:
                 resuming = self._roster.preempted[0]
+                if not allow_images and resuming.images:
+                    break
                 tokens = resuming.prefill_tokens()
                 match = (
                     self._kv.match_and_promote_prefix(tokens, resuming.cache_salt)
@@ -363,8 +453,12 @@ class Scheduler:
             ):
                 if self._running and self.pressure_level is not PressureLevel.NORMAL:
                     break
-                head = self._queue.peek()
-                if head is None or self._waits_for_sibling(head):
+                head, passed = self._next_waiting(allow_images=allow_images)
+                if (
+                    head is None
+                    or self._waits_for_sibling(head)
+                    or (not allow_images and head.images)
+                ):
                     break
                 match = (
                     self._kv.match_and_promote_prefix(head.prompt, head.cache_salt)
@@ -397,7 +491,10 @@ class Scheduler:
                 )
                 head.blocked_on = None
                 self._admit_delay = max(self._admit_delay, now - head.arrival)
-                self._queue.pop()
+                self._queue.remove(head.request_id)
+                for earlier in passed:
+                    if not self._waits_for_sibling(earlier):
+                        earlier.passed_over += 1
                 head.row = self._kv.table.row_of(head.request_id)
                 head.move_to(RequestStatus.RUNNING)
                 self._running[head.request_id] = head
@@ -407,21 +504,46 @@ class Scheduler:
                     )
                 chunks.append((head, size))
                 budget -= size
-        if not chunks:
-            return None
-        self._prefill_streak += 1
-        return self._issue(
-            ForwardMode.PREFILL,
-            [
-                (
-                    r,
-                    size,
-                    r.tokens_between(r.computed, r.computed + size),
-                    r.computed + size >= r.prefill_target,
-                )
-                for r, size in chunks
-            ],
-        )
+        return chunks
+
+    def _next_waiting(self, *, allow_images: bool = True) -> tuple[Request | None, list[Request]]:
+        """The waiting request to admit next, and the earlier ones it goes ahead of.
+
+        Under ``cache_aware`` it is, of the first :data:`CACHE_AWARE_WINDOW` waiting requests,
+        the one with the most prompt tokens in the prefix cache (the earliest on a tie). The
+        oldest goes first anyway once it was passed over :data:`CACHE_AWARE_MAX_PASSES` times, so
+        a prompt nothing shares still runs. Looking up changes nothing in the cache.
+        """
+        if self._config.policy != "cache_aware":
+            head = self._queue.peek()
+            if head is not None and not allow_images and head.images:
+                return None, []
+            return head, []
+        candidates = self._queue.first(CACHE_AWARE_WINDOW)
+        if not candidates:
+            return None, []
+        eligible = [
+            request
+            for request in candidates
+            if not self._waits_for_sibling(request) and (allow_images or not request.images)
+        ]
+        if not eligible:
+            return None, []
+        oldest = eligible[0]
+        if oldest.passed_over >= CACHE_AWARE_MAX_PASSES or len(eligible) == 1:
+            return oldest, []
+        best, best_cached = oldest, -1
+        for request in eligible:
+            if request.prefix_cache:
+                match = self._kv.match_prefix(request.prompt, request.cache_salt)
+                cached = match.num_tokens if match is not None else 0
+            else:
+                cached = 0
+            if cached > best_cached:
+                best, best_cached = request, cached
+        return best, [
+            r for r in candidates[: candidates.index(best)] if not self._waits_for_sibling(r)
+        ]
 
     def _waits_for_sibling(self, request: Request) -> bool:
         """Whether a sibling this request waits for is still queued, preempted or prefilling."""

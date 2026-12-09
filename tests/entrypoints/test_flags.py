@@ -37,3 +37,45 @@ def test_the_graph_flag_is_on_by_default_on_a_gpu_and_can_be_turned_off(
 
 def test_the_default_leaves_the_cpu_eager() -> None:
     assert not DeviceConfig(device="cpu", cuda_graph=_graph_flag()).uses_cuda_graph
+
+
+@pytest.mark.parametrize("command", ["run", "serve", "plan", "bench"])
+def test_every_engine_command_takes_the_scheduling_flags(command: str) -> None:
+    from ayaka.entrypoints.cli.command import _engine_config  # pyright: ignore[reportPrivateUsage]
+
+    args = build_parser().parse_args(
+        [
+            command,
+            "m",
+            "--max-model-len",
+            "4096",
+            "--max-tokens-per-step",
+            "512",
+            "--scheduling-policy",
+            "priority",
+            "--preemption-policy",
+            "lowest_progress",
+        ]
+    )
+    config = _engine_config(args)
+
+    assert config.max_model_len == 4096
+    assert config.scheduler.max_tokens_per_step == 512
+    assert config.scheduler.policy == "priority"
+    assert config.scheduler.preemption_policy == "lowest_progress"
+
+
+def test_the_scheduling_defaults_are_the_config_defaults() -> None:
+    from ayaka.configs.scheduler import SchedulerConfig
+    from ayaka.entrypoints.cli.command import _engine_config  # pyright: ignore[reportPrivateUsage]
+
+    config = _engine_config(build_parser().parse_args(["serve", "m"]), max_running=None)
+
+    assert config.max_model_len is None
+    assert config.scheduler == SchedulerConfig()
+
+
+@pytest.mark.parametrize("flag", ["--scheduling-policy", "--preemption-policy"])
+def test_an_unknown_policy_is_a_usage_error(flag: str) -> None:
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["serve", "m", flag, "random"])
