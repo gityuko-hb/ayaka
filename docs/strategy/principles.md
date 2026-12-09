@@ -12,8 +12,8 @@
    - Every package `__init__.py` uses `build_lazy_exports`; `import ayaka` never imports `torch`,
      NVML, Hugging Face Hub, `aiohttp`, `llguidance`, or tokenizer adapters.
    - One defining module owns each public name (`tests/test_public_api.py` enforces this via AST).
-   - Entrypoint modules stay bounded in size (<700 lines per #78/#82) behind a frozen `EngineClient`
-     server-engine seam (#89).
+   - Entrypoints sit behind a frozen `EngineClient` server-engine seam (#89). There is no module
+     size limit.
    - Python 3.13 with `pyright` strict mode across `python/ayaka/`.
 5. **Minimal unconditional dependencies.** Only `numpy` and `prometheus-client` sit in
    `[project].dependencies`. PyTorch (`cpu` vs `cu130`), `flashinfer`, `hf`, `tiktoken`, `serve`,
