@@ -311,7 +311,48 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         metavar="MB",
         help="maximum host-RAM KV cache tier size in MiB when --host-kv is set",
     )
+    _scheduling_flags(command)
     _speculative_flags(command)
+
+
+def _scheduling_flags(command: argparse.ArgumentParser) -> None:
+    order = command.add_argument_group("scheduling")
+    order.add_argument(
+        "--max-model-len",
+        type=int,
+        default=None,
+        metavar="N",
+        help="longest sequence (prompt and output) a request may reach, below the model's "
+        "context; less KV per request lets more run at once (the model's context)",
+    )
+    order.add_argument(
+        "--max-tokens-per-step",
+        type=int,
+        default=2048,
+        metavar="N",
+        help="most prompt tokens one prefill step computes, capped by the memory plan (2048)",
+    )
+    order.add_argument(
+        "--mixed-batches",
+        action="store_true",
+        help="decode the running requests inside prefill steps instead of alternating the two; "
+        "such steps run without CUDA graphs (off)",
+    )
+    order.add_argument(
+        "--scheduling-policy",
+        choices=("fcfs", "priority", "cache_aware"),
+        default="fcfs",
+        help="queue order: fcfs; priority (a request's priority field, higher first); or "
+        "cache_aware (of the first waiting requests, the one with the longest prompt prefix "
+        "already in the prefix cache) (fcfs)",
+    )
+    order.add_argument(
+        "--preemption-policy",
+        choices=("newest", "lowest_progress"),
+        default="newest",
+        help="which running request gives up its KV first under memory pressure, after the "
+        "lowest priority: the newest, or the one with the least progress (newest)",
+    )
 
 
 def _speculative_flags(command: argparse.ArgumentParser) -> None:

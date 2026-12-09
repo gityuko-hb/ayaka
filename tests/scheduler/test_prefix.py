@@ -141,3 +141,52 @@ class TestCacheWrites:
         loop.run()
 
         assert self._final(loop, "a") == 0
+
+
+class TestCacheAwarePolicy:
+    """``cache_aware``: near the head of the queue, the most cached prompt is admitted first."""
+
+    @staticmethod
+    def _loop() -> StepLoop:
+        kv = make_kv(33, prefix=True)
+        config = SchedulerConfig(max_running=1, policy="cache_aware")
+        return StepLoop(Scheduler(config, kv), FakeRunner(kv), kv)
+
+    @staticmethod
+    def _admitted(loop: StepLoop) -> list[str]:
+        order: list[str] = []
+        while (step := loop.step()) is not None:
+            for request_id in step.request_ids:
+                if request_id not in order:
+                    order.append(request_id)
+        return order
+
+    def test_a_cached_prompt_goes_ahead_of_an_earlier_uncached_one(self) -> None:
+        loop = self._loop()
+        loop.scheduler.add_request(make_request("a", 13, max_tokens=2))
+        loop.run()
+        loop.scheduler.add_request(make_request("xx", 13, max_tokens=2))  # another prompt
+        loop.scheduler.add_request(make_request("b", 13, max_tokens=2))  # the prompt of "a"
+
+        assert self._admitted(loop) == [rid("b"), rid("xx")]
+
+    def test_without_a_cached_prefix_the_order_is_arrival(self) -> None:
+        loop = self._loop()
+        for name in ("xx", "yyy", "zzzz"):
+            loop.scheduler.add_request(make_request(name, 13, max_tokens=2))
+
+        assert self._admitted(loop) == [rid("xx"), rid("yyy"), rid("zzzz")]
+
+    def test_the_oldest_request_waits_for_at_most_eight_others(self) -> None:
+        loop = self._loop()
+        loop.scheduler.add_request(make_request("a", 13, max_tokens=2))
+        loop.run()
+        loop.scheduler.add_request(make_request("xx", 13, max_tokens=2))
+        hits = "bcdefghijk"  # ten prompts the same as "a"'s
+        for name in hits:
+            loop.scheduler.add_request(make_request(name, 13, max_tokens=2))
+
+        order = self._admitted(loop)
+
+        assert order.index(rid("xx")) == 8
+        assert sorted(order) == sorted([rid("xx"), *(rid(name) for name in hits)])

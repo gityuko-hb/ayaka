@@ -204,7 +204,13 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
             vision_load=args.vision_load,
         ),
         cache=cache,
-        scheduler=SchedulerConfig(max_running=max_running),
+        scheduler=SchedulerConfig(
+            max_running=max_running,
+            max_tokens_per_step=args.max_tokens_per_step,
+            policy=args.scheduling_policy,
+            preemption_policy=args.preemption_policy,
+            mixed_batches=args.mixed_batches,
+        ),
         host_memory=HostMemoryConfig(
             enabled=host_kv,
             ram_keep_fraction=ram_keep,
@@ -213,6 +219,7 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
         ),
         structured_backend=args.structured_backend,
         speculative=speculative,
+        max_model_len=args.max_model_len,
     )
 
 

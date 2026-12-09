@@ -14,13 +14,14 @@ from typing import Literal, cast
 
 from ayaka.configs.base import ConfigMixin
 from ayaka.core.errors import ConfigError
-from ayaka.utils.validation import require_int, require_number
+from ayaka.utils.validation import require_bool, require_int, require_number
 
 __all__ = ["PreemptionPolicyName", "SchedulerConfig", "SchedulingPolicyName"]
 
 SchedulingPolicyName = Literal[
     "fcfs",  # first come, first served
     "priority",  # higher ``priority`` of the request first; ties go first come, first served
+    "cache_aware",  # the longest prompt prefix already in the prefix cache first, near the head
 ]
 """Order of the waiting queue. The comparison itself lives in ``ayaka.scheduler``."""
 
@@ -30,7 +31,7 @@ PreemptionPolicyName = Literal[
 ]
 """Policy for picking a running victim request under KV cache pressure."""
 
-_POLICIES: tuple[str, ...] = ("fcfs", "priority")
+_POLICIES: tuple[str, ...] = ("fcfs", "priority", "cache_aware")
 _PREEMPTION_POLICIES: tuple[str, ...] = ("newest", "lowest_progress")
 
 
@@ -51,6 +52,10 @@ class SchedulerConfig(ConfigMixin):
         max_consecutive_prefills: Prefill steps in a row after which one decode
             step is inserted while requests are decoding, so a stream of new
             prompts cannot starve them.
+        mixed_batches: Put one row of every decoding request into each prefill
+            step, so decoding goes on while prompts are prefilled; the step's
+            token budget covers both. Such a step runs eagerly, not in a CUDA
+            graph. Off by default; refused with speculative decoding.
 
     Raises:
         TypeError: If a field has the wrong type.
@@ -68,6 +73,7 @@ class SchedulerConfig(ConfigMixin):
     pressure_critical: float = 0.92
     preemption_timeout: float | None = None
     prefix_wait_timeout: float | None = 5.0
+    mixed_batches: bool = False
 
     def __post_init__(self) -> None:
         if self.max_running is not None:
@@ -75,6 +81,9 @@ class SchedulerConfig(ConfigMixin):
         require_int(self.max_tokens_per_step, "scheduler.max_tokens_per_step", minimum=1)
         require_int(self.max_waiting, "scheduler.max_waiting", minimum=1)
         require_int(self.max_consecutive_prefills, "scheduler.max_consecutive_prefills", minimum=1)
+        object.__setattr__(
+            self, "mixed_batches", require_bool(self.mixed_batches, "scheduler.mixed_batches")
+        )
         if cast("object", self.policy) not in _POLICIES:
             raise ConfigError("scheduler.policy", "INVALID_CHOICE", f"must be one of {_POLICIES}")
         if cast("object", self.preemption_policy) not in _PREEMPTION_POLICIES:

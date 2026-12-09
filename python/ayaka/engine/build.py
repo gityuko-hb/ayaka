@@ -123,6 +123,8 @@ class EnginePlan:
             decoding's own start-up profile was saved, so its verify-window graphs and sampling
             peak are in it; ``"draft only"`` when it was not, so only the drafters' weights and
             cache are; empty when no drafter is loaded.
+        context_tokens: The longest sequence the engine serves when ``max_model_len`` caps the
+            model's; 0 serves the model's whole context. Read :attr:`context`.
     """
 
     directory: Path
@@ -158,6 +160,12 @@ class EnginePlan:
 
     displaced_kv_blocks: int = 0
     displaced_kv_basis: str = ""
+    context_tokens: int = 0
+
+    @property
+    def context(self) -> int:
+        """The longest sequence the engine serves: ``max_model_len``, or the model's context."""
+        return self.context_tokens or self.model_config.context_length
 
     @property
     def block_size(self) -> int:
@@ -175,7 +183,7 @@ class EnginePlan:
     @property
     def max_context_tokens(self) -> int:
         """The longest context one request can reach here: the model's or the cache's limit."""
-        return min(self.model_config.context_length, (self.kv_blocks - 1) * self.block_size)
+        return min(self.context, (self.kv_blocks - 1) * self.block_size)
 
 
 def plan_engine(config: EngineConfig) -> EnginePlan:
@@ -299,7 +307,7 @@ def _serving_context(
     """``(context, reserve_tokens)``: the longest sequence served and the KV one must hold.
 
     Raises:
-        ConfigError: If the reserve exceeds the context.
+        ConfigError: If ``max_model_len`` exceeds the model's context, or the reserve the context.
     """
     group = groups[0]
     context = model_config.context_length
@@ -317,6 +325,15 @@ def _serving_context(
             context,
             context,
         )
+    if config.max_model_len is not None:
+        if config.max_model_len > context:
+            raise ConfigError(
+                "engine.max_model_len",
+                "MAX_MODEL_LEN_EXCEEDS_CONTEXT",
+                f"max_model_len={config.max_model_len} exceeds the {context} tokens "
+                f"{model_config.architecture} serves",
+            )
+        context = config.max_model_len
     reserve_tokens = config.cache.kv_reserve_tokens or context
     if reserve_tokens > context:
         raise ConfigError(
@@ -516,6 +533,7 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int]:
         vision_load=device.vision_load,
         displaced_kv_blocks=displaced_blocks,
         displaced_kv_basis=displaced_basis,
+        context_tokens=context if config.max_model_len is not None else 0,
     )
     return plan, ops, found.baseline_reserved
 
@@ -639,7 +657,7 @@ def build_engine(
     group = engine_plan.group
     groups = engine_plan.groups
     state_group = engine_plan.state_group
-    context = model_config.context_length
+    context = engine_plan.context
     plan = engine_plan.budget
     key = engine_plan.profile_key
     baseline = engine_plan.baseline_bytes

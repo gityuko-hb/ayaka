@@ -139,6 +139,8 @@ class Request:
             shared prefix instead of computing it again; ``None`` for no wait.
         prompt_logprobs: With ``prompt_logprobs``, the logprobs of the prompt tokens computed so
             far: entry ``i`` is for prompt position ``i + 1``. ``None`` once they were reported.
+        passed_over: Under the ``cache_aware`` policy, how often a later request was admitted
+            before this one because more of its prompt was cached.
     """
 
     request_id: RequestId
@@ -169,6 +171,7 @@ class Request:
     images: tuple[ImageInput, ...] = ()
     image_spans: tuple[ImageSpan, ...] = ()
     prompt_logprobs: list[TokenLogprob] | None = field(default_factory=_empty_logprobs)
+    passed_over: int = 0
     _status: RequestStatus = field(default=RequestStatus.WAITING, init=False)
 
     @classmethod
