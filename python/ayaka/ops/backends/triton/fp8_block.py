@@ -50,6 +50,7 @@ def _block_fp8_gemv_kernel(
     stride_wk,
     stride_sn,
     stride_sk,
+    stride_b,
     stride_on,
     has_bias: tl.constexpr,
     block_n: tl.constexpr,
@@ -76,7 +77,7 @@ def _block_fp8_gemv_kernel(
         acc += tl.sum(w_tile * x_vec[None, :], axis=1) * s
 
     if has_bias:
-        acc += tl.load(bias_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+        acc += tl.load(bias_ptr + offs_n * stride_b, mask=mask_n, other=0.0).to(tl.float32)
     tl.store(out_ptr + offs_n * stride_on, acc.to(out_ptr.dtype.element_ty), mask=mask_n)
 
 
@@ -95,6 +96,7 @@ def _block_fp8_w8a16_gemm_kernel(
     stride_wk,
     stride_sn,
     stride_sk,
+    stride_b,
     stride_om,
     stride_on,
     has_bias: tl.constexpr,
@@ -131,7 +133,7 @@ def _block_fp8_w8a16_gemm_kernel(
         acc += tl.dot(x_tile, tl.trans(w_tile), out_dtype=tl.float32) * s
 
     if has_bias:
-        b = tl.load(bias_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+        b = tl.load(bias_ptr + offs_n * stride_b, mask=mask_n, other=0.0).to(tl.float32)
         acc += b[None, :]
     tl.store(
         out_ptr + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on,
@@ -155,6 +157,7 @@ def _block_fp8_prefill_fp8dot_kernel(
     stride_wk,
     stride_sn,
     stride_sk,
+    stride_b,
     stride_om,
     stride_on,
     has_bias: tl.constexpr,
@@ -196,7 +199,7 @@ def _block_fp8_prefill_fp8dot_kernel(
         acc += tl.dot(x_q, tl.trans(w_q), out_dtype=tl.float32) * (x_scale[:, None] * w_scale)
 
     if has_bias:
-        b = tl.load(bias_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+        b = tl.load(bias_ptr + offs_n * stride_b, mask=mask_n, other=0.0).to(tl.float32)
         acc += b[None, :]
     tl.store(
         out_ptr + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on,
@@ -216,6 +219,8 @@ def _rowwise_w8a16_gemv_kernel(
     stride_xk,
     stride_wn,
     stride_wk,
+    stride_sn,
+    stride_b,
     stride_on,
     has_bias: tl.constexpr,
     block_n: tl.constexpr,
@@ -235,10 +240,10 @@ def _rowwise_w8a16_gemv_kernel(
             other=0.0,
         ).to(tl.float32)
         acc += tl.sum(w_tile * x_vec[None, :], axis=1)
-    s = tl.load(s_ptr + offs_n, mask=mask_n, other=1.0).to(tl.float32)
+    s = tl.load(s_ptr + offs_n * stride_sn, mask=mask_n, other=1.0).to(tl.float32)
     acc = acc * s
     if has_bias:
-        acc += tl.load(bias_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+        acc += tl.load(bias_ptr + offs_n * stride_b, mask=mask_n, other=0.0).to(tl.float32)
     tl.store(out_ptr + offs_n * stride_on, acc.to(out_ptr.dtype.element_ty), mask=mask_n)
 
 
@@ -255,6 +260,8 @@ def _rowwise_w8a16_gemm_kernel(
     stride_xk,
     stride_wn,
     stride_wk,
+    stride_sn,
+    stride_b,
     stride_om,
     stride_on,
     has_bias: tl.constexpr,
@@ -283,10 +290,10 @@ def _rowwise_w8a16_gemm_kernel(
             other=0.0,
         ).to(x_tile.dtype)
         acc += tl.dot(x_tile, tl.trans(w_tile), out_dtype=tl.float32)
-    s = tl.load(s_ptr + offs_n, mask=mask_n, other=1.0).to(tl.float32)
+    s = tl.load(s_ptr + offs_n * stride_sn, mask=mask_n, other=1.0).to(tl.float32)
     acc = acc * s[None, :]
     if has_bias:
-        b = tl.load(bias_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+        b = tl.load(bias_ptr + offs_n * stride_b, mask=mask_n, other=0.0).to(tl.float32)
         acc += b[None, :]
     tl.store(
         out_ptr + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on,
@@ -369,12 +376,13 @@ def triton_block_fp8_linear(
 ) -> None:
     """Run ``flat_x @ (block_scale * weight).T + bias`` with Triton block-FP8 kernels."""
     m_dim, k_dim = int(flat_x.shape[0]), int(flat_x.shape[1])
-    if m_dim == 0:
-        return
     n_dim = int(weight.shape[0])
+    if m_dim == 0 or n_dim == 0:
+        return
     group_n, group_k = block
     triton, gemv_kernel, w8a16_kernel, fp8dot_kernel, _, _ = _kernels()
     b_ptr = bias if bias is not None else flat_out
+    stride_b = 0 if bias is None else bias.stride(0)
     has_bias = bias is not None
     cc = device_compute_capability(flat_x.device)
     has_fp8_tc = cc is not None and (cc[0] > 8 or (cc[0] == 8 and cc[1] >= 9))
@@ -397,6 +405,7 @@ def triton_block_fp8_linear(
                 weight.stride(1),
                 scale.stride(0),
                 scale.stride(1),
+                stride_b,
                 flat_out.stride(1),
                 has_bias=has_bias,
                 block_n=block_n,
@@ -426,6 +435,7 @@ def triton_block_fp8_linear(
                 weight.stride(1),
                 scale.stride(0),
                 scale.stride(1),
+                stride_b,
                 flat_out.stride(0),
                 flat_out.stride(1),
                 has_bias=has_bias,
@@ -459,6 +469,7 @@ def triton_block_fp8_linear(
             weight.stride(1),
             scale.stride(0),
             scale.stride(1),
+            stride_b,
             flat_out.stride(0),
             flat_out.stride(1),
             has_bias=has_bias,
@@ -483,12 +494,13 @@ def triton_w8a16_rowwise_linear(
 ) -> None:
     """Weight-only W8A16 per-row FP8 GEMM for Ampere GPUs (``sm_80`` / ``sm_86``)."""
     m_dim, k_dim = int(flat_x.shape[0]), int(flat_x.shape[1])
-    if m_dim == 0:
-        return
     n_dim = int(weight.shape[0])
+    if m_dim == 0 or n_dim == 0:
+        return
     triton, _, _, _, gemv_kernel, gemm_kernel = _kernels()
     s_1d = scale.reshape(n_dim)
     b_ptr = bias if bias is not None else flat_out
+    stride_b = 0 if bias is None else bias.stride(0)
     has_bias = bias is not None
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message=".*AnnAssign.*", category=DeprecationWarning)
@@ -507,6 +519,8 @@ def triton_w8a16_rowwise_linear(
                 flat_x.stride(1),
                 weight.stride(0),
                 weight.stride(1),
+                s_1d.stride(0),
+                stride_b,
                 flat_out.stride(1),
                 has_bias=has_bias,
                 block_n=block_n,
@@ -531,6 +545,8 @@ def triton_w8a16_rowwise_linear(
             flat_x.stride(1),
             weight.stride(0),
             weight.stride(1),
+            s_1d.stride(0),
+            stride_b,
             flat_out.stride(0),
             flat_out.stride(1),
             has_bias=has_bias,

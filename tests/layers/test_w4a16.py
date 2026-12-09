@@ -92,9 +92,9 @@ def _quantize_w4_projection(
             "qweight": _pack_seq_first(w_u4_kn),
             "scales": scales_gn.float(),
             "g_idx": (torch.arange(in_features, dtype=torch.int32) // group_size),
+            # Real AutoGPTQ / GPTQModel checkpoints still serialize qzeros when sym=True.
+            "qzeros": _pack_seq_last(zeros_gn - zp_offset),
         }
-        if not symmetric:
-            tensors["qzeros"] = _pack_seq_last(zeros_gn - zp_offset)
         return tensors, dense_nk
 
     # compressed-tensors pack-quantized
@@ -274,6 +274,59 @@ def test_ayaka_plan_counts_exact_4bit_weight_bytes_and_repack_preserves_size(
         + rz.numel() * rz.element_size()
     )
     assert after == before
+
+
+@pytest.mark.unit
+def test_w4a16_linear_rejects_bad_qzeros_dtype_and_shapes() -> None:
+    from ayaka.core.errors import BackendError
+
+    x = torch.randn(2, 32, dtype=torch.float32)
+    out = torch.empty(2, 16, dtype=torch.float32)
+    qw_gptq = torch.zeros((4, 16), dtype=torch.int32)
+    scales_gptq = torch.ones((1, 16), dtype=torch.float32)
+
+    with pytest.raises(BackendError, match="int32"):
+        ops.w4a16_linear(
+            x,
+            qw_gptq,
+            scales_gptq,
+            torch.zeros((1, 2), dtype=torch.int16),
+            None,
+            out,
+            group_size=32,
+            packing="gptq",
+            symmetric=False,
+        )
+
+    qw_odd = torch.zeros((4, 12), dtype=torch.int32)
+    scales_odd = torch.ones((1, 12), dtype=torch.float32)
+    with pytest.raises(BackendError, match="multiple of 8"):
+        ops.w4a16_linear(
+            x,
+            qw_odd,
+            scales_odd,
+            torch.zeros((1, 1), dtype=torch.int32),
+            None,
+            torch.empty(2, 12, dtype=torch.float32),
+            group_size=32,
+            packing="gptq",
+            symmetric=False,
+        )
+
+    qw_pk = torch.zeros((16, 4), dtype=torch.int32)
+    scales_pk = torch.ones((16, 1), dtype=torch.float32)
+    with pytest.raises(BackendError, match="qzeros must be"):
+        ops.w4a16_linear(
+            x,
+            qw_pk,
+            scales_pk,
+            torch.zeros((16, 3), dtype=torch.int32),
+            None,
+            out,
+            group_size=32,
+            packing="packed_k",
+            symmetric=False,
+        )
 
 
 @pytest.mark.gpu

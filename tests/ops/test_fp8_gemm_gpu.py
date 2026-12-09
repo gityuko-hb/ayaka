@@ -102,3 +102,72 @@ def test_scaled_mm_cuda_graph_capture_and_replay_zero_alloc() -> None:
     ops.scaled_linear(x_new, stored, scale, bias, eager, block=None)
     torch.testing.assert_close(out, eager, rtol=0, atol=0)
     assert not torch.equal(out, expected)
+
+
+@pytest.mark.parametrize("dtype_name", ["bfloat16", "float16"])
+@pytest.mark.parametrize("static_act", [False, True])
+def test_quantize_activations_pytorch_fallback_without_triton(
+    monkeypatch: pytest.MonkeyPatch, dtype_name: str, static_act: bool
+) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA GPU is not available")
+    monkeypatch.setattr(fp8_gemm, "has_triton", lambda: False)
+    device = torch.device("cuda")
+    dtype = getattr(torch, dtype_name)
+    gen = torch.Generator(device="cpu").manual_seed(23)
+    x = torch.randn(6, 64, generator=gen).to(device=device, dtype=dtype)
+    input_scale = (
+        (x.abs().amax().float() / 448.0).clamp_min(1e-12).reshape(1) if static_act else None
+    )
+    x_fp8, x_scale = fp8_gemm._quantize_activations(x, input_scale)  # pyright: ignore[reportPrivateUsage]
+    assert x_fp8.dtype == torch.float8_e4m3fn
+    assert x_scale.dtype == torch.float32
+    assert tuple(x_fp8.shape) == (6, 64)
+    assert tuple(x_scale.shape) == (6, 1)
+    reconstructed = x_fp8.float() * x_scale
+    rel = (reconstructed - x.float()).abs().mean() / x.float().abs().mean().clamp_min(1e-6)
+    assert rel.item() < 0.05
+
+
+def test_act_workspace_growth_preserves_captured_cuda_graph(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA GPU is not available")
+    monkeypatch.setattr(fp8_gemm, "has_triton", lambda: False)
+    fp8_gemm.clear_act_workspaces()
+    device = torch.device("cuda")
+    gen = torch.Generator(device="cpu").manual_seed(31)
+    x = torch.randn(2, 64, generator=gen).to(device=device, dtype=torch.bfloat16)
+    out_q = torch.empty((2, 64), device=device, dtype=torch.float32)
+
+    # Warmup and capture at small M=2.
+    q0, s0 = fp8_gemm._quantize_activations(x, None)  # pyright: ignore[reportPrivateUsage]
+    out_q.copy_(q0.float() * s0)
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        qg, sg = fp8_gemm._quantize_activations(x, None)  # pyright: ignore[reportPrivateUsage]
+        out_q.copy_(qg.float() * sg)
+
+    # Trigger both graph-tier growth (M=16) and eager-prefill temporary (M=128) + cache flush.
+    _ = fp8_gemm._quantize_activations(  # pyright: ignore[reportPrivateUsage]
+        torch.randn(16, 256, device=device, dtype=torch.bfloat16), None
+    )
+    _ = fp8_gemm._quantize_activations(  # pyright: ignore[reportPrivateUsage]
+        torch.randn(128, 256, device=device, dtype=torch.bfloat16), None
+    )
+    torch.cuda.empty_cache()
+    _clobber = torch.full((128, 256), 123.0, device=device, dtype=torch.float32)
+    del _clobber
+
+    x_new = torch.randn(2, 64, generator=gen).to(device=device, dtype=torch.bfloat16)
+    x.copy_(x_new)
+    out_q.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+
+    q_ref, s_ref = fp8_gemm._quantize_activations(x_new, None)  # pyright: ignore[reportPrivateUsage]
+    torch.testing.assert_close(out_q, q_ref.float() * s_ref, rtol=0, atol=0)
+    fp8_gemm.clear_act_workspaces()

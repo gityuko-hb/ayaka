@@ -243,7 +243,12 @@ def test_awq_gptq_and_compressed_int4_recipes_are_accepted() -> None:
         }
     )
     assert gptq_v2 is not None
-    assert (gptq_v2.symmetric, gptq_v2.zero_point_name, gptq_v2.zp_offset) == (True, None, 0)
+    assert (
+        gptq_v2.symmetric,
+        gptq_v2.zero_point_name,
+        gptq_v2.zp_offset,
+        gptq_v2.ignored,
+    ) == (True, None, 0, ("g_idx", "qzeros"))
 
     ct_int4 = read_quant_format(
         {
@@ -275,6 +280,38 @@ def test_awq_gptq_and_compressed_int4_recipes_are_accepted() -> None:
         "weight_scale",
         True,
     )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "group_overrides", "message"),
+    [
+        ({}, {"input_activations": {"num_bits": 8, "type": "int"}}, "W4A8"),
+        ({"actorder": "weight"}, {}, "actorder"),
+        ({"symmetric": False}, {}, "asymmetric"),
+    ],
+)
+def test_unsupported_compressed_tensors_int4_variants_are_refused(
+    overrides: dict[str, object], group_overrides: dict[str, object], message: str
+) -> None:
+    weights: dict[str, object] = {
+        "type": "int",
+        "num_bits": 4,
+        "strategy": "group",
+        "group_size": 128,
+        "symmetric": True,
+        "dynamic": False,
+        **overrides,
+    }
+    group: dict[str, object] = {"targets": ["Linear"], "weights": weights, **group_overrides}
+    recipe: dict[str, object] = {
+        "quant_method": "compressed-tensors",
+        "format": "pack-quantized",
+        "quantization_status": "compressed",
+        "ignore": ["lm_head"],
+        "config_groups": {"group_0": group},
+    }
+    with pytest.raises(ModelLoadError, match=message):
+        read_quant_format({"quantization_config": recipe})
 
 
 def test_two_config_groups_are_refused() -> None:

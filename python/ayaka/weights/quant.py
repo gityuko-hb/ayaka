@@ -228,7 +228,7 @@ def _gptq(block: Mapping[str, object]) -> QuantFormat:
         scale_layout="group",
         block=None,
         scale_name="scales",
-        ignored=("g_idx",),
+        ignored=("g_idx", "qzeros") if sym else ("g_idx",),
         group_size=group_size,
         weight_name="qweight",
         zero_point_name=None if sym else "qzeros",
@@ -264,7 +264,7 @@ def _compressed_tensors(block: Mapping[str, object]) -> QuantFormat:
     weights = _mapping(group.get("weights"), "weights")
 
     if fmt in _COMPRESSED_INT4_FORMATS:
-        return _compressed_tensors_int4(weights)
+        return _compressed_tensors_int4(group, weights)
 
     problems: list[str] = []
     if weights.get("type") != "float":
@@ -307,8 +307,12 @@ def _compressed_tensors(block: Mapping[str, object]) -> QuantFormat:
     )
 
 
-def _compressed_tensors_int4(weights: Mapping[str, object]) -> QuantFormat:
+def _compressed_tensors_int4(
+    group: Mapping[str, object], weights: Mapping[str, object]
+) -> QuantFormat:
     problems: list[str] = []
+    if group.get("input_activations") is not None:
+        problems.append("quantized input_activations (W4A8) are not supported")
     if weights.get("type") != "int":
         problems.append(f"type is {weights.get('type')!r}, not 'int'")
     if weights.get("num_bits") != 4:
@@ -317,10 +321,14 @@ def _compressed_tensors_int4(weights: Mapping[str, object]) -> QuantFormat:
         problems.append("the weight scales are dynamic")
     if weights.get("strategy") != "group":
         problems.append(f"strategy is {weights.get('strategy')!r}, not 'group'")
+    actorder = weights.get("actorder")
+    if actorder not in (None, False, "static"):
+        problems.append(f"actorder {actorder!r} is not supported")
+    if weights.get("symmetric") is False:
+        problems.append("asymmetric weight_zero_point is not supported yet")
     if problems:
         raise _refused("compressed-tensors int4 weights: " + "; ".join(problems))
     group_size = _positive_int(weights.get("group_size", 128), "group_size")
-    sym = bool(weights.get("symmetric", True))
     return QuantFormat(
         producer="compressed-tensors",
         weight_dtype=DType.INT4,
@@ -330,8 +338,8 @@ def _compressed_tensors_int4(weights: Mapping[str, object]) -> QuantFormat:
         ignored=("weight_shape",),
         group_size=group_size,
         weight_name="weight_packed",
-        zero_point_name=None if sym else "weight_zero_point",
-        symmetric=sym,
+        zero_point_name=None,
+        symmetric=True,
         packing="packed_k",
         zp_offset=0,
     )

@@ -33,24 +33,24 @@ __all__ = [
 
 _SUPPORTED_GROUPS: Final = frozenset({32, 64, 128, 256})
 _SPLIT_K: Final[int] = 4
+_SPLIT_K_MAX_N: Final[int] = 6144
 
 # Populated lazily by `_kernels()` so importing this module never imports `triton`.
 tl: Any = None
 
-#: Pre-allocated per-device float32 split-K reduction scratch ``[SPLIT_K * max_n]``.
+#: Fixed-size per-device float32 split-K scratch ``[SPLIT_K * _SPLIT_K_MAX_N]`` (96 KiB).
+#: Allocated once at full capacity so CUDA graphs captured over it never see a reallocation.
 _splitk_scratch: dict[torch.device, torch.Tensor] = {}
 
 
 def _partial_buffer(device: torch.device, split_k: int, n_dim: int) -> torch.Tensor:
     need = split_k * n_dim
+    cap = max(need, _SPLIT_K * _SPLIT_K_MAX_N)
     buf = _splitk_scratch.get(device)
     if buf is None or buf.numel() < need:
-        buf = torch.empty(
-            max(need, buf.numel() if buf is not None else 0),
-            dtype=torch.float32,
-            device=device,
-        )
-        _splitk_scratch[device] = buf
+        buf = torch.empty(cap, dtype=torch.float32, device=device)
+        if not (device.type == "cuda" and torch.cuda.is_current_stream_capturing()):
+            _splitk_scratch[device] = buf
     return buf[:need].view(split_k, n_dim)
 
 
@@ -70,6 +70,7 @@ def _w4a16_gemv_kernel(
     stride_sn,
     stride_zg,
     stride_zn,
+    stride_b,
     stride_on,
     has_bias: tl.constexpr,
     symmetric: tl.constexpr,
@@ -116,7 +117,7 @@ def _w4a16_gemv_kernel(
         acc += s * (dot_q - z * sum_x)
 
     if has_bias:
-        acc += tl.load(bias_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+        acc += tl.load(bias_ptr + offs_n * stride_b, mask=mask_n, other=0.0).to(tl.float32)
     tl.store(out_ptr + offs_n * stride_on, acc.to(out_ptr.dtype.element_ty), mask=mask_n)
 
 
@@ -188,6 +189,7 @@ def _w4a16_reduce_kernel(
     bias_ptr,
     out_ptr,
     n_dim,
+    stride_b,
     stride_on,
     split_k: tl.constexpr,
     has_bias: tl.constexpr,
@@ -200,7 +202,7 @@ def _w4a16_reduce_kernel(
     for sk in tl.static_range(0, split_k):
         acc += tl.load(partial_ptr + sk * n_dim + offs_n, mask=mask_n, other=0.0)
     if has_bias:
-        acc += tl.load(bias_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+        acc += tl.load(bias_ptr + offs_n * stride_b, mask=mask_n, other=0.0).to(tl.float32)
     tl.store(out_ptr + offs_n * stride_on, acc.to(out_ptr.dtype.element_ty), mask=mask_n)
 
 
@@ -222,6 +224,7 @@ def _w4a16_gemm_kernel(
     stride_sn,
     stride_zg,
     stride_zn,
+    stride_b,
     stride_om,
     stride_on,
     has_bias: tl.constexpr,
@@ -280,7 +283,7 @@ def _w4a16_gemm_kernel(
         acc += tl.dot(x_tile, w_deq, out_dtype=tl.float32)
 
     if has_bias:
-        b = tl.load(bias_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+        b = tl.load(bias_ptr + offs_n * stride_b, mask=mask_n, other=0.0).to(tl.float32)
         acc += b[None, :]
     tl.store(
         out_ptr + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on,
@@ -348,15 +351,16 @@ def triton_w4a16_linear(
 ) -> None:
     """Run ``flat_x @ dequant(qweight, scales, qzeros).T + bias`` on ``sm_80``+ with Triton."""
     m_dim, k_dim = int(flat_x.shape[0]), int(flat_x.shape[1])
-    if m_dim == 0:
-        return
     n_dim = int(qweight.shape[1])
+    if m_dim == 0 or n_dim == 0:
+        return
     triton, gemv_kernel, splitk_kernel, reduce_kernel, gemm_kernel = _kernels()
     is_sym = symmetric or qzeros is None
     qz_ptr = qweight if is_sym else qzeros
     stride_zg = 0 if is_sym or qzeros is None else qzeros.stride(0)
     stride_zn = 0 if is_sym or qzeros is None else qzeros.stride(1)
     b_ptr = bias if bias is not None else flat_out
+    stride_b = 0 if bias is None else bias.stride(0)
     has_bias = bias is not None
 
     with warnings.catch_warnings():
@@ -364,7 +368,7 @@ def triton_w4a16_linear(
         if m_dim == 1:
             num_groups = k_dim // group_size
             # Use split-K when N is small relative to K (e.g. down_proj: K=12288, N=4096).
-            if n_dim <= 6144 and num_groups >= _SPLIT_K * 4:
+            if n_dim <= _SPLIT_K_MAX_N and num_groups >= _SPLIT_K * 4:
                 block_n = 128
                 partial = _partial_buffer(flat_x.device, _SPLIT_K, n_dim)
                 grid_sk = (triton.cdiv(n_dim, block_n), _SPLIT_K)
@@ -396,6 +400,7 @@ def triton_w4a16_linear(
                     b_ptr,
                     flat_out,
                     n_dim,
+                    stride_b,
                     flat_out.stride(1),
                     split_k=_SPLIT_K,
                     has_bias=has_bias,
@@ -422,6 +427,7 @@ def triton_w4a16_linear(
                 scales.stride(1),
                 stride_zg,
                 stride_zn,
+                stride_b,
                 flat_out.stride(1),
                 has_bias=has_bias,
                 symmetric=is_sym,
@@ -454,6 +460,7 @@ def triton_w4a16_linear(
             scales.stride(1),
             stride_zg,
             stride_zn,
+            stride_b,
             flat_out.stride(0),
             flat_out.stride(1),
             has_bias=has_bias,

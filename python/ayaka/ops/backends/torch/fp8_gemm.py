@@ -21,6 +21,7 @@ from ayaka.utils.import_utils import require_module
 
 __all__ = [
     "can_use_scaled_mm",
+    "clear_act_workspaces",
     "device_compute_capability",
     "has_triton",
     "scaled_mm_linear",
@@ -28,14 +29,24 @@ __all__ = [
 
 _FP8_MIN_EPS: Final[float] = 1.0e-12
 _SCALED_MM_ALIGN: Final[int] = 16
+#: Max rows kept in reusable CUDA-graph activation scratch; larger eager prefills use temporaries.
+_GRAPH_ACT_MAX_ROWS: Final[int] = 64
 
 # Populated lazily by `_triton_kernels()` so importing this module never imports `triton`.
 tl: Any = None
 
 #: Cached (major, minor) per CUDA device index so hot paths never query driver APIs.
 _sm_cache: dict[int, tuple[int, int]] = {}
-#: Growable activation scratch (x_fp8 1-D, x_scale 1-D) per CUDA device for CUDA graphs.
+#: Per-device activation scratch (x_fp8 1-D, x_scale 1-D) for CUDA graphs.
 _act_workspaces: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
+#: Retired workspaces kept alive while captured CUDA graphs may still reference their addresses.
+_retired_act_workspaces: dict[torch.device, list[tuple[torch.Tensor, torch.Tensor]]] = {}
+
+
+def clear_act_workspaces() -> None:
+    """Release cached FP8 activation workspaces after all captured CUDA graphs are dropped."""
+    _act_workspaces.clear()
+    _retired_act_workspaces.clear()
 
 
 def device_compute_capability(device: torch.device) -> tuple[int, int] | None:
@@ -131,18 +142,35 @@ def _triton_kernels() -> tuple[Any, Any, Any]:
 
 
 def _act_workspace(device: torch.device, rows: int, cols: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Growable per-device ``(x_fp8 [rows, cols], x_scale [rows, 1])`` scratch views."""
+    """Per-device ``(x_fp8 [rows, cols], x_scale [rows, 1])`` scratch views, safe for CUDA graphs.
+
+    Large eager prefills (``rows > _GRAPH_ACT_MAX_ROWS``) that exceed the current scratch allocate
+    an eager temporary rather than replacing the cached buffer. When the graph-sized workspace
+    does grow, the previous buffer is retained in ``_retired_act_workspaces`` so any already-
+    captured CUDA graph keeps valid GPU addresses until :func:`clear_act_workspaces` runs.
+    """
     need_elems = rows * cols
     found = _act_workspaces.get(device)
-    if found is None or found[0].numel() < need_elems or found[1].numel() < rows:
-        elems = max(need_elems, found[0].numel() if found is not None else 0)
-        scales = max(rows, found[1].numel() if found is not None else 0)
-        found = (
-            torch.empty(elems, dtype=torch.float8_e4m3fn, device=device),
-            torch.empty(scales, dtype=torch.float32, device=device),
+    if found is not None and found[0].numel() >= need_elems and found[1].numel() >= rows:
+        return found[0][:need_elems].view(rows, cols), found[1][:rows].view(rows, 1)
+
+    capturing = device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+    if capturing or (found is not None and rows > _GRAPH_ACT_MAX_ROWS):
+        return (
+            torch.empty((rows, cols), dtype=torch.float8_e4m3fn, device=device),
+            torch.empty((rows, 1), dtype=torch.float32, device=device),
         )
-        _act_workspaces[device] = found
-    return found[0][:need_elems].view(rows, cols), found[1][:rows].view(rows, 1)
+
+    elems = max(need_elems, found[0].numel() if found is not None else 0)
+    scales = max(rows, found[1].numel() if found is not None else 0)
+    grown = (
+        torch.empty(elems, dtype=torch.float8_e4m3fn, device=device),
+        torch.empty(scales, dtype=torch.float32, device=device),
+    )
+    if found is not None:
+        _retired_act_workspaces.setdefault(device, []).append(found)
+    _act_workspaces[device] = grown
+    return grown[0][:need_elems].view(rows, cols), grown[1][:rows].view(rows, 1)
 
 
 def can_use_scaled_mm(
@@ -211,7 +239,7 @@ def _quantize_activations(
 
     # Pure-PyTorch fallback (e.g. Windows sm_89+ without Triton).
     if input_scale is None:
-        torch.amax(src.abs(), dim=-1, keepdim=True, out=x_scale)
+        x_scale.copy_(src.abs().amax(dim=-1, keepdim=True))
         x_scale.div_(FP8_E4M3_MAX).clamp_min_(_FP8_MIN_EPS)
     else:
         x_scale.copy_(input_scale.reshape(1, 1).clamp_min(_FP8_MIN_EPS).expand(rows, 1))
@@ -231,9 +259,15 @@ def scaled_mm_linear(
 ) -> None:
     """Run ``flat_x @ (scale * weight).T + bias`` on ``sm_89``+ FP8 Tensor Cores."""
     rows = int(flat_x.shape[0])
-    if rows == 0:
-        return
     out_features = int(weight.shape[0])
+    if rows == 0 or out_features == 0:
+        return
+    if int(flat_x.shape[1]) == 0:
+        if bias is None:
+            flat_out.zero_()
+        else:
+            flat_out.copy_(bias.unsqueeze(0).expand_as(flat_out))
+        return
     x_fp8, x_scale = _quantize_activations(flat_x, input_scale)
     torch._scaled_mm(  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage] -- PyTorch FP8 GEMM op
         x_fp8,

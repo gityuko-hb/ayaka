@@ -343,20 +343,18 @@ def _w4a16_dims(
                 f"{op}: scales must be [{num_groups}, {out_features}], got {list(scales.shape)}",
                 context={"op": op, "argument": "scales"},
             )
-        if (
-            not symmetric
-            and qzeros is not None
-            and tuple(qzeros.shape)
-            != (
-                num_groups,
-                out_features // 8,
-            )
-        ):
-            raise BackendError(
-                f"{op}: qzeros must be [{num_groups}, {out_features // 8}], got "
-                f"{list(qzeros.shape)}",
-                context={"op": op, "argument": "qzeros"},
-            )
+        if not symmetric and qzeros is not None:
+            if qzeros.dtype != torch.int32:
+                raise BackendError(
+                    f"{op}: qzeros must be int32, got {qzeros.dtype}",
+                    context={"op": op, "argument": "qzeros"},
+                )
+            if tuple(qzeros.shape) != (num_groups, out_features // 8):
+                raise BackendError(
+                    f"{op}: qzeros must be [{num_groups}, {out_features // 8}], got "
+                    f"{list(qzeros.shape)}",
+                    context={"op": op, "argument": "qzeros"},
+                )
         return out_features, in_features
 
     if packing in ("gptq", "marlin"):
@@ -373,20 +371,24 @@ def _w4a16_dims(
                 f"{op}: scales must be [{num_groups}, {out_features}], got {list(scales.shape)}",
                 context={"op": op, "argument": "scales"},
             )
-        if (
-            not symmetric
-            and qzeros is not None
-            and tuple(qzeros.shape)
-            != (
-                num_groups,
-                out_features // 8,
-            )
-        ):
-            raise BackendError(
-                f"{op}: qzeros must be [{num_groups}, {out_features // 8}], got "
-                f"{list(qzeros.shape)}",
-                context={"op": op, "argument": "qzeros"},
-            )
+        if not symmetric and qzeros is not None:
+            if out_features % 8 != 0:
+                raise BackendError(
+                    f"{op}: asymmetric {packing} out_features ({out_features}) must be a multiple "
+                    "of 8",
+                    context={"op": op, "argument": "qzeros"},
+                )
+            if qzeros.dtype != torch.int32:
+                raise BackendError(
+                    f"{op}: qzeros must be int32, got {qzeros.dtype}",
+                    context={"op": op, "argument": "qzeros"},
+                )
+            if tuple(qzeros.shape) != (num_groups, out_features // 8):
+                raise BackendError(
+                    f"{op}: qzeros must be [{num_groups}, {out_features // 8}], got "
+                    f"{list(qzeros.shape)}",
+                    context={"op": op, "argument": "qzeros"},
+                )
         return out_features, in_features
 
     # packed_k
@@ -403,6 +405,19 @@ def _w4a16_dims(
             f"{op}: scales must be [{out_features}, {num_groups}], got {list(scales.shape)}",
             context={"op": op, "argument": "scales"},
         )
+    if not symmetric and qzeros is not None:
+        packed_ok = (
+            num_groups % 8 == 0
+            and qzeros.dtype == torch.int32
+            and tuple(qzeros.shape) == (out_features, num_groups // 8)
+        )
+        unpacked_ok = tuple(qzeros.shape) == (out_features, num_groups)
+        if not packed_ok and not unpacked_ok:
+            raise BackendError(
+                f"{op}: qzeros must be [{out_features}, {num_groups}] or int32 "
+                f"[{out_features}, {num_groups // 8}], got {list(qzeros.shape)} {qzeros.dtype}",
+                context={"op": op, "argument": "qzeros"},
+            )
     return out_features, in_features
 
 

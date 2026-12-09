@@ -1,7 +1,7 @@
 """4-bit group-quantized integer weights with 16-bit activations (AWQ, GPTQ, compressed-tensors).
 
 Weights stay packed 8-per-int32 on the device. At startup (outside CUDA graph capture),
-:meth:`W4A16Method.repack_layer` converts AWQ or ``packed_k`` weights into the canonical
+:func:`repack_w4a16_tensors` converts AWQ or ``packed_k`` weights into the canonical
 coalesced-N ``"marlin"`` layout ``[K // 8, N]`` (with ``scales [K // G, N]`` and sequential
 ``qzeros [K // G, N // 8]``) in-place with zero net device-memory change, so ``ayaka plan``
 matches the actual startup weight footprint to the exact byte.
@@ -32,20 +32,28 @@ _SEQ_SHIFTS: Final[tuple[int, ...]] = (0, 4, 8, 12, 16, 20, 24, 28)
 
 
 def _unpack_n_awq(packed: torch.Tensor) -> torch.Tensor:
-    shifts = torch.tensor(_AWQ_SHIFTS, dtype=torch.int32, device=packed.device)
-    return ((packed.unsqueeze(-1) >> shifts) & 0xF).reshape(packed.shape[0], packed.shape[1] * 8)
+    out = torch.empty(
+        (packed.shape[0], packed.shape[1] * 8), dtype=torch.uint8, device=packed.device
+    )
+    for j, shift in enumerate(_AWQ_SHIFTS):
+        out[:, j::8] = ((packed >> shift) & 0xF).to(torch.uint8)
+    return out
 
 
 def _pack_k_seq(u4_kn: torch.Tensor) -> torch.Tensor:
-    shifts = torch.tensor(_SEQ_SHIFTS, dtype=torch.int32, device=u4_kn.device).view(1, 8, 1)
-    grouped = u4_kn.to(torch.int32).reshape(u4_kn.shape[0] // 8, 8, u4_kn.shape[1])
-    return (grouped << shifts).sum(dim=1).to(torch.int32).contiguous()
+    rows, cols = int(u4_kn.shape[0]), int(u4_kn.shape[1])
+    out = torch.zeros((rows // 8, cols), dtype=torch.int32, device=u4_kn.device)
+    for j, shift in enumerate(_SEQ_SHIFTS):
+        out |= (u4_kn[j::8].to(torch.int32) & 0xF) << shift
+    return out.contiguous()
 
 
 def _pack_n_seq(u4_gn: torch.Tensor) -> torch.Tensor:
-    shifts = torch.tensor(_SEQ_SHIFTS, dtype=torch.int32, device=u4_gn.device)
-    grouped = u4_gn.to(torch.int32).reshape(u4_gn.shape[0], u4_gn.shape[1] // 8, 8)
-    return (grouped << shifts).sum(dim=-1).to(torch.int32).contiguous()
+    groups, cols = int(u4_gn.shape[0]), int(u4_gn.shape[1])
+    out = torch.zeros((groups, cols // 8), dtype=torch.int32, device=u4_gn.device)
+    for j, shift in enumerate(_SEQ_SHIFTS):
+        out |= (u4_gn[:, j::8].to(torch.int32) & 0xF) << shift
+    return out.contiguous()
 
 
 def repack_w4a16_tensors(
@@ -255,4 +263,10 @@ class W4A16Method:
             raise ModelLoadError(
                 f"W4A16 dimensions ({out_features}, {in_features}) must be multiples of 8",
                 context={"out_features": out_features, "in_features": in_features},
+            )
+        num_groups = in_features // self._group_size
+        if self._packing == "packed_k" and not self._symmetric and num_groups % 8 != 0:
+            raise ModelLoadError(
+                f"asymmetric packed_k num_groups ({num_groups}) must be a multiple of 8",
+                context={"num_groups": num_groups, "group_size": self._group_size},
             )
