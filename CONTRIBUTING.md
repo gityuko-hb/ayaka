@@ -110,6 +110,21 @@ Performance claims need before/after runs on the same hardware and workload, wit
 identified. Keep the individual runs and the variance. One fast run does not justify changing a default or
 claiming a speedup for other machines.
 
+## Report benchmark results in the pull request
+
+Result files are not committed (`benchmarks/results/` and `benchmarks/history/` are ignored). The pull request, or
+the issue the measurement answers, is where results live. Report them in this order:
+
+1. One line for the environment: GPU, driver, CUDA, torch, Ayaka commit, model and precision.
+2. A table of the comparison: before, after, the change, and the spread (for example the interquartile range) with
+   the number of runs. Name every setting that differs between the columns.
+3. The command that produced it, so it can be run again.
+4. The individual runs in a collapsed block (`<details><summary>Runs</summary>` ... `</details>`): the numbers of
+   each run, or the result JSON when it is short. A comment holds at most 65,536 characters; trim the JSON to the
+   fields the table uses when it is longer.
+
+Keep the raw files on your machine until the pull request is merged, in case a reviewer asks for them.
+
 ## Rules for AI-assisted work
 
 Use agents to help investigate, implement and explain work that you can review. Verify their claims against the

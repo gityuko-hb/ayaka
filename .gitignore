@@ -222,3 +222,8 @@ third_party/
 research_notes/
 reports/
 src/
+
+# Benchmark output stays on the machine that ran it: the numbers that matter go into the pull
+# request or issue, with the environment, the spread and the command (AGENTS.md, CONTRIBUTING.md).
+benchmarks/results/
+benchmarks/history/

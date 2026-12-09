@@ -131,7 +131,7 @@ def main() -> None:
     parser.add_argument("--max-tokens", type=int, default=128)
     parser.add_argument(
         "--out",
-        default="benchmarks/results/2026-11-24-nvidia-l4/speculative/mtp_bench.json",
+        default="benchmarks/results/mtp_bench.json",
     )
     args = parser.parse_args()
 

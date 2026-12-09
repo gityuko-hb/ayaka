@@ -105,8 +105,8 @@
 
 On an NVIDIA L4 24 GB, Ayaka reads a 4,096-token prompt of Llama-3.1-8B-Instruct in fp16 at 2,393 tok/s and
 generates 15.1 tok/s after it, 0.93× the generation speed of llama.cpp on the same card and model in f16
-([bench result](benchmarks/results/2026-11-23-nvidia-l4/llama-3.1-8b-instruct/results.json),
-[comparison](benchmarks/results/2026-11-23-nvidia-l4/compare-llama-cpp-f16-llama-3.1-8b.json); both measured at commit
+([bench result](https://github.com/gityuko-hb/ayaka/blob/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results/2026-11-23-nvidia-l4/llama-3.1-8b-instruct/results.json),
+[comparison](https://github.com/gityuko-hb/ayaka/blob/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results/2026-11-23-nvidia-l4/compare-llama-cpp-f16-llama-3.1-8b.json); both measured at commit
 `46437b4`, before the SentencePiece grammar fix of #106, which leaves byte-level tokenizers such as Llama 3's unchanged).
 
 The distribution is named `ayaka-llm`, because the name `ayaka` is taken on PyPI. The package is still imported as

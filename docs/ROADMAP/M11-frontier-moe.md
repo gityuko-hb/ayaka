@@ -107,7 +107,7 @@
   - `ayaka plan` outputs full 3-tier memory budget (`VRAM`, `RAM`, `SSD`) and predicted tok/s
     estimates; refreshed benchmark suite against `llama.cpp`, Strata, and FreeToken.
 - **Exit Check:** `ayaka plan` estimates match observed startup/offload telemetry; all frontier
-  numbers committed with raw `results.json`.
+  numbers reported in their PRs with the individual runs.
 
 ### `M11-N08` — Public PyPI Release Gate: `ayaka-llm 0.2.0` GA
 - **Status:** `BLOCKED`

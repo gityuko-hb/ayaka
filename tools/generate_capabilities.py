@@ -1,20 +1,21 @@
-"""Write docs/CAPABILITIES.md from docs/capabilities.toml and the result files it names.
+"""Write docs/CAPABILITIES.md from docs/capabilities.toml.
 
     uv run python tools/generate_capabilities.py           # write the file
     uv run python tools/generate_capabilities.py --check   # exit 1 when the file differs
 
-Every number in the table is read from a result file (``ayaka bench``'s ``results.json``) and
-carries that file's path and the Ayaka version and commit that produced it. A ``[[quality]]``
-entry names the result of ``benchmarks/e2e/quant_kl.py`` for a quantized checkpoint; the page
-shows its first-token KL against the 16-bit original in a second table. A row without a result
-says ``untested``; a row that does not run says why. Nothing is rounded up: "untested" is never
-shown as "runs".
+Every number in the table is copied into the source from a published result (``ayaka bench``'s
+``results.json``), and its row links that result as ``evidence``: the pull request or issue that
+reports it, or a permalink to the file at the commit that held it. Result files are not kept in
+the repository. A ``[[quality]]`` entry records the result of ``benchmarks/e2e/quant_kl.py`` for a
+quantized checkpoint; the page shows its first-token KL against the 16-bit original in a second
+table. A row without evidence says ``untested``; a row that does not run says why. Nothing is
+rounded up: "untested" is never shown as "runs".
 """
 
 from __future__ import annotations
 
 import argparse
-import json
+import re
 import sys
 import tomllib
 from pathlib import Path
@@ -25,17 +26,40 @@ SOURCE: Final = ROOT / "docs" / "capabilities.toml"
 TARGET: Final = ROOT / "docs" / "CAPABILITIES.md"
 STATUSES: Final = ("runs", "untested", "does-not-run")
 UNTESTED: Final = "untested"
-_KEYS: Final = {"model", "precision", "machine", "status", "result", "reason"}
-_INTRO: Final = (
-    "What is known about each model, precision and machine: **runs** (a result file shows it), "
-    "**untested** (nobody ran it: not a promise either way) or **does not run** (a result file "
-    "shows it, and why). Every number comes from the result file in its row, with the version "
-    "that produced it. Prompt read is the median of the cold 4K-token prose prompt; generation is "
-    "the median after a 4K-token context; the context is what one request could hold on that run; "
-    "the last two columns are `ayaka bench`'s sanity checks (a forced tool call and a JSON "
-    "answer, each checked against its schema)."
+CHECKS: Final = ("pass", "fail", UNTESTED)
+#: Evidence is a pull request or issue of this repository, or a permalink to a file at a commit.
+EVIDENCE: Final = re.compile(
+    r"https://github\.com/gityuko-hb/ayaka/(?:(?:pull|issues)/\d+(?:#[\w-]+)?"
+    r"|blob/[0-9a-f]{40}/\S+)"
 )
-_QUALITY_KEYS: Final = {"model", "precision", "machine", "reference", "result"}
+_NUMBERS: Final = {
+    "prompt_read_tok_s": (int, float),
+    "generation_tok_s": (int, float),
+    "context_tokens": (int,),
+    "tool_call": (str,),
+    "json_answer": (str,),
+    "version": (str,),
+}
+_KEYS: Final = {"model", "precision", "machine", "status", "evidence", "reason", *_NUMBERS}
+_INTRO: Final = (
+    "What is known about each model, precision and machine: **runs** (a published result shows "
+    "it), **untested** (nobody ran it: not a promise either way) or **does not run** (a published "
+    "result shows it, and why). Every number is copied from the result linked in its row, with the "
+    "version that produced it. Prompt read is the median of the cold 4K-token prose prompt; "
+    "generation is the median after a 4K-token context; the context is what one request could hold "
+    "on that run; the last two columns are `ayaka bench`'s sanity checks (a forced tool call and a "
+    "JSON answer, each checked against its schema)."
+)
+_QUALITY_NUMBERS: Final = {
+    "commit": (str,),
+    "prompts": (int,),
+    "mean_kl_nats": (int, float),
+    "max_kl_nats": (int, float),
+    "top1_agreement": (int, float),
+    "threshold_nats": (int, float),
+    "passes": (bool,),
+}
+_QUALITY_KEYS: Final = {"model", "precision", "machine", "reference", "evidence", *_QUALITY_NUMBERS}
 _QUALITY_INTRO: Final = (
     "First-token quality of quantized checkpoints against their 16-bit original, from "
     "`benchmarks/e2e/quant_kl.py`: on fixed prompts rendered with the chat template, the "
@@ -82,10 +106,29 @@ def load_quality(path: Path = SOURCE) -> list[dict[str, Any]]:
     """The ``[[quality]]`` entries of the source file, checked; empty when it has none.
 
     Raises:
-        ValueError: If an entry lacks a key, has an unknown one, or names a missing file or one
-            that is not a ``quant_kl`` result.
+        ValueError: If an entry lacks a key, has an unknown one, a value of the wrong type, or
+            evidence that is not a link to this repository.
     """
     return _load(path)[1]
+
+
+def _check_evidence(where: str, value: object) -> None:
+    if not isinstance(value, str) or not EVIDENCE.fullmatch(value):
+        raise ValueError(
+            f"{where}: evidence must link a pull request, an issue or a file at a commit "
+            f"(https://github.com/gityuko-hb/ayaka/blob/<40-hex commit>/...), not {value!r}"
+        )
+
+
+def _check_types(where: str, entry: dict[str, Any], types: dict[str, tuple[type, ...]]) -> None:
+    for key, allowed in types.items():
+        if key not in entry:
+            continue
+        value = entry[key]
+        if isinstance(value, bool) and bool not in allowed:
+            raise ValueError(f"{where}: {key} has the wrong type")
+        if not isinstance(value, allowed):
+            raise ValueError(f"{where}: {key} has the wrong type")
 
 
 def _load(path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -103,103 +146,89 @@ def _load(path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         status = row["status"]
         if status not in STATUSES:
             raise ValueError(f"{where}: status must be one of {STATUSES}, not {status!r}")
-        if status != UNTESTED and not row.get("result"):
-            raise ValueError(f"{where}: a {status} row needs the result file that shows it")
-        if status == UNTESTED and row.get("result"):
-            raise ValueError(f"{where}: an untested row has no result; set its status")
-        if status == "does-not-run" and not row.get("reason"):
-            raise ValueError(f"{where}: a does-not-run row needs its reason")
         unknown = set(row) - _KEYS
         if unknown:
             raise ValueError(f"{where}: unknown keys {sorted(unknown)}")
-        if row.get("result") and not (ROOT / row["result"]).is_file():
-            raise ValueError(f"{where}: {row['result']} does not exist")
+        if status == UNTESTED:
+            if row.get("evidence") or set(row) & set(_NUMBERS):
+                raise ValueError(f"{where}: an untested row has no evidence and no numbers")
+            continue
+        if not row.get("evidence"):
+            raise ValueError(f"{where}: a {status} row needs the evidence that shows it")
+        _check_evidence(where, row["evidence"])
+        if status == "does-not-run":
+            if not row.get("reason"):
+                raise ValueError(f"{where}: a does-not-run row needs its reason")
+            if set(row) & set(_NUMBERS):
+                raise ValueError(f"{where}: a does-not-run row has no numbers")
+            continue
+        if not row.get("version"):
+            raise ValueError(f"{where}: a runs row needs the version that produced its result")
+        _check_types(where, row, _NUMBERS)
+        for key in ("tool_call", "json_answer"):
+            if key in row and row[key] not in CHECKS:
+                raise ValueError(f"{where}: {key} must be one of {CHECKS}")
     quality = data.get("quality", [])
     if not isinstance(quality, list):
         raise ValueError(f"{path}: quality must be a list of [[quality]] tables")
     for index, entry in enumerate(quality):
         where = f"{path}: quality {index + 1}"
         for key in sorted(_QUALITY_KEYS):
-            if not isinstance(entry.get(key), str) or not entry[key]:
+            if key not in entry or entry[key] == "":
                 raise ValueError(f"{where}: {key} is required")
         unknown = set(entry) - _QUALITY_KEYS
         if unknown:
             raise ValueError(f"{where}: unknown keys {sorted(unknown)}")
-        file = ROOT / entry["result"]
-        if not file.is_file():
-            raise ValueError(f"{where}: {entry['result']} does not exist")
-        if json.loads(file.read_text(encoding="utf-8")).get("benchmark") != "quant_kl":
-            raise ValueError(f"{where}: {entry['result']} is not a quant_kl result")
+        _check_evidence(where, entry["evidence"])
+        _check_types(where, entry, _QUALITY_NUMBERS)
     return rows, quality
 
 
-def _result(row: dict[str, Any]) -> dict[str, Any] | None:
-    if not row.get("result"):
-        return None
-    return json.loads((ROOT / row["result"]).read_text(encoding="utf-8"))
-
-
-def _median(rows: list[dict[str, Any]], **match: object) -> float | None:
-    for entry in rows:
-        if all(entry.get(key) == value for key, value in match.items()):
-            return entry.get("median_tokens_per_s")
-    return None
+def _link(evidence: str) -> str:
+    """The evidence as a link: a file's name, or ``#123`` for a pull request or issue."""
+    match = re.search(r"/(?:pull|issues)/(\d+)", evidence)
+    label = f"#{match.group(1)}" if match else evidence.rsplit("/", 1)[-1]
+    return f"[{label}]({evidence})"
 
 
 def _cells(row: dict[str, Any]) -> list[str]:
     """Prompt read at 4K, generation after 4K, context per request, the two sanity checks."""
     if row["status"] == "does-not-run":
         return ["does not run"] * 5
-    result = _result(row)
-    if row["status"] != "runs" or result is None:
+    if row["status"] != "runs":
         return [UNTESTED] * 5
-    read = _median(result["prompt_read"], group="prose", length=4096)
-    generate = _median(result["generation"], context=4096)
-    plan = result["plan"]
-    context = plan.get("engine_context_tokens") or plan.get("max_context_tokens")
-    sanity = {item["name"]: item["passed"] for item in result["sanity"]}
-
-    def check(name: str) -> str:
-        if name not in sanity:
-            return UNTESTED
-        return "pass" if sanity[name] else "fail"
-
+    read = row.get("prompt_read_tok_s")
+    generate = row.get("generation_tok_s")
+    context = row.get("context_tokens")
     return [
         f"{read:,.0f} tok/s" if read is not None else UNTESTED,
         f"{generate:,.1f} tok/s" if generate is not None else UNTESTED,
         f"{context:,} tokens" if context else UNTESTED,
-        check("tool call"),
-        check("structured output"),
+        row.get("tool_call", UNTESTED),
+        row.get("json_answer", UNTESTED),
     ]
 
 
 def _source(row: dict[str, Any]) -> str:
-    if not row.get("result"):
+    if not row.get("evidence"):
         return ""
-    result = _result(row) or {}
-    ayaka = (result.get("machine") or {}).get("ayaka") or {}
-    version = ayaka.get("version")
-    commit = (ayaka.get("commit") or "")[:7]
-    stamp = (f"ayaka {version}" + (f" @ {commit}" if commit else "")) if version else ""
-    link = f"[{Path(row['result']).name}](../{row['result']})"
-    return link + (f", {stamp}" if stamp else "")
+    version = row.get("version")
+    return _link(row["evidence"]) + (f", {version}" if version else "")
 
 
 def _quality_cells(entry: dict[str, Any]) -> list[str]:
-    result = json.loads((ROOT / entry["result"]).read_text(encoding="utf-8"))
-    commit = ((result.get("machine") or {}).get("commit") or "")[:7]
-    link = f"[{Path(entry['result']).name}](../{entry['result']})"
-    verdict = "passes" if result["passes"] else "fails"
+    commit = entry["commit"]
+    verdict = "passes" if entry["passes"] else "fails"
     return [
         entry["model"],
         entry["precision"],
         entry["machine"],
         entry["reference"],
-        str(result["prompts"]),
-        f"{result['mean_kl_nats']:.4f} ({result['max_kl_nats']:.4f})",
-        f"{result['top1_agreement']:.0%}",
-        f"{result['threshold_nats']} nats: {verdict}",
-        link + (f", @ {commit}" if commit else ""),
+        str(entry["prompts"]),
+        f"{entry['mean_kl_nats']:.4f} ({entry['max_kl_nats']:.4f})",
+        f"{entry['top1_agreement']:.0%}",
+        f"{entry['threshold_nats']} nats: {verdict}",
+        _link(entry["evidence"]) + (f", @ {commit}" if commit else ""),
     ]
 
 

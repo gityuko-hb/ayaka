@@ -214,7 +214,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Live 1024x768 screenshot HTTP serving E2E check.")
     parser.add_argument(
         "--out",
-        default="benchmarks/results/2026-11-27-nvidia-a100-sxm4-80gb/multimodal-serving-e2e.json",
+        default="benchmarks/results/multimodal-serving-e2e.json",
     )
     args = parser.parse_args()
 
