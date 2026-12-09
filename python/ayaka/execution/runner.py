@@ -38,6 +38,11 @@ matchers are the per-request state of sampling: the runner keeps them in
 :attr:`ModelRunner.penalties` and :attr:`ModelRunner.constraints`, and the engine adds, feeds and
 drops them as requests are admitted, emit tokens and end.
 
+With asynchronous scheduling a plain decode step is split in two: :meth:`ModelRunner.launch` queues
+it and returns, :meth:`ModelRunner.collect` waits for its tokens (:mod:`ayaka.execution.pipeline`).
+Between the two the engine plans and launches the next step, whose placeholder input tokens are
+copied from the sampled buffer on the device.
+
 This module imports torch. Import it through ``ayaka.execution``, which loads it on first use.
 """
 
@@ -62,6 +67,7 @@ from ayaka.execution.drafts import (
 from ayaka.execution.graph import GraphRunner
 from ayaka.execution.inputs import InputBuilder
 from ayaka.execution.measurement import draw_for_measurement
+from ayaka.execution.pipeline import LaunchedStep, Readback
 from ayaka.execution.prefill_states import prepare_prefill_states, save_prefill_checkpoints
 from ayaka.execution.prompt_logprobs import prompt_logprobs
 from ayaka.execution.speculation import SpeculationState
@@ -198,6 +204,7 @@ class ModelRunner:
             self._constraints, speculative=speculative, proposer=proposer, controller=controller
         )
         self._extra_graph_bytes = 0
+        self._readback = Readback(max_rows, self._device)
 
     @property
     def extra_graph_bytes(self) -> int:
@@ -298,7 +305,10 @@ class ModelRunner:
             proposer.rebind_kv_buffers(buffers)
 
     def release(self) -> None:
-        """Drop captured graphs, cache tensor views, and state pools."""
+        """Synchronize in-flight device work, then drop graphs, cache views, and state pools."""
+        if self._device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.synchronize()
+        self._readback.reset()
         if self._graph is not None:
             self._graph.release()
             self._graph = None
@@ -394,6 +404,7 @@ class ModelRunner:
             The step's answer; every request is releasable at once, because the call is synchronous.
         """
         started = time.perf_counter()
+        self._readback.wait_staged()
         resolved_drafts, used_proposals, draft_valid, disabled = prepare_step_drafts(
             step,
             drafts,
@@ -492,6 +503,97 @@ class ModelRunner:
         observe_step(self._spec.controller, step, output, used_proposals, elapsed)
         return output
 
+    # -- asynchronous scheduling -------------------------------------------------------------
+
+    def can_run_ahead(self, request_id: RequestId) -> bool:
+        """Whether a request may run a step before its last token is on the host.
+
+        Not with a speculative proposer, a penalty (its counts need every token) or an output
+        constraint (its matcher must take the token before the next mask).
+        """
+        return (
+            self._spec.proposer is None
+            and request_id not in self._penalties
+            and request_id not in self._constraints
+        )
+
+    def launchable(self, step: StepInput) -> bool:
+        """Whether :meth:`launch` can run ``step``: a plain decode step of requests that may
+        run ahead, without images or recurrent state."""
+        return (
+            step.mode is ForwardMode.DECODE
+            and step.num_rows == step.num_requests
+            and not step.images
+            and not step.state_slots
+            and all(self.can_run_ahead(request_id) for request_id in step.request_ids)
+        )
+
+    def launch(self, step: StepInput) -> LaunchedStep:
+        """Queue a decode step on the device and return without waiting for its tokens.
+
+        The step's placeholder tokens (:func:`~ayaka.scheduler.step.placeholder_token`) are
+        taken from the sampled tokens of the step launched before it, on the device. Read the
+        answer with :meth:`collect`, in launch order; at most two steps may be unread.
+
+        Raises:
+            EngineError: If the step is not :meth:`launchable`, or two steps are unread.
+        """
+        if not self.launchable(step):
+            raise EngineError(f"step {step.step_id} cannot be launched without waiting")
+        readback = self._readback
+        readback.wait_staged()
+        logprobs: tuple[TokenLogprob | None, ...] = ()
+        try:
+            with torch.inference_mode():
+                graph = self._graph
+                if graph is not None and graph.bucket_for(step) and not self._needs_controls(step):
+                    staged = graph.launch(step, staged_hook=readback.staged)
+                    count = staged.count
+                else:
+                    inputs = self._builder.build(step, None)
+                    readback.staged()
+                    count, drawn, _ = self._forward_queued(step, inputs)
+                    logprobs = tuple(drawn)
+                slot = readback.capture(self._builder, count)
+        except BackendError as exc:
+            readback.wait_staged()
+            failed = StepOutput(
+                step_id=step.step_id, request_ids=step.request_ids, error=exc.to_info()
+            )
+            return LaunchedStep(step=step, slot=-1, count=0, failed=failed)
+        except (torch.OutOfMemoryError, RuntimeError) as exc:
+            if not _is_oom(exc):
+                raise
+            readback.wait_staged()
+            self._builder.mark_stale()
+            gc.collect()
+            empty_cache()
+            failed = StepOutput(
+                step_id=step.step_id,
+                request_ids=step.request_ids,
+                error=OutOfMemoryError(
+                    f"step {step.step_id} ran out of device memory: {exc}"
+                ).to_info(),
+            )
+            return LaunchedStep(step=step, slot=-1, count=0, failed=failed)
+        return LaunchedStep(step=step, slot=slot, count=count, logprobs=logprobs)
+
+    def collect(self, launched: LaunchedStep) -> StepOutput:
+        """Wait for a launched step's tokens and answer it, as :meth:`execute` would have."""
+        if launched.failed is not None:
+            return launched.failed
+        step = launched.step
+        tokens = self._readback.read(launched.slot, launched.count)
+        return StepOutput(
+            step_id=step.step_id,
+            request_ids=step.request_ids,
+            tokens=tuple((token,) for token in tokens),
+            accepted=(0,) * step.num_requests,
+            logprobs=tuple(None if entry is None else (entry,) for entry in launched.logprobs)
+            if any(entry is not None for entry in launched.logprobs)
+            else (),
+        )
+
     def _forward(
         self, step: StepInput, inputs: ModelInputs
     ) -> tuple[list[TokenId], list[TokenLogprob | None], torch.Tensor]:
@@ -499,6 +601,18 @@ class ModelRunner:
 
         Returns:
             The drawn token ids, per logit row its logprobs, and final post-norm hidden states.
+        """
+        count, logprobs, hidden = self._forward_queued(step, inputs)
+        return self._builder.read_sampled(count), logprobs, hidden
+
+    def _forward_queued(
+        self, step: StepInput, inputs: ModelInputs
+    ) -> tuple[int, list[TokenLogprob | None], torch.Tensor]:
+        """As :meth:`_forward`, but leave the drawn tokens in the sampled buffer.
+
+        Returns:
+            The number of logit rows drawn, per logit row its logprobs, and final post-norm
+            hidden states.
         """
         prepare_prefill_states(step, self._state_pool, self._state_checkpoints)
         capture = (
@@ -527,7 +641,7 @@ class ModelRunner:
         save_prefill_checkpoints(step, capture, self._state_pool, self._state_checkpoints)
         count = int(inputs.logit_rows.shape[0])
         if count == 0:
-            return [], [], hidden
+            return 0, [], hidden
         logits = self._model.compute_logits(hidden.index_select(0, inputs.logit_rows))
         draft_by_req = {
             step.request_ids[index]: inputs.draft_tokens[index]
@@ -544,7 +658,7 @@ class ModelRunner:
             draft_tokens=draft_by_req,
         )
         logprobs = self._sampler.sample(logits, inputs.sampling, inputs.sampled, controls)
-        return self._builder.read_sampled(count), logprobs, hidden
+        return count, logprobs, hidden
 
     def _notify_proposer(
         self,

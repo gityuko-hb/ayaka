@@ -33,6 +33,7 @@ from ayaka.execution.staged import ModelInputs, StagedDecode, StagedVerify
 from ayaka.ops.linear_attention import LinearAttentionMetadata
 from ayaka.sampling.batch import SamplingBatch
 from ayaka.sampling.rng import resolve_seed
+from ayaka.scheduler.step import placeholder_row
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -127,6 +128,10 @@ class InputBuilder:
         self._top_p = _Mirrored((rows,), torch.float32, target)
         self._min_p = _Mirrored((rows,), torch.float32, target)
         self._sampled = _Mirrored((rows,), torch.int64, target)
+        # Rows whose input token is a placeholder, and the rows of the step before that sampled
+        # their tokens (asynchronous scheduling).
+        self._placeholder_rows = _Mirrored((requests,), torch.int64, target)
+        self._placeholder_sources = _Mirrored((requests,), torch.int64, target)
         # Host staging of a graph step's lengths and block tables, handed to the backend.
         pinned = target.type != "cpu"
         self._graph_lengths = torch.zeros(requests, dtype=torch.int32, pin_memory=pinned)
@@ -248,6 +253,7 @@ class InputBuilder:
             self._tokens.array[offset + len(known) : end] = filled
             offset = end
         self._tokens.push(offset)
+        self._take_placeholders(step)
 
         batch_rows = step.batch_rows
         if max(batch_rows) >= self._max_requests or min(batch_rows) < 0:
@@ -546,6 +552,7 @@ class InputBuilder:
         self._tokens.array[:count] = [known[0] for known in step.tokens]
         self._tokens.array[count:bucket] = 0
         self._tokens.push(bucket)
+        self._take_placeholders(step)
 
         lengths = self._graph_lengths.numpy()
         lengths[:count] = [start + 1 for start in step.start_positions]
@@ -586,6 +593,38 @@ class InputBuilder:
             if (step.state_slots or self._has_linear_attention)
             else None,
         )
+
+    def _take_placeholders(self, step: StepInput) -> None:
+        """Put the tokens the step before sampled in the rows whose input is a placeholder.
+
+        A placeholder (:func:`~ayaka.scheduler.step.placeholder_token`) names a row of the sampled
+        buffer, which still holds the step before's tokens: the copy runs on the device, after
+        that step's sampling and before this step's, so the host never waits for it.
+        """
+        pairs: list[tuple[int, int]] = []
+        row = 0
+        for index, known in enumerate(step.tokens):
+            source = placeholder_row(known[0]) if known else None
+            if source is not None:
+                pairs.append((row, source))
+            row += step.rows_per_request[index]
+        if not pairs:
+            return
+        count = len(pairs)
+        self._placeholder_rows.array[:count] = [row for row, _ in pairs]
+        self._placeholder_sources.array[:count] = [source for _, source in pairs]
+        self._placeholder_rows.push(count)
+        self._placeholder_sources.push(count)
+        sampled = self._sampled.device.index_select(0, self._placeholder_sources.device[:count])
+        self._tokens.device.index_copy_(0, self._placeholder_rows.device[:count], sampled)
+
+    def copy_sampled(self, count: int, target: torch.Tensor) -> None:
+        """Queue a copy of the first ``count`` sampled token ids into ``target``; wait for nothing.
+
+        On the CPU the copy happens now.
+        """
+        if count:
+            target[:count].copy_(self._sampled.device[:count], non_blocking=True)
 
     def read_sampled(self, count: int) -> list[TokenId]:
         """Bring the first ``count`` sampled token ids to the host; this waits for the device."""

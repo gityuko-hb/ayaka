@@ -575,6 +575,14 @@ class KVCacheManager:
             )
         self._committed[request_id] = committed
 
+    def uncommit(self, request_id: RequestId, num_tokens: int) -> None:
+        """Take back the last ``num_tokens`` tokens :meth:`commit` recorded; their room stays."""
+        require_int(num_tokens, "num_tokens")
+        committed = self._committed[request_id] - num_tokens
+        if committed < 0:
+            raise EngineError(f"request {request_id!r} uncommits more tokens than it committed")
+        self._committed[request_id] = committed
+
     def cacheable_blocks(self, request_id: RequestId) -> tuple[int, int]:
         """``(registered, full)``: blocks already named, and blocks now full."""
         committed = self._committed[request_id]

@@ -210,6 +210,7 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
             policy=args.scheduling_policy,
             preemption_policy=args.preemption_policy,
             mixed_batches=args.mixed_batches,
+            async_scheduling=args.async_scheduling,
         ),
         host_memory=HostMemoryConfig(
             enabled=host_kv,

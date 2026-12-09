@@ -761,6 +761,7 @@ def build_engine(
             loggers=(LoggingStatLogger(), *stat_loggers), log_interval=STATS_LOG_INTERVAL
         ),
         recorder=recorder,
+        async_scheduling=config.scheduler.async_scheduling,
         device=device.device,
         dtype=device.dtype.label,
         backends=device.backends,

@@ -56,6 +56,12 @@ class SchedulerConfig(ConfigMixin):
             step, so decoding goes on while prompts are prefilled; the step's
             token budget covers both. Such a step runs eagerly, not in a CUDA
             graph. Off by default; refused with speculative decoding.
+        async_scheduling: Plan the next decode step while the one before still runs, so the
+            host's scheduling and output work overlaps the device's compute (the next step's
+            input tokens are read on the device). A request with a penalty or an output
+            constraint, and every step that is not a plain decode step, still waits for its
+            answer; a request that meets a stop token runs one step more, whose token is
+            dropped. Off by default; refused with speculative decoding.
 
     Raises:
         TypeError: If a field has the wrong type.
@@ -74,6 +80,7 @@ class SchedulerConfig(ConfigMixin):
     preemption_timeout: float | None = None
     prefix_wait_timeout: float | None = 5.0
     mixed_batches: bool = False
+    async_scheduling: bool = False
 
     def __post_init__(self) -> None:
         if self.max_running is not None:
@@ -83,6 +90,11 @@ class SchedulerConfig(ConfigMixin):
         require_int(self.max_consecutive_prefills, "scheduler.max_consecutive_prefills", minimum=1)
         object.__setattr__(
             self, "mixed_batches", require_bool(self.mixed_batches, "scheduler.mixed_batches")
+        )
+        object.__setattr__(
+            self,
+            "async_scheduling",
+            require_bool(self.async_scheduling, "scheduler.async_scheduling"),
         )
         if cast("object", self.policy) not in _POLICIES:
             raise ConfigError("scheduler.policy", "INVALID_CHOICE", f"must be one of {_POLICIES}")

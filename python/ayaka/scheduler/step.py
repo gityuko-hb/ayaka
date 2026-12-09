@@ -10,6 +10,12 @@ Both live here, in the scheduler layer, and ``execution`` imports them from here
 **several rows** in one step: a prefill chunk of ``n`` tokens is ``n`` rows, and a decode step with
 ``k`` look-ahead (draft) rows is ``1 + k`` rows. The scheduler knows only the number ``k``; it fixes
 how many rows the step reserves, and the runner fills the draft rows.
+
+With asynchronous scheduling a decode step is planned while the step before it still runs, so a
+request's input token is not known yet: it is a **placeholder**, :func:`placeholder_token` of the
+request's row in the step in flight, and the runner takes the token that row sampled on the device
+(:func:`placeholder_row`). Only a decode token can be a placeholder; real token ids are never
+negative.
 """
 
 from __future__ import annotations
@@ -27,9 +33,19 @@ if TYPE_CHECKING:
     from ayaka.core.params import SamplingParams
     from ayaka.core.types import RequestId, TokenId
 
-__all__ = ["StepInput", "StepOutput"]
+__all__ = ["StepInput", "StepOutput", "placeholder_row", "placeholder_token"]
 
 _STEP_MODES: Final = frozenset({ForwardMode.PREFILL, ForwardMode.DECODE, ForwardMode.VERIFY})
+
+
+def placeholder_token(row: int) -> TokenId:
+    """The input token of a request whose token is row ``row``'s sample of the step in flight."""
+    return -1 - row
+
+
+def placeholder_row(token: TokenId) -> int | None:
+    """The row of the step in flight whose sample ``token`` stands for; ``None`` for a real id."""
+    return -1 - token if token < 0 else None
 
 
 def _require_same_length(step_id: int, lengths: dict[str, int]) -> None:
@@ -56,7 +72,8 @@ class StepInput:
         start_positions: Position of the request's first row.
         tokens: The input token of each known row, from the first row on. A prefill chunk lists all
             its rows; a decode request lists only its pending token, and the runner supplies the
-            tokens of the remaining ``rows - len(tokens)`` draft rows.
+            tokens of the remaining ``rows - len(tokens)`` draft rows. A pending token planned
+            ahead is a placeholder (:func:`placeholder_token`).
         need_logits: Whether the request needs logits; a prefill chunk that does not end the prompt
             does not, so the head is skipped.
         sampling_params: The request's frozen sampling parameters.

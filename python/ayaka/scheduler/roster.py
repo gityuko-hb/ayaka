@@ -39,6 +39,11 @@ class InFlight:
     request_ids: tuple[RequestId, ...]
     rows: tuple[int, ...]
     max_queue_delay: float = 0.0
+    #: Before the step's answer, each request was moved one token on, with a placeholder as its
+    #: pending token, so the next step could be planned (:meth:`Scheduler.run_ahead`); ``prior``
+    #: holds the pending tokens it replaced.
+    advanced: bool = False
+    prior: tuple[TokenId | None, ...] = ()
 
 
 class Roster:

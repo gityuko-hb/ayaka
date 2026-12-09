@@ -64,6 +64,7 @@ if TYPE_CHECKING:
     from ayaka.engine.output import OutputProcessor
     from ayaka.engine.profile import StartupReport
     from ayaka.engine.recorder import SessionRecorder
+    from ayaka.execution.pipeline import LaunchedStep
     from ayaka.execution.runner import ModelRunner
     from ayaka.kvcache.manager import KVCacheManager
     from ayaka.memory.budget import BudgetPlan
@@ -115,6 +116,7 @@ class EngineCore:
         startup: StartupReport | None = None,
         stats: StatLoggerManager | None = None,
         recorder: SessionRecorder | None = None,
+        async_scheduling: bool = False,
         clock: Callable[[], float] = time.perf_counter,
         device: str = "",
         dtype: str = "",
@@ -147,6 +149,10 @@ class EngineCore:
         self._dead: EngineDeadError | None = None
         self._closed = False
         self._ran_step = False
+        self._async_scheduling = async_scheduling
+        # The decode step launched ahead and not read yet, and when it was launched.
+        self._launched: LaunchedStep | None = None
+        self._launched_at = 0.0
 
     @property
     def ran_step(self) -> bool:
@@ -251,6 +257,7 @@ class EngineCore:
         return (
             self._scheduler.has_unfinished
             or self._output.num_active > 0
+            or self._launched is not None
             or (thread is not None and thread.busy)
         )
 
@@ -501,6 +508,11 @@ class EngineCore:
             for request_id, reason in thread.take_aborts():
                 scheduler.abort(request_id, reason)
         self._ran_step = False
+        launched = self._launched
+        if launched is not None:
+            self._launched = None
+            self._ran_step = True
+            return self._overlap(launched, self._launched_at, 0.0, [])
         planned = self._clock()
         step = scheduler.schedule(runner.plan_lookahead())
         schedule_seconds = self._clock() - planned
@@ -521,6 +533,8 @@ class EngineCore:
             return outputs
         self._ran_step = True
         started = self._clock()
+        if self._async_scheduling and runner.launchable(step):
+            return self._overlap(runner.launch(step), started, schedule_seconds, outputs)
         answer = runner.execute(step)
         seconds = self._clock() - started
         if answer.error is not None and answer.error.code == "out_of_memory":
@@ -542,6 +556,62 @@ class EngineCore:
         )
         if answer.error is not None:
             self._kv.check_integrity()
+        return outputs
+
+    def _overlap(
+        self,
+        launched: LaunchedStep,
+        started: float,
+        schedule_seconds: float,
+        outputs: list[RequestOutput],
+    ) -> list[RequestOutput]:
+        """Answer a launched decode step, planning and launching the next one before reading it.
+
+        The next step reads its input tokens on the device, so the host plans it, and then
+        applies this step's answer and hands its events over, while the device still runs. A
+        failed step drops the step launched behind it: that step's inputs are the failed step's.
+        """
+        scheduler = self._scheduler
+        runner = self.runner
+        ahead: LaunchedStep | None = None
+        ahead_at = 0.0
+        if launched.failed is None:
+            planned = self._clock()
+            following = scheduler.run_ahead(runner.can_run_ahead)
+            schedule_seconds += self._clock() - planned
+            if following is not None:
+                ahead_at = self._clock()
+                ahead = runner.launch(following)
+        answer = runner.collect(launched)
+        seconds = self._clock() - started
+        if answer.error is not None:
+            if ahead is not None:
+                runner.collect(ahead)
+                scheduler.drop_ahead(ahead.step.step_id)
+                ahead = None
+            scheduler.retreat()
+            if answer.error.code == "out_of_memory":
+                scheduler.recover_from_oom(answer.error)
+                self._record_iteration(scheduler.take_stats(), seconds)
+                outputs += self._deliver()
+                self._kv.check_integrity()
+                return outputs
+        applied = self._clock()
+        scheduler.update(answer)
+        counts = scheduler.take_stats()
+        outputs += self._deliver()
+        self._record_iteration(
+            counts,
+            seconds,
+            answer,
+            schedule_seconds=schedule_seconds,
+            output_seconds=self._clock() - applied,
+        )
+        if answer.error is not None:
+            self._kv.check_integrity()
+        if ahead is not None:
+            self._launched = ahead
+            self._launched_at = ahead_at
         return outputs
 
     def _record_iteration(
@@ -614,10 +684,15 @@ class EngineCore:
         if self._closed:
             return
         self._closed = True
+        self._launched = None
         if self._output_thread is not None:
             self._output_thread.close(drain=self._dead is None)
-        if self._runner is not None:
-            self._runner.release_all_speculative()
+        runner = self._runner
+        self._runner = None
+        if runner is not None:
+            runner.release_all_speculative()
+            # Synchronize in-flight async kernels/DMA and drop graphs before detaching KV pools.
+            runner.release()
         if self._recorder is not None:
             self._recorder.close()
         host_store = self._kv.host_store
@@ -626,10 +701,7 @@ class EngineCore:
         self._kv.detach_storage()
         self._input.compiler.close()
         self._tokenizer.close()
-        runner = self._runner
-        self._runner = None
         if runner is not None:
-            runner.release()
             runner_cls = type(runner)
             del runner
             gc.collect()

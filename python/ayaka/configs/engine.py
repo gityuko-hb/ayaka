@@ -99,6 +99,13 @@ class EngineConfig(ConfigMixin):
                 "mixed prefill and decode steps do not combine with speculative decoding yet; "
                 "turn one of them off",
             )
+        if self.scheduler.async_scheduling and self.speculative.enabled:
+            raise ConfigError(
+                "scheduler.async_scheduling",
+                "ASYNC_SCHEDULING_WITH_SPECULATION",
+                "asynchronous scheduling does not combine with speculative decoding yet; "
+                "turn one of them off",
+            )
         tokenizer = cast("object", self.tokenizer)
         if tokenizer is not None and not isinstance(tokenizer, TokenizerConfig):
             raise TypeError("engine.tokenizer must be a TokenizerConfig or None")

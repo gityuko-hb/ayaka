@@ -125,6 +125,34 @@ def test_a_masked_replay_waits_only_for_its_tokens(
     assert tokens[1:] == expected[1:]  # the others draw what they draw without one
 
 
+@pytest.mark.parametrize(("backends", "dtype"), CASES)
+@pytest.mark.parametrize("temperature", [0.0, 0.9], ids=["greedy", "sampled"])
+def test_a_step_planned_ahead_launches_without_waiting(
+    backends: tuple[str, ...], dtype: DType, temperature: float
+) -> None:
+    """Asynchronous scheduling: the step planned ahead takes its input tokens from the step in
+    flight on the device, so launching it never waits; its tokens are the synchronous ones."""
+    stack = _stack(backends, dtype, graphs=True)
+    _add(stack, temperature)
+    runner, scheduler = stack.runner, stack.scheduler
+    launched = runner.launch(_decode_step(stack))
+    ahead = scheduler.run_ahead(runner.can_run_ahead)
+    assert ahead is not None
+
+    with torch.inference_mode(), no_device_sync(strict=True):
+        second = runner.launch(ahead)
+    scheduler.update(runner.collect(launched))
+    tokens = runner.collect(second).tokens
+
+    plain = _stack(backends, dtype, graphs=True)
+    _add(plain, temperature)
+    first = _decode_step(plain)
+    plain.scheduler.update(plain.runner.execute(first))
+    following = plain.scheduler.schedule()
+    assert following is not None
+    assert tokens == plain.runner.execute(following).tokens
+
+
 def test_the_guard_catches_a_hidden_synchronisation() -> None:
     """The guard is real: a ``.item()`` inside it fails."""
     with pytest.raises(RuntimeError, match="synchroniz"), no_device_sync(strict=True):

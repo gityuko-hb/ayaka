@@ -339,6 +339,12 @@ def _scheduling_flags(command: argparse.ArgumentParser) -> None:
         "such steps run without CUDA graphs (off)",
     )
     order.add_argument(
+        "--async-scheduling",
+        action="store_true",
+        help="plan each decode step while the one before still runs on the device, so host "
+        "work overlaps compute; not with speculative decoding (off)",
+    )
+    order.add_argument(
         "--scheduling-policy",
         choices=("fcfs", "priority", "cache_aware"),
         default="fcfs",
