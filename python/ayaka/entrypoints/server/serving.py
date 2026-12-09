@@ -379,12 +379,14 @@ class Serving(PromptPreparation):
         rendered: RenderedChat | None = None,
         tool_schemas: ToolSchemas | None = None,
         prediction: str | None = None,
+        priority: int = 0,
     ) -> Generation:
         """Admit a tokenized request; ``sampling.n`` choices get one output parser each.
 
         ``tools_in_prompt`` without ``tools`` is ``tool_choice: none``: the prompt shows the tools
         but the model may not call them, so the answer ends where it opens a call (see
-        :meth:`_stop_at_tool_call`).
+        :meth:`_stop_at_tool_call`). ``priority`` orders the engine's queue when it runs with the
+        ``priority`` scheduling policy.
 
         Raises:
             UnsupportedFeatureError, InvalidRequestError, OverloadedError: As the engine's
@@ -409,6 +411,7 @@ class Serving(PromptPreparation):
             images=images,
             image_spans=image_spans,
             prediction=prediction,
+            priority=priority,
         )
         try:
             try:

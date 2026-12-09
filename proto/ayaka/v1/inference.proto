@@ -196,6 +196,8 @@ message RequestOutputChunk {
   optional Usage usage = 4;
   optional RequestMetrics metrics = 5;
   optional ErrorInfo error = 6;
+  // With SamplingParams.prompt_logprobs: every prompt token after the first, sent once.
+  repeated TokenLogprob prompt_logprobs = 7;
 }
 
 message AbortRequest {

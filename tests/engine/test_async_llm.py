@@ -132,8 +132,8 @@ class TestGenerate:
         self, checkpoint: TinyCheckpoint
     ) -> None:
         async def body(llm: AsyncLLM) -> None:
-            with pytest.raises(UnsupportedFeatureError, match="prompt_logprobs"):
-                await llm.add(_request("lp", "x", 2, prompt_logprobs=1))
+            with pytest.raises(UnsupportedFeatureError, match="return_sampling_support"):
+                await llm.add(_request("lp", "x", 2, return_sampling_support=True))
             assert llm.num_streams == 0
             # The engine is still fine.
             assert len(await _collect(await llm.add(_request("ok", "x", 2)))) >= 1

@@ -13,6 +13,9 @@ How the request maps:
   file search, code interpreter...) are left out with an info log line: only the provider can run
   them. ``strict: true`` is refused: it needs structured output.
 * ``reasoning.effort`` is a hint: the model reasons as it was trained to.
+* Sampling reads ``temperature``, ``top_p`` and the extension fields every endpoint shares
+  (:mod:`ayaka.entrypoints.wire.sampling`). ``top_logprobs``, or ``include`` naming
+  ``message.output_text.logprobs``, adds token logprobs to every ``output_text`` part and delta.
 
 A streamed answer::
 
@@ -46,6 +49,7 @@ from ayaka.entrypoints.conversation import (
     OutputRequest,
     ReasoningDelta,
     TextDelta,
+    TokenLogprobs,
     ToolCall,
     ToolCallDelta,
     ToolCallEnd,
@@ -59,15 +63,19 @@ from ayaka.entrypoints.render.reasoning import ThinkingRequest, parse_reasoning_
 from ayaka.entrypoints.render.selection import RenderRequest
 from ayaka.entrypoints.server.failures import responses_code
 from ayaka.entrypoints.server.http import read_body
-from ayaka.entrypoints.server.openai.protocol import response_format
+from ayaka.entrypoints.server.openai.protocol import chat_logprobs, response_format
 from ayaka.entrypoints.server.serving import REQUEST_ID, SERVING
 from ayaka.entrypoints.server.stream import KEEPALIVE_COMMENT, sse_json
 from ayaka.entrypoints.wire.policy import apply_policy
 from ayaka.entrypoints.wire.reader import JsonObject, SamplingFields
+from ayaka.entrypoints.wire.sampling import read_priority, read_sampling
 from ayaka.multimodal.png import decode_data_url_image
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from ayaka.core.multimodal import ImageInput
+    from ayaka.core.outputs import TokenLogprob
     from ayaka.entrypoints.conversation import Collected, Conversation, OutputEvent
 
 __all__ = [
@@ -124,6 +132,7 @@ class ResponsesRequest:
     truncation: Literal["disabled", "auto"] = "disabled"
     thinking: ThinkingRequest = dataclasses.field(default_factory=ThinkingRequest)
     named_tool_choice: bool = False
+    priority: int = 0
 
 
 def parse_responses_request(body: JsonObject) -> ResponsesRequest:
@@ -172,9 +181,7 @@ def parse_responses_request(body: JsonObject) -> ResponsesRequest:
     return ResponsesRequest(
         model=body.string("model"),
         conversation=builder.build(),
-        sampling=SamplingFields(
-            {"temperature": body.number("temperature"), "top_p": body.number("top_p")}
-        ),
+        sampling=read_sampling(body, "/v1/responses", logprobs=_logprobs(body)),
         max_tokens=max_tokens,
         stream=body.flag("stream"),
         tools=tools,
@@ -186,7 +193,21 @@ def parse_responses_request(body: JsonObject) -> ResponsesRequest:
         truncation=truncation,
         thinking=thinking,
         named_tool_choice=constrained not in ("auto", "required"),
+        priority=read_priority(body),
     )
+
+
+#: The ``include`` value that asks for the logprobs of the answer's tokens.
+_LOGPROBS_INCLUDE = "message.output_text.logprobs"
+
+
+def _logprobs(body: JsonObject) -> int | None:
+    """Alternatives per token the request asks for: ``top_logprobs``, 0 with only ``include``."""
+    top = body.integer("top_logprobs")
+    include = body.array("include") or []
+    if top is None and _LOGPROBS_INCLUDE in include:
+        return 0
+    return top
 
 
 def _parse_responses_thinking(reasoning: JsonObject | None) -> ThinkingRequest:
@@ -415,12 +436,20 @@ def _reasoning_item(item_id: str, text: str) -> dict[str, object]:
     }
 
 
-def _text_part(text: str) -> dict[str, object]:
-    return {"type": "output_text", "text": text, "annotations": [], "logprobs": []}
+def _logprob_items(entries: Sequence[TokenLogprob]) -> list[object]:
+    """Token logprobs in the Responses shape, which is Chat Completions' ``content`` list."""
+    content = chat_logprobs(entries)["content"]
+    return list(cast("list[object]", content))
 
 
-def _message_item(item_id: str, text: str, status: str) -> dict[str, object]:
-    content = [_text_part(text)] if status == "completed" else []
+def _text_part(text: str, logprobs: Sequence[object] = ()) -> dict[str, object]:
+    return {"type": "output_text", "text": text, "annotations": [], "logprobs": list(logprobs)}
+
+
+def _message_item(
+    item_id: str, text: str, status: str, logprobs: Sequence[object] = ()
+) -> dict[str, object]:
+    content = [_text_part(text, logprobs)] if status == "completed" else []
     return {
         "id": item_id,
         "type": "message",
@@ -444,12 +473,16 @@ def _call_item(
 
 
 def response_output(answer: Collected, public_id: str) -> list[dict[str, object]]:
-    """The output items of a whole answer: reasoning, then the message, then the calls."""
+    """The output items of a whole answer: reasoning, then the message, then the calls.
+
+    Token logprobs, when the request asked for them, go to the message's ``output_text`` part.
+    """
     items: list[dict[str, object]] = []
     if answer.reasoning:
         items.append(_reasoning_item(f"rs_{public_id}_0", answer.reasoning))
     if answer.text:
-        items.append(_message_item(f"msg_{public_id}_0", answer.text, "completed"))
+        logprobs = _logprob_items(answer.logprobs)
+        items.append(_message_item(f"msg_{public_id}_0", answer.text, "completed", logprobs))
     for i, call in enumerate(answer.tool_calls):
         items.append(
             _call_item(f"fc_{public_id}_{i}", call.id, call.name, call.arguments, "completed")
@@ -484,6 +517,11 @@ class ResponsesStreamEncoder:
         self._item_id = ""
         self._calls: dict[int, tuple[int, dict[str, object]]] = {}  # index -> output index, item
         self._arguments: dict[int, list[str]] = {}  # index -> the open call's argument pieces
+        # Token logprobs follow the text of their step: with a message open they go out at once
+        # on an output_text delta of no text; before the message opens (a reasoning block) they
+        # wait for its first delta. The done event and the part carry every one of the message's.
+        self._pending_logprobs: list[object] = []
+        self._message_logprobs: list[object] = []
 
     def _event(self, kind: str, **fields: object) -> bytes:
         payload: dict[str, object] = {"type": kind, "sequence_number": self._sequence, **fields}
@@ -537,6 +575,11 @@ class ResponsesStreamEncoder:
                     name=item["name"],
                     arguments=item["arguments"],
                 ) + self._event("response.output_item.done", output_index=position, item=item)
+            case TokenLogprobs(entries):
+                if self._open == "reasoning":
+                    return b""
+                self._pending_logprobs += _logprob_items(entries)
+                return self._delta("message", "") if self._open == "message" else b""
             case UsageEvent():
                 self._snapshot.usage = event
                 return b""
@@ -571,6 +614,7 @@ class ResponsesStreamEncoder:
             self._item_id = f"{prefix}_{self._public}_{count}"
             self._open = kind
             self._texts.clear()
+            self._message_logprobs = []
             item: dict[str, object] = (
                 {"id": self._item_id, "type": "reasoning", "summary": [], "content": []}
                 if kind == "reasoning"
@@ -595,13 +639,15 @@ class ResponsesStreamEncoder:
                 content_index=0,
                 delta=text,
             )
+        logprobs, self._pending_logprobs = self._pending_logprobs, []
+        self._message_logprobs += logprobs
         return frames + self._event(
             "response.output_text.delta",
             item_id=self._item_id,
             output_index=position,
             content_index=0,
             delta=text,
-            logprobs=[],
+            logprobs=logprobs,
         )
 
     def _close(self) -> bytes:
@@ -619,20 +665,22 @@ class ResponsesStreamEncoder:
                 text=text,
             )
         else:
-            item = _message_item(item_id, text, "completed")
+            logprobs = self._message_logprobs + self._pending_logprobs
+            self._pending_logprobs = []
+            item = _message_item(item_id, text, "completed", logprobs)
             frames = self._event(
                 "response.output_text.done",
                 item_id=item_id,
                 output_index=position,
                 content_index=0,
                 text=text,
-                logprobs=[],
+                logprobs=logprobs,
             ) + self._event(
                 "response.content_part.done",
                 item_id=item_id,
                 output_index=position,
                 content_index=0,
-                part=_text_part(text),
+                part=_text_part(text, logprobs),
             )
         self._output[position] = item
         self._open = None
@@ -680,6 +728,7 @@ async def create_response(request: web.Request) -> web.StreamResponse:
         image_spans=rendered.image_spans,
         rendered=rendered,
         tool_schemas=ToolSchemas.from_tools(conversation.tools) if conversation.tools else None,
+        priority=responses.priority,
     )
     snapshot = _Snapshot(
         f"resp_{public_id}",

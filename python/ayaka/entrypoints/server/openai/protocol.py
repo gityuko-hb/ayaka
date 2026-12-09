@@ -7,8 +7,8 @@ Reading follows one policy for every field:
   add fields faster than servers learn them.
 * A known field that would change the answer and that Ayaka cannot honour is refused with 400,
   naming it. Nothing is accepted and then quietly done differently.
-* Sampling fields go to ``SamplingParams`` as they are; the engine refuses the ones it cannot
-  serve yet (``prompt_logprobs``) with ``UnsupportedFeatureError``.
+* Sampling fields are read by :func:`~ayaka.entrypoints.wire.sampling.read_sampling`, the same
+  reader every generation endpoint uses, and go to ``SamplingParams`` as they are.
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ from ayaka.entrypoints.render.reasoning import ThinkingRequest, parse_reasoning_
 from ayaka.entrypoints.server.openai.prediction import parse_prediction
 from ayaka.entrypoints.wire.policy import apply_policy
 from ayaka.entrypoints.wire.reader import JsonObject, SamplingFields
+from ayaka.entrypoints.wire.sampling import read_priority, read_sampling
 from ayaka.multimodal.png import decode_data_url_image
 
 if TYPE_CHECKING:
@@ -74,64 +75,24 @@ def openai_error(failure: ApiFailure) -> dict[str, object]:
     }
 
 
+def _prompt_logprobs(body: JsonObject) -> int | None:
+    """``prompt_logprobs`` (a vLLM extension): alternatives per prompt token, or ``None``.
+
+    The prompt's logprobs come once, in the whole answer; a stream has nowhere to put them.
+    """
+    value = body.integer("prompt_logprobs")
+    if value is not None and body.flag("stream"):
+        raise _unsupported("prompt_logprobs", "not available with stream; send it without")
+    return value
+
+
 def _unsupported(field: str, why: str) -> UnsupportedFeatureError:
     return UnsupportedFeatureError(
         f"{field}: {why}", context={"features": (field,), "param": field}
     )
 
 
-# -- sampling ---------------------------------------------------------------------------------
-
-
-def _stop(body: JsonObject) -> tuple[str, ...] | None:
-    value = body.raw("stop")
-    if value is None:
-        return None
-    if isinstance(value, str):
-        return (value,)
-    if isinstance(value, list) and all(
-        isinstance(item, str) for item in cast("list[object]", value)
-    ):
-        return tuple(cast("list[str]", value))
-    raise InvalidRequestError(
-        "stop: must be a string or an array of strings", context={"param": "stop"}
-    )
-
-
-def _logit_bias(body: JsonObject) -> dict[int, float] | None:
-    bias = body.child("logit_bias")
-    if bias is None:
-        return None
-    result: dict[int, float] = {}
-    for key, value in bias.data.items():
-        if not key.isdigit() or isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise InvalidRequestError(
-                "logit_bias: keys must be token ids and values numbers",
-                context={"param": "logit_bias"},
-            )
-        result[int(key)] = float(value)
-    return result
-
-
-def _sampling(body: JsonObject, *, logprobs: int | None) -> SamplingFields:
-    """The sampling fields; the server adds ``max_tokens`` once it knows the prompt's length."""
-    fields: dict[str, object] = {
-        "n": body.integer("n"),
-        "temperature": body.number("temperature"),
-        "top_p": body.number("top_p"),
-        "top_k": body.integer("top_k"),
-        "min_p": body.number("min_p"),
-        "presence_penalty": body.number("presence_penalty"),
-        "frequency_penalty": body.number("frequency_penalty"),
-        "repetition_penalty": body.number("repetition_penalty"),
-        "seed": body.integer("seed"),
-        "stop": _stop(body),
-        "logit_bias": _logit_bias(body),
-        "logprobs": logprobs,
-        "min_tokens": body.integer("min_tokens"),
-        "ignore_eos": body.raw("ignore_eos"),
-    }
-    return SamplingFields(fields)
+# -- stream options ---------------------------------------------------------------------------
 
 
 def _stream_options(body: JsonObject) -> bool:
@@ -176,6 +137,7 @@ class ChatRequest:
     continue_final_message: bool = False
     named_tool_choice: bool = False
     prediction: str | None = None
+    priority: int = 0
 
 
 def parse_chat_request(body: JsonObject) -> ChatRequest:
@@ -278,7 +240,12 @@ def parse_chat_request(body: JsonObject) -> ChatRequest:
     return ChatRequest(
         model=body.string("model"),
         conversation=conversation,
-        sampling=_sampling(body, logprobs=logprobs),
+        sampling=read_sampling(
+            body,
+            "/v1/chat/completions",
+            logprobs=logprobs,
+            prompt_logprobs=_prompt_logprobs(body),
+        ),
         max_tokens=max_tokens,
         stream=body.flag("stream"),
         include_usage=_stream_options(body),
@@ -299,6 +266,7 @@ def parse_chat_request(body: JsonObject) -> ChatRequest:
         continue_final_message=continue_final,
         named_tool_choice=choice not in ("auto", "required"),
         prediction=parse_prediction(body.child("prediction")),
+        priority=read_priority(body),
     )
 
 
@@ -553,6 +521,7 @@ class CompletionRequest:
     max_tokens: int | None
     stream: bool
     include_usage: bool
+    priority: int = 0
 
 
 def parse_completion_request(body: JsonObject) -> CompletionRequest:
@@ -572,10 +541,16 @@ def parse_completion_request(body: JsonObject) -> CompletionRequest:
     return CompletionRequest(
         model=body.string("model"),
         prompt=_prompt(body),
-        sampling=_sampling(body, logprobs=body.integer("logprobs")),
+        sampling=read_sampling(
+            body,
+            "/v1/completions",
+            logprobs=body.integer("logprobs"),
+            prompt_logprobs=_prompt_logprobs(body),
+        ),
         max_tokens=16 if max_tokens is None else max_tokens,
         stream=body.flag("stream"),
         include_usage=_stream_options(body),
+        priority=read_priority(body),
     )
 
 
@@ -621,6 +596,28 @@ def chat_logprobs(entries: Sequence[TokenLogprob]) -> dict[str, object]:
         ]
         content.append(body)
     return {"content": content, "refusal": None}
+
+
+def prompt_logprobs_body(entries: Sequence[TokenLogprob]) -> list[dict[str, object] | None]:
+    """The top-level ``prompt_logprobs`` of an answer, in vLLM's shape.
+
+    One item per prompt token: ``None`` for the first (nothing comes before it), then a map from
+    token id (as text) to ``{logprob, rank, decoded_token}`` holding the prompt token and its
+    alternatives.
+    """
+    items: list[dict[str, object] | None] = [None]
+    for entry in entries:
+        names = entry.top_decoded or ("",) * len(entry.top)
+        tokens: dict[str, object] = {}
+        for rank, (name, (token, logprob)) in enumerate(zip(names, entry.top, strict=True), 1):
+            tokens[str(token)] = {"logprob": logprob, "rank": rank, "decoded_token": name}
+        tokens[str(entry.token_id)] = {
+            "logprob": entry.logprob,
+            "rank": entry.rank,
+            "decoded_token": entry.decoded or "",
+        }
+        items.append(tokens)
+    return items
 
 
 def completion_logprobs(entries: Sequence[TokenLogprob], offset: int = 0) -> dict[str, object]:

@@ -37,12 +37,13 @@ import time
 from collections import deque
 from typing import TYPE_CHECKING, Final, Protocol
 
-from ayaka.entrypoints.conversation import ErrorEvent, FinishEvent
+from ayaka.entrypoints.conversation import ErrorEvent, FinishEvent, PromptLogprobs
 
 if TYPE_CHECKING:
     from asyncio import WriteTransport
     from collections.abc import Callable, Sequence
 
+    from ayaka.core.outputs import RequestOutput
     from ayaka.engine.async_llm import RequestStream
     from ayaka.entrypoints.conversation import OutputEvent
     from ayaka.entrypoints.parsers.output import EventParser
@@ -56,6 +57,7 @@ __all__ = [
     "StreamWatchdog",
     "Writer",
     "collect_events",
+    "feed_events",
     "pump",
     "sse_comment",
     "sse_json",
@@ -360,7 +362,7 @@ async def pump(
                 if watch.take_keepalive():
                     await _write(watch, writer, encoder.keepalive())
                 continue
-            events = parser.feed(output)
+            events = feed_events(parser, output)
             if observe is not None:
                 observe(events)
             frames = b"".join(encoder.encode(event) for event in events)
@@ -387,12 +389,20 @@ async def collect_events(
     """Every event of a request that is answered in one response, up to the terminal one."""
     events: list[OutputEvent] = []
     async for output in stream:
-        batch = parser.feed(output)
+        batch = feed_events(parser, output)
         if observe is not None:
             observe(batch)
         events += batch
         if _terminal(batch) is not None:
             break
+    return events
+
+
+def feed_events(parser: EventParser, output: RequestOutput) -> list[OutputEvent]:
+    """The events of ``output``: its prompt logprobs, when it carries them, then the parser's."""
+    events = parser.feed(output)
+    if output.prompt_logprobs is not None:
+        events.insert(0, PromptLogprobs(output.prompt_logprobs))
     return events
 
 

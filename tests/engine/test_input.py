@@ -147,12 +147,18 @@ class TestRefusals:
             processor.process(_request("x", return_sampling_support=True))
 
     def test_every_unsupported_feature_of_a_request_is_named(self) -> None:
-        sampling = SamplingParams(return_sampling_support=True, prompt_logprobs=2)
+        sampling = SamplingParams(return_sampling_support=True, stop=("END",))
 
         with pytest.raises(UnsupportedFeatureError) as info:
-            require_supported(sampling)
+            require_supported(sampling, can_decode_text=False)
 
-        assert info.value.context["features"] == ("prompt_logprobs", "return_sampling_support")
+        assert info.value.context["features"] == (
+            "return_sampling_support",
+            "stop strings without a tokenizer",
+        )
+
+    def test_prompt_logprobs_are_supported(self) -> None:
+        require_supported(SamplingParams(prompt_logprobs=2))
 
     def test_the_defaults_and_the_plain_samplers_are_supported(self) -> None:
         require_supported(SamplingParams())

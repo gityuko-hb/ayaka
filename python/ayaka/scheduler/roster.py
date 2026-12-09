@@ -135,6 +135,7 @@ class Roster:
                 stop_reason=stop_reason,
                 error=error,
                 logprobs=logprobs,
+                prompt_logprobs=request.take_prompt_logprobs(),
                 cached_tokens=request.cached_tokens,
                 cache_written_tokens=request.cache_written_tokens,
                 accepted_prediction_tokens=prediction[0],

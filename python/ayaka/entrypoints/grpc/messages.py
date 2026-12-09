@@ -319,6 +319,11 @@ def encode_request_output(output: RequestOutput) -> dict[str, object]:
             else None
         ),
         "error": error_info_to_wire(output.error) if output.error is not None else None,
+        "prompt_logprobs": (
+            [encode_logprob(lp) for lp in output.prompt_logprobs]
+            if output.prompt_logprobs is not None
+            else None
+        ),
     }
 
 
@@ -387,6 +392,12 @@ def decode_request_output(data: dict[str, object]) -> RequestOutput:
         if isinstance(err_raw, dict)
         else None
     )
+    prompt_logprobs_raw = data.get("prompt_logprobs")
+    prompt_logprobs = (
+        tuple(decode_logprob(lp) for lp in cast("list[dict[str, object]]", prompt_logprobs_raw))
+        if isinstance(prompt_logprobs_raw, list)
+        else None
+    )
     return RequestOutput(
         request_id=RequestId(str(data["request_id"])),
         prompt_token_ids=(
@@ -399,6 +410,7 @@ def decode_request_output(data: dict[str, object]) -> RequestOutput:
         usage=usage,
         metrics=metrics,
         error=error,
+        prompt_logprobs=prompt_logprobs,
     )
 
 

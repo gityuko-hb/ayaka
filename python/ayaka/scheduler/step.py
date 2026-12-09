@@ -66,6 +66,10 @@ class StepInput:
             selects an independent random stream. Empty means 0 for every request.
         output_lengths: Per request, the tokens it emitted before this step; ``min_tokens``
             counts from it. Empty means 0 for every request.
+        prompt_targets: In a prefill step, per request that asked for ``prompt_logprobs``, the
+            prompt token each row of its chunk is followed by, while that token is still part of
+            the prompt (the last prompt position has none); empty for every other request. Empty
+            means no request of the step asked.
 
     Raises:
         EngineError: If the fields disagree, a row count is below 1, or the mode does not fit the
@@ -90,6 +94,7 @@ class StepInput:
     images: tuple[tuple[ImageInput, ...], ...] = ()
     image_spans: tuple[tuple[ImageSpan, ...], ...] = ()
     prompt_lengths: tuple[int, ...] = ()
+    prompt_targets: tuple[tuple[TokenId, ...], ...] = ()
 
     def __post_init__(self) -> None:
         lengths = {
@@ -116,6 +121,7 @@ class StepInput:
             ("images", self.images),
             ("image_spans", self.image_spans),
             ("prompt_lengths", self.prompt_lengths),
+            ("prompt_targets", self.prompt_targets),
         ):
             if values:
                 lengths[name] = len(values)
@@ -181,6 +187,8 @@ class StepOutput:
             ``a`` drafts were accepted. May be empty only when ``error`` is set.
         accepted: Per request, accepted drafts; empty means none anywhere.
         logprobs: Per request, one entry per produced token or ``None``; empty means no logprobs.
+        prompt_logprobs: In a prefill step, per request, the logprobs of its
+            ``StepInput.prompt_targets``, one per target in order; empty means none in the step.
         releasable: Requests whose resources the runner no longer reads, so the scheduler may free
             their KV. ``None`` means every request of this step (the synchronous case). With a
             lagging runner it also lists requests that finished in an earlier step; the scheduler
@@ -196,6 +204,7 @@ class StepOutput:
     tokens: tuple[tuple[TokenId, ...], ...] = ()
     accepted: tuple[int, ...] = ()
     logprobs: tuple[tuple[TokenLogprob, ...] | None, ...] = ()
+    prompt_logprobs: tuple[tuple[TokenLogprob, ...], ...] = ()
     releasable: tuple[RequestId, ...] | None = None
     error: ErrorInfo | None = None
     spec_drafted: tuple[int, ...] = ()
@@ -217,6 +226,7 @@ class StepOutput:
             ("spec_drafted", self.spec_drafted),
             ("spec_prediction_accepted", self.spec_prediction_accepted),
             ("spec_prediction_rejected", self.spec_prediction_rejected),
+            ("prompt_logprobs", self.prompt_logprobs),
         ):
             if values and len(values) != count:
                 raise EngineError(

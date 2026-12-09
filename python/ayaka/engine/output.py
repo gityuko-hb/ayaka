@@ -80,6 +80,9 @@ class _Family:
     cache_written_tokens: int = 0
     accepted_prediction_tokens: int = 0
     rejected_prediction_tokens: int = 0
+    # With prompt_logprobs: the first sequence's, until an output carries them (then ``sent``).
+    prompt_logprobs: tuple[TokenLogprob, ...] | None = None
+    prompt_logprobs_sent: bool = False
 
     def usage(self) -> Usage:
         """The request's usage: its prompt counts once, however many sequences it has.
@@ -265,6 +268,8 @@ class OutputProcessor:
         sequence.cache_written_tokens = written
         family.accepted_prediction_tokens += event.accepted_prediction_tokens
         family.rejected_prediction_tokens += event.rejected_prediction_tokens
+        if event.prompt_logprobs is not None and family.prompt_logprobs is None:
+            family.prompt_logprobs = self._named(event.prompt_logprobs)
         if kept and family.first_token_at is None:
             family.first_token_at = now
         detokenizer = sequence.detokenizer
@@ -340,11 +345,18 @@ class OutputProcessor:
         if tokenizer is None:
             return entries
 
+        cache: dict[TokenId, str] = {}
+
         def text(token: TokenId) -> str:
+            found = cache.get(token)
+            if found is not None:
+                return found
             try:
-                return tokenizer.decode([token])
+                decoded = tokenizer.decode([token])
             except (ValueError, KeyError, IndexError):
-                return ""
+                decoded = ""
+            cache[token] = decoded
+            return decoded
 
         return tuple(
             replace(
@@ -373,6 +385,9 @@ class OutputProcessor:
         finished: bool,
         error: ErrorInfo | None = None,
     ) -> RequestOutput:
+        prompt_logprobs: tuple[TokenLogprob, ...] | None = None
+        if family.prompt_logprobs is not None and not family.prompt_logprobs_sent:
+            prompt_logprobs, family.prompt_logprobs_sent = family.prompt_logprobs, True
         return RequestOutput(
             request_id=family.parent,
             prompt_token_ids=family.prompt,
@@ -381,6 +396,7 @@ class OutputProcessor:
             usage=family.usage(),
             metrics=self._metrics(family) if finished else None,
             error=error,
+            prompt_logprobs=prompt_logprobs,
         )
 
     def _metrics(self, family: _Family) -> RequestMetrics:

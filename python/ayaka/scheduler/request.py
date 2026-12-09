@@ -22,7 +22,7 @@ from ayaka.core.errors import EngineError
 from ayaka.core.types import FinishReason
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Collection, Sequence
 
     from ayaka.core.errors import ErrorInfo
     from ayaka.core.multimodal import ImageInput, ImageSpan
@@ -81,6 +81,8 @@ class RequestEvent:
         stop_reason: The stop token id that ended the request, if one did.
         error: Why the request ended with ``ERROR``, ``TIMEOUT``, or ``LENGTH`` because of memory.
         logprobs: Logprobs of ``token_ids`` when the runner supplied them.
+        prompt_logprobs: With ``prompt_logprobs``, the logprob of every prompt token after the
+            first, once: on the first event after the whole prompt was computed.
         cached_tokens: Prompt tokens whose KV came from the prefix cache; known once the
             request runs, 0 before.
         cache_written_tokens: Prompt tokens this request computed and registered in the prefix
@@ -93,6 +95,7 @@ class RequestEvent:
     stop_reason: TokenId | None = None
     error: ErrorInfo | None = None
     logprobs: tuple[TokenLogprob, ...] | None = None
+    prompt_logprobs: tuple[TokenLogprob, ...] | None = None
     cached_tokens: int = 0
     cache_written_tokens: int = 0
     accepted_prediction_tokens: int = 0
@@ -102,6 +105,10 @@ class RequestEvent:
     def finished(self) -> bool:
         """Whether this is the last event of the request."""
         return self.finish_reason is not None
+
+
+def _empty_logprobs() -> list[TokenLogprob]:
+    return []
 
 
 @dataclass(slots=True, eq=False, kw_only=True)
@@ -130,6 +137,8 @@ class Request:
         sequence_index: Which output sequence of a parent with ``n > 1`` this request is.
         blocked_on: A sibling whose prompt prefill this request waits for, so it can attach the
             shared prefix instead of computing it again; ``None`` for no wait.
+        prompt_logprobs: With ``prompt_logprobs``, the logprobs of the prompt tokens computed so
+            far: entry ``i`` is for prompt position ``i + 1``. ``None`` once they were reported.
     """
 
     request_id: RequestId
@@ -159,6 +168,7 @@ class Request:
     resuming: bool = False
     images: tuple[ImageInput, ...] = ()
     image_spans: tuple[ImageSpan, ...] = ()
+    prompt_logprobs: list[TokenLogprob] | None = field(default_factory=_empty_logprobs)
     _status: RequestStatus = field(default=RequestStatus.WAITING, init=False)
 
     @classmethod
@@ -190,6 +200,28 @@ class Request:
     def status(self) -> RequestStatus:
         """The current status; change it only through :meth:`move_to`."""
         return self._status
+
+    def record_prompt_logprobs(self, start: int, entries: Sequence[TokenLogprob]) -> None:
+        """Keep the logprobs of the prompt tokens after position ``start``, once each.
+
+        A request that is preempted and resumed computes its prompt again; the entries for
+        positions it already has are dropped.
+        """
+        kept = self.prompt_logprobs
+        if kept is None:
+            return
+        for offset, entry in enumerate(entries):
+            if start + offset == len(kept):
+                kept.append(entry)
+
+    def take_prompt_logprobs(self) -> tuple[TokenLogprob, ...] | None:
+        """The prompt logprobs to report now: all of them, once the prompt is computed."""
+        if self.params.prompt_logprobs is None or self.prompt_logprobs is None:
+            return None
+        if self.is_prefilling:
+            return None
+        entries, self.prompt_logprobs = tuple(self.prompt_logprobs), None
+        return entries
 
     @property
     def prompt_length(self) -> int:

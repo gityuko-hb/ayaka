@@ -1,7 +1,8 @@
 """Reading request bodies: the field reader and the table of what each field means.
 
 ``JsonObject`` reads one JSON object field by field; ``ENDPOINTS`` and ``apply_policy`` say, per
-endpoint, which fields are read, hints, ignored or refused. Nothing here imports aiohttp.
+endpoint, which fields are read, hints, ignored or refused; ``read_sampling`` reads the sampling
+fields of every generation endpoint the same way. Nothing here imports aiohttp.
 """
 
 from __future__ import annotations
@@ -20,14 +21,24 @@ if TYPE_CHECKING:
         wire_reference,
     )
     from ayaka.entrypoints.wire.reader import JsonObject, sampling_params
+    from ayaka.entrypoints.wire.sampling import (
+        ENDPOINT_SAMPLING,
+        EXTENSION_FIELDS,
+        read_priority,
+        read_sampling,
+    )
 
 __all__ = [
     "ENDPOINTS",
+    "ENDPOINT_SAMPLING",
+    "EXTENSION_FIELDS",
     "EndpointPolicy",
     "FieldRule",
     "JsonObject",
     "Rule",
     "apply_policy",
+    "read_priority",
+    "read_sampling",
     "sampling_params",
     "wire_reference",
 ]
@@ -42,6 +53,7 @@ _EXPORTS = {
         "wire_reference",
     ),
     "reader": ("JsonObject", "sampling_params"),
+    "sampling": ("ENDPOINT_SAMPLING", "EXTENSION_FIELDS", "read_priority", "read_sampling"),
 }
 
 __getattr__, __dir__ = build_lazy_exports(__name__, _EXPORTS, globals())

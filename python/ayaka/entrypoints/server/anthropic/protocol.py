@@ -42,6 +42,7 @@ from ayaka.entrypoints.conversation import (
 from ayaka.entrypoints.render.reasoning import ThinkingRequest
 from ayaka.entrypoints.wire.policy import apply_policy
 from ayaka.entrypoints.wire.reader import JsonObject, SamplingFields
+from ayaka.entrypoints.wire.sampling import read_priority, read_sampling
 from ayaka.multimodal.png import decode_base64_image, decode_data_url_image
 
 if TYPE_CHECKING:
@@ -110,6 +111,7 @@ class MessagesRequest:
     thinking: ThinkingRequest = dataclasses.field(default_factory=ThinkingRequest)
     continue_final_message: bool = False
     named_tool_choice: bool = False
+    priority: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,14 +182,7 @@ def parse_messages_request(body: JsonObject) -> MessagesRequest:
     stop = body.array("stop_sequences")
     if stop is not None and not all(isinstance(item, str) for item in stop):
         raise _invalid("stop_sequences", "must be an array of strings")
-    sampling = SamplingFields(
-        {
-            "temperature": body.number("temperature"),
-            "top_p": body.number("top_p"),
-            "top_k": body.integer("top_k"),
-            "stop": tuple(cast("list[str]", stop)) if stop else None,
-        }
-    )
+    sampling = read_sampling(body, "/v1/messages")
     return MessagesRequest(
         model=body.string("model"),
         conversation=conversation,
@@ -200,6 +195,7 @@ def parse_messages_request(body: JsonObject) -> MessagesRequest:
         thinking=thinking,
         continue_final_message=continue_final,
         named_tool_choice=choice not in ("auto", "required"),
+        priority=read_priority(body),
     )
 
 

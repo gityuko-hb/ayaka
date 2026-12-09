@@ -56,7 +56,6 @@ __all__ = ["MAX_LOGPROBS", "InputProcessor", "require_supported"]
 #: What the sampler and the output path cannot do yet: a name for the message and a test that says
 #: whether a request asks for it. A feature leaves this table when its implementation lands.
 _UNSUPPORTED: Final[tuple[tuple[str, Callable[[SamplingParams], bool]], ...]] = (
-    ("prompt_logprobs", lambda p: p.prompt_logprobs is not None),
     ("return_sampling_support", lambda p: p.return_sampling_support),
 )
 
@@ -252,7 +251,8 @@ class InputProcessor:
             client_request_id=client_request_id,
             priority=priority,
             cache_salt=cache_salt,
-            prefix_cache=prefix_cache,
+            # A prompt token read from the prefix cache is never computed, so it has no logits.
+            prefix_cache=prefix_cache and sampling.prompt_logprobs is None,
             images=images,
             image_spans=image_spans,
         )

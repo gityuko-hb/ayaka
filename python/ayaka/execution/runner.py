@@ -25,6 +25,10 @@ With :meth:`ModelRunner.capture_graphs`, decode and verify steps that fit a capt
 a CUDA graph (:class:`~ayaka.execution.graph.GraphRunner`) instead of running eagerly; prefill
 steps always run eagerly. Both paths draw the same tokens.
 
+A prefill step whose requests ask for ``prompt_logprobs`` also projects the rows of their prompt
+onto the vocabulary (:mod:`ayaka.execution.prompt_logprobs`) and returns those logprobs with the
+step's answer.
+
 A request that asks for allowed ids, a logit bias, ``min_tokens``, a penalty or logprobs gets them
 from :mod:`ayaka.sampling.logits` in its step; such a step runs eagerly, never in a graph. The
 structural mask of an active output constraint is the exception: the runner computes it on the host
@@ -59,6 +63,7 @@ from ayaka.execution.graph import GraphRunner
 from ayaka.execution.inputs import InputBuilder
 from ayaka.execution.measurement import draw_for_measurement
 from ayaka.execution.prefill_states import prepare_prefill_states, save_prefill_checkpoints
+from ayaka.execution.prompt_logprobs import prompt_logprobs
 from ayaka.execution.speculation import SpeculationState
 from ayaka.kvcache.storage.pool import KVPool, LatentKVPool
 from ayaka.layers.context import ForwardContext, StateCheckpointCapture
@@ -449,6 +454,7 @@ class ModelRunner:
                     return output
                 inputs = self._builder.build(step, resolved_drafts)
                 sampled, logprobs, step_hidden = self._forward(step, inputs)
+                prompt = prompt_logprobs(self._model, step_hidden, step, vocab_size=self._vocab)
         except BackendError as exc:
             if self._spec.feature_sink is not None:
                 self._spec.feature_sink.clear()
@@ -476,6 +482,7 @@ class ModelRunner:
             inputs,
             sampled,
             logprobs,
+            prompt_logprobs=prompt,
             draft_valid=draft_valid,
             vocab_size=self._vocab,
             used_proposals=used_proposals,

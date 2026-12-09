@@ -300,11 +300,16 @@ class EngineCore:
         if parent in self._families or self._scheduler.get(parent) is not None:
             raise InvalidRequestError(f"request id {parent!r} is already in use")
         sampling = replace(request.sampling, n=1, seed=resolve_seed(parent, request.sampling.seed))
+        sibling_sampling = (
+            replace(sampling, prompt_logprobs=None)
+            if sampling.prompt_logprobs is not None
+            else sampling
+        )
         children = tuple(
             replace(
                 request,
                 request_id=RequestId(f"{parent}:{index}"),
-                sampling=sampling,
+                sampling=sampling if index == 0 else sibling_sampling,
                 sequence_index=index,
             )
             for index in range(request.sampling.n)
