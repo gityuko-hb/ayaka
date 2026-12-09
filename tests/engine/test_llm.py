@@ -218,7 +218,7 @@ class TestStream:
 
     def test_a_refused_prompt_raises_when_the_stream_is_made(self, llm: LLM) -> None:
         with pytest.raises(UnsupportedFeatureError):
-            llm.stream("x", SamplingParams(prompt_logprobs=1))
+            llm.stream("x", SamplingParams(return_sampling_support=True))
 
     def test_a_chat_message_without_a_role_is_invalid(self, llm: LLM) -> None:
         with pytest.raises(InvalidRequestError, match="role and content"):
@@ -403,19 +403,9 @@ class TestStops:
 
 
 class TestRefusals:
-    @pytest.mark.parametrize(
-        "sampling",
-        [
-            SamplingParams(return_sampling_support=True),
-            SamplingParams(prompt_logprobs=1),
-        ],
-        ids=["sampling_support", "prompt_logprobs"],
-    )
-    def test_an_unsupported_feature_is_refused_before_anything_is_queued(
-        self, llm: LLM, sampling: SamplingParams
-    ) -> None:
+    def test_an_unsupported_feature_is_refused_before_anything_is_queued(self, llm: LLM) -> None:
         with pytest.raises(UnsupportedFeatureError, match="does not support"):
-            llm.generate("hello", sampling)
+            llm.generate("hello", SamplingParams(return_sampling_support=True))
 
         assert not llm.engine.has_unfinished
         assert llm.engine.scheduler.num_waiting == 0

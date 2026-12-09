@@ -117,6 +117,11 @@ def build_step_input(
             restore_digests = tuple(restore_list)
             ckpt_targets = tuple(target_list)
     has_vision = any(r.images for r, _, _, _ in entries)
+    targets: tuple[tuple[TokenId, ...], ...] = ()
+    if mode is ForwardMode.PREFILL and any(
+        r.params.prompt_logprobs is not None for r, _, _, _ in entries
+    ):
+        targets = tuple(_prompt_targets(r, rows) for r, rows, _, _ in entries)
     return StepInput(
         step_id=step_id,
         mode=mode,
@@ -136,7 +141,25 @@ def build_step_input(
         images=tuple(r.images for r, _, _, _ in entries) if has_vision else (),
         image_spans=tuple(r.image_spans for r, _, _, _ in entries) if has_vision else (),
         prompt_lengths=tuple(r.prompt_length for r, _, _, _ in entries) if has_vision else (),
+        prompt_targets=targets,
     )
+
+
+def _prompt_targets(request: Request, rows: int) -> tuple[TokenId, ...]:
+    """The prompt tokens that follow the rows of a prefill chunk, for ``prompt_logprobs``.
+
+    Row ``j`` of the chunk sits at position ``computed + j`` and predicts the token after it; only
+    tokens still inside the prompt count, so a resumed request recomputing its output gets none
+    for those rows. Once prompt logprobs have already been recorded (or emitted and cleared), a
+    preemption resume skips recomputing them.
+    """
+    if request.params.prompt_logprobs is None or request.prompt_logprobs is None:
+        return ()
+    start = request.computed + 1
+    stop = min(request.computed + rows + 1, len(request.prompt))
+    if start >= stop or stop <= len(request.prompt_logprobs) + 1:
+        return ()
+    return tuple(request.prompt[start:stop])
 
 
 def grant_chunk(

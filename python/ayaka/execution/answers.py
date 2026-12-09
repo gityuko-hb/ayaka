@@ -8,6 +8,7 @@ their inputs. These functions hold no state and import no torch.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from ayaka.sampling.logits import LogitRow
@@ -95,12 +96,15 @@ def answer_step(
     sampled: list[TokenId],
     logprobs: Sequence[TokenLogprob | None] = (),
     *,
+    prompt_logprobs: tuple[tuple[TokenLogprob, ...], ...] = (),
     draft_valid: Sequence[Sequence[bool]] | None = None,
     vocab_size: int | None = None,
     used_proposals: Sequence[Proposal] = (),
     disabled: tuple[tuple[str, int], ...] = (),
 ) -> StepOutput:
-    return answer_verify(
+    """As :func:`answer_verify`, for a step whose rows came with their inputs; a prefill step also
+    carries the logprobs of the prompt tokens its requests asked for."""
+    output = answer_verify(
         step,
         inputs.logit_counts,
         inputs.draft_tokens,
@@ -111,3 +115,4 @@ def answer_step(
         used_proposals=used_proposals,
         disabled=disabled,
     )
+    return replace(output, prompt_logprobs=prompt_logprobs) if prompt_logprobs else output

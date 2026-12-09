@@ -27,6 +27,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 from ayaka.core.errors import InvalidRequestError, UnsupportedFeatureError
+from ayaka.entrypoints.wire.sampling import EXTENSION_FIELDS
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -105,29 +106,35 @@ def _rules(rule: Rule, reason: str, *names: str) -> tuple[FieldRule, ...]:
 
 _UNAVAILABLE: Final = "not available on this server"
 
+#: The sampling fields every generation endpoint reads beyond its own specification.
+_EXTENSIONS: Final = _rules(
+    Rule.READ,
+    "sampling, read by every generation endpoint (send it in extra_body)",
+    *EXTENSION_FIELDS,
+)
+
+#: The queue priority every generation endpoint reads.
+_PRIORITY: Final = _rules(
+    Rule.READ,
+    "higher first: orders the queue under --scheduling-policy priority, and the lowest "
+    "priority is preempted first under any policy",
+    "priority",
+)
+
 #: The OpenAI sampling fields Chat Completions and Completions share.
 _OPENAI_SAMPLING: Final = (
     *_rules(Rule.READ, "the model the request is for; another name is 404", "model"),
     *_rules(Rule.READ, "answer with server-sent events", "stream"),
     *_rules(Rule.READ, "include_usage adds a usage chunk at the end", "stream_options"),
     *_rules(Rule.READ, "capped by the room the prompt leaves", "max_tokens"),
+    *_rules(Rule.READ, "sampling", "n", "temperature", "top_p", "stop", "logprobs"),
+    *_EXTENSIONS,
+    *_PRIORITY,
     *_rules(
         Rule.READ,
-        "sampling",
-        "n",
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
-        "presence_penalty",
-        "frequency_penalty",
-        "repetition_penalty",
-        "seed",
-        "stop",
-        "logit_bias",
-        "logprobs",
-        "min_tokens",
-        "ignore_eos",
+        "alternatives per prompt token (0 to 20): adds prompt_logprobs to the answer and skips "
+        "the prefix cache; refused with stream",
+        "prompt_logprobs",
     ),
     *_rules(
         Rule.IGNORE,
@@ -221,7 +228,19 @@ _RESPONSES: Final = EndpointPolicy(
             "parallel_tool_calls",
         ),
         *_rules(Rule.READ, "capped by the room the prompt leaves", "max_output_tokens"),
-        *_rules(Rule.READ, "sampling", "temperature", "top_p"),
+        *_rules(Rule.READ, "sampling", "temperature", "top_p", "stop"),
+        *_EXTENSIONS,
+        *_PRIORITY,
+        *_rules(
+            Rule.READ,
+            "alternatives per token; adds token logprobs to every output_text part",
+            "top_logprobs",
+        ),
+        *_rules(
+            Rule.READ,
+            "message.output_text.logprobs adds token logprobs; other values have no effect",
+            "include",
+        ),
         *_rules(Rule.READ, "answer with server-sent events", "stream"),
         *_rules(Rule.READ, "text.format: json_object or json_schema, enforced", "text"),
         *_rules(
@@ -241,7 +260,6 @@ _RESPONSES: Final = EndpointPolicy(
             Rule.IGNORE,
             "accounting, caching and output-selection fields with no effect here",
             "stream_options",
-            "include",
             "user",
             "prompt_cache_key",
             "safety_identifier",
@@ -255,7 +273,6 @@ _RESPONSES: Final = EndpointPolicy(
             "conversation",
         ),
         *_rules(Rule.REFUSE, _UNAVAILABLE, "background", "prompt", "max_tool_calls"),
-        *_rules(Rule.REFUSE, "logprobs are not available yet", "top_logprobs"),
     ),
 )
 
@@ -280,7 +297,8 @@ _MESSAGES_ANSWER: Final = (
     "stop_sequences",
     "temperature",
     "top_p",
-    "top_k",
+    *EXTENSION_FIELDS,
+    "priority",
     "stream",
     "output_format",
     "output_config",
@@ -307,7 +325,9 @@ _MESSAGES: Final = EndpointPolicy(
     (
         *_MESSAGES_PROMPT,
         *_rules(Rule.READ, "required; capped by the room the prompt leaves", "max_tokens"),
-        *_rules(Rule.READ, "sampling", "stop_sequences", "temperature", "top_p", "top_k"),
+        *_rules(Rule.READ, "sampling", "stop_sequences", "temperature", "top_p"),
+        *_EXTENSIONS,
+        *_PRIORITY,
         *_rules(Rule.READ, "answer with server-sent events", "stream"),
         *_rules(
             Rule.READ,

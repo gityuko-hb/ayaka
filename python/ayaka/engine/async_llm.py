@@ -90,6 +90,10 @@ def merge_outputs(first: RequestOutput, *more: RequestOutput) -> RequestOutput:
     """
     if not more:
         return first
+    prompt_logprobs = next(
+        (output.prompt_logprobs for output in (first, *more) if output.prompt_logprobs is not None),
+        None,
+    )
     newest: dict[int, CompletionOutput] = {}
     token_ids: dict[int, list[int]] = {}
     texts: dict[int, list[str]] = {}
@@ -103,9 +107,12 @@ def merge_outputs(first: RequestOutput, *more: RequestOutput) -> RequestOutput:
             if piece.logprobs:
                 logprobs.setdefault(index, []).extend(piece.logprobs)
     if not newest:
-        return replace(more[-1], outputs=(CompletionOutput(index=0),))
+        return replace(
+            more[-1], outputs=(CompletionOutput(index=0),), prompt_logprobs=prompt_logprobs
+        )
     return replace(
         more[-1],
+        prompt_logprobs=prompt_logprobs,
         outputs=tuple(
             replace(
                 newest[index],

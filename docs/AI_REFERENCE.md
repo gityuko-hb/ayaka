@@ -13,7 +13,7 @@ the code or ask before assuming either way.
 | `GET /metrics` | Prometheus text | counters, gauges and histograms; no per-request labels. `ayaka_engine_progress_age_seconds` is the seconds since the engine last made progress while it had work (0 when idle); memory & host-tier metrics expose `ayaka_engine_preemptions_total`, `ayaka_engine_kv_pressure_level`, `ayaka_engine_oom_recoveries_total`, `ayaka_kv_host_stored_blocks`, `ayaka_kv_host_offloads_total`, and `ayaka_kv_host_promotions_total` |
 | `GET /v1/models` | OpenAI | each served name with `max_model_len`, `max_context_tokens` (what one request can hold on this machine), `prefix_cache` and, when detected from the chat template, `suggested_tool_call_parser` |
 | `POST /v1/chat/completions` | OpenAI Chat Completions | streaming, tools, `n`, logprobs, `response_format` |
-| `POST /v1/completions` | OpenAI Completions | streaming; `echo` and `suffix` are refused |
+| `POST /v1/completions` | OpenAI Completions | streaming; `echo` and `suffix` are refused; `prompt_logprobs` (not with streaming) |
 | `POST /v1/responses` | OpenAI Responses | stateless: `previous_response_id` and `conversation` are refused; `n` must be 1 |
 | `POST /v1/messages` | Anthropic Messages | streaming, tools, `system` messages inside `messages`; `n` must be 1 |
 | `POST /v1/messages/count_tokens` | Anthropic | the prompt length of a Messages request |
@@ -83,17 +83,22 @@ ignored with a debug log line. The tables below are generated from the table the
 | `n` | read | sampling |
 | `temperature` | read | sampling |
 | `top_p` | read | sampling |
-| `top_k` | read | sampling |
-| `min_p` | read | sampling |
-| `presence_penalty` | read | sampling |
-| `frequency_penalty` | read | sampling |
-| `repetition_penalty` | read | sampling |
-| `seed` | read | sampling |
 | `stop` | read | sampling |
-| `logit_bias` | read | sampling |
 | `logprobs` | read | sampling |
-| `min_tokens` | read | sampling |
-| `ignore_eos` | read | sampling |
+| `top_k` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `min_p` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `presence_penalty` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `frequency_penalty` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `repetition_penalty` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `seed` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `stop_token_ids` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `logit_bias` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `min_tokens` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `ignore_eos` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `include_stop_str_in_output` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `allowed_token_ids` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `priority` | read | higher first: orders the queue under --scheduling-policy priority, and the lowest priority is preempted first under any policy |
+| `prompt_logprobs` | read | alternatives per prompt token (0 to 20): adds prompt_logprobs to the answer and skips the prefix cache; refused with stream |
 | `max_completion_tokens` | read | the output limit; wins over max_tokens |
 | `top_logprobs` | read | alternatives per token, with logprobs |
 | `tools` | read | function tools; a call needs --tool-call-parser |
@@ -130,17 +135,22 @@ ignored with a debug log line. The tables below are generated from the table the
 | `n` | read | sampling |
 | `temperature` | read | sampling |
 | `top_p` | read | sampling |
-| `top_k` | read | sampling |
-| `min_p` | read | sampling |
-| `presence_penalty` | read | sampling |
-| `frequency_penalty` | read | sampling |
-| `repetition_penalty` | read | sampling |
-| `seed` | read | sampling |
 | `stop` | read | sampling |
-| `logit_bias` | read | sampling |
 | `logprobs` | read | sampling |
-| `min_tokens` | read | sampling |
-| `ignore_eos` | read | sampling |
+| `top_k` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `min_p` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `presence_penalty` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `frequency_penalty` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `repetition_penalty` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `seed` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `stop_token_ids` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `logit_bias` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `min_tokens` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `ignore_eos` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `include_stop_str_in_output` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `allowed_token_ids` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `priority` | read | higher first: orders the queue under --scheduling-policy priority, and the lowest priority is preempted first under any policy |
+| `prompt_logprobs` | read | alternatives per prompt token (0 to 20): adds prompt_logprobs to the answer and skips the prefix cache; refused with stream |
 | `echo` | read | true is refused: returning the prompt is not available |
 | `best_of` | read | above 1 is refused: one candidate per request |
 | `user` | ignore | accounting and storage fields; nothing is stored |
@@ -162,6 +172,22 @@ ignored with a debug log line. The tables below are generated from the table the
 | `max_output_tokens` | read | capped by the room the prompt leaves |
 | `temperature` | read | sampling |
 | `top_p` | read | sampling |
+| `stop` | read | sampling |
+| `top_k` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `min_p` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `presence_penalty` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `frequency_penalty` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `repetition_penalty` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `seed` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `stop_token_ids` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `logit_bias` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `min_tokens` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `ignore_eos` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `include_stop_str_in_output` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `allowed_token_ids` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `priority` | read | higher first: orders the queue under --scheduling-policy priority, and the lowest priority is preempted first under any policy |
+| `top_logprobs` | read | alternatives per token; adds token logprobs to every output_text part |
+| `include` | read | message.output_text.logprobs adds token logprobs; other values have no effect |
 | `stream` | read | answer with server-sent events |
 | `text` | read | text.format: json_object or json_schema, enforced |
 | `truncation` | read | disabled (default) or auto to drop oldest turns to fit context |
@@ -170,7 +196,6 @@ ignored with a debug log line. The tables below are generated from the table the
 | `metadata` | read | echoed in the response object |
 | `reasoning` | read | reasoning.effort or reasoning.enabled controls request-scoped thinking |
 | `stream_options` | ignore | accounting, caching and output-selection fields with no effect here |
-| `include` | ignore | accounting, caching and output-selection fields with no effect here |
 | `user` | ignore | accounting, caching and output-selection fields with no effect here |
 | `prompt_cache_key` | ignore | accounting, caching and output-selection fields with no effect here |
 | `safety_identifier` | ignore | accounting, caching and output-selection fields with no effect here |
@@ -179,7 +204,6 @@ ignored with a debug log line. The tables below are generated from the table the
 | `background` | refuse | not available on this server |
 | `prompt` | refuse | not available on this server |
 | `max_tool_calls` | refuse | not available on this server |
-| `top_logprobs` | refuse | logprobs are not available yet |
 | `previous_response_id` | invalid | this server keeps no conversation state; send the whole conversation in input |
 | `conversation` | invalid | this server keeps no conversation state; send the whole conversation in input |
 
@@ -198,7 +222,19 @@ ignored with a debug log line. The tables below are generated from the table the
 | `stop_sequences` | read | sampling |
 | `temperature` | read | sampling |
 | `top_p` | read | sampling |
-| `top_k` | read | sampling |
+| `top_k` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `min_p` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `presence_penalty` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `frequency_penalty` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `repetition_penalty` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `seed` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `stop_token_ids` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `logit_bias` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `min_tokens` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `ignore_eos` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `include_stop_str_in_output` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `allowed_token_ids` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `priority` | read | higher first: orders the queue under --scheduling-policy priority, and the lowest priority is preempted first under any policy |
 | `stream` | read | answer with server-sent events |
 | `output_format` | read | json_schema output, enforced |
 | `output_config` | read | json_schema output, enforced |
@@ -225,6 +261,18 @@ ignored with a debug log line. The tables below are generated from the table the
 | `temperature` | ignore | counting reads only the prompt |
 | `top_p` | ignore | counting reads only the prompt |
 | `top_k` | ignore | counting reads only the prompt |
+| `min_p` | ignore | counting reads only the prompt |
+| `presence_penalty` | ignore | counting reads only the prompt |
+| `frequency_penalty` | ignore | counting reads only the prompt |
+| `repetition_penalty` | ignore | counting reads only the prompt |
+| `seed` | ignore | counting reads only the prompt |
+| `stop_token_ids` | ignore | counting reads only the prompt |
+| `logit_bias` | ignore | counting reads only the prompt |
+| `min_tokens` | ignore | counting reads only the prompt |
+| `ignore_eos` | ignore | counting reads only the prompt |
+| `include_stop_str_in_output` | ignore | counting reads only the prompt |
+| `allowed_token_ids` | ignore | counting reads only the prompt |
+| `priority` | ignore | counting reads only the prompt |
 | `stream` | ignore | counting reads only the prompt |
 | `output_format` | ignore | counting reads only the prompt |
 | `output_config` | ignore | counting reads only the prompt |

@@ -276,9 +276,9 @@ class TestEveryAdmittedRequestEndsOnce:
             refused = GenerateRequest(
                 request_id=RequestId("refused"),
                 prompt="x",
-                sampling=SamplingParams(max_tokens=2, prompt_logprobs=1),
+                sampling=SamplingParams(max_tokens=2, return_sampling_support=True),
             )
-            with pytest.raises(UnsupportedFeatureError, match="prompt_logprobs"):
+            with pytest.raises(UnsupportedFeatureError, match="return_sampling_support"):
                 await llm.add(refused)
             assert llm.num_streams == 0
             assert await llm.drain(5.0)

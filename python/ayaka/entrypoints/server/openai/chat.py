@@ -51,6 +51,7 @@ from ayaka.entrypoints.server.openai.protocol import (
     openai_usage,
     parse_chat_request,
     parse_completion_request,
+    prompt_logprobs_body,
 )
 from ayaka.entrypoints.server.serving import REQUEST_ID, SERVING
 from ayaka.entrypoints.server.stream import KEEPALIVE_COMMENT, sse_json
@@ -268,9 +269,15 @@ def _error_chunk(event: ErrorEvent, request_id: str) -> bytes:
 # -- whole answers ----------------------------------------------------------------------------
 
 
+def _with_prompt_logprobs(body: dict[str, object], answer: Collected) -> dict[str, object]:
+    if answer.prompt_logprobs is not None:
+        body["prompt_logprobs"] = prompt_logprobs_body(answer.prompt_logprobs)
+    return body
+
+
 def chat_completion_body(meta: _Meta, answers: list[Collected]) -> dict[str, object]:
     """The ``chat.completion`` object of a whole answer, one choice per answer."""
-    return {
+    body: dict[str, object] = {
         "id": meta.id,
         "object": "chat.completion",
         "created": meta.created,
@@ -287,11 +294,12 @@ def chat_completion_body(meta: _Meta, answers: list[Collected]) -> dict[str, obj
         ],
         "usage": openai_usage(answers[0].usage),
     }
+    return _with_prompt_logprobs(body, answers[0])
 
 
 def completion_body(meta: _Meta, answers: list[Collected]) -> dict[str, object]:
     """The ``text_completion`` object of a whole answer, one choice per answer."""
-    return {
+    body: dict[str, object] = {
         "id": meta.id,
         "object": "text_completion",
         "created": meta.created,
@@ -307,6 +315,7 @@ def completion_body(meta: _Meta, answers: list[Collected]) -> dict[str, object]:
         ],
         "usage": openai_usage(answers[0].usage),
     }
+    return _with_prompt_logprobs(body, answers[0])
 
 
 # -- handlers ---------------------------------------------------------------------------------
@@ -353,6 +362,7 @@ async def create_chat_completion(request: web.Request) -> web.StreamResponse:
         rendered=rendered,
         tool_schemas=ToolSchemas.from_tools(conversation.tools) if conversation.tools else None,
         prediction=chat.prediction,
+        priority=chat.priority,
     )
     meta = _Meta(f"chatcmpl-{public_id}", int(time.time()), serving.model_name)
     try:
@@ -373,7 +383,9 @@ async def create_completion(request: web.Request) -> web.StreamResponse:
     prompt = await serving.tokenize_text(completion.prompt, max_tokens=completion.max_tokens)
     sampling = completion.sampling.build(serving.output_tokens(len(prompt), completion.max_tokens))
     public_id = request[REQUEST_ID]
-    generation = await serving.start(prompt, sampling, public_id=public_id, tools=False)
+    generation = await serving.start(
+        prompt, sampling, public_id=public_id, tools=False, priority=completion.priority
+    )
     meta = _Meta(f"cmpl-{public_id}", int(time.time()), serving.model_name)
     try:
         if completion.stream:

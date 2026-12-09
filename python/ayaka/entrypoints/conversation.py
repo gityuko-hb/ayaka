@@ -449,6 +449,16 @@ class TokenLogprobs:
 
 
 @dataclass(frozen=True, slots=True)
+class PromptLogprobs:
+    """With ``prompt_logprobs``: the logprob of every prompt token after the first, sent once.
+
+    It describes the request's prompt, so it is never wrapped in a :class:`ChoiceEvent`.
+    """
+
+    entries: tuple[TokenLogprob, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class ChoiceEvent:
     """An event of one sequence of a request with ``n > 1`` (an OpenAI ``choice``).
 
@@ -473,6 +483,7 @@ type OutputEvent = (
     | FinishEvent
     | ErrorEvent
     | TokenLogprobs
+    | PromptLogprobs
     | ChoiceEvent
 )
 """Anything a request's output stream says."""
@@ -537,6 +548,8 @@ class Collected:
         finish: How the answer ended normally, or ``None``.
         error: How it ended otherwise, or ``None``.
         logprobs: The logprobs of the emitted tokens, when the request asked for them.
+        prompt_logprobs: The logprobs of the prompt tokens after the first, when the request
+            asked for them.
     """
 
     text: str = ""
@@ -546,6 +559,7 @@ class Collected:
     finish: FinishEvent | None = None
     error: ErrorEvent | None = None
     logprobs: list[TokenLogprob] = field(default_factory=list["TokenLogprob"])
+    prompt_logprobs: tuple[TokenLogprob, ...] | None = None
 
 
 def collect_choices(events: Iterable[OutputEvent], count: int) -> list[Collected]:
@@ -564,6 +578,7 @@ def collect_choices(events: Iterable[OutputEvent], count: int) -> list[Collected
     answers = [collect(choice) for choice in per_choice]
     for answer in answers:
         answer.usage = overall.usage
+        answer.prompt_logprobs = overall.prompt_logprobs
         if overall.error is not None:
             answer.error = overall.error
     return answers
@@ -602,6 +617,8 @@ def collect(events: Iterable[OutputEvent]) -> Collected:
                 answer.error = event
             case TokenLogprobs(entries):
                 answer.logprobs += entries
+            case PromptLogprobs(entries):
+                answer.prompt_logprobs = entries
             case ChoiceEvent():
                 pass  # one choice of several: collect_choices sorts those
     answer.text = "".join(texts)

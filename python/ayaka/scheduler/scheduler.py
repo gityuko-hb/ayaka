@@ -602,6 +602,8 @@ class Scheduler:
         reason: FinishReason | None = None
         stop: TokenId | None = None
         if flight.mode is ForwardMode.PREFILL:
+            if output.prompt_logprobs and output.prompt_logprobs[index]:
+                request.record_prompt_logprobs(request.computed, output.prompt_logprobs[index])
             self._kv.commit(request.request_id, rows)
             request.computed += rows
             self._cache_full_blocks(request)
@@ -662,6 +664,7 @@ class Scheduler:
                     request_id=request.request_id,
                     token_ids=emitted,
                     logprobs=logprobs,
+                    prompt_logprobs=request.take_prompt_logprobs(),
                     cached_tokens=request.cached_tokens,
                     cache_written_tokens=request.cache_written_tokens,
                     accepted_prediction_tokens=pred_acc,

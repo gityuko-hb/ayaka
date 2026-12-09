@@ -194,6 +194,9 @@ class RequestOutput:
         usage: Token accounting; meaningful at the terminal chunk.
         metrics: Engine timing, when available.
         error: Structured failure, when the request ended with an error.
+        prompt_logprobs: With ``SamplingParams.prompt_logprobs``, the logprob of every prompt
+            token after the first, in prompt order (the first token has none: nothing comes
+            before it). It comes once, on the first output after the prompt was computed.
     """
 
     request_id: RequestId
@@ -203,6 +206,7 @@ class RequestOutput:
     usage: Usage = field(default_factory=Usage)
     metrics: RequestMetrics | None = None
     error: ErrorInfo | None = None
+    prompt_logprobs: tuple[TokenLogprob, ...] | None = None
 
     def __post_init__(self) -> None:
         require_text(self.request_id, "request_id")
