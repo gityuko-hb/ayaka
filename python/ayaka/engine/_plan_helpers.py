@@ -188,7 +188,10 @@ def free_device_bytes(device: DeviceConfig) -> tuple[DeviceInfo, int]:
     raise CapabilityError(
         f"device.{device.device}",
         detail=f"no {device.device} device was found",
-        remedy="check the NVIDIA driver, or run on the CPU with device 'cpu'",
+        remedy=(
+            "check the NVIDIA driver and that nvidia-ml-py is installed (uv sync --extra cu130), "
+            "or run on the CPU with device 'cpu'"
+        ),
     )
 
 
