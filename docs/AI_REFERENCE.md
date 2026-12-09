@@ -17,6 +17,9 @@ the code or ask before assuming either way.
 | `POST /v1/responses` | OpenAI Responses | stateless: `previous_response_id` and `conversation` are refused; `n` must be 1 |
 | `POST /v1/messages` | Anthropic Messages | streaming, tools, `system` messages inside `messages`; `n` must be 1 |
 | `POST /v1/messages/count_tokens` | Anthropic | the prompt length of a Messages request |
+| `POST /tokenize` | vLLM's shape | `prompt` or chat `messages` to `{count, max_model_len, tokens}`; `token_strs` with `return_token_strs` |
+| `POST /detokenize` | vLLM's shape | `tokens` to `{prompt}` |
+| `POST /generate` | Ayaka | token ids (`prompt_token_ids`) or text (`prompt`) in; the text and `token_ids` of every sequence out, nothing parsed out of the text; streaming, `n`, `logprobs`, `prompt_logprobs` |
 
 With `--api-key` or `--api-key-file`, every path but `/health` needs `Authorization: Bearer KEY` or `x-api-key: KEY`.
 
@@ -25,6 +28,7 @@ With `--api-key` or `--api-key-file`, every path but `/health` needs `Authorizat
 | Protocol | The stream ends with |
 | --- | --- |
 | Chat Completions, Completions | a chunk with `finish_reason`, then `data: [DONE]` (a usage chunk before it with `stream_options.include_usage`) |
+| `/generate` | a frame with each sequence's `finish_reason` and the `usage`, then `data: [DONE]` |
 | Responses | `event: response.completed`, or `response.incomplete` when `max_output_tokens` cut it |
 | Messages | `event: message_stop` |
 
@@ -282,6 +286,56 @@ ignored with a debug log line. The tables below are generated from the table the
 | `context_management` | ignore | server-side context editing is not available; the prompt is used as sent |
 | `container` | refuse | not available on this server |
 | `mcp_servers` | refuse | not available on this server |
+
+`POST /tokenize`
+
+| Field | Rule | Why |
+| --- | --- | --- |
+| `model` | read | the model the request is for; another name is 404 |
+| `prompt` | read | text to tokenize; give it or messages |
+| `add_special_tokens` | read | BOS/EOS around prompt (true) |
+| `messages` | read | a Chat Completions conversation, rendered as a chat request would be |
+| `tools` | read | a Chat Completions conversation, rendered as a chat request would be |
+| `tool_choice` | read | a Chat Completions conversation, rendered as a chat request would be |
+| `chat_template_kwargs` | read | a Chat Completions conversation, rendered as a chat request would be |
+| `continue_final_message` | read | a Chat Completions conversation, rendered as a chat request would be |
+| `return_token_strs` | read | also answer each token's string |
+
+`POST /detokenize`
+
+| Field | Rule | Why |
+| --- | --- | --- |
+| `model` | read | the model the request is for; another name is 404 |
+| `tokens` | read | token ids to turn into text |
+
+`POST /generate`
+
+| Field | Rule | Why |
+| --- | --- | --- |
+| `model` | read | the model the request is for; another name is 404 |
+| `prompt_token_ids` | read | token ids of the prompt; give them or prompt |
+| `prompt` | read | text of the prompt, tokenized as a Completions prompt |
+| `max_tokens` | read | the output limit (default: what the context leaves) |
+| `stream` | read | answer with server-sent events |
+| `n` | read | sampling |
+| `temperature` | read | sampling |
+| `top_p` | read | sampling |
+| `stop` | read | sampling |
+| `logprobs` | read | alternatives per output token (0 to 20) |
+| `prompt_logprobs` | read | alternatives per prompt token (0 to 20); skips the prefix cache |
+| `top_k` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `min_p` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `presence_penalty` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `frequency_penalty` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `repetition_penalty` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `seed` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `stop_token_ids` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `logit_bias` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `min_tokens` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `ignore_eos` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `include_stop_str_in_output` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `allowed_token_ids` | read | sampling, read by every generation endpoint (send it in extra_body) |
+| `priority` | read | higher first: orders the queue under --scheduling-policy priority, and the lowest priority is preempted first under any policy |
 
 <!-- wire-policy:end -->
 

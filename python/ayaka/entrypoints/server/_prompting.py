@@ -215,6 +215,70 @@ class PromptPreparation:
 
         return await self._encode(value, max_tokens, vouch=True)
 
+    async def count_text(self, text: str, *, add_special_tokens: bool = True) -> tuple[int, ...]:
+        """The token ids of ``text``, for a client that only wants to count or inspect them.
+
+        Unlike :meth:`tokenize_text`, overlong and empty prompts are tokenized without refusing
+        them, so clients can measure prompts before truncating or chunking them.
+        """
+        self.require_ready()
+        service = self.tokenizer
+        assert service is not None  # noqa: S101  # attach() sets it with the engine
+        tokenizer = service.tokenizer
+        if tokenizer is None:
+            raise UnsupportedFeatureError(
+                "this engine has no tokenizer to count tokens",
+                context={"features": ("tokenize",)},
+            )
+
+        def run() -> tuple[int, ...]:
+            return tuple(tokenizer.encode(text, add_special_tokens=add_special_tokens))
+
+        return await asyncio.get_running_loop().run_in_executor(self._preprocess, run)
+
+    async def detokenize(
+        self,
+        token_ids: tuple[int, ...],
+        *,
+        token_strings: bool = False,
+        decode_text: bool = True,
+    ) -> tuple[str, tuple[str, ...]]:
+        """The text of ``token_ids`` and, with ``token_strings``, each token's own string.
+
+        Raises:
+            InvalidRequestError: If an id is negative, outside the model's vocabulary, or exceeds
+                the detokenize length limit.
+        """
+        self.require_ready()
+        service = self.tokenizer
+        assert service is not None  # noqa: S101  # attach() sets it with the engine
+        tokenizer = service.tokenizer
+        if tokenizer is None:
+            raise UnsupportedFeatureError(
+                "this engine has no tokenizer to turn token ids into text",
+                context={"features": ("detokenize",)},
+            )
+        max_items = max(self.max_model_len * 4, 65536)
+        if len(token_ids) > max_items:
+            raise InvalidRequestError(
+                f"tokens: at most {max_items} token ids per request, got {len(token_ids)}",
+                context={"param": "tokens"},
+            )
+        vocab = service.model_vocab_size
+
+        def run() -> tuple[str, tuple[str, ...]]:
+            if any(token < 0 or token >= vocab for token in token_ids):
+                raise InvalidRequestError(
+                    f"tokens: every id must be non-negative and below the vocabulary size {vocab}",
+                    context={"param": "tokens"},
+                )
+            text = tokenizer.decode(token_ids) if decode_text else ""
+            if not token_strings:
+                return text, ()
+            return text, tuple(tokenizer.convert_ids_to_tokens(token_ids))
+
+        return await asyncio.get_running_loop().run_in_executor(self._preprocess, run)
+
     async def _encode(
         self, make: Callable[[], EncodeInput], max_tokens: int | None, *, vouch: bool
     ) -> tuple[int, ...]:

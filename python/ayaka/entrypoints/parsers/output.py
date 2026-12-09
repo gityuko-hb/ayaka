@@ -27,6 +27,7 @@ from ayaka.entrypoints.conversation import (
     FinishEvent,
     ReasoningDelta,
     TextDelta,
+    TokenDelta,
     TokenLogprobs,
     ToolCallEnd,
     UsageEvent,
@@ -48,7 +49,7 @@ if TYPE_CHECKING:
     from ayaka.entrypoints.parsers.unified import OutputInterpretation
     from ayaka.tokenizers.ports import TokenizerLike
 
-__all__ = ["ChoicesParser", "EventParser", "OutputFormat", "OutputParser"]
+__all__ = ["ChoicesParser", "EventParser", "OutputFormat", "OutputParser", "TokenParser"]
 
 
 class EventParser(Protocol):
@@ -426,6 +427,49 @@ class OutputParser:
         if reason is FinishReason.CANCELLED:
             return ErrorEvent("cancelled", "the request was cancelled")
         return ErrorEvent("engine_error", "the request failed")
+
+
+class TokenParser:
+    """A parser that also reports the token ids of one sequence, for the native token API.
+
+    It wraps a plain :class:`OutputParser` (no reasoning, no tools), so the text and how the
+    sequence ends are read as for any other answer, and puts the fragment's ids after its text.
+
+    Args:
+        inner: The parser of the text.
+    """
+
+    def __init__(self, inner: OutputParser) -> None:
+        self._inner = inner
+
+    @property
+    def generated_tokens(self) -> int:
+        """Tokens fed so far."""
+        return self._inner.generated_tokens
+
+    @property
+    def reasoning_tokens(self) -> int:
+        """Always 0: a raw answer has no reasoning block."""
+        return 0
+
+    @property
+    def done(self) -> bool:
+        """Whether the terminal event was emitted."""
+        return self._inner.done
+
+    def feed(self, output: RequestOutput) -> list[OutputEvent]:
+        """The text events of the fragment, its token ids, then the end when it is the last."""
+        if self._inner.done:
+            return []
+        events = self._inner.feed(output)
+        completion = output.outputs[0] if output.outputs else None
+        if completion is None or not completion.token_ids:
+            return events
+        ids = TokenDelta(completion.token_ids)
+        for position, event in enumerate(events):
+            if not isinstance(event, TextDelta):
+                return [*events[:position], ids, *events[position:]]
+        return [*events, ids]
 
 
 class ChoicesParser:

@@ -20,6 +20,7 @@ from ayaka.entrypoints.wire.reader import JsonObject
 from ayaka.entrypoints.wire.sampling import (
     ENDPOINT_SAMPLING,
     EXTENSION_FIELDS,
+    read_priority,
     read_sampling,
 )
 
@@ -72,7 +73,13 @@ def _messages(extra: dict[str, object]) -> tuple[SamplingFields, int]:
     return request.sampling, request.priority
 
 
+def _generate(extra: dict[str, object]) -> tuple[SamplingFields, int]:
+    body = JsonObject({"prompt_token_ids": [1, 2], **extra})
+    return read_sampling(body, "/generate"), read_priority(body)
+
+
 _READERS: dict[str, Callable[[dict[str, object]], tuple[SamplingFields, int]]] = {
+    "/generate": _generate,
     "/v1/chat/completions": _chat,
     "/v1/completions": _completion,
     "/v1/responses": _responses,

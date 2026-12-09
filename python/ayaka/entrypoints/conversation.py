@@ -51,6 +51,7 @@ __all__ = [
     "ReasoningDelta",
     "Role",
     "TextDelta",
+    "TokenDelta",
     "TokenLogprobs",
     "ToolCall",
     "ToolCallDelta",
@@ -449,6 +450,17 @@ class TokenLogprobs:
 
 
 @dataclass(frozen=True, slots=True)
+class TokenDelta:
+    """Token ids the answer emitted, in order, for the native token API (``/generate``).
+
+    The text of the same tokens comes in :class:`TextDelta` events; no other protocol asks for
+    the ids.
+    """
+
+    token_ids: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class PromptLogprobs:
     """With ``prompt_logprobs``: the logprob of every prompt token after the first, sent once.
 
@@ -483,6 +495,7 @@ type OutputEvent = (
     | FinishEvent
     | ErrorEvent
     | TokenLogprobs
+    | TokenDelta
     | PromptLogprobs
     | ChoiceEvent
 )
@@ -509,6 +522,8 @@ def merge_deltas(events: Iterable[OutputEvent]) -> list[OutputEvent]:
             merged[-1] = ToolCallDelta(event.index, last.arguments + event.arguments)
         elif isinstance(event, TokenLogprobs) and isinstance(last, TokenLogprobs):
             merged[-1] = TokenLogprobs(last.entries + event.entries)
+        elif isinstance(event, TokenDelta) and isinstance(last, TokenDelta):
+            merged[-1] = TokenDelta(last.token_ids + event.token_ids)
         elif not _empty(event):
             merged.append(event)
     return merged
@@ -522,6 +537,8 @@ def _empty(event: OutputEvent) -> bool:
             return not arguments
         case TokenLogprobs(entries):
             return not entries
+        case TokenDelta(token_ids):
+            return not token_ids
         case _:
             return False
 
@@ -550,6 +567,7 @@ class Collected:
         logprobs: The logprobs of the emitted tokens, when the request asked for them.
         prompt_logprobs: The logprobs of the prompt tokens after the first, when the request
             asked for them.
+        token_ids: The emitted token ids, for the native token API; empty for the others.
     """
 
     text: str = ""
@@ -560,6 +578,7 @@ class Collected:
     error: ErrorEvent | None = None
     logprobs: list[TokenLogprob] = field(default_factory=list["TokenLogprob"])
     prompt_logprobs: tuple[TokenLogprob, ...] | None = None
+    token_ids: list[int] = field(default_factory=list[int])
 
 
 def collect_choices(events: Iterable[OutputEvent], count: int) -> list[Collected]:
@@ -619,6 +638,8 @@ def collect(events: Iterable[OutputEvent]) -> Collected:
                 answer.logprobs += entries
             case PromptLogprobs(entries):
                 answer.prompt_logprobs = entries
+            case TokenDelta(token_ids):
+                answer.token_ids += token_ids
             case ChoiceEvent():
                 pass  # one choice of several: collect_choices sorts those
     answer.text = "".join(texts)

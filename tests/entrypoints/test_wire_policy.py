@@ -97,13 +97,16 @@ def test_count_tokens_reads_the_prompt_fields_of_messages_and_ignores_the_rest()
     assert read == {"model", "messages", "system", "tools", "tool_choice", "thinking", "n"}
 
 
-def test_every_generation_route_has_a_policy() -> None:
+def test_every_route_that_reads_a_body_has_a_policy() -> None:
     assert set(ENDPOINTS) == {
         "/v1/chat/completions",
         "/v1/completions",
         "/v1/responses",
         "/v1/messages",
         "/v1/messages/count_tokens",
+        "/tokenize",
+        "/detokenize",
+        "/generate",
     }
 
 

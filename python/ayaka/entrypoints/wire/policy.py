@@ -349,9 +349,71 @@ _COUNT_TOKENS: Final = EndpointPolicy(
     ),
 )
 
+_TOKENIZE: Final = EndpointPolicy(
+    "/tokenize",
+    "tokenize",
+    (
+        *_rules(Rule.READ, "the model the request is for; another name is 404", "model"),
+        *_rules(Rule.READ, "text to tokenize; give it or messages", "prompt"),
+        *_rules(Rule.READ, "BOS/EOS around prompt (true)", "add_special_tokens"),
+        *_rules(
+            Rule.READ,
+            "a Chat Completions conversation, rendered as a chat request would be",
+            "messages",
+            "tools",
+            "tool_choice",
+            "chat_template_kwargs",
+            "continue_final_message",
+        ),
+        *_rules(Rule.READ, "also answer each token's string", "return_token_strs"),
+    ),
+)
+
+_DETOKENIZE: Final = EndpointPolicy(
+    "/detokenize",
+    "detokenize",
+    (
+        *_rules(Rule.READ, "the model the request is for; another name is 404", "model"),
+        *_rules(Rule.READ, "token ids to turn into text", "tokens"),
+    ),
+)
+
+_GENERATE: Final = EndpointPolicy(
+    "/generate",
+    "generate",
+    (
+        *_rules(Rule.READ, "the model the request is for; another name is 404", "model"),
+        *_rules(Rule.READ, "token ids of the prompt; give them or prompt", "prompt_token_ids"),
+        *_rules(Rule.READ, "text of the prompt, tokenized as a Completions prompt", "prompt"),
+        *_rules(Rule.READ, "the output limit (default: what the context leaves)", "max_tokens"),
+        *_rules(Rule.READ, "answer with server-sent events", "stream"),
+        *_rules(Rule.READ, "sampling", "n", "temperature", "top_p", "stop"),
+        *_rules(Rule.READ, "alternatives per output token (0 to 20)", "logprobs"),
+        *_rules(
+            Rule.READ,
+            "alternatives per prompt token (0 to 20); skips the prefix cache",
+            "prompt_logprobs",
+        ),
+        *_EXTENSIONS,
+        *_PRIORITY,
+    ),
+)
+
 #: The policy of every endpoint that reads a request body, by path.
 ENDPOINTS: Final[Mapping[str, EndpointPolicy]] = MappingProxyType(
-    {policy.path: policy for policy in (_CHAT, _COMPLETIONS, _RESPONSES, _MESSAGES, _COUNT_TOKENS)}
+    {
+        policy.path: policy
+        for policy in (
+            _CHAT,
+            _COMPLETIONS,
+            _RESPONSES,
+            _MESSAGES,
+            _COUNT_TOKENS,
+            _TOKENIZE,
+            _DETOKENIZE,
+            _GENERATE,
+        )
+    }
 )
 
 

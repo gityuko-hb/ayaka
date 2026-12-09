@@ -128,6 +128,7 @@ ENDPOINT_SAMPLING: Final[dict[str, tuple[str, ...]]] = {
     "/v1/completions": ("n", "temperature", "top_p", "stop", *EXTENSION_FIELDS),
     "/v1/responses": ("temperature", "top_p", "stop", *EXTENSION_FIELDS),
     "/v1/messages": ("temperature", "top_p", "stop_sequences", *EXTENSION_FIELDS),
+    "/generate": ("n", "temperature", "top_p", "stop", *EXTENSION_FIELDS),
 }
 
 
