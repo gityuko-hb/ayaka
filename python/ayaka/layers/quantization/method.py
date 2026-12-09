@@ -22,9 +22,9 @@ import torch
 from torch import nn
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
-    from ayaka.ops.linear import LinearOps
+    from ayaka.ops.linear import LinearOps, W4Packing
     from ayaka.utils.dtypes import DType
     from ayaka.weights.quant import QuantFormat
 
@@ -50,12 +50,27 @@ class QuantMethod(Protocol):
         """The uninitialised ``weight`` and its ``weight_scale`` (``None`` when there is none)."""
         ...
 
+    def create_extra(
+        self,
+        in_features: int,
+        out_features: int,
+        *,
+        dtype: torch.dtype,
+        device: torch.device | str | None,
+    ) -> Mapping[str, nn.Parameter]:
+        """Optional extra parameters (e.g. ``weight_zero_point`` or ``input_scale``)."""
+        ...
+
     def stored_shape(self, parameter: str, rows: int, in_features: int) -> tuple[int, ...]:
         """The shape the checkpoint stores for ``rows`` output rows of ``parameter``."""
         ...
 
+    def part_dim(self, parameter: str) -> int:
+        """The tensor axis along which fused parts of ``parameter`` are concatenated."""
+        ...
+
     def part_rows(self, parameter: str, rows: Sequence[int]) -> tuple[int, ...]:
-        """The rows of ``parameter`` that stored parts of ``rows`` output rows each fill.
+        """The slices along :meth:`part_dim` that stored parts of ``rows`` output rows each fill.
 
         Raises:
             ModelLoadError: If the parts cannot be fused into one parameter of this layout.
@@ -67,7 +82,7 @@ class QuantMethod(Protocol):
         ...
 
     def fill(self, parameter: str, target: torch.Tensor, tensor: torch.Tensor) -> None:
-        """Copy a stored tensor into ``target``, the rows of ``parameter`` it fills."""
+        """Copy a stored tensor into ``target``, the slice of ``parameter`` it fills."""
         ...
 
     def apply(
@@ -78,6 +93,10 @@ class QuantMethod(Protocol):
         scale: torch.Tensor | None,
         bias: torch.Tensor | None,
         out: torch.Tensor,
+        *,
+        zero_point: torch.Tensor | None = None,
+        input_scale: torch.Tensor | None = None,
+        packing: W4Packing | None = None,
     ) -> None:
         """Write ``x``'s projection into ``out`` with the op of this format."""
         ...
@@ -105,9 +124,26 @@ class Unquantized:
         )
         return weight, None
 
+    def create_extra(
+        self,
+        in_features: int,
+        out_features: int,
+        *,
+        dtype: torch.dtype,
+        device: torch.device | str | None,
+    ) -> Mapping[str, nn.Parameter]:
+        """Unquantized layers hold no extra parameters."""
+        del in_features, out_features, dtype, device
+        return {}
+
     def stored_shape(self, parameter: str, rows: int, in_features: int) -> tuple[int, ...]:
         """``[rows, in_features]`` for the weight, ``[rows]`` for the bias."""
         return (rows, in_features) if parameter == "weight" else (rows,)
+
+    def part_dim(self, parameter: str) -> int:
+        """Fused parts stack along dimension 0."""
+        del parameter
+        return 0
 
     def part_rows(self, parameter: str, rows: Sequence[int]) -> tuple[int, ...]:
         """Every stored row is one row of the parameter."""
@@ -132,9 +168,13 @@ class Unquantized:
         scale: torch.Tensor | None,
         bias: torch.Tensor | None,
         out: torch.Tensor,
+        *,
+        zero_point: torch.Tensor | None = None,
+        input_scale: torch.Tensor | None = None,
+        packing: W4Packing | None = None,
     ) -> None:
         """``ops.linear``."""
-        del scale
+        del scale, zero_point, input_scale, packing
         ops.linear(x, weight, bias, out)
 
 
@@ -146,6 +186,10 @@ def quant_method(format: QuantFormat | None) -> QuantMethod:  # noqa: A002  # th
     """The method that reads and runs checkpoints of ``format``; ``None`` is :data:`UNQUANTIZED`."""
     if format is None or format.producer == "mxfp4":
         return UNQUANTIZED
+    if format.is_w4a16:
+        from ayaka.layers.quantization.w4a16 import W4A16Method
+
+        return W4A16Method(format)
     from ayaka.layers.quantization.fp8 import Fp8Method
 
     return Fp8Method(format)

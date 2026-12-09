@@ -59,9 +59,14 @@ cu130 = ["torch>=2.14,<2.15", "nvidia-ml-py>=13"]
 # flashinfer is pinned exactly: a new version brings new kernels and numerics, so it is upgraded in
 # a pull request of its own with the gpu parity and end-to-end results. Its kernels are compiled on
 # first use (about 40 s each on the dev machine), which needs the CUDA toolkit (nvcc) on PATH.
-# A `triton` extra joins this group when the Triton kernels land (planned, kernel area).
 flashinfer = [
     "flashinfer-python==0.7.4; sys_platform == 'linux'",
+    "torch>=2.14,<2.15; sys_platform == 'linux'",
+]
+# Optional Triton quantized GEMM backend (ayaka.ops.backends.triton), Linux GPU only. Lazily
+# imported on first quantized CUDA call so CPU CI and Windows installs never require it.
+triton = [
+    "triton>=3.8,<4; sys_platform == 'linux'",
     "torch>=2.14,<2.15; sys_platform == 'linux'",
 ]
 
@@ -196,10 +201,11 @@ test = [
 ]
 
 [tool.uv]
-# An environment gets one torch build, never both; flashinfer needs the CUDA one.
+# An environment gets one torch build, never both; flashinfer and triton need the CUDA one.
 conflicts = [
     [{ extra = "cpu" }, { extra = "cu130" }],
     [{ extra = "cpu" }, { extra = "flashinfer" }],
+    [{ extra = "cpu" }, { extra = "triton" }],
 ]
 
 [tool.uv.sources]
@@ -207,6 +213,7 @@ torch = [
     { index = "pytorch-cpu", extra = "cpu" },
     { index = "pytorch-cu130", extra = "cu130" },
     { index = "pytorch-cu130", extra = "flashinfer" },
+    { index = "pytorch-cu130", extra = "triton" },
 ]
 
 # explicit = true: these indexes are used only for the packages pinned to them above.

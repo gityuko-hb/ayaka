@@ -211,6 +211,7 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int]:
         dtype=device.dtype,
         cuda_graph=device.uses_cuda_graph,
         head_dim=read_model_config(config.source).head_dim,
+        compute_capability=info.compute_capability if info.is_cuda else None,
     )
     initial_runtime_bytes = 0
     if device.device_type == "cuda":

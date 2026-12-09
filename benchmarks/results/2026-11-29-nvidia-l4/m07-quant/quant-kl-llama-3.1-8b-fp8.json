@@ -1,0 +1,334 @@
+{
+  "benchmark": "quant_kl",
+  "machine": {
+    "date": "2026-11-29T17:40:03+00:00",
+    "gpu": "NVIDIA L4",
+    "capability": [
+      8,
+      9
+    ],
+    "vram_bytes": 23659151360,
+    "driver": "580.82.07",
+    "os": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "cpu": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+    "cpu_count": 12,
+    "wsl2": false,
+    "python": "3.13.16",
+    "torch": "2.14.1+cu130",
+    "torch_cuda": "13.0",
+    "flashinfer": "0.7.4",
+    "ayaka": "0.1.0",
+    "commit": "c44e0ba5ba8a9228c4a2d2fa8c10138a87832b0c"
+  },
+  "reference": "/root/.cache/huggingface/hub/models--unsloth--Llama-3.1-8B-Instruct/snapshots/4699cc75b550f9c6f3173fb80f4703b62d946aa5",
+  "quantized": "/root/.cache/huggingface/hub/models--RedHatAI--Meta-Llama-3.1-8B-Instruct-FP8/snapshots/870a1177ed082c0ba5dbefd62573ab8f91803f6a",
+  "dtype": "bf16",
+  "backends": [
+    "flashinfer",
+    "torch"
+  ],
+  "prompts": 32,
+  "threshold_nats": 0.05,
+  "mean_kl_nats": 0.012613369930146057,
+  "max_kl_nats": 0.09491374343633652,
+  "top1_agreement": 0.96875,
+  "mean_reference_entropy_nats": 0.5357208410805612,
+  "chat_template_kwargs": {
+    "enable_thinking": false
+  },
+  "passes": true,
+  "load_seconds": {
+    "reference": 57.466852339999605,
+    "quantized": 29.45708904300045
+  },
+  "per_prompt": [
+    {
+      "prompt": "What is the capital of France?",
+      "tokens": 42,
+      "kl_nats": 0.00012856573448516428,
+      "reference_entropy_nats": 0.002221970586106181,
+      "top1_agrees": true,
+      "top1_reference": 791,
+      "top1_quantized": 791
+    },
+    {
+      "prompt": "Write a haiku about the sea.",
+      "tokens": 43,
+      "kl_nats": 0.009152119979262352,
+      "reference_entropy_nats": 1.1648436784744263,
+      "top1_agrees": true,
+      "top1_reference": 54,
+      "top1_quantized": 54
+    },
+    {
+      "prompt": "Explain what a hash table is in two sentences.",
+      "tokens": 46,
+      "kl_nats": -9.617056662136747e-08,
+      "reference_entropy_nats": 1.9974254428234417e-06,
+      "top1_agrees": true,
+      "top1_reference": 32,
+      "top1_quantized": 32
+    },
+    {
+      "prompt": "Translate 'good morning' into Spanish.",
+      "tokens": 43,
+      "kl_nats": 0.003655020147562027,
+      "reference_entropy_nats": 1.498471975326538,
+      "top1_agrees": true,
+      "top1_reference": 791,
+      "top1_quantized": 791
+    },
+    {
+      "prompt": "What is 17 multiplied by 23?",
+      "tokens": 44,
+      "kl_nats": 0.019875064492225647,
+      "reference_entropy_nats": 0.7453044652938843,
+      "top1_agrees": false,
+      "top1_reference": 1114,
+      "top1_quantized": 1271
+    },
+    {
+      "prompt": "Name three primary colors.",
+      "tokens": 40,
+      "kl_nats": 0.0008621928282082081,
+      "reference_entropy_nats": 0.04491487517952919,
+      "top1_agrees": true,
+      "top1_reference": 791,
+      "top1_quantized": 791
+    },
+    {
+      "prompt": "Write a Python function that reverses a string.",
+      "tokens": 45,
+      "kl_nats": 0.03231186419725418,
+      "reference_entropy_nats": 0.8111892938613892,
+      "top1_agrees": true,
+      "top1_reference": 334,
+      "top1_quantized": 334
+    },
+    {
+      "prompt": "Why is the sky blue?",
+      "tokens": 41,
+      "kl_nats": 1.095866446121363e-05,
+      "reference_entropy_nats": 0.0022824828047305346,
+      "top1_agrees": true,
+      "top1_reference": 791,
+      "top1_quantized": 791
+    },
+    {
+      "prompt": "Summarize the plot of Romeo and Juliet in one sentence.",
+      "tokens": 48,
+      "kl_nats": 0.016565736383199692,
+      "reference_entropy_nats": 1.0003886222839355,
+      "top1_agrees": true,
+      "top1_reference": 49,
+      "top1_quantized": 49
+    },
+    {
+      "prompt": "What does HTTP stand for?",
+      "tokens": 41,
+      "kl_nats": 4.042487853439525e-05,
+      "reference_entropy_nats": 0.005591200664639473,
+      "top1_agrees": true,
+      "top1_reference": 9412,
+      "top1_quantized": 9412
+    },
+    {
+      "prompt": "Give me a synonym for 'happy'.",
+      "tokens": 43,
+      "kl_nats": 0.008639469742774963,
+      "reference_entropy_nats": 0.7625318169593811,
+      "top1_agrees": true,
+      "top1_reference": 32,
+      "top1_quantized": 32
+    },
+    {
+      "prompt": "How many continents are there?",
+      "tokens": 41,
+      "kl_nats": 0.004332375712692738,
+      "reference_entropy_nats": 0.15487083792686462,
+      "top1_agrees": true,
+      "top1_reference": 3947,
+      "top1_quantized": 3947
+    },
+    {
+      "prompt": "Write a SQL query that counts the rows of a table named users.",
+      "tokens": 49,
+      "kl_nats": 0.021825769916176796,
+      "reference_entropy_nats": 0.5530340671539307,
+      "top1_agrees": true,
+      "top1_reference": 334,
+      "top1_quantized": 334
+    },
+    {
+      "prompt": "What is the boiling point of water at sea level in Celsius?",
+      "tokens": 48,
+      "kl_nats": 0.002154562622308731,
+      "reference_entropy_nats": 0.1057618260383606,
+      "top1_agrees": true,
+      "top1_reference": 791,
+      "top1_quantized": 791
+    },
+    {
+      "prompt": "List the planets of the solar system in order.",
+      "tokens": 45,
+      "kl_nats": 0.021377552300691605,
+      "reference_entropy_nats": 0.7214100360870361,
+      "top1_agrees": true,
+      "top1_reference": 8586,
+      "top1_quantized": 8586
+    },
+    {
+      "prompt": "What is a prime number?",
+      "tokens": 41,
+      "kl_nats": 1.3006656445213594e-06,
+      "reference_entropy_nats": 0.00015930217341519892,
+      "top1_agrees": true,
+      "top1_reference": 32,
+      "top1_quantized": 32
+    },
+    {
+      "prompt": "Describe a cat to someone who has never seen one.",
+      "tokens": 46,
+      "kl_nats": 0.02760971151292324,
+      "reference_entropy_nats": 1.610092043876648,
+      "top1_agrees": true,
+      "top1_reference": 32,
+      "top1_quantized": 32
+    },
+    {
+      "prompt": "What year did the Second World War end?",
+      "tokens": 44,
+      "kl_nats": 0.0007511035073548555,
+      "reference_entropy_nats": 0.10661476850509644,
+      "top1_agrees": true,
+      "top1_reference": 791,
+      "top1_quantized": 791
+    },
+    {
+      "prompt": "Write a short apology for being late to a meeting.",
+      "tokens": 46,
+      "kl_nats": 0.09491374343633652,
+      "reference_entropy_nats": 1.128608226776123,
+      "top1_agrees": true,
+      "top1_reference": 8586,
+      "top1_quantized": 8586
+    },
+    {
+      "prompt": "What is the difference between a list and a tuple in Python?",
+      "tokens": 48,
+      "kl_nats": 0.0034436711575835943,
+      "reference_entropy_nats": 0.5003031492233276,
+      "top1_agrees": true,
+      "top1_reference": 334,
+      "top1_quantized": 334
+    },
+    {
+      "prompt": "Suggest a name for a coffee shop.",
+      "tokens": 44,
+      "kl_nats": 0.0021061203442513943,
+      "reference_entropy_nats": 0.12605756521224976,
+      "top1_agrees": true,
+      "top1_reference": 8586,
+      "top1_quantized": 8586
+    },
+    {
+      "prompt": "How do vaccines work?",
+      "tokens": 40,
+      "kl_nats": 0.0017967430176213384,
+      "reference_entropy_nats": 0.010733040980994701,
+      "top1_agrees": true,
+      "top1_reference": 53,
+      "top1_quantized": 53
+    },
+    {
+      "prompt": "What is the square root of 144?",
+      "tokens": 44,
+      "kl_nats": 0.0011042248224839568,
+      "reference_entropy_nats": 0.013261588290333748,
+      "top1_agrees": true,
+      "top1_reference": 791,
+      "top1_quantized": 791
+    },
+    {
+      "prompt": "Write the first line of a mystery novel.",
+      "tokens": 44,
+      "kl_nats": 0.01668679341673851,
+      "reference_entropy_nats": 1.9942495822906494,
+      "top1_agrees": true,
+      "top1_reference": 2170,
+      "top1_quantized": 2170
+    },
+    {
+      "prompt": "Explain recursion to a ten-year-old.",
+      "tokens": 44,
+      "kl_nats": 0.0206255242228508,
+      "reference_entropy_nats": 0.8392561674118042,
+      "top1_agrees": true,
+      "top1_reference": 52157,
+      "top1_quantized": 52157
+    },
+    {
+      "prompt": "What is the largest ocean on Earth?",
+      "tokens": 43,
+      "kl_nats": 6.792716703785118e-06,
+      "reference_entropy_nats": 0.0003859149874188006,
+      "top1_agrees": true,
+      "top1_reference": 791,
+      "top1_quantized": 791
+    },
+    {
+      "prompt": "Convert 5 kilometres to miles.",
+      "tokens": 42,
+      "kl_nats": 0.016599953174591064,
+      "reference_entropy_nats": 0.632429838180542,
+      "top1_agrees": true,
+      "top1_reference": 1271,
+      "top1_quantized": 1271
+    },
+    {
+      "prompt": "What is photosynthesis?",
+      "tokens": 40,
+      "kl_nats": 1.553141737531405e-05,
+      "reference_entropy_nats": 0.0016297359252348542,
+      "top1_agrees": true,
+      "top1_reference": 32872,
+      "top1_quantized": 32872
+    },
+    {
+      "prompt": "Write a bash command that lists files sorted by size.",
+      "tokens": 46,
+      "kl_nats": 0.012703187763690948,
+      "reference_entropy_nats": 0.602757453918457,
+      "top1_agrees": true,
+      "top1_reference": 2675,
+      "top1_quantized": 2675
+    },
+    {
+      "prompt": "Who wrote 'Pride and Prejudice'?",
+      "tokens": 45,
+      "kl_nats": 0.06034731864929199,
+      "reference_entropy_nats": 0.9184845089912415,
+      "top1_agrees": true,
+      "top1_reference": 791,
+      "top1_quantized": 791
+    },
+    {
+      "prompt": "What are the three states of matter?",
+      "tokens": 43,
+      "kl_nats": 0.0010789893567562103,
+      "reference_entropy_nats": 0.1610691100358963,
+      "top1_agrees": true,
+      "top1_reference": 791,
+      "top1_quantized": 791
+    },
+    {
+      "prompt": "Give one tip for writing clear documentation.",
+      "tokens": 43,
+      "kl_nats": 0.0029055471532046795,
+      "reference_entropy_nats": 0.9241557717323303,
+      "top1_agrees": true,
+      "top1_reference": 8586,
+      "top1_quantized": 8586
+    }
+  ]
+}

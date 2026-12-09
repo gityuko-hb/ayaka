@@ -41,6 +41,7 @@ __all__ = [
 EXTRAS: Final[Mapping[str, tuple[str, ...]]] = {
     "cpu / cu130": ("torch",),
     "flashinfer": ("flashinfer-python",),
+    "triton": ("triton",),
     "serve": ("aiohttp",),
     "structured": ("llguidance",),
     "xgrammar": ("xgrammar",),

@@ -158,7 +158,7 @@ def library_versions(backends: Iterable[str]) -> dict[str, str]:
     """Versions of torch and kernel libraries the ops come from, for the profile key."""
     from importlib.metadata import PackageNotFoundError, version
 
-    names = {"torch", *(f"{name}-python" for name in backends if name == "flashinfer")}
+    names = {"torch", "triton", *(f"{name}-python" for name in backends if name == "flashinfer")}
     found: dict[str, str] = {}
     for name in sorted(names):
         try:

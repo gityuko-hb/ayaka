@@ -307,10 +307,15 @@ class ModelRunner:
     @staticmethod
     def clear_device_cache() -> None:
         """Reclaim unreferenced host/device memory after dropping an engine runner."""
+        import sys
+
+        fp8_mod = sys.modules.get("ayaka.ops.backends.torch.fp8_gemm")
+        if fp8_mod is not None:
+            fp8_mod.clear_act_workspaces()
         gc.collect()
         if torch.cuda.is_available():
-            torch.cuda.empty_cache()
             torch.cuda.synchronize()
+            torch.cuda.empty_cache()
 
     @property
     def proposer(self) -> Proposer | None:

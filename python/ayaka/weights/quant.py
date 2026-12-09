@@ -1,24 +1,21 @@
-"""The quantization recipe of a checkpoint: how its 8-bit weights and their scales are stored.
+"""The quantization recipe of a checkpoint: how its quantized weights and scales are stored.
 
 A quantized checkpoint says how it was made in ``config.json`` ``quantization_config``.
 :func:`read_quant_format` turns that block into a :class:`QuantFormat`, a data record that says
 what the loader will find next to each quantized ``weight`` and how to read it back:
 
-=======================  ===============================  ====================================
-Producer                 Stored next to ``X.weight``      Scale layout
-=======================  ===============================  ====================================
-``fp8`` (Hugging Face)   ``X.weight_scale_inv``           one scale per ``[b0, b1]`` block
-``compressed-tensors``   ``X.weight_scale`` (and          one scale per tensor (``[1]``), per
-                         ``X.input_scale``, unused)       output row (``[out, 1]``) or per block
-=======================  ===============================  ====================================
+=======================  ========================================  =================================
+Producer                 Stored next to each projection            Scale layout
+=======================  ========================================  =================================
+``fp8`` (Hugging Face)   ``X.weight``, ``X.weight_scale_inv``      one scale per ``[b0, b1]`` block
+``compressed-tensors``   ``X.weight``, ``X.weight_scale`` (FP8)    per tensor, channel, or block
+                         ``X.weight_packed``, ``X.weight_scale``   per group (INT4 W4A16)
+                         (and ``X.weight_zero_point`` if asym)
+``awq``                  ``X.qweight``, ``X.scales``, ``X.qzeros`` per group (INT4 W4A16, GEMM)
+``gptq``                 ``X.qweight``, ``X.scales``, ``X.qzeros`` per group (INT4 W4A16)
+=======================  ========================================  =================================
 
-In every layout the weight is ``scale * weight`` once dequantized: the ``_inv`` of Hugging Face's
-name is the inverse of the quantization step, which is the dequantization factor.
-
-Only what Ayaka runs is accepted; anything else is refused with the reason, never misread:
-8-bit floating weights (e4m3), symmetric, with static scales; one recipe for every linear layer
-of the decoder, the output head left in 16 bit. Activation scales are read past: activations
-stay in the compute dtype.
+Only what Ayaka runs is accepted; anything else is refused with the reason, never misread.
 """
 
 from __future__ import annotations
@@ -30,17 +27,18 @@ from typing import Final, Literal, cast
 from ayaka.core.errors import ModelLoadError
 from ayaka.utils.dtypes import DType
 
-__all__ = ["QuantFormat", "ScaleLayout", "read_quant_format"]
+__all__ = ["QuantFormat", "QuantProducer", "ScaleLayout", "read_quant_format"]
 
-type ScaleLayout = Literal["tensor", "channel", "block"]
-"""How many scales a weight has: one, one per output row, or one per ``[b0, b1]`` block."""
+type ScaleLayout = Literal["tensor", "channel", "block", "group"]
+"""How many scales a weight has: one, one per output row, per ``[b0, b1]`` block, or per group."""
 
-type QuantProducer = Literal["fp8", "compressed-tensors", "mxfp4"]
+type QuantProducer = Literal["fp8", "compressed-tensors", "mxfp4", "awq", "gptq"]
 
-_LAYOUTS: Final[tuple[ScaleLayout, ...]] = ("tensor", "channel", "block")
+_LAYOUTS: Final[tuple[ScaleLayout, ...]] = ("tensor", "channel", "block", "group")
 #: Modules a recipe may leave unquantized: the output head is not a decoder linear layer.
 _UNQUANTIZED_OK: Final = frozenset({"lm_head"})
-_COMPRESSED_FORMATS: Final = frozenset({"float-quantized", "naive-quantized"})
+_COMPRESSED_FP8_FORMATS: Final = frozenset({"float-quantized", "naive-quantized"})
+_COMPRESSED_INT4_FORMATS: Final = frozenset({"pack-quantized"})
 _FP8: Final = frozenset({DType.FP8_E4M3, DType.FP8_E5M2})
 
 
@@ -49,18 +47,22 @@ class QuantFormat:
     """How a checkpoint stores its quantized linear weights.
 
     Attributes:
-        producer: The tool that wrote the checkpoint: ``"fp8"`` (Hugging Face) or
-            ``"compressed-tensors"``.
-        weight_dtype: The stored dtype of every quantized ``weight``.
+        producer: The tool that wrote the checkpoint: ``"fp8"``, ``"compressed-tensors"``,
+            ``"mxfp4"``, ``"awq"`` or ``"gptq"``.
+        weight_dtype: The logical stored dtype of every quantized weight.
         scale_layout: How the scales are laid out next to each weight.
         block: ``(rows, columns)`` of one scale block for the ``"block"`` layout, else ``None``.
         scale_name: The suffix the scale is stored under, in place of ``weight``.
-        ignored: Suffixes stored next to a quantized weight that Ayaka does not use
-            (``input_scale``: activations stay in the compute dtype).
-
-    Raises:
-        ValueError: If the fields do not describe one layout: a block without the ``"block"``
-            layout, or a block side that is not positive.
+        ignored: Suffixes stored next to a quantized weight that Ayaka does not use.
+        group_size: Input elements per scale group for the ``"group"`` layout, else ``None``.
+        weight_name: The checkpoint suffix holding the quantized weight (``"weight"``,
+            ``"qweight"`` or ``"weight_packed"``).
+        zero_point_name: The checkpoint suffix holding packed zero points (``"qzeros"`` or
+            ``"weight_zero_point"``), or ``None`` for symmetric quantization.
+        symmetric: Whether zero points are symmetric (no zero-point tensor needed).
+        packing: Sub-byte packing layout (``"awq"``, ``"gptq"``, ``"packed_k"``) for INT4,
+            else ``None``.
+        zp_offset: Integer offset added to unpacked zero points (``1`` for GPTQ v1, ``0`` else).
     """
 
     producer: QuantProducer
@@ -69,6 +71,12 @@ class QuantFormat:
     block: tuple[int, int] | None
     scale_name: str
     ignored: tuple[str, ...] = ()
+    group_size: int | None = None
+    weight_name: str = "weight"
+    zero_point_name: str | None = None
+    symmetric: bool = True
+    packing: str | None = None
+    zp_offset: int = 0
 
     def __post_init__(self) -> None:
         if self.scale_layout not in _LAYOUTS:
@@ -77,10 +85,21 @@ class QuantFormat:
             raise ValueError("block is given exactly when scale_layout is 'block'")
         if self.block is not None and min(self.block) < 1:
             raise ValueError(f"block sides must be positive, got {self.block}")
+        if (self.group_size is not None) != (self.scale_layout == "group"):
+            raise ValueError("group_size is given exactly when scale_layout is 'group'")
+        if self.group_size is not None and self.group_size < 1:
+            raise ValueError(f"group_size must be positive, got {self.group_size}")
         if self.producer == "mxfp4":
             if self.weight_dtype is not DType.FP4_E2M1:
                 raise ValueError(
                     f"mxfp4 weight_dtype must be fp4_e2m1, got {self.weight_dtype.label}"
+                )
+        elif self.producer in ("awq", "gptq") or (
+            self.producer == "compressed-tensors" and self.weight_dtype is DType.INT4
+        ):
+            if self.weight_dtype is not DType.INT4:
+                raise ValueError(
+                    f"{self.producer} weight_dtype must be int4, got {self.weight_dtype.label}"
                 )
         elif self.weight_dtype not in _FP8:
             raise ValueError(f"weight_dtype must be an 8-bit float, got {self.weight_dtype.label}")
@@ -91,8 +110,16 @@ class QuantFormat:
         return self.weight_dtype.bits
 
     @property
+    def is_w4a16(self) -> bool:
+        """Whether this format is 4-bit integer weight / 16-bit activation quantization."""
+        return self.weight_dtype is DType.INT4
+
+    @property
     def name(self) -> str:
-        """A short label: ``fp8_e4m3/block-128x128``, ``fp8_e4m3/channel``."""
+        """A short label: ``fp8_e4m3/block-128x128``, ``fp8_e4m3/channel``, ``int4/awq-g128``."""
+        if self.is_w4a16:
+            kind = self.packing or self.producer
+            return f"{self.weight_dtype.label}/{kind}-g{self.group_size}"
         if self.block is None:
             return f"{self.weight_dtype.label}/{self.scale_layout}"
         return f"{self.weight_dtype.label}/block-{self.block[0]}x{self.block[1]}"
@@ -118,6 +145,10 @@ def read_quant_format(config: Mapping[str, object]) -> QuantFormat | None:
             return _hf_fp8(block)
         case "compressed-tensors":
             return _compressed_tensors(block)
+        case "awq":
+            return _awq(block)
+        case "gptq":
+            return _gptq(block)
         case "mxfp4":
             return QuantFormat(
                 producer="mxfp4",
@@ -129,7 +160,7 @@ def read_quant_format(config: Mapping[str, object]) -> QuantFormat | None:
         case _:
             raise _refused(
                 f"quant_method {method!r} is not supported (supported: 'fp8', "
-                "'compressed-tensors' with 8-bit float weights, 'mxfp4')"
+                "'compressed-tensors', 'awq', 'gptq', 'mxfp4')"
             )
 
 
@@ -155,12 +186,64 @@ def _hf_fp8(block: Mapping[str, object]) -> QuantFormat:
     )
 
 
+def _awq(block: Mapping[str, object]) -> QuantFormat:
+    bits = block.get("bits")
+    if bits != 4:
+        raise _refused(f"awq bits {bits!r} is not supported, only 4")
+    version = str(block.get("version", "gemm")).lower()
+    if version != "gemm":
+        raise _refused(f"awq version {version!r} is not supported, only 'gemm'")
+    group_size = _positive_int(block.get("group_size", 128), "group_size")
+    _require_only_head_unquantized(block.get("modules_to_not_convert"), "modules_to_not_convert")
+    zero_point = bool(block.get("zero_point", True))
+    return QuantFormat(
+        producer="awq",
+        weight_dtype=DType.INT4,
+        scale_layout="group",
+        block=None,
+        scale_name="scales",
+        group_size=group_size,
+        weight_name="qweight",
+        zero_point_name="qzeros" if zero_point else None,
+        symmetric=not zero_point,
+        packing="awq",
+        zp_offset=0,
+    )
+
+
+def _gptq(block: Mapping[str, object]) -> QuantFormat:
+    bits = block.get("bits")
+    if bits != 4:
+        raise _refused(f"gptq bits {bits!r} is not supported, only 4")
+    if block.get("desc_act") is True:
+        raise _refused("gptq desc_act=True (activation reordering) is not supported")
+    group_size = _positive_int(block.get("group_size", 128), "group_size")
+    _require_only_head_unquantized(block.get("modules_to_not_convert"), "modules_to_not_convert")
+    sym = bool(block.get("sym", False))
+    checkpoint_format = str(block.get("checkpoint_format", "gptq")).lower()
+    zp_offset = 0 if checkpoint_format == "gptq_v2" else 1
+    return QuantFormat(
+        producer="gptq",
+        weight_dtype=DType.INT4,
+        scale_layout="group",
+        block=None,
+        scale_name="scales",
+        ignored=("g_idx", "qzeros") if sym else ("g_idx",),
+        group_size=group_size,
+        weight_name="qweight",
+        zero_point_name=None if sym else "qzeros",
+        symmetric=sym,
+        packing="gptq",
+        zp_offset=zp_offset,
+    )
+
+
 def _compressed_tensors(block: Mapping[str, object]) -> QuantFormat:
     fmt = block.get("format")
-    if fmt not in _COMPRESSED_FORMATS:
+    if fmt not in _COMPRESSED_FP8_FORMATS and fmt not in _COMPRESSED_INT4_FORMATS:
+        supported = sorted(_COMPRESSED_FP8_FORMATS | _COMPRESSED_INT4_FORMATS)
         raise _refused(
-            f"compressed-tensors format {fmt!r} is not supported "
-            f"(supported: {sorted(_COMPRESSED_FORMATS)})"
+            f"compressed-tensors format {fmt!r} is not supported (supported: {supported})"
         )
     status = block.get("quantization_status", "compressed")
     if status != "compressed":
@@ -179,6 +262,10 @@ def _compressed_tensors(block: Mapping[str, object]) -> QuantFormat:
     if group.get("output_activations") is not None:
         raise _refused("quantized output activations are not supported")
     weights = _mapping(group.get("weights"), "weights")
+
+    if fmt in _COMPRESSED_INT4_FORMATS:
+        return _compressed_tensors_int4(group, weights)
+
     problems: list[str] = []
     if weights.get("type") != "float":
         problems.append(f"type is {weights.get('type')!r}, not 'float'")
@@ -220,6 +307,44 @@ def _compressed_tensors(block: Mapping[str, object]) -> QuantFormat:
     )
 
 
+def _compressed_tensors_int4(
+    group: Mapping[str, object], weights: Mapping[str, object]
+) -> QuantFormat:
+    problems: list[str] = []
+    if group.get("input_activations") is not None:
+        problems.append("quantized input_activations (W4A8) are not supported")
+    if weights.get("type") != "int":
+        problems.append(f"type is {weights.get('type')!r}, not 'int'")
+    if weights.get("num_bits") != 4:
+        problems.append(f"num_bits is {weights.get('num_bits')!r}, not 4")
+    if weights.get("dynamic") not in (None, False):
+        problems.append("the weight scales are dynamic")
+    if weights.get("strategy") != "group":
+        problems.append(f"strategy is {weights.get('strategy')!r}, not 'group'")
+    actorder = weights.get("actorder")
+    if actorder not in (None, False, "static"):
+        problems.append(f"actorder {actorder!r} is not supported")
+    if weights.get("symmetric") is False:
+        problems.append("asymmetric weight_zero_point is not supported yet")
+    if problems:
+        raise _refused("compressed-tensors int4 weights: " + "; ".join(problems))
+    group_size = _positive_int(weights.get("group_size", 128), "group_size")
+    return QuantFormat(
+        producer="compressed-tensors",
+        weight_dtype=DType.INT4,
+        scale_layout="group",
+        block=None,
+        scale_name="weight_scale",
+        ignored=("weight_shape",),
+        group_size=group_size,
+        weight_name="weight_packed",
+        zero_point_name=None,
+        symmetric=True,
+        packing="packed_k",
+        zp_offset=0,
+    )
+
+
 def _require_only_head_unquantized(value: object, field: str) -> None:
     if value is None:
         return
@@ -231,6 +356,12 @@ def _require_only_head_unquantized(value: object, field: str) -> None:
         raise _refused(
             f"{field} leaves {extra} in 16 bit; only the output head may stay unquantized"
         )
+
+
+def _positive_int(value: object, field: str) -> int:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    raise _refused(f"{field} must be a positive integer, got {value!r}")
 
 
 def _sides(value: object, field: str) -> tuple[int, int]:

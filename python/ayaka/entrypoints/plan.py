@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
+from ayaka.utils.dtypes import DType
 from ayaka.utils.math_utils import div_ceil
 
 if TYPE_CHECKING:
@@ -187,11 +188,48 @@ def plan_lines(plan: EnginePlan, model: str) -> list[str]:
             "loads safetensors checkpoints only."
         )
     if plan.quantization is not None:
-        lines.insert(
-            -1,
-            f"quantized  {plan.quantization}: weights stay 8 bit and are dequantized in slices "
-            "before each product, slower than 16-bit weights (no FP8 matrix kernel yet)",
-        )
+        from importlib.util import find_spec
+
+        has_triton_pkg = find_spec("triton") is not None
+        low_precision_compute = spec.dtype in (DType.FP16, DType.BF16)
+        if plan.quantization.startswith("int4/"):
+            if plan.capabilities.supports_w4a16_kernel and has_triton_pkg and low_precision_compute:
+                detail = "4-bit group-quantized weights (W4A16 Triton/Marlin kernel)"
+            elif plan.device.is_cuda:
+                detail = "4-bit group-quantized weights (dequantized on GPU via PyTorch fallback)"
+            else:
+                detail = "4-bit group-quantized weights (dequantized on host)"
+            lines.insert(-1, f"quantized  {plan.quantization}: {detail}")
+        elif plan.quantization.startswith("fp4_e2m1/"):
+            lines.insert(
+                -1,
+                f"quantized  {plan.quantization}: 4-bit MXFP4 block-scaled weights",
+            )
+        elif plan.capabilities.supports_fp8_gemm and low_precision_compute:
+            if "block-" in plan.quantization and not has_triton_pkg:
+                lines.insert(
+                    -1,
+                    f"quantized  {plan.quantization}: weights stay 8 bit and are dequantized in "
+                    "slices (install triton on Linux/WSL2 for block-FP8 kernels)",
+                )
+            else:
+                lines.insert(
+                    -1,
+                    f"quantized  {plan.quantization}: weights stay 8 bit and run through native "
+                    f"FP8 Tensor Core kernels on {plan.capabilities.arch}",
+                )
+        elif plan.capabilities.supports_w4a16_kernel and has_triton_pkg and low_precision_compute:
+            lines.insert(
+                -1,
+                f"quantized  {plan.quantization}: weights stay 8 bit and run through weight-only "
+                f"W8A16 kernels on {plan.capabilities.arch} (no native FP8 tensor cores)",
+            )
+        else:
+            lines.insert(
+                -1,
+                f"quantized  {plan.quantization}: weights stay 8 bit and are dequantized in slices "
+                "before each product, slower than 16-bit weights (no FP8 matrix kernel yet)",
+            )
     return lines
 
 

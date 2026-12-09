@@ -160,7 +160,10 @@ _WEIGHTS = ("config_groups", "group_0", "weights")
 @pytest.mark.parametrize(
     ("recipe", "message"),
     [
-        ({"quant_method": "gptq"}, "quant_method 'gptq' is not supported"),
+        ({"quant_method": "bitsandbytes"}, "quant_method 'bitsandbytes' is not supported"),
+        ({"quant_method": "awq", "bits": 8}, "awq bits 8 is not supported"),
+        ({"quant_method": "awq", "bits": 4, "version": "marlin"}, "awq version 'marlin'"),
+        ({"quant_method": "gptq", "bits": 4, "desc_act": True}, "desc_act=True"),
         (_with(QWEN3_8B_FP8, ("fmt",), "e5m2"), "fmt 'e5m2'"),
         (_with(QWEN3_8B_FP8, ("activation_scheme",), "static"), "activation_scheme 'static'"),
         (_with(QWEN3_8B_FP8, ("weight_block_size",), None), "without weight_block_size"),
@@ -169,7 +172,7 @@ _WEIGHTS = ("config_groups", "group_0", "weights")
             _with(QWEN3_8B_FP8, ("modules_to_not_convert",), ["lm_head", "model.layers.0.mlp"]),
             r"leaves \['model.layers.0.mlp'\] in 16 bit",
         ),
-        (_with(PHI_4_FP8_DYNAMIC, ("format",), "pack-quantized"), "format 'pack-quantized'"),
+        (_with(PHI_4_FP8_DYNAMIC, ("format",), "int-quantized"), "format 'int-quantized'"),
         (_with(PHI_4_FP8_DYNAMIC, ("kv_cache_scheme",), {"num_bits": 8}), "kv_cache_scheme"),
         (_with(PHI_4_FP8_DYNAMIC, ("ignore",), ["lm_head", "re:.*down_proj"]), "16 bit"),
         (_with(PHI_4_FP8_DYNAMIC, (*_WEIGHTS, "type"), "int"), "type is 'int'"),
@@ -187,6 +190,126 @@ _WEIGHTS = ("config_groups", "group_0", "weights")
     ],
 )
 def test_what_is_not_run_is_refused_with_the_reason(recipe: object, message: str) -> None:
+    with pytest.raises(ModelLoadError, match=message):
+        read_quant_format({"quantization_config": recipe})
+
+
+def test_awq_gptq_and_compressed_int4_recipes_are_accepted() -> None:
+    awq = read_quant_format(
+        {
+            "quantization_config": {
+                "quant_method": "awq",
+                "bits": 4,
+                "group_size": 128,
+                "version": "gemm",
+                "zero_point": True,
+            }
+        }
+    )
+    assert awq is not None
+    assert (awq.producer, awq.weight_dtype, awq.group_size, awq.packing, awq.symmetric) == (
+        "awq",
+        DType.INT4,
+        128,
+        "awq",
+        False,
+    )
+    assert (awq.weight_name, awq.scale_name, awq.zero_point_name) == ("qweight", "scales", "qzeros")
+    assert awq.name == "int4/awq-g128"
+
+    gptq_v1 = read_quant_format(
+        {
+            "quantization_config": {
+                "quant_method": "gptq",
+                "bits": 4,
+                "group_size": 128,
+                "sym": False,
+                "desc_act": False,
+            }
+        }
+    )
+    assert gptq_v1 is not None
+    assert (gptq_v1.packing, gptq_v1.zp_offset, gptq_v1.ignored) == ("gptq", 1, ("g_idx",))
+
+    gptq_v2 = read_quant_format(
+        {
+            "quantization_config": {
+                "quant_method": "gptq",
+                "bits": 4,
+                "group_size": 128,
+                "sym": True,
+                "checkpoint_format": "gptq_v2",
+            }
+        }
+    )
+    assert gptq_v2 is not None
+    assert (
+        gptq_v2.symmetric,
+        gptq_v2.zero_point_name,
+        gptq_v2.zp_offset,
+        gptq_v2.ignored,
+    ) == (True, None, 0, ("g_idx", "qzeros"))
+
+    ct_int4 = read_quant_format(
+        {
+            "quantization_config": {
+                "quant_method": "compressed-tensors",
+                "format": "pack-quantized",
+                "quantization_status": "compressed",
+                "ignore": ["lm_head"],
+                "config_groups": {
+                    "group_0": {
+                        "targets": ["Linear"],
+                        "weights": {
+                            "type": "int",
+                            "num_bits": 4,
+                            "strategy": "group",
+                            "group_size": 128,
+                            "symmetric": True,
+                            "dynamic": False,
+                        },
+                    }
+                },
+            }
+        }
+    )
+    assert ct_int4 is not None
+    assert (ct_int4.packing, ct_int4.weight_name, ct_int4.scale_name, ct_int4.symmetric) == (
+        "packed_k",
+        "weight_packed",
+        "weight_scale",
+        True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "group_overrides", "message"),
+    [
+        ({}, {"input_activations": {"num_bits": 8, "type": "int"}}, "W4A8"),
+        ({"actorder": "weight"}, {}, "actorder"),
+        ({"symmetric": False}, {}, "asymmetric"),
+    ],
+)
+def test_unsupported_compressed_tensors_int4_variants_are_refused(
+    overrides: dict[str, object], group_overrides: dict[str, object], message: str
+) -> None:
+    weights: dict[str, object] = {
+        "type": "int",
+        "num_bits": 4,
+        "strategy": "group",
+        "group_size": 128,
+        "symmetric": True,
+        "dynamic": False,
+        **overrides,
+    }
+    group: dict[str, object] = {"targets": ["Linear"], "weights": weights, **group_overrides}
+    recipe: dict[str, object] = {
+        "quant_method": "compressed-tensors",
+        "format": "pack-quantized",
+        "quantization_status": "compressed",
+        "ignore": ["lm_head"],
+        "config_groups": {"group_0": group},
+    }
     with pytest.raises(ModelLoadError, match=message):
         read_quant_format({"quantization_config": recipe})
 

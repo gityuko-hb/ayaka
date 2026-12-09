@@ -14,7 +14,12 @@ from typing import TYPE_CHECKING
 from ayaka.utils.lazy_exports import build_lazy_exports
 
 if TYPE_CHECKING:
-    from ayaka.device.capabilities import DeviceCapabilities, device_capabilities, running_on_wsl
+    from ayaka.device.capabilities import (
+        DeviceCapabilities,
+        device_capabilities,
+        parse_sm_arch,
+        running_on_wsl,
+    )
     from ayaka.device.context import Device, MemoryReading
     from ayaka.device.info import DeviceInfo, DeviceKind, probe_devices
 
@@ -25,12 +30,18 @@ __all__ = [
     "DeviceKind",
     "MemoryReading",
     "device_capabilities",
+    "parse_sm_arch",
     "probe_devices",
     "running_on_wsl",
 ]
 
 _EXPORTS = {
-    "capabilities": ("DeviceCapabilities", "device_capabilities", "running_on_wsl"),
+    "capabilities": (
+        "DeviceCapabilities",
+        "device_capabilities",
+        "parse_sm_arch",
+        "running_on_wsl",
+    ),
     "context": ("Device", "MemoryReading"),
     "info": ("DeviceInfo", "DeviceKind", "probe_devices"),
 }

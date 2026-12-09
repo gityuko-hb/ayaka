@@ -1,0 +1,495 @@
+{
+  "schema": "ayaka.compare/1",
+  "started": "2026-11-29T18:52:42+00:00",
+  "finished": "2026-11-29T18:56:58+00:00",
+  "machine": {
+    "date": "2026-11-29T18:56:58+00:00",
+    "gpu": "NVIDIA L4",
+    "capability": [
+      8,
+      9
+    ],
+    "vram_bytes": 23659151360,
+    "driver": "580.82.07",
+    "os": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "cpu": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+    "cpu_count": 12,
+    "wsl2": false,
+    "python": "3.13.16",
+    "torch": "2.14.1+cu130",
+    "torch_cuda": "13.0",
+    "flashinfer": "0.7.4",
+    "ayaka": "0.1.0",
+    "commit": "c44e0ba5ba8a9228c4a2d2fa8c10138a87832b0c"
+  },
+  "power": [
+    "unknown",
+    "unknown"
+  ],
+  "prompt_set": {
+    "version": 1,
+    "prompts": [
+      "prose-1024",
+      "prose-4096"
+    ]
+  },
+  "sampling": {
+    "temperature": 0,
+    "max_tokens": 128,
+    "ignore_eos": true
+  },
+  "engines": [
+    {
+      "name": "ayaka",
+      "version": "uv 0.13.4 (x86_64-unknown-linux-gnu)",
+      "flags": [
+        "uv",
+        "run",
+        "ayaka",
+        "serve",
+        "/root/.cache/huggingface/hub/models--Qwen--Qwen3-8B-AWQ/snapshots/4da05a8edb55c6046cce958586c33b61da07bb79",
+        "--device",
+        "cuda",
+        "--dtype",
+        "bf16",
+        "--backends",
+        "flashinfer,torch",
+        "--kv-reserve-tokens",
+        "16384",
+        "--offline",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8010",
+        "--served-model-name",
+        "model"
+      ],
+      "model_file": "/root/.cache/huggingface/hub/models--Qwen--Qwen3-8B-AWQ/snapshots/4da05a8edb55c6046cce958586c33b61da07bb79",
+      "precision": "awq",
+      "hash": "90dc61a68010fd213432016656bd1695bc1fc1fbeb7687d02e52ac2a83368008"
+    },
+    {
+      "name": "llama.cpp",
+      "version": "version: 1.1.0-dev (build 1, commit b80ec40)",
+      "flags": [
+        "/content/engines/llama.cpp/src/build/bin/llama-server",
+        "-m",
+        "/root/.cache/huggingface/hub/models--Qwen--Qwen3-8B-GGUF/snapshots/7c41481f57cb95916b40956ab2f0b139b296d974/Qwen3-8B-Q4_K_M.gguf",
+        "-ngl",
+        "99",
+        "-c",
+        "16384",
+        "-fa",
+        "on",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8011",
+        "-a",
+        "model"
+      ],
+      "model_file": "/root/.cache/huggingface/hub/models--Qwen--Qwen3-8B-GGUF/snapshots/7c41481f57cb95916b40956ab2f0b139b296d974/Qwen3-8B-Q4_K_M.gguf",
+      "precision": "q4_k_m",
+      "hash": "d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785"
+    }
+  ],
+  "opponent": {
+    "name": "llama.cpp",
+    "version": "version: 1.1.0-dev (build 1, commit b80ec40)",
+    "flags": [
+      "/content/engines/llama.cpp/src/build/bin/llama-server",
+      "-m",
+      "/root/.cache/huggingface/hub/models--Qwen--Qwen3-8B-GGUF/snapshots/7c41481f57cb95916b40956ab2f0b139b296d974/Qwen3-8B-Q4_K_M.gguf",
+      "-ngl",
+      "99",
+      "-c",
+      "16384",
+      "-fa",
+      "on",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "8011",
+      "-a",
+      "model"
+    ],
+    "model_file": "/root/.cache/huggingface/hub/models--Qwen--Qwen3-8B-GGUF/snapshots/7c41481f57cb95916b40956ab2f0b139b296d974/Qwen3-8B-Q4_K_M.gguf",
+    "precision": "q4_k_m",
+    "hash": "d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785",
+    "conversion": "official Qwen/Qwen3-8B-GGUF Qwen3-8B-Q4_K_M.gguf"
+  },
+  "differences": [
+    "ayaka loads /root/.cache/huggingface/hub/models--Qwen--Qwen3-8B-AWQ/snapshots/4da05a8edb55c6046cce958586c33b61da07bb79 (awq); llama.cpp loads /root/.cache/huggingface/hub/models--Qwen--Qwen3-8B-GGUF/snapshots/7c41481f57cb95916b40956ab2f0b139b296d974/Qwen3-8B-Q4_K_M.gguf (q4_k_m): not the same file",
+    "the precisions differ: awq against q4_k_m",
+    "prompt token counts come from each engine's own tokenizer and template"
+  ],
+  "slots": [
+    {
+      "engine": "ayaka",
+      "round": 0,
+      "up": [
+        1795978362.6933095,
+        1795978413.7047815
+      ],
+      "gpu_temperature_c": [
+        48,
+        55
+      ],
+      "rows": [
+        {
+          "prompt": "prose-1024",
+          "prompt_tokens": 1039,
+          "completion_tokens": 128,
+          "ttft_cold_s": 0.4960588909998478,
+          "ttft_warm_s": 0.09606625599917606,
+          "prompt_tok_s": 2094.5093795331627,
+          "generation_tok_s": 35.61113332980369
+        },
+        {
+          "prompt": "prose-4096",
+          "prompt_tokens": 4111,
+          "completion_tokens": 128,
+          "ttft_cold_s": 2.21985027700066,
+          "ttft_warm_s": 0.10385636199862347,
+          "prompt_tok_s": 1851.9267009100083,
+          "generation_tok_s": 33.24596876511628
+        }
+      ],
+      "vram_peak_above_idle_bytes": 22745710592
+    },
+    {
+      "engine": "llama.cpp",
+      "round": 0,
+      "up": [
+        1795978413.7404172,
+        1795978443.1859486
+      ],
+      "gpu_temperature_c": [
+        55,
+        57
+      ],
+      "rows": [
+        {
+          "prompt": "prose-1024",
+          "prompt_tokens": 1039,
+          "completion_tokens": 128,
+          "ttft_cold_s": 0.40692390900221653,
+          "ttft_warm_s": 0.02430956399985007,
+          "prompt_tok_s": 2553.3029075328686,
+          "generation_tok_s": 47.16783867710436
+        },
+        {
+          "prompt": "prose-4096",
+          "prompt_tokens": 4111,
+          "completion_tokens": 128,
+          "ttft_cold_s": 1.5269221080015996,
+          "ttft_warm_s": 0.03149676300017745,
+          "prompt_tok_s": 2692.3442777185155,
+          "generation_tok_s": 43.61003278636925
+        }
+      ],
+      "vram_peak_above_idle_bytes": 7463763968
+    },
+    {
+      "engine": "llama.cpp",
+      "round": 1,
+      "up": [
+        1795978443.2194726,
+        1795978459.2076979
+      ],
+      "gpu_temperature_c": [
+        57,
+        59
+      ],
+      "rows": [
+        {
+          "prompt": "prose-1024",
+          "prompt_tokens": 1039,
+          "completion_tokens": 128,
+          "ttft_cold_s": 0.38809753600071417,
+          "ttft_warm_s": 0.024440139000944328,
+          "prompt_tok_s": 2677.162062678203,
+          "generation_tok_s": 47.085535923802745
+        },
+        {
+          "prompt": "prose-4096",
+          "prompt_tokens": 4111,
+          "completion_tokens": 128,
+          "ttft_cold_s": 1.527969220001978,
+          "ttft_warm_s": 0.03162204100226518,
+          "prompt_tok_s": 2690.4992235345408,
+          "generation_tok_s": 43.5814185198941
+        }
+      ],
+      "vram_peak_above_idle_bytes": 7463763968
+    },
+    {
+      "engine": "ayaka",
+      "round": 1,
+      "up": [
+        1795978459.2438428,
+        1795978501.9325662
+      ],
+      "gpu_temperature_c": [
+        59,
+        59
+      ],
+      "rows": [
+        {
+          "prompt": "prose-1024",
+          "prompt_tokens": 1039,
+          "completion_tokens": 128,
+          "ttft_cold_s": 0.4953531749997637,
+          "ttft_warm_s": 0.0998611399991205,
+          "prompt_tok_s": 2097.4933692521413,
+          "generation_tok_s": 35.395828539123286
+        },
+        {
+          "prompt": "prose-4096",
+          "prompt_tokens": 4111,
+          "completion_tokens": 128,
+          "ttft_cold_s": 2.2347534040018218,
+          "ttft_warm_s": 0.10235508200275945,
+          "prompt_tok_s": 1839.5765692260911,
+          "generation_tok_s": 33.24769134696802
+        }
+      ],
+      "vram_peak_above_idle_bytes": 22695378944
+    },
+    {
+      "engine": "ayaka",
+      "round": 2,
+      "up": [
+        1795978501.970641,
+        1795978544.094081
+      ],
+      "gpu_temperature_c": [
+        59,
+        60
+      ],
+      "rows": [
+        {
+          "prompt": "prose-1024",
+          "prompt_tokens": 1039,
+          "completion_tokens": 128,
+          "ttft_cold_s": 0.492660096999316,
+          "ttft_warm_s": 0.09392447999925935,
+          "prompt_tok_s": 2108.959110608551,
+          "generation_tok_s": 35.35260761116625
+        },
+        {
+          "prompt": "prose-4096",
+          "prompt_tokens": 4111,
+          "completion_tokens": 128,
+          "ttft_cold_s": 2.234290647000307,
+          "ttft_warm_s": 0.10103385299953516,
+          "prompt_tok_s": 1839.9575746867613,
+          "generation_tok_s": 33.11155892516822
+        }
+      ],
+      "vram_peak_above_idle_bytes": 22695378944
+    },
+    {
+      "engine": "llama.cpp",
+      "round": 2,
+      "up": [
+        1795978544.1298273,
+        1795978560.1990888
+      ],
+      "gpu_temperature_c": [
+        60,
+        62
+      ],
+      "rows": [
+        {
+          "prompt": "prose-1024",
+          "prompt_tokens": 1039,
+          "completion_tokens": 128,
+          "ttft_cold_s": 0.38973773299949244,
+          "ttft_warm_s": 0.02442618400164065,
+          "prompt_tok_s": 2665.895324026409,
+          "generation_tok_s": 47.08151236101706
+        },
+        {
+          "prompt": "prose-4096",
+          "prompt_tokens": 4111,
+          "completion_tokens": 128,
+          "ttft_cold_s": 1.5268965889990795,
+          "ttft_warm_s": 0.03557440700024017,
+          "prompt_tok_s": 2692.3892748328603,
+          "generation_tok_s": 43.39198081052203
+        }
+      ],
+      "vram_peak_above_idle_bytes": 7463763968
+    },
+    {
+      "engine": "llama.cpp",
+      "round": 3,
+      "up": [
+        1795978560.2365446,
+        1795978576.2653942
+      ],
+      "gpu_temperature_c": [
+        62,
+        63
+      ],
+      "rows": [
+        {
+          "prompt": "prose-1024",
+          "prompt_tokens": 1039,
+          "completion_tokens": 128,
+          "ttft_cold_s": 0.3924252959986916,
+          "ttft_warm_s": 0.02470524300224497,
+          "prompt_tok_s": 2647.637679308686,
+          "generation_tok_s": 47.06892703702849
+        },
+        {
+          "prompt": "prose-4096",
+          "prompt_tokens": 4111,
+          "completion_tokens": 128,
+          "ttft_cold_s": 1.5286777390028874,
+          "ttft_warm_s": 0.03251963599905139,
+          "prompt_tok_s": 2689.2522178556005,
+          "generation_tok_s": 43.43201521510024
+        }
+      ],
+      "vram_peak_above_idle_bytes": 7463763968
+    },
+    {
+      "engine": "ayaka",
+      "round": 3,
+      "up": [
+        1795978576.3001473,
+        1795978618.364734
+      ],
+      "gpu_temperature_c": [
+        63,
+        62
+      ],
+      "rows": [
+        {
+          "prompt": "prose-1024",
+          "prompt_tokens": 1039,
+          "completion_tokens": 128,
+          "ttft_cold_s": 0.49566586899891263,
+          "ttft_warm_s": 0.09319845700156293,
+          "prompt_tok_s": 2096.170152079362,
+          "generation_tok_s": 35.08731259754814
+        },
+        {
+          "prompt": "prose-4096",
+          "prompt_tokens": 4111,
+          "completion_tokens": 128,
+          "ttft_cold_s": 2.234029481998732,
+          "ttft_warm_s": 0.10504179000054137,
+          "prompt_tok_s": 1840.1726714555207,
+          "generation_tok_s": 33.13107365052923
+        }
+      ],
+      "vram_peak_above_idle_bytes": 22695378944
+    }
+  ],
+  "summary": {
+    "medians": {
+      "ayaka": {
+        "prose-1024": {
+          "ttft_cold_s": 0.4955095219993382,
+          "ttft_warm_s": 0.0949953679992177,
+          "prompt_tok_s": 2096.831760665752,
+          "generation_tok_s": 35.37421807514477
+        },
+        "prose-4096": {
+          "ttft_cold_s": 2.2341600644995196,
+          "ttft_warm_s": 0.10310572200069146,
+          "prompt_tok_s": 1840.065123071141,
+          "generation_tok_s": 33.18852120782276
+        }
+      },
+      "llama.cpp": {
+        "prose-1024": {
+          "ttft_cold_s": 0.391081514499092,
+          "ttft_warm_s": 0.02443316150129249,
+          "prompt_tok_s": 2656.7665016675473,
+          "generation_tok_s": 47.0835241424099
+        },
+        "prose-4096": {
+          "ttft_cold_s": 1.5274456640017888,
+          "ttft_warm_s": 0.03207083850065828,
+          "prompt_tok_s": 2691.421750626528,
+          "generation_tok_s": 43.506716867497175
+        }
+      }
+    },
+    "ratios": {
+      "of": "ayaka/llama.cpp",
+      "per_round": {
+        "prose-1024": {
+          "ttft_cold_s": [
+            1.2190458216529758,
+            1.2763625868494362,
+            1.2640810865494454,
+            1.2630833793154999
+          ],
+          "ttft_warm_s": [
+            3.951788522400836,
+            4.0859481198229695,
+            3.8452375529861995,
+            3.772416122079591
+          ],
+          "prompt_tok_s": [
+            0.8203137094912818,
+            0.7834764277041311,
+            0.7910884915853729,
+            0.7917133709272051
+          ],
+          "generation_tok_s": [
+            0.754987600207546,
+            0.751734643020808,
+            0.7508808837763205,
+            0.7454453459273764
+          ]
+        },
+        "prose-4096": {
+          "ttft_cold_s": [
+            1.4538071492762317,
+            1.4625644121279673,
+            1.4632887800639747,
+            1.461412974755507
+          ],
+          "ttft_warm_s": [
+            3.2973662086493887,
+            3.236827186310569,
+            2.840071318654814,
+            3.230103498194306
+          ],
+          "prompt_tok_s": [
+            0.6878491418190119,
+            0.6837305705702519,
+            0.6833921052523072,
+            0.6842692772501894
+          ],
+          "generation_tok_s": [
+            0.7623467959305832,
+            0.7628868558234531,
+            0.763080143074249,
+            0.7628260739559322
+          ]
+        }
+      },
+      "median": {
+        "prose-1024": {
+          "ttft_cold_s": 1.2635822329324726,
+          "ttft_warm_s": 3.898513037693518,
+          "prompt_tok_s": 0.791400931256289,
+          "generation_tok_s": 0.7513077633985642
+        },
+        "prose-4096": {
+          "ttft_cold_s": 1.4619886934417372,
+          "ttft_warm_s": 3.2334653422524378,
+          "prompt_tok_s": 0.6839999239102206,
+          "generation_tok_s": 0.7628564648896926
+        }
+      }
+    }
+  }
+}

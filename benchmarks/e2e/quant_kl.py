@@ -142,8 +142,10 @@ def main() -> None:
     parser.add_argument("--quantized", required=True, help="the FP8 checkpoint directory")
     parser.add_argument("--dtype", choices=("bf16", "fp16"), default="bf16")
     parser.add_argument("--backends", default="torch")
+    parser.add_argument("--threshold", type=float, default=THRESHOLD_NATS)
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
+    threshold = float(args.threshold)
     dtype = DType.from_str(args.dtype)
     backends = tuple(args.backends.split(","))
     reference_dir, quantized_dir = Path(args.reference), Path(args.quantized)
@@ -188,13 +190,13 @@ def main() -> None:
         "dtype": dtype.label,
         "backends": list(backends),
         "prompts": len(PROMPTS),
-        "threshold_nats": THRESHOLD_NATS,
+        "threshold_nats": threshold,
         "mean_kl_nats": mean,
         "max_kl_nats": max(kl.tolist()),
         "top1_agreement": sum(agree.tolist()) / len(PROMPTS),
         "mean_reference_entropy_nats": statistics.fmean(entropy.tolist()),
         "chat_template_kwargs": TEMPLATE_KWARGS,
-        "passes": mean <= THRESHOLD_NATS,
+        "passes": mean <= threshold,
         "load_seconds": {"reference": reference_load, "quantized": quantized_load},
         "per_prompt": per_prompt,
     }
@@ -202,7 +204,7 @@ def main() -> None:
     print(
         f"mean KL {mean:.5f} nats (max {result['max_kl_nats']:.5f}), top-1 agreement "
         f"{result['top1_agreement']:.3f}: {'passes' if result['passes'] else 'fails'} "
-        f"the {THRESHOLD_NATS} threshold"
+        f"the {threshold} threshold"
     )
 
 

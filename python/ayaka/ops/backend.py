@@ -114,6 +114,7 @@ class BackendCaps:
     external_uniform: bool = False
     multi_row_attention: bool = False
     attention_head_dims: frozenset[int] | None = None
+    min_compute_capability: tuple[int, int] | None = None
 
     def __post_init__(self) -> None:
         require_text(self.name, "name")
@@ -171,6 +172,7 @@ def load_backend(
     dtype: DType,
     cuda_graph: bool = False,
     head_dim: int | None = None,
+    compute_capability: tuple[int, int] | None = None,
 ) -> OpsBackend:
     """Build the ops for one device from backends listed in priority order."""
     _check_names(names)
@@ -185,7 +187,13 @@ def load_backend(
         passed_over: list[str] = []
         for name in names:
             reason = _rejection(
-                _registry[name][0], family, device, dtype, cuda_graph=cuda_graph, head_dim=head_dim
+                _registry[name][0],
+                family,
+                device,
+                dtype,
+                cuda_graph=cuda_graph,
+                head_dim=head_dim,
+                compute_capability=compute_capability,
             )
             if reason is None:
                 reason = _ensure_loaded(name, loaded, unavailable)
@@ -264,6 +272,7 @@ def _rejection(
     *,
     cuda_graph: bool,
     head_dim: int | None,
+    compute_capability: tuple[int, int] | None = None,
 ) -> str | None:
     if family not in caps.families:
         return _NOT_IMPLEMENTED
@@ -272,6 +281,17 @@ def _rejection(
         problems.append(f"does not run on {sys.platform}")
     if device not in caps.devices:
         problems.append(f"has no {device} support")
+    if (
+        device == "cuda"
+        and caps.min_compute_capability is not None
+        and compute_capability is not None
+        and compute_capability < caps.min_compute_capability
+    ):
+        min_maj, min_min = caps.min_compute_capability
+        maj, minor = compute_capability
+        problems.append(
+            f"needs compute capability sm_{min_maj}{min_min} (device has sm_{maj}{minor})"
+        )
     if dtype not in caps.dtypes:
         problems.append(f"has no {dtype.label} support")
     if family == "attention" and not caps.multi_row_attention:
@@ -350,6 +370,12 @@ def _load_flashinfer() -> BackendFamilies:
     return load()
 
 
+def _load_triton() -> BackendFamilies:
+    from ayaka.ops.backends.triton import load
+
+    return load()
+
+
 register_backend(
     BackendCaps(
         name="torch",
@@ -376,4 +402,17 @@ register_backend(
         attention_head_dims=FLASHINFER_HEAD_DIMS,
     ),
     _load_flashinfer,
+)
+
+register_backend(
+    BackendCaps(
+        name="triton",
+        families=frozenset({"linear"}),
+        platforms=frozenset({"linux"}),
+        devices=frozenset({"cuda"}),
+        dtypes=frozenset({DType.FP16, DType.BF16}),
+        graph_safe=frozenset({"linear"}),
+        min_compute_capability=(8, 0),
+    ),
+    _load_triton,
 )
