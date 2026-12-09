@@ -161,6 +161,19 @@ class PrometheusStatLogger:
             buckets=(0.0001, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0),
             registry=self.registry,
         )
+        host_buckets = (0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.05, 0.1)
+        self._schedule = Histogram(
+            "ayaka_engine_schedule_seconds",
+            "Host time planning a step before the runner starts it",
+            buckets=host_buckets,
+            registry=self.registry,
+        )
+        self._output = Histogram(
+            "ayaka_engine_output_seconds",
+            "Host time applying a step and processing its outputs (detokenizing included)",
+            buckets=host_buckets,
+            registry=self.registry,
+        )
         self._spec_drafted = Counter(
             "ayaka_spec_draft_tokens",
             "Draft tokens proposed and verified",
@@ -216,6 +229,8 @@ class PrometheusStatLogger:
             if count:
                 self._spec_disabled.labels(reason).inc(count)
         self._step.observe(stats.step_seconds)
+        self._schedule.observe(stats.schedule_seconds)
+        self._output.observe(stats.output_seconds)
 
     def log(self) -> None:
         return None  # Prometheus scrape pulls lazily; nothing to emit
