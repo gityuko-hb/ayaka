@@ -25,6 +25,14 @@ strict queue order, so it attaches the prompt instead of computing it again. The
 policy is the other: of the first waiting requests it admits the one whose prompt prefix is most
 in the prefix cache, so requests that share a prefix run while its blocks are still cached.
 
+With asynchronous scheduling the engine keeps the device busy by planning a decode step before the
+answer of the one in flight is back (:meth:`Scheduler.run_ahead`): every request of that step is
+moved one token on, with a placeholder for the token the device is still sampling, and the next
+step reads that token on the device. Its ``update`` puts the real token in the placeholder's place.
+A request that ends there (a stop token, an abort) has also run in the next step; that step's
+token for it is dropped, and its KV is freed when that step is answered too. Planning ahead never
+admits, preempts or prefills: whenever any of that is due, the engine waits for the answer first.
+
 Every :meth:`Scheduler.update` leaves a :class:`~ayaka.scheduler.stats.SchedulerStats` for
 :meth:`Scheduler.take_stats`.
 
@@ -35,6 +43,8 @@ sets the reason, frees the KV, releases the batch row and queues the last event.
 from __future__ import annotations
 
 import time
+from collections import deque
+from dataclasses import replace
 from typing import TYPE_CHECKING, Final
 
 from ayaka.core.errors import (
@@ -60,6 +70,7 @@ from ayaka.scheduler.queue import RequestQueue, resolve_policy
 from ayaka.scheduler.request import Request, RequestEvent, RequestStatus
 from ayaka.scheduler.roster import InFlight, Roster, timeout_error
 from ayaka.scheduler.stats import SchedulerStats
+from ayaka.scheduler.step import placeholder_token
 from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
@@ -139,7 +150,9 @@ class Scheduler:
         self._requests = self._roster.live
         self._running = self._roster.running
         self._awaiting = self._roster.awaiting
-        self._flight: InFlight | None = None
+        # The steps handed out and not answered yet, oldest first: one, or two when the next
+        # step was planned ahead.
+        self._flights: deque[InFlight] = deque()
         self._steps = 0
         self._prefill_streak = 0
         self._admit_delay = 0.0
@@ -194,7 +207,7 @@ class Scheduler:
     @property
     def in_flight(self) -> bool:
         """Whether a step was handed out and its ``update`` has not come yet."""
-        return self._flight is not None
+        return bool(self._flights)
 
     def get(self, request_id: RequestId) -> Request | None:
         """The live record of a request that has not finished; do not change it."""
@@ -260,7 +273,7 @@ class Scheduler:
         request = self._requests.get(request_id)
         if request is None:
             return False
-        if self._flight is not None and request_id in self._flight.request_ids:
+        if any(request_id in flight.request_ids for flight in self._flights):
             if request.abort_reason is None:
                 request.abort_reason = reason
             return True
@@ -287,7 +300,7 @@ class Scheduler:
         Raises:
             EngineError: If the previous step has not been updated.
         """
-        if self._flight is not None:
+        if self._flights:
             raise EngineError("schedule() called while a step is in flight; call update() first")
         self._roster.expire(self._clock(), self._queue_timeout, self._config.preemption_timeout)
         extra = lookahead or {}
@@ -584,15 +597,125 @@ class Scheduler:
         """Freeze the entries into a ``StepInput`` and remember it as the step in flight."""
         self._steps += 1
         step = build_step_input(self._steps, mode, entries, self._kv)
-        self._flight = InFlight(
-            step_id=step.step_id,
-            mode=mode,
-            request_ids=step.request_ids,
-            rows=step.rows_per_request,
-            max_queue_delay=self._admit_delay,
+        self._flights.append(
+            InFlight(
+                step_id=step.step_id,
+                mode=mode,
+                request_ids=step.request_ids,
+                rows=step.rows_per_request,
+                max_queue_delay=self._admit_delay,
+            )
         )
         self._admit_delay = 0.0
         return step
+
+    # -- planning ahead --------------------------------------------------------------------
+
+    def run_ahead(self, can_run: Callable[[RequestId], bool]) -> StepInput | None:
+        """Plan the next decode step while the decode step in flight still runs.
+
+        Every request of the step in flight is moved one token on: its pending token becomes a
+        placeholder for the token the step is sampling, and the KV row the step computes is
+        committed. The next step then gives each request that can still emit a token its next row.
+        Nothing is planned ahead (and nothing changes) unless the step in flight is a plain decode
+        step, nothing waits to be admitted or resumed, every running request is in that step and
+        ``can_run`` accepts each of them; then the engine waits for the answer and calls
+        :meth:`schedule`.
+
+        Args:
+            can_run: Whether a request may run before its last token is known: the runner says no
+                for one whose sampling needs the token on the host (a penalty, a constraint).
+
+        Returns:
+            The next step, now in flight behind the first, or ``None``.
+        """
+        if len(self._flights) != 1:
+            return None
+        flight = self._flights[0]
+        if flight.mode is not ForwardMode.DECODE or any(rows != 1 for rows in flight.rows):
+            return None
+        if self._queue or self._roster.preempted or self._kv.state_slots is not None:
+            return None
+        members = set(flight.request_ids)
+        if any(request_id not in members for request_id in self._running):
+            return None
+        requests: list[Request] = []
+        for request_id in flight.request_ids:
+            request = self._requests.get(request_id)
+            if request is None or request.images or not can_run(request_id):
+                return None
+            requests.append(request)
+        prior: list[TokenId | None] = []
+        for index, request in enumerate(requests):
+            prior.append(request.pending)
+            self._kv.commit(request.request_id, 1)
+            request.computed += 1
+            token = placeholder_token(index)
+            request.output.append(token)
+            request.pending = token
+        self._flights[0] = replace(flight, advanced=True, prior=tuple(prior))
+        now = self._clock()
+        entries: list[tuple[Request, int, tuple[TokenId, ...], bool]] = []
+        for index, request in enumerate(requests):
+            left = request.tokens_left(self._max_model_len)
+            if (
+                self._at_length_limit(request)
+                or request.abort_reason is not None
+                or (request.deadline is not None and now > request.deadline)
+                or request.computed >= self._kv.max_tokens_per_request
+            ):
+                continue  # it ends at the answer of the step in flight
+            if grant_rows(self._kv, request, 0, left):
+                entries.append((request, 1, (placeholder_token(index),), True))
+        if not entries:
+            self.retreat()
+            return None
+        self._prefill_streak = 0
+        return self._issue(ForwardMode.DECODE, entries)
+
+    def _at_length_limit(self, request: Request) -> bool:
+        """Whether the token in place of the placeholder will be the request's last by length."""
+        emitted = len(request.output)
+        params = request.params
+        if params.max_tokens is not None and emitted >= params.max_tokens:
+            return True
+        limit = self._max_model_len
+        return limit is not None and len(request.prompt) + emitted >= limit
+
+    def retreat(self) -> None:
+        """Undo what :meth:`run_ahead` did to the requests of the oldest step in flight.
+
+        For a step whose answer is an error: the requests go back to their pending token and
+        their last committed row, so the error is handled as if nothing was planned ahead. Drop
+        the step planned ahead first (:meth:`drop_ahead`).
+        """
+        if not self._flights or not self._flights[0].advanced:
+            return
+        flight = self._flights[0]
+        for index, request_id in enumerate(flight.request_ids):
+            request = self._requests.get(request_id)
+            if request is None:
+                continue
+            if request.output[-1:] != [placeholder_token(index)]:
+                raise EngineError(f"request {request_id!r} lost its placeholder token")
+            request.output.pop()
+            request.pending = flight.prior[index]
+            request.computed -= 1
+            self._kv.uncommit(request_id, 1)
+        self._flights[0] = replace(flight, advanced=False, prior=())
+
+    def drop_ahead(self, step_id: int) -> None:
+        """Forget the step planned ahead, whose answer will not be used.
+
+        The rows it was given stay reserved for the requests, and nothing it computed was
+        committed, so the requests are where the step before left them.
+
+        Raises:
+            EngineError: If ``step_id`` is not the newest of two steps in flight.
+        """
+        if len(self._flights) != 2 or self._flights[-1].step_id != step_id:
+            raise EngineError(f"step {step_id} is not a step planned ahead")
+        self._flights.pop()
 
     # -- update ----------------------------------------------------------------------------
 
@@ -608,9 +731,9 @@ class Scheduler:
             EngineError: If no step is in flight, the output answers another step, or the runner
                 returned a token count the step cannot have produced.
         """
-        flight = self._flight
-        if flight is None:
+        if not self._flights:
             raise EngineError("update() called without a step in flight")
+        flight = self._flights[0]
         if output.error is None:
             self._oom_retried = None
         if output.step_id != flight.step_id or output.request_ids != flight.request_ids:
@@ -618,17 +741,24 @@ class Scheduler:
                 f"update() got an answer for step {output.step_id} {output.request_ids}, "
                 f"but step {flight.step_id} {flight.request_ids} is in flight"
             )
-        self._flight = None
-        if output.releasable is not None:
-            self._roster.release(output.releasable)
-        releasable = frozenset(
-            output.request_ids if output.releasable is None else output.releasable
+        if flight.advanced and output.error is not None:
+            raise EngineError("an error answer for a step planned ahead of: call retreat() first")
+        self._flights.popleft()
+        # A request in the step planned ahead keeps its KV until that step is answered too.
+        later = {request_id for step in self._flights for request_id in step.request_ids}
+        releasable = (
+            frozenset(output.request_ids if output.releasable is None else output.releasable)
+            - later
         )
+        self._roster.release(releasable)
         now = self._clock()
         emitted = 0
         for index, request_id in enumerate(flight.request_ids):
+            request = self._requests.get(request_id)
+            if request is None:
+                continue  # it ended at the answer of the step before; this token is dropped
             emitted += self._apply(
-                self._requests[request_id],
+                request,
                 flight,
                 index,
                 output,
@@ -649,10 +779,14 @@ class Scheduler:
         of memory too. Returns ``True`` if the batch was reduced or retried without
         failing a request, ``False`` if the minimal request was ended with ``error``.
         """
-        flight = self._flight
-        if flight is None:
-            raise EngineError("recover_from_oom() called without a step in flight")
-        self._flight = None
+        if len(self._flights) != 1 or self._flights[0].advanced:
+            raise EngineError(
+                "recover_from_oom() needs exactly one step in flight, not planned ahead of"
+            )
+        flight = self._flights.popleft()
+        # Requests finished in the prior step stayed in ``awaiting`` only while this flight
+        # could still read their KV; drop them now that this flight is done.
+        self._roster.release(flight.request_ids)
         self._oom_recoveries += 1
         recovered = True
         if len(self._running) > 1:
@@ -740,6 +874,17 @@ class Scheduler:
                         f"token, got {len(produced)}"
                     )
                 emitted, reason, stop = request.accept(produced, self._eos, self._max_model_len)
+        elif flight.advanced:
+            # run_ahead() already committed the row and put a placeholder for this token.
+            if len(produced) != 1 or request.output[-1:] != [placeholder_token(index)]:
+                raise EngineError(
+                    f"request {request.request_id!r}: a step planned ahead of did not answer "
+                    "its placeholder with one token"
+                )
+            request.output.pop()
+            request.pending = flight.prior[index]
+            emitted, reason, stop = request.accept(produced, self._eos, self._max_model_len)
+            self._cache_full_blocks(request)
         else:
             if not 1 <= len(produced) <= rows:
                 raise EngineError(

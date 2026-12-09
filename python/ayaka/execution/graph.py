@@ -49,7 +49,7 @@ from ayaka.sampling.sampler import Sampler
 from ayaka.utils.gc_control import paused_gc
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     import numpy as np
     from numpy.typing import NDArray
@@ -441,7 +441,11 @@ class GraphRunner:
         builder.reset_graph_inputs(bucket)
 
     def launch(
-        self, step: StepInput, masks: Mapping[int, NDArray[np.uint32]] | None = None
+        self,
+        step: StepInput,
+        masks: Mapping[int, NDArray[np.uint32]] | None = None,
+        *,
+        staged_hook: Callable[[], None] | None = None,
     ) -> StagedDecode:
         """Write ``step`` into the graph's inputs and queue its replay; wait for nothing.
 
@@ -453,6 +457,7 @@ class GraphRunner:
             masks: The allowed tokens, as ``uint32`` words, of the requests that have a
                 constraint, by index in the step. Any entry replays a graph that applies the
                 masks; every request without one allows every token.
+            staged_hook: Called once the step's inputs are queued, before the replay.
 
         Raises:
             EngineError: If no captured bucket can replay the step (check :meth:`bucket_for`).
@@ -468,6 +473,8 @@ class GraphRunner:
         group_rows = staged.group_block_rows or (staged.block_rows,)
         for meta, rows in zip(self._meta[bucket], group_rows, strict=True):
             self._model.ops.attention.update_graph_metadata(meta, staged.kv_lengths, rows)
+        if staged_hook is not None:
+            staged_hook()
         self._graphs[bucket, staged.all_greedy, masked].replay()
         self.replays += 1
         return staged
