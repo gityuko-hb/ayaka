@@ -172,19 +172,20 @@ class BlockTable:
 
     def remap_blocks(self, group: int, remap: Mapping[int, int]) -> None:
         """Rewrite live block ids in ``group`` after pool compaction/resize and mark rows dirty."""
+        if not remap or not self._row_of:
+            return
+        max_old = max(remap)
+        lut = np.arange(max(int(self._rows[group].max()), max_old) + 1, dtype=np.int32)
+        for old_id, new_id in remap.items():
+            lut[old_id] = new_id
         for row in self._row_of.values():
             used = int(self._lengths[group, row])
-            if not used:
-                continue
-            changed = False
-            for col in range(used):
-                old_id = int(self._rows[group, row, col])
-                new_id = remap[old_id]
-                if new_id != old_id:
-                    self._rows[group, row, col] = new_id
-                    changed = True
-            if changed:
-                self._dirty.append((group, row, 0, used))
+            if used:
+                view = self._rows[group, row, :used]
+                updated = lut[view]
+                if not np.array_equal(view, updated):
+                    view[...] = updated
+                    self._dirty.append((group, row, 0, used))
 
     def gather(self, group: int, request_ids: Sequence[RequestId]) -> NDArray[np.int32]:
         """Copy the rows of the given requests, in order, as a ``[B, max_blocks]`` int32 array.
