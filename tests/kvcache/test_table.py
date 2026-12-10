@@ -155,6 +155,43 @@ def test_dirty_ranges_cover_exactly_what_changed_and_are_taken_once() -> None:
     assert table.take_dirty() == [(0, 0, 0, 3), (1, 0, 0, 1)]
 
 
+@pytest.mark.unit
+def test_remap_blocks_vectorized_handles_swaps_dirty_tracking_and_empty_inputs() -> None:
+    table = _table(groups=2, requests=4, blocks=8)
+    # Empty table is a no-op.
+    table.remap_blocks(0, {1: 2})
+    assert table.take_dirty() == []
+
+    table.acquire(_id("a"))
+    table.acquire(_id("b"))
+    table.acquire(_id("c"))
+    table.append(_id("a"), 0, [1, 2, 3, 2])
+    table.append(_id("a"), 1, [1, 2])
+    table.append(_id("b"), 0, [5, 6])
+    # "c" has an empty row (used == 0).
+    table.take_dirty()
+
+    # Empty remap is a no-op.
+    table.remap_blocks(0, {})
+    assert table.take_dirty() == []
+
+    # Swap 1 <-> 2 and remap 3 -> 7 in group 0; row "b" (5, 6) and group 1 are untouched.
+    table.remap_blocks(0, {1: 2, 2: 1, 3: 7, 5: 5, 6: 6})
+
+    assert table.blocks(_id("a"), 0) == (2, 1, 7, 1)
+    assert table.blocks(_id("a"), 1) == (1, 2)
+    assert table.blocks(_id("b"), 0) == (5, 6)
+    assert table.blocks(_id("c"), 0) == ()
+    # Unused trailing slots remain 0.
+    assert table.rows[0, table.row_of(_id("a")), 4:].tolist() == [0, 0, 0, 0]
+    # Only row "a" changed, so only row "a" is marked dirty.
+    assert table.take_dirty() == [(0, table.row_of(_id("a")), 0, 4)]
+
+    # Identity remap marks nothing dirty.
+    table.remap_blocks(0, {2: 2, 1: 1, 7: 7})
+    assert table.take_dirty() == []
+
+
 @pytest.mark.parametrize(
     ("groups", "requests", "blocks"),
     [(0, 1, 1), (1, 0, 1), (1, 1, 0)],
