@@ -250,3 +250,52 @@ class TestSamplerPipeline:
         )
 
         assert torch.equal(logits, before)
+
+
+@pytest.mark.parametrize("mode", ["plain", "mask", "bias"])
+def test_wide_draw_bounds_sort_and_preserves_every_row(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    from ayaka.ops.backend import load_backend
+    from ayaka.utils.dtypes import DType
+
+    sampler = Sampler(load_backend(["torch"], device="cpu", dtype=DType.FP32).sampling)
+    rows = [
+        _row("a", logprobs=3, logprob_mode="raw", temperature=0.0),
+        _row("b", allowed_token_ids=frozenset({1, 3}), logprobs=2, logprob_mode="sampling"),
+        _row("c", presence_penalty=1.5, logprobs=1),
+        _row("d", top_k=5),
+        _row(
+            "e", logit_bias={3: 20.0} if mode == "bias" else {}, logprobs=2, logprob_mode="sampling"
+        ),
+    ]
+    states = PenaltyStates(VOCAB, "cpu")
+    states.admit(RequestId("c"), (1,), rows[2].params)
+    states.commit(RequestId("c"), (3,))
+    controls = _controls(rows, states) if mode != "plain" else None
+    batch = SamplingBatch.build(
+        [
+            SamplingRow(params=r.params, seed=10 + i, position=i, sequence=i)
+            for i, r in enumerate(rows)
+        ],
+        device="cpu",
+    )
+    logits = torch.randn(len(rows), VOCAB, generator=torch.Generator().manual_seed(7))
+    expected = torch.empty(len(rows), dtype=torch.int64)
+    logprobs = sampler.sample(logits.clone(), batch, expected, controls)
+    sizes: list[int] = []
+    sort = torch.sort
+
+    def observe(x: Any, *args: Any, **kwargs: Any) -> Any:
+        if x.ndim == 2 and x.shape[1] == VOCAB:
+            sizes.append(x.shape[0])
+        return sort(x, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "sort", observe)
+    monkeypatch.setattr("ayaka.sampling.sampler._MAX_DRAW_ELEMENTS", 2 * VOCAB, raising=False)
+    actual = torch.empty_like(expected)
+    found = sampler.sample(logits.clone(), batch, actual, controls)
+    assert sizes
+    assert max(sizes) <= 2
+    assert torch.equal(actual, expected)
+    assert found == logprobs

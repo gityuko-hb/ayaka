@@ -16,6 +16,7 @@ This module imports torch. Import it through ``ayaka.sampling``, which loads it 
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -30,6 +31,10 @@ if TYPE_CHECKING:
     from ayaka.sampling.logits import LogitControls
 
 __all__ = ["Sampler"]
+
+# Limit each float32 sort temporary to 64 MiB (or one vocabulary row). The reference
+# sampler keeps multiple such tensors and an int64 sort order live at once.
+_MAX_DRAW_ELEMENTS = 16 * 1024 * 1024
 
 
 class Sampler:
@@ -71,6 +76,8 @@ class Sampler:
             raise ValueError(
                 f"logits must be [{batch.size}, vocab] to match the batch, got {list(logits.shape)}"
             )
+        if logits.numel() > _MAX_DRAW_ELEMENTS and batch.size > 1 and out.shape == (batch.size,):
+            return self._sample_chunks(logits, batch, out, controls)
         if controls is None:
             self._draw(logits, batch, out)
             return []
@@ -91,6 +98,57 @@ class Sampler:
             drawn = torch.empty_like(x)
         self._draw(x, batch, out, drawn)
         return token_logprobs(controls.logprobs, out, raw=raw, drawn=drawn)
+
+    def _sample_chunks(
+        self,
+        logits: torch.Tensor,
+        batch: SamplingBatch,
+        out: torch.Tensor,
+        controls: LogitControls | None,
+    ) -> list[TokenLogprob | None]:
+        """Draw independent rows in order, bounding the sort and logprob workspace."""
+        width = max(1, _MAX_DRAW_ELEMENTS // logits.shape[1])
+        if controls is not None and controls.bias is not None:
+            # Sparse bias indices name rows of the complete batch. Apply them once
+            # before slicing, without reading device indices back to the host.
+            logits = logits.to(torch.float32, copy=True)
+            if controls.bitmask is not None:
+                self._ops.apply_token_bitmask(logits, controls.bitmask)
+            self._ops.apply_logit_bias(logits, *controls.bias)
+            controls = replace(controls, bitmask=None, bias=None)
+        result: list[TokenLogprob | None] = []
+        for start in range(0, batch.size, width):
+            rows = slice(start, start + width)
+            part = replace(
+                batch,
+                seeds=batch.seeds[rows],
+                positions=batch.positions[rows],
+                sequences=batch.sequences[rows],
+                temperature=batch.temperature[rows],
+                top_k=batch.top_k[rows],
+                top_p=batch.top_p[rows],
+                min_p=batch.min_p[rows],
+            )
+            subset = None
+            if controls is not None:
+                penalties = None
+                if controls.penalties is not None:
+                    seen, counts, repetition, frequency, presence = controls.penalties
+                    penalties = (
+                        seen[rows],
+                        counts[rows],
+                        repetition[rows],
+                        frequency[rows],
+                        presence[rows],
+                    )
+                subset = replace(
+                    controls,
+                    bitmask=controls.bitmask[rows] if controls.bitmask is not None else None,
+                    penalties=penalties,
+                    logprobs=controls.logprobs[rows],
+                )
+            result.extend(self.sample(logits[rows], part, out[rows], subset))
+        return result
 
     def _draw(
         self,
