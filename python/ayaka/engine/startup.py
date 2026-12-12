@@ -88,8 +88,12 @@ def startup_run(
     if state_bytes:
         budget.reserve("state", min(state_bytes, budget.free_bytes))
     budget.reserve("runtime", min(profile.runtime_bytes, budget.free_bytes))
-    budget.reserve("workspace", min(profile.workspace_bytes, budget.free_bytes))
-    budget.reserve("reserve", min(profile.sampling_peak_bytes, budget.free_bytes))
+    # The prefill peak still counts toward capacity. Only retained workspace is live
+    # after the allocator returns freed scratch to the driver.
+    retained = profile.workspace_bytes - profile.released_activation_bytes
+    reserve = profile.sampling_peak_bytes + profile.released_activation_bytes
+    budget.reserve("workspace", min(retained, budget.free_bytes))
+    budget.reserve("reserve", min(reserve, budget.free_bytes))
     captured = ()
     if config.device.uses_cuda_graph:
         windows = verify_buckets(config, runner)

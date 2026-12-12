@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -407,6 +408,29 @@ class TestStartupRunSaveGate:
 
         assert load_profile(profile.key) == profile
 
+    @pytest.mark.parametrize("extra", [0, 256 * MIB])
+    def test_released_activation_scratch_is_a_reserve(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: int
+    ) -> None:
+        # 32 MiB retained, 224 MiB released after prefill. Unexplained growth still fails.
+        profile = replace(
+            _profile(),
+            workspace_bytes=256 * MIB,
+            activation_peak_bytes=256 * MIB,
+            released_activation_bytes=224 * MIB,
+            sampling_peak_bytes=96 * MIB,
+        )
+        live = 332 * MIB + extra
+        reading = MemoryReading(
+            free=3000 * MIB - live - profile.runtime_bytes,
+            total=4096 * MIB,
+            allocated=live,
+            reserved=live,
+            peak_allocated=live + 224 * MIB,
+        )
+        self._run_startup(tmp_path, monkeypatch, profile=profile, reading=reading)
+        assert load_profile(profile.key) == (None if extra else profile)
+
     def test_clean_startup_with_reused_pre_baseline_memory_saves_the_profile(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -535,6 +559,7 @@ def test_the_workspace_is_read_after_the_cache_of_freed_scratch_is_released() ->
     assert device.calls[-2:] == ["release", "memory"]
     # The peak (50 MiB above what was allocated) is kept; the 300 MiB of cache is not workspace.
     assert profile.workspace_bytes == 50 * MIB
+    assert profile.released_activation_bytes == 40 * MIB
     assert profile.reused_bytes == 0
 
 
@@ -591,6 +616,7 @@ def test_the_widest_sampling_step_counts_in_the_workspace() -> None:
 
     assert drawn == [(40, stack.model.config.vocab_size)]
     assert profile.sampling_peak_bytes == 300 * MIB
+    assert profile.released_activation_bytes == 0
     assert profile.workspace_bytes == 10 * MIB  # held beyond weights and KV; sampling is apart
 
 
