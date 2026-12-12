@@ -152,6 +152,8 @@ class StartupProfile:
         workspace_bytes: What the allocator holds after the warm-up, once its cache of freed
             scratch is released, beyond weights and KV: the matrix libraries' workspaces and the
             allocator's rounding; never less than ``activation_peak_bytes``.
+        released_activation_bytes: Portion of the prefill peak above the retained workspace.
+            Already included in workspace_bytes. The ledger keeps this part as a reserve.
         reused_bytes: Weights and KV that landed in memory the process's allocator held before
             the baseline was read; 0 in a fresh process. The device never lost those bytes.
         graph_bytes: Memory the captured graphs took; 0 without graphs.
@@ -175,6 +177,7 @@ class StartupProfile:
     sampling_peak_bytes: int = 0
     prefill_seconds: float = 0.0
     decode_seconds: Mapping[int, float] = field(default_factory=lambda: {})
+    released_activation_bytes: int = 0
 
     @property
     def activation_bytes_per_token(self) -> int:
@@ -328,7 +331,7 @@ def reconcile(
     reserved since is this engine's. ``reused_bytes`` (:attr:`StartupProfile.reused_bytes`) adds
     tensors that landed in that pre-baseline reservation. The ledger's ``runtime`` owner is added
     back because it is memory outside the allocator, and its ``reserve`` owner because it is
-    memory kept free for the widest sampling step, which the allocator holds only during it.
+    memory kept free for prefill and sampling scratch that has already been released.
 
     ``baseline_bytes`` is read before anything was allocated and becomes
     :attr:`Reconciliation.device_bytes`, the driver's diagnostic view. It does not decide the match:
@@ -546,7 +549,8 @@ def measure_startup(
     reused = max(weights + extra_weights_bytes + cache_total - reserved, 0)
     # What the allocator holds beyond the weights and the cache: the step's activations, the
     # matrix libraries' workspaces and the allocator's own rounding.
-    workspace = max(reserved + reused - weights - extra_weights_bytes - cache_total, max(peak, 0))
+    retained = max(reserved + reused - weights - extra_weights_bytes - cache_total, 0)
+    workspace = max(retained, peak)
     profile = StartupProfile(
         key=key,
         weights_bytes=weights,
@@ -555,6 +559,7 @@ def measure_startup(
         activation_tokens=chunk,
         activation_peak_bytes=max(peak, 0),
         workspace_bytes=workspace,
+        released_activation_bytes=workspace - retained,
         reused_bytes=reused,
         sampling_peak_bytes=max(draw_peak, 0),
         prefill_seconds=prefill_seconds,
