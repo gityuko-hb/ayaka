@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import importlib
 import threading
 from collections import OrderedDict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass
+from functools import cache
 from typing import TYPE_CHECKING, Any
 
-from ayaka.kvcache.codecs import HostCodec, resolve_host_codec
+from ayaka.kvcache.codecs import HostCodec, RawHostCodec, resolve_host_codec
 from ayaka.utils.torch_utils import require_torch
 from ayaka.utils.validation import require_int
 
@@ -22,6 +24,40 @@ if TYPE_CHECKING:
     from ayaka.kvcache.storage.spec import KVGroup, LatentKVGroup
 
 __all__ = ["HostKVStats", "HostKVStore", "LayerPromoteHandle"]
+
+
+@cache
+def _cuda_runtime() -> Any:
+    # Available with the CUDA torch extra. Keep the tensor copy fallback for
+    # alternate installations and machines without the runtime bindings.
+    try:
+        return importlib.import_module("cuda.bindings.runtime")
+    except (ImportError, OSError):
+        return None
+
+
+def _copy_layers(runtime: Any, stream: int, src: Tensor, dst: Tensor) -> None:
+    """Copy one raw block across layers without staging a contiguous CPU tensor."""
+    if (
+        src.dtype != dst.dtype
+        or src.shape != dst.shape
+        or not src[0].is_contiguous()
+        or not dst[0].is_contiguous()
+    ):
+        raise ValueError("expected matching, contiguous layer slices for raw KV transfer")
+    size = src.element_size()
+    (status,) = runtime.cudaMemcpy2DAsync(
+        dst.data_ptr(),
+        dst.stride(0) * size,
+        src.data_ptr(),
+        src.stride(0) * size,
+        src[0].numel() * size,
+        src.size(0),
+        runtime.cudaMemcpyKind.cudaMemcpyDeviceToHost,
+        stream,
+    )
+    if status != runtime.cudaError_t.cudaSuccess:
+        raise RuntimeError(f"cudaMemcpy2DAsync failed with {status}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +172,7 @@ class HostKVStore:
         self._k_hosts = tuple(k_hosts)
         self._v_hosts = tuple(v_hosts)
         self._pinned = all_pinned
+        self._pitched = layer_major and all_pinned and type(resolved_codec) is RawHostCodec
         self._free_slots: tuple[deque[int], ...] = tuple(deque(range(cap)) for _ in self._groups)
         self._slots: tuple[OrderedDict[bytes, int], ...] = tuple(
             OrderedDict() for _ in self._groups
@@ -240,10 +277,21 @@ class HostKVStore:
                 k_src.record_stream(stream)
                 v_src.record_stream(stream)
                 stream.wait_stream(self._torch.cuda.current_stream(pool.device))
-                with self._torch.cuda.stream(stream):
-                    self._codec.encode_into(
-                        k_src, v_src, self._k_hosts[group_idx][slot], self._v_hosts[group_idx][slot]
-                    )
+                k_dst, v_dst = self._k_hosts[group_idx][slot], self._v_hosts[group_idx][slot]
+                try:
+                    with self._torch.cuda.stream(stream):
+                        runtime = _cuda_runtime() if self._pitched else None
+                        if runtime is None:
+                            self._codec.encode_into(k_src, v_src, k_dst, v_dst)
+                        else:
+                            _copy_layers(runtime, stream.cuda_stream, k_src, k_dst)
+                            _copy_layers(runtime, stream.cuda_stream, v_src, v_dst)
+                except Exception:
+                    # A submitted key copy may still own both buffers if the
+                    # value copy fails. Drain it before making the slot reusable.
+                    stream.synchronize()
+                    self._free_slots[group_idx].appendleft(slot)
+                    raise
                 event = stream.record_event()
                 # The block goes back to the free list now and its next owner writes it on the
                 # main stream (a prefill, or a promotion into it right away): that write must

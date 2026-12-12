@@ -106,3 +106,58 @@ def test_eviction_waits_for_other_stream_read() -> None:
         assert not pool.block_tensors(4)[0].count_nonzero()
     finally:
         host.close()
+
+
+@pytest.mark.unit
+def test_pitched_copy_uses_byte_strides_and_view_offsets() -> None:
+    from unittest.mock import Mock
+
+    from ayaka.kvcache.host_store import _copy_layers
+
+    src = torch.empty((3, 5, 2, 4), dtype=torch.bfloat16)[:, 1]
+    dst = torch.empty((3, 7, 2, 4), dtype=torch.bfloat16)[:, 3]
+    runtime = Mock()
+    runtime.cudaMemcpy2DAsync.return_value = (runtime.cudaError_t.cudaSuccess,)
+    _copy_layers(runtime, 42, src, dst)
+    runtime.cudaMemcpy2DAsync.assert_called_once_with(
+        dst.data_ptr(),
+        112,
+        src.data_ptr(),
+        80,
+        16,
+        3,
+        runtime.cudaMemcpyKind.cudaMemcpyDeviceToHost,
+        42,
+    )
+    runtime.cudaMemcpy2DAsync.return_value = (123,)
+    with pytest.raises(RuntimeError, match="123"):
+        _copy_layers(runtime, 42, src, dst)
+
+
+@pytest.mark.gpu
+def test_pitched_write_preserves_adjacent_slots_and_orders_source_reuse() -> None:
+    group = _group()
+    pool = KVPool(group, 9, device="cuda")
+    host = HostKVStore([group], 3, layer_major=True)
+    caller = torch.cuda.Stream()
+    caller.wait_stream(torch.cuda.current_stream())
+    try:
+        with torch.cuda.stream(caller):
+            for block in (1, 2, 3):
+                for i, tensor in enumerate(pool.block_tensors(block)):
+                    tensor[0].fill_(block + 10 * i)
+                    tensor[1].fill_(block + 10 * i + 100)
+                assert host.offload(0, block, bytes([block]), pool)
+                for tensor in pool.block_tensors(block):
+                    tensor.zero_()
+            handle = host.promote_batch_pipelined(
+                [b"\x01", b"\x02", b"\x03"], [[4], [5], [6]], [pool]
+            )
+            assert handle is not None
+            handle.wait_all()
+            for block in (1, 2, 3):
+                for i, tensor in enumerate(pool.block_tensors(block + 3)):
+                    assert (tensor[0] == block + 10 * i).all()
+                    assert (tensor[1] == block + 10 * i + 100).all()
+    finally:
+        host.close()
