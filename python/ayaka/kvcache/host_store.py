@@ -8,8 +8,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from ayaka.core.types import KVLayoutKind
-from ayaka.utils.torch_memory import empty_host_tensor
+from ayaka.kvcache.codecs import HostCodec, RawHostCodec, resolve_host_codec
 from ayaka.utils.torch_utils import require_torch
 from ayaka.utils.validation import require_int
 
@@ -18,8 +17,8 @@ if TYPE_CHECKING:
 
     from torch import Tensor
 
-    from ayaka.kvcache.storage.pool import KVPool
-    from ayaka.kvcache.storage.spec import KVGroup
+    from ayaka.kvcache.storage.pool import KVPool, LatentKVPool
+    from ayaka.kvcache.storage.spec import KVGroup, LatentKVGroup
 
 __all__ = ["HostKVStats", "HostKVStore"]
 
@@ -57,21 +56,24 @@ class HostKVStore:
 
     def __init__(
         self,
-        groups: Sequence[KVGroup],
+        groups: Sequence[KVGroup | LatentKVGroup],
         capacity_blocks: int,
         *,
         pinned: bool = True,
         allow_pageable: bool = False,
         max_inflight_offloads: int = 8,
+        codec: HostCodec | str | None = None,
     ) -> None:
         if not groups:
             raise ValueError("HostKVStore requires at least one KV group")
         cap = require_int(capacity_blocks, "capacity_blocks", minimum=1)
         inflight_cap = require_int(max_inflight_offloads, "max_inflight_offloads", minimum=1)
         torch = require_torch(capability="host_kv_store")
+        resolved_codec = resolve_host_codec(codec)
 
         self._torch = torch
-        self._groups = tuple(groups)
+        self._groups: tuple[KVGroup | LatentKVGroup, ...] = tuple(groups)
+        self._codec: HostCodec = resolved_codec
         self._capacity = cap
         self._max_inflight = inflight_cap
         self._lock = threading.Lock()
@@ -83,36 +85,18 @@ class HostKVStore:
         all_pinned = True
         for group in self._groups:
             spec = group.spec
-            # Slot-major: one block's keys (or values) across every layer are one contiguous
-            # region, so offloading or promoting it is one DMA. Layer-major slices
-            # (``[:, slot]``) are strided, and a strided pinned copy goes through a pageable
-            # temporary gathered on the CPU (Qwen3-8B: a 4K-token promotion took as long as
-            # computing the prefill again).
-            if spec.layout is KVLayoutKind.NHD:
-                shape = (
-                    cap,
-                    spec.num_layers,
-                    spec.block_size,
-                    spec.num_kv_heads,
-                    spec.head_dim,
+            if not resolved_codec.supports(spec):
+                raise ValueError(
+                    f"host codec {resolved_codec.name!r} does not support {type(spec).__name__}"
                 )
-            else:
-                shape = (
-                    cap,
-                    spec.num_layers,
-                    spec.num_kv_heads,
-                    spec.block_size,
-                    spec.head_dim,
-                )
-            k_buf, k_pin = empty_host_tensor(
-                shape, spec.dtype.torch_dtype, pinned=pinned, allow_pageable=allow_pageable
-            )
-            v_buf, v_pin = empty_host_tensor(
-                shape, spec.dtype.torch_dtype, pinned=pinned, allow_pageable=allow_pageable
+            # Slot-major: one block's keys (or values / latents) across every layer are one
+            # contiguous region, so offloading or promoting it is one DMA.
+            k_buf, v_buf, pair_pinned = resolved_codec.alloc_host_pair(
+                spec, cap, pinned=pinned, allow_pageable=allow_pageable
             )
             k_hosts.append(k_buf)
             v_hosts.append(v_buf)
-            all_pinned = all_pinned and k_pin and v_pin
+            all_pinned = all_pinned and pair_pinned
 
         self._k_hosts = tuple(k_hosts)
         self._v_hosts = tuple(v_hosts)
@@ -136,6 +120,16 @@ class HostKVStore:
     def pinned_memory(self) -> bool:
         """Whether all host KV backing tensors are page-locked."""
         return self._pinned
+
+    @property
+    def codec(self) -> HostCodec:
+        """Host codec used to encode and decode stored blocks."""
+        return self._codec
+
+    @property
+    def codec_name(self) -> str:
+        """Identifier of the configured host codec."""
+        return self._codec.name
 
     def _cuda_stream(self, device: Any) -> Any:
         index = device.index or 0
@@ -183,7 +177,9 @@ class HostKVStore:
         if entry.event is not None:
             entry.event.synchronize()
 
-    def offload(self, group_idx: int, block_id: int, digest: bytes, pool: KVPool) -> bool:
+    def offload(
+        self, group_idx: int, block_id: int, digest: bytes, pool: KVPool | LatentKVPool
+    ) -> bool:
         """Schedule asynchronous write-behind of an evicted block to host RAM."""
         wait_oldest: _InFlightOffload | None = None
         wait_digest: bytes | None = None
@@ -219,8 +215,9 @@ class HostKVStore:
                 stream = self._cuda_stream(pool.device)
                 stream.wait_stream(self._torch.cuda.current_stream(pool.device))
                 with self._torch.cuda.stream(stream):
-                    self._k_hosts[group_idx][slot].copy_(k_src, non_blocking=True)
-                    self._v_hosts[group_idx][slot].copy_(v_src, non_blocking=True)
+                    self._codec.encode_into(
+                        k_src, v_src, self._k_hosts[group_idx][slot], self._v_hosts[group_idx][slot]
+                    )
                 event = stream.record_event()
                 # The block goes back to the free list now and its next owner writes it on the
                 # main stream (a prefill, or a promotion into it right away): that write must
@@ -238,8 +235,9 @@ class HostKVStore:
                     k_copy: Tensor = k_snap,
                     v_copy: Tensor = v_snap,
                 ) -> None:
-                    self._k_hosts[g][target_slot].copy_(k_copy)
-                    self._v_hosts[g][target_slot].copy_(v_copy)
+                    self._codec.encode_into(
+                        k_copy, v_copy, self._k_hosts[g][target_slot], self._v_hosts[g][target_slot]
+                    )
 
                 future = self._executor.submit(_write)
                 self._inflight[group_idx][digest] = _InFlightOffload(slot=slot, future=future)
@@ -255,7 +253,12 @@ class HostKVStore:
                     return False
             return True
 
-    def promote(self, digest: bytes, dst_block_ids: Sequence[int], pools: Sequence[KVPool]) -> bool:
+    def promote(
+        self,
+        digest: bytes,
+        dst_block_ids: Sequence[int],
+        pools: Sequence[KVPool | LatentKVPool],
+    ) -> bool:
         """Promote a cached block from host RAM back into target device blocks.
 
         Waits for any in-flight write-behind copy for ``digest`` before copying back,
@@ -284,12 +287,21 @@ class HostKVStore:
                 self._slots[g].move_to_end(digest)
         for g, (dst_block_id, pool) in enumerate(zip(dst_block_ids, pools, strict=True)):
             slot = resolved_slots[g]
-            pool.copy_block_from(
-                dst_block_id,
-                self._k_hosts[g][slot],
-                self._v_hosts[g][slot],
-                non_blocking=(pool.device.type == "cuda"),
-            )
+            if isinstance(self._codec, RawHostCodec):
+                pool.copy_block_from(
+                    dst_block_id,
+                    self._k_hosts[g][slot],
+                    self._v_hosts[g][slot],
+                    non_blocking=(pool.device.type == "cuda"),
+                )
+            else:
+                k_dst, v_dst = pool.block_tensors(dst_block_id)
+                self._codec.decode_into(
+                    self._k_hosts[g][slot],
+                    self._v_hosts[g][slot],
+                    k_dst,
+                    v_dst,
+                )
         with self._lock:
             self._promotions += 1
         return True

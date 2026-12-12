@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import cast
+from typing import Final, Literal, cast
 
 from ayaka.configs.base import ConfigMixin
 from ayaka.core.errors import ConfigError
 from ayaka.utils.validation import require_int, require_number
 
-__all__ = ["HostMemoryConfig"]
+__all__ = ["SUPPORTED_HOST_CODECS", "HostCodecName", "HostMemoryConfig"]
+
+type HostCodecName = Literal["raw", "fp8", "wht_int4"]
+
+#: Supported host-RAM KV codec names.
+SUPPORTED_HOST_CODECS: Final[tuple[HostCodecName, ...]] = ("raw", "fp8", "wht_int4")
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +35,8 @@ class HostMemoryConfig(ConfigMixin):
             allocation fails on CPU-only hosts or under strict ``RLIMIT_MEMLOCK``.
         max_inflight_offloads: Bounded queue depth for asynchronous write-behind
             offloads before applying backpressure.
+        host_codec: Opt-in host-RAM compression codec (``"raw"``, ``"fp8"``, or
+            ``"wht_int4"``). Defaults to lossless ``"raw"``.
     """
 
     enabled: bool = False
@@ -38,6 +45,7 @@ class HostMemoryConfig(ConfigMixin):
     pinned: bool = True
     allow_pageable: bool = False
     max_inflight_offloads: int = 8
+    host_codec: HostCodecName = "raw"
 
     def __post_init__(self) -> None:
         if not isinstance(cast("object", self.enabled), bool):
@@ -57,3 +65,11 @@ class HostMemoryConfig(ConfigMixin):
         if self.max_host_kv_mb is not None:
             require_int(self.max_host_kv_mb, "host_memory.max_host_kv_mb", minimum=1)
         require_int(self.max_inflight_offloads, "host_memory.max_inflight_offloads", minimum=1)
+        if not isinstance(cast("object", self.host_codec), str):
+            raise TypeError("host_memory.host_codec must be a str")
+        if self.host_codec not in SUPPORTED_HOST_CODECS:
+            raise ConfigError(
+                "host_memory.host_codec",
+                "INVALID_VALUE",
+                f"host_codec must be one of {list(SUPPORTED_HOST_CODECS)}, got {self.host_codec!r}",
+            )
