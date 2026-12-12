@@ -11,6 +11,7 @@ import heapq
 from typing import TYPE_CHECKING, Protocol
 
 from ayaka.core.errors import EngineError
+from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -19,7 +20,16 @@ if TYPE_CHECKING:
     from ayaka.core.types import RequestId
     from ayaka.scheduler.request import Request
 
-__all__ = ["RequestQueue", "SchedulingPolicy", "by_priority", "fcfs", "resolve_policy"]
+__all__ = [
+    "RequestQueue",
+    "SchedulingPolicy",
+    "by_priority",
+    "by_slo_slack",
+    "fcfs",
+    "resolve_policy",
+]
+
+_DEFAULT_PREFILL_US_PER_TOKEN = 100
 
 
 class SchedulingPolicy(Protocol):
@@ -41,12 +51,29 @@ def by_priority(request: Request, /) -> tuple[int, ...]:
     return (-request.priority,)
 
 
+def by_slo_slack(request: Request, /) -> tuple[int, ...]:
+    """Order by priority lane then tightest deadline slack (earliest deadline minus prefill cost).
+
+    Since ``now`` is identical across every queued request compared at the same instant,
+    ``(deadline - now - est_prefill_us)`` has the exact same order as
+    ``(deadline - est_prefill_us)``, keeping the heap key invariant over time. Requests without
+    a deadline follow deadline requests inside the same priority lane.
+    """
+    lane = -request.priority
+    if request.deadline is None:
+        return (lane, 1, 0)
+    estimated_prefill_us = request.prompt_length * _DEFAULT_PREFILL_US_PER_TOKEN
+    deadline_us = int(request.deadline * 1_000_000)
+    return (lane, 0, deadline_us - estimated_prefill_us)
+
+
 # ``cache_aware`` keeps the queue in arrival order; the scheduler picks near its head by the
 # prefix cache, which changes while requests wait, so it cannot be a sort key.
 _POLICIES: dict[str, SchedulingPolicy] = {
     "fcfs": fcfs,
     "priority": by_priority,
     "cache_aware": fcfs,
+    "slo_slack": by_slo_slack,
 }
 
 
@@ -69,10 +96,22 @@ class RequestQueue:
         policy: How requests are ordered; first come, first served by default.
     """
 
-    def __init__(self, policy: SchedulingPolicy = fcfs) -> None:
+    def __init__(
+        self,
+        policy: SchedulingPolicy = fcfs,
+        *,
+        max_bypasses: int | None = None,
+    ) -> None:
         self._policy = policy
+        self._max_bypasses = (
+            require_int(max_bypasses, "max_bypasses", minimum=1)
+            if max_bypasses is not None
+            else None
+        )
         self._heap: list[tuple[tuple[int, ...], int, RequestId]] = []
         self._live: dict[RequestId, tuple[tuple[int, ...], int, Request]] = {}
+        self._arrival_seq: dict[RequestId, int] = {}
+        self._bypass_counts: dict[RequestId, int] = {}
         self._counter = 0
 
     def __len__(self) -> int:
@@ -86,6 +125,10 @@ class RequestQueue:
         for _key, _seq, request in sorted(self._live.values(), key=lambda entry: entry[:2]):
             yield request
 
+    def bypass_count(self, request_id: RequestId) -> int:
+        """How many later-arriving requests were served ahead of ``request_id``."""
+        return self._bypass_counts.get(request_id, 0)
+
     def push(self, request: Request) -> None:
         """Add a request behind the ones that rank no worse.
 
@@ -97,6 +140,9 @@ class RequestQueue:
         key = self._policy(request)
         self._counter += 1
         self._live[request.request_id] = (key, self._counter, request)
+        if self._max_bypasses is not None:
+            self._arrival_seq[request.request_id] = self._counter
+            self._bypass_counts[request.request_id] = 0
         heapq.heappush(self._heap, (key, self._counter, request.request_id))
 
     def peek(self) -> Request | None:
@@ -133,7 +179,12 @@ class RequestQueue:
         if not self._heap:
             raise IndexError("pop from an empty RequestQueue")
         _key, _seq, request_id = heapq.heappop(self._heap)
-        return self._live.pop(request_id)[2]
+        request = self._live.pop(request_id)[2]
+        if self._max_bypasses is not None:
+            popped_arrival = self._arrival_seq.pop(request_id, 0)
+            self._bypass_counts.pop(request_id, None)
+            self._record_bypasses(popped_priority=request.priority, popped_arrival=popped_arrival)
+        return request
 
     def remove(self, request_id: RequestId) -> Request:
         """Take a request out of the queue wherever it is.
@@ -141,7 +192,29 @@ class RequestQueue:
         Raises:
             KeyError: If the request is not queued.
         """
-        return self._live.pop(request_id)[2]
+        request = self._live.pop(request_id)[2]
+        if self._max_bypasses is not None:
+            self._arrival_seq.pop(request_id, None)
+            self._bypass_counts.pop(request_id, None)
+        return request
+
+    def _record_bypasses(self, *, popped_priority: int, popped_arrival: int) -> None:
+        """Age older requests in the same priority lane and promote starved ones to lane head."""
+        limit = self._max_bypasses
+        if limit is None:
+            return
+        for rid, (key, _seq, req) in list(self._live.items()):
+            if req.priority != popped_priority:
+                continue
+            arr = self._arrival_seq.get(rid, 0)
+            if arr < popped_arrival:
+                count = self._bypass_counts.get(rid, 0) + 1
+                self._bypass_counts[rid] = count
+                if count >= limit and not (len(key) >= 2 and key[1] == -1):
+                    promoted_key = (-req.priority, -1, arr)
+                    self._counter += 1
+                    self._live[rid] = (promoted_key, self._counter, req)
+                    heapq.heappush(self._heap, (promoted_key, self._counter, rid))
 
     def _drop_stale(self) -> None:
         while self._heap:

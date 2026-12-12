@@ -30,9 +30,15 @@ class TestSchedulerConfig:
         assert config.to_dict()["max_running"] == 4
         assert config.fingerprint != SchedulerConfig(max_running=4).fingerprint
 
-    @pytest.mark.parametrize("policy", ["priority", "fcfs"])
-    def test_accepts_both_policies(self, policy: str) -> None:
+    @pytest.mark.parametrize("policy", ["priority", "fcfs", "cache_aware", "slo_slack"])
+    def test_accepts_all_policies(self, policy: str) -> None:
         assert SchedulerConfig(policy=policy).policy == policy  # type: ignore[arg-type]  # str narrowed by the check
+
+    def test_max_bypasses_default_and_validation(self) -> None:
+        assert SchedulerConfig().max_bypasses == 8
+        assert SchedulerConfig(policy="slo_slack", max_bypasses=4).max_bypasses == 4
+        with pytest.raises(ValueError, match=r"scheduler\.max_bypasses must be >= 1"):
+            SchedulerConfig(max_bypasses=0)
 
     @pytest.mark.parametrize("policy", ["lifo", "", "FCFS", None])
     def test_rejects_unknown_policy(self, policy: object) -> None:
