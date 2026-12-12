@@ -23,7 +23,7 @@ from torch.nn import functional
 from ayaka.core.errors import BackendError
 from ayaka.ops.backends.torch._checks import capturing, require_compute_dtype, require_like
 
-__all__ = ["DENSE_MAX_ROWS", "GATHER_MAX_ROWS", "experts", "route"]
+__all__ = ["DENSE_MAX_ROWS", "GATHER_MAX_ROWS", "expert_rows", "experts", "route"]
 
 #: Rows up to which the chosen experts are gathered.
 GATHER_MAX_ROWS: Final = 4
@@ -122,13 +122,18 @@ def _gathered(
     ids: torch.Tensor,
 ) -> torch.Tensor:
     rows, top_k = ids.shape
-    inner = down.shape[2]
-    chosen = ids.reshape(-1).long()
-    repeated = x.repeat_interleave(top_k, dim=0).unsqueeze(-1)  # [N*k, H, 1]
-    hidden = torch.bmm(gate_up[chosen], repeated).squeeze(-1)  # [N*k, 2I]
-    act = _gated(hidden, inner).unsqueeze(-1)  # [N*k, I, 1]
-    each = torch.bmm(down[chosen], act).squeeze(-1)  # [N*k, H]
+    each = expert_rows(x.repeat_interleave(top_k, dim=0), gate_up, down, ids.reshape(-1))
     return (each.to(torch.float32).view(rows, top_k, -1) * weights.unsqueeze(-1)).sum(dim=1)
+
+
+def expert_rows(
+    x: torch.Tensor, gate_up: torch.Tensor, down: torch.Tensor, slots: torch.Tensor
+) -> torch.Tensor:
+    """Evaluate routed rows in caller order, leaving weighting and reduction to the caller."""
+    chosen = slots.long()
+    hidden = torch.bmm(gate_up[chosen], x.unsqueeze(-1)).squeeze(-1)
+    act = _gated(hidden, down.shape[2]).unsqueeze(-1)
+    return torch.bmm(down[chosen], act).squeeze(-1)
 
 
 def _dense(

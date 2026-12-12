@@ -1,0 +1,115 @@
+"""Correctness of the eager, shared host expert cache at layer boundaries."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+torch: Any = pytest.importorskip("torch")
+
+from ayaka.layers.ffn.moe import MoEBlock  # noqa: E402
+from ayaka.memory.expert_pool import ExpertPool  # noqa: E402
+from ayaka.ops.backend import load_backend  # noqa: E402
+from ayaka.utils.dtypes import DType  # noqa: E402
+
+
+def _pair(pool: ExpertPool, seed: int) -> tuple[MoEBlock, MoEBlock]:
+    device = pool.gate_up.device.type
+    dtype = DType.FP32 if device == "cpu" else DType.BF16
+    ops = load_backend(["torch"], device=device, dtype=dtype)
+
+    def block(cache: ExpertPool | None) -> MoEBlock:
+        return MoEBlock(
+            16,
+            12,
+            6,
+            2,
+            renormalize=True,
+            ops=ops,
+            dtype=pool.gate_up.dtype,
+            device=device,
+            expert_pool=cache,
+        )
+
+    fused = block(None)
+    generator = torch.Generator().manual_seed(seed)
+    for param in fused.parameters():
+        param.copy_(torch.randn(param.shape, generator=generator) / 4)
+    cached = block(pool)
+    cached.load_state_dict(fused.state_dict())
+    return fused, cached
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("capacity", [1, 2, 6])
+@pytest.mark.parametrize("rows", [0, 1, 4, 5, 32, 33])
+def test_cache_matches_all_three_fused_strategies(capacity: int, rows: int) -> None:
+    pool = ExpertPool(capacity, 16, 12, device="cpu", dtype=torch.float32)
+    fused, cached = _pair(pool, 21)
+    x = torch.randn(1, rows, 16, generator=torch.Generator().manual_seed(77))
+    for _ in range(2):
+        torch.testing.assert_close(cached(x), fused(x), atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.unit
+def test_one_pool_evicts_across_layers_and_invalidates_on_reload() -> None:
+    pool = ExpertPool(2, 16, 12, device="cpu", dtype=torch.float32)
+    first, a = _pair(pool, 1)
+    second, b = _pair(pool, 2)
+    x = torch.randn(1, 16).repeat(3, 1)
+    for fused, cached in ((first, a), (first, a), (second, b), (first, a)):
+        assert torch.equal(cached(x), fused(x))
+    assert (pool.hits, pool.misses) == (2, 6)
+    assert pool.uploaded_bytes == 6 * 3 * 16 * 12 * 4
+    a.load_state_dict(second.state_dict())
+    assert torch.equal(a(x), second(x))
+    assert (pool.hits, pool.misses) == (0, 2)
+
+
+@pytest.mark.unit
+def test_mixed_batch_consumes_hits_before_slot_reuse() -> None:
+    pool = ExpertPool(2, 1, 1, device="cpu", dtype=torch.float32)
+    gate_up = torch.arange(8, dtype=torch.float32).reshape(4, 2, 1)
+    down = torch.arange(4, dtype=torch.float32).reshape(4, 1, 1)
+
+    def step(ids: list[int]) -> list[list[int]]:
+        routes: list[list[int]] = []
+        for positions, slots in pool.batches(
+            "L", gate_up, down, torch.tensor([ids], dtype=torch.int32)
+        ):
+            expected = [ids[i] for i in positions.tolist()]
+            assert pool.down[slots.long()].flatten().tolist() == expected
+            routes.append(positions.tolist())
+        return routes
+
+    assert step([0, 1]) == [[0, 1]]
+    assert step([0]) == [[0]]
+    assert step([2]) == [[0]]
+    assert step([3, 0, 3, 1, 2]) == [[1, 4], [0, 2, 3]]
+    assert (pool.hits, pool.misses) == (3, 5)
+    with pytest.raises(ValueError, match="outside"):
+        step([-1])
+
+
+@pytest.mark.unit
+def test_incompatible_cache_is_refused() -> None:
+    with pytest.raises(ValueError, match="slots"):
+        ExpertPool(0, 16, 12, device="cpu", dtype=torch.float32)
+    with pytest.raises(ValueError, match="layout"):
+        _pair(ExpertPool(2, 16, 10, device="cpu", dtype=torch.float32), 4)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("capacity", [1, 3, 6])
+def test_bf16_decode_matches_fused_across_layers(capacity: int) -> None:
+    pool = ExpertPool(capacity, 16, 12, device="cuda", dtype=torch.bfloat16)
+    layers = [_pair(pool, seed) for seed in (33, 44)]
+    generator = torch.Generator().manual_seed(11)
+    for count in (1, 4, 1):
+        x = torch.randn(count, 16, generator=generator).to(device="cuda", dtype=torch.bfloat16)
+        for fused, cached in layers:
+            assert cached.experts.down_proj.device.type == "cpu"
+            assert torch.equal(cached(x), fused(x))
+    with torch.cuda.stream(torch.cuda.Stream()), pytest.raises(RuntimeError, match="owning"):
+        layers[0][1](x)
