@@ -130,6 +130,15 @@ class ExpertPool:
                 torch.tensor(slots, dtype=torch.int32, device=ids.device),
             )
 
+        # Hits are now the newest entries. If every requested expert fits,
+        # loading the misses cannot evict them. Keep one product shape for
+        # mixed and cold decode so BF16 rounding does not depend on cache state.
+        if hits and misses and len(positions) <= self.capacity:
+            for expert in misses:
+                self._upload((layer, expert), gate_up, down)
+            yield routes(list(positions))
+            return
+
         if hits:
             yield routes(hits)
         for group in batched(misses, self.capacity, strict=False):

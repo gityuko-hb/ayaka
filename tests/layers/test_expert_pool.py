@@ -113,3 +113,15 @@ def test_bf16_decode_matches_fused_across_layers(capacity: int) -> None:
             assert torch.equal(cached(x), fused(x))
     with torch.cuda.stream(torch.cuda.Stream()), pytest.raises(RuntimeError, match="owning"):
         layers[0][1](x)
+
+
+@pytest.mark.unit
+def test_mixed_routes_stay_together_when_they_fit() -> None:
+    pool = ExpertPool(3, 1, 1, device="cpu", dtype=torch.float32)
+    gate_up = torch.arange(8, dtype=torch.float32).reshape(4, 2, 1)
+    down = torch.arange(4, dtype=torch.float32).reshape(4, 1, 1)
+    for ids in ([0, 1, 2], [3, 0, 3, 1]):
+        routes = torch.tensor([ids], dtype=torch.int32)
+        [(indices, slots)] = list(pool.batches("L", gate_up, down, routes))
+        assert torch.equal(pool.down[slots.long()].flatten(), routes.flatten()[indices])
+    assert (pool.hits, pool.misses) == (2, 4)
