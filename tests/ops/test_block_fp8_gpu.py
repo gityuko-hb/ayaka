@@ -143,3 +143,19 @@ def test_triton_backend_registered_and_loadable() -> None:
         compute_capability=cc,
     )
     assert loaded.providers["linear"] == "triton"
+
+
+@pytest.mark.parametrize("rows", [1, 16])
+def test_rowwise_decodes_every_e4m3fn_encoding(rows: int) -> None:
+    """A one-hot input isolates each weight, including subnormals, 448 and both NaNs."""
+    _require_cuda_sm80()
+    raw = torch.zeros((256, 64), dtype=torch.uint8)
+    raw[:, 0] = torch.arange(256, dtype=torch.uint8)
+    weights = raw.view(torch.float8_e4m3fn)
+    expected = weights[:, 0].to(torch.float16).expand(rows, -1)
+    x = torch.zeros((rows, 64), device="cuda", dtype=torch.float16)
+    x[:, 0] = 1
+    scale = torch.ones(256, device="cuda")
+    out = torch.empty((rows, 256), device="cuda", dtype=x.dtype)
+    fp8_block.triton_w8a16_rowwise_linear(x, weights.cuda(), scale, None, out)
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0, equal_nan=True)
