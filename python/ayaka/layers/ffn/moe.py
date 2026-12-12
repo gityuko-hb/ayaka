@@ -1,4 +1,4 @@
-"""The mixture-of-experts feed-forward block, with every expert in device memory (``fused``).
+"""The mixture-of-experts feed-forward block with fused or eager host-resident experts.
 
 A router (``gate``, a :class:`~ayaka.layers.linear.Linear` with one output per expert) scores
 each row; :meth:`~ayaka.ops.moe.MoeOps.route` keeps the ``top_k`` experts and their weights; and
@@ -22,8 +22,10 @@ import torch
 from torch import nn
 
 from ayaka.layers.linear import Linear
+from ayaka.utils.torch_memory import empty_host_tensor
 
 if TYPE_CHECKING:
+    from ayaka.memory.expert_pool import ExpertPool
     from ayaka.ops.backend import OpsBackend
 
 __all__ = ["MoEBlock", "StackedExperts"]
@@ -38,6 +40,7 @@ class StackedExperts(nn.Module):
         num_experts: ``E``.
         dtype: Compute dtype of the parameters.
         device: Where the parameters live.
+        host: Allocate the matrices directly on CPU, using pinned memory when available.
     """
 
     def __init__(
@@ -48,21 +51,22 @@ class StackedExperts(nn.Module):
         *,
         dtype: torch.dtype,
         device: torch.device | str | None = None,
+        host: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
         self.num_experts = num_experts
-        self.gate_up_proj = nn.Parameter(
-            torch.empty(
-                num_experts * 2 * intermediate_size, hidden_size, dtype=dtype, device=device
-            ),
-            requires_grad=False,
-        )
-        self.down_proj = nn.Parameter(
-            torch.empty(num_experts * hidden_size, intermediate_size, dtype=dtype, device=device),
-            requires_grad=False,
-        )
+
+        def matrix(rows: int, cols: int) -> nn.Parameter:
+            if host:
+                tensor, _ = empty_host_tensor((rows, cols), dtype, pinned=True, allow_pageable=True)
+            else:
+                tensor = torch.empty(rows, cols, dtype=dtype, device=device)
+            return nn.Parameter(tensor, requires_grad=False)
+
+        self.gate_up_proj = matrix(num_experts * 2 * intermediate_size, hidden_size)
+        self.down_proj = matrix(num_experts * hidden_size, intermediate_size)
 
     def stacked(self) -> tuple[torch.Tensor, torch.Tensor]:
         """``gate_up`` ``[E, 2I, H]`` and ``down`` ``[E, H, I]``: views, nothing is copied."""
@@ -74,7 +78,7 @@ class StackedExperts(nn.Module):
 
 
 class MoEBlock(nn.Module):
-    """Top-k routed SiLU-gated experts, all in device memory.
+    """Top-k routed SiLU-gated experts, resident on the device by default.
 
     Args:
         hidden_size: Width of the input and the output.
@@ -86,6 +90,8 @@ class MoEBlock(nn.Module):
         ops: The backend whose ``moe`` and ``linear`` ops do the work.
         dtype: Compute dtype of the parameters.
         device: Where the parameters live.
+        expert_pool: Share device slots across layers with host-resident expert matrices.
+            The router stays on the compute device. This mode requires eager execution.
 
     Raises:
         ValueError: If ``top_k`` is not between 1 and ``num_experts``.
@@ -102,6 +108,7 @@ class MoEBlock(nn.Module):
         ops: OpsBackend,
         dtype: torch.dtype,
         device: torch.device | str | None = None,
+        expert_pool: ExpertPool | None = None,
     ) -> None:
         super().__init__()
         if not 1 <= top_k <= num_experts:
@@ -111,10 +118,51 @@ class MoEBlock(nn.Module):
         self.gate = Linear(
             hidden_size, num_experts, bias=False, ops=ops, dtype=dtype, device=device
         )
+        self._pool = expert_pool
+        self._layer_key = object()
+        if expert_pool is not None:
+            if (
+                expert_pool.hidden_size != hidden_size
+                or expert_pool.intermediate_size != intermediate_size
+                or expert_pool.gate_up.dtype != dtype
+                or expert_pool.gate_up.device != self.gate.weight.device
+            ):
+                raise ValueError("expert pool layout must match the MoE block")
+            # PyTorch leaves the hook argument untyped in its Module stub.
+            self.register_load_state_dict_post_hook(self._invalidate)  # pyright: ignore[reportUnknownMemberType]
         self.experts = StackedExperts(
-            hidden_size, intermediate_size, num_experts, dtype=dtype, device=device
+            hidden_size,
+            intermediate_size,
+            num_experts,
+            dtype=dtype,
+            device=device,
+            host=expert_pool is not None,
         )
         self._moe = ops.moe
+
+    def _invalidate(self, module: nn.Module, incompatible_keys: object) -> None:
+        if self._pool is not None:
+            self._pool.clear()
+
+    def _offload(
+        self, pool: ExpertPool, rows: torch.Tensor, weights: torch.Tensor, ids: torch.Tensor
+    ) -> torch.Tensor:
+        gate_up, down = self.experts.stacked()
+        each = rows.new_empty((ids.numel(), rows.shape[1]))
+        for positions, slots in pool.batches(self._layer_key, gate_up, down, ids):
+            # Bound the extra gather workspace even when many tokens route to one expert.
+            chunk = min(pool.capacity, 32)
+            for start in range(0, slots.numel(), chunk):
+                indices = positions[start : start + chunk]
+                values = self._moe.expert_rows(
+                    rows[indices // self.top_k],
+                    pool.gate_up,
+                    pool.down,
+                    slots[start : start + chunk],
+                )
+                each.index_copy_(0, indices, values)
+        ordered = each.float().view(*ids.shape, rows.shape[1])
+        return (ordered * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Map ``[..., hidden_size]`` to ``[..., hidden_size]``."""
@@ -123,6 +171,8 @@ class MoEBlock(nn.Module):
         weights = torch.empty(rows.shape[0], self.top_k, dtype=torch.float32, device=x.device)
         ids = torch.empty(rows.shape[0], self.top_k, dtype=torch.int32, device=x.device)
         self._moe.route(logits, weights, ids, renormalize=self.renormalize)
+        if self._pool is not None:
+            return self._offload(self._pool, rows, weights, ids).view(x.shape)
         gate_up, down = self.experts.stacked()
         out = torch.empty_like(rows)
         self._moe.experts(rows, gate_up, down, weights, ids, out)
