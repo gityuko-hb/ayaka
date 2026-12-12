@@ -1,0 +1,108 @@
+"""Layer-ordered host cache promotion, slot lifetime and cache misses."""
+
+from typing import Any
+
+import pytest
+
+from ayaka.core.types import KVLayoutKind
+from ayaka.kvcache.host_store import HostKVStore
+from ayaka.kvcache.storage.pool import KVPool
+from ayaka.kvcache.storage.spec import KVGroup, KVSpec
+from ayaka.utils.dtypes import DType
+
+torch: Any = pytest.importorskip("torch")
+
+
+def _group(first: int = 0) -> KVGroup:
+    return KVGroup(
+        (first, first + 2),
+        KVSpec(
+            num_layers=2,
+            num_kv_heads=2,
+            head_dim=128,
+            block_size=16,
+            dtype=DType.BF16,
+            layout=KVLayoutKind.NHD,
+        ),
+    )
+
+
+@pytest.mark.unit
+def test_partial_miss_preserves_slots_and_destinations() -> None:
+    groups = [_group(), _group(1)]
+    pools = [KVPool(group, 5, device="cpu") for group in groups]
+    host = HostKVStore(groups, 1, pinned=False)
+    try:
+        for i, pool in enumerate(pools):
+            pool.block_tensors(1)[0].fill_(i + 1)
+            assert host.offload(i, 1, b"x", pool)
+            if i == 0:
+                assert host.promote_batch_pipelined([b"x"], [[2, 2]], pools) is None
+                assert not pool.block_tensors(2)[0].count_nonzero()
+        with pytest.raises(ValueError, match="distinct"):
+            host.promote_batch_pipelined([b"x", b"x"], [[2, 2], [2, 3]], pools)
+        handle = host.promote_batch_pipelined([b"x"], [[2, 2]], pools)
+        assert handle is not None
+        with pytest.raises(KeyError):
+            handle.wait_layer(9)
+        handle.wait_all()
+        for i, pool in enumerate(pools):
+            assert (pool.block_tensors(2)[0] == i + 1).all()
+    finally:
+        host.close()
+    assert not host.has(b"x")
+
+
+@pytest.mark.parametrize(
+    "device",
+    [pytest.param("cpu", marks=pytest.mark.unit), pytest.param("cuda", marks=pytest.mark.gpu)],
+)
+@pytest.mark.parametrize("codec", ["raw", "fp8", "wht_int4"])
+@pytest.mark.parametrize("layer_major", [False, True])
+def test_prefix_reordered_and_repeated(device: str, codec: str, layer_major: bool) -> None:
+    group = _group()
+    pool = KVPool(group, 10, device=device)
+    host = HostKVStore([group], 2, pinned=device == "cuda", codec=codec, layer_major=layer_major)
+    try:
+        for i, digest in enumerate((b"a", b"b"), 1):
+            for source in pool.block_tensors(i):
+                source.normal_()
+            assert host.offload(0, i, digest, pool)
+        handle = host.promote_batch_pipelined([b"a", b"b", b"a"], [[4], [5], [3]], [pool])
+        assert handle is not None
+        for lid in group.layer_ids:
+            handle.wait_layer(lid)
+            for tensor in pool.layer_tensors(lid):
+                assert torch.equal(tensor[3], tensor[4])
+        for i, digest in enumerate((b"a", b"b"), 1):
+            assert host.promote(digest, [i + 5], [pool])
+            for actual, expected in zip(
+                pool.block_tensors(i + 3), pool.block_tensors(i + 5), strict=True
+            ):
+                assert torch.equal(actual, expected)
+    finally:
+        host.close()
+
+
+@pytest.mark.gpu
+def test_eviction_waits_for_other_stream_read() -> None:
+    group = _group()
+    pool = KVPool(group, 5, device="cuda")
+    host = HostKVStore([group], 1)
+    try:
+        pool.block_tensors(1)[0].fill_(7)
+        assert host.offload(0, 1, b"first", pool)
+        host.flush()
+        reader = torch.cuda.Stream()
+        reader.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(reader):
+            torch.cuda._sleep(20_000_000)
+            handle = host.promote_batch_pipelined([b"first"], [[2]], [pool])
+        assert handle is not None
+        assert host.offload(0, 3, b"replacement", pool)
+        handle.wait_all()
+        assert (pool.block_tensors(2)[0] == 7).all()
+        assert host.promote(b"replacement", [4], [pool])
+        assert not pool.block_tensors(4)[0].count_nonzero()
+    finally:
+        host.close()

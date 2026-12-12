@@ -99,6 +99,11 @@ class KVPool:
             v_scale=spec.kv_scale,
         )
 
+    def layer_tensors(self, layer_id: int) -> tuple[Tensor, Tensor]:
+        """Return both storage tensors for one layer, indexed by physical block."""
+        index = self._group.layer_index(layer_id)
+        return self._k[index], self._v[index]
+
     def block_tensors(self, block_id: int) -> tuple[Tensor, Tensor]:
         """Return ``(k_block, v_block)`` slices across every layer of this group."""
         return self._k[:, block_id], self._v[:, block_id]
@@ -193,6 +198,11 @@ class LatentKVPool:
             ckv_scale=spec.kv_scale,
             kpe_scale=spec.kv_scale,
         )
+
+    def layer_tensors(self, layer_id: int) -> tuple[Tensor, Tensor]:
+        """Return both storage tensors for one layer, indexed by physical block."""
+        index = self._group.layer_index(layer_id)
+        return self._ckv[index], self._kpe[index]
 
     def block_tensors(self, block_id: int) -> tuple[Tensor, Tensor]:
         """Return ``(ckv_block, kpe_block)`` slices across every layer of this group."""

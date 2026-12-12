@@ -5,10 +5,11 @@ from __future__ import annotations
 import threading
 from collections import OrderedDict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from ayaka.kvcache.codecs import HostCodec, RawHostCodec, resolve_host_codec
+from ayaka.kvcache.codecs import HostCodec, resolve_host_codec
 from ayaka.utils.torch_utils import require_torch
 from ayaka.utils.validation import require_int
 
@@ -20,7 +21,7 @@ if TYPE_CHECKING:
     from ayaka.kvcache.storage.pool import KVPool, LatentKVPool
     from ayaka.kvcache.storage.spec import KVGroup, LatentKVGroup
 
-__all__ = ["HostKVStats", "HostKVStore"]
+__all__ = ["HostKVStats", "HostKVStore", "LayerPromoteHandle"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +44,29 @@ class _InFlightOffload:
     event: Any = None
 
 
+class LayerPromoteHandle:
+    """Fence a batch before reading or reusing its destination blocks.
+
+    On CUDA each wait inserts a device dependency on the current stream of the
+    corresponding pool. On CPU the data is already available.
+    """
+
+    def __init__(self, events: dict[int, tuple[Any, Any]]) -> None:
+        self._events = events
+
+    def wait_layer(self, layer_id: int) -> None:
+        """Wait for all promoted blocks of this model layer."""
+        device, event = self._events[layer_id]
+        if event is not None:
+            torch = require_torch(capability="host_kv_store")
+            torch.cuda.current_stream(device).wait_event(event)
+
+    def wait_all(self) -> None:
+        """Order subsequent work after the entire batch."""
+        for layer in self._events:
+            self.wait_layer(layer)
+
+
 class HostKVStore:
     """Fixed-capacity LRU host-RAM tier for evicted KV cache blocks.
 
@@ -51,6 +75,8 @@ class HostKVStore:
         capacity_blocks: Maximum logical KV blocks cached in host RAM (identical across groups).
         pinned: Whether to request page-locked (pinned) host memory.
         allow_pageable: Allow falling back to pageable host memory if pinning fails.
+        layer_major: Allocate adjacent host slots per layer for batched promotion.
+            Opt in only for contiguous prefixes. Single-block offload becomes strided.
         max_inflight_offloads: Maximum concurrent background offload tasks before blocking.
     """
 
@@ -63,6 +89,7 @@ class HostKVStore:
         allow_pageable: bool = False,
         max_inflight_offloads: int = 8,
         codec: HostCodec | str | None = None,
+        layer_major: bool = False,
     ) -> None:
         if not groups:
             raise ValueError("HostKVStore requires at least one KV group")
@@ -79,6 +106,10 @@ class HostKVStore:
         self._lock = threading.Lock()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ayaka-host-kv")
         self._streams: dict[int, Any] = {}
+        self._promote_streams: dict[int, Any] = {}
+        # Latest read per (group, slot, stream). Reuse must wait even if a different
+        # thread initiated the promotion, or the destination pool has since changed.
+        self._reads: dict[tuple[int, int], dict[Any, Any]] = {}
 
         k_hosts: list[Tensor] = []
         v_hosts: list[Tensor] = []
@@ -94,6 +125,10 @@ class HostKVStore:
             k_buf, v_buf, pair_pinned = resolved_codec.alloc_host_pair(
                 spec, cap, pinned=pinned, allow_pageable=allow_pageable
             )
+            if layer_major:
+                layers = spec.num_layers
+                k_buf = k_buf.view(layers, cap, *k_buf.shape[2:]).transpose(0, 1)
+                v_buf = v_buf.view(layers, cap, *v_buf.shape[2:]).transpose(0, 1)
             k_hosts.append(k_buf)
             v_hosts.append(v_buf)
             all_pinned = all_pinned and pair_pinned
@@ -181,8 +216,8 @@ class HostKVStore:
         self, group_idx: int, block_id: int, digest: bytes, pool: KVPool | LatentKVPool
     ) -> bool:
         """Schedule asynchronous write-behind of an evicted block to host RAM."""
-        wait_oldest: _InFlightOffload | None = None
-        wait_digest: bytes | None = None
+        k_src, v_src = pool.block_tensors(block_id)
+        is_cuda = pool.device.type == "cuda"
         with self._lock:
             if self._closed:
                 return False
@@ -192,27 +227,18 @@ class HostKVStore:
                 return False
             if digest in self._inflight[group_idx]:
                 return False
-            total_inflight = sum(len(m) for m in self._inflight)
-            if total_inflight >= self._max_inflight and self._inflight[group_idx]:
-                wait_digest, wait_oldest = next(iter(self._inflight[group_idx].items()))
-                self._inflight[group_idx].pop(wait_digest)
-        if wait_oldest is not None and wait_digest is not None:
-            self._wait_entry(wait_oldest)
-            with self._lock:
-                self._slots[group_idx][wait_digest] = wait_oldest.slot
-                self._slots[group_idx].move_to_end(wait_digest)
-
-        k_src, v_src = pool.block_tensors(block_id)
-        is_cuda = pool.device.type == "cuda"
-
-        with self._lock:
-            if self._closed:
-                return False
-            if digest in self._slots[group_idx] or digest in self._inflight[group_idx]:
-                return False
+            if sum(map(len, self._inflight)) >= self._max_inflight:
+                g = next(i for i, writes in enumerate(self._inflight) if writes)
+                self._wait_entry(next(iter(self._inflight[g].values())))
+                self._reap_completed_locked(g)
             slot = self._acquire_slot_locked(group_idx)
+            reads = self._reads.pop((group_idx, slot), {})
             if is_cuda:
                 stream = self._cuda_stream(pool.device)
+                for read in reads.values():
+                    stream.wait_event(read)
+                k_src.record_stream(stream)
+                v_src.record_stream(stream)
                 stream.wait_stream(self._torch.cuda.current_stream(pool.device))
                 with self._torch.cuda.stream(stream):
                     self._codec.encode_into(
@@ -226,6 +252,8 @@ class HostKVStore:
                 self._torch.cuda.current_stream(pool.device).wait_event(event)
                 self._inflight[group_idx][digest] = _InFlightOffload(slot=slot, event=event)
             else:
+                for read in reads.values():
+                    read.synchronize()
                 k_snap = k_src.detach().clone()
                 v_snap = v_src.detach().clone()
 
@@ -247,6 +275,8 @@ class HostKVStore:
     def has(self, digest: bytes) -> bool:
         """Whether ``digest`` is stored or currently completing offload across every group."""
         with self._lock:
+            if self._closed:
+                return False
             for g in range(len(self._groups)):
                 self._reap_completed_locked(g)
                 if digest not in self._slots[g] and digest not in self._inflight[g]:
@@ -259,76 +289,161 @@ class HostKVStore:
         dst_block_ids: Sequence[int],
         pools: Sequence[KVPool | LatentKVPool],
     ) -> bool:
-        """Promote a cached block from host RAM back into target device blocks.
+        """Promote one block on the caller's current stream."""
+        return self._promote((digest,), (dst_block_ids,), pools, pipeline=False) is not None
 
-        Waits for any in-flight write-behind copy for ``digest`` before copying back,
-        preventing read-before-write races.
+    def promote_batch_pipelined(
+        self,
+        digests: Sequence[bytes],
+        dst_block_ids: Sequence[Sequence[int]],
+        pools: Sequence[KVPool | LatentKVPool],
+    ) -> LayerPromoteHandle | None:
+        """Restore a prefix in layer order on a separate H2D stream.
+
+        Supply one row of block IDs per digest, one column per group. A cache
+        miss leaves every destination untouched. Call on the stream that owns
+        the destination blocks and wait on the handle before consuming them.
         """
-        if len(dst_block_ids) != len(self._groups) or len(pools) != len(self._groups):
+        return self._promote(digests, dst_block_ids, pools, pipeline=True)
+
+    def _promote(
+        self,
+        digests: Sequence[bytes],
+        destinations: Sequence[Sequence[int]],
+        pools: Sequence[KVPool | LatentKVPool],
+        *,
+        pipeline: bool,
+    ) -> LayerPromoteHandle | None:
+        if len(destinations) != len(digests) or not digests:
+            raise ValueError("expected one destination row per digest and a nonempty batch")
+        size = len(self._groups)
+        if len(pools) != size or any(len(row) != size for row in destinations):
             raise ValueError("dst_block_ids and pools must match number of groups")
-        resolved_slots: list[int] = [-1] * len(self._groups)
-        pending: list[tuple[int, _InFlightOffload]] = []
-        with self._lock:
-            for g in range(len(self._groups)):
-                self._reap_completed_locked(g)
-                if digest in self._slots[g]:
-                    resolved_slots[g] = self._slots[g][digest]
-                    self._slots[g].move_to_end(digest)
-                elif digest in self._inflight[g]:
-                    entry = self._inflight[g].pop(digest)
-                    pending.append((g, entry))
-                    resolved_slots[g] = entry.slot
-                else:
-                    return False
-        for g, entry in pending:
-            self._wait_entry(entry)
-            with self._lock:
-                self._slots[g][digest] = entry.slot
-                self._slots[g].move_to_end(digest)
-        for g, (dst_block_id, pool) in enumerate(zip(dst_block_ids, pools, strict=True)):
-            slot = resolved_slots[g]
-            if isinstance(self._codec, RawHostCodec):
-                pool.copy_block_from(
-                    dst_block_id,
-                    self._k_hosts[g][slot],
-                    self._v_hosts[g][slot],
-                    non_blocking=(pool.device.type == "cuda"),
-                )
-            else:
-                k_dst, v_dst = pool.block_tensors(dst_block_id)
-                self._codec.decode_into(
-                    self._k_hosts[g][slot],
-                    self._v_hosts[g][slot],
-                    k_dst,
-                    v_dst,
-                )
-        with self._lock:
-            self._promotions += 1
-        return True
+        layers = [lid for group in self._groups for lid in group.layer_ids]
+        if pipeline and len(set(layers)) != len(layers):
+            raise ValueError("layer IDs must be unique across groups")
+        for g, pool in enumerate(pools):
+            ids = {row[g] for row in destinations}
+            if pool.group != self._groups[g] or len(ids) != len(destinations):
+                raise ValueError("expected matching pools and distinct destinations")
+            if min(ids) < 1 or max(ids) >= pool.num_blocks:
+                raise ValueError("invalid destination block")
 
-    def flush(self) -> None:
-        """Wait for all in-flight asynchronous host offloads to complete."""
-        with self._lock:
-            pending = [
-                (g, digest, entry)
-                for g, inflight_map in enumerate(self._inflight)
-                for digest, entry in list(inflight_map.items())
-            ]
-            for inflight_map in self._inflight:
-                inflight_map.clear()
-        for g, digest, entry in pending:
-            self._wait_entry(entry)
-            with self._lock:
-                self._slots[g][digest] = entry.slot
-                self._slots[g].move_to_end(digest)
-
-    def close(self) -> None:
-        """Drain pending offloads and shut down the background worker."""
-        self.flush()
+        events: dict[int, tuple[Any, Any]] = {}
         with self._lock:
             if self._closed:
-                return
+                return None
+            # Keep slot ownership until all read fences have been published.
+            for g in range(size):
+                self._reap_completed_locked(g)
+                if any(d not in self._slots[g] and d not in self._inflight[g] for d in digests):
+                    return None
+            for g, pool in enumerate(pools):
+                stream = None
+                if pool.device.type == "cuda":
+                    current = self._torch.cuda.current_stream(pool.device)
+                    stream = current
+                    if pipeline:
+                        index = pool.device.index or 0
+                        if index not in self._promote_streams:
+                            self._promote_streams[index] = self._torch.cuda.Stream(
+                                device=pool.device
+                            )
+                        stream = self._promote_streams[index]
+                        stream.wait_stream(current)
+
+                slots: list[int] = []
+                for digest in digests:
+                    entry = self._inflight[g].get(digest)
+                    if entry is None:
+                        slots.append(self._slots[g][digest])
+                        self._slots[g].move_to_end(digest)
+                    else:
+                        if stream is not None and entry.event is not None:
+                            stream.wait_event(entry.event)
+                        else:
+                            self._wait_entry(entry)
+                        slots.append(entry.slot)
+
+                with self._torch.cuda.stream(stream) if stream is not None else nullcontext():
+                    try:
+                        self._copy_group(
+                            g,
+                            pool,
+                            slots,
+                            [row[g] for row in destinations],
+                            stream,
+                            events,
+                            pipeline,
+                        )
+                    finally:
+                        if stream is not None:
+                            done = stream.record_event()
+                            for slot in slots:
+                                reads = self._reads.setdefault((g, slot), {})
+                                for prior in list(reads):
+                                    if reads[prior].query():
+                                        del reads[prior]
+                                reads[stream] = done
+            self._promotions += len(digests)
+        return LayerPromoteHandle(events)
+
+    def _copy_group(
+        self,
+        g: int,
+        pool: KVPool | LatentKVPool,
+        slots: list[int],
+        ids: list[int],
+        stream: Any,
+        events: dict[int, tuple[Any, Any]],
+        pipeline: bool,
+    ) -> None:
+        k, v = self._k_hosts[g], self._v_hosts[g]
+        if not pipeline:
+            self._codec.decode_into(k[slots[0]], v[slots[0]], *pool.block_tensors(ids[0]))
+            return
+
+        # Merge adjacent host and device ranges, retaining the requested order
+        # across wraparound, fragmented destinations and repeated digests.
+        runs: list[tuple[int, int, int]] = []
+        for slot, block in zip(slots, ids, strict=True):
+            if runs:
+                src, dst, count = runs[-1]
+                if (slot, block) == (src + count, dst + count):
+                    runs[-1] = (src, dst, count + 1)
+                    continue
+            runs.append((slot, block, 1))
+        for layer, lid in enumerate(self._groups[g].layer_ids):
+            dst_k, dst_v = pool.layer_tensors(lid)
+            if stream is not None:
+                dst_k.record_stream(stream)
+                dst_v.record_stream(stream)
+            for src, dst, count in runs:
+                self._codec.decode_into(
+                    k[src : src + count, layer],
+                    v[src : src + count, layer],
+                    dst_k[dst : dst + count],
+                    dst_v[dst : dst + count],
+                )
+            events[lid] = (pool.device, stream.record_event() if stream is not None else None)
+
+    def flush(self) -> None:
+        """Drain all submitted reads and writes before releasing their slots."""
+        with self._lock:
+            for g, entries in enumerate(self._inflight):
+                for entry in entries.values():
+                    self._wait_entry(entry)
+                self._reap_completed_locked(g)
+            for reads in self._reads.values():
+                for event in reads.values():
+                    event.synchronize()
+            self._reads.clear()
+
+    def close(self) -> None:
+        """Stop accepting transfers and drain the background worker."""
+        with self._lock:
             self._closed = True
+        self.flush()
         self._executor.shutdown(wait=True)
 
     def stats(self) -> HostKVStats:
