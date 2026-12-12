@@ -151,17 +151,28 @@ async def generate(llm: AsyncLLM, rid: str, prompt: str, tokens: int) -> Done:
         GenerateRequest(request_id=RequestId(rid), prompt=prompt, sampling=sampling)
     )
     last = None
+    ids: list[int] = []
     async for out in stream:
-        if first is None and out.outputs and out.outputs[0].token_ids:
-            first = time.perf_counter()
+        if out.outputs and out.outputs[0].token_ids:
+            if first is None:
+                first = time.perf_counter()
+            ids.extend(out.outputs[0].token_ids)
         last = out
     end = time.perf_counter()
     if last is None or not last.finished:
         raise RuntimeError(f"request {rid} ended without a finished output")
-    ids = tuple(int(t) for t in last.outputs[0].token_ids)
+    if last.error is not None:
+        raise RuntimeError(f"request {rid} failed: {last.error}")
+    if len(ids) != tokens or last.usage.completion_tokens != tokens:
+        raise RuntimeError(
+            f"request {rid} expected {tokens} tokens, got {len(ids)} streamed "
+            f"and {last.usage.completion_tokens} reported"
+        )
     ttft = (first or end) - started
     tpot = (end - (first or end)) / max(len(ids) - 1, 1)
-    return Done(ttft, tpot, len(ids), last.usage.prompt_tokens, last.usage.cached_tokens, ids)
+    return Done(
+        ttft, tpot, len(ids), last.usage.prompt_tokens, last.usage.cached_tokens, tuple(ids)
+    )
 
 
 def _has_field(cls: type, name: str) -> bool:
@@ -231,8 +242,7 @@ async def steady(llm: AsyncLLM, args: argparse.Namespace, cycles: Cycles) -> dic
             walls.append(time.perf_counter() - t)
             ttft += [d.ttft for d in done]
             tpot += [d.tpot for d in done]
-            if r == 0:
-                ids = [d.ids for d in done]
+            ids.extend(d.ids for d in done)
         rows[str(n)] = {
             "wall_ms": ms(walls),
             "ttft_ms": ms(ttft),
