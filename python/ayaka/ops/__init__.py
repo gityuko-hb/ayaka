@@ -23,6 +23,7 @@ if TYPE_CHECKING:
         load_backend,
         register_backend,
     )
+    from ayaka.ops.collectives import CollectiveOps, SingleDeviceCollectives
     from ayaka.ops.embedding import EmbeddingOps
     from ayaka.ops.kvcache import (
         FP8_E4M3_CODEC,
@@ -57,6 +58,7 @@ __all__ = [
     "AttentionOps",
     "BackendCaps",
     "BackendFamilies",
+    "CollectiveOps",
     "DrawStream",
     "EmbeddingOps",
     "FamilyName",
@@ -75,6 +77,7 @@ __all__ = [
     "RopeOps",
     "SamplingOps",
     "SealKVStepView",
+    "SingleDeviceCollectives",
     "SparseIndexBuffers",
     "available_backends",
     "load_backend",
@@ -94,6 +97,7 @@ _EXPORTS = {
         "load_backend",
         "register_backend",
     ),
+    "collectives": ("CollectiveOps", "SingleDeviceCollectives"),
     "embedding": ("EmbeddingOps",),
     "kvcache": (
         "FP8_E4M3_CODEC",
