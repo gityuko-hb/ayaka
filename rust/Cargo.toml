@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/ayaka-core",
+    "crates/ayaka-cluster",
     "crates/ayaka-native",
     "crates/ayaka-bench",
 ]
@@ -13,6 +14,7 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 blake2 = "0.10"
+indexmap = "2"
 numpy = "0.24"
 pyo3 = "0.24"
 rustc-hash = "2"
