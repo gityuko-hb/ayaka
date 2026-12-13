@@ -165,17 +165,28 @@ class Attention(nn.Module):
         if self.rotary is not None:
             self.rotary(context.positions, q, k)
 
-        buffers = context.buffers(self.layer_id)
-        meta = context.attention_for(self.layer_id)
-        self._kvcache.store(k, v, buffers, meta)
         attended = torch.empty_like(q)
-        self._attention.attend(
-            q,
-            buffers,
-            meta,
-            attended,
-            scale=self.scale,
-            window=self.window,
-            sinks=self.sinks,
-        )
+        if context.sealkv is not None and context.sealkv.has_layer(self.layer_id):
+            context.sealkv.store_raw(self.layer_id, k, v)
+            context.sealkv.attend(
+                self.layer_id,
+                q,
+                attended,
+                scale=self.scale,
+                window=self.window,
+                sinks=self.sinks,
+            )
+        else:
+            buffers = context.buffers(self.layer_id)
+            meta = context.attention_for(self.layer_id)
+            self._kvcache.store(k, v, buffers, meta)
+            self._attention.attend(
+                q,
+                buffers,
+                meta,
+                attended,
+                scale=self.scale,
+                window=self.window,
+                sinks=self.sinks,
+            )
         return self.o_proj(attended.reshape(rows, q_width))

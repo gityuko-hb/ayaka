@@ -12,8 +12,10 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from ayaka.speculative.confidence import DSparkGDNController
 from ayaka.speculative.ngram import LookupProposer
 from ayaka.speculative.policy import CostAwareController, FixedController
+from ayaka.speculative.suffix import SuffixAutomatonProposer
 from ayaka.speculative.token_recycling import TokenRecyclingProposer
 
 if TYPE_CHECKING:
@@ -62,6 +64,7 @@ def build_speculation(
     mtp_active: bool,
     source: ModelSourceConfig,
     has_recurrent_state: bool = False,
+    recurrent_verify_supported: bool = False,
 ) -> SpeculativeSetup:
     """The proposer and controller ``spec_cfg`` asks for, or none, with the reason logged.
 
@@ -82,6 +85,8 @@ def build_speculation(
                 candidates=spec_cfg.lookup_candidates,
                 accept_prediction=spec_cfg.accept_prediction,
             )
+        elif spec_cfg.method == "suffix":
+            proposer = SuffixAutomatonProposer(min_match=spec_cfg.lookup_min_match)
         elif spec_cfg.method == "token_recycling":
             proposer = TokenRecyclingProposer()
         elif spec_cfg.method == "mtp":
@@ -177,7 +182,7 @@ def build_speculation(
                 logger.warning("speculative dflash disabled: missing draft_model")
         if proposer is not None:
             reason = proposer.supports(engine_plan.model_config)
-            if reason is None and has_recurrent_state:
+            if reason is None and has_recurrent_state and not recurrent_verify_supported:
                 # A verify window advances a recurrent state through every draft row, and a
                 # rejected draft would leave it there: there is no rollback of the state.
                 reason = "the model has recurrent-state layers, which a draft window cannot undo"
@@ -188,19 +193,20 @@ def build_speculation(
             else:
                 if lookahead == 0:
                     lookahead = spec_cfg.max_draft_tokens
-                controller = (
-                    FixedController(
+                if spec_cfg.controller == "fixed":
+                    controller = FixedController(
                         min(spec_cfg.fixed_k, lookahead),
                         confidence_threshold=spec_cfg.draft_confidence_threshold,
                     )
-                    if spec_cfg.controller == "fixed"
-                    else CostAwareController(
+                elif spec_cfg.controller == "dspark_gdn":
+                    controller = DSparkGDNController()
+                else:
+                    controller = CostAwareController(
                         max_k=lookahead,
                         min_gain=spec_cfg.min_gain,
                         ema=spec_cfg.ema,
                         confidence_threshold=spec_cfg.draft_confidence_threshold,
                     )
-                )
     return SpeculativeSetup(
         proposer=proposer, controller=controller, lookahead=lookahead, draft_bytes=draft_bytes
     )

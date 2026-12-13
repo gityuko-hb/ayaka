@@ -95,12 +95,17 @@ if TYPE_CHECKING:
     from ayaka.core.types import RequestId, TokenId
     from ayaka.execution.graph import CapturedBucket
     from ayaka.execution.staged import ModelInputs
+    from ayaka.kvcache.sealkv_manager import SealKVSessionManager
     from ayaka.kvcache.state_slots import StateCheckpointStore
+    from ayaka.kvcache.state_verify import LinearVerifyScratch
     from ayaka.kvcache.storage.pool import RecurrentStatePool
     from ayaka.kvcache.table import BlockTable
     from ayaka.models.base import CausalLM
-    from ayaka.ops.kvcache import KVBuffers, LatentKVBuffers
-    from ayaka.ops.linear_attention import RecurrentStateBuffers
+    from ayaka.ops.kvcache import KVBuffers, LatentKVBuffers, SealKVStepView
+    from ayaka.ops.linear_attention import (
+        LinearVerifyStepView,
+        RecurrentStateBuffers,
+    )
     from ayaka.scheduler.step import StepInput
     from ayaka.speculative.policy import DraftController
     from ayaka.speculative.proposer import Proposer
@@ -160,6 +165,10 @@ class ModelRunner:
         eos_token_ids: Collection[TokenId] = (),
         state_pool: RecurrentStatePool | None = None,
         state_checkpoints: StateCheckpointStore | None = None,
+        sealkv_manager: SealKVSessionManager | None = None,
+        sealkv_layer_ids: Sequence[int] = (),
+        verify_scratch: LinearVerifyScratch | None = None,
+        release_vision_after_prefill: bool = False,
         speculative: SpeculativeConfig | None = None,
         proposer: Proposer | None = None,
         controller: DraftController | None = None,
@@ -185,6 +194,13 @@ class ModelRunner:
                     self._buffers[layer_id] = pool.buffers(layer_id)
         self._state_pool = state_pool
         self._state_checkpoints = state_checkpoints
+        self._sealkv_manager = sealkv_manager
+        self._sealkv_layer_id_to_idx: dict[int, int] = {
+            lid: idx for idx, lid in enumerate(sealkv_layer_ids)
+        }
+        self._verify_scratch = verify_scratch
+        self._slot_by_request: dict[RequestId, int] = {}
+        self._release_vision_after_prefill = release_vision_after_prefill
         self._state_buffers: dict[int, RecurrentStateBuffers] = {}
         if state_pool is not None:
             for layer_id in state_pool.group.layer_ids:
@@ -250,6 +266,47 @@ class ModelRunner:
     def constraints(self) -> ConstraintRuntime:
         """The running output constraints of the requests that have one."""
         return self._constraints
+
+    @property
+    def sealkv_manager(self) -> SealKVSessionManager | None:
+        """The VRAM SealKV lifecycle manager, when SealKV compression is active."""
+        return self._sealkv_manager
+
+    @property
+    def verify_scratch(self) -> LinearVerifyScratch | None:
+        """The GDN factor-buffer verify scratch and delayed-commit ledger, if active."""
+        return self._verify_scratch
+
+    def admit_sealkv(
+        self,
+        request_id: RequestId,
+        prompt: Sequence[TokenId],
+        *,
+        salt: str | None = None,
+    ) -> None:
+        """Register ``request_id`` with the SealKV session manager if active."""
+        if self._sealkv_manager is not None and not self._sealkv_manager.has_request(request_id):
+            self._sealkv_manager.admit(request_id, prompt, salt=salt)
+
+    def commit_sealkv(self, request_id: RequestId, tokens: Sequence[TokenId]) -> int:
+        """Append committed tokens, trim tail blocks, and seal eligible middle blocks."""
+        mgr = self._sealkv_manager
+        if mgr is None or not mgr.has_request(request_id):
+            return 0
+        if tokens:
+            mgr.append_tokens(request_id, tokens)
+        mgr.trim_tail(request_id)
+        return mgr.seal_eligible(request_id)
+
+    def release_sealkv(self, request_id: RequestId) -> None:
+        """Release all raw and sealed blocks held by ``request_id``."""
+        if self._sealkv_manager is not None:
+            self._sealkv_manager.release(request_id)
+
+    def flush_verify_commits(self) -> None:
+        """Eagerly flush any delayed GDN verify commits into live recurrent state buffers."""
+        if self._verify_scratch is not None and self._verify_scratch.has_any_pending:
+            self._verify_scratch.flush_all(self._model.ops.linear_attention, self._state_buffers)
 
     def draw_for_measurement(self, logits: torch.Tensor) -> None:
         """Sample ``logits`` at the sampler's costliest, for the start-up run's measured peak."""
@@ -317,6 +374,9 @@ class ModelRunner:
         self._state_buffers.clear()
         self._state_pool = None
         self._state_checkpoints = None
+        self._sealkv_manager = None
+        self._verify_scratch = None
+        self._slot_by_request.clear()
         self._vision_cache.clear()
         self._model.release_vision()
 
@@ -377,6 +437,9 @@ class ModelRunner:
     def release_speculative(self, request_id: RequestId) -> None:
         """Drop per-request speculative state when a request finishes or is aborted."""
         self._spec.release(request_id)
+        slot = self._slot_by_request.pop(request_id, None)
+        if slot is not None and self._verify_scratch is not None:
+            self._verify_scratch.discard_slot(slot)
 
     def release_all_speculative(self) -> None:
         """Release every active request's speculative state (e.g., on shutdown)."""
@@ -412,10 +475,15 @@ class ModelRunner:
             pending_disabled=self._spec.pending_disabled,
             vocab=self._vocab,
         )
+        can_use_graph = self._sealkv_manager is None and not (
+            self._verify_scratch is not None
+            and (step.mode is ForwardMode.VERIFY or self._verify_scratch.has_any_pending)
+        )
         try:
             with torch.inference_mode():
                 if (
-                    drafts is None
+                    can_use_graph
+                    and drafts is None
                     and not (step.images and self._model.uses_multimodal_decode_offsets())
                     and step.mode is ForwardMode.DECODE
                     and self._graph is not None
@@ -438,7 +506,8 @@ class ModelRunner:
                         )
                     return output
                 if (
-                    drafts is None
+                    can_use_graph
+                    and drafts is None
                     and step.mode is ForwardMode.VERIFY
                     and resolved_drafts is not None
                     and self._graph is not None
@@ -499,6 +568,24 @@ class ModelRunner:
             used_proposals=used_proposals,
             disabled=disabled,
         )
+        if (
+            step.mode is ForwardMode.VERIFY
+            and self._verify_scratch is not None
+            and step.state_slots
+        ):
+            row_offset = 0
+            for idx in range(step.num_requests):
+                rows_req = step.rows_per_request[idx]
+                slot = step.state_slots[idx]
+                if slot > 0 and rows_req > 0:
+                    acc_drafts = output.accepted[idx] if idx < len(output.accepted) else 0
+                    # Row 0 is the pending input token; rows 1..acc_drafts are accepted drafts.
+                    commit_len = min(rows_req, acc_drafts + 1)
+                    accepted_rows = tuple(range(row_offset, row_offset + commit_len))
+                    self._verify_scratch.queue_commit(
+                        slot, accepted_rows, req_index_in_verify=idx
+                    )
+                row_offset += rows_req
         self._notify_proposer(step, output, step_hidden, from_graph=False)
         observe_step(self._spec.controller, step, output, used_proposals, elapsed)
         return output
@@ -525,6 +612,8 @@ class ModelRunner:
             and step.num_rows == step.num_requests
             and not step.images
             and not step.state_slots
+            and self._sealkv_manager is None
+            and self._verify_scratch is None
             and all(self.can_run_ahead(request_id) for request_id in step.request_ids)
         )
 
@@ -614,6 +703,16 @@ class ModelRunner:
             The number of logit rows drawn, per logit row its logprobs, and final post-norm
             hidden states.
         """
+        if step.state_slots:
+            for rid, slot in zip(step.request_ids, step.state_slots, strict=True):
+                if slot > 0:
+                    self._slot_by_request[rid] = slot
+        if (
+            step.mode is ForwardMode.PREFILL
+            and self._verify_scratch is not None
+            and self._verify_scratch.has_any_pending
+        ):
+            self.flush_verify_commits()
         prepare_prefill_states(step, self._state_pool, self._state_checkpoints)
         capture = (
             StateCheckpointCapture(boundaries=step.state_checkpoint_targets, snapshots={})
@@ -627,6 +726,12 @@ class ModelRunner:
             else None
         )
         embeds, mrope_pos, rope_offsets, bidir_spans = self._prepare_multimodal(step, inputs)
+        if self._release_vision_after_prefill and step.mode is ForwardMode.PREFILL and step.images:
+            self._model.release_vision()
+        verify_view = (
+            self._verify_scratch.make_step_view() if self._verify_scratch is not None else None
+        )
+        sealkv_view = self._build_sealkv_view(step, inputs)
         hidden = self._model(
             inputs.token_ids,
             self._context(
@@ -636,8 +741,12 @@ class ModelRunner:
                 mrope_positions=mrope_pos,
                 rope_position_offsets=rope_offsets,
                 bidirectional_spans=bidir_spans,
+                sealkv=sealkv_view,
+                linear_verify=verify_view,
             ),
         )
+        if verify_view is not None:
+            verify_view.finish_flushes()
         save_prefill_checkpoints(step, capture, self._state_pool, self._state_checkpoints)
         count = int(inputs.logit_rows.shape[0])
         if count == 0:
@@ -771,6 +880,33 @@ class ModelRunner:
             batch_offset += rows
         return embeds, mrope_pos, rope_offsets, tuple(bidir_spans)
 
+    def _build_sealkv_view(
+        self, step: StepInput, inputs: ModelInputs
+    ) -> SealKVStepView | None:
+        mgr = self._sealkv_manager
+        if mgr is None or not self._sealkv_layer_id_to_idx:
+            return None
+        for idx, rid in enumerate(step.request_ids):
+            if not mgr.has_request(rid):
+                mgr.admit(rid, step.tokens[idx])
+        kv_lengths = [
+            start + rows
+            for start, rows in zip(step.start_positions, step.rows_per_request, strict=True)
+        ]
+        req_of_row_list: list[int] = []
+        for idx, rows in enumerate(step.rows_per_request):
+            req_of_row_list.extend([idx] * rows)
+        req_of_row = torch.tensor(req_of_row_list, dtype=torch.int32, device=self._device)
+        is_decode = step.mode is ForwardMode.DECODE and all(r == 1 for r in step.rows_per_request)
+        return mgr.make_step_view(
+            step.request_ids,
+            self._sealkv_layer_id_to_idx,
+            kv_lengths,
+            req_of_row,
+            inputs.attention.positions,
+            is_decode=is_decode,
+        )
+
     def _context(
         self,
         inputs: ModelInputs,
@@ -780,6 +916,8 @@ class ModelRunner:
         mrope_positions: torch.Tensor | None = None,
         rope_position_offsets: torch.Tensor | None = None,
         bidirectional_spans: tuple[tuple[int, int], ...] = (),
+        sealkv: SealKVStepView | None = None,
+        linear_verify: LinearVerifyStepView | None = None,
     ) -> ForwardContext:
         layer_attention = {
             layer_id: meta
@@ -799,6 +937,8 @@ class ModelRunner:
             rope_position_offsets=rope_position_offsets,
             bidirectional_spans=bidirectional_spans,
             feature_sink=self._spec.feature_sink,
+            sealkv=sealkv,
+            linear_verify=linear_verify,
         )
 
 
