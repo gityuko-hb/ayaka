@@ -93,6 +93,7 @@ class GatedMLP(nn.Module):
         dtype: torch.dtype,
         device: torch.device | str | None = None,
         quant: QuantMethod | None = None,
+        down_quant: QuantMethod | None = None,
     ) -> None:
         super().__init__()
         self.gate_up_proj = Linear(
@@ -121,7 +122,7 @@ class GatedMLP(nn.Module):
             ops=ops,
             dtype=dtype,
             device=device,
-            quant=quant,
+            quant=down_quant if down_quant is not None else quant,
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

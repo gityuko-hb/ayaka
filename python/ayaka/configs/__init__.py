@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     )
     from ayaka.configs.cache import CacheConfig
     from ayaka.configs.device import DeviceConfig
-    from ayaka.configs.engine import EngineConfig
+    from ayaka.configs.engine import REMOVED_FLAGS, EngineConfig, check_removed_flags
     from ayaka.configs.host_memory import SUPPORTED_HOST_CODECS, HostCodecName, HostMemoryConfig
     from ayaka.configs.model import ModelConfig, RopeScaling, RopeScalingKind
     from ayaka.configs.model_source import ModelSourceConfig, ModelTrustPolicy, RequestFormat
@@ -50,6 +50,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DEFAULT_PORT",
+    "REMOVED_FLAGS",
     "SPECULATIVE_CONTROLLERS",
     "SPECULATIVE_METHODS",
     "SUPPORTED_HOST_CODECS",
@@ -82,6 +83,7 @@ __all__ = [
     "TokenizerConfig",
     "TokenizerMode",
     "TruncationSide",
+    "check_removed_flags",
     "freeze_mapping",
     "tokenizer_config_from_source",
     "validate_buckets",
@@ -96,7 +98,7 @@ _EXPORTS = {
     ),
     "cache": ("CacheConfig",),
     "device": ("DeviceConfig",),
-    "engine": ("EngineConfig",),
+    "engine": ("REMOVED_FLAGS", "EngineConfig", "check_removed_flags"),
     "host_memory": ("SUPPORTED_HOST_CODECS", "HostCodecName", "HostMemoryConfig"),
     "model": ("ModelConfig", "RopeScaling", "RopeScalingKind"),
     "model_source": ("ModelSourceConfig", "ModelTrustPolicy", "RequestFormat"),

@@ -19,7 +19,7 @@ building, not an input. Checks that need it happen there.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal, cast
+from typing import Final, Literal, cast
 
 from ayaka.configs.base import ConfigMixin
 from ayaka.configs.cache import CacheConfig
@@ -32,7 +32,28 @@ from ayaka.configs.tokenizer import TokenizerConfig, tokenizer_config_from_sourc
 from ayaka.core.errors import ConfigError
 from ayaka.utils.validation import require_int
 
-__all__ = ["EngineConfig"]
+__all__ = ["REMOVED_FLAGS", "EngineConfig", "check_removed_flags"]
+
+#: CLI / config flags that were removed or renamed; fail-fast with migration guidance.
+REMOVED_FLAGS: Final[dict[str, str]] = {
+    "--disable-cuda-graph": "use --no-cuda-graph",
+    "--enable-host-kv": "use --host-kv (with optional --host-kv-max-mb <MB> / --host-kv-codec)",
+    "--speculative-draft-tokens": "use --spec-max-draft-tokens <K>",
+    "--kv-fp8": "use --kv-dtype fp8 (or sealkv_k4v4 / sealkv_k4v2 / sealkv_k2v2)",
+}
+
+
+def check_removed_flags(argv: tuple[str, ...] | list[str]) -> None:
+    """Fail fast when a caller passes a removed flag instead of ignoring or overriding it."""
+    for token in argv:
+        flag = token.split("=", 1)[0]
+        replacement = REMOVED_FLAGS.get(flag)
+        if replacement is not None:
+            raise ConfigError(
+                flag,
+                "REMOVED_FLAG",
+                f"flag {flag!r} was removed; {replacement}",
+            )
 
 
 @dataclass(frozen=True, slots=True)
