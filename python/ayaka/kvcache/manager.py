@@ -13,11 +13,16 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from ayaka.core.errors import EngineError
-from ayaka.kvcache._integrity import verify_cache_integrity
+from ayaka.kvcache._integrity import (
+    plan_group_allocation,
+    resolve_group_block_caps,
+    verify_cache_integrity,
+)
 from ayaka.kvcache.blocks import BlockPool
 from ayaka.kvcache.prefix.base import PrefixMatch
 from ayaka.kvcache.resize import offload_evicted, plan_pool_resize, reallocate_storage
 from ayaka.kvcache.state_slots import PADDING_STATE_SLOT, StateCheckpointStore, StateSlotPool
+from ayaka.kvcache.storage.spec import KVGroup, LatentKVGroup, SparseIndexGroup
 from ayaka.kvcache.table import BlockTable
 from ayaka.utils.math_utils import div_ceil
 from ayaka.utils.validation import require_int
@@ -29,7 +34,6 @@ if TYPE_CHECKING:
     from ayaka.kvcache.host_store import HostKVStore
     from ayaka.kvcache.prefix.base import PrefixCache
     from ayaka.kvcache.storage.pool import KVPool
-    from ayaka.kvcache.storage.spec import KVGroup, LatentKVGroup
 
 __all__ = ["KVCacheManager", "KVCacheStats"]
 
@@ -84,7 +88,7 @@ class KVCacheManager:
 
     def __init__(
         self,
-        groups: Sequence[KVGroup | LatentKVGroup],
+        groups: Sequence[KVGroup | LatentKVGroup | SparseIndexGroup],
         num_blocks: Sequence[int],
         *,
         max_requests: int,
@@ -104,8 +108,9 @@ class KVCacheManager:
         sizes = {group.spec.block_size for group in groups}
         if len(sizes) != 1:
             raise ValueError(f"every group must use the same block_size, got {sorted(sizes)}")
-        self._groups = tuple(groups)
+        self._groups: tuple[KVGroup | LatentKVGroup | SparseIndexGroup, ...] = tuple(groups)
         self._block_size = sizes.pop()
+        self._group_block_caps = resolve_group_block_caps(self._groups, self._block_size)
         if prefix is not None and prefix.block_size != self._block_size:
             raise ValueError(
                 f"the prefix cache hashes blocks of {prefix.block_size} tokens, "
@@ -187,9 +192,27 @@ class KVCacheManager:
     # -- reading ---------------------------------------------------------------------------
 
     @property
-    def groups(self) -> tuple[KVGroup | LatentKVGroup, ...]:
-        """The KV or latent KV groups, in the order every per-group value uses."""
+    def groups(self) -> tuple[KVGroup | LatentKVGroup | SparseIndexGroup, ...]:
+        """The KV, latent KV, or sparse index groups, in order."""
         return self._groups
+
+    def loop_share_source(self, group_idx: int) -> int | None:
+        """Source KV group index for a looped pass group, or ``None``."""
+        grp = self._groups[group_idx]
+        return (
+            grp.loop_binding.source_group_index
+            if isinstance(grp, KVGroup) and grp.loop_binding
+            else None
+        )
+
+    def coupled_group(self, group_idx: int) -> int | None:
+        """Coupled KV group index for a sparse index group, or ``None``."""
+        grp = self._groups[group_idx]
+        return grp.coupled_with if isinstance(grp, SparseIndexGroup) else None
+
+    def group_block_cap(self, group_idx: int) -> int | None:
+        """Per-request block cap for a local sliding-window loop group, or ``None``."""
+        return self._group_block_caps[group_idx]
 
     @property
     def block_size(self) -> int:
@@ -339,13 +362,7 @@ class KVCacheManager:
 
     def stats(self) -> KVCacheStats:
         """The current occupancy."""
-        slots_used = self._state_slots.used_count if self._state_slots is not None else 0
-        slots_free = self._state_slots.free_count if self._state_slots is not None else 0
-        ckpt_bytes = (
-            self._state_checkpoints.current_bytes if self._state_checkpoints is not None else 0
-        )
-        ckpt_hits = self._state_checkpoints.hits if self._state_checkpoints is not None else 0
-        ckpt_misses = self._state_checkpoints.misses if self._state_checkpoints is not None else 0
+        slots, ckpts = self._state_slots, self._state_checkpoints
         return KVCacheStats(
             num_requests=len(self._committed),
             usable_blocks=tuple(pool.num_blocks - 1 for pool in self._pools),
@@ -354,31 +371,23 @@ class KVCacheManager:
             cached_blocks=tuple(pool.cached_count for pool in self._pools),
             lookups=self._lookups,
             hit_tokens=self._hit_tokens,
-            state_slots_used=slots_used,
-            state_slots_free=slots_free,
-            state_checkpoint_bytes=ckpt_bytes,
-            state_checkpoint_hits=ckpt_hits,
-            state_checkpoint_misses=ckpt_misses,
+            state_slots_used=slots.used_count if slots is not None else 0,
+            state_slots_free=slots.free_count if slots is not None else 0,
+            state_checkpoint_bytes=ckpts.current_bytes if ckpts is not None else 0,
+            state_checkpoint_hits=ckpts.hits if ckpts is not None else 0,
+            state_checkpoint_misses=ckpts.misses if ckpts is not None else 0,
         )
 
-    def match_prefix(self, token_ids: Sequence[TokenId], salt: str | None) -> PrefixMatch | None:
-        """The longest prefix of ``token_ids`` whose blocks (and state checkpoint) are cached.
-
-        When the manager carries recurrent state slots, a KV prefix hit is
-        aligned back to the longest cached block whose digest also holds a
-        recurrent-state checkpoint in :attr:`state_checkpoints`, guaranteeing exact
-        recurrent state equivalence on warm prefix hits.
-        """
-        if self._prefix is None:
+    def _align_to_checkpoint(
+        self, match: PrefixMatch, limit: int, min_blocks: int = 0
+    ) -> PrefixMatch | None:
+        """Trim ``match`` back to the longest cached block that holds a state checkpoint."""
+        ckpts = self._state_checkpoints
+        if ckpts is None:
             return None
-        match = self._prefix.match(self._pools, token_ids, salt)
-        if self._state_slots is None:
-            return match
-        if self._state_checkpoints is None or match.num_blocks == 0:
-            return PrefixMatch.miss(match.root, match.digests, len(self._pools))
-        for idx in range(match.num_blocks - 1, -1, -1):
+        for idx in range(limit - 1, min_blocks - 1, -1):
             digest = match.digests[idx]
-            if self._state_checkpoints.contains(digest):
+            if ckpts.contains(digest):
                 count = idx + 1
                 return PrefixMatch(
                     num_tokens=count * self._block_size,
@@ -388,44 +397,56 @@ class KVCacheManager:
                     blocks=tuple(ids[:count] for ids in match.blocks),
                     checkpoint_digest=digest,
                 )
-        return PrefixMatch.miss(match.root, match.digests, len(self._pools))
+        return None
+
+    def match_prefix(self, token_ids: Sequence[TokenId], salt: str | None) -> PrefixMatch | None:
+        """The longest prefix of ``token_ids`` whose blocks (and state checkpoint) are cached."""
+        if self._prefix is None:
+            return None
+        match = self._prefix.match(self._pools, token_ids, salt)
+        if self._state_slots is None:
+            return match
+        if self._state_checkpoints is None or match.num_blocks == 0:
+            return PrefixMatch.miss(match.root, match.digests, len(self._pools))
+        aligned = self._align_to_checkpoint(match, match.num_blocks)
+        return (
+            aligned
+            if aligned is not None
+            else PrefixMatch.miss(match.root, match.digests, len(self._pools))
+        )
 
     def match_and_promote_prefix(
         self, token_ids: Sequence[TokenId], salt: str | None
     ) -> PrefixMatch | None:
-        """Match prefix blocks in VRAM and promote contiguous suffix blocks from host RAM.
-
-        Falls back identically to :meth:`match_prefix` when no host store is attached or when
-        host promotion cannot proceed (no free VRAM block or missing digest).
-        """
+        """Match prefix blocks in VRAM and promote contiguous suffix blocks from host RAM."""
         match = self.match_prefix(token_ids, salt)
         if match is None or self._host_store is None or self._storage_pools is None:
             return match
         if self._state_slots is not None and self._state_checkpoints is None:
             return match
         digests = match.digests
-        limit = (
-            len(digests) - 1 if len(digests) * self._block_size >= len(token_ids) else len(digests)
-        )
-        if self._state_slots is not None:
-            assert self._state_checkpoints is not None  # noqa: S101  # checked above
-            last_ckpt = -1
-            for k in range(limit - 1, match.num_blocks - 1, -1):
-                if self._state_checkpoints.contains(digests[k]):
-                    last_ckpt = k
-                    break
-            if last_ckpt < 0:
+        limit = len(digests) - int(len(digests) * self._block_size >= len(token_ids))
+        if self._state_slots is not None and self._state_checkpoints is not None:
+            ckpts = self._state_checkpoints
+            last = next(
+                (
+                    k
+                    for k in range(limit - 1, match.num_blocks - 1, -1)
+                    if ckpts.contains(digests[k])
+                ),
+                -1,
+            )
+            if last < 0:
                 return match
-            limit = last_ckpt + 1
+            limit = last + 1
         matched = [list(ids) for ids in match.blocks]
-        # Hold the VRAM-matched blocks: unreferenced, allocate() could hand one out to a promotion.
+        # Hold VRAM-matched blocks so allocate() cannot reuse one during promotion.
         to_release = [(p, b) for p, ids in zip(self._pools, matched, strict=True) for b in ids]
         for pool, block_id in to_release:
             pool.touch(block_id)
-        idx = match.num_blocks
-        while idx < limit:
+        for idx in range(match.num_blocks, limit):
             digest = digests[idx]
-            if not self._host_store.has(digest) or any(pool.free_count < 1 for pool in self._pools):
+            if not self._host_store.has(digest) or any(p.free_count < 1 for p in self._pools):
                 break
             new_ids = [pool.allocate() for pool in self._pools]
             if not self._host_store.promote(digest, new_ids, self._storage_pools):
@@ -440,7 +461,6 @@ class KVCacheManager:
                 matched[group].append(block_id)
                 to_release.append((pool, block_id))
             else:
-                idx += 1
                 continue
             break
         for pool, block_id in to_release:
@@ -448,31 +468,17 @@ class KVCacheManager:
         count = len(matched[0]) if matched else 0
         if count <= match.num_blocks:
             return match
-        if self._state_slots is not None:
-            assert self._state_checkpoints is not None  # noqa: S101  # checked above
-            aligned = 0
-            for k in range(count - 1, -1, -1):
-                if self._state_checkpoints.contains(digests[k]):
-                    aligned = k + 1
-                    break
-            if aligned <= match.num_blocks:
-                return match
-            matched = [ids[:aligned] for ids in matched]
-            return PrefixMatch(
-                num_tokens=aligned * self._block_size,
-                num_blocks=aligned,
-                root=match.root,
-                digests=match.digests,
-                blocks=tuple(tuple(ids) for ids in matched),
-                checkpoint_digest=digests[aligned - 1],
-            )
-        return PrefixMatch(
+        promoted = PrefixMatch(
             num_tokens=count * self._block_size,
             num_blocks=count,
             root=match.root,
             digests=match.digests,
             blocks=tuple(tuple(ids) for ids in matched),
         )
+        if self._state_slots is not None:
+            aligned = self._align_to_checkpoint(promoted, count, min_blocks=match.num_blocks)
+            return aligned if aligned is not None else match
+        return promoted
 
     def _prefix_block_ids(
         self, token_ids: Sequence[TokenId], salt: str | None = None
@@ -517,35 +523,32 @@ class KVCacheManager:
         self, request_id: RequestId, num_tokens: int, prefix: PrefixMatch | None = None
     ) -> bool:
         """Make room for ``num_tokens`` more tokens of a request, in every group/slot or none."""
+        require_int(num_tokens, "num_tokens")
         known = request_id in self._committed
         if prefix is not None and known:
             raise EngineError(f"request {request_id!r} already holds blocks; a prefix needs none")
         shared = prefix.num_blocks if prefix is not None else 0
-        need = self.blocks_needed(request_id, num_tokens)
-        if shared:
-            need = div_ceil(shared * self._block_size + num_tokens, self._block_size) - shared
-        if not known and self._table.free_rows == 0:
-            return False
-        if not known and self._state_slots is not None and self._state_slots.free_count == 0:
-            return False
-        have = self._table.num_blocks(request_id, 0) if known else shared
-        if have + need > self._table.max_blocks_per_request:
-            return False
-        if prefix is not None and shared:
-            for pool, ids in zip(self._pools, prefix.blocks, strict=True):
-                revived = sum(1 for block_id in ids if pool.is_free(block_id))
-                if pool.free_count - revived < need:
-                    return False
-        elif any(pool.free_count < need for pool in self._pools):
+        base_tokens = self._committed[request_id] if known else shared * self._block_size
+        need = plan_group_allocation(
+            request_id=request_id,
+            known=known,
+            base_tokens=base_tokens,
+            num_tokens=num_tokens,
+            block_size=self._block_size,
+            pools=self._pools,
+            table=self._table,
+            group_block_caps=self._group_block_caps,
+            prefix=prefix,
+            state_slots=self._state_slots,
+        )
+        if need is None:
             return False
         # Every check is done: from here on the call cannot fail.
         if not known:
             self._table.acquire(request_id)
-            if self._state_slots is not None:
-                assigned = self._state_slots.allocate(request_id)
-                if assigned is None:  # pragma: no cover - guarded above
-                    self._table.release(request_id)
-                    return False
+            if self._state_slots is not None and self._state_slots.allocate(request_id) is None:
+                self._table.release(request_id)
+                return False
             self._committed[request_id] = 0
             if prefix is not None and self._prefix is not None:
                 self._lookups += 1
@@ -554,14 +557,17 @@ class KVCacheManager:
                     parent=prefix.root, digests=list(prefix.digests), registered=shared
                 )
         if prefix is not None and shared:
-            for group, (pool, ids) in enumerate(zip(self._pools, prefix.blocks, strict=True)):
-                for block_id in ids:
-                    pool.touch(block_id)
-                self._table.append(request_id, group, ids)
+            for g, (pool, ids, c) in enumerate(
+                zip(self._pools, prefix.blocks, self._group_block_caps, strict=True)
+            ):
+                attach = ids[:c] if c is not None else ids
+                for bid in attach:
+                    pool.touch(bid)
+                self._table.append(request_id, g, attach)
             self._committed[request_id] = prefix.num_tokens
-        if need:
-            for group, pool in enumerate(self._pools):
-                self._table.append(request_id, group, [pool.allocate() for _ in range(need)])
+        for g, (pool, n) in enumerate(zip(self._pools, need, strict=True)):
+            if n:
+                self._table.append(request_id, g, [pool.allocate() for _ in range(n)])
         return True
 
     def commit(self, request_id: RequestId, num_tokens: int) -> None:
@@ -593,21 +599,7 @@ class KVCacheManager:
         return chain.registered, usable // self._block_size
 
     def cache_blocks(self, request_id: RequestId, token_ids: Sequence[TokenId]) -> int:
-        """Register the request's newly full blocks so later requests can attach them.
-
-        Args:
-            request_id: The request.
-            token_ids: The tokens of blocks ``registered .. full`` (see :meth:`cacheable_blocks`),
-                plus ``prefix_lookahead`` trailing tokens, from the first block not yet registered.
-
-        Returns:
-            Blocks registered by this call. A block whose digest another block already holds
-            stays private to the request: there is no deduplication.
-
-        Raises:
-            KeyError: If the request is unknown.
-            EngineError: If ``token_ids`` cover blocks that are not full yet.
-        """
+        """Register the request's newly full blocks so later requests can attach them."""
         chain = self._chains.get(request_id)
         if chain is None or self._prefix is None:
             return 0
@@ -632,12 +624,17 @@ class KVCacheManager:
                 )
             )
         rows = self.blocks(request_id)
+        full_groups = [
+            (pool, ids)
+            for pool, ids, cap in zip(self._pools, rows, self._group_block_caps, strict=True)
+            if cap is None
+        ]
         added = 0
         for index in range(start, start + count):
             digest = chain.digests[index]
-            if any(pool.lookup(digest) is not None for pool in self._pools):
+            if any(pool.lookup(digest) is not None for pool, _ in full_groups):
                 continue
-            for pool, ids in zip(self._pools, rows, strict=True):
+            for pool, ids in full_groups:
                 pool.register(ids[index], digest)
             added += 1
         chain.registered = start + count
@@ -656,12 +653,7 @@ class KVCacheManager:
         self._chains.pop(request_id, None)
 
     def resize(self, new_num_blocks_per_group: Sequence[int]) -> tuple[KVPool, ...]:
-        """Atomically grow or compact-shrink every KV group to ``new_num_blocks_per_group``.
-
-        Validates active + pinned capacity up front and allocates replacement storage pools before
-        mutating any bookkeeping. If storage reallocation fails with an out-of-memory error, the
-        previous pools and cache remain completely intact.
-        """
+        """Atomically grow or compact-shrink every KV group to ``new_num_blocks_per_group``."""
         if len(new_num_blocks_per_group) != len(self._pools):
             raise ValueError(
                 f"{len(self._pools)} groups need {len(self._pools)} target block counts, "
@@ -699,4 +691,5 @@ class KVCacheManager:
             chains={rid: (c.registered, c.digests) for rid, c in self._chains.items()},
             state_slots=self._state_slots,
             state_checkpoints=self._state_checkpoints,
+            group_block_caps=self._group_block_caps,
         )
