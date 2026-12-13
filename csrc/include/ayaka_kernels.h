@@ -467,6 +467,27 @@ AYAKA_API int32_t ayaka_gdn_commit_factors(
     void* stream
 );
 
+/* L3 NVMe Direct I/O (Windows 11 IoRing / Win10 Overlapped / Linux io_uring & O_DIRECT)
+ * and consumer OS Large-Page capability probe.
+ */
+AYAKA_API const char* ayaka_direct_io_backend_name(void);
+
+AYAKA_API int32_t ayaka_direct_read_aligned(
+    const char* path,
+    uint64_t offset,
+    void* dst,
+    uint64_t nbytes
+);
+
+AYAKA_API int32_t ayaka_direct_write_aligned(
+    const char* path,
+    uint64_t offset,
+    const void* src,
+    uint64_t nbytes
+);
+
+AYAKA_API int64_t ayaka_probe_large_pages(int32_t* has_privilege_out);
+
 #ifdef __cplusplus
 }
 #endif

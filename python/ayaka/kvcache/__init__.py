@@ -32,6 +32,14 @@ if TYPE_CHECKING:
         WhtInt4HostCodec,
         resolve_host_codec,
     )
+    from ayaka.kvcache.disk_store import (
+        DISK_KV_ALIGN_BYTES,
+        DiskEntryKind,
+        DiskKVStats,
+        DiskKVStore,
+        direct_io_backend_name,
+        probe_large_pages,
+    )
     from ayaka.kvcache.host_store import HostKVStats, HostKVStore, LayerPromoteHandle
     from ayaka.kvcache.inflight import InFlightPrefixTracker
     from ayaka.kvcache.manager import KVCacheManager, KVCacheStats
@@ -105,6 +113,7 @@ if TYPE_CHECKING:
     from ayaka.kvcache.table import BlockTable
 
 __all__ = [
+    "DISK_KV_ALIGN_BYTES",
     "PADDING_BLOCK_ID",
     "PADDING_STATE_SLOT",
     "SEALKV_BLOCK_SIZE",
@@ -122,6 +131,9 @@ __all__ = [
     "BlockLedgerBackend",
     "BlockPool",
     "BlockTable",
+    "DiskEntryKind",
+    "DiskKVStats",
+    "DiskKVStore",
     "Fp8HostCodec",
     "HashPrefixCache",
     "HostCodec",
@@ -179,10 +191,12 @@ __all__ = [
     "build_sphere_index",
     "create_kv_backend",
     "create_prefix_backend",
+    "direct_io_backend_name",
     "evaluate_pressure",
     "factor_bytes_per_token",
     "native_kvcache_available",
     "plan_pool_resize",
+    "probe_large_pages",
     "resolve_host_codec",
     "sealkv_block_stride_bytes",
     "sealkv_codec_bits",
@@ -217,6 +231,14 @@ _EXPORTS = {
         "RawHostCodec",
         "WhtInt4HostCodec",
         "resolve_host_codec",
+    ),
+    "disk_store": (
+        "DISK_KV_ALIGN_BYTES",
+        "DiskEntryKind",
+        "DiskKVStats",
+        "DiskKVStore",
+        "direct_io_backend_name",
+        "probe_large_pages",
     ),
     "host_store": ("HostKVStats", "HostKVStore", "LayerPromoteHandle"),
     "inflight": ("InFlightPrefixTracker",),
