@@ -18,6 +18,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING
 
 from ayaka.kvcache.codecs import HostCodec, RawHostCodec, resolve_host_codec
+from ayaka.kvcache.sealkv import SealKVSpec
 from ayaka.kvcache.storage.spec import (
     KVGroup,
     LatentKVGroup,
@@ -38,7 +39,7 @@ __all__ = [
     "TransportKind",
 ]
 
-type CacheGroup = KVGroup | LatentKVGroup | SparseIndexGroup | RecurrentStateGroup
+type CacheGroup = KVGroup | LatentKVGroup | SparseIndexGroup | RecurrentStateGroup | SealKVSpec
 
 
 class TransferPolicy(StrEnum):
@@ -147,6 +148,32 @@ class TransferPlanner:
                     )
                 )
                 total_bytes += nbytes
+                continue
+
+            if isinstance(group, SealKVSpec):
+                total_blocks = div_ceil(prompt_len, group.block_size)
+                cached_blocks = cached // group.block_size
+                indices = tuple(range(cached_blocks, total_blocks))
+                # Over RDMA/NVLink/TCP/gRPC, middle blocks are ALREADY sealed on VRAM:
+                # ship sealed bytes 1:1 with zero re-encoding; keep Sink + Recent Window raw.
+                sealed_start = group.sink_blocks
+                sealed_end = max(sealed_start, total_blocks - group.window_blocks)
+                raw_count = sum(1 for b in indices if b < sealed_start or b >= sealed_end)
+                sealed_count = len(indices) - raw_count
+                est = (
+                    raw_count * group.raw_bytes_per_block()
+                    + sealed_count * group.sealed_bytes_per_block()
+                )
+                plans.append(
+                    GroupTransferPlan(
+                        group_index=idx,
+                        policy=TransferPolicy.FULL_SUFFIX,
+                        block_indices=indices,
+                        codec_name=group.codec,
+                        estimated_bytes=est,
+                    )
+                )
+                total_bytes += est
                 continue
 
             block_size = group.spec.block_size

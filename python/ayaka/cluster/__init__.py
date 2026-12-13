@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from ayaka.utils.lazy_exports import build_lazy_exports
 
 if TYPE_CHECKING:
+    from ayaka.cluster.admission import DecodeAdmissionGate, HeadroomReservation
     from ayaka.cluster.l3_store import (
         InMemoryL3Store,
         L3OpKind,
@@ -59,10 +60,27 @@ if TYPE_CHECKING:
         TransferPolicy,
         TransportKind,
     )
+    from ayaka.cluster.transport import (
+        CudaIpcTransport,
+        KVTransport,
+        LayerKVChunk,
+        NcclP2PTransport,
+        ShmChunkDescriptor,
+        ShmCompressedTransport,
+        UcxRdmaTransport,
+    )
+    from ayaka.cluster.worker import (
+        LayerPipelinedDecodeWorker,
+        LayerPipelinedPrefillWorker,
+        PipelinedHandoffMessage,
+        run_prefill_worker_subprocess,
+    )
 
 __all__ = [
     "AsyncLeaseRenewer",
     "ClusterRole",
+    "CudaIpcTransport",
+    "DecodeAdmissionGate",
     "DecodeRoleCoordinator",
     "DecodeTransferState",
     "ExpiredLease",
@@ -72,34 +90,46 @@ __all__ = [
     "GrpcPDMutex",
     "GrpcPDMutexClient",
     "HardPeerLease",
+    "HeadroomReservation",
     "InMemoryL3Store",
     "InProcessPDMutex",
     "KVTransferPayload",
+    "KVTransport",
     "L3OpKind",
     "L3OpRecord",
     "L3PressureGate",
     "L3Quarantine",
     "L3Store",
+    "LayerKVChunk",
+    "LayerPipelinedDecodeWorker",
+    "LayerPipelinedPrefillWorker",
     "LeaseHandle",
     "LeaseReply",
     "LockEvent",
     "LockEventKind",
     "LockScope",
+    "NcclP2PTransport",
     "PDMutex",
     "PDMutexCoordinatorServer",
     "PDTransferRecord",
     "PeerDirectory",
     "PeerLeaseKind",
+    "PipelinedHandoffMessage",
     "PrefillRoleCoordinator",
     "PrefillTransferState",
+    "ShmChunkDescriptor",
+    "ShmCompressedTransport",
     "SoftHint",
     "TransferPlan",
     "TransferPlanner",
     "TransferPolicy",
     "TransportKind",
+    "UcxRdmaTransport",
+    "run_prefill_worker_subprocess",
 ]
 
 _EXPORTS = {
+    "admission": ("DecodeAdmissionGate", "HeadroomReservation"),
     "l3_store": (
         "InMemoryL3Store",
         "L3OpKind",
@@ -147,6 +177,21 @@ _EXPORTS = {
         "TransferPlanner",
         "TransferPolicy",
         "TransportKind",
+    ),
+    "transport": (
+        "CudaIpcTransport",
+        "KVTransport",
+        "LayerKVChunk",
+        "NcclP2PTransport",
+        "ShmChunkDescriptor",
+        "ShmCompressedTransport",
+        "UcxRdmaTransport",
+    ),
+    "worker": (
+        "LayerPipelinedDecodeWorker",
+        "LayerPipelinedPrefillWorker",
+        "PipelinedHandoffMessage",
+        "run_prefill_worker_subprocess",
     ),
 }
 
