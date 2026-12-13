@@ -31,6 +31,7 @@ if TYPE_CHECKING:
         KVBuffers,
         KVCacheOps,
         LatentKVBuffers,
+        SealKVStepView,
     )
     from ayaka.ops.linear import (
         FP8_GEMM_MIN_SM,
@@ -82,6 +83,7 @@ __all__ = [
     "RecurrentStateBuffers",
     "RopeOps",
     "SamplingOps",
+    "SealKVStepView",
     "W4A16KernelRoute",
     "W4Packing",
     "available_backends",
@@ -112,6 +114,7 @@ _EXPORTS = {
         "KVBuffers",
         "KVCacheOps",
         "LatentKVBuffers",
+        "SealKVStepView",
     ),
     "linear": (
         "FP8_GEMM_MIN_SM",

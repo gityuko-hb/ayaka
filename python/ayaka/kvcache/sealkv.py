@@ -1,0 +1,1151 @@
+"""Universal-SM VRAM-resident SealKV codec, fused decode attention, and RDMA slab staging.
+
+Implements low-bit (<=4-bit) KV-cache compression directly on VRAM with zero uncompressed KV
+materialized in SMEM or HBM during decode:
+
+- **Orthonormal RHT**: Warp-level Sylvester Walsh-Hadamard transform with deterministic
+  Rademacher signs (``seed = 0x5A17``), preserving inner products and output linearity.
+- **Deterministic Pairwise FP32 BMS**: Exact 4-stage binary reduction across ``block_size = 16``
+  completed tokens in rotated space, quantized to INT4 offset-binary + FP16 scale. Because the
+  mean record depends strictly on the 16 completed tokens of its block, sealed blocks are
+  100% compatible with block-level prefix caching (distinguishing Sink vs. Sealed blocks via
+  :func:`~ayaka.kvcache.prefix.hashing.sealkv_block_aux`).
+- **Gaussian-Optimal Lloyd-Max 4-bit / 2-bit**: Per-token population ``std`` normalization
+  (QK-norm independent) quantized onto optimal N(0, 1) Lloyd-Max centroids decoded via warp
+  register shuffles (0 bytes SMEM LUT, universal across SM 80/86/89/90).
+- **MFlashKV-style RDMA / NVMe-oF Slab Layout**: Self-contained, 16-byte-aligned per-head records
+  packed on GPU into page-aligned (default 4 KiB) contiguous slabs for zero-CPU GPUDirect RDMA.
+
+Importing this module does not import torch.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Final, NamedTuple, cast
+
+from ayaka.core.types import KVLayoutKind
+from ayaka.utils.dtypes import COMPUTE_DTYPES, DType
+from ayaka.utils.math_utils import div_ceil
+from ayaka.utils.torch_utils import require_torch, resolve_device
+from ayaka.utils.validation import require_int
+
+if TYPE_CHECKING:
+    from torch import Tensor
+
+__all__ = [
+    "SEALKV_BLOCK_SIZE",
+    "SEALKV_CODECS",
+    "SEALKV_DEFAULT_SEED",
+    "SEALKV_K2V2_CODEC",
+    "SEALKV_K4V2_CODEC",
+    "SEALKV_K4V4_CODEC",
+    "SEALKV_RDMA_PAGE_ALIGN",
+    "SEALKV_SUPPORTED_HEAD_DIMS",
+    "RdmaSlabDescriptor",
+    "SealKVBuffers",
+    "SealKVPool",
+    "SealKVSpec",
+    "sealkv_block_stride_bytes",
+    "sealkv_codec_bits",
+    "sealkv_decode_reference",
+    "sealkv_ragged_reference",
+    "sealkv_rdma_aligned_stride",
+    "sealkv_record_bytes",
+    "sealkv_seal_reference",
+    "sealkv_unseal_reference",
+]
+
+#: Fixed block size required for SealKV BMS pairwise reduction (16 tokens/block).
+SEALKV_BLOCK_SIZE: Final[int] = 16
+
+#: Head dimensions supported by the fused SealKV CUDA and reference kernels.
+SEALKV_SUPPORTED_HEAD_DIMS: Final[frozenset[int]] = frozenset({64, 128, 192, 256})
+
+#: 4-bit Key / 4-bit Value VRAM SealKV codec (~4.44 bit/val sealed, ~3.6x vs BF16).
+SEALKV_K4V4_CODEC: Final[str] = "sealkv_k4v4"
+
+#: 4-bit Key / 2-bit Value VRAM SealKV codec (~3.44 bit/val sealed, ~4.65x vs BF16).
+SEALKV_K4V2_CODEC: Final[str] = "sealkv_k4v2"
+
+#: 2-bit Key / 2-bit Value VRAM SealKV codec (~2.44 bit/val sealed, ~6.56x vs BF16).
+SEALKV_K2V2_CODEC: Final[str] = "sealkv_k2v2"
+
+#: All supported VRAM SealKV codec identifiers.
+SEALKV_CODECS: Final[tuple[str, ...]] = (
+    SEALKV_K4V4_CODEC,
+    SEALKV_K4V2_CODEC,
+    SEALKV_K2V2_CODEC,
+)
+
+#: Default deterministic Rademacher sign seed matching ``WhtInt4HostCodec``.
+SEALKV_DEFAULT_SEED: Final[int] = 0x5A17
+
+#: Default RDMA / NVMe-oF page alignment in bytes (4 KiB, MFlashKV-compatible).
+SEALKV_RDMA_PAGE_ALIGN: Final[int] = 4096
+
+_LM4_CENTROIDS: Final[tuple[float, ...]] = (
+    -2.732593,
+    -2.069017,
+    -1.618049,
+    -1.256235,
+    -0.942343,
+    -0.656757,
+    -0.388052,
+    -0.128397,
+    0.128397,
+    0.388052,
+    0.656757,
+    0.942343,
+    1.256235,
+    1.618049,
+    2.069017,
+    2.732593,
+)
+_LM4_THRESHOLDS: Final[tuple[float, ...]] = (
+    0.2582245,
+    0.5224045,
+    0.7995500,
+    1.0992890,
+    1.4371420,
+    1.8435330,
+    2.4008050,
+)
+_LM2_CENTROIDS: Final[tuple[float, ...]] = (-1.5104176, -0.4527800, 0.4527800, 1.5104176)
+_LM2_THRESHOLD: Final[float] = 0.9815988
+
+
+def sealkv_codec_bits(codec: str) -> tuple[int, int]:
+    """Return ``(k_bits, v_bits)`` for a SealKV codec identifier."""
+    if codec == SEALKV_K4V4_CODEC:
+        return (4, 4)
+    if codec == SEALKV_K4V2_CODEC:
+        return (4, 2)
+    if codec == SEALKV_K2V2_CODEC:
+        return (2, 2)
+    raise ValueError(f"unknown SealKV codec {codec!r}; expected one of {list(SEALKV_CODECS)}")
+
+
+def sealkv_record_bytes(head_dim: int, bits: int) -> int:
+    """Return 16-byte-aligned bytes for one sealed ``(block, kv_head)`` record."""
+    if head_dim not in SEALKV_SUPPORTED_HEAD_DIMS:
+        raise ValueError(f"head_dim={head_dim} not in {sorted(SEALKV_SUPPORTED_HEAD_DIMS)}")
+    if bits not in (2, 4):
+        raise ValueError(f"bits must be 2 or 4, got {bits}")
+    codes_bytes = SEALKV_BLOCK_SIZE * ((head_dim * bits) // 8)
+    scales_bytes = SEALKV_BLOCK_SIZE * 2
+    mean_codes_bytes = head_dim // 2
+    mean_scale_bytes = 2
+    raw_end = codes_bytes + scales_bytes + mean_codes_bytes + mean_scale_bytes
+    return (raw_end + 15) & ~15
+
+
+def sealkv_block_stride_bytes(num_kv_heads: int, head_dim: int, bits: int) -> int:
+    """Contiguous byte size of one physical sealed block across all KV heads of a layer."""
+    require_int(num_kv_heads, "num_kv_heads", minimum=1)
+    return num_kv_heads * sealkv_record_bytes(head_dim, bits)
+
+
+def sealkv_rdma_aligned_stride(
+    block_stride_bytes: int, align_bytes: int = SEALKV_RDMA_PAGE_ALIGN
+) -> int:
+    """Round ``block_stride_bytes`` up to a multiple of ``align_bytes`` for RDMA / NVMe-oF."""
+    require_int(block_stride_bytes, "block_stride_bytes", minimum=1)
+    require_int(align_bytes, "align_bytes", minimum=16)
+    return div_ceil(block_stride_bytes, align_bytes) * align_bytes
+
+
+@dataclass(frozen=True, slots=True)
+class SealKVSpec:
+    """Geometry and compression policy for a VRAM-resident SealKV pool.
+
+    Attributes:
+        num_layers: Number of transformer layers sharing this spec.
+        num_kv_heads: Number of KV heads per layer.
+        head_dim: Head dimension in ``{64, 128, 192, 256}``.
+        dtype: Compute dtype of raw Sink and Recent-Window blocks (BF16/FP16/FP32).
+        layout: Layout of the raw hot pool (``NHD`` or ``HND``).
+        codec: One of ``sealkv_k4v4``, ``sealkv_k4v2``, or ``sealkv_k2v2``.
+        sink_blocks: Leading full blocks kept raw (default 8 = 128 tokens).
+        window_blocks: Trailing blocks kept raw before sealing (default 16 = 256 tokens).
+        seed: Deterministic Rademacher sign seed for RHT.
+        rdma_align_bytes: Slab alignment for GPUDirect RDMA / NVMe-oF transfers.
+    """
+
+    num_layers: int
+    num_kv_heads: int
+    head_dim: int
+    dtype: DType
+    layout: KVLayoutKind = KVLayoutKind.NHD
+    codec: str = SEALKV_K4V2_CODEC
+    sink_blocks: int = 8
+    window_blocks: int = 16
+    seed: int = SEALKV_DEFAULT_SEED
+    rdma_align_bytes: int = SEALKV_RDMA_PAGE_ALIGN
+
+    def __post_init__(self) -> None:
+        require_int(self.num_layers, "num_layers", minimum=1)
+        require_int(self.num_kv_heads, "num_kv_heads", minimum=1)
+        if self.head_dim not in SEALKV_SUPPORTED_HEAD_DIMS:
+            raise ValueError(
+                f"head_dim={self.head_dim} not in {sorted(SEALKV_SUPPORTED_HEAD_DIMS)}"
+            )
+        if not isinstance(cast("object", self.dtype), DType) or self.dtype not in COMPUTE_DTYPES:
+            raise ValueError(f"dtype must be a compute DType, got {self.dtype!r}")
+        if self.layout not in (KVLayoutKind.NHD, KVLayoutKind.HND):
+            raise ValueError(f"layout must be NHD or HND, got {self.layout!r}")
+        sealkv_codec_bits(self.codec)
+        require_int(self.sink_blocks, "sink_blocks", minimum=0)
+        require_int(self.window_blocks, "window_blocks", minimum=1)
+        require_int(self.seed, "seed", minimum=0)
+        require_int(self.rdma_align_bytes, "rdma_align_bytes", minimum=16)
+
+    @property
+    def block_size(self) -> int:
+        return SEALKV_BLOCK_SIZE
+
+    @property
+    def k_bits(self) -> int:
+        return sealkv_codec_bits(self.codec)[0]
+
+    @property
+    def v_bits(self) -> int:
+        return sealkv_codec_bits(self.codec)[1]
+
+    @property
+    def k_record_bytes(self) -> int:
+        return sealkv_record_bytes(self.head_dim, self.k_bits)
+
+    @property
+    def v_record_bytes(self) -> int:
+        return sealkv_record_bytes(self.head_dim, self.v_bits)
+
+    def raw_bytes_per_block(self) -> int:
+        """Bytes of one raw Sink/Window block across all layers (K + V)."""
+        return self.dtype.nbytes(
+            2 * self.num_layers * SEALKV_BLOCK_SIZE * self.num_kv_heads * self.head_dim
+        )
+
+    def sealed_bytes_per_block(self) -> int:
+        """Bytes of one sealed Middle block across all layers (K + V)."""
+        per_layer = self.num_kv_heads * (self.k_record_bytes + self.v_record_bytes)
+        return self.num_layers * per_layer
+
+    def compression_ratio_sealed(self) -> float:
+        """Compression ratio of sealed middle blocks vs. raw storage dtype."""
+        return self.raw_bytes_per_block() / self.sealed_bytes_per_block()
+
+    def effective_bits_per_value(self, seq_len: int) -> float:
+        """Whole-cache average bits per KV scalar including raw Sink and Recent Window."""
+        require_int(seq_len, "seq_len", minimum=1)
+        total_blocks = div_ceil(seq_len, SEALKV_BLOCK_SIZE)
+        raw_blocks = min(total_blocks, self.sink_blocks + self.window_blocks)
+        sealed_blocks = max(0, total_blocks - raw_blocks)
+        total_bytes = (
+            raw_blocks * self.raw_bytes_per_block() + sealed_blocks * self.sealed_bytes_per_block()
+        )
+        total_values = (
+            2
+            * self.num_layers
+            * total_blocks
+            * SEALKV_BLOCK_SIZE
+            * self.num_kv_heads
+            * self.head_dim
+        )
+        return (total_bytes * 8.0) / total_values
+
+
+class SealKVBuffers(NamedTuple):
+    """Per-layer dual-tier VRAM buffers for fused SealKV attention and sealing."""
+
+    raw_k: Tensor
+    raw_v: Tensor
+    sealed_k: Tensor
+    sealed_v: Tensor
+    signs: Tensor
+    layout: KVLayoutKind
+    codec: str
+    k_bits: int
+    v_bits: int
+    sink_blocks: int
+    window_blocks: int
+
+
+@dataclass(frozen=True, slots=True)
+class RdmaSlabDescriptor:
+    """Self-contained GPUDirect RDMA / NVMe-oF slab metadata for zero-CPU block transfer.
+
+    Exposes raw device addresses, block IDs, and aligned strides suitable for UCX/NIXL one-sided
+    RDMA PUT/GET or MFlashKV-style direct block I/O without re-encoding on the network path.
+    """
+
+    layer_id: int
+    codec: str
+    k_bits: int
+    v_bits: int
+    block_ids: tuple[int, ...]
+    k_device_ptr: int
+    v_device_ptr: int
+    k_block_stride_bytes: int
+    v_block_stride_bytes: int
+    k_aligned_stride_bytes: int
+    v_aligned_stride_bytes: int
+    k_total_bytes: int
+    v_total_bytes: int
+    align_bytes: int
+    is_sealed: bool = True
+
+
+def _fwht_last_dim(x: Tensor) -> Tensor:
+    """Orthonormal Sylvester Walsh-Hadamard transform along the last dimension."""
+    dim = int(x.shape[-1])
+    block = dim & -dim
+    orig_shape = x.shape
+    y = x.reshape(*orig_shape[:-1], dim // block, block)
+    stride = 1
+    while stride < block:
+        y = y.reshape(*y.shape[:-1], block // (2 * stride), 2, stride)
+        left = y[..., 0, :]
+        right = y[..., 1, :]
+        y = left.new_empty(y.shape)
+        y[..., 0, :] = left + right
+        y[..., 1, :] = left - right
+        y = y.reshape(*orig_shape[:-1], dim // block, block)
+        stride *= 2
+    y = y * (1.0 / math.sqrt(block))
+    return y.reshape(orig_shape)
+
+
+def _rademacher_signs(head_dim: int, seed: int, device: Any) -> Tensor:
+    """Deterministic ``{+1, -1}`` Rademacher sign vector matching ``WhtInt4HostCodec``."""
+    torch = require_torch(capability="sealkv")
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(seed ^ (head_dim * 0x9E3779B1))
+    bits = torch.randint(0, 2, (head_dim,), generator=gen, dtype=torch.int8)
+    signs = bits.to(torch.float32) * 2.0 - 1.0
+    return signs.to(device=device)
+
+
+def _pairwise_mean_16_torch(x: Tensor) -> Tensor:
+    """Bit-exact 4-stage pairwise FP32 mean across dim=-3 (size 16)."""
+    s0 = x[..., 0::2, :, :] + x[..., 1::2, :, :]
+    p0 = s0[..., 0::2, :, :] + s0[..., 1::2, :, :]
+    q0 = p0[..., 0::2, :, :] + p0[..., 1::2, :, :]
+    return (q0[..., 0, :, :] + q0[..., 1, :, :]) * (1.0 / 16.0)
+
+
+def sealkv_seal_reference(
+    raw_blocks: Tensor,
+    signs: Tensor,
+    *,
+    bits: int,
+) -> Tensor:
+    """Pure-PyTorch bit-exact reference implementation of SealKV block sealing.
+
+    Args:
+        raw_blocks: ``[N, 16, num_kv_heads, head_dim]`` in BF16/FP16/FP32.
+        signs: ``[head_dim]`` float32 Rademacher signs in ``{-1.0, +1.0}``.
+        bits: ``4`` or ``2``.
+
+    Returns:
+        Packed ``uint8`` tensor of shape ``[N, num_kv_heads, sealkv_record_bytes(D, bits)]``.
+    """
+    torch = require_torch(capability="sealkv")
+
+    n, blk_size, num_kv_heads, head_dim = raw_blocks.shape
+    if blk_size != SEALKV_BLOCK_SIZE:
+        raise ValueError(f"SealKV requires block_size={SEALKV_BLOCK_SIZE}, got {blk_size}")
+    rec_bytes = sealkv_record_bytes(head_dim, bits)
+    device = raw_blocks.device
+
+    # 1. Orthonormal RHT
+    rot = _fwht_last_dim(raw_blocks.float() * signs.float())  # [N, 16, H, D]
+
+    # 2. Deterministic pairwise FP32 BMS across 16 tokens
+    mu = _pairwise_mean_16_torch(rot)  # [N, H, D]
+    amax = mu.abs().amax(dim=-1, keepdim=True)  # [N, H, 1]
+    m_raw = torch.where(amax > 0.0, (amax / 7.0).clamp(max=65504.0), torch.zeros_like(amax))
+    m_fp16 = m_raw.to(torch.float16)
+    m_hat = m_fp16.float()
+    inv_m = torch.where(m_hat > 0.0, 1.0 / m_hat.clamp(min=1e-7), torch.zeros_like(m_hat))
+    q_mu = torch.where(
+        m_hat > 0.0,
+        torch.round(mu * inv_m).clamp(-7.0, 7.0),
+        torch.zeros_like(mu),
+    )
+    u_mu = (q_mu.to(torch.int32) + 8).to(torch.uint8)  # [N, H, D]
+    mu_hat = m_hat * (u_mu.float() - 8.0)  # [N, H, D]
+
+    # 3. Subtract reconstructed mean & per-token population std normalization
+    e = rot - mu_hat.unsqueeze(1)  # [N, 16, H, D]
+    rho = torch.sqrt((e * e).mean(dim=-1, keepdim=True))  # [N, 16, H, 1]
+    a_raw = torch.where(rho > 0.0, rho.clamp(max=65504.0), torch.zeros_like(rho))
+    a_fp16 = a_raw.to(torch.float16)
+    a_hat = a_fp16.float()
+    inv_a = torch.where(a_hat > 0.0, 1.0 / a_hat.clamp(min=1e-7), torch.zeros_like(a_hat))
+    e_norm = e * inv_a  # [N, 16, H, D]
+
+    # Transpose to [N, H, 16, D] for per-head record packing
+    e_norm_h = e_norm.permute(0, 2, 1, 3).contiguous()
+    a_fp16_h = a_fp16.squeeze(-1).permute(0, 2, 1).contiguous()  # [N, H, 16]
+
+    out = torch.zeros((n, num_kv_heads, rec_bytes), dtype=torch.uint8, device=device)
+    codes_len = SEALKV_BLOCK_SIZE * ((head_dim * bits) // 8)
+    scales_off = codes_len
+    mean_codes_off = scales_off + SEALKV_BLOCK_SIZE * 2
+    mean_scale_off = mean_codes_off + (head_dim // 2)
+
+    if bits == 4:
+        ax = e_norm_h.abs()
+        mag = torch.zeros_like(ax, dtype=torch.int32)
+        for thresh in _LM4_THRESHOLDS:
+            mag = mag + (ax >= thresh).to(torch.int32)
+        u = torch.where(e_norm_h >= 0.0, 8 + mag, 7 - mag).to(torch.uint8)
+        packed = (u[..., 0::2] & 0x0F) | ((u[..., 1::2] & 0x0F) << 4)
+    else:
+        ax = e_norm_h.abs()
+        mag = (ax >= _LM2_THRESHOLD).to(torch.int32)
+        u = torch.where(e_norm_h >= 0.0, 2 + mag, 1 - mag).to(torch.uint8)
+        packed = (
+            (u[..., 0::4] & 0x03)
+            | ((u[..., 1::4] & 0x03) << 2)
+            | ((u[..., 2::4] & 0x03) << 4)
+            | ((u[..., 3::4] & 0x03) << 6)
+        )
+
+    out[..., :codes_len].copy_(packed.reshape(n, num_kv_heads, codes_len))
+    out[..., scales_off : scales_off + SEALKV_BLOCK_SIZE * 2].copy_(
+        a_fp16_h.view(torch.uint8).reshape(n, num_kv_heads, SEALKV_BLOCK_SIZE * 2)
+    )
+    packed_mean = (u_mu[..., 0::2] & 0x0F) | ((u_mu[..., 1::2] & 0x0F) << 4)
+    out[..., mean_codes_off : mean_codes_off + head_dim // 2].copy_(packed_mean)
+    out[..., mean_scale_off : mean_scale_off + 2].copy_(
+        m_fp16.view(torch.uint8).reshape(n, num_kv_heads, 2)
+    )
+    return out
+
+
+def sealkv_unseal_reference(
+    sealed_blocks: Tensor,
+    signs: Tensor,
+    *,
+    head_dim: int,
+    bits: int,
+    dtype: Any,
+) -> Tensor:
+    """Pure-PyTorch bit-exact reference implementation of SealKV block unsealing.
+
+    Returns ``[N, 16, num_kv_heads, head_dim]`` in ``dtype``.
+    """
+    torch = require_torch(capability="sealkv")
+
+    n, num_kv_heads, _rec_bytes = sealed_blocks.shape
+    device = sealed_blocks.device
+    row_bytes = (head_dim * bits) // 8
+    codes_len = SEALKV_BLOCK_SIZE * row_bytes
+    scales_off = codes_len
+    mean_codes_off = scales_off + SEALKV_BLOCK_SIZE * 2
+    mean_scale_off = mean_codes_off + (head_dim // 2)
+
+    raw_codes = sealed_blocks[..., :codes_len].reshape(
+        n, num_kv_heads, SEALKV_BLOCK_SIZE, row_bytes
+    )
+    a_hat = (
+        sealed_blocks[..., scales_off : scales_off + SEALKV_BLOCK_SIZE * 2]
+        .contiguous()
+        .view(torch.float16)
+        .reshape(n, num_kv_heads, SEALKV_BLOCK_SIZE, 1)
+        .float()
+    )
+    mean_codes = sealed_blocks[..., mean_codes_off : mean_codes_off + head_dim // 2]
+    m_hat = (
+        sealed_blocks[..., mean_scale_off : mean_scale_off + 2]
+        .contiguous()
+        .view(torch.float16)
+        .reshape(n, num_kv_heads, 1)
+        .float()
+    )
+
+    mu_lo = (mean_codes & 0x0F).to(torch.int32) - 8
+    mu_hi = ((mean_codes >> 4) & 0x0F).to(torch.int32) - 8
+    mu_hat = torch.stack((mu_lo, mu_hi), dim=-1).flatten(-2).float() * m_hat  # [N, H, D]
+
+    if bits == 4:
+        lut = torch.tensor(_LM4_CENTROIDS, dtype=torch.float32, device=device)
+        lo = (raw_codes & 0x0F).long()
+        hi = ((raw_codes >> 4) & 0x0F).long()
+        idx = torch.stack((lo, hi), dim=-1).flatten(-2)
+        z = lut[idx]
+    else:
+        lut = torch.tensor(_LM2_CENTROIDS, dtype=torch.float32, device=device)
+        c0 = (raw_codes & 0x03).long()
+        c1 = ((raw_codes >> 2) & 0x03).long()
+        c2 = ((raw_codes >> 4) & 0x03).long()
+        c3 = ((raw_codes >> 6) & 0x03).long()
+        idx = torch.stack((c0, c1, c2, c3), dim=-1).flatten(-2)
+        z = lut[idx]
+
+    rot = a_hat * z + mu_hat.unsqueeze(2)  # [N, H, 16, D]
+    restored = _fwht_last_dim(rot) * signs.float()
+    return restored.permute(0, 2, 1, 3).contiguous().to(dtype)
+
+
+def sealkv_decode_reference(
+    q: Tensor,
+    buffers: SealKVBuffers,
+    block_table: Tensor,
+    kv_lengths: Tensor,
+    *,
+    scale: float,
+    window: int | None = None,
+    sinks: Tensor | None = None,
+) -> Tensor:
+    """Pure-PyTorch exact decode attention reference over mixed Raw + Sealed VRAM blocks."""
+    torch = require_torch(capability="sealkv")
+    batch, num_heads, head_dim = q.shape
+    num_kv_heads = int(buffers.sealed_k.shape[1])
+    group_size = num_heads // num_kv_heads
+    out = torch.zeros_like(q)
+
+    for b in range(batch):
+        kv_len = int(kv_lengths[b].item())
+        if kv_len <= 0:
+            continue
+        win_start = max(0, kv_len - window) if (window is not None and window > 0) else 0
+        first_blk = win_start // SEALKV_BLOCK_SIZE
+        last_blk = (kv_len - 1) // SEALKV_BLOCK_SIZE
+
+        k_parts: list[Tensor] = []
+        v_parts: list[Tensor] = []
+        for blk_idx in range(first_blk, last_blk + 1):
+            entry = int(block_table[b, blk_idx].item())
+            tok_lo = max(0, win_start - blk_idx * SEALKV_BLOCK_SIZE)
+            tok_hi = min(SEALKV_BLOCK_SIZE, kv_len - blk_idx * SEALKV_BLOCK_SIZE)
+            if entry == 0 or tok_lo >= tok_hi:
+                continue
+            if entry > 0:
+                if buffers.layout is KVLayoutKind.NHD:
+                    kb = buffers.raw_k[entry, tok_lo:tok_hi].float()
+                    vb = buffers.raw_v[entry, tok_lo:tok_hi].float()
+                else:
+                    kb = buffers.raw_k[entry, :, tok_lo:tok_hi].permute(1, 0, 2).float()
+                    vb = buffers.raw_v[entry, :, tok_lo:tok_hi].permute(1, 0, 2).float()
+            else:
+                pid = -entry
+                kb = sealkv_unseal_reference(
+                    buffers.sealed_k[pid : pid + 1],
+                    buffers.signs,
+                    head_dim=head_dim,
+                    bits=buffers.k_bits,
+                    dtype=torch.float32,
+                )[0, tok_lo:tok_hi]
+                vb = sealkv_unseal_reference(
+                    buffers.sealed_v[pid : pid + 1],
+                    buffers.signs,
+                    head_dim=head_dim,
+                    bits=buffers.v_bits,
+                    dtype=torch.float32,
+                )[0, tok_lo:tok_hi]
+            k_parts.append(kb)
+            v_parts.append(vb)
+
+        if not k_parts:
+            continue
+        k_seq = torch.cat(k_parts, dim=0)  # [T, H_kv, D]
+        v_seq = torch.cat(v_parts, dim=0)
+        k_exp = k_seq.repeat_interleave(group_size, dim=1)  # [T, H, D]
+        v_exp = v_seq.repeat_interleave(group_size, dim=1)
+
+        q_b = q[b].float() * scale  # [H, D]
+        scores = torch.einsum("hd,thd->ht", q_b, k_exp)  # [H, T]
+        if sinks is not None:
+            sink_col = sinks.float().unsqueeze(-1)  # [H, 1]
+            all_scores = torch.cat((scores, sink_col), dim=-1)
+            probs = torch.softmax(all_scores, dim=-1)[..., :-1]
+        else:
+            probs = torch.softmax(scores, dim=-1)
+        out[b] = torch.einsum("ht,thd->hd", probs, v_exp).to(q.dtype)
+    return out
+
+
+def sealkv_ragged_reference(
+    q: Tensor,
+    buffers: SealKVBuffers,
+    block_table: Tensor,
+    kv_lengths: Tensor,
+    request_of_row: Tensor,
+    row_positions: Tensor,
+    *,
+    scale: float,
+    window: int | None = None,
+    sinks: Tensor | None = None,
+) -> Tensor:
+    """Pure-PyTorch exact ragged attention reference over mixed Raw + Sealed VRAM blocks."""
+    torch = require_torch(capability="sealkv")
+    total_rows, num_heads, head_dim = q.shape
+    num_kv_heads = int(buffers.sealed_k.shape[1])
+    group_size = num_heads // num_kv_heads
+    out = torch.zeros_like(q)
+
+    for row in range(total_rows):
+        req = int(request_of_row[row].item())
+        kv_len = int(kv_lengths[req].item())
+        q_pos = int(row_positions[row].item())
+        causal_end = min(kv_len, q_pos + 1)
+        if kv_len <= 0 or causal_end <= 0:
+            continue
+        win_start = max(0, causal_end - window) if (window is not None and window > 0) else 0
+        first_blk = win_start // SEALKV_BLOCK_SIZE
+        last_blk = (causal_end - 1) // SEALKV_BLOCK_SIZE
+
+        k_parts: list[Tensor] = []
+        v_parts: list[Tensor] = []
+        for blk_idx in range(first_blk, last_blk + 1):
+            entry = int(block_table[req, blk_idx].item())
+            tok_lo = max(0, win_start - blk_idx * SEALKV_BLOCK_SIZE)
+            tok_hi = min(SEALKV_BLOCK_SIZE, causal_end - blk_idx * SEALKV_BLOCK_SIZE)
+            if entry == 0 or tok_lo >= tok_hi:
+                continue
+            if entry > 0:
+                if buffers.layout is KVLayoutKind.NHD:
+                    kb = buffers.raw_k[entry, tok_lo:tok_hi].float()
+                    vb = buffers.raw_v[entry, tok_lo:tok_hi].float()
+                else:
+                    kb = buffers.raw_k[entry, :, tok_lo:tok_hi].permute(1, 0, 2).float()
+                    vb = buffers.raw_v[entry, :, tok_lo:tok_hi].permute(1, 0, 2).float()
+            else:
+                pid = -entry
+                kb = sealkv_unseal_reference(
+                    buffers.sealed_k[pid : pid + 1],
+                    buffers.signs,
+                    head_dim=head_dim,
+                    bits=buffers.k_bits,
+                    dtype=torch.float32,
+                )[0, tok_lo:tok_hi]
+                vb = sealkv_unseal_reference(
+                    buffers.sealed_v[pid : pid + 1],
+                    buffers.signs,
+                    head_dim=head_dim,
+                    bits=buffers.v_bits,
+                    dtype=torch.float32,
+                )[0, tok_lo:tok_hi]
+            k_parts.append(kb)
+            v_parts.append(vb)
+
+        if not k_parts:
+            continue
+        k_seq = torch.cat(k_parts, dim=0)
+        v_seq = torch.cat(v_parts, dim=0)
+        k_exp = k_seq.repeat_interleave(group_size, dim=1)
+        v_exp = v_seq.repeat_interleave(group_size, dim=1)
+        q_r = q[row].float() * scale
+        scores = torch.einsum("hd,thd->ht", q_r, k_exp)
+        if sinks is not None:
+            sink_col = sinks.float().unsqueeze(-1)
+            probs = torch.softmax(torch.cat((scores, sink_col), dim=-1), dim=-1)[..., :-1]
+        else:
+            probs = torch.softmax(scores, dim=-1)
+        out[row] = torch.einsum("ht,thd->hd", probs, v_exp).to(q.dtype)
+    return out
+
+
+class SealKVPool:
+    """Dual-tier VRAM pool holding hot Raw (Sink/Window) and cold Sealed (BMS+RHT) blocks.
+
+    Block 0 in both pools is the zero-filled padding block. Logical requests reference physical
+    blocks via a signed ``int32`` block table: ``entry > 0`` addresses ``raw_k/raw_v[entry]``,
+    ``entry < 0`` addresses ``sealed_k/sealed_v[-entry]``, and ``entry == 0`` is padding.
+    """
+
+    def __init__(
+        self,
+        spec: SealKVSpec,
+        num_raw_blocks: int,
+        num_sealed_blocks: int,
+        *,
+        device: Any = None,
+    ) -> None:
+        require_int(num_raw_blocks, "num_raw_blocks", minimum=2)
+        require_int(num_sealed_blocks, "num_sealed_blocks", minimum=2)
+        torch = require_torch(capability="sealkv")
+
+        resolved = resolve_device(device, capability="sealkv")
+        self._spec = spec
+        self._num_raw_blocks = num_raw_blocks
+        self._num_sealed_blocks = num_sealed_blocks
+
+        raw_dtype = spec.dtype.torch_dtype
+        if spec.layout is KVLayoutKind.NHD:
+            raw_shape = (
+                spec.num_layers,
+                num_raw_blocks,
+                SEALKV_BLOCK_SIZE,
+                spec.num_kv_heads,
+                spec.head_dim,
+            )
+        else:
+            raw_shape = (
+                spec.num_layers,
+                num_raw_blocks,
+                spec.num_kv_heads,
+                SEALKV_BLOCK_SIZE,
+                spec.head_dim,
+            )
+
+        self._raw_k: Tensor = torch.zeros(raw_shape, dtype=raw_dtype, device=resolved)
+        self._raw_v: Tensor = torch.zeros(raw_shape, dtype=raw_dtype, device=resolved)
+        self._sealed_k: Tensor = torch.zeros(
+            (spec.num_layers, num_sealed_blocks, spec.num_kv_heads, spec.k_record_bytes),
+            dtype=torch.uint8,
+            device=resolved,
+        )
+        self._sealed_v: Tensor = torch.zeros(
+            (spec.num_layers, num_sealed_blocks, spec.num_kv_heads, spec.v_record_bytes),
+            dtype=torch.uint8,
+            device=resolved,
+        )
+        self._signs: Tensor = _rademacher_signs(spec.head_dim, spec.seed, resolved).contiguous()
+
+    @property
+    def spec(self) -> SealKVSpec:
+        return self._spec
+
+    @property
+    def device(self) -> Any:
+        return self._raw_k.device
+
+    @property
+    def num_raw_blocks(self) -> int:
+        return self._num_raw_blocks
+
+    @property
+    def num_sealed_blocks(self) -> int:
+        return self._num_sealed_blocks
+
+    @property
+    def nbytes(self) -> int:
+        return int(
+            self._raw_k.nbytes + self._raw_v.nbytes + self._sealed_k.nbytes + self._sealed_v.nbytes
+        )
+
+    def buffers(self, layer_id: int) -> SealKVBuffers:
+        """Return per-layer raw + sealed VRAM buffer views."""
+        return SealKVBuffers(
+            raw_k=self._raw_k[layer_id],
+            raw_v=self._raw_v[layer_id],
+            sealed_k=self._sealed_k[layer_id],
+            sealed_v=self._sealed_v[layer_id],
+            signs=self._signs,
+            layout=self._spec.layout,
+            codec=self._spec.codec,
+            k_bits=self._spec.k_bits,
+            v_bits=self._spec.v_bits,
+            sink_blocks=self._spec.sink_blocks,
+            window_blocks=self._spec.window_blocks,
+        )
+
+    def store_raw(
+        self,
+        layer_id: int,
+        k: Tensor,
+        v: Tensor,
+        block_table: Tensor,
+        request_of_row: Tensor,
+        row_positions: Tensor,
+    ) -> None:
+        """Write query rows ``k, v`` into positive raw blocks of ``layer_id`` (skipping sealed)."""
+        buf = self.buffers(layer_id)
+        req_idx = request_of_row.long()
+        pos = row_positions.long()
+        blk_idx = pos // SEALKV_BLOCK_SIZE
+        tok_off = pos % SEALKV_BLOCK_SIZE
+        phys = block_table[req_idx, blk_idx].long()
+        mask = phys > 0
+        if not bool(mask.any().item()):
+            return
+        p = phys[mask]
+        o = tok_off[mask]
+        km = k[mask].to(buf.raw_k.dtype)
+        vm = v[mask].to(buf.raw_v.dtype)
+        if buf.layout is KVLayoutKind.NHD:
+            buf.raw_k[p, o] = km
+            buf.raw_v[p, o] = vm
+        else:
+            # HND: [num_blocks, num_kv_heads, block_size, head_dim]
+            buf.raw_k[p, :, o, :] = km
+            buf.raw_v[p, :, o, :] = vm
+
+    def seal_blocks(
+        self,
+        layer_id: int,
+        src_raw_block_ids: Tensor,
+        dst_sealed_block_ids: Tensor,
+    ) -> None:
+        """Seal completed raw blocks into compressed VRAM sealed blocks (CUDA or PyTorch)."""
+        buf = self.buffers(layer_id)
+        if buf.raw_k.device.type == "cuda":
+            from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+            if cuda_kernels.is_available():
+                src32 = src_raw_block_ids.to(device=buf.raw_k.device, dtype=src_raw_block_ids.dtype)
+                dst32 = dst_sealed_block_ids.to(
+                    device=buf.raw_k.device, dtype=dst_sealed_block_ids.dtype
+                )
+                torch = require_torch(capability="sealkv")
+                src32 = src32.to(torch.int32).contiguous()
+                dst32 = dst32.to(torch.int32).contiguous()
+                cuda_kernels.sealkv_seal_blocks(
+                    buf.raw_k,
+                    buf.signs,
+                    src32,
+                    dst32,
+                    buf.sealed_k,
+                    layout=buf.layout,
+                    bits=buf.k_bits,
+                )
+                cuda_kernels.sealkv_seal_blocks(
+                    buf.raw_v,
+                    buf.signs,
+                    src32,
+                    dst32,
+                    buf.sealed_v,
+                    layout=buf.layout,
+                    bits=buf.v_bits,
+                )
+                return
+
+        src_ids = src_raw_block_ids.long()
+        dst_ids = dst_sealed_block_ids.long()
+        raw_k_sel = buf.raw_k[src_ids]
+        raw_v_sel = buf.raw_v[src_ids]
+        if buf.layout is KVLayoutKind.HND:
+            raw_k_sel = raw_k_sel.permute(0, 2, 1, 3).contiguous()
+            raw_v_sel = raw_v_sel.permute(0, 2, 1, 3).contiguous()
+        buf.sealed_k[dst_ids] = sealkv_seal_reference(raw_k_sel, buf.signs, bits=buf.k_bits)
+        buf.sealed_v[dst_ids] = sealkv_seal_reference(raw_v_sel, buf.signs, bits=buf.v_bits)
+
+    def unseal_blocks(
+        self,
+        layer_id: int,
+        src_sealed_block_ids: Tensor,
+        dst_raw_block_ids: Tensor,
+    ) -> None:
+        """Reconstruct raw blocks from compressed VRAM sealed blocks (CUDA or PyTorch)."""
+        buf = self.buffers(layer_id)
+        if buf.raw_k.device.type == "cuda":
+            from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+            if cuda_kernels.is_available():
+                torch = require_torch(capability="sealkv")
+                src32 = src_sealed_block_ids.to(
+                    device=buf.raw_k.device, dtype=torch.int32
+                ).contiguous()
+                dst32 = dst_raw_block_ids.to(
+                    device=buf.raw_k.device, dtype=torch.int32
+                ).contiguous()
+                cuda_kernels.sealkv_unseal_blocks(
+                    buf.sealed_k,
+                    buf.signs,
+                    src32,
+                    dst32,
+                    buf.raw_k,
+                    layout=buf.layout,
+                    bits=buf.k_bits,
+                )
+                cuda_kernels.sealkv_unseal_blocks(
+                    buf.sealed_v,
+                    buf.signs,
+                    src32,
+                    dst32,
+                    buf.raw_v,
+                    layout=buf.layout,
+                    bits=buf.v_bits,
+                )
+                return
+
+        src_ids = src_sealed_block_ids.long()
+        dst_ids = dst_raw_block_ids.long()
+        rec_k = sealkv_unseal_reference(
+            buf.sealed_k[src_ids],
+            buf.signs,
+            head_dim=self._spec.head_dim,
+            bits=buf.k_bits,
+            dtype=buf.raw_k.dtype,
+        )
+        rec_v = sealkv_unseal_reference(
+            buf.sealed_v[src_ids],
+            buf.signs,
+            head_dim=self._spec.head_dim,
+            bits=buf.v_bits,
+            dtype=buf.raw_v.dtype,
+        )
+        if buf.layout is KVLayoutKind.HND:
+            rec_k = rec_k.permute(0, 2, 1, 3).contiguous()
+            rec_v = rec_v.permute(0, 2, 1, 3).contiguous()
+        buf.raw_k[dst_ids] = rec_k
+        buf.raw_v[dst_ids] = rec_v
+
+    def decode_attend(
+        self,
+        layer_id: int,
+        q: Tensor,
+        block_table: Tensor,
+        kv_lengths: Tensor,
+        out: Tensor,
+        *,
+        scale: float,
+        window: int | None = None,
+        sinks: Tensor | None = None,
+        num_splits: int = 1,
+        partial_o: Tensor | None = None,
+        partial_m: Tensor | None = None,
+        partial_l: Tensor | None = None,
+    ) -> None:
+        """Run fused decode attention reading compressed sealed blocks directly on VRAM."""
+        buf = self.buffers(layer_id)
+        if q.device.type == "cuda":
+            from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+            if cuda_kernels.is_available():
+                torch = require_torch(capability="sealkv")
+                q_c = q.contiguous()
+                bt = block_table.to(torch.int32).contiguous()
+                lens = kv_lengths.to(torch.int32).contiguous()
+                sinks_f32 = (
+                    sinks.float().contiguous()
+                    if sinks is not None and sinks.dtype != torch.float32
+                    else (sinks.contiguous() if sinks is not None else None)
+                )
+                po, pm, pl = partial_o, partial_m, partial_l
+                if num_splits > 1 and (po is None or pm is None or pl is None):
+                    batch, heads, dim = int(q_c.shape[0]), int(q_c.shape[1]), int(q_c.shape[2])
+                    po = torch.empty(
+                        (batch, heads, num_splits, dim), dtype=torch.float32, device=q_c.device
+                    )
+                    pm = torch.empty(
+                        (batch, heads, num_splits), dtype=torch.float32, device=q_c.device
+                    )
+                    pl = torch.empty(
+                        (batch, heads, num_splits), dtype=torch.float32, device=q_c.device
+                    )
+                cuda_kernels.sealkv_paged_decode_splitkv(
+                    q_c,
+                    buf.raw_k,
+                    buf.raw_v,
+                    buf.sealed_k,
+                    buf.sealed_v,
+                    buf.signs,
+                    bt,
+                    lens,
+                    out,
+                    raw_layout=buf.layout,
+                    k_bits=buf.k_bits,
+                    v_bits=buf.v_bits,
+                    scale=scale,
+                    window=window,
+                    sinks=sinks_f32,
+                    num_splits=num_splits,
+                    partial_o=po,
+                    partial_m=pm,
+                    partial_l=pl,
+                )
+                return
+
+        ref = sealkv_decode_reference(
+            q, buf, block_table, kv_lengths, scale=scale, window=window, sinks=sinks
+        )
+        out.copy_(ref)
+
+    def ragged_attend(
+        self,
+        layer_id: int,
+        q: Tensor,
+        block_table: Tensor,
+        kv_lengths: Tensor,
+        request_of_row: Tensor,
+        row_positions: Tensor,
+        out: Tensor,
+        *,
+        scale: float,
+        window: int | None = None,
+        sinks: Tensor | None = None,
+    ) -> None:
+        """Run fused ragged PREFILL/VERIFY/MIXED attention directly over mixed Raw + Sealed VRAM."""
+        buf = self.buffers(layer_id)
+        if q.device.type == "cuda":
+            from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+            if cuda_kernels.is_available():
+                torch = require_torch(capability="sealkv")
+                q_c = q.contiguous()
+                bt = block_table.to(torch.int32).contiguous()
+                lens = kv_lengths.to(torch.int32).contiguous()
+                req_row = request_of_row.to(torch.int32).contiguous()
+                pos = row_positions.to(torch.int32).contiguous()
+                sinks_f32 = (
+                    sinks.float().contiguous()
+                    if sinks is not None and sinks.dtype != torch.float32
+                    else (sinks.contiguous() if sinks is not None else None)
+                )
+                cuda_kernels.sealkv_paged_ragged_attention(
+                    q_c,
+                    buf.raw_k,
+                    buf.raw_v,
+                    buf.sealed_k,
+                    buf.sealed_v,
+                    buf.signs,
+                    bt,
+                    lens,
+                    req_row,
+                    pos,
+                    out,
+                    raw_layout=buf.layout,
+                    k_bits=buf.k_bits,
+                    v_bits=buf.v_bits,
+                    scale=scale,
+                    window=window,
+                    sinks=sinks_f32,
+                )
+                return
+
+        ref = sealkv_ragged_reference(
+            q,
+            buf,
+            block_table,
+            kv_lengths,
+            request_of_row,
+            row_positions,
+            scale=scale,
+            window=window,
+            sinks=sinks,
+        )
+        out.copy_(ref)
+
+    def pack_rdma_slab(
+        self,
+        layer_id: int,
+        sealed_block_ids: Tensor,
+        *,
+        align_bytes: int | None = None,
+    ) -> tuple[Tensor, Tensor, RdmaSlabDescriptor]:
+        """Gather non-contiguous sealed VRAM blocks into page-aligned RDMA/NVMe-oF slabs."""
+        torch = require_torch(capability="sealkv")
+        buf = self.buffers(layer_id)
+        align = self._spec.rdma_align_bytes if align_bytes is None else align_bytes
+        k_stride = sealkv_block_stride_bytes(
+            self._spec.num_kv_heads, self._spec.head_dim, self._spec.k_bits
+        )
+        v_stride = sealkv_block_stride_bytes(
+            self._spec.num_kv_heads, self._spec.head_dim, self._spec.v_bits
+        )
+        k_aligned = sealkv_rdma_aligned_stride(k_stride, align)
+        v_aligned = sealkv_rdma_aligned_stride(v_stride, align)
+
+        ids_cpu = sealed_block_ids.detach().cpu()
+        ids_tuple = tuple(int(ids_cpu[i].item()) for i in range(int(ids_cpu.numel())))
+        num_blks = len(ids_tuple)
+        k_slab = torch.zeros((num_blks, k_aligned), dtype=torch.uint8, device=buf.sealed_k.device)
+        v_slab = torch.zeros((num_blks, v_aligned), dtype=torch.uint8, device=buf.sealed_v.device)
+
+        if num_blks > 0:
+            if buf.sealed_k.device.type == "cuda":
+                from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+                if cuda_kernels.is_available():
+                    ids32 = sealed_block_ids.to(
+                        device=buf.sealed_k.device, dtype=torch.int32
+                    ).contiguous()
+                    cuda_kernels.sealkv_rdma_pack_blocks(
+                        buf.sealed_k,
+                        ids32,
+                        k_slab,
+                        block_stride_bytes=k_stride,
+                        aligned_stride_bytes=k_aligned,
+                    )
+                    cuda_kernels.sealkv_rdma_pack_blocks(
+                        buf.sealed_v,
+                        ids32,
+                        v_slab,
+                        block_stride_bytes=v_stride,
+                        aligned_stride_bytes=v_aligned,
+                    )
+                else:
+                    ids_long = sealed_block_ids.long()
+                    k_slab[:, :k_stride].copy_(buf.sealed_k[ids_long].reshape(num_blks, k_stride))
+                    v_slab[:, :v_stride].copy_(buf.sealed_v[ids_long].reshape(num_blks, v_stride))
+            else:
+                ids_long = sealed_block_ids.long()
+                k_slab[:, :k_stride].copy_(buf.sealed_k[ids_long].reshape(num_blks, k_stride))
+                v_slab[:, :v_stride].copy_(buf.sealed_v[ids_long].reshape(num_blks, v_stride))
+
+        desc = RdmaSlabDescriptor(
+            layer_id=layer_id,
+            codec=self._spec.codec,
+            k_bits=self._spec.k_bits,
+            v_bits=self._spec.v_bits,
+            block_ids=ids_tuple,
+            k_device_ptr=int(k_slab.data_ptr()),
+            v_device_ptr=int(v_slab.data_ptr()),
+            k_block_stride_bytes=k_stride,
+            v_block_stride_bytes=v_stride,
+            k_aligned_stride_bytes=k_aligned,
+            v_aligned_stride_bytes=v_aligned,
+            k_total_bytes=int(k_slab.nbytes),
+            v_total_bytes=int(v_slab.nbytes),
+            align_bytes=align,
+            is_sealed=True,
+        )
+        return k_slab, v_slab, desc
+
+    def unpack_rdma_slab(
+        self,
+        layer_id: int,
+        k_slab: Tensor,
+        v_slab: Tensor,
+        dst_sealed_block_ids: Tensor,
+        descriptor: RdmaSlabDescriptor,
+    ) -> None:
+        """Scatter page-aligned RDMA/NVMe-oF slabs directly into paged sealed VRAM blocks."""
+        buf = self.buffers(layer_id)
+        num_blks = int(dst_sealed_block_ids.numel())
+        if num_blks == 0:
+            return
+        if descriptor.codec != self._spec.codec:
+            raise ValueError(
+                f"RDMA slab codec {descriptor.codec!r} does not match "
+                f"pool codec {self._spec.codec!r}"
+            )
+        if buf.sealed_k.device.type == "cuda":
+            from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+            if cuda_kernels.is_available():
+                torch = require_torch(capability="sealkv")
+                ids32 = dst_sealed_block_ids.to(
+                    device=buf.sealed_k.device, dtype=torch.int32
+                ).contiguous()
+                cuda_kernels.sealkv_rdma_unpack_blocks(
+                    k_slab.contiguous(),
+                    ids32,
+                    buf.sealed_k,
+                    block_stride_bytes=descriptor.k_block_stride_bytes,
+                    aligned_stride_bytes=descriptor.k_aligned_stride_bytes,
+                )
+                cuda_kernels.sealkv_rdma_unpack_blocks(
+                    v_slab.contiguous(),
+                    ids32,
+                    buf.sealed_v,
+                    block_stride_bytes=descriptor.v_block_stride_bytes,
+                    aligned_stride_bytes=descriptor.v_aligned_stride_bytes,
+                )
+                return
+
+        ids_long = dst_sealed_block_ids.long()
+        k_stride = descriptor.k_block_stride_bytes
+        v_stride = descriptor.v_block_stride_bytes
+        buf.sealed_k[ids_long] = k_slab[:, :k_stride].reshape(
+            num_blks, self._spec.num_kv_heads, self._spec.k_record_bytes
+        )
+        buf.sealed_v[ids_long] = v_slab[:, :v_stride].reshape(
+            num_blks, self._spec.num_kv_heads, self._spec.v_record_bytes
+        )

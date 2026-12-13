@@ -235,6 +235,165 @@ AYAKA_API int32_t ayaka_build_decode_metadata_gpu(
     void* stream
 );
 
+/* CUDA-Graph-safe 1-shot symmetric IPC AllReduce (sum) across world_size in {2, 4, 8}. */
+AYAKA_API int32_t ayaka_symm_allreduce_1shot(
+    const void* const* peer_ptrs,
+    void* out,
+    int32_t world_size,
+    int64_t numel,
+    int32_t dtype,
+    void* stream
+);
+
+/* Return 16-byte-aligned byte size of one SealKV sealed (block, kv_head) record
+ * for block_size=16, head_dim in {64, 128, 192, 256}, bits in {2, 4}.
+ * Returns <= 0 on invalid arguments.
+ */
+AYAKA_API int32_t ayaka_sealkv_block_bytes(int32_t head_dim, int32_t bits);
+
+/* Fused SealKV VRAM block sealing (RHT + deterministic pairwise FP32 BMS +
+ * per-token std normalization + Lloyd-Max 4-bit/2-bit packing).
+ * raw_cache:       [num_raw_blocks, block_size=16, num_kv_heads, head_dim] (NHD)
+ *               or [num_raw_blocks, num_kv_heads, block_size=16, head_dim] (HND)
+ * signs:           [head_dim] float32 Rademacher sign vector in {-1.0f, +1.0f}
+ * src_block_ids:   [num_seal] int32 raw physical block IDs (> 0)
+ * dst_block_ids:   [num_seal] int32 sealed physical block IDs (> 0)
+ * sealed_cache:    [num_sealed_blocks, num_kv_heads, block_bytes] uint8
+ * bits:            4 (4-bit Lloyd-Max) or 2 (2-bit Lloyd-Max)
+ */
+AYAKA_API int32_t ayaka_sealkv_seal_blocks(
+    const void* raw_cache,
+    const float* signs,
+    const int32_t* src_block_ids,
+    const int32_t* dst_block_ids,
+    uint8_t* sealed_cache,
+    int32_t num_seal,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t layout,
+    int32_t dtype,
+    int32_t bits,
+    void* stream
+);
+
+/* Fused SealKV VRAM block unsealing (Lloyd-Max unpack + BMS mean add + inverse RHT).
+ * sealed_cache:    [num_sealed_blocks, num_kv_heads, block_bytes] uint8
+ * signs:           [head_dim] float32 Rademacher sign vector in {-1.0f, +1.0f}
+ * src_block_ids:   [num_unseal] int32 sealed physical block IDs (> 0)
+ * dst_block_ids:   [num_unseal] int32 raw physical block IDs (> 0)
+ * raw_cache:       [num_raw_blocks, ...] in dtype (NHD or HND)
+ */
+AYAKA_API int32_t ayaka_sealkv_unseal_blocks(
+    const uint8_t* sealed_cache,
+    const float* signs,
+    const int32_t* src_block_ids,
+    const int32_t* dst_block_ids,
+    void* raw_cache,
+    int32_t num_unseal,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t layout,
+    int32_t dtype,
+    int32_t bits,
+    void* stream
+);
+
+/* MFlashKV-style zero-CPU GPU gather from paged sealed_cache into a contiguous,
+ * page/cacheline-aligned RDMA/NVMe-oF slab buffer:
+ * sealed_cache:  [num_sealed_blocks, block_stride_bytes] uint8 (block_stride = num_kv_heads * block_bytes)
+ * block_ids:     [num_blocks] int32 sealed physical block IDs
+ * rdma_slab:     [num_blocks, aligned_stride_bytes] uint8 (zero-padded tail per block)
+ */
+AYAKA_API int32_t ayaka_sealkv_rdma_pack_blocks(
+    const uint8_t* sealed_cache,
+    const int32_t* block_ids,
+    uint8_t* rdma_slab,
+    int32_t num_blocks,
+    int32_t block_stride_bytes,
+    int32_t aligned_stride_bytes,
+    void* stream
+);
+
+/* Inverse GPU scatter from a contiguous aligned RDMA/NVMe-oF slab back into paged sealed_cache. */
+AYAKA_API int32_t ayaka_sealkv_rdma_unpack_blocks(
+    const uint8_t* rdma_slab,
+    const int32_t* block_ids,
+    uint8_t* sealed_cache,
+    int32_t num_blocks,
+    int32_t block_stride_bytes,
+    int32_t aligned_stride_bytes,
+    void* stream
+);
+
+/* Fused Split-KV FlashDecoding directly over mixed Raw (Sink/Window) + Sealed (BMS+RHT)
+ * paged KV cache on VRAM. Works on all SMs (SM 80/86/89/90) with zero SMEM LUT.
+ *
+ * block_table: [batch, max_blocks] int32 signed physical block IDs:
+ *   entry == 0 : padding
+ *   entry >  0 : raw_k / raw_v physical block ID (entry)
+ *   entry <  0 : sealed_k / sealed_v physical block ID (-entry)
+ * k_bits, v_bits: 4 or 2 (e.g. K4V4 = (4,4), K4V2 = (4,2), K2V2 = (2,2))
+ */
+AYAKA_API int32_t ayaka_sealkv_paged_decode_splitkv(
+    const void* q,
+    const void* raw_k,
+    const void* raw_v,
+    const uint8_t* sealed_k,
+    const uint8_t* sealed_v,
+    const float* signs,
+    const int32_t* block_table,
+    const int32_t* kv_lengths,
+    const float* sinks,
+    float* partial_o,
+    float* partial_m,
+    float* partial_l,
+    void* out,
+    int32_t batch,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t max_blocks,
+    int32_t num_splits,
+    int32_t raw_layout,
+    int32_t dtype,
+    int32_t k_bits,
+    int32_t v_bits,
+    float scale,
+    int32_t window_size,
+    void* stream
+);
+
+/* Fused ragged PagedAttention for PREFILL, VERIFY, and MIXED steps over mixed
+ * Raw (Sink/Window) + Sealed (BMS+RHT) VRAM blocks. Allows chunked prefill and
+ * speculative verification to attend directly over sealed prefix-cached blocks.
+ */
+AYAKA_API int32_t ayaka_sealkv_paged_ragged_attention(
+    const void* q,
+    const void* raw_k,
+    const void* raw_v,
+    const uint8_t* sealed_k,
+    const uint8_t* sealed_v,
+    const float* signs,
+    const int32_t* block_table,
+    const int32_t* kv_lengths,
+    const int32_t* request_of_row,
+    const int32_t* row_positions,
+    const float* sinks,
+    void* out,
+    int32_t total_rows,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t max_blocks,
+    int32_t raw_layout,
+    int32_t dtype,
+    int32_t k_bits,
+    int32_t v_bits,
+    float scale,
+    int32_t window_size,
+    void* stream
+);
+
 #ifdef __cplusplus
 }
 #endif

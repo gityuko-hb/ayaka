@@ -31,7 +31,7 @@ import numpy as np
 from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
 __all__ = [
     "CACHE_FORMAT_VERSION",
@@ -39,6 +39,7 @@ __all__ = [
     "ChainRoot",
     "chain_digests",
     "root_digest",
+    "sealkv_block_aux",
 ]
 
 #: Version of the cached KV format; part of every root.
@@ -60,6 +61,8 @@ class ChainRoot:
         codec: The KV codec, such as ``"raw"``.
         block_size: Tokens per block.
         lookahead: Tokens beyond the block a digest depends on; 0 for plain text.
+        sink_blocks: Number of leading Sink blocks kept uncompressed in SealKV (0 when unused).
+        sealkv_seed: Deterministic Rademacher sign seed for SealKV RHT (0 when unused).
     """
 
     model_id: str
@@ -67,10 +70,14 @@ class ChainRoot:
     codec: str
     block_size: int
     lookahead: int = 0
+    sink_blocks: int = 0
+    sealkv_seed: int = 0
 
     def __post_init__(self) -> None:
         require_int(self.block_size, "block_size", minimum=1)
         require_int(self.lookahead, "lookahead")
+        require_int(self.sink_blocks, "sink_blocks", minimum=0)
+        require_int(self.sealkv_seed, "sealkv_seed", minimum=0)
 
 
 def _field(data: bytes) -> bytes:
@@ -89,8 +96,35 @@ def root_digest(root: ChainRoot, salt: str | None) -> bytes:
     hasher.update(_U32.pack(root.block_size))
     hasher.update(_U32.pack(CACHE_FORMAT_VERSION))
     hasher.update(_U32.pack(root.lookahead))
+    if root.sink_blocks > 0 or root.sealkv_seed > 0:
+        hasher.update(_U32.pack(root.sink_blocks))
+        hasher.update(_U32.pack(root.sealkv_seed))
     hasher.update(_field((salt or "").encode()))
     return hasher.digest()
+
+
+def sealkv_block_aux(
+    num_blocks: int,
+    sink_blocks: int,
+    *,
+    sealed_codec: str,
+) -> dict[int, bytes]:
+    """Build per-block auxiliary tags distinguishing Sink (raw) vs. Sealed (BMS) blocks.
+
+    Because SealKV computes each completed 16-token block's BMS mean via a deterministic
+    pairwise FP32 reduction, every sealed middle block is a pure function of its prefix
+    block tokens. Tagging ``blk_idx < sink_blocks`` as ``tier:sink:raw`` and
+    ``blk_idx >= sink_blocks`` as ``tier:sealed:<sealed_codec>`` prevents any digest
+    collision between raw Sink blocks and compressed Sealed blocks while allowing 100%
+    cross-request reuse of both tiers in :class:`~ayaka.kvcache.prefix.HashPrefixCache`.
+    """
+    require_int(num_blocks, "num_blocks", minimum=0)
+    require_int(sink_blocks, "sink_blocks", minimum=0)
+    if not sealed_codec:
+        raise ValueError("sealed_codec must be a non-empty string")
+    sink_tag = _field(b"tier:sink:raw")
+    sealed_tag = _field(f"tier:sealed:{sealed_codec}".encode())
+    return {idx: (sink_tag if idx < sink_blocks else sealed_tag) for idx in range(num_blocks)}
 
 
 def chain_digests(
@@ -100,6 +134,7 @@ def chain_digests(
     *,
     aux: bytes = b"",
     lookahead: int = 0,
+    block_aux: Mapping[int, bytes] | None = None,
 ) -> list[bytes]:
     """Digests of the full blocks of ``token_ids``, chained from ``parent``.
 
@@ -109,6 +144,7 @@ def chain_digests(
         block_size: Tokens per block.
         aux: Extra bytes folded into every block (a media hash later); empty for text.
         lookahead: Extra trailing tokens after each block that its KV depends on.
+        block_aux: Optional per-block auxiliary bytes keyed by block index.
 
     Returns:
         One digest per complete hashable block, in order.
@@ -128,6 +164,10 @@ def chain_digests(
         hasher.update(view[index * stride : (index + 1) * stride + tail])
         if aux:
             hasher.update(aux)
+        if block_aux is not None:
+            per_block = block_aux.get(index)
+            if per_block:
+                hasher.update(per_block)
         previous = hasher.digest()
         digests.append(previous)
     return digests
