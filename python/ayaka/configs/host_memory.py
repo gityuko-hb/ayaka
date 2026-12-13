@@ -46,6 +46,12 @@ class HostMemoryConfig(ConfigMixin):
     allow_pageable: bool = False
     max_inflight_offloads: int = 8
     host_codec: HostCodecName = "raw"
+    disk_kv_dir: str | None = None
+    disk_kv_max_mb: int = 8192
+    paged_expert_slots: int = 0
+    expert_host_compute_max_rows: int = 1
+    mlp_vram_fraction: float = 1.0
+    mlp_stream_chunks: int = 2
 
     def __post_init__(self) -> None:
         if not isinstance(cast("object", self.enabled), bool):
@@ -73,3 +79,28 @@ class HostMemoryConfig(ConfigMixin):
                 "INVALID_VALUE",
                 f"host_codec must be one of {list(SUPPORTED_HOST_CODECS)}, got {self.host_codec!r}",
             )
+        if self.disk_kv_dir is not None:
+            if not isinstance(cast("object", self.disk_kv_dir), str):
+                raise TypeError("host_memory.disk_kv_dir must be a str or None")
+            if not self.disk_kv_dir.strip():
+                raise ConfigError(
+                    "host_memory.disk_kv_dir",
+                    "INVALID_VALUE",
+                    "disk_kv_dir must not be empty when set",
+                )
+        require_int(self.disk_kv_max_mb, "host_memory.disk_kv_max_mb", minimum=1)
+        require_int(self.paged_expert_slots, "host_memory.paged_expert_slots", minimum=0)
+        require_int(
+            self.expert_host_compute_max_rows,
+            "host_memory.expert_host_compute_max_rows",
+            minimum=0,
+        )
+        mlp_frac = require_number(self.mlp_vram_fraction, "host_memory.mlp_vram_fraction")
+        if not 0.0 <= mlp_frac <= 1.0:
+            raise ConfigError(
+                "host_memory.mlp_vram_fraction",
+                "INVALID_RANGE",
+                f"mlp_vram_fraction must be in [0.0, 1.0], got {mlp_frac}",
+            )
+        object.__setattr__(self, "mlp_vram_fraction", mlp_frac)
+        require_int(self.mlp_stream_chunks, "host_memory.mlp_stream_chunks", minimum=1)
