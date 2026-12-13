@@ -446,6 +446,7 @@ class GraphRunner:
         masks: Mapping[int, NDArray[np.uint32]] | None = None,
         *,
         staged_hook: Callable[[], None] | None = None,
+        on_staged: Callable[[], None] | None = None,
     ) -> StagedDecode:
         """Write ``step`` into the graph's inputs and queue its replay; wait for nothing.
 
@@ -458,6 +459,8 @@ class GraphRunner:
                 constraint, by index in the step. Any entry replays a graph that applies the
                 masks; every request without one allows every token.
             staged_hook: Called once the step's inputs are queued, before the replay.
+            on_staged: Optional callback invoked on the compute stream after staging inputs
+                and before graph replay (used for on-device token chaining and H2D events).
 
         Raises:
             EngineError: If no captured bucket can replay the step (check :meth:`bucket_for`).
@@ -475,6 +478,8 @@ class GraphRunner:
             self._model.ops.attention.update_graph_metadata(meta, staged.kv_lengths, rows)
         if staged_hook is not None:
             staged_hook()
+        if on_staged is not None:
+            on_staged()
         self._graphs[bucket, staged.all_greedy, masked].replay()
         self.replays += 1
         return staged
