@@ -19,7 +19,7 @@ from ayaka.scheduler.preemption import preempted_timeout_error, select_victim
 from ayaka.scheduler.request import Request, RequestEvent, RequestStatus
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Collection, Iterable
 
     from ayaka.core.errors import ErrorInfo
     from ayaka.core.outputs import TokenLogprob
@@ -69,6 +69,7 @@ class Roster:
         self.running_decode: dict[RequestId, Request] = {}
         self.preempted: OrderedDict[RequestId, Request] = OrderedDict()
         self.awaiting: dict[RequestId, Request] = {}
+        self.inflight_refs: dict[RequestId, int] = {}
         self._deadline_requests: dict[RequestId, Request] = {}
         self.events: list[RequestEvent] = []
         # Ends, preemptions and frees since the last stats were taken.
@@ -114,12 +115,31 @@ class Roster:
         events, self.events = self.events, []
         return tuple(events)
 
-    def release(self, request_ids: Collection[RequestId]) -> None:
-        """Free the KV of finished requests the runner now lists as releasable."""
-        if not self.awaiting:
-            return
+    def add_inflight(self, request_ids: Iterable[RequestId]) -> None:
+        """Increment in-flight step references for every request in a newly issued step."""
         for request_id in request_ids:
-            if self.awaiting.pop(request_id, None) is not None:
+            self.inflight_refs[request_id] = self.inflight_refs.get(request_id, 0) + 1
+
+    def drop_inflight(self, request_ids: Iterable[RequestId]) -> None:
+        """Decrement in-flight step references when a step finishes or is rolled back."""
+        for request_id in request_ids:
+            remaining = self.inflight_refs.get(request_id, 0) - 1
+            if remaining <= 0:
+                self.inflight_refs.pop(request_id, None)
+            else:
+                self.inflight_refs[request_id] = remaining
+
+    def has_inflight(self, request_id: RequestId) -> bool:
+        """Whether ``request_id`` is still referenced by at least one unretired in-flight step."""
+        return self.inflight_refs.get(request_id, 0) > 0
+
+    def release(self, request_ids: Collection[RequestId]) -> None:
+        """Free the KV of finished requests listed as releasable once no step uses them."""
+        for request_id in request_ids:
+            if (
+                not self.has_inflight(request_id)
+                and self.awaiting.pop(request_id, None) is not None
+            ):
                 self._kv.free(request_id)
                 self.settled += 1
 
@@ -161,7 +181,7 @@ class Roster:
         self.running_prefill.pop(request_id, None)
         self.running_decode.pop(request_id, None)
         if holds_kv:
-            if release:
+            if release and not self.has_inflight(request_id):
                 self._kv.free(request_id)
                 self.settled += 1
             else:

@@ -94,6 +94,7 @@ def build_step_input(
     kv: KVCacheManager,
     *,
     prefill_count: int | None = None,
+    prev_token_sources: tuple[tuple[int, int] | None, ...] = (),
 ) -> StepInput:
     """Freeze scheduled entries into a :class:`StepInput` with state and vision metadata."""
     resolved_prefill = (
@@ -139,13 +140,13 @@ def build_step_input(
         request_ids=tuple(r.request_id for r, _, _, _ in entries),
         batch_rows=tuple(r.row for r, _, _, _ in entries),
         rows_per_request=tuple(rows for _, rows, _, _ in entries),
-        start_positions=tuple(r.computed for r, _, _, _ in entries),
+        start_positions=tuple(r.computed + r.inflight_rows for r, _, _, _ in entries),
         tokens=tuple(known for _, _, known, _ in entries),
         need_logits=tuple(logits for _, _, _, logits in entries),
         sampling_params=tuple(r.params for r, _, _, _ in entries),
         table_updates=tuple(kv.table.take_dirty()),
         sequence_indices=tuple(r.sequence_index for r, _, _, _ in entries),
-        output_lengths=tuple(len(r.output) for r, _, _, _ in entries),
+        output_lengths=tuple(len(r.output) + r.inflight_rows for r, _, _, _ in entries),
         state_slots=state_slots,
         state_restore_digests=restore_digests,
         state_checkpoint_targets=ckpt_targets,
@@ -154,6 +155,7 @@ def build_step_input(
         prompt_lengths=tuple(r.prompt_length for r, _, _, _ in entries) if has_vision else (),
         prompt_targets=targets,
         prefill_count=resolved_prefill,
+        prev_token_sources=prev_token_sources,
     )
 
 
@@ -202,19 +204,26 @@ def grant_chunk(
     return 0
 
 
-def grant_rows(kv: KVCacheManager, request: Request, drafts: int, left: int) -> int:
+def grant_rows(
+    kv: KVCacheManager,
+    request: Request,
+    drafts: int,
+    left: int,
+    *,
+    inflight_rows: int = 0,
+) -> int:
     """Rows to reserve for a decode step: ``1 + k`` if they fit, else 1, else 0.
 
-    Args:
-        kv: The cache manager.
-        request: A request that finished its prefill.
-        drafts: The look-ahead ``k`` the runner asked for.
-        left: Tokens the request may still emit; ``k`` is capped so no row is wasted.
+    When ``inflight_rows > 0`` (overlap scheduling), allocates room for ``inflight_rows + 1``
+    tokens beyond ``kv.num_committed`` and caps to 1 decode row (no speculative draft rows).
     """
     k = require_int(drafts, "lookahead", minimum=0)
-    room = kv.max_tokens_per_request - request.computed
+    effective_pos = request.computed + inflight_rows
+    room = kv.max_tokens_per_request - effective_pos
     if room < 1:
         return 0
+    if inflight_rows > 0:
+        return 1 if kv.allocate(request.request_id, inflight_rows + 1) else 0
     k = min(k, room - 1, left - 1)
     if kv.allocate(request.request_id, 1 + k):
         return 1 + k
