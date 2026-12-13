@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from ayaka.configs.model_source import ModelSourceConfig, ModelTrustPolicy, RequestFormat
     from ayaka.configs.scheduler import (
         PreemptionPolicyName,
+        SchedulerBackendName,
         SchedulerConfig,
         SchedulingPolicyName,
     )
@@ -73,6 +74,7 @@ __all__ = [
     "RequestFormat",
     "RopeScaling",
     "RopeScalingKind",
+    "SchedulerBackendName",
     "SchedulerConfig",
     "SchedulingPolicyName",
     "ServerConfig",
@@ -102,7 +104,12 @@ _EXPORTS = {
     "host_memory": ("SUPPORTED_HOST_CODECS", "HostCodecName", "HostMemoryConfig"),
     "model": ("ModelConfig", "RopeScaling", "RopeScalingKind"),
     "model_source": ("ModelSourceConfig", "ModelTrustPolicy", "RequestFormat"),
-    "scheduler": ("PreemptionPolicyName", "SchedulerConfig", "SchedulingPolicyName"),
+    "scheduler": (
+        "PreemptionPolicyName",
+        "SchedulerBackendName",
+        "SchedulerConfig",
+        "SchedulingPolicyName",
+    ),
     "server": ("DEFAULT_PORT", "OverlongPolicy", "ServerConfig"),
     "speculative": (
         "SPECULATIVE_CONTROLLERS",

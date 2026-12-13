@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/ayaka-core",
+    "crates/ayaka-native",
+    "crates/ayaka-bench",
 ]
 
 [workspace.package]

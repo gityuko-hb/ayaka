@@ -11,6 +11,12 @@ from typing import TYPE_CHECKING
 from ayaka.utils.lazy_exports import build_lazy_exports
 
 if TYPE_CHECKING:
+    from ayaka.scheduler.backend import (
+        NativeSchedulerAdapter,
+        SchedulerBackendInfo,
+        native_scheduler_available,
+        resolve_scheduler_backend,
+    )
     from ayaka.scheduler.composer import (
         ComposedStep,
         MixedBudgetComposer,
@@ -43,6 +49,7 @@ __all__ = [
     "ExecutionPath",
     "HardwareProfile",
     "MixedBudgetComposer",
+    "NativeSchedulerAdapter",
     "OnlineRooflineSwitcher",
     "PreemptState",
     "PreemptionPolicy",
@@ -52,6 +59,7 @@ __all__ = [
     "RequestStatus",
     "RooflineDecision",
     "Scheduler",
+    "SchedulerBackendInfo",
     "SchedulingPolicy",
     "SpilledSegment",
     "StepComposer",
@@ -62,9 +70,17 @@ __all__ = [
     "SwapToHostPolicy",
     "by_slo_slack",
     "crossover_batch_size",
+    "native_scheduler_available",
+    "resolve_scheduler_backend",
 ]
 
 _EXPORTS = {
+    "backend": (
+        "NativeSchedulerAdapter",
+        "SchedulerBackendInfo",
+        "native_scheduler_available",
+        "resolve_scheduler_backend",
+    ),
     "composer": ("ComposedStep", "MixedBudgetComposer", "StepComposer", "StrictSplitComposer"),
     "preemption": (
         "DropRecomputePolicy",

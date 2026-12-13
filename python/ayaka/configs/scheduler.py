@@ -16,7 +16,12 @@ from ayaka.configs.base import ConfigMixin
 from ayaka.core.errors import ConfigError
 from ayaka.utils.validation import require_bool, require_int, require_number
 
-__all__ = ["PreemptionPolicyName", "SchedulerConfig", "SchedulingPolicyName"]
+__all__ = [
+    "PreemptionPolicyName",
+    "SchedulerBackendName",
+    "SchedulerConfig",
+    "SchedulingPolicyName",
+]
 
 SchedulingPolicyName = Literal[
     "fcfs",  # first come, first served
@@ -34,6 +39,8 @@ PreemptionPolicyName = Literal[
 
 _POLICIES: tuple[str, ...] = ("fcfs", "priority", "cache_aware", "slo_slack")
 _PREEMPTION_POLICIES: tuple[str, ...] = ("newest", "lowest_progress")
+SchedulerBackendName = Literal["python", "rust"]
+_SCHEDULER_BACKENDS: tuple[str, ...] = ("python", "rust")
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +91,7 @@ class SchedulerConfig(ConfigMixin):
     mixed_batches: bool = False
     async_scheduling: bool = False
     max_in_flight: int = 1
+    backend: SchedulerBackendName = "python"
 
     def __post_init__(self) -> None:
         if self.max_running is not None:
@@ -108,6 +116,12 @@ class SchedulerConfig(ConfigMixin):
                 "scheduler.preemption_policy",
                 "INVALID_CHOICE",
                 f"must be one of {_PREEMPTION_POLICIES}",
+            )
+        if cast("object", self.backend) not in _SCHEDULER_BACKENDS:
+            raise ConfigError(
+                "scheduler.backend",
+                "INVALID_CHOICE",
+                f"must be one of {_SCHEDULER_BACKENDS}",
             )
         high = require_number(self.pressure_high, "scheduler.pressure_high")
         critical = require_number(self.pressure_critical, "scheduler.pressure_critical")
