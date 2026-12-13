@@ -83,6 +83,7 @@ class SchedulerConfig(ConfigMixin):
     max_bypasses: int = 8
     mixed_batches: bool = False
     async_scheduling: bool = False
+    max_in_flight: int = 1
 
     def __post_init__(self) -> None:
         if self.max_running is not None:
@@ -99,6 +100,7 @@ class SchedulerConfig(ConfigMixin):
             "async_scheduling",
             require_bool(self.async_scheduling, "scheduler.async_scheduling"),
         )
+        require_int(self.max_in_flight, "scheduler.max_in_flight", minimum=1)
         if cast("object", self.policy) not in _POLICIES:
             raise ConfigError("scheduler.policy", "INVALID_CHOICE", f"must be one of {_POLICIES}")
         if cast("object", self.preemption_policy) not in _PREEMPTION_POLICIES:

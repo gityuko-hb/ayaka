@@ -115,6 +115,7 @@ class StepInput:
     prompt_lengths: tuple[int, ...] = ()
     prompt_targets: tuple[tuple[TokenId, ...], ...] = ()
     prefill_count: int = -1
+    prev_token_sources: tuple[tuple[int, int] | None, ...] = ()
 
     def __post_init__(self) -> None:
         lengths = {
@@ -142,6 +143,7 @@ class StepInput:
             ("image_spans", self.image_spans),
             ("prompt_lengths", self.prompt_lengths),
             ("prompt_targets", self.prompt_targets),
+            ("prev_token_sources", self.prev_token_sources),
         ):
             if values:
                 lengths[name] = len(values)
