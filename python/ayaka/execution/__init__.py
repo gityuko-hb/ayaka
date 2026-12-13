@@ -15,6 +15,7 @@ if TYPE_CHECKING:
         DoubleBufferedStaging,
         PackedMetadataSlab,
         PendingSampledTokens,
+        PendingStep,
         RingStaging,
         chain_sampled_tokens,
     )
@@ -37,6 +38,7 @@ __all__ = [
     "ModelRunner",
     "PackedMetadataSlab",
     "PendingSampledTokens",
+    "PendingStep",
     "PiecewiseBucketStats",
     "PiecewiseGraphRunner",
     "PiecewiseSegment",
@@ -51,6 +53,7 @@ _EXPORTS = {
         "DoubleBufferedStaging",
         "PackedMetadataSlab",
         "PendingSampledTokens",
+        "PendingStep",
         "RingStaging",
         "chain_sampled_tokens",
     ),
