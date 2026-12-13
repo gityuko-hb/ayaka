@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from ayaka.utils.lazy_exports import build_lazy_exports
 
 if TYPE_CHECKING:
+    from ayaka.kvcache.arena import ArenaStats, BandKind, MoveOp, UnifiedArena
     from ayaka.kvcache.blocks import Block, BlockPool
     from ayaka.kvcache.codecs import (
         WHT_INT4_SUPPORTED_HEAD_DIMS,
@@ -104,6 +105,8 @@ __all__ = [
     "SEALKV_RDMA_PAGE_ALIGN",
     "SEALKV_SUPPORTED_HEAD_DIMS",
     "WHT_INT4_SUPPORTED_HEAD_DIMS",
+    "ArenaStats",
+    "BandKind",
     "Block",
     "BlockPool",
     "BlockTable",
@@ -126,6 +129,7 @@ __all__ = [
     "LinearVerifyScratch",
     "LinearVerifyStepAdapter",
     "LoopShareBinding",
+    "MoveOp",
     "PendingGDNCommit",
     "PrefixCache",
     "PrefixMatch",
@@ -152,6 +156,7 @@ __all__ = [
     "SphereBlockSummary",
     "StateCheckpointStore",
     "StateSlotPool",
+    "UnifiedArena",
     "WhtInt4HostCodec",
     "apply_successor_cofetch",
     "build_sphere_index",
@@ -172,6 +177,7 @@ __all__ = [
 ]
 
 _EXPORTS = {
+    "arena": ("ArenaStats", "BandKind", "MoveOp", "UnifiedArena"),
     "blocks": ("Block", "BlockPool"),
     "codecs": (
         "WHT_INT4_SUPPORTED_HEAD_DIMS",
