@@ -152,10 +152,9 @@ class KVSpec:
         """Bytes one block occupies across every layer of the group, keys and values."""
         if self.codec in SEALKV_CODECS:
             k_bits, v_bits = sealkv_codec_bits(self.codec)
-            per_head = sealkv_block_stride_bytes(self.head_dim, k_bits) + sealkv_block_stride_bytes(
-                self.head_dim, v_bits
-            )
-            return self.num_layers * self.num_kv_heads * per_head
+            k_stride = sealkv_block_stride_bytes(self.num_kv_heads, self.head_dim, k_bits)
+            v_stride = sealkv_block_stride_bytes(self.num_kv_heads, self.head_dim, v_bits)
+            return self.num_layers * (k_stride + v_stride)
         return self.bytes_per_token() * self.block_size
 
     def fixed_bytes(self) -> int:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import torch
 from torch.nn import functional
@@ -14,9 +14,14 @@ from ayaka.ops.backends.torch._checks import (
     require_like,
 )
 
+if TYPE_CHECKING:
+    from ayaka.ops.linear_attention import GDNCommitMode
+
 __all__ = [
     "causal_conv1d",
+    "gated_delta_commit_factors",
     "gated_delta_rule",
+    "gated_delta_verify_factor",
     "kda_recurrence",
     "validate_conv1d_inputs",
     "validate_delta_inputs",
@@ -356,3 +361,166 @@ def kda_recurrence(
         out=out,
         per_channel_g=True,
     )
+
+
+def gated_delta_verify_factor(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    ssm_state: torch.Tensor,
+    state_slots: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    parent_idx: torch.Tensor | None,
+    stash_u: torch.Tensor,
+    stash_k: torch.Tensor,
+    stash_g_cum: torch.Tensor,
+    stash_g: torch.Tensor,
+    *,
+    scale: float | None,
+    use_qk_l2norm: bool,
+    out: torch.Tensor,
+) -> None:
+    """Varlen GDN speculative verify using fp32 factor buffer without mutating ``ssm_state``."""
+    op = "linear_attention.gated_delta_verify_factor"
+    rows, num_k_heads, num_v_heads, k_dim, _v_dim = validate_delta_inputs(
+        op, q, k, v, g, beta, ssm_state, state_slots, out, per_channel_g=False
+    )
+    if rows == 0:
+        return
+    eff_scale = (k_dim**-0.5) if scale is None else float(scale)
+
+    if q.is_cuda:
+        from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+        if cuda_kernels.is_available():
+            try:
+                cuda_kernels.gdn_verify_factor(
+                    q,
+                    k,
+                    v,
+                    g,
+                    beta,
+                    ssm_state,
+                    state_slots.to(torch.int32),
+                    cu_seqlens.to(torch.int32),
+                    parent_idx.to(torch.int32) if parent_idx is not None else None,
+                    stash_u,
+                    stash_k,
+                    stash_g_cum,
+                    stash_g,
+                    out,
+                    scale=eff_scale,
+                    use_qk_l2norm=use_qk_l2norm,
+                )
+                return
+            except BackendError:
+                pass
+
+    # Pure-PyTorch reference implementation (handles both chain and arbitrary tree parent_idx).
+    repeat = num_v_heads // num_k_heads
+    q_f = q.float()
+    k_f = k.float()
+    if use_qk_l2norm:
+        q_f = _l2_normalize(q_f)
+        k_f = _l2_normalize(k_f)
+    q_f = q_f * eff_scale
+    if repeat > 1:
+        q_f = q_f.repeat_interleave(repeat, dim=1)
+        k_f = k_f.repeat_interleave(repeat, dim=1)
+    v_f = v.float()
+    g_f = g.float()
+    b_f = beta.float()
+
+    offsets = _host_ints(cu_seqlens)
+    slots_list = _host_ints(state_slots)
+    parents_list = _host_ints(parent_idx) if parent_idx is not None else None
+
+    for req_idx, slot in enumerate(slots_list):
+        start, stop = offsets[req_idx], offsets[req_idx + 1]
+        seq_len = stop - start
+        if seq_len <= 0:
+            continue
+        if slot <= 0:
+            out[start:stop].zero_()
+            continue
+        s0 = ssm_state[slot].float()  # [HV, K, V] -- read-only!
+        node_states: list[torch.Tensor] = []
+        node_g_cum: list[torch.Tensor] = []
+        for i in range(seq_len):
+            row = start + i
+            p_local = parents_list[row] if parents_list is not None else (i - 1)
+            prev_s = s0 if p_local < 0 else node_states[p_local]
+            g_i = g_f[row]  # [HV]
+            g_cum_i = g_i if p_local < 0 else (node_g_cum[p_local] + g_i)
+            decay = torch.exp(g_i).view(num_v_heads, 1, 1)
+            decayed = prev_s * decay
+            k_i = k_f[row]  # [HV, K]
+            kv_mem = (decayed * k_i.unsqueeze(-1)).sum(dim=-2)  # [HV, V]
+            u_i = (v_f[row] - kv_mem) * b_f[row].unsqueeze(-1)  # [HV, V]
+            next_s = decayed + k_i.unsqueeze(-1) * u_i.unsqueeze(-2)
+            y_i = (next_s * q_f[row].unsqueeze(-1)).sum(dim=-2)  # [HV, V]
+
+            stash_u[row].copy_(u_i)
+            stash_k[row].copy_(k_i)
+            stash_g_cum[row].copy_(g_cum_i)
+            stash_g[row].copy_(g_i)
+            out[row].copy_(y_i.to(out.dtype))
+            node_states.append(next_s)
+            node_g_cum.append(g_cum_i)
+
+
+def gated_delta_commit_factors(
+    ssm_state: torch.Tensor,
+    state_slots: torch.Tensor,
+    accepted_counts: torch.Tensor,
+    accepted_rows: torch.Tensor,
+    stash_u: torch.Tensor,
+    stash_k: torch.Tensor,
+    stash_g_cum: torch.Tensor,
+    stash_g: torch.Tensor,
+    *,
+    mode: GDNCommitMode = "replay",
+) -> None:
+    """Commit accepted verify path from factor buffer into live ``ssm_state``."""
+    mode_code = 0 if mode == "replay" else 1
+    if ssm_state.is_cuda:
+        from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+        if cuda_kernels.is_available():
+            try:
+                cuda_kernels.gdn_commit_factors(
+                    ssm_state,
+                    state_slots.to(torch.int32),
+                    accepted_counts.to(torch.int32),
+                    accepted_rows.to(torch.int32),
+                    stash_u,
+                    stash_k,
+                    stash_g_cum,
+                    stash_g,
+                    mode=mode_code,
+                )
+                return
+            except BackendError:
+                pass
+
+    slots_list = _host_ints(state_slots)
+    counts_list = _host_ints(accepted_counts)
+    num_v_heads = int(ssm_state.shape[1])
+    for req_idx, (slot, m) in enumerate(zip(slots_list, counts_list, strict=True)):
+        if slot <= 0 or m <= 0:
+            continue
+        rows = _host_ints(accepted_rows[req_idx, :m])
+        state = ssm_state[slot].float()
+        if mode == "replay":
+            for row in rows:
+                dec = torch.exp(stash_g[row]).view(num_v_heads, 1, 1)
+                state = state * dec + stash_k[row].unsqueeze(-1) * stash_u[row].unsqueeze(-2)
+        else:
+            g_last = stash_g_cum[rows[-1]]
+            state = state * torch.exp(g_last).view(num_v_heads, 1, 1)
+            for row in rows:
+                w = torch.exp(g_last - stash_g_cum[row]).view(num_v_heads, 1, 1)
+                state = state + w * (stash_k[row].unsqueeze(-1) * stash_u[row].unsqueeze(-2))
+        ssm_state[slot].copy_(state.to(ssm_state.dtype))

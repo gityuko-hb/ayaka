@@ -16,9 +16,11 @@ if TYPE_CHECKING:
 
 __all__ = [
     "SLICE_BYTES",
+    "dequantize_lut3",
     "dequantize_rows",
     "dequantize_w4a16",
     "linear",
+    "lut3_linear",
     "scaled_linear",
     "slice_rows",
     "w4a16_linear",
@@ -490,4 +492,92 @@ def w4a16_linear(
         zp_offset=zp_offset,
         dtype=x.dtype,
     )
+    out.copy_(functional.linear(x, dense, bias))
+
+
+def dequantize_lut3(
+    qweight: torch.Tensor,
+    scales: torch.Tensor,
+    lut: torch.Tensor,
+    *,
+    group_size: int = 128,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Dequantize 3-bit LUT-3 packed weights ``[N, (K // 32) * 3]`` into ``[N, K]``."""
+    if qweight.ndim != 2 or qweight.shape[1] % 3 != 0:
+        raise BackendError(
+            f"linear.lut3_linear: qweight must be [N, 3*blocks], got {list(qweight.shape)}"
+        )
+    out_features = int(qweight.shape[0])
+    num_blocks = int(qweight.shape[1]) // 3
+    in_features = num_blocks * 32
+    if group_size <= 0 or group_size % 32 != 0 or in_features % group_size != 0:
+        raise BackendError(
+            f"linear.lut3_linear: invalid group_size {group_size} for K={in_features}"
+        )
+    words = qweight.to(torch.int64).reshape(out_features, num_blocks, 3) & 0xFFFFFFFF
+    w0, w1, w2 = words[:, :, 0], words[:, :, 1], words[:, :, 2]
+    idx = torch.empty((out_features, num_blocks, 32), dtype=torch.int64, device=qweight.device)
+    for i in range(32):
+        bit_pos = 3 * i
+        word_idx = bit_pos >> 5
+        shift = bit_pos & 31
+        if word_idx == 0:
+            val = (w0 >> shift) & 0x7
+            if shift > 29:
+                val |= (w1 << (32 - shift)) & 0x7
+        elif word_idx == 1:
+            val = (w1 >> shift) & 0x7
+            if shift > 29:
+                val |= (w2 << (32 - shift)) & 0x7
+        else:
+            val = (w2 >> shift) & 0x7
+        idx[:, :, i] = val
+    lut_f = lut.float().to(qweight.device)
+    vals = lut_f[idx.reshape(out_features, in_features)]
+    num_groups = in_features // group_size
+    dense = vals.reshape(out_features, num_groups, group_size) * scales.float().unsqueeze(-1)
+    return dense.reshape(out_features, in_features).to(dtype)
+
+
+def lut3_linear(
+    x: torch.Tensor,
+    qweight: torch.Tensor,
+    scales: torch.Tensor,
+    lut: torch.Tensor,
+    bias: torch.Tensor | None,
+    out: torch.Tensor,
+    *,
+    group_size: int = 128,
+) -> None:
+    """Compute ``x @ dequant_lut3(qweight, scales, lut).T + bias`` into ``out``."""
+    op = "linear.lut3_linear"
+    require_compute_dtype(op, "x", x)
+    if qweight.ndim != 2 or qweight.shape[1] % 3 != 0:
+        raise BackendError(f"{op}: qweight must be [N, 3*blocks], got {list(qweight.shape)}")
+    out_features = int(qweight.shape[0])
+    in_features = (int(qweight.shape[1]) // 3) * 32
+    if x.shape[-1] != in_features:
+        raise BackendError(f"{op}: x last dim {x.shape[-1]} != in_features {in_features}")
+    if qweight.device != x.device or scales.device != x.device:
+        raise BackendError(f"{op}: qweight and scales must live on {x.device}")
+    if bias is not None:
+        require_like(op, "bias", bias, (out_features,), x.dtype)
+    require_like(op, "out", out, (*x.shape[:-1], out_features), x.dtype)
+    if not out.is_contiguous():
+        raise BackendError(f"{op}: out must be contiguous", context={"op": op, "argument": "out"})
+
+    if x.is_cuda:
+        from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+        if cuda_kernels.is_available():
+            try:
+                cuda_kernels.lut3_linear(
+                    x, qweight, scales, lut, bias, out, group_size=group_size
+                )
+                return
+            except BackendError:
+                pass
+
+    dense = dequantize_lut3(qweight, scales, lut, group_size=group_size, dtype=x.dtype)
     out.copy_(functional.linear(x, dense, bias))
