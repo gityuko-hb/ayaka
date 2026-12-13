@@ -10,13 +10,13 @@ from typing import TYPE_CHECKING
 from ayaka.utils.lazy_exports import build_lazy_exports
 
 if TYPE_CHECKING:
-    from ayaka.layers.ffn.dense import MLP, GatedMLP
+    from ayaka.layers.ffn.dense import MLP, GatedMLP, SplitGatedMLP
     from ayaka.layers.ffn.moe import MoEBlock, StackedExperts
 
-__all__ = ["MLP", "GatedMLP", "MoEBlock", "StackedExperts"]
+__all__ = ["MLP", "GatedMLP", "MoEBlock", "SplitGatedMLP", "StackedExperts"]
 
 _EXPORTS = {
-    "dense": ("MLP", "GatedMLP"),
+    "dense": ("MLP", "GatedMLP", "SplitGatedMLP"),
     "moe": ("MoEBlock", "StackedExperts"),
 }
 
