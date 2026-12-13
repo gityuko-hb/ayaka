@@ -56,6 +56,7 @@ from ayaka.core.errors import (
 from ayaka.core.types import FinishReason, ForwardMode
 from ayaka.kvcache.inflight import InFlightPrefixTracker
 from ayaka.kvcache.pressure import PressureLevel, PressureThresholds, evaluate_pressure
+from ayaka.scheduler.composer import StrictSplitComposer
 from ayaka.scheduler.planning import (
     build_step_input,
     check_context,
@@ -74,7 +75,7 @@ from ayaka.scheduler.step import placeholder_token
 from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Mapping
+    from collections.abc import Callable, Collection, Mapping, Sequence
 
     from ayaka.configs.scheduler import SchedulerConfig
     from ayaka.core.errors import ErrorInfo
@@ -82,6 +83,7 @@ if TYPE_CHECKING:
     from ayaka.core.request import TokenizedRequest
     from ayaka.core.types import RequestId, TokenId
     from ayaka.kvcache.manager import KVCacheManager
+    from ayaka.scheduler.composer import StepComposer
     from ayaka.scheduler.step import StepInput, StepOutput
 
 __all__ = ["CACHE_AWARE_MAX_PASSES", "CACHE_AWARE_WINDOW", "Scheduler"]
@@ -125,6 +127,7 @@ class Scheduler:
         eos_token_ids: Collection[TokenId] = (),
         queue_timeout: float | None = None,
         clock: Callable[[], float] = time.monotonic,
+        composer: StepComposer | None = None,
     ) -> None:
         if max_model_len is not None:
             require_int(max_model_len, "max_model_len", minimum=1)
@@ -163,6 +166,16 @@ class Scheduler:
         self._admit_delay = 0.0
         self._oom_recoveries = 0
         self._inflight_prefixes = InFlightPrefixTracker()
+        self._use_custom_composer = composer is not None
+        self._composer: StepComposer = (
+            composer
+            if composer is not None
+            else StrictSplitComposer(
+                max_consecutive_prefills=config.max_consecutive_prefills,
+                pressure_thresholds=self._thresholds,
+                prefix_wait_timeout=config.prefix_wait_timeout,
+            )
+        )
         # The minimal step that ran out of memory once and is retried before it fails.
         self._oom_retried: tuple[RequestId, ...] | None = None
         self._stats: SchedulerStats | None = None
@@ -324,6 +337,28 @@ class Scheduler:
                 return None
 
     def _plan(self, lookahead: Mapping[RequestId, int]) -> StepInput | None:
+        if self._use_custom_composer:
+            composed = self._composer.compose(
+                roster=self._roster,
+                queue=self._queue,
+                kv=self._kv,
+                inflight_prefixes=self._inflight_prefixes,
+                budget=self._effective_budget,
+                max_running=self._max_running,
+                max_model_len=self._max_model_len,
+                lookahead=lookahead,
+                now=self._clock(),
+                prefill_streak=self._prefill_streak,
+            )
+            if composed is None:
+                return None
+            self._admit_delay = max(self._admit_delay, composed.admit_delay)
+            self._prefill_streak = composed.next_prefill_streak
+            return self._issue(
+                composed.mode,
+                composed.entries,
+                prefill_count=composed.prefill_count,
+            )
         ready = bool(self._running_decode)
         if ready and self._mixes(lookahead):
             mixed = self._plan_mixed()
@@ -597,11 +632,13 @@ class Scheduler:
     def _issue(
         self,
         mode: ForwardMode,
-        entries: list[tuple[Request, int, tuple[TokenId, ...], bool]],
+        entries: Sequence[tuple[Request, int, tuple[TokenId, ...], bool]],
+        *,
+        prefill_count: int | None = None,
     ) -> StepInput:
         """Freeze the entries into a ``StepInput`` and remember it as the step in flight."""
         self._steps += 1
-        step = build_step_input(self._steps, mode, entries, self._kv)
+        step = build_step_input(self._steps, mode, entries, self._kv, prefill_count=prefill_count)
         self._flights.append(
             InFlight(
                 step_id=step.step_id,
@@ -609,6 +646,7 @@ class Scheduler:
                 request_ids=step.request_ids,
                 rows=step.rows_per_request,
                 max_queue_delay=self._admit_delay,
+                prefill_count=step.prefill_count,
             )
         )
         self._admit_delay = 0.0
@@ -802,7 +840,9 @@ class Scheduler:
             victim = select_victim(self._running.values(), self._config.preemption_policy)
             self._inflight_prefixes.complete(victim.request_id)
             self._roster.preempt(victim, now=self._clock())
-            if flight.mode is ForwardMode.PREFILL and max(flight.rows) > self._kv.block_size:
+            if flight.mode in (ForwardMode.PREFILL, ForwardMode.MIXED) and (
+                max(flight.rows) > self._kv.block_size
+            ):
                 self._effective_budget = max(self._kv.block_size, max(flight.rows) // 2)
         elif (
             len(self._running) == 1
@@ -866,7 +906,10 @@ class Scheduler:
         emitted: tuple[TokenId, ...] = ()
         reason: FinishReason | None = None
         stop: TokenId | None = None
-        if flight.mode is ForwardMode.PREFILL:
+        is_prefill_entry = flight.mode is ForwardMode.PREFILL or (
+            flight.mode is ForwardMode.MIXED and index < flight.prefill_count
+        )
+        if is_prefill_entry:
             if output.prompt_logprobs and output.prompt_logprobs[index]:
                 request.record_prompt_logprobs(request.computed, output.prompt_logprobs[index])
             self._kv.commit(request.request_id, rows)

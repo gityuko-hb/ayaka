@@ -11,7 +11,7 @@ from ayaka.scheduler.step import StepInput
 from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
     from ayaka.core.multimodal import ImageSpan
     from ayaka.core.request import TokenizedRequest
@@ -90,30 +90,41 @@ def next_chunk(
 def build_step_input(
     step_id: int,
     mode: ForwardMode,
-    entries: list[tuple[Request, int, tuple[TokenId, ...], bool]],
+    entries: Sequence[tuple[Request, int, tuple[TokenId, ...], bool]],
     kv: KVCacheManager,
+    *,
+    prefill_count: int | None = None,
 ) -> StepInput:
     """Freeze scheduled entries into a :class:`StepInput` with state and vision metadata."""
+    resolved_prefill = (
+        prefill_count
+        if prefill_count is not None
+        else (len(entries) if mode is ForwardMode.PREFILL else 0)
+    )
     has_state = kv.state_slots is not None
     state_slots: tuple[int, ...] = ()
     restore_digests: tuple[bytes | None, ...] = ()
     ckpt_targets: tuple[tuple[tuple[int, bytes], ...], ...] = ()
     if has_state:
         state_slots = tuple(kv.state_slot(r.request_id) for r, _, _, _ in entries)
-        if mode is ForwardMode.PREFILL:
+        if mode in (ForwardMode.PREFILL, ForwardMode.MIXED):
             restore_list: list[bytes | None] = []
             target_list: list[tuple[tuple[int, bytes], ...]] = []
-            for req, rows, _, _ in entries:
-                restore_list.append(req.pending_state_restore)
-                req.pending_state_restore = None
-                target_list.append(
-                    kv.preview_state_checkpoints(
-                        req.request_id,
-                        req.prefill_tokens()[: req.computed + rows],
-                        req.computed,
-                        rows,
+            for index, (req, rows, _, _) in enumerate(entries):
+                if index < resolved_prefill:
+                    restore_list.append(req.pending_state_restore)
+                    req.pending_state_restore = None
+                    target_list.append(
+                        kv.preview_state_checkpoints(
+                            req.request_id,
+                            req.prefill_tokens()[: req.computed + rows],
+                            req.computed,
+                            rows,
+                        )
                     )
-                )
+                else:
+                    restore_list.append(None)
+                    target_list.append(())
             restore_digests = tuple(restore_list)
             ckpt_targets = tuple(target_list)
     has_vision = any(r.images for r, _, _, _ in entries)
@@ -142,6 +153,7 @@ def build_step_input(
         image_spans=tuple(r.image_spans for r, _, _, _ in entries) if has_vision else (),
         prompt_lengths=tuple(r.prompt_length for r, _, _, _ in entries) if has_vision else (),
         prompt_targets=targets,
+        prefill_count=resolved_prefill,
     )
 
 
