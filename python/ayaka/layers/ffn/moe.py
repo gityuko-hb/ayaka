@@ -25,7 +25,7 @@ from ayaka.layers.linear import Linear
 from ayaka.utils.torch_memory import empty_host_tensor
 
 if TYPE_CHECKING:
-    from ayaka.memory.expert_pool import ExpertPool
+    from ayaka.memory.expert_pool import ExpertPool, PagedExpertPool
     from ayaka.ops.backend import OpsBackend
 
 __all__ = ["MoEBlock", "StackedExperts"]
@@ -108,17 +108,19 @@ class MoEBlock(nn.Module):
         ops: OpsBackend,
         dtype: torch.dtype,
         device: torch.device | str | None = None,
-        expert_pool: ExpertPool | None = None,
+        expert_pool: ExpertPool | PagedExpertPool | None = None,
+        layer_id: int = 0,
     ) -> None:
         super().__init__()
         if not 1 <= top_k <= num_experts:
             raise ValueError(f"top_k must be between 1 and {num_experts}, got {top_k}")
         self.top_k = top_k
         self.renormalize = renormalize
+        self.layer_id = layer_id
         self.gate = Linear(
             hidden_size, num_experts, bias=False, ops=ops, dtype=dtype, device=device
         )
-        self._pool = expert_pool
+        self._pool: ExpertPool | PagedExpertPool | None = expert_pool
         self._layer_key = object()
         if expert_pool is not None:
             if (
@@ -143,6 +145,70 @@ class MoEBlock(nn.Module):
     def _invalidate(self, module: nn.Module, incompatible_keys: object) -> None:
         if self._pool is not None:
             self._pool.clear()
+
+    def attach_paged_pool(self, pool: PagedExpertPool, *, layer_id: int) -> None:
+        """Migrate resident expert weights to pinned host RAM and bind a shared paged pool."""
+        if (
+            pool.hidden_size != self.experts.hidden_size
+            or pool.intermediate_size != self.experts.intermediate_size
+            or pool.gate_up.dtype != self.experts.gate_up_proj.dtype
+            or pool.gate_up.device != self.gate.weight.device
+        ):
+            raise ValueError("paged expert pool layout must match the MoE block")
+        with torch.no_grad():
+            if self.experts.gate_up_proj.device.type != "cpu":
+                gu_host, _ = empty_host_tensor(
+                    tuple(self.experts.gate_up_proj.shape),
+                    self.experts.gate_up_proj.dtype,
+                    pinned=True,
+                    allow_pageable=True,
+                )
+                gu_host.copy_(self.experts.gate_up_proj.detach().cpu())
+                self.experts.gate_up_proj = nn.Parameter(gu_host, requires_grad=False)
+            if self.experts.down_proj.device.type != "cpu":
+                dn_host, _ = empty_host_tensor(
+                    tuple(self.experts.down_proj.shape),
+                    self.experts.down_proj.dtype,
+                    pinned=True,
+                    allow_pageable=True,
+                )
+                dn_host.copy_(self.experts.down_proj.detach().cpu())
+                self.experts.down_proj = nn.Parameter(dn_host, requires_grad=False)
+        was_attached = self._pool is not None
+        self._pool = pool
+        self.layer_id = layer_id
+        if not was_attached:
+            self.register_load_state_dict_post_hook(self._invalidate)  # pyright: ignore[reportUnknownMemberType]
+
+    def _offload_paged(
+        self,
+        pool: PagedExpertPool,
+        rows: torch.Tensor,
+        weights: torch.Tensor,
+        ids: torch.Tensor,
+    ) -> torch.Tensor:
+        # Inside CUDA Graph capture, execute 100% on-device through fixed-address slot_table!
+        if rows.is_cuda and torch.cuda.is_current_stream_capturing():
+            slots = pool.lookup_slots_in_graph(self.layer_id, ids)
+            num_rows, top_k = ids.shape
+            each = self._moe.expert_rows(
+                rows.repeat_interleave(top_k, dim=0),
+                pool.gate_up,
+                pool.down,
+                slots.reshape(-1),
+            )
+            ordered = each.float().view(num_rows, top_k, rows.shape[1])
+            return (ordered * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
+        gate_up, down = self.experts.stacked()
+        return pool.dispatch_exact(
+            self.layer_id,
+            rows,
+            gate_up,
+            down,
+            weights,
+            ids,
+            self._moe.expert_rows,
+        )
 
     def _offload(
         self, pool: ExpertPool, rows: torch.Tensor, weights: torch.Tensor, ids: torch.Tensor
@@ -172,6 +238,10 @@ class MoEBlock(nn.Module):
         ids = torch.empty(rows.shape[0], self.top_k, dtype=torch.int32, device=x.device)
         self._moe.route(logits, weights, ids, renormalize=self.renormalize)
         if self._pool is not None:
+            from ayaka.memory.expert_pool import PagedExpertPool
+
+            if isinstance(self._pool, PagedExpertPool):
+                return self._offload_paged(self._pool, rows, weights, ids).view(x.shape)
             return self._offload(self._pool, rows, weights, ids).view(x.shape)
         gate_up, down = self.experts.stacked()
         out = torch.empty_like(rows)

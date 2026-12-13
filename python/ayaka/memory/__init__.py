@@ -24,6 +24,7 @@ if TYPE_CHECKING:
         MemoryBudget,
         plan_budget,
     )
+    from ayaka.memory.expert_pool import ExpertPool, PagedExpertPool, PagedExpertStats
     from ayaka.memory.host_policy import HostMemoryPlan, plan_host_memory
     from ayaka.memory.host_probe import PinningProbeResult, probe_host_pinning
     from ayaka.memory.workspace import WORKSPACE_ALIGNMENT, Workspace
@@ -36,9 +37,12 @@ __all__ = [
     "BudgetPlan",
     "DraftCost",
     "ExpertCost",
+    "ExpertPool",
     "HostMemoryPlan",
     "KVCost",
     "MemoryBudget",
+    "PagedExpertPool",
+    "PagedExpertStats",
     "PinningProbeResult",
     "Workspace",
     "plan_budget",
@@ -58,6 +62,7 @@ _EXPORTS = {
         "MemoryBudget",
         "plan_budget",
     ),
+    "expert_pool": ("ExpertPool", "PagedExpertPool", "PagedExpertStats"),
     "host_policy": ("HostMemoryPlan", "plan_host_memory"),
     "host_probe": ("PinningProbeResult", "probe_host_pinning"),
     "workspace": ("WORKSPACE_ALIGNMENT", "Workspace"),
