@@ -167,6 +167,14 @@ class _BaseDeltaAttention(nn.Module):
         if rows == 0:
             return hidden
 
+        # Prologue delayed commit: apply any accepted verify factors from the previous step
+        # into live SSM + conv state before running prefill, decode, or a fresh verify pass.
+        linear_verify = context.linear_verify
+        if linear_verify is not None:
+            linear_verify.flush_layer_commits(
+                self.layer_id, self._linear_attn, state, lin_meta.state_slots
+            )
+
         mixed_raw = self.in_proj_qkv(hidden)
         z = self.in_proj_z(hidden).reshape(rows, self.num_v_heads, self.value_head_dim)
         a = self.in_proj_a(hidden)
@@ -189,6 +197,44 @@ class _BaseDeltaAttention(nn.Module):
         if has_ckpts and capture is not None:
             self._run_prefill_with_checkpoints(
                 mixed_raw, g, beta, conv_out, core_out, state, lin_meta, capture
+            )
+        elif lin_meta.is_verify and not self.per_channel_decay and linear_verify is not None:
+            # Zero-mutation speculative verify: preserve live conv_state and ssm_state,
+            # stashing only compact fp32 (u, k, G_cum, g) factors for delayed commit.
+            slot_idx = lin_meta.state_slots.long()
+            prev_conv = state.conv_state[slot_idx].clone()
+            self._linear_attn.causal_conv1d(
+                mixed_raw,
+                self.conv1d_weight,
+                state.conv_state,
+                lin_meta.state_slots,
+                lin_meta.cu_seqlens,
+                is_prefill=True,
+                out=conv_out,
+            )
+            state.conv_state[slot_idx] = prev_conv
+            linear_verify.record_conv_inputs(
+                self.layer_id, prev_conv, mixed_raw, lin_meta.cu_seqlens, lin_meta.state_slots
+            )
+            q, k, v = self._split_qkv(conv_out, rows)
+            stash_u, stash_k, stash_g_cum, stash_g = linear_verify.factor_buffers(self.layer_id)
+            self._linear_attn.gated_delta_verify_factor(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                state.ssm_state,
+                lin_meta.state_slots,
+                lin_meta.cu_seqlens,
+                lin_meta.parent_idx,
+                stash_u,
+                stash_k,
+                stash_g_cum,
+                stash_g,
+                scale=self.scale,
+                use_qk_l2norm=self.use_qk_l2norm,
+                out=core_out,
             )
         else:
             self._linear_attn.causal_conv1d(

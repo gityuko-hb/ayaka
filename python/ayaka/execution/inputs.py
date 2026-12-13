@@ -298,6 +298,7 @@ class InputBuilder:
                 cu_seqlens=self._cu_seqlens.device[: count + 1],
                 state_slots=self._state_slots.device[:count],
                 rows_per_request=rows_dev,
+                is_verify=step.mode is ForwardMode.VERIFY,
             )
 
         logit_counts = self._write_logit_rows(step)

@@ -184,10 +184,14 @@ class _Qwen35FullAttention(nn.Module):
             self.rotary(meta.positions + context.rope_position_offsets, q, k)
         else:
             self.rotary(meta.positions, q, k)
-        buffers = context.buffers(self.layer_id)
-        self._kvcache.store(k, v, buffers, meta)
         attended = torch.empty_like(q)
-        self._attention.attend(q, buffers, meta, attended, scale=self.scale)
+        if context.sealkv is not None and context.sealkv.has_layer(self.layer_id):
+            context.sealkv.store_raw(self.layer_id, k, v)
+            context.sealkv.attend(self.layer_id, q, attended, scale=self.scale)
+        else:
+            buffers = context.buffers(self.layer_id)
+            self._kvcache.store(k, v, buffers, meta)
+            self._attention.attend(q, buffers, meta, attended, scale=self.scale)
         out = attended.reshape(rows, self.num_heads * self.head_dim)
         if gate is not None:
             out = out * torch.sigmoid(gate)
@@ -445,8 +449,9 @@ class Qwen3_5ForConditionalGeneration(CausalLM):  # noqa: N801 -- matches Huggin
         return roles
 
     @classmethod
-    def weight_mapping(cls, config: ModelConfig) -> WeightMapping:
-        ignore = (*_IGNORE, r"lm_head\.weight") if config.tie_word_embeddings else _IGNORE
+    def weight_mapping(cls, config: ModelConfig, *, load_mtp: bool = False) -> WeightMapping:
+        base_ignore = tuple(p for p in _IGNORE if not (load_mtp and p == r"mtp\..*"))
+        ignore = (*base_ignore, r"lm_head\.weight") if config.tie_word_embeddings else base_ignore
         return WeightMapping(renames=cls.checkpoint_renames, ignore=ignore)
 
     def tie_weights(self) -> None:

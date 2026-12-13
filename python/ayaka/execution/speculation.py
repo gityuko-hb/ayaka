@@ -25,6 +25,7 @@ from ayaka.core.types import ForwardMode
 from ayaka.execution.drafts import PlannedDraft
 from ayaka.layers.context import FeatureSink
 from ayaka.sampling.penalties import uses_penalties
+from ayaka.speculative.confidence import DSparkGDNController
 from ayaka.speculative.mtp import MTPProposer
 
 if TYPE_CHECKING:
@@ -206,6 +207,7 @@ class SpeculationState:
         )
         batch_size = len(self._requests)
         plan: dict[RequestId, int] = {}
+        eligible: list[tuple[RequestId, _RequestState, Proposal]] = []
         for request_id, state in tuple(self._requests.items()):
             if state.disable_reason is not None:
                 self._disabled(state.disable_reason)
@@ -224,6 +226,31 @@ class SpeculationState:
             if not proposal.tokens:
                 self._disabled("no_proposal")
                 continue
+            eligible.append((request_id, state, proposal))
+
+        if isinstance(self.controller, DSparkGDNController) and eligible:
+            probs_batch = [
+                self.controller.proposal_probs(prop, max_k) for _, _, prop in eligible
+            ]
+            caps = [min(len(prop.tokens), max_k) for _, _, prop in eligible]
+            ragged = self.controller.allocate_windows(probs_batch, max_k_per_request=caps)
+            max_rows = self.controller.max_allowed_rows
+            used_rows = batch_size
+            for (request_id, _state, proposal), raw_k in zip(
+                eligible, ragged.lengths, strict=True
+            ):
+                k = max(0, min(raw_k, len(proposal.tokens), max_k))
+                if max_rows is not None:
+                    k = min(k, max(0, max_rows - used_rows))
+                if k == 0:
+                    self._disabled("controller")
+                    continue
+                used_rows += k
+                self.planned[request_id] = PlannedDraft(proposal=proposal, requested_k=k)
+                plan[request_id] = k
+            return plan
+
+        for request_id, state, proposal in eligible:
             if self.controller is not None:
                 k = self.controller.choose_k(
                     proposal, max_k, batch_size=batch_size, context_len=state.context_len
