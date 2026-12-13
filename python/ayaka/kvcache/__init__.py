@@ -68,6 +68,14 @@ if TYPE_CHECKING:
         StateCheckpointStore,
         StateSlotPool,
     )
+    from ayaka.kvcache.state_verify import (
+        LayerFactorBuffers,
+        LinearVerifyScratch,
+        LinearVerifyStepAdapter,
+        PendingGDNCommit,
+        factor_bytes_per_token,
+        snapshot_bytes_per_token,
+    )
     from ayaka.kvcache.storage.pool import KVPool, LatentKVPool, RecurrentStatePool
     from ayaka.kvcache.storage.spec import (
         PADDING_BLOCK_ID,
@@ -113,8 +121,12 @@ __all__ = [
     "LatentKVGroup",
     "LatentKVPool",
     "LatentKVSpec",
+    "LayerFactorBuffers",
     "LayerPromoteHandle",
+    "LinearVerifyScratch",
+    "LinearVerifyStepAdapter",
     "LoopShareBinding",
+    "PendingGDNCommit",
     "PrefixCache",
     "PrefixMatch",
     "PressureLevel",
@@ -144,6 +156,7 @@ __all__ = [
     "apply_successor_cofetch",
     "build_sphere_index",
     "evaluate_pressure",
+    "factor_bytes_per_token",
     "plan_pool_resize",
     "resolve_host_codec",
     "sealkv_block_stride_bytes",
@@ -154,6 +167,7 @@ __all__ = [
     "sealkv_record_bytes",
     "sealkv_seal_reference",
     "sealkv_unseal_reference",
+    "snapshot_bytes_per_token",
     "sphere_score_blocks",
 ]
 
@@ -211,6 +225,14 @@ _EXPORTS = {
         "sphere_score_blocks",
     ),
     "state_slots": ("PADDING_STATE_SLOT", "StateCheckpointStore", "StateSlotPool"),
+    "state_verify": (
+        "LayerFactorBuffers",
+        "LinearVerifyScratch",
+        "LinearVerifyStepAdapter",
+        "PendingGDNCommit",
+        "factor_bytes_per_token",
+        "snapshot_bytes_per_token",
+    ),
     "storage.pool": ("KVPool", "LatentKVPool", "RecurrentStatePool"),
     "storage.spec": (
         "PADDING_BLOCK_ID",
