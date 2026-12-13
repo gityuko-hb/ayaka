@@ -1,0 +1,152 @@
+#pragma once
+
+#include <stdint.h>
+
+#ifdef _WIN32
+  #ifdef AYAKA_BUILD_SHARED
+    #define AYAKA_API __declspec(dllexport)
+  #else
+    #define AYAKA_API __declspec(dllimport)
+  #endif
+#else
+  #define AYAKA_API __attribute__((visibility("default")))
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Dtype enum matching Python wrapper:
+ *   0 = bfloat16
+ *   1 = float16
+ *   2 = float32
+ */
+enum AyakaDType {
+    AYAKA_DTYPE_BF16 = 0,
+    AYAKA_DTYPE_FP16 = 1,
+    AYAKA_DTYPE_FP32 = 2,
+};
+
+/* Layout enum for KV cache buffers:
+ *   0 = NHD: [num_blocks, block_size, num_kv_heads, head_dim]
+ *   1 = HND: [num_blocks, num_kv_heads, block_size, head_dim]
+ */
+enum AyakaKVLayout {
+    AYAKA_LAYOUT_NHD = 0,
+    AYAKA_LAYOUT_HND = 1,
+};
+
+/* Query compiled ABI version and CUDA capability support. */
+AYAKA_API int32_t ayaka_kernels_abi_version(void);
+
+/* Fused warp-level randomized FWHT + symmetric INT4 encode.
+ * src:   [num_rows, head_dim] contiguous tensor in dtype (BF16/FP16/FP32)
+ * signs: [head_dim] float32 Rademacher sign vector in {-1.0f, +1.0f}
+ * dst:   [num_rows, head_dim/2 + 4] uint8 contiguous buffer (packed nibbles + fp32 scale)
+ * Returns 0 on success, non-zero error code otherwise.
+ */
+AYAKA_API int32_t ayaka_wht_int4_encode(
+    const void* src,
+    const float* signs,
+    uint8_t* dst,
+    int64_t num_rows,
+    int32_t head_dim,
+    int32_t dtype,
+    void* stream
+);
+
+/* Fused warp-level symmetric INT4 unpack + inverse FWHT + Rademacher signs decode.
+ * src:   [num_rows, head_dim/2 + 4] uint8 contiguous buffer
+ * signs: [head_dim] float32 Rademacher sign vector in {-1.0f, +1.0f}
+ * dst:   [num_rows, head_dim] contiguous tensor in dtype (BF16/FP16/FP32)
+ */
+AYAKA_API int32_t ayaka_wht_int4_decode(
+    const uint8_t* src,
+    const float* signs,
+    void* dst,
+    int64_t num_rows,
+    int32_t head_dim,
+    int32_t dtype,
+    void* stream
+);
+
+/* Fused per-vector FP8 E4M3FN + FP32 scale host codec encode.
+ * src: [num_rows, dim] in dtype (BF16/FP16/FP32)
+ * dst: [num_rows, dim + 4] uint8 (fp8 bytes + fp32 scale)
+ */
+AYAKA_API int32_t ayaka_fp8_host_encode(
+    const void* src,
+    uint8_t* dst,
+    int64_t num_rows,
+    int32_t dim,
+    int32_t dtype,
+    void* stream
+);
+
+/* Fused per-vector FP8 E4M3FN + FP32 scale host codec decode.
+ * src: [num_rows, dim + 4] uint8
+ * dst: [num_rows, dim] in dtype (BF16/FP16/FP32)
+ */
+AYAKA_API int32_t ayaka_fp8_host_decode(
+    const uint8_t* src,
+    void* dst,
+    int64_t num_rows,
+    int32_t dim,
+    int32_t dtype,
+    void* stream
+);
+
+/* Fused reshape_and_cache for KV store (NHD or HND, Raw or FP8 E4M3FN).
+ * k_in, v_in:     [num_tokens, num_kv_heads, head_dim] in dtype (BF16/FP16/FP32)
+ * k_cache, v_cache: [num_blocks, block_size, num_kv_heads, head_dim] (NHD)
+ *                or [num_blocks, num_kv_heads, block_size, head_dim] (HND)
+ * slot_mapping:   [num_tokens] int64 (slot = block_id * block_size + offset; <0 skipped)
+ * is_fp8_cache:   0 = cache dtype matches input dtype; 1 = uint8 (fp8_e4m3fn)
+ */
+AYAKA_API int32_t ayaka_reshape_and_cache(
+    const void* k_in,
+    const void* v_in,
+    void* k_cache,
+    void* v_cache,
+    const int64_t* slot_mapping,
+    int32_t num_tokens,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t block_size,
+    int32_t layout,
+    int32_t dtype,
+    int32_t is_fp8_cache,
+    float k_scale,
+    float v_scale,
+    void* stream
+);
+
+/* Fused CUDA-Graph-safe SphereIndex centroid scoring + top-k + 1-hop co-fetch.
+ * queries:       [batch, dim] float32 (or BF16/FP16 via dtype)
+ * centroids:     [num_pool_blocks, dim] in same dtype
+ * block_table:   [batch, max_blocks] int32 physical block IDs
+ * kv_num_blocks: [batch] int32 valid logical blocks per request
+ * out_indices:   [batch, max_selected] int32 selected logical block indices (-1 padded)
+ * out_counts:    [batch] int32 number of valid selected blocks per request
+ */
+AYAKA_API int32_t ayaka_sphere_topk_cofetch(
+    const void* queries,
+    const void* centroids,
+    const int32_t* block_table,
+    const int32_t* kv_num_blocks,
+    int32_t* out_indices,
+    int32_t* out_counts,
+    int32_t batch,
+    int32_t max_blocks,
+    int32_t dim,
+    int32_t top_k,
+    int32_t sink_blocks,
+    int32_t local_blocks,
+    int32_t max_selected,
+    int32_t dtype,
+    void* stream
+);
+
+#ifdef __cplusplus
+}
+#endif
