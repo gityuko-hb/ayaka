@@ -31,6 +31,7 @@ if TYPE_CHECKING:
         KVBuffers,
         KVCacheOps,
         LatentKVBuffers,
+        SealKVStepView,
         SparseIndexBuffers,
     )
     from ayaka.ops.linear import LinearOps
@@ -71,6 +72,7 @@ __all__ = [
     "RecurrentStateBuffers",
     "RopeOps",
     "SamplingOps",
+    "SealKVStepView",
     "SparseIndexBuffers",
     "available_backends",
     "load_backend",
@@ -98,6 +100,7 @@ _EXPORTS = {
         "KVBuffers",
         "KVCacheOps",
         "LatentKVBuffers",
+        "SealKVStepView",
         "SparseIndexBuffers",
     ),
     "linear": ("LinearOps",),

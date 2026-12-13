@@ -27,6 +27,25 @@ if TYPE_CHECKING:
     from ayaka.kvcache.prefix.hash_cache import HashPrefixCache
     from ayaka.kvcache.pressure import PressureLevel, PressureThresholds, evaluate_pressure
     from ayaka.kvcache.resize import ResizePlan, plan_pool_resize
+    from ayaka.kvcache.sealkv import (
+        SEALKV_BLOCK_SIZE,
+        SEALKV_CODECS,
+        SEALKV_K2V2_CODEC,
+        SEALKV_K4V2_CODEC,
+        SEALKV_K4V4_CODEC,
+        SEALKV_SUPPORTED_HEAD_DIMS,
+        SealKVCodecName,
+        SealKVPool,
+        SealKVSpec,
+        sealkv_block_stride_bytes,
+        sealkv_codec_bits,
+    )
+    from ayaka.kvcache.sealkv_manager import (
+        SealKVPrefixEntry,
+        SealKVRequestState,
+        SealKVSessionManager,
+        SealKVStepContext,
+    )
     from ayaka.kvcache.sparse_window import (
         SparseWindowController,
         SparseWindowSelection,
@@ -59,6 +78,12 @@ if TYPE_CHECKING:
 __all__ = [
     "PADDING_BLOCK_ID",
     "PADDING_STATE_SLOT",
+    "SEALKV_BLOCK_SIZE",
+    "SEALKV_CODECS",
+    "SEALKV_K2V2_CODEC",
+    "SEALKV_K4V2_CODEC",
+    "SEALKV_K4V4_CODEC",
+    "SEALKV_SUPPORTED_HEAD_DIMS",
     "WHT_INT4_SUPPORTED_HEAD_DIMS",
     "Block",
     "BlockPool",
@@ -88,6 +113,13 @@ __all__ = [
     "RecurrentStatePool",
     "RecurrentStateSpec",
     "ResizePlan",
+    "SealKVCodecName",
+    "SealKVPool",
+    "SealKVPrefixEntry",
+    "SealKVRequestState",
+    "SealKVSessionManager",
+    "SealKVSpec",
+    "SealKVStepContext",
     "SparseIndexCodec",
     "SparseIndexGroup",
     "SparseIndexSpec",
@@ -102,6 +134,8 @@ __all__ = [
     "evaluate_pressure",
     "plan_pool_resize",
     "resolve_host_codec",
+    "sealkv_block_stride_bytes",
+    "sealkv_codec_bits",
     "sphere_score_blocks",
 ]
 
@@ -122,6 +156,25 @@ _EXPORTS = {
     "prefix.hash_cache": ("HashPrefixCache",),
     "pressure": ("PressureLevel", "PressureThresholds", "evaluate_pressure"),
     "resize": ("ResizePlan", "plan_pool_resize"),
+    "sealkv": (
+        "SEALKV_BLOCK_SIZE",
+        "SEALKV_CODECS",
+        "SEALKV_K2V2_CODEC",
+        "SEALKV_K4V2_CODEC",
+        "SEALKV_K4V4_CODEC",
+        "SEALKV_SUPPORTED_HEAD_DIMS",
+        "SealKVCodecName",
+        "SealKVPool",
+        "SealKVSpec",
+        "sealkv_block_stride_bytes",
+        "sealkv_codec_bits",
+    ),
+    "sealkv_manager": (
+        "SealKVPrefixEntry",
+        "SealKVRequestState",
+        "SealKVSessionManager",
+        "SealKVStepContext",
+    ),
     "sparse_window": (
         "SparseWindowController",
         "SparseWindowSelection",
