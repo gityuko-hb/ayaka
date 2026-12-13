@@ -1,0 +1,12 @@
+[package]
+name = "ayaka-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust KV ledger, prefix hashing, block table, and scheduler core for Ayaka"
+
+[dependencies]
+blake2.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
