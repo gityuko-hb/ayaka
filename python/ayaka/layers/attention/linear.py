@@ -12,6 +12,8 @@ from ayaka.core.errors import EngineError
 from ayaka.layers.linear import Linear
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from ayaka.layers.context import ForwardContext, StateCheckpointCapture
     from ayaka.layers.quantization.method import QuantMethod
     from ayaka.ops.backend import OpsBackend
@@ -54,6 +56,7 @@ class _BaseDeltaAttention(nn.Module):
         dtype: torch.dtype,
         device: torch.device | str | None = None,
         quant: QuantMethod | None = None,
+        quant_map: Mapping[str, QuantMethod | None] | None = None,
     ) -> None:
         super().__init__()
         if num_k_heads <= 0 or num_v_heads % num_k_heads:
@@ -75,8 +78,19 @@ class _BaseDeltaAttention(nn.Module):
         self.norm_eps = norm_eps
         self.scale = key_head_dim**-0.5
 
+        def _q(proj: str) -> QuantMethod | None:
+            if quant_map is not None and proj in quant_map:
+                return quant_map[proj]
+            return quant
+
         self.in_proj_qkv = Linear(
-            hidden_size, self.conv_dim, bias=False, ops=ops, dtype=dtype, device=device, quant=quant
+            hidden_size,
+            self.conv_dim,
+            bias=False,
+            ops=ops,
+            dtype=dtype,
+            device=device,
+            quant=_q("in_proj_qkv"),
         )
         self.in_proj_z = Linear(
             hidden_size,
@@ -85,14 +99,26 @@ class _BaseDeltaAttention(nn.Module):
             ops=ops,
             dtype=dtype,
             device=device,
-            quant=quant,
+            quant=_q("in_proj_z"),
         )
         a_width = num_v_heads * key_head_dim if per_channel_decay else num_v_heads
         self.in_proj_a = Linear(
-            hidden_size, a_width, bias=False, ops=ops, dtype=dtype, device=device, quant=quant
+            hidden_size,
+            a_width,
+            bias=False,
+            ops=ops,
+            dtype=dtype,
+            device=device,
+            quant=_q("in_proj_a"),
         )
         self.in_proj_b = Linear(
-            hidden_size, num_v_heads, bias=False, ops=ops, dtype=dtype, device=device, quant=quant
+            hidden_size,
+            num_v_heads,
+            bias=False,
+            ops=ops,
+            dtype=dtype,
+            device=device,
+            quant=_q("in_proj_b"),
         )
         self.conv1d_weight = nn.Parameter(
             torch.empty((self.conv_dim, 1, conv_kernel_size), dtype=dtype, device=device),
@@ -124,7 +150,7 @@ class _BaseDeltaAttention(nn.Module):
             ops=ops,
             dtype=dtype,
             device=device,
-            quant=quant,
+            quant=_q("out_proj"),
         )
         self._linear_attn = ops.linear_attention
 
@@ -319,6 +345,7 @@ class GatedDeltaNetAttention(_BaseDeltaAttention):
         dtype: torch.dtype,
         device: torch.device | str | None = None,
         quant: QuantMethod | None = None,
+        quant_map: Mapping[str, QuantMethod | None] | None = None,
     ) -> None:
         super().__init__(
             hidden_size,
@@ -335,6 +362,7 @@ class GatedDeltaNetAttention(_BaseDeltaAttention):
             dtype=dtype,
             device=device,
             quant=quant,
+            quant_map=quant_map,
         )
 
 
