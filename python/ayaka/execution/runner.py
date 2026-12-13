@@ -514,9 +514,7 @@ class ModelRunner:
                     # Row 0 is the pending input token; rows 1..acc_drafts are accepted drafts.
                     commit_len = min(rows_req, acc_drafts + 1)
                     accepted_rows = tuple(range(row_offset, row_offset + commit_len))
-                    self._verify_scratch.queue_commit(
-                        slot, accepted_rows, req_index_in_verify=idx
-                    )
+                    self._verify_scratch.queue_commit(slot, accepted_rows, req_index_in_verify=idx)
                 row_offset += rows_req
         self._notify_proposer(step, output, pending.hidden, from_graph=False)
         observe_step(self._spec.controller, step, output, pending.used_proposals, elapsed)
@@ -640,9 +638,7 @@ class ModelRunner:
                 else:
                     drawn_eager, logprobs, step_hidden = self._forward(step, inputs)
                     pending_eager = None
-                    prompt = prompt_logprobs(
-                        self._model, step_hidden, step, vocab_size=self._vocab
-                    )
+                    prompt = prompt_logprobs(self._model, step_hidden, step, vocab_size=self._vocab)
                 return PendingStep(
                     step=step,
                     started=started,
@@ -889,9 +885,7 @@ class ModelRunner:
                 masks[index] = mask
         return masks
 
-    def _build_sealkv_view(
-        self, step: StepInput, inputs: ModelInputs
-    ) -> SealKVStepView | None:
+    def _build_sealkv_view(self, step: StepInput, inputs: ModelInputs) -> SealKVStepView | None:
         mgr = self._sealkv_manager
         if mgr is None or not self._sealkv_layer_id_to_idx:
             return None
@@ -915,6 +909,7 @@ class ModelRunner:
             inputs.attention.positions,
             is_decode=is_decode,
         )
+
     def _context(
         self,
         inputs: ModelInputs,

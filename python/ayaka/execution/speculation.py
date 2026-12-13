@@ -229,16 +229,12 @@ class SpeculationState:
             eligible.append((request_id, state, proposal))
 
         if isinstance(self.controller, DSparkGDNController) and eligible:
-            probs_batch = [
-                self.controller.proposal_probs(prop, max_k) for _, _, prop in eligible
-            ]
+            probs_batch = [self.controller.proposal_probs(prop, max_k) for _, _, prop in eligible]
             caps = [min(len(prop.tokens), max_k) for _, _, prop in eligible]
             ragged = self.controller.allocate_windows(probs_batch, max_k_per_request=caps)
             max_rows = self.controller.max_allowed_rows
             used_rows = batch_size
-            for (request_id, _state, proposal), raw_k in zip(
-                eligible, ragged.lengths, strict=True
-            ):
+            for (request_id, _state, proposal), raw_k in zip(eligible, ragged.lengths, strict=True):
                 k = max(0, min(raw_k, len(proposal.tokens), max_k))
                 if max_rows is not None:
                     k = min(k, max(0, max_rows - used_rows))

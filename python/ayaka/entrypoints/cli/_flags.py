@@ -250,9 +250,10 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
     )
     where.add_argument(
         "--kv-dtype",
-        choices=("auto", "fp8"),
+        choices=("auto", "fp8", "sealkv_k4v4", "sealkv_k4v2", "sealkv_k2v2"),
         default="auto",
-        help="KV cache storage dtype: auto (compute dtype) or fp8 (opt-in float8_e4m3fn)",
+        help="KV cache storage dtype: auto (compute dtype), fp8 (float8_e4m3fn), or "
+        "SealKV 4/2-bit codecs (sealkv_k4v4, sealkv_k4v2, sealkv_k2v2)",
     )
     where.add_argument(
         "--kv-fp8-scale",
@@ -311,6 +312,39 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         metavar="MB",
         help="maximum host-RAM KV cache tier size in MiB when --host-kv is set",
     )
+    where.add_argument(
+        "--host-kv-codec",
+        choices=("raw", "fp8", "wht_int4"),
+        default="raw",
+        help="host-RAM KV compression codec when --host-kv is set (raw, fp8, wht_int4) (raw)",
+    )
+    where.add_argument(
+        "--disk-kv-dir",
+        default=None,
+        metavar="DIR",
+        help="directory for L3 NVMe Direct I/O disk KV store (off by default)",
+    )
+    where.add_argument(
+        "--disk-kv-max-mb",
+        type=int,
+        default=8192,
+        metavar="MB",
+        help="maximum L3 disk KV store size in MiB when --disk-kv-dir is set (8192)",
+    )
+    where.add_argument(
+        "--paged-expert-slots",
+        type=int,
+        default=0,
+        metavar="N",
+        help="VRAM slots for In-Graph PagedExpertPool on MoE models; 0 keeps experts resident (0)",
+    )
+    where.add_argument(
+        "--mlp-vram-fraction",
+        type=float,
+        default=1.0,
+        metavar="F",
+        help="fraction of dense GatedMLP channels kept in VRAM via SplitGatedMLP, in [0, 1] (1.0)",
+    )
     _scheduling_flags(command)
     _speculative_flags(command)
 
@@ -359,6 +393,12 @@ def _scheduling_flags(command: argparse.ArgumentParser) -> None:
         default="newest",
         help="which running request gives up its KV first under memory pressure, after the "
         "lowest priority: the newest, or the one with the least progress (newest)",
+    )
+    order.add_argument(
+        "--scheduler-backend",
+        choices=("python", "rust"),
+        default="python",
+        help="scheduler implementation backend: python or rust (ayaka_native PyO3) (python)",
     )
 
 

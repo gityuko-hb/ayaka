@@ -556,7 +556,7 @@ def _kv_storage(config: EngineConfig, plan: EnginePlan, *, mtp_active: bool) -> 
         UnsupportedFeatureError: If the host tier is asked for a latent (MLA) KV cache.
     """
     from ayaka.core.errors import UnsupportedFeatureError
-    from ayaka.engine.memory_setup import configure_host_kv
+    from ayaka.engine.memory_setup import configure_disk_kv, configure_host_kv
     from ayaka.kvcache.storage.pool import KVPool, LatentKVPool, RecurrentStatePool
 
     device = config.device
@@ -607,6 +607,7 @@ def _kv_storage(config: EngineConfig, plan: EnginePlan, *, mtp_active: bool) -> 
             "host KV tiering is not supported for MLA latent KV caches yet",
             context={"features": ("host_kv",)},
         )
+    configure_disk_kv(config)
     return _KVStorage(kv, pools, state_pool, state_checkpoints)
 
 
@@ -646,6 +647,7 @@ def build_engine(
         CapacityError: If the weights and a context of KV do not fit the memory the config allows;
             raised by the plan, before a weight is read.
     """
+    from ayaka.engine.memory_setup import configure_weight_offload
     from ayaka.engine.speculation import build_speculation
     from ayaka.execution.runner import ModelRunner
     from ayaka.model_loader.loader import load_model
@@ -653,6 +655,7 @@ def build_engine(
     device = config.device
     engine_plan, ops, baseline_reserved = _plan(config)
     model = load_model(config.source, device, ops=ops)
+    configure_weight_offload(model, config, ops=ops, device=device.device)
     model_config = engine_plan.model_config
     group = engine_plan.group
     groups = engine_plan.groups

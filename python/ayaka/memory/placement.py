@@ -31,16 +31,16 @@ __all__ = [
 class WeightRole(enum.StrEnum):
     """Semantic role and access frequency of a model parameter tensor."""
 
-    GDN_GATE = "gdn_gate"        # in_proj_a/b, A_log, dt_bias, conv1d — keep BF16 in VRAM
-    GDN_PROJ = "gdn_proj"        # in_proj_qkv/z, out_proj — read every token
-    ATTN = "attn"                # full-attention q/k/v/o — read every token
+    GDN_GATE = "gdn_gate"  # in_proj_a/b, A_log, dt_bias, conv1d — keep BF16 in VRAM
+    GDN_PROJ = "gdn_proj"  # in_proj_qkv/z, out_proj — read every token
+    ATTN = "attn"  # full-attention q/k/v/o — read every token
     FFN_GATE_UP = "ffn_gate_up"  # dense SwiGLU gate/up — tileable, largest footprint
-    FFN_DOWN = "ffn_down"        # dense SwiGLU down — tileable, slightly more sensitive
-    EXPERT = "expert"            # MoE routed experts — router-dependent, pageable
-    EMBED = "embed"              # input token embeddings — 1-row gather/token, host-friendly
-    LM_HEAD = "lm_head"          # untied output head — read every token, keep in VRAM
-    VISION = "vision"            # multimodal encoder — lazy / released after media prefill
-    MTP = "mtp"                  # speculative MTP / draft layers
+    FFN_DOWN = "ffn_down"  # dense SwiGLU down — tileable, slightly more sensitive
+    EXPERT = "expert"  # MoE routed experts — router-dependent, pageable
+    EMBED = "embed"  # input token embeddings — 1-row gather/token, host-friendly
+    LM_HEAD = "lm_head"  # untied output head — read every token, keep in VRAM
+    VISION = "vision"  # multimodal encoder — lazy / released after media prefill
+    MTP = "mtp"  # speculative MTP / draft layers
 
 
 class PlacementTier(enum.StrEnum):
