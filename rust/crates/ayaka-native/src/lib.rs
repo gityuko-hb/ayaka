@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 
+use ayaka_cluster::{ClusterError, LockKey, LockScope, PdMutexEngine};
 use ayaka_core::{
     BandKind, BlockId, BlockLedger, BlockTable, ChainRoot, ComposerConfig, CoreError, Digest16,
     FinishReason, ForwardMode, HashPrefixMatcher, NewRequest, PreemptionPolicy, QueuePolicy,
@@ -25,6 +26,15 @@ type BatchAllocItem = (String, u32, Option<Vec<Vec<u32>>>);
 type BatchAllocResult = (Vec<bool>, Vec<(u32, u32, u32, u32)>);
 type BatchCommitItem = (String, u32);
 type BatchRegItem = (String, Vec<Vec<u8>>);
+
+fn to_py_cluster_err(err: ClusterError) -> PyErr {
+    match err {
+        ClusterError::InvalidArgument(msg) => PyValueError::new_err(msg),
+        ClusterError::Fenced(msg) | ClusterError::InvalidTransition(msg) => {
+            PyRuntimeError::new_err(msg)
+        }
+    }
+}
 
 fn to_py_err(err: CoreError) -> PyErr {
     match err {
@@ -1075,6 +1085,279 @@ impl NativeUnifiedArena {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 5. NativePdMutex
+// ---------------------------------------------------------------------------
+
+/// Lease reply returned by `NativePdMutex` operations.
+#[pyclass(frozen)]
+#[derive(Clone, Debug)]
+pub struct NativeLeaseReply {
+    #[pyo3(get)]
+    pub granted: bool,
+    #[pyo3(get)]
+    pub lease_id: u64,
+    #[pyo3(get)]
+    pub fence_epoch: u64,
+    #[pyo3(get)]
+    pub expires_at_ms: u64,
+    #[pyo3(get)]
+    pub current_owner: String,
+}
+
+/// Expired lease emitted by `NativePdMutex.expire_tick`.
+#[pyclass(frozen)]
+#[derive(Clone, Debug)]
+pub struct NativeExpiredLease {
+    #[pyo3(get)]
+    pub lease_id: u64,
+    #[pyo3(get)]
+    pub scope: String,
+    #[pyo3(get)]
+    pub resource_key: String,
+    #[pyo3(get)]
+    pub previous_owner: String,
+    #[pyo3(get)]
+    pub new_fence_epoch: u64,
+}
+
+/// Coarse-grained Rust `PdMutexEngine` exposed via PyO3 (O(1) Hashed Timing Wheel + fencing).
+#[pyclass]
+pub struct NativePdMutex {
+    inner: PdMutexEngine,
+}
+
+#[pymethods]
+impl NativePdMutex {
+    #[new]
+    #[pyo3(signature = (tick_ms = 10, initial_fence_epoch = 1))]
+    fn new(tick_ms: u64, initial_fence_epoch: u64) -> PyResult<Self> {
+        let inner = PdMutexEngine::new(tick_ms, initial_fence_epoch).map_err(to_py_cluster_err)?;
+        Ok(Self { inner })
+    }
+
+    fn acquire(
+        &mut self,
+        py: Python<'_>,
+        scope: &str,
+        resource_key: &str,
+        owner_id: &str,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> PyResult<NativeLeaseReply> {
+        let parsed = LockScope::parse(scope).map_err(to_py_cluster_err)?;
+        let key = LockKey::new(parsed, resource_key);
+        let reply = py
+            .allow_threads(|| self.inner.acquire(key, owner_id, ttl_ms, now_ms))
+            .map_err(to_py_cluster_err)?;
+        Ok(NativeLeaseReply {
+            granted: reply.granted,
+            lease_id: reply.lease_id,
+            fence_epoch: reply.fence_epoch,
+            expires_at_ms: reply.expires_at_ms,
+            current_owner: reply.current_owner,
+        })
+    }
+
+    fn renew(
+        &mut self,
+        py: Python<'_>,
+        lease_id: u64,
+        owner_id: &str,
+        expected_fence: u64,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> PyResult<NativeLeaseReply> {
+        let reply = py
+            .allow_threads(|| {
+                self.inner
+                    .renew(lease_id, owner_id, expected_fence, ttl_ms, now_ms)
+            })
+            .map_err(to_py_cluster_err)?;
+        Ok(NativeLeaseReply {
+            granted: reply.granted,
+            lease_id: reply.lease_id,
+            fence_epoch: reply.fence_epoch,
+            expires_at_ms: reply.expires_at_ms,
+            current_owner: reply.current_owner,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handoff(
+        &mut self,
+        py: Python<'_>,
+        lease_id: u64,
+        from_owner: &str,
+        to_owner: &str,
+        expected_fence: u64,
+        new_ttl_ms: u64,
+        now_ms: u64,
+    ) -> PyResult<NativeLeaseReply> {
+        let reply = py
+            .allow_threads(|| {
+                self.inner.handoff(
+                    lease_id,
+                    from_owner,
+                    to_owner,
+                    expected_fence,
+                    new_ttl_ms,
+                    now_ms,
+                )
+            })
+            .map_err(to_py_cluster_err)?;
+        Ok(NativeLeaseReply {
+            granted: reply.granted,
+            lease_id: reply.lease_id,
+            fence_epoch: reply.fence_epoch,
+            expires_at_ms: reply.expires_at_ms,
+            current_owner: reply.current_owner,
+        })
+    }
+
+    fn release(
+        &mut self,
+        py: Python<'_>,
+        lease_id: u64,
+        owner_id: &str,
+        expected_fence: u64,
+        now_ms: u64,
+    ) -> NativeLeaseReply {
+        let reply = py.allow_threads(|| {
+            self.inner
+                .release(lease_id, owner_id, expected_fence, now_ms)
+        });
+        NativeLeaseReply {
+            granted: reply.granted,
+            lease_id: reply.lease_id,
+            fence_epoch: reply.fence_epoch,
+            expires_at_ms: reply.expires_at_ms,
+            current_owner: reply.current_owner,
+        }
+    }
+
+    fn verify_fence(
+        &self,
+        scope: &str,
+        resource_key: &str,
+        owner_id: &str,
+        fence_epoch: u64,
+        now_ms: u64,
+    ) -> PyResult<bool> {
+        let parsed = LockScope::parse(scope).map_err(to_py_cluster_err)?;
+        let key = LockKey::new(parsed, resource_key);
+        Ok(self.inner.verify_fence(&key, owner_id, fence_epoch, now_ms))
+    }
+
+    fn expire_tick(&mut self, py: Python<'_>, now_ms: u64) -> Vec<NativeExpiredLease> {
+        let expired = py.allow_threads(|| self.inner.expire_tick(now_ms));
+        expired
+            .into_iter()
+            .map(|e| NativeExpiredLease {
+                lease_id: e.lease_id,
+                scope: e.key.scope.as_str().to_string(),
+                resource_key: e.key.resource_key,
+                previous_owner: e.previous_owner,
+                new_fence_epoch: e.new_fence_epoch,
+            })
+            .collect()
+    }
+
+    #[getter]
+    fn active_leases(&self) -> usize {
+        self.inner.active_leases()
+    }
+
+    #[getter]
+    fn current_fence_epoch(&self) -> u64 {
+        self.inner.current_fence_epoch()
+    }
+
+    /// Create a WAL-backed `NativePdMutex` whose fence epoch survives restarts monotonically.
+    #[staticmethod]
+    #[pyo3(signature = (wal_path, tick_ms = 10, block_size = 10000))]
+    fn with_wal(wal_path: &str, tick_ms: u64, block_size: u64) -> PyResult<Self> {
+        let inner = PdMutexEngine::with_wal(tick_ms, wal_path, block_size)
+            .map_err(to_py_cluster_err)?;
+        Ok(Self { inner })
+    }
+
+    /// Atomic all-or-nothing batch acquire over `(scope, resource_key)` pairs.
+    fn acquire_batch(
+        &mut self,
+        py: Python<'_>,
+        keys: Vec<(String, String)>,
+        owner_id: &str,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> PyResult<(bool, Vec<NativeLeaseReply>)> {
+        let mut parsed_keys = Vec::with_capacity(keys.len());
+        for (scope, rk) in keys {
+            let sc = LockScope::parse(&scope).map_err(to_py_cluster_err)?;
+            parsed_keys.push(LockKey::new(sc, rk));
+        }
+        let (ok, replies) = py
+            .allow_threads(|| self.inner.acquire_batch(&parsed_keys, owner_id, ttl_ms, now_ms))
+            .map_err(to_py_cluster_err)?;
+        let py_replies = replies
+            .into_iter()
+            .map(|r| NativeLeaseReply {
+                granted: r.granted,
+                lease_id: r.lease_id,
+                fence_epoch: r.fence_epoch,
+                expires_at_ms: r.expires_at_ms,
+                current_owner: r.current_owner,
+            })
+            .collect();
+        Ok((ok, py_replies))
+    }
+
+    fn renew_batch(
+        &mut self,
+        py: Python<'_>,
+        leases: Vec<(u64, u64)>,
+        owner_id: &str,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> PyResult<(bool, Vec<NativeLeaseReply>)> {
+        let (ok, replies) = py
+            .allow_threads(|| self.inner.renew_batch(&leases, owner_id, ttl_ms, now_ms))
+            .map_err(to_py_cluster_err)?;
+        let py_replies = replies
+            .into_iter()
+            .map(|r| NativeLeaseReply {
+                granted: r.granted,
+                lease_id: r.lease_id,
+                fence_epoch: r.fence_epoch,
+                expires_at_ms: r.expires_at_ms,
+                current_owner: r.current_owner,
+            })
+            .collect();
+        Ok((ok, py_replies))
+    }
+
+    fn release_batch(
+        &mut self,
+        py: Python<'_>,
+        leases: Vec<(u64, u64)>,
+        owner_id: &str,
+        now_ms: u64,
+    ) -> (bool, Vec<NativeLeaseReply>) {
+        let (ok, replies) = py.allow_threads(|| self.inner.release_batch(&leases, owner_id, now_ms));
+        let py_replies = replies
+            .into_iter()
+            .map(|r| NativeLeaseReply {
+                granted: r.granted,
+                lease_id: r.lease_id,
+                fence_epoch: r.fence_epoch,
+                expires_at_ms: r.expires_at_ms,
+                current_owner: r.current_owner,
+            })
+            .collect();
+        (ok, py_replies)
+    }
+}
+
 /// Python module definition (`import ayaka_native`).
 #[pymodule]
 fn ayaka_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -1089,6 +1372,9 @@ fn ayaka_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeSchedulerCore>()?;
     m.add_class::<NativeArenaStats>()?;
     m.add_class::<NativeUnifiedArena>()?;
+    m.add_class::<NativeLeaseReply>()?;
+    m.add_class::<NativeExpiredLease>()?;
+    m.add_class::<NativePdMutex>()?;
     Ok(())
 }
 

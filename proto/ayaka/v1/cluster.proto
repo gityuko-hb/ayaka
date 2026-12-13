@@ -1,0 +1,105 @@
+syntax = "proto3";
+
+package ayaka.v1;
+
+// Resource lock scopes coordinated by PDMutexService across cluster nodes.
+enum LockScope {
+  LOCK_SCOPE_UNSPECIFIED = 0;
+  // Synchronizes Prefill -> Decode request handoff (key = request_id).
+  LOCK_SCOPE_REQUEST_HANDOFF = 1;
+  // Single-flight prefix computation across P-nodes (key = root_digest:block_idx).
+  LOCK_SCOPE_PREFIX_FLIGHT = 2;
+  // Pins physical KV blocks against local LRU eviction during remote transfer.
+  LOCK_SCOPE_BLOCK_TRANSFER_PIN = 3;
+  // Deduplicates concurrent L3 external storage uploads (key = digest16_hex).
+  LOCK_SCOPE_L3_OBJECT_WRITE = 4;
+}
+
+enum LockEventKind {
+  LOCK_EVENT_KIND_UNSPECIFIED = 0;
+  LOCK_EVENT_KIND_RELEASED = 1;
+  LOCK_EVENT_KIND_EXPIRED = 2;
+  LOCK_EVENT_KIND_HANDOFF = 3;
+}
+
+message LockKey {
+  LockScope scope = 1;
+  string resource_key = 2;
+}
+
+message AcquireLeaseRequest {
+  LockKey key = 1;
+  string owner_id = 2;
+  uint64 ttl_ms = 3;
+  bool wait = 4;
+  uint64 lease_id = 5;
+  uint64 expected_fence = 6;
+}
+
+message LeaseReply {
+  bool granted = 1;
+  uint64 lease_id = 2;
+  uint64 fence_epoch = 3;
+  uint64 expires_at_ms = 4;
+  string current_owner = 5;
+}
+
+message HandoffLeaseRequest {
+  uint64 lease_id = 1;
+  string from_owner = 2;
+  string to_owner = 3;
+  uint64 expected_fence = 4;
+  uint64 new_ttl_ms = 5;
+}
+
+message AcquireBatchRequest {
+  repeated LockKey keys = 1;
+  string owner_id = 2;
+  uint64 ttl_ms = 3;
+}
+
+message LeaseRef {
+  uint64 lease_id = 1;
+  uint64 expected_fence = 2;
+}
+
+message RenewBatchRequest {
+  repeated LeaseRef leases = 1;
+  string owner_id = 2;
+  uint64 ttl_ms = 3;
+}
+
+message ReleaseBatchRequest {
+  repeated LeaseRef leases = 1;
+  string owner_id = 2;
+}
+
+message BatchLeaseReply {
+  bool all_granted = 1;
+  repeated LeaseReply replies = 2;
+}
+
+message WatchKeyRequest {
+  LockKey key = 1;
+  uint64 timeout_ms = 2;
+}
+
+message LockEvent {
+  LockEventKind kind = 1;
+  LockKey key = 2;
+  uint64 fence_epoch = 3;
+  string previous_owner = 4;
+}
+
+service PDMutexService {
+  rpc Acquire(AcquireLeaseRequest) returns (LeaseReply);
+  rpc Renew(AcquireLeaseRequest) returns (LeaseReply);
+  rpc Handoff(HandoffLeaseRequest) returns (LeaseReply);
+  rpc Release(HandoffLeaseRequest) returns (LeaseReply);
+  // Atomic all-or-nothing multi-key acquire (e.g. pinning N KV blocks in 1 RPC).
+  rpc AcquireBatch(AcquireBatchRequest) returns (BatchLeaseReply);
+  rpc RenewBatch(RenewBatchRequest) returns (BatchLeaseReply);
+  rpc ReleaseBatch(ReleaseBatchRequest) returns (BatchLeaseReply);
+  // Event-driven waiter notification for PrefixFlight followers (replaces polling).
+  rpc WatchKey(WatchKeyRequest) returns (stream LockEvent);
+}
