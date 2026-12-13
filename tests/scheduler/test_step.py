@@ -46,6 +46,7 @@ def test_a_prefill_step_reads_back_what_it_was_built_with() -> None:
     step = _input()
 
     assert (step.num_requests, step.num_rows) == (2, 5)
+    assert step.prefill_count == 2
     assert step.draft_slots == (0, 0)
     assert step.table_updates == ()
 
@@ -60,7 +61,25 @@ def test_a_decode_request_may_take_several_rows_and_the_runner_fills_the_drafts(
     )
 
     assert step.num_rows == 4
+    assert step.prefill_count == 0
     assert step.draft_slots == (2, 0)
+
+
+@pytest.mark.unit
+def test_a_mixed_step_combines_prefill_chunks_and_decode_rows() -> None:
+    step = _input(
+        mode=ForwardMode.MIXED,
+        prefill_count=1,
+        rows_per_request=(4, 1),
+        start_positions=(0, 9),
+        tokens=((5, 6, 7, 8), (43,)),
+        need_logits=(False, True),
+    )
+
+    assert step.mode is ForwardMode.MIXED
+    assert step.prefill_count == 1
+    assert step.num_rows == 5
+    assert step.draft_slots == (0, 0)
 
 
 @pytest.mark.parametrize(
@@ -72,7 +91,19 @@ def test_a_decode_request_may_take_several_rows_and_the_runner_fills_the_drafts(
         ({"request_ids": (rid("a"), rid("a"))}, "twice"),
         ({"batch_rows": (1, 1)}, "one batch row"),
         ({"mode": ForwardMode.IDLE}, "cannot run in mode"),
-        ({"mode": ForwardMode.MIXED}, "cannot run in mode"),
+        ({"mode": ForwardMode.MIXED}, "MIXED step requires"),
+        ({"mode": ForwardMode.MIXED, "prefill_count": 0}, "MIXED step requires"),
+        ({"mode": ForwardMode.MIXED, "prefill_count": 2}, "MIXED step requires"),
+        ({"mode": ForwardMode.PREFILL, "prefill_count": 1}, "PREFILL step must have"),
+        (
+            {
+                "mode": ForwardMode.DECODE,
+                "prefill_count": 1,
+                "rows_per_request": (1, 1),
+                "tokens": ((5,), (8,)),
+            },
+            "DECODE step must have",
+        ),
         ({"rows_per_request": (0, 2), "tokens": ((), (8, 9))}, "at least one row"),
         ({"start_positions": (-1, 4)}, "position >= 0"),
         ({"tokens": ((5, 6), (8, 9))}, "knows all its tokens"),
