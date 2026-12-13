@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ayaka-core",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+blake2 = "0.10"
+numpy = "0.24"
+pyo3 = "0.24"
+rustc-hash = "2"
+smallvec = "1"
+thiserror = "2"
