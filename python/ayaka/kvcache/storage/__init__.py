@@ -18,8 +18,12 @@ if TYPE_CHECKING:
         KVSpec,
         LatentKVGroup,
         LatentKVSpec,
+        LoopShareBinding,
         RecurrentStateGroup,
         RecurrentStateSpec,
+        SparseIndexCodec,
+        SparseIndexGroup,
+        SparseIndexSpec,
     )
 
 __all__ = [
@@ -30,9 +34,13 @@ __all__ = [
     "LatentKVGroup",
     "LatentKVPool",
     "LatentKVSpec",
+    "LoopShareBinding",
     "RecurrentStateGroup",
     "RecurrentStatePool",
     "RecurrentStateSpec",
+    "SparseIndexCodec",
+    "SparseIndexGroup",
+    "SparseIndexSpec",
 ]
 
 _EXPORTS = {
@@ -43,8 +51,12 @@ _EXPORTS = {
         "KVSpec",
         "LatentKVGroup",
         "LatentKVSpec",
+        "LoopShareBinding",
         "RecurrentStateGroup",
         "RecurrentStateSpec",
+        "SparseIndexCodec",
+        "SparseIndexGroup",
+        "SparseIndexSpec",
     ),
 }
 

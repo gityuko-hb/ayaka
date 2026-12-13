@@ -6,8 +6,9 @@ the stored values differ for the same tokens: the model, the compute dtype, the 
 size, the cache format and the salt that isolates one tenant from another::
 
     root = blake2b(len(model_id) || model_id || dtype || codec || block_size ||
-                   CACHE_FORMAT_VERSION || lookahead || len(salt) || salt)
-    d_i  = blake2b(d_{i-1} || tokens of block i as little-endian uint32 || aux)
+                   CACHE_FORMAT_VERSION || lookahead || adapter_id || weights_revision ||
+                   num_loops || host_codec || len(salt) || salt)
+    d_i  = blake2b(d_{i-1} || tokens of block i as little-endian uint32 || aux || block_aux[i])
 
 Every integer is little-endian and every variable-length field carries its length, so two
 different inputs never concatenate to the same bytes. Digests are 16 bytes of BLAKE2b from the
@@ -31,18 +32,21 @@ import numpy as np
 from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
+
+    from ayaka.core.multimodal import ImageSpan
 
 __all__ = [
     "CACHE_FORMAT_VERSION",
     "DIGEST_SIZE",
     "ChainRoot",
     "chain_digests",
+    "image_span_block_aux",
     "root_digest",
 ]
 
 #: Version of the cached KV format; part of every root.
-CACHE_FORMAT_VERSION: Final[int] = 1
+CACHE_FORMAT_VERSION: Final[int] = 2
 
 #: Bytes of one digest.
 DIGEST_SIZE: Final[int] = 16
@@ -60,6 +64,10 @@ class ChainRoot:
         codec: The KV codec, such as ``"raw"``.
         block_size: Tokens per block.
         lookahead: Tokens beyond the block a digest depends on; 0 for plain text.
+        adapter_id: Active LoRA / adapter identifier (empty for base weights).
+        weights_revision: Optional checkpoint / weight revision tag.
+        num_loops: Recurrent transformer loop count (1 for standard non-looped models).
+        host_codec: Host-RAM KV codec name (``"raw"``, ``"fp8"``, ``"wht_int4"``).
     """
 
     model_id: str
@@ -67,10 +75,15 @@ class ChainRoot:
     codec: str
     block_size: int
     lookahead: int = 0
+    adapter_id: str = ""
+    weights_revision: str = ""
+    num_loops: int = 1
+    host_codec: str = "raw"
 
     def __post_init__(self) -> None:
         require_int(self.block_size, "block_size", minimum=1)
         require_int(self.lookahead, "lookahead")
+        require_int(self.num_loops, "num_loops", minimum=1)
 
 
 def _field(data: bytes) -> bytes:
@@ -89,8 +102,44 @@ def root_digest(root: ChainRoot, salt: str | None) -> bytes:
     hasher.update(_U32.pack(root.block_size))
     hasher.update(_U32.pack(CACHE_FORMAT_VERSION))
     hasher.update(_U32.pack(root.lookahead))
+    hasher.update(_field(root.adapter_id.encode()))
+    hasher.update(_field(root.weights_revision.encode()))
+    hasher.update(_U32.pack(root.num_loops))
+    hasher.update(_field(root.host_codec.encode()))
     hasher.update(_field((salt or "").encode()))
     return hasher.digest()
+
+
+def image_span_block_aux(
+    image_spans: Sequence[ImageSpan],
+    image_digests: Sequence[str],
+    block_size: int,
+) -> dict[int, bytes]:
+    """Build per-block auxiliary bytes for blocks overlapping multimodal :class:`ImageSpan` ranges.
+
+    Only blocks that intersect at least one ``ImageSpan`` receive an entry
+    ``mm:<img_sha256>:<offset_in_media>``; pure-text blocks are omitted (zero overhead).
+    """
+    require_int(block_size, "block_size", minimum=1)
+    if len(image_spans) != len(image_digests):
+        raise ValueError(
+            f"image_spans ({len(image_spans)}) and image_digests ({len(image_digests)}) "
+            "must have the same length"
+        )
+    parts: dict[int, list[bytes]] = {}
+    for span, img_sha256 in zip(image_spans, image_digests, strict=True):
+        start_tok = span.token_offset
+        end_tok = span.token_offset + span.token_count
+        if end_tok <= start_tok:
+            continue
+        first_blk = start_tok // block_size
+        last_blk = (end_tok - 1) // block_size
+        for blk_idx in range(first_blk, last_blk + 1):
+            blk_start = blk_idx * block_size
+            offset_in_media = max(0, blk_start - start_tok)
+            entry = f"mm:{img_sha256}:{offset_in_media}".encode()
+            parts.setdefault(blk_idx, []).append(_field(entry))
+    return {blk_idx: b"".join(entries) for blk_idx, entries in parts.items()}
 
 
 def chain_digests(
@@ -100,6 +149,7 @@ def chain_digests(
     *,
     aux: bytes = b"",
     lookahead: int = 0,
+    block_aux: Mapping[int, bytes] | None = None,
 ) -> list[bytes]:
     """Digests of the full blocks of ``token_ids``, chained from ``parent``.
 
@@ -107,8 +157,10 @@ def chain_digests(
         parent: The root, or the digest of the block just before ``token_ids``.
         token_ids: Tokens that start on a block boundary; a partial last block is ignored.
         block_size: Tokens per block.
-        aux: Extra bytes folded into every block (a media hash later); empty for text.
+        aux: Extra bytes folded into every block; empty for plain text.
         lookahead: Extra trailing tokens after each block that its KV depends on.
+        block_aux: Optional per-block auxiliary bytes keyed by 0-based block index
+            (for example from :func:`image_span_block_aux`); pure-text blocks skip it.
 
     Returns:
         One digest per complete hashable block, in order.
@@ -128,6 +180,10 @@ def chain_digests(
         hasher.update(view[index * stride : (index + 1) * stride + tail])
         if aux:
             hasher.update(aux)
+        if block_aux is not None:
+            per_block = block_aux.get(index)
+            if per_block:
+                hasher.update(per_block)
         previous = hasher.digest()
         digests.append(previous)
     return digests

@@ -8,12 +8,14 @@ from dataclasses import replace
 
 import pytest
 
+from ayaka.core.multimodal import ImageSpan
 from ayaka.kvcache.prefix import hashing
 from ayaka.kvcache.prefix.hashing import (
     CACHE_FORMAT_VERSION,
     DIGEST_SIZE,
     ChainRoot,
     chain_digests,
+    image_span_block_aux,
     root_digest,
 )
 
@@ -35,25 +37,30 @@ def _manual_root(identity: ChainRoot, salt: str) -> bytes:
         + struct.pack("<I", identity.block_size)
         + struct.pack("<I", CACHE_FORMAT_VERSION)
         + struct.pack("<I", identity.lookahead)
+        + field(identity.adapter_id.encode())
+        + field(identity.weights_revision.encode())
+        + struct.pack("<I", identity.num_loops)
+        + field(identity.host_codec.encode())
         + field(salt.encode())
     )
     return hashlib.blake2b(payload, digest_size=16).digest()
 
 
 def test_the_root_follows_the_documented_layout() -> None:
+    assert CACHE_FORMAT_VERSION == 2
     assert root_digest(_IDENTITY, "tenant") == _manual_root(_IDENTITY, "tenant")
     assert len(root_digest(_IDENTITY, None)) == DIGEST_SIZE
 
 
 def test_fixed_vectors_catch_a_silent_format_change() -> None:
-    # Recomputed from the layout in the module docstring; change only with a version bump.
+    # Recomputed from the v2 layout in the module docstring; change only with a version bump.
     root = root_digest(_IDENTITY, None)
     chain = chain_digests(root, [1, 2, 3, 4, 5, 6, 7, 8], 4)
 
-    assert root.hex() == "e499ceb10cddaf9c9f88fe08f2c238e3"
+    assert root.hex() == "c70a58eeb265542e581e55b8e72c21a7"
     assert [d.hex() for d in chain] == [
-        "257c3f2ae96f095040cb36829f09ddd8",
-        "f730581d6ee5e1dfd1a551222619e215",
+        "ea3f843e088669c662b0be989fbf362c",
+        "9b9e6237484b353ef59245ade6d522bd",
     ]
 
 
@@ -65,6 +72,10 @@ def test_fixed_vectors_catch_a_silent_format_change() -> None:
         replace(_IDENTITY, codec="fp8"),
         replace(_IDENTITY, block_size=8),
         replace(_IDENTITY, lookahead=1),
+        replace(_IDENTITY, adapter_id="lora-a"),
+        replace(_IDENTITY, weights_revision="rev-2"),
+        replace(_IDENTITY, num_loops=2),
+        replace(_IDENTITY, host_codec="wht_int4"),
     ],
 )
 def test_every_identity_field_changes_the_root(changed: ChainRoot) -> None:
@@ -127,3 +138,41 @@ def test_aux_bytes_change_the_digest() -> None:
     root = root_digest(_IDENTITY, None)
 
     assert chain_digests(root, [1, 2, 3, 4], 4, aux=b"img") != chain_digests(root, [1, 2, 3, 4], 4)
+
+
+@pytest.mark.unit
+def test_multi_lora_and_host_codec_isolate_root_digests() -> None:
+    base = root_digest(_IDENTITY, None)
+    lora_a = root_digest(replace(_IDENTITY, adapter_id="lora-sales"), None)
+    lora_b = root_digest(replace(_IDENTITY, adapter_id="lora-code"), None)
+    wht = root_digest(replace(_IDENTITY, host_codec="wht_int4"), None)
+    looped = root_digest(replace(_IDENTITY, num_loops=2), None)
+
+    assert len({base, lora_a, lora_b, wht, looped}) == 5
+
+
+@pytest.mark.unit
+def test_multimodal_per_block_aux_preserves_text_prefix_and_isolates_image_blocks() -> None:
+    root = root_digest(_IDENTITY, None)
+    # 12 tokens -> 3 blocks of 4: block 0 is pure text, blocks 1..2 hold an ImageSpan [4..10).
+    tokens = list(range(1, 13))
+    span = ImageSpan(image_index=0, token_offset=4, token_count=6)
+    aux_a = image_span_block_aux([span], ["sha256_img_a"], block_size=4)
+    aux_b = image_span_block_aux([span], ["sha256_img_b"], block_size=4)
+
+    assert 0 not in aux_a
+    assert set(aux_a) == {1, 2}
+    assert b"mm:sha256_img_a:0" in aux_a[1]
+    assert b"mm:sha256_img_a:4" in aux_a[2]
+
+    plain = chain_digests(root, tokens, 4)
+    digests_a = chain_digests(root, tokens, 4, block_aux=aux_a)
+    digests_b = chain_digests(root, tokens, 4, block_aux=aux_b)
+
+    # Pure-text block 0 is identical across plain text and both images.
+    assert digests_a[0] == plain[0]
+    assert digests_b[0] == plain[0]
+    # Blocks touching the image differ from plain text and from each other.
+    assert digests_a[1] != plain[1]
+    assert digests_a[1] != digests_b[1]
+    assert digests_a[2] != digests_b[2]
