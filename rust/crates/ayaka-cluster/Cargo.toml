@@ -1,0 +1,12 @@
+[package]
+name = "ayaka-cluster"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Fenced PDMutex, PD disaggregation coordinator, L3 storage tracker, and peer KV leases for Ayaka"
+
+[dependencies]
+ayaka-core = { path = "../ayaka-core" }
+indexmap.workspace = true
+rustc-hash.workspace = true
+thiserror.workspace = true

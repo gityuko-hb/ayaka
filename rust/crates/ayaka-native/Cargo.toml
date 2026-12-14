@@ -14,6 +14,7 @@ default = []
 extension-module = ["pyo3/extension-module"]
 
 [dependencies]
+ayaka-cluster = { path = "../ayaka-cluster" }
 ayaka-core = { path = "../ayaka-core" }
 numpy.workspace = true
 pyo3.workspace = true
