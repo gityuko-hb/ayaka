@@ -149,6 +149,8 @@ class Scheduler:
         # Aliases of the roster's dicts, which it never rebinds.
         self._requests = self._roster.live
         self._running = self._roster.running
+        self._running_prefill = self._roster.running_prefill
+        self._running_decode = self._roster.running_decode
         self._awaiting = self._roster.awaiting
         # The steps handed out and not answered yet, oldest first: one, or two when the next
         # step was planned ahead.
@@ -257,7 +259,7 @@ class Scheduler:
         live = Request.from_tokenized(
             request, arrival=self._clock(), deadline=deadline, blocked_on=blocked_on
         )
-        self._requests[request_id] = live
+        self._roster.add(live)
         self._queue.push(live)
 
     def abort(self, request_id: RequestId, reason: FinishReason = FinishReason.CANCELLED) -> bool:
@@ -273,7 +275,7 @@ class Scheduler:
         request = self._requests.get(request_id)
         if request is None:
             return False
-        if any(request_id in flight.request_ids for flight in self._flights):
+        if any(request_id in flight.request_id_set for flight in self._flights):
             if request.abort_reason is None:
                 request.abort_reason = reason
             return True
@@ -319,7 +321,7 @@ class Scheduler:
                 return None
 
     def _plan(self, lookahead: Mapping[RequestId, int]) -> StepInput | None:
-        ready = any(not r.is_prefilling for r in self._running.values())
+        ready = bool(self._running_decode)
         if ready and self._mixes(lookahead):
             mixed = self._plan_mixed()
             if mixed is not None:
@@ -348,14 +350,12 @@ class Scheduler:
         The decoding requests come first and take one token of the budget each; prefill chunks
         fill the rest. With no chunk to add, there is nothing to mix and the plain steps decide.
         """
-        decoding = [
-            r for r in self._running.values() if not r.is_prefilling and r.pending is not None
-        ]
+        decoding = [r for r in self._running_decode.values() if r.pending is not None]
         if not decoding:
             return None
         has_prefill_work = (
-            any(r.is_prefilling for r in self._running.values())
-            or any(not r.images for r in self._roster.preempted)
+            bool(self._running_prefill)
+            or any(not r.images for r in self._roster.preempted.values())
             or self._queue.peek() is not None
         )
         if not has_prefill_work:
@@ -402,10 +402,9 @@ class Scheduler:
     ) -> list[tuple[Request, int]]:
         """Continue the prefills that are half done, else resume or admit requests, in budget."""
         chunks: list[tuple[Request, int]] = []
-        partial = [r for r in self._running.values() if r.is_prefilling]
-        if partial:
+        if self._running_prefill:
             block_size = self._kv.block_size
-            for request in partial:
+            for request in self._running_prefill.values():
                 if budget <= 0:
                     break
                 if not allow_images and request.images:
@@ -424,7 +423,7 @@ class Scheduler:
         else:
             now = self._clock()
             while self._roster.preempted and budget > 0 and len(self._running) < self._max_running:
-                resuming = self._roster.preempted[0]
+                resuming = next(iter(self._roster.preempted.values()))
                 if not allow_images and resuming.images:
                     break
                 tokens = resuming.prefill_tokens()
@@ -448,7 +447,7 @@ class Scheduler:
                 )
                 if not size:
                     break
-                self._roster.preempted.pop(0)
+                self._roster.preempted.popitem(last=False)
                 resuming.computed = start
                 resuming.pending_state_restore = (
                     match.checkpoint_digest if match is not None and match.num_tokens > 0 else None
@@ -458,7 +457,7 @@ class Scheduler:
                     resuming.preempted_since = None
                 resuming.row = self._kv.table.row_of(resuming.request_id)
                 resuming.move_to(RequestStatus.RUNNING)
-                self._running[resuming.request_id] = resuming
+                self._roster.mark_running(resuming)
                 chunks.append((resuming, size))
                 budget -= size
             while (
@@ -510,7 +509,7 @@ class Scheduler:
                         earlier.passed_over += 1
                 head.row = self._kv.table.row_of(head.request_id)
                 head.move_to(RequestStatus.RUNNING)
-                self._running[head.request_id] = head
+                self._roster.mark_running(head)
                 if match is not None and match.digests[match.num_blocks :]:
                     self._inflight_prefixes.register(
                         head.request_id, match.digests[match.num_blocks :]
@@ -570,8 +569,8 @@ class Scheduler:
 
     def _plan_decode(self, lookahead: Mapping[RequestId, int]) -> StepInput | None:
         entries: list[tuple[Request, int, tuple[TokenId, ...], bool]] = []
-        for request in self._running.values():
-            if request.is_prefilling or request.pending is None:
+        for request in self._running_decode.values():
+            if request.pending is None:
                 continue
             rows = grant_rows(
                 self._kv,
@@ -636,8 +635,7 @@ class Scheduler:
             return None
         if self._queue or self._roster.preempted or self._kv.state_slots is not None:
             return None
-        members = set(flight.request_ids)
-        if any(request_id not in members for request_id in self._running):
+        if any(request_id not in flight.request_id_set for request_id in self._running):
             return None
         requests: list[Request] = []
         for request_id in flight.request_ids:
@@ -745,11 +743,16 @@ class Scheduler:
             raise EngineError("an error answer for a step planned ahead of: call retreat() first")
         self._flights.popleft()
         # A request in the step planned ahead keeps its KV until that step is answered too.
-        later = {request_id for step in self._flights for request_id in step.request_ids}
-        releasable = (
-            frozenset(output.request_ids if output.releasable is None else output.releasable)
-            - later
+        base_releasable = (
+            flight.request_id_set if output.releasable is None else frozenset(output.releasable)
         )
+        if self._flights:
+            later: set[RequestId] = set()
+            for step in self._flights:
+                later.update(step.request_id_set)
+            releasable = base_releasable - later
+        else:
+            releasable = base_releasable
         self._roster.release(releasable)
         now = self._clock()
         emitted = 0
@@ -874,6 +877,7 @@ class Scheduler:
                         f"token, got {len(produced)}"
                     )
                 emitted, reason, stop = request.accept(produced, self._eos, self._max_model_len)
+                self._roster.mark_decode(request.request_id)
         elif flight.advanced:
             # run_ahead() already committed the row and put a placeholder for this token.
             if len(produced) != 1 or request.output[-1:] != [placeholder_token(index)]:

@@ -27,15 +27,24 @@ def select_victim(running: Iterable[Request], policy: PreemptionPolicyName) -> R
     Raises:
         ValueError: If ``running`` is empty.
     """
-    candidates = list(reversed(list(running)))
-    if not candidates:
-        raise ValueError("cannot select a preemption victim from an empty running set")
+    victim: Request | None = None
     if policy == "lowest_progress":
-        return max(
-            candidates,
-            key=lambda req: (-req.priority, -len(req.output), -req.computed, req.arrival),
-        )
-    return max(candidates, key=lambda req: (-req.priority, req.arrival))
+        best_progress: tuple[int, int, int, float] | None = None
+        for req in running:
+            key = (-req.priority, -len(req.output), -req.computed, req.arrival)
+            if best_progress is None or key >= best_progress:
+                best_progress = key
+                victim = req
+    else:
+        best_newest: tuple[int, float] | None = None
+        for req in running:
+            key_newest = (-req.priority, req.arrival)
+            if best_newest is None or key_newest >= best_newest:
+                best_newest = key_newest
+                victim = req
+    if victim is None:
+        raise ValueError("cannot select a preemption victim from an empty running set")
+    return victim
 
 
 def preempted_timeout_error(request: Request, elapsed: float) -> ErrorInfo:

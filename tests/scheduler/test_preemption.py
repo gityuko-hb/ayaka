@@ -52,6 +52,23 @@ def test_select_victim_respects_priority_and_policy() -> None:
     assert select_victim([r3, r2], "lowest_progress").request_id == RequestId("r3")
 
 
+@pytest.mark.unit
+def test_select_victim_single_pass_tie_breaking_and_empty_error() -> None:
+    r1 = Request.from_tokenized(make_request("r1", 4, max_tokens=4, priority=0), arrival=5.0)
+    r2 = Request.from_tokenized(make_request("r2", 4, max_tokens=4, priority=0), arrival=5.0)
+    r3 = Request.from_tokenized(make_request("r3", 4, max_tokens=4, priority=0), arrival=5.0)
+
+    # Exact ties pick the last candidate in iteration order (most recently admitted),
+    # even when passed as a one-shot generator.
+    assert select_victim((r for r in (r1, r2, r3)), "newest").request_id == RequestId("r3")
+    assert select_victim((r for r in (r1, r2, r3)), "lowest_progress").request_id == RequestId("r3")
+
+    with pytest.raises(ValueError, match="empty"):
+        select_victim((), "newest")
+    with pytest.raises(ValueError, match="empty"):
+        select_victim((), "lowest_progress")
+
+
 def test_pressure_watermark_pauses_admission_then_resumes() -> None:
     # 11 blocks = 10 usable blocks (block_size=4). At 0.60 high threshold, >= 6 blocks pauses.
     kv = make_kv(num_blocks=11, max_requests=4, max_blocks=10)

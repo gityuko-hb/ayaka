@@ -9,12 +9,13 @@ contract.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections import OrderedDict
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from ayaka.core.errors import CapacityError, RequestTimeout
 from ayaka.core.types import FinishReason, ForwardMode
-from ayaka.scheduler.preemption import preempted_timeout_error
+from ayaka.scheduler.preemption import preempted_timeout_error, select_victim
 from ayaka.scheduler.request import Request, RequestEvent, RequestStatus
 
 if TYPE_CHECKING:
@@ -44,6 +45,10 @@ class InFlight:
     #: holds the pending tokens it replaced.
     advanced: bool = False
     prior: tuple[TokenId | None, ...] = ()
+    request_id_set: frozenset[RequestId] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "request_id_set", frozenset(self.request_ids))
 
 
 class Roster:
@@ -59,8 +64,11 @@ class Roster:
         self._queue = queue
         self.live: dict[RequestId, Request] = {}
         self.running: dict[RequestId, Request] = {}
-        self.preempted: list[Request] = []
+        self.running_prefill: dict[RequestId, Request] = {}
+        self.running_decode: dict[RequestId, Request] = {}
+        self.preempted: OrderedDict[RequestId, Request] = OrderedDict()
         self.awaiting: dict[RequestId, Request] = {}
+        self._deadline_requests: dict[RequestId, Request] = {}
         self.events: list[RequestEvent] = []
         # Ends, preemptions and frees since the last stats were taken.
         self.finished = 0
@@ -68,6 +76,32 @@ class Roster:
         self.failed = 0
         self.settled = 0
         self.preempted_step = 0
+
+    def add(self, request: Request) -> None:
+        """Record a newly queued request in ``live`` and deadline tracking."""
+        request_id = request.request_id
+        self.live[request_id] = request
+        if request.deadline is not None:
+            self._deadline_requests[request_id] = request
+
+    def mark_running(self, request: Request) -> None:
+        """Register a running request in ``running`` and its active phase map."""
+        request_id = request.request_id
+        self.running[request_id] = request
+        if request.is_prefilling:
+            self.running_decode.pop(request_id, None)
+            self.running_prefill[request_id] = request
+        else:
+            self.running_prefill.pop(request_id, None)
+            self.running_decode[request_id] = request
+
+    def mark_decode(self, request_id: RequestId) -> None:
+        """Move a running request from prefill tracking to decode tracking."""
+        request = self.running_prefill.pop(request_id, None)
+        if request is not None:
+            self.running_decode[request_id] = request
+        elif request_id in self.running:
+            self.running_decode[request_id] = self.running[request_id]
 
     def take_counts(self) -> tuple[int, int, int, int, int]:
         """``(finished, aborted, failed, settled, preempted)`` since last call, then reset."""
@@ -81,6 +115,8 @@ class Roster:
 
     def release(self, request_ids: Collection[RequestId]) -> None:
         """Free the KV of finished requests the runner now lists as releasable."""
+        if not self.awaiting:
+            return
         for request_id in request_ids:
             if self.awaiting.pop(request_id, None) is not None:
                 self._kv.free(request_id)
@@ -115,11 +151,14 @@ class Roster:
         if request.status is RequestStatus.WAITING:
             self._queue.remove(request_id)
         elif request.status is RequestStatus.PREEMPTED:
-            self.preempted = [r for r in self.preempted if r.request_id != request_id]
+            self.preempted.pop(request_id, None)
         request.move_to(RequestStatus.FINISHED)
         request.finish_reason = reason
         del self.live[request_id]
+        self._deadline_requests.pop(request_id, None)
         self.running.pop(request_id, None)
+        self.running_prefill.pop(request_id, None)
+        self.running_decode.pop(request_id, None)
         if holds_kv:
             if release:
                 self._kv.free(request_id)
@@ -154,13 +193,15 @@ class Roster:
         self._kv.free(request_id)
         request.move_to(RequestStatus.PREEMPTED)
         self.running.pop(request_id, None)
+        self.running_prefill.pop(request_id, None)
+        self.running_decode.pop(request_id, None)
         request.row = -1
         request.computed = 0
         request.pending_state_restore = None
         request.resuming = True
         request.preempted_count += 1
         request.preempted_since = now
-        self.preempted.append(request)
+        self.preempted[request_id] = request
         self.preempted_step += 1
         self.settled += 1
 
@@ -171,36 +212,40 @@ class Roster:
         preemption_timeout: float | None = None,
     ) -> None:
         """End waiting, running and preempted requests past their deadlines or timeouts."""
-        for request in (*self._queue, *self.running.values()):
-            waited = (
-                request.status is RequestStatus.WAITING
-                and queue_timeout is not None
-                and now - request.arrival > queue_timeout
-            )
-            if waited or (request.deadline is not None and now > request.deadline):
-                self.finish(
-                    request, FinishReason.TIMEOUT, error=timeout_error(request), release=True
-                )
-        for request in tuple(self.preempted):
-            if request.deadline is not None and now > request.deadline:
-                self.finish(
-                    request, FinishReason.TIMEOUT, error=timeout_error(request), release=True
-                )
-                continue
-            if preemption_timeout is not None and request.preempted_since is not None:
-                elapsed = request.preempted_seconds + max(0.0, now - request.preempted_since)
-                if elapsed > preemption_timeout:
+        if (
+            queue_timeout is None
+            and not self._deadline_requests
+            and (preemption_timeout is None or not self.preempted)
+        ):
+            return
+        if queue_timeout is not None and self._queue:
+            for request in tuple(self._queue):
+                waited = now - request.arrival > queue_timeout
+                if waited or (request.deadline is not None and now > request.deadline):
                     self.finish(
-                        request,
-                        FinishReason.TIMEOUT,
-                        error=preempted_timeout_error(request, elapsed),
-                        release=True,
+                        request, FinishReason.TIMEOUT, error=timeout_error(request), release=True
                     )
+        if self._deadline_requests:
+            for request in tuple(self._deadline_requests.values()):
+                if request.deadline is not None and now > request.deadline:
+                    self.finish(
+                        request, FinishReason.TIMEOUT, error=timeout_error(request), release=True
+                    )
+        if preemption_timeout is not None and self.preempted:
+            for request in tuple(self.preempted.values()):
+                if request.preempted_since is not None:
+                    elapsed = request.preempted_seconds + max(0.0, now - request.preempted_since)
+                    if elapsed > preemption_timeout:
+                        self.finish(
+                            request,
+                            FinishReason.TIMEOUT,
+                            error=preempted_timeout_error(request, elapsed),
+                            release=True,
+                        )
 
     def shed_stalled(self) -> None:
         """No running request could take its next rows: end the lowest-ranked one."""
-        # ``max`` keeps the first of equal keys, so walking newest-first picks the latest admitted.
-        victim = max(reversed(self.running.values()), key=lambda r: (-r.priority, r.arrival))
+        victim = select_victim(self.running.values(), "newest")
         self.finish(
             victim,
             FinishReason.LENGTH,
@@ -235,7 +280,7 @@ class Roster:
         """With nothing running, end a preempted head request that still cannot fit KV."""
         if not self.preempted or self.awaiting:
             return False
-        head = self.preempted[0]
+        head = next(iter(self.preempted.values()))
         self.finish(
             head,
             FinishReason.LENGTH,
