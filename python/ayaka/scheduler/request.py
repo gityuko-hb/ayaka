@@ -152,6 +152,7 @@ class Request:
     output: list[TokenId] = field(default_factory=list[int])
     row: int = -1
     computed: int = 0
+    inflight_rows: int = 0
     pending: TokenId | None = None
     abort_reason: FinishReason | None = None
     finish_reason: FinishReason | None = None

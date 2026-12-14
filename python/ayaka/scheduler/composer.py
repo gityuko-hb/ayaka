@@ -111,6 +111,8 @@ def _plan_prefill_entries(
         for request in roster.running_prefill.values():
             if remaining <= 0:
                 break
+            if request.inflight_rows > 0:
+                continue
             chunk = next_chunk(
                 request.prefill_target,
                 request.computed,
@@ -230,11 +232,15 @@ def _plan_decode_entries(
     for request in roster.running_decode.values():
         if request.pending is None:
             continue
+        left = request.tokens_left(max_model_len)
+        if request.inflight_rows > 0 and left <= request.inflight_rows:
+            continue
         rows = grant_rows(
             kv,
             request,
             lookahead.get(request.request_id, 0),
-            request.tokens_left(max_model_len),
+            left,
+            inflight_rows=request.inflight_rows,
         )
         if rows:
             entries.append((request, rows, (request.pending,), True))
