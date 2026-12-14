@@ -11,6 +11,12 @@ from typing import TYPE_CHECKING
 from ayaka.utils.lazy_exports import build_lazy_exports
 
 if TYPE_CHECKING:
+    from ayaka.scheduler.backend import (
+        NativeSchedulerAdapter,
+        SchedulerBackendInfo,
+        native_scheduler_available,
+        resolve_scheduler_backend,
+    )
     from ayaka.scheduler.preemption import (
         DropRecomputePolicy,
         PreemptionPolicy,
@@ -25,6 +31,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DropRecomputePolicy",
+    "NativeSchedulerAdapter",
     "PreemptState",
     "PreemptionPolicy",
     "Request",
@@ -32,15 +39,24 @@ __all__ = [
     "RequestQueue",
     "RequestStatus",
     "Scheduler",
+    "SchedulerBackendInfo",
     "SchedulingPolicy",
     "StepInput",
     "StepOutput",
     "SwapHandle",
     "SwapToHostPolicy",
     "by_slo_slack",
+    "native_scheduler_available",
+    "resolve_scheduler_backend",
 ]
 
 _EXPORTS = {
+    "backend": (
+        "NativeSchedulerAdapter",
+        "SchedulerBackendInfo",
+        "native_scheduler_available",
+        "resolve_scheduler_backend",
+    ),
     "preemption": (
         "DropRecomputePolicy",
         "PreemptState",

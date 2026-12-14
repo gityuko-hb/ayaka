@@ -12,6 +12,17 @@ from ayaka.utils.lazy_exports import build_lazy_exports
 
 if TYPE_CHECKING:
     from ayaka.kvcache.arena import ArenaStats, BandKind, MoveOp, UnifiedArena
+    from ayaka.kvcache.backend import (
+        BlockLedgerBackend,
+        NativeBlockLedgerBackend,
+        NativePrefixBackend,
+        PrefixBackend,
+        PythonBlockLedgerBackend,
+        PythonPrefixBackend,
+        create_kv_backend,
+        create_prefix_backend,
+        native_kvcache_available,
+    )
     from ayaka.kvcache.blocks import Block, BlockPool
     from ayaka.kvcache.codecs import (
         WHT_INT4_SUPPORTED_HEAD_DIMS,
@@ -52,6 +63,7 @@ __all__ = [
     "ArenaStats",
     "BandKind",
     "Block",
+    "BlockLedgerBackend",
     "BlockPool",
     "BlockTable",
     "Fp8HostCodec",
@@ -70,10 +82,15 @@ __all__ = [
     "LatentKVSpec",
     "LayerPromoteHandle",
     "MoveOp",
+    "NativeBlockLedgerBackend",
+    "NativePrefixBackend",
+    "PrefixBackend",
     "PrefixCache",
     "PrefixMatch",
     "PressureLevel",
     "PressureThresholds",
+    "PythonBlockLedgerBackend",
+    "PythonPrefixBackend",
     "RawHostCodec",
     "RecurrentStateGroup",
     "RecurrentStatePool",
@@ -83,13 +100,27 @@ __all__ = [
     "StateSlotPool",
     "UnifiedArena",
     "WhtInt4HostCodec",
+    "create_kv_backend",
+    "create_prefix_backend",
     "evaluate_pressure",
+    "native_kvcache_available",
     "plan_pool_resize",
     "resolve_host_codec",
 ]
 
 _EXPORTS = {
     "arena": ("ArenaStats", "BandKind", "MoveOp", "UnifiedArena"),
+    "backend": (
+        "BlockLedgerBackend",
+        "NativeBlockLedgerBackend",
+        "NativePrefixBackend",
+        "PrefixBackend",
+        "PythonBlockLedgerBackend",
+        "PythonPrefixBackend",
+        "create_kv_backend",
+        "create_prefix_backend",
+        "native_kvcache_available",
+    ),
     "blocks": ("Block", "BlockPool"),
     "codecs": (
         "WHT_INT4_SUPPORTED_HEAD_DIMS",
