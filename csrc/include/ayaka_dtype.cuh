@@ -10,6 +10,42 @@
 
 namespace ayaka {
 
+template <typename T>
+__device__ __forceinline__ float to_float(T v);
+
+template <>
+__device__ __forceinline__ float to_float<__nv_bfloat16>(__nv_bfloat16 v) {
+    return __bfloat162float(v);
+}
+
+template <>
+__device__ __forceinline__ float to_float<__half>(__half v) {
+    return __half2float(v);
+}
+
+template <>
+__device__ __forceinline__ float to_float<float>(float v) {
+    return v;
+}
+
+template <typename T>
+__device__ __forceinline__ T from_float(float v);
+
+template <>
+__device__ __forceinline__ __nv_bfloat16 from_float<__nv_bfloat16>(float v) {
+    return __float2bfloat16(v);
+}
+
+template <>
+__device__ __forceinline__ __half from_float<__half>(float v) {
+    return __float2half(v);
+}
+
+template <>
+__device__ __forceinline__ float from_float<float>(float v) {
+    return v;
+}
+
 __device__ __forceinline__ float load_as_f32(const void* ptr, int64_t idx, int32_t dtype) {
     if (dtype == AYAKA_DTYPE_BF16) {
         return __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(ptr)[idx]);

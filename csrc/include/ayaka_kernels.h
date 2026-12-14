@@ -245,6 +245,29 @@ AYAKA_API int32_t ayaka_symm_allreduce_1shot(
     void* stream
 );
 
+/* Universal-SM 3-bit LUT-3 (W3A16) weight-only linear GEMM/GEMV.
+ * x:          [M, K] in compute dtype (BF16/FP16/FP32)
+ * qweight:    [N, (K / 32) * 3] int32 (32 3-bit indices packed per 3 uint32 words)
+ * scales:     [N, K / group_size] in compute dtype
+ * lut:        [8] float32 codebook (e.g. Lloyd-Max 3-bit or uniform symmetric)
+ * bias:       optional [N] in compute dtype (or NULL)
+ * out:        [M, N] in compute dtype
+ */
+AYAKA_API int32_t ayaka_lut3_linear(
+    const void* x,
+    const int32_t* qweight,
+    const void* scales,
+    const float* lut,
+    const void* bias,
+    void* out,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t group_size,
+    int32_t dtype,
+    void* stream
+);
+
 #ifdef __cplusplus
 }
 #endif

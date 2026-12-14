@@ -11,7 +11,7 @@ if TYPE_CHECKING:
 
     from ayaka.ops.linear import W4Packing
 
-__all__ = ["linear", "scaled_linear", "w4a16_linear"]
+__all__ = ["linear", "lut3_linear", "scaled_linear", "w4a16_linear"]
 
 
 def linear(
@@ -61,3 +61,17 @@ def w4a16_linear(
         symmetric=symmetric,
         zp_offset=zp_offset,
     )
+
+
+def lut3_linear(
+    x: torch.Tensor,
+    qweight: torch.Tensor,
+    scales: torch.Tensor,
+    lut: torch.Tensor,
+    bias: torch.Tensor | None,
+    out: torch.Tensor,
+    *,
+    group_size: int = 128,
+) -> None:
+    """3-bit LUT-3 weight-only linear projection (delegates to native CUDA / torch)."""
+    torch_linear.lut3_linear(x, qweight, scales, lut, bias, out, group_size=group_size)
