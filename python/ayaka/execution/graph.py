@@ -510,6 +510,7 @@ class GraphRunner:
                 step.start_positions,
                 bucket,
                 self._sealkv_graph_bufs,
+                slot=step.step_id & 1,
             )
         if staged_hook is not None:
             staged_hook()

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from ayaka.core.errors import (
     AyakaError,
@@ -186,7 +186,7 @@ def library_versions(backends: Iterable[str]) -> dict[str, str]:
 
 def free_device_bytes(device: DeviceConfig) -> tuple[DeviceInfo, int]:
     """Return the configured device and its free memory before this engine takes any."""
-    from ayaka.device.info import probe_devices
+    from ayaka.device.info import DeviceInfo, probe_devices
 
     wanted = device.device_index or 0
     for found in probe_devices():
@@ -201,6 +201,31 @@ def free_device_bytes(device: DeviceConfig) -> tuple[DeviceInfo, int]:
                     context={"device": device.device},
                 )
             return found, free
+    if device.device_type == "cuda":
+        # Fallback to PyTorch CUDA runtime when nvidia-ml-py (pynvml) is not installed
+        # (common on Windows workstations with CUDA Toolkit + PyTorch).
+        try:
+            import torch
+
+            if torch.cuda.is_available() and wanted < torch.cuda.device_count():
+                free_b, total_b = torch.cuda.mem_get_info(wanted)
+                get_props: Any = getattr(torch.cuda, "get_device_properties")  # noqa: B009
+                props: Any = get_props(wanted)
+                if free_b > 0:
+                    return (
+                        DeviceInfo(
+                            kind="cuda",
+                            index=wanted,
+                            name=str(props.name),
+                            total_bytes=int(total_b),
+                            free_bytes=int(free_b),
+                            compute_capability=(int(props.major), int(props.minor)),
+                            num_sms=int(props.multi_processor_count),
+                        ),
+                        int(free_b),
+                    )
+        except Exception:  # noqa: S110 - fall through to CapabilityError
+            pass
     raise CapabilityError(
         f"device.{device.device}",
         detail=f"no {device.device} device was found",

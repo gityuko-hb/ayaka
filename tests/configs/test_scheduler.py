@@ -14,7 +14,7 @@ class TestSchedulerConfig:
         config = SchedulerConfig()
 
         assert config.max_running is None
-        assert config.max_tokens_per_step == 2048
+        assert config.max_tokens_per_step == 8192
         assert config.max_waiting == 1024
         assert config.policy == "fcfs"
         assert config.max_consecutive_prefills == 2

@@ -11,8 +11,9 @@ from __future__ import annotations
 
 import importlib
 import logging
+import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -49,7 +50,7 @@ class SchedulerBackendInfo:
     """Resolved scheduler backend selection and availability details."""
 
     requested: SchedulerBackendName
-    active: SchedulerBackendName
+    active: Literal["python", "rust"]
     native_available: bool
 
 
@@ -63,15 +64,36 @@ def native_scheduler_available() -> bool:
 
 
 def resolve_scheduler_backend(requested: SchedulerBackendName = "python") -> SchedulerBackendInfo:
-    """Resolve ``requested`` scheduler backend, falling back cleanly to pure Python."""
+    """Resolve ``requested`` scheduler backend, honoring ``AYAKA_SCHEDULER_BACKEND`` and falling
+    back cleanly to pure Python when ``ayaka_native`` is unavailable.
+    """
+    env_override = os.environ.get("AYAKA_SCHEDULER_BACKEND", "").strip().lower()
+    effective: SchedulerBackendName = requested
+    if env_override == "auto":
+        effective = "auto"
+    elif env_override == "python":
+        effective = "python"
+    elif env_override == "rust":
+        effective = "rust"
+
     avail = native_scheduler_available()
-    if requested == "rust" and not avail:
+    if effective == "auto":
+        return SchedulerBackendInfo(
+            requested=effective,
+            active="rust" if avail else "python",
+            native_available=avail,
+        )
+    if effective == "rust" and not avail:
         _LOG.warning(
             "scheduler.backend='rust' requested but ayaka_native is not built; "
             "falling back to pure-Python scheduler"
         )
-        return SchedulerBackendInfo(requested=requested, active="python", native_available=False)
-    return SchedulerBackendInfo(requested=requested, active=requested, native_available=avail)
+        return SchedulerBackendInfo(requested=effective, active="python", native_available=False)
+    return SchedulerBackendInfo(
+        requested=effective,
+        active=effective,
+        native_available=avail,
+    )
 
 
 class NativeSchedulerAdapter:

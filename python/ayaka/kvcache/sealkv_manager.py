@@ -88,7 +88,7 @@ class _RequestLedger:
 
 @dataclass(slots=True)
 class SealKVGraphBuffers:
-    """Fixed-address GPU + pinned host staging buffers for CUDA-Graph SealKV decode."""
+    """Fixed-address GPU + 2-slot double-buffered pinned host staging for CUDA-Graph SealKV."""
 
     max_batch: int
     max_blocks: int
@@ -99,6 +99,9 @@ class SealKVGraphBuffers:
     host_block_table: Tensor
     host_kv_lengths: Tensor
     host_row_positions: Tensor
+    _host_block_table_alt: Tensor
+    _host_kv_lengths_alt: Tensor
+    _host_row_positions_alt: Tensor
 
     @classmethod
     def allocate(
@@ -123,7 +126,18 @@ class SealKVGraphBuffers:
             ),
             host_kv_lengths=torch.ones((max_batch,), dtype=torch.int32, pin_memory=pin),
             host_row_positions=torch.zeros((max_batch,), dtype=torch.int32, pin_memory=pin),
+            _host_block_table_alt=torch.zeros(
+                (max_batch, max_blocks), dtype=torch.int32, pin_memory=pin
+            ),
+            _host_kv_lengths_alt=torch.ones((max_batch,), dtype=torch.int32, pin_memory=pin),
+            _host_row_positions_alt=torch.zeros((max_batch,), dtype=torch.int32, pin_memory=pin),
         )
+
+    def host_staging_slot(self, slot: int) -> tuple[Tensor, Tensor, Tensor]:
+        """Return pinned host ``(block_table, kv_lengths, row_positions)`` for ``slot & 1``."""
+        if (slot & 1) == 0:
+            return self.host_block_table, self.host_kv_lengths, self.host_row_positions
+        return self._host_block_table_alt, self._host_kv_lengths_alt, self._host_row_positions_alt
 
     def reset_for_capture(self, bucket: int) -> None:
         self.block_table[:bucket].zero_()
@@ -553,6 +567,38 @@ class SealKVSessionManager:
             is_decode=True,
         )
 
+    def can_run_ahead_request(self, request_id: str) -> bool:
+        """Return True if ``request_id`` can safely run one decode step ahead asynchronously.
+
+        True for 15 of every 16 tokens (staying inside an already-allocated raw tail block
+        without crossing a 16-token block boundary that triggers allocation or sealing).
+        """
+        req = self._requests.get(request_id)
+        if req is None or not req.signed_blocks or req.signed_blocks[-1] <= 0:
+            return False
+        next_len = len(req.token_ids) + 1
+        # Stay strictly inside current raw block so neither step N nor N+1 crosses a boundary.
+        return (next_len % SEALKV_BLOCK_SIZE) != 0 and (
+            next_len + 1
+        ) <= len(req.signed_blocks) * SEALKV_BLOCK_SIZE
+
+    def can_overlap_decode(
+        self,
+        request_ids: Sequence[str],
+        start_positions: Sequence[int],
+    ) -> bool:
+        """Return True if all requests in a decode step stay within allocated raw tail blocks."""
+        for rid, pos in zip(request_ids, start_positions, strict=True):
+            req = self._requests.get(rid)
+            if req is None or not req.signed_blocks or req.signed_blocks[-1] <= 0:
+                return False
+            kv_len = int(pos) + 1
+            if kv_len > len(req.signed_blocks) * SEALKV_BLOCK_SIZE:
+                return False
+            if (kv_len % SEALKV_BLOCK_SIZE) == 0:
+                return False
+        return True
+
     def stage_graph_decode(
         self,
         request_ids: Sequence[str],
@@ -560,12 +606,15 @@ class SealKVSessionManager:
         positions: Sequence[int],
         bucket: int,
         graph_bufs: SealKVGraphBuffers,
+        *,
+        slot: int = 0,
     ) -> None:
         """Copy per-step SealKV decode metadata into fixed CUDA Graph buffers (zero alloc)."""
         count = len(request_ids)
-        h_bt = graph_bufs.host_block_table[:bucket]
-        h_len = graph_bufs.host_kv_lengths[:bucket]
-        h_pos = graph_bufs.host_row_positions[:bucket]
+        h_bt_full, h_len_full, h_pos_full = graph_bufs.host_staging_slot(slot)
+        h_bt = h_bt_full[:bucket]
+        h_len = h_len_full[:bucket]
+        h_pos = h_pos_full[:bucket]
         h_bt.zero_()
         h_len.fill_(1)
         h_pos.zero_()

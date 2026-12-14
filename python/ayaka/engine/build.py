@@ -555,7 +555,10 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int]:
         max_running=running,
         max_blocks_per_request=max_blocks,
         reserve_tokens=reserve_tokens,
-        chunk_tokens=min(config.scheduler.max_tokens_per_step, budget.max_chunk_tokens),
+        chunk_tokens=min(
+            2048 if config.scheduler.mixed_batches else config.scheduler.max_tokens_per_step,
+            budget.max_chunk_tokens,
+        ),
         profile_key=key,
         profiled=previous is not None,
         quantization=None if quant is None else quant.name,

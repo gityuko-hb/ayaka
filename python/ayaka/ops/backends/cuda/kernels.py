@@ -344,6 +344,32 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
             ]
             lib.ayaka_sealkv_paged_ragged_attention.restype = c_i32
 
+    if hasattr(lib, "ayaka_fused_qkv_qknorm_rope_store"):
+        lib.ayaka_fused_qkv_qknorm_rope_store.argtypes = [
+            c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+            c_i32, c_i32, c_i32, c_i32, c_i32, c_i32, c_i32, c_i32, c_i32, c_i32,
+            c_f32, c_f32, c_f32, c_vp,
+        ]
+        lib.ayaka_fused_qkv_qknorm_rope_store.restype = c_i32
+
+    if hasattr(lib, "ayaka_fused_add_rms_norm"):
+        lib.ayaka_fused_add_rms_norm.argtypes = [
+            c_vp, c_vp, c_vp, c_i32, c_i32, c_f32, c_i32, c_vp,
+        ]
+        lib.ayaka_fused_add_rms_norm.restype = c_i32
+
+    if hasattr(lib, "ayaka_fused_silu_and_mul"):
+        lib.ayaka_fused_silu_and_mul.argtypes = [
+            c_vp, c_vp, c_i32, c_i32, c_i32, c_vp,
+        ]
+        lib.ayaka_fused_silu_and_mul.restype = c_i32
+
+    if hasattr(lib, "ayaka_set_l2_persist_window"):
+        lib.ayaka_set_l2_persist_window.argtypes = [c_vp, ctypes.c_uint64, c_f32, c_vp]
+        lib.ayaka_set_l2_persist_window.restype = c_i32
+        lib.ayaka_reset_l2_persist_window.argtypes = [c_vp]
+        lib.ayaka_reset_l2_persist_window.restype = c_i32
+
     if hasattr(lib, "ayaka_lut3_linear"):
         lib.ayaka_lut3_linear.argtypes = [
             c_vp,
@@ -1283,3 +1309,149 @@ def gdn_commit_factors(
     )
     if rc != 0:
         raise BackendError(f"ayaka_gdn_commit_factors failed with status {rc}")
+
+
+def fused_qkv_qknorm_rope_store(
+    qkv: Tensor,
+    q_norm_weight: Tensor | None,
+    k_norm_weight: Tensor | None,
+    cos_sin_cache: Tensor | None,
+    positions: Tensor | None,
+    slot_mapping: Tensor,
+    q_out: Tensor,
+    k_cache: Tensor,
+    v_cache: Tensor,
+    *,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    rotary_dim: int,
+    interleaved: bool,
+    layout: KVLayoutKind,
+    is_fp8: bool = False,
+    eps: float = 1e-6,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+) -> bool:
+    """1-launch fused QKV split + head QK-RMSNorm + RoPE + KV cache store on CUDA.
+
+    Returns ``False`` if the loaded native library predates this symbol.
+    """
+    lib = _require_lib()
+    if not hasattr(lib, "ayaka_fused_qkv_qknorm_rope_store"):
+        return False
+    qkv_c = qkv.contiguous()
+    num_rows = int(qkv_c.shape[0])
+    if num_rows == 0:
+        return True
+    block_size = int(k_cache.shape[1] if layout is KVLayoutKind.NHD else k_cache.shape[2])
+    layout_code = _LAYOUT_NHD if layout is KVLayoutKind.NHD else _LAYOUT_HND
+    pos64 = (
+        positions.to(dtype=slot_mapping.dtype).contiguous()
+        if positions is not None
+        else None
+    )
+    qn_ptr = q_norm_weight.contiguous().data_ptr() if q_norm_weight is not None else 0
+    kn_ptr = k_norm_weight.contiguous().data_ptr() if k_norm_weight is not None else 0
+    cs_ptr = cos_sin_cache.float().contiguous().data_ptr() if cos_sin_cache is not None else 0
+    pos_ptr = pos64.data_ptr() if pos64 is not None else 0
+    rc = int(
+        lib.ayaka_fused_qkv_qknorm_rope_store(
+            ctypes.c_void_p(qkv_c.data_ptr()),
+            ctypes.c_void_p(qn_ptr),
+            ctypes.c_void_p(kn_ptr),
+            ctypes.c_void_p(cs_ptr),
+            ctypes.c_void_p(pos_ptr),
+            ctypes.c_void_p(slot_mapping.contiguous().data_ptr()),
+            ctypes.c_void_p(q_out.data_ptr()),
+            ctypes.c_void_p(k_cache.data_ptr()),
+            ctypes.c_void_p(v_cache.data_ptr()),
+            num_rows,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            rotary_dim,
+            1 if interleaved else 0,
+            block_size,
+            layout_code,
+            _dtype_code(qkv_c),
+            1 if is_fp8 else 0,
+            float(eps),
+            float(k_scale),
+            float(v_scale),
+            ctypes.c_void_p(_current_stream_ptr(qkv_c)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_fused_qkv_qknorm_rope_store failed with status {rc}")
+    return True
+
+
+def fused_add_rms_norm(
+    x: Tensor,
+    residual: Tensor | None,
+    weight: Tensor,
+    *,
+    eps: float = 1e-6,
+) -> bool:
+    """Universal SM 80+ 1-pass residual-add + RMSNorm in place on CUDA."""
+    lib = _require_lib()
+    if not hasattr(lib, "ayaka_fused_add_rms_norm"):
+        return False
+    flat_x = x.view(-1, x.shape[-1])
+    num_rows, hidden = int(flat_x.shape[0]), int(flat_x.shape[1])
+    res_ptr = residual.view(-1, hidden).data_ptr() if residual is not None else 0
+    rc = int(
+        lib.ayaka_fused_add_rms_norm(
+            ctypes.c_void_p(flat_x.data_ptr()),
+            ctypes.c_void_p(res_ptr),
+            ctypes.c_void_p(weight.contiguous().data_ptr()),
+            num_rows,
+            hidden,
+            float(eps),
+            _dtype_code(flat_x),
+            ctypes.c_void_p(_current_stream_ptr(flat_x)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_fused_add_rms_norm failed with status {rc}")
+    return True
+
+
+def fused_silu_and_mul(gate_up: Tensor, out: Tensor) -> bool:
+    """Universal SM 80+ 1-pass SiLU(gate) * up activation on CUDA."""
+    lib = _require_lib()
+    if not hasattr(lib, "ayaka_fused_silu_and_mul"):
+        return False
+    flat_gu = gate_up.reshape(-1, gate_up.shape[-1]).contiguous()
+    num_rows = int(flat_gu.shape[0])
+    inter = int(flat_gu.shape[1]) // 2
+    rc = int(
+        lib.ayaka_fused_silu_and_mul(
+            ctypes.c_void_p(flat_gu.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            num_rows,
+            inter,
+            _dtype_code(flat_gu),
+            ctypes.c_void_p(_current_stream_ptr(flat_gu)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_fused_silu_and_mul failed with status {rc}")
+    return True
+
+
+def set_l2_persist_window(tensor: Tensor, *, hit_ratio: float = 0.75) -> bool:
+    """Pin ``tensor`` bytes into GPU L2 persisting cache lines (no-op if unsupported)."""
+    lib = _require_lib()
+    if not hasattr(lib, "ayaka_set_l2_persist_window"):
+        return False
+    rc = int(
+        lib.ayaka_set_l2_persist_window(
+            ctypes.c_void_p(tensor.data_ptr()),
+            ctypes.c_uint64(tensor.nbytes),
+            float(hit_ratio),
+            ctypes.c_void_p(_current_stream_ptr(tensor)),
+        )
+    )
+    return rc == 0

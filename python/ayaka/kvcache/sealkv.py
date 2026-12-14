@@ -814,6 +814,16 @@ class SealKVPool:
         """Underlying ``[num_layers, num_sealed_blocks, num_kv_heads, v_record_bytes]`` tensor."""
         return self._sealed_v
 
+    def pin_sink_in_l2(self, *, hit_ratio: float = 0.75) -> bool:
+        """Pin hot raw Sink/Window ring slice into GPU L2 persisting cache lines (Wave P1)."""
+        if self._raw_k.device.type != "cuda":
+            return False
+        from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+        if not cuda_kernels.is_available():
+            return False
+        return cuda_kernels.set_l2_persist_window(self._raw_k, hit_ratio=hit_ratio)
+
     def buffers(self, layer_id: int) -> SealKVBuffers:
         """Return per-layer raw + sealed VRAM buffer views."""
         return SealKVBuffers(

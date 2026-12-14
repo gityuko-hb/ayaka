@@ -45,14 +45,35 @@ struct IORING_CREATE_FLAGS_DYN {
     uint32_t Advisory;
 };
 
+enum IORING_REF_KIND_DYN : uint32_t {
+    IORING_REF_RAW_DYN = 0,
+    IORING_REF_REGISTERED_DYN = 1,
+};
+
 struct IORING_HANDLE_REF_DYN {
     uint32_t Kind;
-    HANDLE Handle;
+    union {
+        HANDLE Handle;
+        uint32_t Index;
+    } Handle;
+};
+
+struct IORING_REGISTERED_BUFFER_DYN {
+    uint32_t BufferIndex;
+    uint32_t Offset;
 };
 
 struct IORING_BUFFER_REF_DYN {
     uint32_t Kind;
+    union {
+        void* Address;
+        IORING_REGISTERED_BUFFER_DYN IndexAndOffset;
+    } Buffer;
+};
+
+struct IORING_BUFFER_INFO_DYN {
     void* Address;
+    uint32_t Length;
 };
 
 struct IORING_CQE_DYN {
@@ -73,6 +94,12 @@ using FnBuildIoRingWriteFile = HRESULT(WINAPI*)(
     HIORING_DYN, IORING_HANDLE_REF_DYN, IORING_BUFFER_REF_DYN,
     uint32_t, uint64_t, uint32_t, uintptr_t, uint32_t
 );
+using FnBuildIoRingRegisterFileHandles = HRESULT(WINAPI*)(
+    HIORING_DYN, uint32_t, const HANDLE*, uintptr_t
+);
+using FnBuildIoRingRegisterBuffers = HRESULT(WINAPI*)(
+    HIORING_DYN, uint32_t, const IORING_BUFFER_INFO_DYN*, uintptr_t
+);
 using FnSubmitIoRing = HRESULT(WINAPI*)(HIORING_DYN, uint32_t, uint32_t, uint32_t*);
 using FnPopIoRingCompletion = HRESULT(WINAPI*)(HIORING_DYN, IORING_CQE_DYN*);
 
@@ -84,6 +111,8 @@ struct ArenaIoRingApi {
     FnCloseIoRing close_fn = nullptr;
     FnBuildIoRingReadFile read_fn = nullptr;
     FnBuildIoRingWriteFile write_fn = nullptr;
+    FnBuildIoRingRegisterFileHandles reg_files_fn = nullptr;
+    FnBuildIoRingRegisterBuffers reg_bufs_fn = nullptr;
     FnSubmitIoRing submit_fn = nullptr;
     FnPopIoRingCompletion pop_fn = nullptr;
 };
@@ -105,6 +134,10 @@ ArenaIoRingApi& get_arena_ioring() {
     api.close_fn = reinterpret_cast<FnCloseIoRing>(GetProcAddress(mod, "CloseIoRing"));
     api.read_fn = reinterpret_cast<FnBuildIoRingReadFile>(GetProcAddress(mod, "BuildIoRingReadFile"));
     api.write_fn = reinterpret_cast<FnBuildIoRingWriteFile>(GetProcAddress(mod, "BuildIoRingWriteFile"));
+    api.reg_files_fn = reinterpret_cast<FnBuildIoRingRegisterFileHandles>(
+        GetProcAddress(mod, "BuildIoRingRegisterFileHandles"));
+    api.reg_bufs_fn = reinterpret_cast<FnBuildIoRingRegisterBuffers>(
+        GetProcAddress(mod, "BuildIoRingRegisterBuffers"));
     api.submit_fn = reinterpret_cast<FnSubmitIoRing>(GetProcAddress(mod, "SubmitIoRing"));
     api.pop_fn = reinterpret_cast<FnPopIoRingCompletion>(GetProcAddress(mod, "PopIoRingCompletion"));
     if (api.create_fn && api.close_fn && api.read_fn && api.submit_fn && api.pop_fn) {
@@ -123,12 +156,19 @@ ArenaIoRingApi& get_arena_ioring() {
     return api;
 }
 
+constexpr uint64_t kMaxRegBufChunk = 512ULL * 1024ULL * 1024ULL;
+
 struct ArenaHandle {
     HANDLE file = INVALID_HANDLE_VALUE;
     HIORING_DYN ring = nullptr;
     uint64_t total_bytes = 0;
     uint32_t queue_depth = kDefaultQueueDepth;
     bool ring_has_write = false;
+    bool has_reg_file = false;
+    bool has_reg_buf = false;
+    uintptr_t reg_slab_base = 0;
+    uint64_t reg_slab_bytes = 0;
+    uint64_t reg_chunk_bytes = kMaxRegBufChunk;
     HANDLE events[kMaxOverlappedBatch]{};
 };
 
@@ -191,10 +231,40 @@ int32_t submit_ioring_chunk(
     uint32_t n
 ) {
     ArenaIoRingApi& api = get_arena_ioring();
-    IORING_HANDLE_REF_DYN href{0u, h->file};
+    IORING_HANDLE_REF_DYN href{};
+    if (h->has_reg_file) {
+        href.Kind = IORING_REF_REGISTERED_DYN;
+        href.Handle.Index = 0u;
+    } else {
+        href.Kind = IORING_REF_RAW_DYN;
+        href.Handle.Handle = h->file;
+    }
+
     for (uint32_t i = 0; i < n; ++i) {
         const AyakaIoBatchDesc* d = items[i];
-        IORING_BUFFER_REF_DYN bref{0u, d->host_buf};
+        IORING_BUFFER_REF_DYN bref{};
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(d->host_buf);
+        bool use_reg_buf = false;
+        if (h->has_reg_buf && addr >= h->reg_slab_base) {
+            const uint64_t rel = static_cast<uint64_t>(addr - h->reg_slab_base);
+            if (rel + d->nbytes <= h->reg_slab_bytes) {
+                const uint32_t buf_idx = static_cast<uint32_t>(rel / h->reg_chunk_bytes);
+                const uint32_t buf_off = static_cast<uint32_t>(rel % h->reg_chunk_bytes);
+                const uint64_t chunk_len = std::min(
+                    h->reg_chunk_bytes,
+                    h->reg_slab_bytes - static_cast<uint64_t>(buf_idx) * h->reg_chunk_bytes);
+                if (static_cast<uint64_t>(buf_off) + d->nbytes <= chunk_len) {
+                    bref.Kind = IORING_REF_REGISTERED_DYN;
+                    bref.Buffer.IndexAndOffset.BufferIndex = buf_idx;
+                    bref.Buffer.IndexAndOffset.Offset = buf_off;
+                    use_reg_buf = true;
+                }
+            }
+        }
+        if (!use_reg_buf) {
+            bref.Kind = IORING_REF_RAW_DYN;
+            bref.Buffer.Address = d->host_buf;
+        }
         HRESULT hr = E_FAIL;
         if (d->op == 0u) {
             hr = api.read_fn(h->ring, href, bref, d->nbytes, d->arena_offset, i + 1u, 0u);
@@ -292,10 +362,86 @@ AYAKA_API int32_t ayaka_arena_open(
         IORING_VERSION_DYN ver = api.has_write ? IORING_VERSION_3_DYN : IORING_VERSION_1_DYN;
         if (SUCCEEDED(api.create_fn(ver, flags, queue_depth, queue_depth, &h->ring)) && h->ring) {
             h->ring_has_write = api.has_write;
+            // Wave P2: Pre-register the persistent Arena file handle at index 0 to eliminate
+            // per-SQE kernel handle lookup / ObReferenceObject overhead.
+            if (api.reg_files_fn) {
+                HANDLE handles[1] = {h->file};
+                if (SUCCEEDED(api.reg_files_fn(h->ring, 1u, handles, 0xF11Eu))) {
+                    uint32_t submitted = 0;
+                    if (SUCCEEDED(api.submit_fn(h->ring, 1u, INFINITE, &submitted))) {
+                        IORING_CQE_DYN cqe{};
+                        if (SUCCEEDED(api.pop_fn(h->ring, &cqe)) && SUCCEEDED(cqe.ResultCode)) {
+                            h->has_reg_file = true;
+                        }
+                    }
+                }
+            }
         }
     }
 
     *handle_out = h;
+    return 0;
+}
+
+AYAKA_API int32_t ayaka_arena_register_buffer(
+    void* handle,
+    void* slab_ptr,
+    uint64_t slab_bytes
+) {
+    if (!handle || !slab_ptr || slab_bytes == 0 ||
+        (slab_bytes & (kPageAlign - 1ULL)) != 0 ||
+        (reinterpret_cast<uintptr_t>(slab_ptr) & (kPageAlign - 1ULL)) != 0) {
+        return -1;
+    }
+    ArenaHandle* h = reinterpret_cast<ArenaHandle*>(handle);
+    ArenaIoRingApi& api = get_arena_ioring();
+    if (!h->ring || !api.reg_bufs_fn) {
+        return 0;  // Graceful no-op when IoRing is unavailable
+    }
+
+    // Unregister previous slab if re-registering.
+    if (h->has_reg_buf) {
+        if (SUCCEEDED(api.reg_bufs_fn(h->ring, 0u, nullptr, 0xB0F0u))) {
+            uint32_t sub = 0;
+            if (SUCCEEDED(api.submit_fn(h->ring, 1u, INFINITE, &sub))) {
+                IORING_CQE_DYN cqe{};
+                api.pop_fn(h->ring, &cqe);
+            }
+        }
+        h->has_reg_buf = false;
+        h->reg_slab_base = 0;
+        h->reg_slab_bytes = 0;
+    }
+
+    const uint64_t chunk = kMaxRegBufChunk;
+    const uint64_t num_chunks = (slab_bytes + chunk - 1ULL) / chunk;
+    if (num_chunks > 1024ULL) {
+        return -2;
+    }
+    std::vector<IORING_BUFFER_INFO_DYN> infos(static_cast<size_t>(num_chunks));
+    uint8_t* base = static_cast<uint8_t*>(slab_ptr);
+    for (uint64_t i = 0; i < num_chunks; ++i) {
+        const uint64_t off = i * chunk;
+        const uint64_t len = std::min(chunk, slab_bytes - off);
+        infos[static_cast<size_t>(i)].Address = base + off;
+        infos[static_cast<size_t>(i)].Length = static_cast<uint32_t>(len);
+    }
+
+    if (FAILED(api.reg_bufs_fn(h->ring, static_cast<uint32_t>(num_chunks), infos.data(), 0xB0F1u))) {
+        return -3;
+    }
+    uint32_t submitted = 0;
+    if (FAILED(api.submit_fn(h->ring, 1u, INFINITE, &submitted))) {
+        return -4;
+    }
+    IORING_CQE_DYN cqe{};
+    if (FAILED(api.pop_fn(h->ring, &cqe)) || FAILED(cqe.ResultCode)) {
+        return -5;
+    }
+    h->has_reg_buf = true;
+    h->reg_slab_base = reinterpret_cast<uintptr_t>(slab_ptr);
+    h->reg_slab_bytes = slab_bytes;
+    h->reg_chunk_bytes = chunk;
     return 0;
 }
 
@@ -388,19 +534,147 @@ AYAKA_API int32_t ayaka_arena_submit_batch(
 
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
+#include <atomic>
+
+#if defined(__linux__) && defined(__NR_io_uring_setup) && defined(__has_include)
+#if __has_include(<linux/io_uring.h>)
+#include <linux/io_uring.h>
+#define AYAKA_HAS_LINUX_IO_URING 1
+#endif
+#endif
 
 namespace {
 
 constexpr uint64_t kPageAlign = 4096ULL;
+
+#ifdef AYAKA_HAS_LINUX_IO_URING
+struct LinuxUringState {
+    int ring_fd = -1;
+    void* sq_ptr = MAP_FAILED;
+    size_t sq_map_len = 0;
+    void* cq_ptr = MAP_FAILED;
+    size_t cq_map_len = 0;
+    struct io_uring_sqe* sqes = nullptr;
+    size_t sqes_map_len = 0;
+    uint32_t* sq_head = nullptr;
+    uint32_t* sq_tail = nullptr;
+    uint32_t* sq_ring_mask = nullptr;
+    uint32_t* sq_array = nullptr;
+    uint32_t* cq_head = nullptr;
+    uint32_t* cq_tail = nullptr;
+    uint32_t* cq_ring_mask = nullptr;
+    struct io_uring_cqe* cqes = nullptr;
+    bool has_reg_file = false;
+    bool has_reg_buf = false;
+    uintptr_t reg_slab_base = 0;
+    uint64_t reg_slab_bytes = 0;
+};
+
+static inline int sys_io_uring_setup(uint32_t entries, struct io_uring_params* p) {
+    return static_cast<int>(syscall(__NR_io_uring_setup, entries, p));
+}
+static inline int sys_io_uring_enter(
+    int fd, uint32_t to_submit, uint32_t min_complete, uint32_t flags
+) {
+    return static_cast<int>(
+        syscall(__NR_io_uring_enter, fd, to_submit, min_complete, flags, nullptr, 0));
+}
+static inline int sys_io_uring_register(int fd, uint32_t opcode, void* arg, uint32_t nr_args) {
+    return static_cast<int>(syscall(__NR_io_uring_register, fd, opcode, arg, nr_args));
+}
+
+static void linux_uring_close(LinuxUringState& st) {
+    if (st.sqes && st.sqes != MAP_FAILED) {
+        munmap(st.sqes, st.sqes_map_len);
+        st.sqes = nullptr;
+    }
+    if (st.cq_ptr != MAP_FAILED && st.cq_ptr != st.sq_ptr) {
+        munmap(st.cq_ptr, st.cq_map_len);
+    }
+    if (st.sq_ptr != MAP_FAILED) {
+        munmap(st.sq_ptr, st.sq_map_len);
+    }
+    st.sq_ptr = MAP_FAILED;
+    st.cq_ptr = MAP_FAILED;
+    if (st.ring_fd >= 0) {
+        ::close(st.ring_fd);
+        st.ring_fd = -1;
+    }
+    st.has_reg_file = false;
+    st.has_reg_buf = false;
+}
+
+static bool linux_uring_init(LinuxUringState& st, int file_fd, uint32_t queue_depth) {
+    struct io_uring_params p{};
+    int rfd = sys_io_uring_setup(queue_depth, &p);
+    if (rfd < 0) {
+        return false;
+    }
+    st.ring_fd = rfd;
+    st.sq_map_len = p.sq_off.array + p.sq_entries * sizeof(uint32_t);
+    st.cq_map_len = p.cq_off.cqes + p.cq_entries * sizeof(struct io_uring_cqe);
+    if (p.features & IORING_FEAT_SINGLE_MMAP) {
+        size_t max_len = std::max(st.sq_map_len, st.cq_map_len);
+        st.sq_map_len = max_len;
+        st.cq_map_len = max_len;
+    }
+    st.sq_ptr = mmap(nullptr, st.sq_map_len, PROT_READ | PROT_WRITE,
+                     MAP_SHARED | MAP_POPULATE, rfd, IORING_OFF_SQ_RING);
+    if (st.sq_ptr == MAP_FAILED) {
+        linux_uring_close(st);
+        return false;
+    }
+    if (p.features & IORING_FEAT_SINGLE_MMAP) {
+        st.cq_ptr = st.sq_ptr;
+    } else {
+        st.cq_ptr = mmap(nullptr, st.cq_map_len, PROT_READ | PROT_WRITE,
+                         MAP_SHARED | MAP_POPULATE, rfd, IORING_OFF_CQ_RING);
+        if (st.cq_ptr == MAP_FAILED) {
+            linux_uring_close(st);
+            return false;
+        }
+    }
+    st.sqes_map_len = p.sq_entries * sizeof(struct io_uring_sqe);
+    st.sqes = reinterpret_cast<struct io_uring_sqe*>(
+        mmap(nullptr, st.sqes_map_len, PROT_READ | PROT_WRITE,
+             MAP_SHARED | MAP_POPULATE, rfd, IORING_OFF_SQES));
+    if (st.sqes == MAP_FAILED) {
+        st.sqes = nullptr;
+        linux_uring_close(st);
+        return false;
+    }
+    uint8_t* sqb = static_cast<uint8_t*>(st.sq_ptr);
+    uint8_t* cqb = static_cast<uint8_t*>(st.cq_ptr);
+    st.sq_head = reinterpret_cast<uint32_t*>(sqb + p.sq_off.head);
+    st.sq_tail = reinterpret_cast<uint32_t*>(sqb + p.sq_off.tail);
+    st.sq_ring_mask = reinterpret_cast<uint32_t*>(sqb + p.sq_off.ring_mask);
+    st.sq_array = reinterpret_cast<uint32_t*>(sqb + p.sq_off.array);
+    st.cq_head = reinterpret_cast<uint32_t*>(cqb + p.cq_off.head);
+    st.cq_tail = reinterpret_cast<uint32_t*>(cqb + p.cq_off.tail);
+    st.cq_ring_mask = reinterpret_cast<uint32_t*>(cqb + p.cq_off.ring_mask);
+    st.cqes = reinterpret_cast<struct io_uring_cqe*>(cqb + p.cq_off.cqes);
+
+    int fds[1] = {file_fd};
+    if (sys_io_uring_register(rfd, IORING_REGISTER_FILES, fds, 1u) == 0) {
+        st.has_reg_file = true;
+    }
+    return true;
+}
+#endif
 
 struct ArenaHandle {
     int fd = -1;
     uint64_t total_bytes = 0;
     uint32_t queue_depth = 256u;
     bool direct = false;
+#ifdef AYAKA_HAS_LINUX_IO_URING
+    LinuxUringState uring{};
+#endif
 };
 
 }  // namespace
@@ -408,7 +682,13 @@ struct ArenaHandle {
 extern "C" {
 
 AYAKA_API const char* ayaka_arena_io_backend_name(void) {
-#ifdef __NR_io_uring_setup
+#ifdef AYAKA_HAS_LINUX_IO_URING
+    struct io_uring_params p{};
+    int probe = sys_io_uring_setup(16u, &p);
+    if (probe >= 0) {
+        ::close(probe);
+        return "linux_io_uring_registered_arena";
+    }
     return "linux_odirect_batched_arena";
 #else
     return "posix_batched_arena";
@@ -424,6 +704,8 @@ AYAKA_API int32_t ayaka_arena_open(
     if (!path || !handle_out || total_bytes == 0 || (total_bytes & (kPageAlign - 1ULL)) != 0) {
         return -1;
     }
+    if (queue_depth < 16u) queue_depth = 16u;
+    if (queue_depth > 1024u) queue_depth = 1024u;
     int flags = O_RDWR | O_CREAT;
     bool direct = false;
 #ifdef O_DIRECT
@@ -455,7 +737,39 @@ AYAKA_API int32_t ayaka_arena_open(
     h->total_bytes = total_bytes;
     h->queue_depth = queue_depth;
     h->direct = direct;
+#ifdef AYAKA_HAS_LINUX_IO_URING
+    linux_uring_init(h->uring, fd, queue_depth);
+#endif
     *handle_out = h;
+    return 0;
+}
+
+AYAKA_API int32_t ayaka_arena_register_buffer(
+    void* handle,
+    void* slab_ptr,
+    uint64_t slab_bytes
+) {
+    if (!handle || !slab_ptr || slab_bytes == 0 ||
+        (slab_bytes & (kPageAlign - 1ULL)) != 0) {
+        return -1;
+    }
+#ifdef AYAKA_HAS_LINUX_IO_URING
+    ArenaHandle* h = reinterpret_cast<ArenaHandle*>(handle);
+    if (h->uring.ring_fd >= 0) {
+        if (h->uring.has_reg_buf) {
+            sys_io_uring_register(h->uring.ring_fd, IORING_UNREGISTER_BUFFERS, nullptr, 0u);
+            h->uring.has_reg_buf = false;
+        }
+        struct iovec iov{};
+        iov.iov_base = slab_ptr;
+        iov.iov_len = static_cast<size_t>(slab_bytes);
+        if (sys_io_uring_register(h->uring.ring_fd, IORING_REGISTER_BUFFERS, &iov, 1u) == 0) {
+            h->uring.has_reg_buf = true;
+            h->uring.reg_slab_base = reinterpret_cast<uintptr_t>(slab_ptr);
+            h->uring.reg_slab_bytes = slab_bytes;
+        }
+    }
+#endif
     return 0;
 }
 
@@ -464,6 +778,9 @@ AYAKA_API int32_t ayaka_arena_close(void* handle) {
         return 0;
     }
     ArenaHandle* h = reinterpret_cast<ArenaHandle*>(handle);
+#ifdef AYAKA_HAS_LINUX_IO_URING
+    linux_uring_close(h->uring);
+#endif
     if (h->fd >= 0) {
         ::close(h->fd);
         h->fd = -1;
@@ -479,6 +796,9 @@ AYAKA_API int32_t ayaka_arena_submit_batch(
 ) {
     if (!handle || (count > 0 && !descs)) {
         return -1;
+    }
+    if (count == 0) {
+        return 0;
     }
     ArenaHandle* h = reinterpret_cast<ArenaHandle*>(handle);
     std::vector<const AyakaIoBatchDesc*> ordered;
@@ -496,6 +816,65 @@ AYAKA_API int32_t ayaka_arena_submit_batch(
     for (uint32_t i = 0; i < count; ++i) {
         if (descs[i].prio == 0u) ordered.push_back(&descs[i]);
     }
+
+#ifdef AYAKA_HAS_LINUX_IO_URING
+    if (h->uring.ring_fd >= 0) {
+        LinuxUringState& u = h->uring;
+        const uint32_t mask = *u.sq_ring_mask;
+        const uint32_t cq_mask = *u.cq_ring_mask;
+        const uint32_t max_chunk = std::min(h->queue_depth, 128u);
+        uint32_t idx = 0;
+        while (idx < count) {
+            const uint32_t n = std::min(max_chunk, count - idx);
+            uint32_t tail = *u.sq_tail;
+            for (uint32_t i = 0; i < n; ++i) {
+                const AyakaIoBatchDesc* d = ordered[idx + i];
+                const uint32_t sq_idx = tail & mask;
+                struct io_uring_sqe* sqe = &u.sqes[sq_idx];
+                memset(sqe, 0, sizeof(*sqe));
+                const uintptr_t addr = reinterpret_cast<uintptr_t>(d->host_buf);
+                const bool use_fixed_buf = u.has_reg_buf &&
+                    addr >= u.reg_slab_base &&
+                    static_cast<uint64_t>(addr - u.reg_slab_base) + d->nbytes <= u.reg_slab_bytes;
+                if (use_fixed_buf) {
+                    sqe->opcode = (d->op == 0u) ? IORING_OP_READ_FIXED : IORING_OP_WRITE_FIXED;
+                    sqe->buf_index = 0u;
+                } else {
+                    sqe->opcode = (d->op == 0u) ? IORING_OP_READ : IORING_OP_WRITE;
+                }
+                sqe->flags = u.has_reg_file ? IOSQE_FIXED_FILE : 0u;
+                sqe->fd = u.has_reg_file ? 0 : h->fd;
+                sqe->off = d->arena_offset;
+                sqe->addr = reinterpret_cast<uint64_t>(d->host_buf);
+                sqe->len = d->nbytes;
+                sqe->user_data = idx + i + 1u;
+                u.sq_array[sq_idx] = sq_idx;
+                ++tail;
+            }
+            std::atomic_thread_fence(std::memory_order_release);
+            *u.sq_tail = tail;
+            int ret = sys_io_uring_enter(u.ring_fd, n, n, IORING_ENTER_GETEVENTS);
+            if (ret < 0) {
+                return -21;
+            }
+            uint32_t cq_head = *u.cq_head;
+            for (uint32_t done = 0; done < n; ++done) {
+                std::atomic_thread_fence(std::memory_order_acquire);
+                struct io_uring_cqe* cqe = &u.cqes[cq_head & cq_mask];
+                if (cqe->res < 0) {
+                    *u.cq_head = cq_head + 1u;
+                    return -22;
+                }
+                ++cq_head;
+            }
+            std::atomic_thread_fence(std::memory_order_release);
+            *u.cq_head = cq_head;
+            idx += n;
+        }
+        return 0;
+    }
+#endif
+
     for (const AyakaIoBatchDesc* d : ordered) {
         size_t done = 0;
         while (done < d->nbytes) {

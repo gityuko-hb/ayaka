@@ -572,6 +572,24 @@ AYAKA_API int32_t ayaka_arena_submit_batch(
     uint32_t count
 );
 
+AYAKA_API int32_t ayaka_arena_register_buffer(
+    void* handle,
+    void* slab_ptr,
+    uint64_t slab_bytes
+);
+
+/* Wave P2: 2 MiB HugePage Zero-Bounce Pinned Ring Slab (NVMe Direct I/O + GPU UVA). */
+AYAKA_API int32_t ayaka_pinned_slab_alloc(
+    uint64_t nbytes,
+    int32_t register_cuda,
+    void** handle_out,
+    void** host_ptr_out,
+    uint64_t* dev_ptr_out,
+    int32_t* used_hugepages_out
+);
+
+AYAKA_API int32_t ayaka_pinned_slab_free(void* handle);
+
 AYAKA_API int32_t ayaka_doorbell_alloc(void** handle_out, uint64_t** host_ptr_out);
 AYAKA_API int32_t ayaka_doorbell_free(void* handle);
 AYAKA_API int32_t ayaka_doorbell_stream_signal(
@@ -631,6 +649,94 @@ AYAKA_API int32_t ayaka_lut3_superpage_linear(
     int32_t dtype,
     void* stream
 );
+
+/* Wave P1: 1-Launch Fused QKV Split + Optional Head QK-RMSNorm + RoPE + KV Cache Store. */
+AYAKA_API int32_t ayaka_fused_qkv_qknorm_rope_store(
+    const void* qkv,
+    const void* q_norm_w,
+    const void* k_norm_w,
+    const float* cos_sin_cache,
+    const int64_t* positions,
+    const int64_t* slot_mapping,
+    void* q_out,
+    void* k_cache,
+    void* v_cache,
+    int32_t num_rows,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t rotary_dim,
+    int32_t interleaved,
+    int32_t block_size,
+    int32_t layout,
+    int32_t dtype,
+    int32_t is_fp8_cache,
+    float eps,
+    float k_scale,
+    float v_scale,
+    void* stream
+);
+
+/* Wave P1: Native CUDA Fused Add+RMSNorm, Fused SiLU+Mul, and L2 Persistence Window. */
+AYAKA_API int32_t ayaka_fused_add_rms_norm(
+    void* x,
+    void* residual,
+    const void* weight,
+    int32_t num_rows,
+    int32_t hidden_size,
+    float eps,
+    int32_t dtype,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_fused_silu_and_mul(
+    const void* gate_up,
+    void* out,
+    int32_t num_rows,
+    int32_t inter_size,
+    int32_t dtype,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_set_l2_persist_window(
+    void* base_ptr,
+    uint64_t num_bytes,
+    float hit_ratio,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_reset_l2_persist_window(void* stream);
+
+/* Wave P3: Runtime CPUID-Dispatched Multi-Threaded CPU SIMD GEMM & NUMA Pinning. */
+AYAKA_API int32_t ayaka_cpu_simd_level(void);
+
+AYAKA_API int32_t ayaka_cpu_bf16_gemv(
+    const float* x,
+    const uint16_t* w_bf16,
+    const float* bias,
+    float* out,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t num_threads
+);
+
+AYAKA_API int32_t ayaka_cpu_lut3_linear(
+    const float* x,
+    const int32_t* qweight,
+    const float* scales,
+    const float* lut,
+    const float* bias,
+    float* out,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t group_size,
+    int32_t num_threads
+);
+
+AYAKA_API int32_t ayaka_numa_physical_cores(void);
+AYAKA_API int32_t ayaka_pin_current_thread(int32_t logical_core);
 
 #ifdef __cplusplus
 }

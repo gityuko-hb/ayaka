@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch.nn import functional
 
+from ayaka.memory.cpu_simd import cpu_bf16_gemv, has_native_cpu_simd
 from ayaka.memory.pure_cache import PureCache, PureCacheKind, PureCacheStepResult
 from ayaka.utils.validation import require_int
 
@@ -472,15 +473,24 @@ class PagedExpertPool:
         x_cpu = rows_gpu.detach().to("cpu", non_blocking=False)
         w_gu = gate_up_host[expert_id]
         w_dn = down_host[expert_id]
-        # Upcast to fp32 on CPU when dtype is fp16/bf16 for broad CPU ISA compatibility & precision
-        use_f32 = x_cpu.dtype in (torch.float16, torch.bfloat16)
-        xh = x_cpu.float() if use_f32 else x_cpu
-        gu_w = w_gu.float() if use_f32 else w_gu
-        dn_w = w_dn.float() if use_f32 else w_dn
-        hidden = functional.linear(xh, gu_w)
         inner = self.intermediate_size
-        act = functional.silu(hidden[..., :inner]) * hidden[..., inner:]
-        out_cpu = functional.linear(act, dn_w).to(rows_gpu.dtype)
+        if (
+            w_gu.dtype == torch.bfloat16
+            and w_dn.dtype == torch.bfloat16
+            and has_native_cpu_simd()
+        ):
+            # Wave P3: Zero-copy AVX-512/AVX2 BF16 GEMV directly from pinned host RAM
+            hidden = cpu_bf16_gemv(x_cpu, w_gu)
+            act = functional.silu(hidden[..., :inner]) * hidden[..., inner:]
+            out_cpu = cpu_bf16_gemv(act, w_dn).to(rows_gpu.dtype)
+        else:
+            use_f32 = x_cpu.dtype in (torch.float16, torch.bfloat16)
+            xh = x_cpu.float() if use_f32 else x_cpu
+            gu_w = w_gu.float() if use_f32 else w_gu
+            dn_w = w_dn.float() if use_f32 else w_dn
+            hidden = functional.linear(xh, gu_w)
+            act = functional.silu(hidden[..., :inner]) * hidden[..., inner:]
+            out_cpu = functional.linear(act, dn_w).to(rows_gpu.dtype)
         self.host_compute_calls += 1
         return out_cpu.to(rows_gpu.device, non_blocking=True)
 

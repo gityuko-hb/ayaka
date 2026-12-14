@@ -701,26 +701,43 @@ class ModelRunner:
         """Whether a request may run a step before its last token is on the host.
 
         Not with a speculative proposer, a penalty (its counts need every token) or an output
-        constraint (its matcher must take the token before the next mask).
+        constraint (its matcher must take the token before the next mask). With SealKV active,
+        allowed for the 15/16 tokens that stay inside an already-allocated raw tail block.
         """
-        return (
-            self._spec.proposer is None
-            and request_id not in self._penalties
-            and request_id not in self._constraints
-        )
+        if (
+            self._spec.proposer is not None
+            or request_id in self._penalties
+            or request_id in self._constraints
+        ):
+            return False
+        if self._sealkv_manager is not None:
+            return self._sealkv_manager.can_run_ahead_request(request_id)
+        return True
 
     def launchable(self, step: StepInput) -> bool:
         """Whether :meth:`launch` can run ``step``: a plain decode step of requests that may
         run ahead, without images or recurrent state."""
-        return (
+        if not (
             step.mode is ForwardMode.DECODE
             and step.num_rows == step.num_requests
             and not step.images
             and not step.state_slots
-            and self._sealkv_manager is None
             and self._verify_scratch is None
             and all(self.can_run_ahead(request_id) for request_id in step.request_ids)
-        )
+        ):
+            return False
+        if self._sealkv_manager is not None:
+            # Wave P3: Allow SealKV async overlap with captured CUDA Graphs when staying
+            # inside already-allocated raw tail blocks (15/16 decode steps).
+            return (
+                self._graph is not None
+                and self._graph.bucket_for(step) is not None
+                and not self._needs_controls(step)
+                and self._sealkv_manager.can_overlap_decode(
+                    step.request_ids, step.start_positions
+                )
+            )
+        return True
 
     def launch(self, step: StepInput) -> LaunchedStep:
         """Queue a decode step on the device and return without waiting for its tokens.

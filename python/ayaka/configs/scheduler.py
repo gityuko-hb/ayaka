@@ -39,8 +39,8 @@ PreemptionPolicyName = Literal[
 
 _POLICIES: tuple[str, ...] = ("fcfs", "priority", "cache_aware", "slo_slack")
 _PREEMPTION_POLICIES: tuple[str, ...] = ("newest", "lowest_progress")
-SchedulerBackendName = Literal["python", "rust"]
-_SCHEDULER_BACKENDS: tuple[str, ...] = ("python", "rust")
+SchedulerBackendName = Literal["auto", "python", "rust"]
+_SCHEDULER_BACKENDS: tuple[str, ...] = ("auto", "python", "rust")
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,7 +78,7 @@ class SchedulerConfig(ConfigMixin):
     """
 
     max_running: int | None = None
-    max_tokens_per_step: int = 2048
+    max_tokens_per_step: int = 8192
     max_waiting: int = 1024
     policy: SchedulingPolicyName = "fcfs"
     max_consecutive_prefills: int = 2

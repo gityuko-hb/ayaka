@@ -36,6 +36,8 @@ from ayaka.utils.validation import require_int
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from ayaka.memory.pinned_ring import ZeroBouncePinnedRing
+
 __all__ = [
     "ARENA_PAGE_BYTES",
     "IO_OP_READ",
@@ -45,9 +47,11 @@ __all__ = [
     "ArenaSealLog",
     "ArenaSealStats",
     "IoBatchItem",
+    "StripedArenaSealLog",
     "UnifiedIoLink",
     "arena_io_backend_name",
     "blake2b_16",
+    "coalesce_io_items",
 ]
 
 #: Mandatory 4 KiB Super-Page alignment for NVMe Direct I/O and RDMA slabs.
@@ -94,6 +98,9 @@ def _bind_arena_io() -> ctypes.CDLL | None:
     lib.ayaka_arena_close.restype = i32
     lib.ayaka_arena_submit_batch.argtypes = [vp, ctypes.POINTER(_AyakaIoBatchDesc), u32]
     lib.ayaka_arena_submit_batch.restype = i32
+    if hasattr(lib, "ayaka_arena_register_buffer"):
+        lib.ayaka_arena_register_buffer.argtypes = [vp, vp, u64]
+        lib.ayaka_arena_register_buffer.restype = i32
     if hasattr(lib, "ayaka_doorbell_alloc"):
         lib.ayaka_doorbell_alloc.argtypes = [
             ctypes.POINTER(vp),
@@ -128,6 +135,42 @@ class IoBatchItem:
     nbytes: int
     op: int = IO_OP_READ
     prio: int = IO_PRIO_HIGH
+
+
+def coalesce_io_items(
+    items: Sequence[IoBatchItem],
+    *,
+    max_bytes: int = 65536,
+) -> list[IoBatchItem]:
+    """Merge adjacent items with contiguous Arena offsets and contiguous host buffers.
+
+    Reduces NVMe SQE submission count by up to 16x (4 KiB -> 64 KiB transfers) while
+    preserving WRR priority separation and exact byte boundaries.
+    """
+    if len(items) <= 1:
+        return list(items)
+    merged: list[IoBatchItem] = []
+    cur = items[0]
+    for nxt in items[1:]:
+        if (
+            nxt.op == cur.op
+            and nxt.prio == cur.prio
+            and nxt.arena_offset == cur.arena_offset + cur.nbytes
+            and nxt.host_ptr == cur.host_ptr + cur.nbytes
+            and cur.nbytes + nxt.nbytes <= max_bytes
+        ):
+            cur = IoBatchItem(
+                arena_offset=cur.arena_offset,
+                host_ptr=cur.host_ptr,
+                nbytes=cur.nbytes + nxt.nbytes,
+                op=cur.op,
+                prio=cur.prio,
+            )
+        else:
+            merged.append(cur)
+            cur = nxt
+    merged.append(cur)
+    return merged
 
 
 @dataclass(slots=True)
@@ -216,14 +259,38 @@ class UnifiedIoLink:
     def has_doorbell(self) -> bool:
         return self._doorbell is not None
 
-    def submit_batch_sync(self, items: Sequence[IoBatchItem]) -> None:
+    def register_pinned_ring(self, ring: ZeroBouncePinnedRing) -> bool:
+        """Pre-register a HugePage pinned ring slab with Win11 IoRing / Linux io_uring.
+
+        Eliminates per-SQE kernel MDL lock/unlock overhead on Direct I/O submissions.
+        Returns True if kernel buffer registration succeeded.
+        """
+        if (
+            self._handle is None
+            or self._lib is None
+            or not hasattr(self._lib, "ayaka_arena_register_buffer")
+        ):
+            return False
+        rc = int(
+            self._lib.ayaka_arena_register_buffer(
+                self._handle,
+                ctypes.c_void_p(ring.host_ptr),
+                ctypes.c_uint64(ring.total_bytes),
+            )
+        )
+        return rc == 0
+
+    def submit_batch_sync(
+        self, items: Sequence[IoBatchItem], *, coalesce: bool = True
+    ) -> None:
         """Execute a batch of 4 KiB-aligned Arena reads/writes synchronously via native IoRing."""
         if not items:
             return
+        work = coalesce_io_items(items) if coalesce and len(items) > 1 else items
         if self._handle is not None and self._lib is not None:
-            n = len(items)
+            n = len(work)
             arr = (_AyakaIoBatchDesc * n)()
-            for i, it in enumerate(items):
+            for i, it in enumerate(work):
                 arr[i].arena_offset = it.arena_offset
                 arr[i].host_buf = it.host_ptr
                 arr[i].nbytes = it.nbytes
@@ -237,8 +304,8 @@ class UnifiedIoLink:
 
         if self._fallback_fd is None:
             raise RuntimeError("UnifiedIoLink is closed")
-        ordered = [it for it in items if it.prio == IO_PRIO_HIGH] + [
-            it for it in items if it.prio != IO_PRIO_HIGH
+        ordered = [it for it in work if it.prio == IO_PRIO_HIGH] + [
+            it for it in work if it.prio != IO_PRIO_HIGH
         ]
         for it in ordered:
             os.lseek(self._fallback_fd, it.arena_offset, os.SEEK_SET)
@@ -528,5 +595,105 @@ class ArenaSealLog:
         with self._lock:
             return digest[:16] in self._index
 
+    def read_into_pinned_slot(
+        self,
+        digest: bytes,
+        ring: ZeroBouncePinnedRing,
+        slot_index: int,
+    ) -> tuple[int, int] | None:
+        """Zero-bounce NVMe -> HugePage Pinned Ring read (ready for GPU UVA SMEM attention).
+
+        Returns ``(payload_offset_in_slot, payload_len)`` if found, else ``None``.
+        """
+        key = digest[:16]
+        with self._lock:
+            entry = self._index.get(key)
+            if entry is None:
+                self._read_misses += 1
+                return None
+            self._read_hits += 1
+            start_page, num_pages, _plen = entry
+        nbytes = num_pages * ARENA_PAGE_BYTES
+        if nbytes > ring.slot_bytes:
+            raise ValueError(
+                f"Arena entry ({nbytes} B) exceeds pinned ring slot_bytes ({ring.slot_bytes} B)"
+            )
+        slot_ptr = ring.slot_host_ptr(slot_index)
+        item = IoBatchItem(
+            arena_offset=start_page * ARENA_PAGE_BYTES,
+            host_ptr=slot_ptr,
+            nbytes=nbytes,
+            op=IO_OP_READ,
+            prio=IO_PRIO_HIGH,
+        )
+        self._link.submit_batch_sync((item,), coalesce=False)
+        hdr_bytes = ctypes.string_at(slot_ptr, _LOG_HDR_SIZE)
+        magic, stored_key, plen, _flags = struct.unpack(_LOG_HDR_FMT, hdr_bytes)
+        if magic != _LOG_MAGIC or stored_key != key:
+            return None
+        return _LOG_HDR_SIZE, plen
+
     def close(self) -> None:
         self._link.close()
+
+
+class StripedArenaSealLog:
+    """Software-RAID multi-NVMe striped :class:`ArenaSealLog`.
+
+    Shards content-addressed 16-byte BLAKE2b Super-Pages across ``N`` NVMe mount points
+    by ``digest[0] % N``, linearly scaling aggregate NVMe bandwidth across multiple drives
+    without requiring OS RAID0 configuration.
+    """
+
+    def __init__(
+        self,
+        roots: Sequence[Path | str],
+        *,
+        max_bytes_per_drive: int = 256 * 1024 * 1024,
+        queue_depth: int = 256,
+    ) -> None:
+        if not roots:
+            raise ValueError("roots must contain at least one directory")
+        self._shards: tuple[ArenaSealLog, ...] = tuple(
+            ArenaSealLog(r, max_bytes=max_bytes_per_drive, queue_depth=queue_depth) for r in roots
+        )
+
+    @property
+    def num_shards(self) -> int:
+        return len(self._shards)
+
+    def _shard_for(self, digest: bytes) -> ArenaSealLog:
+        return self._shards[digest[0] % len(self._shards)]
+
+    def put_seal_once(
+        self,
+        payload: bytes | memoryview,
+        *,
+        digest: bytes | None = None,
+        async_write: bool = False,
+    ) -> tuple[bytes, bool]:
+        raw_bytes = bytes(payload)
+        key = digest[:16] if digest is not None else blake2b_16(raw_bytes)
+        return self._shard_for(key).put_seal_once(raw_bytes, digest=key, async_write=async_write)
+
+    def get_batch(self, digests: Sequence[bytes]) -> list[bytes | None]:
+        n = len(digests)
+        results: list[bytes | None] = [None] * n
+        by_shard: dict[int, list[tuple[int, bytes]]] = {}
+        for idx, d in enumerate(digests):
+            key = d[:16]
+            sid = key[0] % len(self._shards)
+            by_shard.setdefault(sid, []).append((idx, key))
+        for sid, pairs in by_shard.items():
+            sub_res = self._shards[sid].get_batch([k for _, k in pairs])
+            for (orig_idx, _), val in zip(pairs, sub_res, strict=True):
+                results[orig_idx] = val
+        return results
+
+    def contains(self, digest: bytes) -> bool:
+        key = digest[:16]
+        return self._shard_for(key).contains(key)
+
+    def close(self) -> None:
+        for s in self._shards:
+            s.close()

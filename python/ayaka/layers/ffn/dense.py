@@ -10,6 +10,7 @@ from torch.nn import functional
 
 from ayaka.layers.activation import GELU, GELUAndMul, SiLUAndMul
 from ayaka.layers.linear import Linear
+from ayaka.memory.cpu_simd import cpu_bf16_gemv, has_native_cpu_simd
 from ayaka.utils.torch_memory import empty_host_tensor
 from ayaka.utils.validation import require_int
 
@@ -344,15 +345,27 @@ class SplitGatedMLP(nn.Module):
         if self.host_gate is None or self.host_up is None or self.host_down is None:
             return torch.zeros_like(rows, dtype=torch.float32)
         x_cpu = rows.detach().to("cpu", non_blocking=False)
-        use_f32 = x_cpu.dtype in (torch.float16, torch.bfloat16)
-        xh = x_cpu.float() if use_f32 else x_cpu
-        wg = self.host_gate.float() if use_f32 else self.host_gate
-        wu = self.host_up.float() if use_f32 else self.host_up
-        wd = self.host_down.float() if use_f32 else self.host_down
-        g = functional.linear(xh, wg)
-        u = functional.linear(xh, wu)
-        act = _apply_gated_activation(g, u, self.activation)
-        out_cpu = functional.linear(act, wd)
+        if (
+            self.host_gate.dtype == torch.bfloat16
+            and self.host_up.dtype == torch.bfloat16
+            and self.host_down.dtype == torch.bfloat16
+            and has_native_cpu_simd()
+        ):
+            # Wave P3: Zero-copy AVX-512/AVX2 BF16 GEMV directly from pinned host RAM
+            g = cpu_bf16_gemv(x_cpu, self.host_gate)
+            u = cpu_bf16_gemv(x_cpu, self.host_up)
+            act = _apply_gated_activation(g, u, self.activation)
+            out_cpu = cpu_bf16_gemv(act, self.host_down)
+        else:
+            use_f32 = x_cpu.dtype in (torch.float16, torch.bfloat16)
+            xh = x_cpu.float() if use_f32 else x_cpu
+            wg = self.host_gate.float() if use_f32 else self.host_gate
+            wu = self.host_up.float() if use_f32 else self.host_up
+            wd = self.host_down.float() if use_f32 else self.host_down
+            g = functional.linear(xh, wg)
+            u = functional.linear(xh, wu)
+            act = _apply_gated_activation(g, u, self.activation)
+            out_cpu = functional.linear(act, wd)
         self.host_compute_steps += 1
         return out_cpu.to(device=rows.device, dtype=torch.float32, non_blocking=True)
 
