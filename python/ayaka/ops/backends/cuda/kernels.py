@@ -1,0 +1,359 @@
+"""Thin ctypes bindings to Ayaka's C ABI CUDA kernels (``ayaka_cuda_kernels``).
+
+All entrypoints take contiguous CUDA PyTorch tensors and launch directly on
+``torch.cuda.current_stream()``, making every call CUDA-Graph-capture-safe with
+zero PyTorch C++ ABI coupling.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import sys
+from pathlib import Path
+from typing import TYPE_CHECKING, Final
+
+from ayaka.core.errors import BackendError
+from ayaka.core.types import KVLayoutKind
+from ayaka.utils.torch_utils import require_torch
+
+if TYPE_CHECKING:
+    from torch import Tensor
+
+__all__ = [
+    "abi_version",
+    "fp8_host_decode",
+    "fp8_host_encode",
+    "is_available",
+    "reshape_and_cache",
+    "sphere_topk_cofetch",
+    "wht_int4_decode",
+    "wht_int4_encode",
+]
+
+_DTYPE_BF16: Final[int] = 0
+_DTYPE_FP16: Final[int] = 1
+_DTYPE_FP32: Final[int] = 2
+
+_LAYOUT_NHD: Final[int] = 0
+_LAYOUT_HND: Final[int] = 1
+
+_lib_cache: ctypes.CDLL | None = None
+_lib_probed: bool = False
+
+
+def _candidate_library_paths() -> tuple[Path, ...]:
+    lib_name = "ayaka_cuda_kernels.dll" if sys.platform == "win32" else "libayaka_cuda_kernels.so"
+    here = Path(__file__).resolve().parent
+    repo_root = here.parents[4]
+    paths: list[Path] = []
+    env_override = os.environ.get("AYAKA_CUDA_KERNELS_LIB")
+    if env_override:
+        paths.append(Path(env_override))
+    paths.extend(
+        [
+            here / "_lib" / lib_name,
+            repo_root / "csrc" / "build" / "Release" / lib_name,
+            repo_root / "csrc" / "build" / lib_name,
+        ]
+    )
+    return tuple(paths)
+
+
+def _bind_signatures(lib: ctypes.CDLL) -> None:
+    c_vp = ctypes.c_void_p
+    c_i32 = ctypes.c_int32
+    c_i64 = ctypes.c_int64
+    c_f32 = ctypes.c_float
+
+    lib.ayaka_kernels_abi_version.argtypes = []
+    lib.ayaka_kernels_abi_version.restype = c_i32
+
+    lib.ayaka_wht_int4_encode.argtypes = [c_vp, c_vp, c_vp, c_i64, c_i32, c_i32, c_vp]
+    lib.ayaka_wht_int4_encode.restype = c_i32
+
+    lib.ayaka_wht_int4_decode.argtypes = [c_vp, c_vp, c_vp, c_i64, c_i32, c_i32, c_vp]
+    lib.ayaka_wht_int4_decode.restype = c_i32
+
+    lib.ayaka_fp8_host_encode.argtypes = [c_vp, c_vp, c_i64, c_i32, c_i32, c_vp]
+    lib.ayaka_fp8_host_encode.restype = c_i32
+
+    lib.ayaka_fp8_host_decode.argtypes = [c_vp, c_vp, c_i64, c_i32, c_i32, c_vp]
+    lib.ayaka_fp8_host_decode.restype = c_i32
+
+    lib.ayaka_reshape_and_cache.argtypes = [
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_f32,
+        c_f32,
+        c_vp,
+    ]
+    lib.ayaka_reshape_and_cache.restype = c_i32
+
+    lib.ayaka_sphere_topk_cofetch.argtypes = [
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_vp,
+    ]
+    lib.ayaka_sphere_topk_cofetch.restype = c_i32
+
+
+def _load_library() -> ctypes.CDLL | None:
+    global _lib_cache, _lib_probed
+    if _lib_probed:
+        return _lib_cache
+    _lib_probed = True
+    for candidate in _candidate_library_paths():
+        if not candidate.is_file():
+            continue
+        try:
+            lib = ctypes.CDLL(str(candidate))
+            _bind_signatures(lib)
+        except OSError:
+            continue
+        _lib_cache = lib
+        return lib
+    return None
+
+
+def is_available() -> bool:
+    """Return ``True`` when the compiled native CUDA kernel library can be loaded."""
+    return _load_library() is not None
+
+
+def abi_version() -> int:
+    """Return compiled native library ABI version (raises if unavailable)."""
+    lib = _load_library()
+    if lib is None:
+        raise BackendError("ayaka_cuda_kernels library is not available")
+    return int(lib.ayaka_kernels_abi_version())
+
+
+def _dtype_code(tensor: Tensor) -> int:
+    torch = require_torch(capability="ops.cuda")
+    if tensor.dtype == torch.bfloat16:
+        return _DTYPE_BF16
+    if tensor.dtype == torch.float16:
+        return _DTYPE_FP16
+    if tensor.dtype == torch.float32:
+        return _DTYPE_FP32
+    raise BackendError(f"unsupported CUDA kernel tensor dtype: {tensor.dtype}")
+
+
+def _current_stream_ptr(tensor: Tensor) -> int:
+    torch = require_torch(capability="ops.cuda")
+    return int(torch.cuda.current_stream(tensor.device).cuda_stream)
+
+
+def _require_lib() -> ctypes.CDLL:
+    lib = _load_library()
+    if lib is None:
+        raise BackendError("ayaka_cuda_kernels library is not built or not found")
+    return lib
+
+
+def wht_int4_encode(src: Tensor, signs: Tensor, dst: Tensor) -> None:
+    """Fused warp-level FWHT + Rademacher sign + symmetric INT4 encode on CUDA."""
+    lib = _require_lib()
+    src_c = src.contiguous()
+    signs_c = signs.contiguous()
+    if not dst.is_contiguous():
+        raise BackendError("wht_int4_encode requires contiguous dst tensor")
+    head_dim = int(src_c.shape[-1])
+    num_rows = int(src_c.numel() // head_dim)
+    rc = int(
+        lib.ayaka_wht_int4_encode(
+            ctypes.c_void_p(src_c.data_ptr()),
+            ctypes.c_void_p(signs_c.data_ptr()),
+            ctypes.c_void_p(dst.data_ptr()),
+            num_rows,
+            head_dim,
+            _dtype_code(src_c),
+            ctypes.c_void_p(_current_stream_ptr(src_c)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_wht_int4_encode failed with status {rc}")
+
+
+def wht_int4_decode(src: Tensor, signs: Tensor, dst: Tensor) -> None:
+    """Fused warp-level symmetric INT4 unpack + inverse FWHT + signs decode on CUDA."""
+    lib = _require_lib()
+    src_c = src.contiguous()
+    signs_c = signs.contiguous()
+    if not dst.is_contiguous():
+        raise BackendError("wht_int4_decode requires contiguous dst tensor")
+    head_dim = int(dst.shape[-1])
+    num_rows = int(dst.numel() // head_dim)
+    rc = int(
+        lib.ayaka_wht_int4_decode(
+            ctypes.c_void_p(src_c.data_ptr()),
+            ctypes.c_void_p(signs_c.data_ptr()),
+            ctypes.c_void_p(dst.data_ptr()),
+            num_rows,
+            head_dim,
+            _dtype_code(dst),
+            ctypes.c_void_p(_current_stream_ptr(dst)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_wht_int4_decode failed with status {rc}")
+
+
+def fp8_host_encode(src: Tensor, dst: Tensor) -> None:
+    """Fused per-vector FP8 E4M3FN + FP32 scale encode on CUDA."""
+    lib = _require_lib()
+    src_c = src.contiguous()
+    if not dst.is_contiguous():
+        raise BackendError("fp8_host_encode requires contiguous dst tensor")
+    dim = int(src_c.shape[-1])
+    num_rows = int(src_c.numel() // dim)
+    rc = int(
+        lib.ayaka_fp8_host_encode(
+            ctypes.c_void_p(src_c.data_ptr()),
+            ctypes.c_void_p(dst.data_ptr()),
+            num_rows,
+            dim,
+            _dtype_code(src_c),
+            ctypes.c_void_p(_current_stream_ptr(src_c)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_fp8_host_encode failed with status {rc}")
+
+
+def fp8_host_decode(src: Tensor, dst: Tensor) -> None:
+    """Fused per-vector FP8 E4M3FN + FP32 scale decode on CUDA."""
+    lib = _require_lib()
+    src_c = src.contiguous()
+    if not dst.is_contiguous():
+        raise BackendError("fp8_host_decode requires contiguous dst tensor")
+    dim = int(dst.shape[-1])
+    num_rows = int(dst.numel() // dim)
+    rc = int(
+        lib.ayaka_fp8_host_decode(
+            ctypes.c_void_p(src_c.data_ptr()),
+            ctypes.c_void_p(dst.data_ptr()),
+            num_rows,
+            dim,
+            _dtype_code(dst),
+            ctypes.c_void_p(_current_stream_ptr(dst)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_fp8_host_decode failed with status {rc}")
+
+
+def reshape_and_cache(
+    k: Tensor,
+    v: Tensor,
+    k_cache: Tensor,
+    v_cache: Tensor,
+    slot_mapping: Tensor,
+    *,
+    layout: KVLayoutKind,
+    is_fp8: bool,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+) -> None:
+    """Fused single-launch KV cache store supporting NHD/HND and Raw/FP8 E4M3FN."""
+    lib = _require_lib()
+    torch = require_torch(capability="ops.cuda")
+    k_c = k.contiguous()
+    v_c = v.contiguous()
+    slots = slot_mapping.to(dtype=torch.int64).contiguous()
+    num_tokens, num_kv_heads, head_dim = (
+        int(k_c.shape[0]),
+        int(k_c.shape[1]),
+        int(k_c.shape[2]),
+    )
+    block_size = int(k_cache.shape[1] if layout is KVLayoutKind.NHD else k_cache.shape[2])
+    layout_code = _LAYOUT_NHD if layout is KVLayoutKind.NHD else _LAYOUT_HND
+    rc = int(
+        lib.ayaka_reshape_and_cache(
+            ctypes.c_void_p(k_c.data_ptr()),
+            ctypes.c_void_p(v_c.data_ptr()),
+            ctypes.c_void_p(k_cache.data_ptr()),
+            ctypes.c_void_p(v_cache.data_ptr()),
+            ctypes.c_void_p(slots.data_ptr()),
+            num_tokens,
+            num_kv_heads,
+            head_dim,
+            block_size,
+            layout_code,
+            _dtype_code(k_c),
+            1 if is_fp8 else 0,
+            float(k_scale),
+            float(v_scale),
+            ctypes.c_void_p(_current_stream_ptr(k_c)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_reshape_and_cache failed with status {rc}")
+
+
+def sphere_topk_cofetch(
+    queries: Tensor,
+    centroids: Tensor,
+    block_table: Tensor,
+    kv_num_blocks: Tensor,
+    out_indices: Tensor,
+    out_counts: Tensor,
+    *,
+    top_k: int,
+    sink_blocks: int,
+    local_blocks: int,
+) -> None:
+    """CUDA-Graph-safe centroid scoring + top-k + 1-hop co-fetch into static buffers."""
+    lib = _require_lib()
+    torch = require_torch(capability="ops.cuda")
+    q_c = queries.contiguous()
+    c_c = centroids.contiguous()
+    bt_c = block_table.to(dtype=torch.int32).contiguous()
+    nb_c = kv_num_blocks.to(dtype=torch.int32).contiguous()
+    batch, max_blocks = int(bt_c.shape[0]), int(bt_c.shape[1])
+    dim = int(q_c.shape[-1])
+    max_selected = int(out_indices.shape[1])
+    rc = int(
+        lib.ayaka_sphere_topk_cofetch(
+            ctypes.c_void_p(q_c.data_ptr()),
+            ctypes.c_void_p(c_c.data_ptr()),
+            ctypes.c_void_p(bt_c.data_ptr()),
+            ctypes.c_void_p(nb_c.data_ptr()),
+            ctypes.c_void_p(out_indices.data_ptr()),
+            ctypes.c_void_p(out_counts.data_ptr()),
+            batch,
+            max_blocks,
+            dim,
+            int(top_k),
+            int(sink_blocks),
+            int(local_blocks),
+            max_selected,
+            _dtype_code(q_c),
+            ctypes.c_void_p(_current_stream_ptr(q_c)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_sphere_topk_cofetch failed with status {rc}")

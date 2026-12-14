@@ -1,0 +1,36 @@
+cmake_minimum_required(VERSION 3.24)
+project(ayaka_cuda_kernels LANGUAGES CXX CUDA)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CUDA_STANDARD 17)
+set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES "80;86;89;90" CACHE STRING "CUDA SM targets")
+endif()
+
+add_library(ayaka_cuda_kernels SHARED
+    kvcache/wht_int4_kernel.cu
+    kvcache/fp8_codec_kernel.cu
+    kvcache/reshape_and_cache_kernel.cu
+    kvcache/sphere_index_kernel.cu
+)
+
+target_include_directories(ayaka_cuda_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_definitions(ayaka_cuda_kernels PRIVATE AYAKA_BUILD_SHARED=1)
+
+set_target_properties(ayaka_cuda_kernels PROPERTIES
+    CUDA_SEPARABLE_COMPILATION OFF
+    POSITION_INDEPENDENT_CODE ON
+)
+
+target_compile_options(ayaka_cuda_kernels PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math;-O3>
+)
+
+if(MSVC)
+    target_compile_options(ayaka_cuda_kernels PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/O2>
+    )
+endif()
