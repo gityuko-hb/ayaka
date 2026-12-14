@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from ayaka.layers.attention.mla import MultiHeadLatentAttention
     from ayaka.layers.context import FeatureSink, ForwardContext, StateCheckpointCapture
     from ayaka.layers.embedding.token import LMHead, TokenEmbedding
-    from ayaka.layers.ffn.dense import MLP, GatedMLP
+    from ayaka.layers.ffn.dense import MLP, GatedMLP, SplitGatedMLP
     from ayaka.layers.ffn.moe import MoEBlock, StackedExperts
     from ayaka.layers.linear import Linear
     from ayaka.layers.norm import LayerNorm, RMSNorm, RMSNormGated, ScalelessRMSNorm
@@ -49,6 +49,7 @@ __all__ = [
     "RotaryEmbedding",
     "ScalelessRMSNorm",
     "SiLUAndMul",
+    "SplitGatedMLP",
     "StackedExperts",
     "StateCheckpointCapture",
     "TokenEmbedding",
@@ -62,7 +63,7 @@ _EXPORTS = {
     "attention.mla": ("MultiHeadLatentAttention",),
     "context": ("FeatureSink", "ForwardContext", "StateCheckpointCapture"),
     "embedding.token": ("LMHead", "TokenEmbedding"),
-    "ffn.dense": ("MLP", "GatedMLP"),
+    "ffn.dense": ("MLP", "GatedMLP", "SplitGatedMLP"),
     "ffn.moe": ("MoEBlock", "StackedExperts"),
     "linear": ("Linear",),
     "norm": ("LayerNorm", "RMSNorm", "RMSNormGated", "ScalelessRMSNorm"),

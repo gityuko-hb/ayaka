@@ -1,0 +1,267 @@
+"""Unit and RTX 3050 GPU tests for Wave 4: In-Graph Paged Experts and SplitGatedMLP."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+torch: Any = pytest.importorskip("torch")
+
+from ayaka.layers.ffn.dense import GatedMLP, SplitGatedMLP  # noqa: E402
+from ayaka.layers.ffn.moe import MoEBlock  # noqa: E402
+from ayaka.memory.expert_pool import PagedExpertPool  # noqa: E402
+from ayaka.ops.backend import load_backend  # noqa: E402
+from ayaka.utils.dtypes import DType  # noqa: E402
+
+pytestmark = pytest.mark.unit
+
+
+def _copy_moe_weights(src: MoEBlock, dst: MoEBlock) -> None:
+    with torch.no_grad():
+        dst.gate.weight.copy_(src.gate.weight.to(dst.gate.weight.device))
+        dst.experts.gate_up_proj.copy_(src.experts.gate_up_proj.to(dst.experts.gate_up_proj.device))
+        dst.experts.down_proj.copy_(src.experts.down_proj.to(dst.experts.down_proj.device))
+
+
+def test_paged_expert_pool_exact_parity_lfu_and_host_cold_cpu() -> None:
+    torch.manual_seed(7)
+    ops = load_backend(("torch",), device="cpu", dtype=DType.FP32)
+    h, inner, n_exp, top_k = 32, 64, 8, 2
+
+    ref = MoEBlock(h, inner, n_exp, top_k, renormalize=True, ops=ops, dtype=torch.float32)
+    with torch.no_grad():
+        for p in ref.parameters():
+            p.normal_(0.0, 0.15)
+
+    # 3 VRAM slots for 8 experts, with cold host-CPU fallback for <= 1 token per cold expert.
+    pool = PagedExpertPool(
+        slots=3,
+        num_layers=2,
+        num_experts=n_exp,
+        hidden_size=h,
+        intermediate_size=inner,
+        dtype=torch.float32,
+        device="cpu",
+        host_compute_max_rows=1,
+    )
+    paged = MoEBlock(
+        h,
+        inner,
+        n_exp,
+        top_k,
+        renormalize=True,
+        ops=ops,
+        dtype=torch.float32,
+        device="cpu",
+        expert_pool=pool,
+        layer_id=0,
+    )
+    _copy_moe_weights(ref, paged)
+
+    # Warm up hot experts 0 and 1 repeatedly so LFU-EMA retains them over cold experts.
+    gu_host, dn_host = paged.experts.stacked()
+    for _ in range(5):
+        pool.stage_experts(0, [0, 1], gu_host, dn_host)
+
+    # Stage cold experts 2, 3, 4 one by one -> only slot 3 rotates; hot 0 & 1 stay resident!
+    for cold in (2, 3, 4):
+        pool.stage_experts(0, [cold], gu_host, dn_host)
+    assert pool.slot_of(0, 0) > 0
+    assert pool.slot_of(0, 1) > 0
+    assert pool.stats().evictions >= 2
+
+    # Exact forward parity across batch sizes M=1 (hits + host cold) and M=8 (hits + GPU misses).
+    for m in (1, 8):
+        x = torch.randn(m, h, dtype=torch.float32)
+        y_ref = ref(x)
+        y_paged = paged(x)
+        assert torch.allclose(y_paged, y_ref, atol=1e-5, rtol=1e-5)
+
+    st = pool.stats()
+    assert st.hits + st.misses > 0
+    assert st.hit_rate >= 0.0
+
+
+@pytest.mark.parametrize("activation", ["silu", "gelu", "gelu_tanh"])
+def test_split_gated_mlp_exact_parity_cpu(activation: Any) -> None:
+    torch.manual_seed(13)
+    ops = load_backend(("torch",), device="cpu", dtype=DType.FP32)
+    h, inner = 32, 96
+    dense = GatedMLP(h, inner, activation=activation, ops=ops, dtype=torch.float32)
+    with torch.no_grad():
+        for p in dense.parameters():
+            p.normal_(0.0, 0.15)
+
+    split = SplitGatedMLP.from_gated_mlp(
+        dense,
+        vram_channels=32,
+        ops=ops,
+        activation=activation,
+        stream_chunks=3,
+        host_compute_max_rows=2,
+    )
+    x_low = torch.randn(2, h, dtype=torch.float32)
+    x_high = torch.randn(8, h, dtype=torch.float32)
+
+    assert torch.allclose(split(x_low), dense(x_low), atol=1e-5, rtol=1e-5)
+    assert split.host_compute_steps == 1
+    assert split.stream_steps == 0
+
+    assert torch.allclose(split(x_high), dense(x_high), atol=1e-5, rtol=1e-5)
+    assert split.stream_steps == 1
+
+
+def test_split_gated_mlp_roofline_switcher_and_edge_splits() -> None:
+    torch.manual_seed(21)
+    ops = load_backend(("torch",), device="cpu", dtype=DType.FP32)
+    h, inner = 32, 64
+    dense = GatedMLP(h, inner, activation="silu", ops=ops, dtype=torch.float32)
+    with torch.no_grad():
+        for p in dense.parameters():
+            p.normal_(0.0, 0.15)
+
+    def _route(rows: int, host_bytes: int) -> bool:
+        return rows <= 8 and host_bytes > 0
+
+    split = SplitGatedMLP.from_gated_mlp(
+        dense, vram_channels=16, ops=ops, route_host_compute=_route
+    )
+    x1 = torch.randn(1, h)
+    x128 = torch.randn(128, h)
+    assert torch.allclose(split(x1), dense(x1), atol=1e-5, rtol=1e-5)
+    assert split.host_compute_steps == 1
+    assert torch.allclose(split(x128), dense(x128), atol=1e-5, rtol=1e-5)
+    assert split.stream_steps == 1
+
+    # Edge cases: 0% VRAM (all host) and 100% VRAM (all device)
+    all_host = SplitGatedMLP.from_gated_mlp(dense, vram_channels=0, ops=ops)
+    all_vram = SplitGatedMLP.from_gated_mlp(dense, vram_channels=inner, ops=ops)
+    assert torch.allclose(all_host(x1), dense(x1), atol=1e-5, rtol=1e-5)
+    assert torch.allclose(all_vram(x1), dense(x1), atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.gpu
+def test_paged_experts_in_graph_cuda_and_async_prefetch() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    torch.manual_seed(42)
+    ops = load_backend(("torch",), device="cuda", dtype=DType.BF16, cuda_graph=True)
+    h, inner, n_exp, top_k = 64, 128, 8, 2
+
+    ref0 = MoEBlock(
+        h, inner, n_exp, top_k, renormalize=True, ops=ops, dtype=torch.bfloat16, device="cuda"
+    )
+    ref1 = MoEBlock(
+        h, inner, n_exp, top_k, renormalize=True, ops=ops, dtype=torch.bfloat16, device="cuda"
+    )
+    with torch.no_grad():
+        for p in (*ref0.parameters(), *ref1.parameters()):
+            p.normal_(0.0, 0.1)
+
+    # Pool holds 8 slots shared across 2 layers (16 total experts -> 50% VRAM budget).
+    pool = PagedExpertPool(
+        slots=8,
+        num_layers=2,
+        num_experts=n_exp,
+        hidden_size=h,
+        intermediate_size=inner,
+        dtype=torch.bfloat16,
+        device="cuda",
+        host_compute_max_rows=1,
+    )
+    moe0 = MoEBlock(
+        h,
+        inner,
+        n_exp,
+        top_k,
+        renormalize=True,
+        ops=ops,
+        dtype=torch.bfloat16,
+        device="cuda",
+        expert_pool=pool,
+        layer_id=0,
+    )
+    moe1 = MoEBlock(
+        h,
+        inner,
+        n_exp,
+        top_k,
+        renormalize=True,
+        ops=ops,
+        dtype=torch.bfloat16,
+        device="cuda",
+        expert_pool=pool,
+        layer_id=1,
+    )
+    _copy_moe_weights(ref0, moe0)
+    _copy_moe_weights(ref1, moe1)
+
+    # 1) Async DMA prefetch of Layer 1 while Layer 0 runs -> exact parity on both layers!
+    x = torch.randn(4, h, device="cuda", dtype=torch.bfloat16)
+    gu1, dn1 = moe1.experts.stacked()
+    pool.prefetch_layer(1, list(range(4)), gu1, dn1)
+    y0 = moe0(x)
+    y1 = moe1(x)
+    torch.cuda.synchronize()
+    assert torch.allclose(y0, ref0(x), atol=5e-2, rtol=5e-2)
+    assert torch.allclose(y1, ref1(x), atol=5e-2, rtol=5e-2)
+    assert pool.stats().prefetches > 0
+
+    # 2) In-Graph CUDA Graph Capture & Replay via fixed-address slot_table!
+    pool.clear()
+    gu0, dn0 = moe0.experts.stacked()
+    pool.stage_experts(0, list(range(n_exp)), gu0, dn0, pin=True)
+    torch.cuda.synchronize()
+
+    static_x = torch.randn(2, h, device="cuda", dtype=torch.bfloat16)
+    # Warmup before capture
+    _ = moe0(static_x)
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        static_out = moe0(static_x)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.allclose(static_out, ref0(static_x), atol=5e-2, rtol=5e-2)
+
+    # Mutate input & replay the SAME graph (proving in-graph indirection works cleanly!)
+    new_x = torch.randn(2, h, device="cuda", dtype=torch.bfloat16)
+    static_x.copy_(new_x)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.allclose(static_out, ref0(new_x), atol=5e-2, rtol=5e-2)
+
+
+@pytest.mark.gpu
+def test_split_gated_mlp_cuda_double_buffered_stream_and_host_compute() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    torch.manual_seed(99)
+    ops = load_backend(("torch",), device="cuda", dtype=DType.BF16)
+    h, inner = 128, 512
+    dense = GatedMLP(h, inner, activation="silu", ops=ops, dtype=torch.bfloat16, device="cuda")
+    with torch.no_grad():
+        for p in dense.parameters():
+            p.normal_(0.0, 0.08)
+
+    split = SplitGatedMLP.from_gated_mlp(
+        dense,
+        vram_channels=192,
+        ops=ops,
+        activation="silu",
+        stream_chunks=4,
+        host_compute_max_rows=2,
+    )
+    x_decode = torch.randn(1, h, device="cuda", dtype=torch.bfloat16)
+    x_verify = torch.randn(16, h, device="cuda", dtype=torch.bfloat16)
+
+    y_dec = split(x_decode)
+    y_ver = split(x_verify)
+    torch.cuda.synchronize()
+
+    assert split.host_compute_steps == 1
+    assert split.stream_steps == 1
+    assert torch.allclose(y_dec, dense(x_decode), atol=5e-2, rtol=5e-2)
+    assert torch.allclose(y_ver, dense(x_verify), atol=5e-2, rtol=5e-2)
