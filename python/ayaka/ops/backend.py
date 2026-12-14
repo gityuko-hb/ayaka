@@ -399,11 +399,12 @@ register_backend(
 register_backend(
     BackendCaps(
         name="cuda",
-        families=frozenset({"kvcache"}),
+        families=frozenset({"attention", "kvcache"}),
         platforms=frozenset({"linux", "win32"}),
         devices=frozenset({"cuda"}),
         dtypes=frozenset(COMPUTE_DTYPES),
-        graph_safe=frozenset({"kvcache"}),
+        graph_safe=frozenset({"attention", "kvcache"}),
+        multi_row_attention=True,
     ),
     _load_cuda,
 )

@@ -22,9 +22,12 @@ if TYPE_CHECKING:
 
 __all__ = [
     "abi_version",
+    "build_decode_metadata_gpu",
     "fp8_host_decode",
     "fp8_host_encode",
     "is_available",
+    "paged_decode_splitkv",
+    "paged_ragged_attention",
     "reshape_and_cache",
     "sphere_topk_cofetch",
     "wht_int4_decode",
@@ -118,6 +121,74 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         c_vp,
     ]
     lib.ayaka_sphere_topk_cofetch.restype = c_i32
+
+    lib.ayaka_paged_decode_splitkv.argtypes = [
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_f32,
+        c_f32,
+        c_f32,
+        c_i32,
+        c_vp,
+    ]
+    lib.ayaka_paged_decode_splitkv.restype = c_i32
+
+    lib.ayaka_paged_ragged_attention.argtypes = [
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_f32,
+        c_f32,
+        c_f32,
+        c_i32,
+        c_vp,
+    ]
+    lib.ayaka_paged_ragged_attention.restype = c_i32
+
+    lib.ayaka_build_decode_metadata_gpu.argtypes = [
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_vp,
+    ]
+    lib.ayaka_build_decode_metadata_gpu.restype = c_i32
 
 
 def _load_library() -> ctypes.CDLL | None:
@@ -357,3 +428,152 @@ def sphere_topk_cofetch(
     )
     if rc != 0:
         raise BackendError(f"ayaka_sphere_topk_cofetch failed with status {rc}")
+
+
+def paged_decode_splitkv(
+    q: Tensor,
+    k_cache: Tensor,
+    v_cache: Tensor,
+    block_table: Tensor,
+    kv_lengths: Tensor,
+    out: Tensor,
+    *,
+    block_size: int,
+    layout: KVLayoutKind,
+    is_fp8: bool,
+    scale: float,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    window: int | None = None,
+    sinks: Tensor | None = None,
+    num_splits: int = 1,
+    partial_o: Tensor | None = None,
+    partial_m: Tensor | None = None,
+    partial_l: Tensor | None = None,
+) -> None:
+    """Fused Split-KV FlashDecoding over paged KV buffers (CUDA-Graph safe)."""
+    lib = _require_lib()
+    batch, num_heads, head_dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
+    num_kv_heads = int(k_cache.shape[2] if layout is KVLayoutKind.NHD else k_cache.shape[1])
+    max_blocks = int(block_table.shape[1])
+    layout_code = _LAYOUT_NHD if layout is KVLayoutKind.NHD else _LAYOUT_HND
+    sinks_ptr = ctypes.c_void_p(sinks.data_ptr()) if sinks is not None else ctypes.c_void_p(0)
+    po_ptr = ctypes.c_void_p(partial_o.data_ptr()) if partial_o is not None else ctypes.c_void_p(0)
+    pm_ptr = ctypes.c_void_p(partial_m.data_ptr()) if partial_m is not None else ctypes.c_void_p(0)
+    pl_ptr = ctypes.c_void_p(partial_l.data_ptr()) if partial_l is not None else ctypes.c_void_p(0)
+    rc = int(
+        lib.ayaka_paged_decode_splitkv(
+            ctypes.c_void_p(q.data_ptr()),
+            ctypes.c_void_p(k_cache.data_ptr()),
+            ctypes.c_void_p(v_cache.data_ptr()),
+            ctypes.c_void_p(block_table.data_ptr()),
+            ctypes.c_void_p(kv_lengths.data_ptr()),
+            sinks_ptr,
+            po_ptr,
+            pm_ptr,
+            pl_ptr,
+            ctypes.c_void_p(out.data_ptr()),
+            batch,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            int(block_size),
+            max_blocks,
+            int(num_splits),
+            layout_code,
+            _dtype_code(q),
+            1 if is_fp8 else 0,
+            float(scale),
+            float(k_scale),
+            float(v_scale),
+            int(window) if window is not None else 0,
+            ctypes.c_void_p(_current_stream_ptr(q)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_paged_decode_splitkv failed with status {rc}")
+
+
+def paged_ragged_attention(
+    q: Tensor,
+    k_cache: Tensor,
+    v_cache: Tensor,
+    block_table: Tensor,
+    kv_lengths: Tensor,
+    request_of_row: Tensor,
+    row_positions: Tensor,
+    out: Tensor,
+    *,
+    block_size: int,
+    layout: KVLayoutKind,
+    is_fp8: bool,
+    scale: float,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    window: int | None = None,
+    sinks: Tensor | None = None,
+) -> None:
+    """Unified ragged PagedAttention for PREFILL, VERIFY, and MIXED steps (CUDA-Graph safe)."""
+    lib = _require_lib()
+    total_rows, num_heads, head_dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
+    num_kv_heads = int(k_cache.shape[2] if layout is KVLayoutKind.NHD else k_cache.shape[1])
+    max_blocks = int(block_table.shape[1])
+    layout_code = _LAYOUT_NHD if layout is KVLayoutKind.NHD else _LAYOUT_HND
+    sinks_ptr = ctypes.c_void_p(sinks.data_ptr()) if sinks is not None else ctypes.c_void_p(0)
+    rc = int(
+        lib.ayaka_paged_ragged_attention(
+            ctypes.c_void_p(q.data_ptr()),
+            ctypes.c_void_p(k_cache.data_ptr()),
+            ctypes.c_void_p(v_cache.data_ptr()),
+            ctypes.c_void_p(block_table.data_ptr()),
+            ctypes.c_void_p(kv_lengths.data_ptr()),
+            ctypes.c_void_p(request_of_row.data_ptr()),
+            ctypes.c_void_p(row_positions.data_ptr()),
+            sinks_ptr,
+            ctypes.c_void_p(out.data_ptr()),
+            total_rows,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            int(block_size),
+            max_blocks,
+            layout_code,
+            _dtype_code(q),
+            1 if is_fp8 else 0,
+            float(scale),
+            float(k_scale),
+            float(v_scale),
+            int(window) if window is not None else 0,
+            ctypes.c_void_p(_current_stream_ptr(q)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_paged_ragged_attention failed with status {rc}")
+
+
+def build_decode_metadata_gpu(
+    kv_lengths: Tensor,
+    block_table: Tensor,
+    positions_out: Tensor,
+    slot_mapping_out: Tensor,
+    *,
+    block_size: int,
+) -> None:
+    """Compute decode ``positions`` and ``slot_mapping`` directly on GPU with 0 host sync."""
+    lib = _require_lib()
+    batch = int(kv_lengths.shape[0])
+    max_blocks = int(block_table.shape[1])
+    rc = int(
+        lib.ayaka_build_decode_metadata_gpu(
+            ctypes.c_void_p(kv_lengths.data_ptr()),
+            ctypes.c_void_p(block_table.data_ptr()),
+            ctypes.c_void_p(positions_out.data_ptr()),
+            ctypes.c_void_p(slot_mapping_out.data_ptr()),
+            batch,
+            max_blocks,
+            int(block_size),
+            ctypes.c_void_p(_current_stream_ptr(kv_lengths)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_build_decode_metadata_gpu failed with status {rc}")

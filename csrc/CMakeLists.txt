@@ -15,6 +15,9 @@ add_library(ayaka_cuda_kernels SHARED
     kvcache/fp8_codec_kernel.cu
     kvcache/reshape_and_cache_kernel.cu
     kvcache/sphere_index_kernel.cu
+    attention/paged_decode_splitkv.cu
+    attention/paged_ragged_attention.cu
+    attention/build_metadata.cu
 )
 
 target_include_directories(ayaka_cuda_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)

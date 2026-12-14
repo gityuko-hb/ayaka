@@ -147,6 +147,94 @@ AYAKA_API int32_t ayaka_sphere_topk_cofetch(
     void* stream
 );
 
+/* Fused Split-KV FlashDecoding over paged KV cache (NHD/HND, Raw/FP8, Window, Sinks).
+ * q:          [batch, num_heads, head_dim] in dtype
+ * k_cache:    [num_blocks, ...] in dtype (or uint8 if is_fp8_cache=1)
+ * v_cache:    [num_blocks, ...]
+ * block_table:[batch, max_blocks] int32
+ * kv_lengths: [batch] int32
+ * sinks:      nullable [num_heads] float32
+ * partial_o:  [batch, num_heads, num_splits, head_dim] float32 (unused when num_splits==1)
+ * partial_m:  [batch, num_heads, num_splits] float32 (unused when num_splits==1)
+ * partial_l:  [batch, num_heads, num_splits] float32 (unused when num_splits==1)
+ * out:        [batch, num_heads, head_dim] in dtype
+ */
+AYAKA_API int32_t ayaka_paged_decode_splitkv(
+    const void* q,
+    const void* k_cache,
+    const void* v_cache,
+    const int32_t* block_table,
+    const int32_t* kv_lengths,
+    const float* sinks,
+    float* partial_o,
+    float* partial_m,
+    float* partial_l,
+    void* out,
+    int32_t batch,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t block_size,
+    int32_t max_blocks,
+    int32_t num_splits,
+    int32_t layout,
+    int32_t dtype,
+    int32_t is_fp8_cache,
+    float scale,
+    float k_scale,
+    float v_scale,
+    int32_t window_size,
+    void* stream
+);
+
+/* Unified ragged PagedAttention for PREFILL, VERIFY, and MIXED steps.
+ * q:              [total_rows, num_heads, head_dim] in dtype
+ * k_cache, v_cache: paged KV buffers
+ * block_table:    [num_requests, max_blocks] int32
+ * kv_lengths:     [num_requests] int32
+ * request_of_row: [total_rows] int32
+ * row_positions:  [total_rows] int32
+ * sinks:          nullable [num_heads] float32
+ * out:            [total_rows, num_heads, head_dim] in dtype
+ */
+AYAKA_API int32_t ayaka_paged_ragged_attention(
+    const void* q,
+    const void* k_cache,
+    const void* v_cache,
+    const int32_t* block_table,
+    const int32_t* kv_lengths,
+    const int32_t* request_of_row,
+    const int32_t* row_positions,
+    const float* sinks,
+    void* out,
+    int32_t total_rows,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t block_size,
+    int32_t max_blocks,
+    int32_t layout,
+    int32_t dtype,
+    int32_t is_fp8_cache,
+    float scale,
+    float k_scale,
+    float v_scale,
+    int32_t window_size,
+    void* stream
+);
+
+/* Zero-sync on-GPU decode metadata builder: fills positions and slot_mapping. */
+AYAKA_API int32_t ayaka_build_decode_metadata_gpu(
+    const int32_t* kv_lengths,
+    const int32_t* block_table,
+    int32_t* positions_out,
+    int64_t* slot_mapping_out,
+    int32_t batch,
+    int32_t max_blocks,
+    int32_t block_size,
+    void* stream
+);
+
 #ifdef __cplusplus
 }
 #endif
