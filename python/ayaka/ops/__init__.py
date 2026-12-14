@@ -57,6 +57,7 @@ if TYPE_CHECKING:
     from ayaka.ops.linear_attention import (
         LinearAttentionMetadata,
         LinearAttentionOps,
+        LinearVerifyStepView,
         RecurrentStateBuffers,
     )
     from ayaka.ops.mla import (
@@ -96,6 +97,7 @@ __all__ = [
     "LinearAttentionMetadata",
     "LinearAttentionOps",
     "LinearOps",
+    "LinearVerifyStepView",
     "MLAOps",
     "MoeOps",
     "NormOps",
@@ -151,7 +153,12 @@ _EXPORTS = {
         "select_fp8_route",
         "select_w4a16_route",
     ),
-    "linear_attention": ("LinearAttentionMetadata", "LinearAttentionOps", "RecurrentStateBuffers"),
+    "linear_attention": (
+        "LinearAttentionMetadata",
+        "LinearAttentionOps",
+        "RecurrentStateBuffers",
+        "LinearVerifyStepView",
+    ),
     "mla": ("MLAOps",),
     "moe": ("MoeOps",),
     "norm": ("NormOps",),

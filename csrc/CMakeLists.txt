@@ -20,6 +20,7 @@ add_library(ayaka_cuda_kernels SHARED
     attention/build_metadata.cu
     distributed/custom_allreduce.cu
     gemm/lut3_gemm.cu
+    linear_attn/gdn_verify_factor.cu
 )
 
 target_include_directories(ayaka_cuda_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
