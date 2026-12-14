@@ -25,6 +25,8 @@ __all__ = [
     "build_decode_metadata_gpu",
     "fp8_host_decode",
     "fp8_host_encode",
+    "gdn_commit_factors",
+    "gdn_verify_factor",
     "is_available",
     "lut3_linear",
     "paged_decode_splitkv",
@@ -207,6 +209,54 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
             c_vp,
         ]
         lib.ayaka_lut3_linear.restype = c_i32
+
+    if hasattr(lib, "ayaka_gdn_verify_factor"):
+        lib.ayaka_gdn_verify_factor.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_f32,
+            c_i32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_gdn_verify_factor.restype = c_i32
+
+    if hasattr(lib, "ayaka_gdn_commit_factors"):
+        lib.ayaka_gdn_commit_factors.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_gdn_commit_factors.restype = c_i32
 
 
 def _load_library() -> ctypes.CDLL | None:
@@ -638,3 +688,109 @@ def lut3_linear(
     )
     if rc != 0:
         raise BackendError(f"ayaka_lut3_linear failed with status {rc}")
+
+
+def gdn_verify_factor(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    g: Tensor,
+    beta: Tensor,
+    ssm_state: Tensor,
+    state_slots: Tensor,
+    cu_seqlens: Tensor,
+    parent_idx: Tensor | None,
+    stash_u: Tensor,
+    stash_k: Tensor,
+    stash_g_cum: Tensor,
+    stash_g: Tensor,
+    out: Tensor,
+    *,
+    scale: float,
+    use_qk_l2norm: bool = True,
+) -> None:
+    """Varlen GDN speculative verify using fp32 factor buffer (u, k, G, g) without mutating S0."""
+    lib = _require_lib()
+    if not hasattr(lib, "ayaka_gdn_verify_factor"):
+        raise BackendError("ayaka_cuda_kernels was built without ayaka_gdn_verify_factor")
+    batch = int(state_slots.shape[0])
+    num_k_heads, k_dim = int(q.shape[1]), int(q.shape[2])
+    num_v_heads, v_dim = int(v.shape[1]), int(v.shape[2])
+    p_ptr = (
+        ctypes.c_void_p(parent_idx.contiguous().data_ptr())
+        if parent_idx is not None
+        else ctypes.c_void_p(0)
+    )
+    rc = int(
+        lib.ayaka_gdn_verify_factor(
+            ctypes.c_void_p(q.contiguous().data_ptr()),
+            ctypes.c_void_p(k.contiguous().data_ptr()),
+            ctypes.c_void_p(v.contiguous().data_ptr()),
+            ctypes.c_void_p(g.float().contiguous().data_ptr()),
+            ctypes.c_void_p(beta.float().contiguous().data_ptr()),
+            ctypes.c_void_p(ssm_state.data_ptr()),
+            ctypes.c_void_p(state_slots.contiguous().data_ptr()),
+            ctypes.c_void_p(cu_seqlens.contiguous().data_ptr()),
+            p_ptr,
+            ctypes.c_void_p(stash_u.data_ptr()),
+            ctypes.c_void_p(stash_k.data_ptr()),
+            ctypes.c_void_p(stash_g_cum.data_ptr()),
+            ctypes.c_void_p(stash_g.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            batch,
+            num_k_heads,
+            num_v_heads,
+            k_dim,
+            v_dim,
+            float(scale),
+            1 if use_qk_l2norm else 0,
+            _dtype_code(q),
+            ctypes.c_void_p(_current_stream_ptr(q)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_gdn_verify_factor failed with status {rc}")
+
+
+def gdn_commit_factors(
+    ssm_state: Tensor,
+    state_slots: Tensor,
+    accepted_counts: Tensor,
+    accepted_rows: Tensor,
+    stash_u: Tensor,
+    stash_k: Tensor,
+    stash_g_cum: Tensor,
+    stash_g: Tensor,
+    *,
+    mode: int = 0,
+) -> None:
+    """Commit accepted path from factor buffer into ssm_state (mode 0=replay, 1=closed_form)."""
+    lib = _require_lib()
+    if not hasattr(lib, "ayaka_gdn_commit_factors"):
+        raise BackendError("ayaka_cuda_kernels was built without ayaka_gdn_commit_factors")
+    batch = int(state_slots.shape[0])
+    num_v_heads = int(ssm_state.shape[1])
+    k_dim = int(ssm_state.shape[2])
+    v_dim = int(ssm_state.shape[3])
+    max_draft = int(accepted_rows.shape[1])
+    rc = int(
+        lib.ayaka_gdn_commit_factors(
+            ctypes.c_void_p(ssm_state.data_ptr()),
+            ctypes.c_void_p(state_slots.contiguous().data_ptr()),
+            ctypes.c_void_p(accepted_counts.contiguous().data_ptr()),
+            ctypes.c_void_p(accepted_rows.contiguous().data_ptr()),
+            ctypes.c_void_p(stash_u.data_ptr()),
+            ctypes.c_void_p(stash_k.data_ptr()),
+            ctypes.c_void_p(stash_g_cum.data_ptr()),
+            ctypes.c_void_p(stash_g.data_ptr()),
+            batch,
+            num_v_heads,
+            k_dim,
+            v_dim,
+            max_draft,
+            int(mode),
+            ctypes.c_void_p(_current_stream_ptr(ssm_state)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_gdn_commit_factors failed with status {rc}")

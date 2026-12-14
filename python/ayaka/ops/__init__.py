@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     from ayaka.ops.linear_attention import (
         LinearAttentionMetadata,
         LinearAttentionOps,
+        LinearVerifyStepView,
         RecurrentStateBuffers,
     )
     from ayaka.ops.mla import MLAOps
@@ -75,6 +76,7 @@ __all__ = [
     "LinearAttentionMetadata",
     "LinearAttentionOps",
     "LinearOps",
+    "LinearVerifyStepView",
     "MLAOps",
     "MoeOps",
     "NormOps",
@@ -126,6 +128,7 @@ _EXPORTS = {
     "linear_attention": (
         "LinearAttentionMetadata",
         "LinearAttentionOps",
+        "LinearVerifyStepView",
         "RecurrentStateBuffers",
     ),
     "mla": ("MLAOps",),
