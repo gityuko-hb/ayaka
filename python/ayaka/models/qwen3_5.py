@@ -29,15 +29,17 @@ from ayaka.utils.dtypes import DType
 from ayaka.weights.mapping import WeightMapping
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
     from ayaka.configs.model import ModelConfig
     from ayaka.core.multimodal import ImageInput, ImageSpan
     from ayaka.core.types import KVLayoutKind
     from ayaka.layers.context import ForwardContext
+    from ayaka.layers.quantization.method import QuantMethod
+    from ayaka.memory.placement import WeightRole
     from ayaka.ops.backend import OpsBackend
-    from ayaka.weights.quant import QuantFormat
+    from ayaka.weights.quant import QuantFormat, QuantPlan
 
 __all__ = ["Qwen3_5ForConditionalGeneration"]
 
@@ -85,6 +87,7 @@ class _Qwen35FullAttention(nn.Module):
         ops: OpsBackend,
         dtype: torch.dtype,
         device: torch.device | str | None,
+        quant_fn: Callable[[str], QuantMethod] | None = None,
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
@@ -95,6 +98,10 @@ class _Qwen35FullAttention(nn.Module):
         self.scale = config.head_dim**-0.5
         self.rotary = rotary
         self.mrope_section = config.mrope_section or (11, 11, 10)
+        prefix = f"layers.{layer_id}.attn"
+
+        def _q(name: str) -> QuantMethod | None:
+            return quant_fn(f"{prefix}.{name}") if quant_fn is not None else None
 
         q_mult = 2 if config.attn_output_gate else 1
         self.q_proj = Linear(
@@ -104,6 +111,7 @@ class _Qwen35FullAttention(nn.Module):
             ops=ops,
             dtype=dtype,
             device=device,
+            quant=_q("q_proj"),
         )
         self.k_proj = Linear(
             config.hidden_size,
@@ -112,6 +120,7 @@ class _Qwen35FullAttention(nn.Module):
             ops=ops,
             dtype=dtype,
             device=device,
+            quant=_q("k_proj"),
         )
         self.v_proj = Linear(
             config.hidden_size,
@@ -120,6 +129,7 @@ class _Qwen35FullAttention(nn.Module):
             ops=ops,
             dtype=dtype,
             device=device,
+            quant=_q("v_proj"),
         )
         self.o_proj = Linear(
             config.num_attention_heads * config.head_dim,
@@ -128,6 +138,7 @@ class _Qwen35FullAttention(nn.Module):
             ops=ops,
             dtype=dtype,
             device=device,
+            quant=_q("o_proj"),
         )
         self.q_norm = RMSNorm(
             config.head_dim,
@@ -193,6 +204,7 @@ class _Qwen35Block(nn.Module):
         ops: OpsBackend,
         dtype: torch.dtype,
         device: torch.device | str | None,
+        quant_fn: Callable[[str], QuantMethod] | None = None,
     ) -> None:
         super().__init__()
         kind = (
@@ -207,6 +219,15 @@ class _Qwen35Block(nn.Module):
             device=device,
         )
         if kind == "linear_attention":
+            attn_prefix = f"layers.{layer_id}.attn"
+            gdn_qmap: dict[str, QuantMethod | None] | None = (
+                {
+                    proj: quant_fn(f"{attn_prefix}.{proj}")
+                    for proj in ("in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj")
+                }
+                if quant_fn is not None
+                else None
+            )
             self.attn: nn.Module = GatedDeltaNetAttention(
                 config.hidden_size,
                 config.linear_num_key_heads,
@@ -220,6 +241,7 @@ class _Qwen35Block(nn.Module):
                 ops=ops,
                 dtype=dtype,
                 device=device,
+                quant_map=gdn_qmap,
             )
         else:
             self.attn = _Qwen35FullAttention(
@@ -229,6 +251,7 @@ class _Qwen35Block(nn.Module):
                 ops=ops,
                 dtype=dtype,
                 device=device,
+                quant_fn=quant_fn,
             )
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size,
@@ -238,6 +261,9 @@ class _Qwen35Block(nn.Module):
             dtype=dtype,
             device=device,
         )
+        mlp_prefix = f"layers.{layer_id}.mlp"
+        gate_up_q = quant_fn(f"{mlp_prefix}.gate_up_proj") if quant_fn is not None else None
+        down_q = quant_fn(f"{mlp_prefix}.down_proj") if quant_fn is not None else None
         self.mlp = GatedMLP(
             config.hidden_size,
             config.intermediate_size,
@@ -246,6 +272,8 @@ class _Qwen35Block(nn.Module):
             ops=ops,
             dtype=dtype,
             device=device,
+            quant=gate_up_q,
+            down_quant=down_q,
         )
 
     def forward(
@@ -266,7 +294,14 @@ class Qwen3_5ForConditionalGeneration(CausalLM):  # noqa: N801 -- matches Huggin
     """Qwen3.5 hybrid Gated DeltaNet + full attention causal language model."""
 
     checkpoint_renames: ClassVar[tuple[tuple[str, str], ...]] = _RENAMES
-    quantizable: ClassVar[bool] = False
+    quantizable: ClassVar[bool] = True
+    supported_quants: ClassVar[tuple[str, ...]] = (
+        "fp8",
+        "compressed-tensors",
+        "awq",
+        "gptq",
+        "lut3",
+    )
 
     def __init__(
         self,
@@ -276,8 +311,17 @@ class Qwen3_5ForConditionalGeneration(CausalLM):  # noqa: N801 -- matches Huggin
         dtype: DType,
         device: torch.device | str | None = None,
         quant: QuantFormat | None = None,
+        quant_plan: QuantPlan | None = None,
+        host_embedding: bool = False,
     ) -> None:
-        super().__init__(config, ops=ops, dtype=dtype, device=device, quant=quant)
+        super().__init__(
+            config,
+            ops=ops,
+            dtype=dtype,
+            device=device,
+            quant=quant,
+            quant_plan=quant_plan,
+        )
         theta = config.rope_theta
         if theta is None:
             raise ModelLoadError(
@@ -313,8 +357,14 @@ class Qwen3_5ForConditionalGeneration(CausalLM):  # noqa: N801 -- matches Huggin
             ops=ops,
             device=device,
         )
+        use_host_embed = host_embedding and not config.tie_word_embeddings
         self.embed_tokens = TokenEmbedding(
-            config.vocab_size, config.hidden_size, ops=ops, dtype=torch_dtype, device=device
+            config.vocab_size,
+            config.hidden_size,
+            ops=ops,
+            dtype=torch_dtype,
+            device=device,
+            host_resident=use_host_embed,
         )
         spec = config.vision_spec
         self._spatial_merge = spec.spatial_merge_size if spec is not None else 2
@@ -327,10 +377,19 @@ class Qwen3_5ForConditionalGeneration(CausalLM):  # noqa: N801 -- matches Huggin
             vision_tower,
             spec,
             dtype=torch_dtype,
-            device_fn=lambda: self.embed_tokens.weight.device,
+            device_fn=lambda: self.norm.weight.device,
         )
+        qfn = self.quant_method_for if self.quant_plan.producers else None
         self.layers = nn.ModuleList(
-            _Qwen35Block(config, layer_id, self.rotary, ops=ops, dtype=torch_dtype, device=device)
+            _Qwen35Block(
+                config,
+                layer_id,
+                self.rotary,
+                ops=ops,
+                dtype=torch_dtype,
+                device=device,
+                quant_fn=qfn,
+            )
             for layer_id in range(config.num_layers)
         )
         self.norm = RMSNorm(
@@ -341,10 +400,49 @@ class Qwen3_5ForConditionalGeneration(CausalLM):  # noqa: N801 -- matches Huggin
             dtype=torch_dtype,
             device=device,
         )
+        lm_head_q = (
+            None
+            if config.tie_word_embeddings or not self.quant_plan.producers
+            else self.quant_method_for("lm_head")
+        )
         self.lm_head = LMHead(
-            config.hidden_size, config.vocab_size, ops=ops, dtype=torch_dtype, device=device
+            config.hidden_size,
+            config.vocab_size,
+            ops=ops,
+            dtype=torch_dtype,
+            device=device,
+            quant=lm_head_q,
         )
         self.tie_weights()
+
+    def weight_roles(self) -> dict[str, WeightRole]:
+        """Declare sensitivity and access roles for every Qwen3.5/3.8 parameter group."""
+        from ayaka.memory.placement import WeightRole as _WeightRole
+
+        roles: dict[str, WeightRole] = {
+            "embed_tokens": _WeightRole.EMBED,
+            "lm_head": _WeightRole.LM_HEAD,
+        }
+        full_set = frozenset(self._full_layers)
+        for layer_id in range(self.config.num_layers):
+            prefix = f"layers.{layer_id}"
+            if layer_id in full_set:
+                for p in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                    roles[f"{prefix}.attn.{p}"] = _WeightRole.ATTN
+            else:
+                roles[f"{prefix}.attn.in_proj_a"] = _WeightRole.GDN_GATE
+                roles[f"{prefix}.attn.in_proj_b"] = _WeightRole.GDN_GATE
+                roles[f"{prefix}.attn.conv1d_weight"] = _WeightRole.GDN_GATE
+                roles[f"{prefix}.attn.a_log"] = _WeightRole.GDN_GATE
+                roles[f"{prefix}.attn.dt_bias"] = _WeightRole.GDN_GATE
+                roles[f"{prefix}.attn.in_proj_qkv"] = _WeightRole.GDN_PROJ
+                roles[f"{prefix}.attn.in_proj_z"] = _WeightRole.GDN_PROJ
+                roles[f"{prefix}.attn.out_proj"] = _WeightRole.GDN_PROJ
+            roles[f"{prefix}.mlp.gate_up_proj"] = _WeightRole.FFN_GATE_UP
+            roles[f"{prefix}.mlp.down_proj"] = _WeightRole.FFN_DOWN
+        if self._vision.has_tower:
+            roles["visual"] = _WeightRole.VISION
+        return roles
 
     @classmethod
     def weight_mapping(cls, config: ModelConfig) -> WeightMapping:

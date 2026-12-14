@@ -20,6 +20,7 @@ Only what Ayaka runs is accepted; anything else is refused with the reason, neve
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, Literal, cast
@@ -27,7 +28,15 @@ from typing import Final, Literal, cast
 from ayaka.core.errors import ModelLoadError
 from ayaka.utils.dtypes import DType
 
-__all__ = ["QuantFormat", "QuantProducer", "ScaleLayout", "read_quant_format"]
+__all__ = [
+    "ModuleQuantRule",
+    "QuantFormat",
+    "QuantPlan",
+    "QuantProducer",
+    "ScaleLayout",
+    "qwen3_5_target13_quant_plan",
+    "read_quant_format",
+]
 
 type ScaleLayout = Literal["tensor", "channel", "block", "group"]
 """How many scales a weight has: one, one per output row, per ``[b0, b1]`` block, or per group."""
@@ -416,4 +425,100 @@ def _mapping(value: object, field: str) -> Mapping[str, object]:
 def _refused(reason: str) -> ModelLoadError:
     return ModelLoadError(
         f"quantization_config: {reason}", context={"field": "quantization_config"}
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ModuleQuantRule:
+    """Per-module quantization rule matching canonical model parameter prefixes."""
+
+    pattern: str
+    quant: QuantFormat | None
+
+    def matches(self, module_name: str) -> bool:
+        """Return True when ``pattern`` fully matches ``module_name``."""
+        return re.fullmatch(self.pattern, module_name) is not None
+
+
+@dataclass(frozen=True, slots=True)
+class QuantPlan:
+    """Sensitivity-aware per-module quantization plan for hybrid and dense checkpoints.
+
+    Rules are checked in order; the first matching rule decides the module's
+    :class:`QuantFormat` (``None`` keeps the module in the compute dtype, e.g. BF16
+    for GDN decay/update gates ``in_proj_a`` / ``in_proj_b``). Unmatched modules
+    inherit ``default``.
+    """
+
+    default: QuantFormat | None = None
+    rules: tuple[ModuleQuantRule, ...] = ()
+
+    @classmethod
+    def uniform(cls, quant: QuantFormat | None) -> QuantPlan:
+        """Build a single-recipe plan identical to legacy uniform checkpoints."""
+        return cls(default=quant, rules=())
+
+    def format_for(self, module_name: str) -> QuantFormat | None:
+        """Resolve the :class:`QuantFormat` assigned to ``module_name``."""
+        for rule in self.rules:
+            if rule.matches(module_name):
+                return rule.quant
+        return self.default
+
+    @property
+    def producers(self) -> frozenset[str]:
+        """All distinct quantization producers referenced by this plan."""
+        out: set[str] = set()
+        if self.default is not None:
+            out.add(self.default.producer)
+        for rule in self.rules:
+            if rule.quant is not None:
+                out.add(rule.quant.producer)
+        return frozenset(out)
+
+
+def qwen3_5_target13_quant_plan(*, group_size: int = 128) -> QuantPlan:
+    """Sensitivity-aware ``target-13`` plan fitting Qwen3.8-27B (~25.6B active) in <=13 GB VRAM.
+
+    - Keeps GDN decay/update gates (``in_proj_a``, ``in_proj_b``) in BF16 (0.1% noise
+      on alpha causes ~22% state drift; BF16 costs only ~51 MB across 48 layers).
+    - Keeps ``in_proj_qkv``, ``in_proj_z``, ``out_proj``, full attention ``q/k/v/o``
+      and untied ``lm_head`` at 4-bit group (W4A16) or higher (caller may override to FP8).
+    - Quantizes dense FFN ``gate_up_proj`` and ``down_proj`` (61.6% of total params) to
+      3-bit LUT-3 (exact 3.0 bpw payload + per-group scales).
+    """
+    lut3 = QuantFormat(
+        producer="lut3",
+        weight_dtype=DType.INT3,
+        scale_layout="group",
+        block=None,
+        scale_name="weight_scale",
+        group_size=group_size,
+        weight_name="weight",
+        zero_point_name="weight_zero_point",
+        symmetric=True,
+        packing="lut3",
+    )
+    w4 = QuantFormat(
+        producer="compressed-tensors",
+        weight_dtype=DType.INT4,
+        scale_layout="group",
+        block=None,
+        scale_name="weight_scale",
+        group_size=group_size,
+        weight_name="weight_packed",
+        zero_point_name=None,
+        symmetric=True,
+        packing="packed_k",
+    )
+    return QuantPlan(
+        default=w4,
+        rules=(
+            # Protect ultra-sensitive GDN decay/update gates in compute dtype (BF16).
+            ModuleQuantRule(r".*\.attn\.in_proj_(a|b)$", None),
+            # Dense FFN (largest parameter share) -> 3-bit LUT-3.
+            ModuleQuantRule(r".*\.mlp\.(gate_up|down)_proj$", lut3),
+            # Untied lm_head -> W4A16 (or FP8 via custom plan) on GPU.
+            ModuleQuantRule(r"^lm_head$", w4),
+        ),
     )
