@@ -21,6 +21,7 @@ from ayaka.device.capabilities import running_on_wsl
 from ayaka.device.info import probe_devices
 from ayaka.engine.profile import StartupProfile, profile_directory
 from ayaka.entrypoints.console import EXIT_BUG, EXIT_OK
+from ayaka.kvcache.disk_store import direct_io_backend_name, probe_large_pages
 from ayaka.utils.host_info import (
     CgroupMemory,
     cgroup_memory,
@@ -449,6 +450,55 @@ def _check_startup_profiles(probes: DoctorProbes) -> DoctorCheck:
     )
 
 
+def _check_os_offload_readiness(probes: DoctorProbes, *, is_wsl2: bool) -> DoctorCheck:
+    """Inspect OS offload constraints: Windows WDDM ~50% pinned cap, Large Pages, Direct I/O."""
+    dio_backend = direct_io_backend_name()
+    lp_bytes, lp_priv = probe_large_pages()
+    total, _avail = probes.host_ram()
+    details: list[str] = [f"direct_io={dio_backend}"]
+    if lp_bytes > 0:
+        details.append(
+            f"large_page={lp_bytes // _MIB} MiB ({'enabled' if lp_priv else 'no_privilege'})"
+        )
+    if is_wsl2:
+        return DoctorCheck(
+            "os_offload_readiness",
+            "warn",
+            "WSL2 adds virtualization overhead for PCIe weight streaming and pinned host RAM",
+            detail=", ".join(details),
+            fix=(
+                "for heavy host-offload workloads, run natively on Linux or Windows with "
+                "host_memory sized to <= 45% of RAM"
+            ),
+        )
+    if probes.platform == "win32":
+        wddm_cap = f" (~{(total * 0.5) / _GIB:.1f} GiB WDDM pinned ceiling)" if total else ""
+        if lp_bytes > 0 and not lp_priv:
+            return DoctorCheck(
+                "os_offload_readiness",
+                "warn",
+                f"Windows WDDM caps pinned RAM near 50% and SeLockMemoryPrivilege is disabled"
+                f"{wddm_cap}",
+                detail=", ".join(details),
+                fix=(
+                    "grant `Lock pages in memory` (SeLockMemoryPrivilege) in secpol.msc and keep "
+                    "`host_memory` <= 45% of physical RAM"
+                ),
+            )
+        return DoctorCheck(
+            "os_offload_readiness",
+            "pass",
+            f"Windows offload readiness probed{wddm_cap}",
+            detail=", ".join(details),
+        )
+    return DoctorCheck(
+        "os_offload_readiness",
+        "pass",
+        f"OS direct I/O and offload ready ({dio_backend})",
+        detail=", ".join(details),
+    )
+
+
 def run_doctor(
     *,
     min_disk_gib: float = 5.0,
@@ -463,6 +513,7 @@ def run_doctor(
         _check_cuda_driver(devices, torch_version, torch_cuda, cuda_usable),
         _check_nvml_cuda_gap(devices, cuda_memories, is_wsl2=is_wsl2),
         _check_host_ram(active, is_wsl2=is_wsl2),
+        _check_os_offload_readiness(active, is_wsl2=is_wsl2),
         _check_flashinfer(active),
         _check_disk_space(active, min_disk_gib=min_disk_gib),
         _check_startup_profiles(active),

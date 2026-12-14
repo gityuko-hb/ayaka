@@ -18,6 +18,7 @@ add_library(ayaka_cuda_kernels SHARED
     attention/paged_decode_splitkv.cu
     attention/paged_ragged_attention.cu
     attention/build_metadata.cu
+    io/direct_io.cc
 )
 
 target_include_directories(ayaka_cuda_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
