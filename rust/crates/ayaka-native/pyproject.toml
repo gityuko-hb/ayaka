@@ -1,0 +1,14 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "ayaka-native"
+version = "0.1.0"
+description = "Coarse-grained PyO3 + NumPy zero-copy native extension for Ayaka"
+requires-python = ">=3.11"
+
+[tool.maturin]
+manifest-path = "Cargo.toml"
+module-name = "ayaka_native"
+features = ["extension-module"]

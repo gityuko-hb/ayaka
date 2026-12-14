@@ -38,13 +38,13 @@ from ayaka.core.errors import CapacityError, ConfigError, ModelLoadError
 from ayaka.device.capabilities import device_capabilities
 from ayaka.engine._plan_helpers import (
     compute_budget,
+    device_weights_bytes,
     free_device_bytes,
     library_versions,
     max_running,
     release_cached_device_memory,
     resolve_kv_codec,
     tokenizer_service,
-    weights_bytes,
 )
 from ayaka.engine.core import EngineCore
 from ayaka.engine.input import InputProcessor
@@ -161,6 +161,7 @@ class EnginePlan:
     displaced_kv_blocks: int = 0
     displaced_kv_basis: str = ""
     context_tokens: int = 0
+    sealkv_fixed_bytes: int = 0
 
     @property
     def context(self) -> int:
@@ -175,9 +176,12 @@ class EnginePlan:
     @property
     def kv_bytes(self) -> int:
         """Bytes of the KV/latent-KV pools the engine allocates."""
-        return sum(
-            self.kv_blocks * group.spec.bytes_per_block() + group.spec.fixed_bytes()
-            for group in (self.groups or (self.group,))
+        return (
+            sum(
+                self.kv_blocks * group.spec.bytes_per_block() + group.spec.fixed_bytes()
+                for group in (self.groups or (self.group,))
+            )
+            + self.sealkv_fixed_bytes
         )
 
     @property
@@ -435,13 +439,17 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int]:
         )
     stored = stored_weights(config.source)
     vision_weights = model.vision_weight_bytes()
-    base_weights = weights_bytes(model) if stored is None else stored[0]
+    base_weights = device_weights_bytes(model, config) if stored is None else stored[0]
     weights = base_weights + (vision_weights if device.vision_load == "eager" else 0)
+    is_sealkv = isinstance(group, KVGroup) and group.spec.is_sealkv
+    sealkv_fixed = 0
 
     def budget_for(
         planned: tuple[KVGroup | LatentKVGroup, ...],
         profile: StartupProfile | None,
         drafts: tuple[DraftCost, ...],
+        *,
+        extra_sealkv_fixed: int = 0,
     ) -> BudgetPlan:
         return compute_budget(
             config,
@@ -453,10 +461,37 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int]:
             profile,
             initial_runtime_bytes=initial_runtime_bytes,
             drafts=drafts,
+            sealkv_fixed_bytes=extra_sealkv_fixed,
         )
 
     try:
-        budget = budget_for(groups, previous, draft_costs)
+        if is_sealkv and isinstance(group, KVGroup):
+            from ayaka.kvcache.sealkv import SealKVSpec, sealkv_fixed_device_bytes
+
+            skv_spec = SealKVSpec.from_kv_spec(group.spec)
+            if config.scheduler.max_running is not None:
+                est_running = config.scheduler.max_running
+                est_chunk = config.scheduler.max_tokens_per_step
+            else:
+                probe = budget_for(groups, previous, draft_costs, extra_sealkv_fixed=0)
+                est_running = max_running(config, probe.max_running)
+                est_chunk = min(config.scheduler.max_tokens_per_step, probe.max_chunk_tokens)
+            sealkv_fixed = sealkv_fixed_device_bytes(
+                skv_spec, max_running=est_running, chunk_tokens=est_chunk
+            )
+            budget = budget_for(groups, previous, draft_costs, extra_sealkv_fixed=sealkv_fixed)
+            if config.scheduler.max_running is None:
+                settled_running = max_running(config, budget.max_running)
+                settled_chunk = min(config.scheduler.max_tokens_per_step, budget.max_chunk_tokens)
+                if settled_running != est_running or settled_chunk != est_chunk:
+                    sealkv_fixed = sealkv_fixed_device_bytes(
+                        skv_spec, max_running=settled_running, chunk_tokens=settled_chunk
+                    )
+                    budget = budget_for(
+                        groups, previous, draft_costs, extra_sealkv_fixed=sealkv_fixed
+                    )
+        else:
+            budget = budget_for(groups, previous, draft_costs)
     except CapacityError as exc:
         # The facts a reader needs to choose a fix: what one token of KV and the weights cost.
         bytes_per_token = sum(g.spec.bytes_per_token() for g in groups)
@@ -534,6 +569,7 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int]:
         displaced_kv_blocks=displaced_blocks,
         displaced_kv_basis=displaced_basis,
         context_tokens=context if config.max_model_len is not None else 0,
+        sealkv_fixed_bytes=sealkv_fixed,
     )
     return plan, ops, found.baseline_reserved
 
@@ -593,16 +629,23 @@ def _kv_storage(config: EngineConfig, plan: EnginePlan, *, mtp_active: bool) -> 
         state_slots=state_slots,
         state_checkpoints=state_checkpoints,
     )
+    from ayaka.kvcache.sealkv import sealkv_plain_pool_blocks
+
     pools: list[KVPool | LatentKVPool] = [
         LatentKVPool(grp, blocks, device=device.device)
         if isinstance(grp, LatentKVGroup)
-        else KVPool(grp, blocks, device=device.device)
+        else KVPool(
+            grp,
+            sealkv_plain_pool_blocks(plan.chunk_tokens) if grp.spec.is_sealkv else blocks,
+            device=device.device,
+        )
         for grp in groups
     ]
     kv_pools = [pool for pool in pools if isinstance(pool, KVPool)]
-    if len(kv_pools) == len(pools):
+    is_sealkv = any(isinstance(grp, KVGroup) and grp.spec.is_sealkv for grp in groups)
+    if len(kv_pools) == len(pools) and not is_sealkv:
         configure_host_kv(kv, kv_pools, config)
-    elif config.host_memory.enabled:
+    elif config.host_memory.enabled and not is_sealkv:
         raise UnsupportedFeatureError(
             "host KV tiering is not supported for MLA latent KV caches yet",
             context={"features": ("host_kv",)},
@@ -654,7 +697,13 @@ def build_engine(
 
     device = config.device
     engine_plan, ops, baseline_reserved = _plan(config)
-    model = load_model(config.source, device, ops=ops)
+    model = load_model(
+        config.source,
+        device,
+        ops=ops,
+        offload_experts_to_cpu=(config.host_memory.paged_expert_slots > 0),
+        offload_dense_mlp_to_cpu=(config.host_memory.mlp_vram_fraction < 1.0),
+    )
     configure_weight_offload(model, config, ops=ops, device=device.device)
     model_config = engine_plan.model_config
     group = engine_plan.group
@@ -723,34 +772,30 @@ def build_engine(
     sealkv_manager = None
     sealkv_layer_ids: tuple[int, ...] = ()
     if isinstance(group, KVGroup) and group.spec.is_sealkv:
-        from ayaka.kvcache.sealkv import SealKVPool, SealKVSpec
+        from ayaka.kvcache.sealkv import SealKVPool, SealKVSpec, sealkv_raw_ring_blocks
         from ayaka.kvcache.sealkv_manager import SealKVSessionManager
 
-        sealkv_spec = SealKVSpec(
-            num_layers=group.spec.num_layers,
-            num_kv_heads=group.spec.num_kv_heads,
-            head_dim=group.spec.head_dim,
-            dtype=group.spec.dtype,
-            layout=group.spec.layout,
-            codec=group.spec.codec,
-        )
-        raw_cap = max(
-            2,
-            min(
-                blocks,
-                (sealkv_spec.sink_blocks + sealkv_spec.window_blocks + 2) * max(1, running),
-            ),
-        )
+        sealkv_spec = SealKVSpec.from_kv_spec(group.spec)
+        raw_cap = sealkv_raw_ring_blocks(sealkv_spec, running, scheduler.token_budget)
         sealkv_pool = SealKVPool(
             sealkv_spec,
             num_raw_blocks=raw_cap,
             num_sealed_blocks=max(2, blocks),
             device=device.device,
         )
+        arena_log = None
+        if config.host_memory.disk_kv_dir is not None:
+            from ayaka.kvcache.io_link import ArenaSealLog
+
+            arena_log = ArenaSealLog(
+                config.host_memory.disk_kv_dir,
+                max_bytes=config.host_memory.disk_kv_max_mb * 1024 * 1024,
+            )
         sealkv_manager = SealKVSessionManager(
             sealkv_pool,
             model_id=f"{config.source.fingerprint}/{model_config.fingerprint}",
             enable_prefix_cache=config.cache.prefix_cache,
+            arena_log=arena_log,
         )
         sealkv_layer_ids = group.layer_ids
     verify_scratch = None

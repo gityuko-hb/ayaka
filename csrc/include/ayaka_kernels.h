@@ -276,6 +276,25 @@ AYAKA_API int32_t ayaka_sealkv_seal_blocks(
     void* stream
 );
 
+/* Multi-layer 1-launch fused SealKV block sealing across all num_layers in parallel. */
+AYAKA_API int32_t ayaka_sealkv_seal_blocks_batched(
+    const void* raw_cache,
+    const float* signs,
+    const int32_t* src_block_ids,
+    const int32_t* dst_block_ids,
+    uint8_t* sealed_cache,
+    int32_t num_layers,
+    int32_t num_seal,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t layout,
+    int32_t dtype,
+    int32_t bits,
+    int64_t raw_layer_stride_elems,
+    int64_t sealed_layer_stride_bytes,
+    void* stream
+);
+
 /* Fused SealKV VRAM block unsealing (Lloyd-Max unpack + BMS mean add + inverse RHT).
  * sealed_cache:    [num_sealed_blocks, num_kv_heads, block_bytes] uint8
  * signs:           [head_dim] float32 Rademacher sign vector in {-1.0f, +1.0f}
@@ -487,6 +506,131 @@ AYAKA_API int32_t ayaka_direct_write_aligned(
 );
 
 AYAKA_API int64_t ayaka_probe_large_pages(int32_t* has_privilege_out);
+
+/* PureCache: GPU-Resident S3-FIFO + 4-bit CMS + Pin Bitmask Multi-Object Slot Table.
+ * Keys encode [63:62] ObjKind (0=KV_PAGE, 1=GDN_CKPT, 2=MOE_EXPERT, 3=DENSE_TILE)
+ * and [61:0] obj_id. 100% CUDA-Graph-safe, SM 80+ compatible.
+ */
+AYAKA_API int32_t ayaka_pure_cache_create(
+    int32_t capacity,
+    float probation_ratio,
+    void** handle_out
+);
+
+AYAKA_API int32_t ayaka_pure_cache_destroy(void* handle);
+
+AYAKA_API int32_t ayaka_pure_cache_reset(void* handle, void* stream);
+
+AYAKA_API int32_t ayaka_pure_cache_step(
+    void* handle,
+    const uint64_t* keys_in,
+    int32_t n_keys,
+    int32_t* slots_out,
+    uint8_t* is_hit_out,
+    uint64_t* evicted_keys_out,
+    int32_t* evicted_slots_out,
+    int32_t* num_evicted_out,
+    int32_t pin_on_hit,
+    int32_t pin_on_admit,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_pure_cache_set_pin(
+    void* handle,
+    const int32_t* slots,
+    int32_t n_slots,
+    int32_t pin_val,
+    void* stream
+);
+
+/* UnifiedIoLink Tier B: Pre-allocated Single-File Batched Arena I/O + WRR QoS
+ * and Zero-Spin GPU<->Host Doorbell (cuStreamWriteValue64 / WaitValue64).
+ */
+typedef struct AyakaIoBatchDesc {
+    uint64_t arena_offset;   /* 4 KiB-aligned offset in arena file */
+    void*    host_buf;       /* 4 KiB-aligned pinned host buffer */
+    uint32_t nbytes;         /* 4 KiB-aligned byte length */
+    uint8_t  op;             /* 0 = READ, 1 = WRITE */
+    uint8_t  prio;           /* 0 = LOW (bg seal write), 1 = HIGH (prefetch read) */
+    uint16_t flags;          /* reserved (0) */
+} AyakaIoBatchDesc;
+
+AYAKA_API const char* ayaka_arena_io_backend_name(void);
+
+AYAKA_API int32_t ayaka_arena_open(
+    const char* path,
+    uint64_t total_bytes,
+    uint32_t queue_depth,
+    void** handle_out
+);
+
+AYAKA_API int32_t ayaka_arena_close(void* handle);
+
+AYAKA_API int32_t ayaka_arena_submit_batch(
+    void* handle,
+    const AyakaIoBatchDesc* descs,
+    uint32_t count
+);
+
+AYAKA_API int32_t ayaka_doorbell_alloc(void** handle_out, uint64_t** host_ptr_out);
+AYAKA_API int32_t ayaka_doorbell_free(void* handle);
+AYAKA_API int32_t ayaka_doorbell_stream_signal(
+    void* handle,
+    int32_t slot_index,
+    uint64_t value,
+    void* stream
+);
+AYAKA_API int32_t ayaka_doorbell_stream_wait(
+    void* handle,
+    int32_t slot_index,
+    uint64_t target_value,
+    void* stream
+);
+
+/* Breakthrough 1: Zero-HBM Compute-in-Finish Cold SealKV Attention directly in SMEM
+ * from pinned Host/UVA 4 KiB Super-Page slabs, with optional online-softmax merge against
+ * Hot VRAM Sink/Window attention (hot_o, hot_m, hot_l).
+ */
+AYAKA_API int32_t ayaka_sealkv_cold_smem_attention(
+    const void* q,
+    const uint8_t* cold_k_slab,
+    const uint8_t* cold_v_slab,
+    const int32_t* cold_offsets,
+    const float* signs,
+    const float* hot_o,
+    const float* hot_m,
+    const float* hot_l,
+    void* out,
+    float* out_m,
+    float* out_l,
+    int32_t batch,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t k_aligned_stride,
+    int32_t v_aligned_stride,
+    int32_t k_bits,
+    int32_t v_bits,
+    int32_t dtype,
+    float scale,
+    void* stream
+);
+
+/* Breakthrough 1: Zero-HBM 4 KiB Super-Page LUT-3 linear path (pinned UVA slab -> SMEM). */
+AYAKA_API int32_t ayaka_lut3_superpage_linear(
+    const void* x,
+    const int32_t* qweight_slab,
+    const void* scales_slab,
+    const float* lut,
+    const void* bias,
+    void* out,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t group_size,
+    int32_t dtype,
+    void* stream
+);
 
 #ifdef __cplusplus
 }

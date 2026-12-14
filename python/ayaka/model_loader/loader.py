@@ -81,8 +81,60 @@ _PLAIN_FLOATS: Final = (DType.FP64, DType.FP32, DType.FP16, DType.BF16)
 _UNWRITABLE: Final = "The given buffer is not writable"
 
 
+def _materialize_model(
+    model: CausalLM,
+    target: torch.device,
+    *,
+    offload_experts_to_cpu: bool,
+    offload_dense_mlp_to_cpu: bool,
+) -> None:
+    """Materialise parameters on ``target``, keeping offloaded MoE/MLP submodules on CPU.
+
+    Prevents large MoE (30B-100B+) or split-MLP models from allocating their full
+    weight footprint on VRAM before ``configure_weight_offload`` attaches host pools.
+    """
+    if target.type == "cpu" or (not offload_experts_to_cpu and not offload_dense_mlp_to_cpu):
+        model.to_empty(device=target)
+        return
+
+    cpu_device = torch.device("cpu")
+    host_params: set[int] = set()
+    if offload_experts_to_cpu:
+        from ayaka.layers.ffn.moe import MoEBlock
+
+        for module in model.modules():
+            if isinstance(module, MoEBlock):
+                for param in module.experts.parameters():
+                    host_params.add(id(param))
+    if offload_dense_mlp_to_cpu:
+        from ayaka.layers.ffn.dense import GatedMLP
+
+        for module in model.modules():
+            if isinstance(module, GatedMLP) and module.gate_up_proj.bias is None:
+                for param in module.parameters():
+                    host_params.add(id(param))
+
+    if not host_params:
+        model.to_empty(device=target)
+        return
+
+    for module in model.modules():
+        for name, param in list(module.named_parameters(recurse=False)):
+            dst = cpu_device if id(param) in host_params else target
+            module.register_parameter(
+                name, torch.nn.Parameter(torch.empty_like(param, device=dst), requires_grad=False)
+            )
+        for name, buf in list(module.named_buffers(recurse=False)):
+            module.register_buffer(name, torch.empty_like(buf, device=target))
+
+
 def load_model(
-    source: ModelSourceConfig, device: DeviceConfig, *, ops: OpsBackend | None = None
+    source: ModelSourceConfig,
+    device: DeviceConfig,
+    *,
+    ops: OpsBackend | None = None,
+    offload_experts_to_cpu: bool = False,
+    offload_dense_mlp_to_cpu: bool = False,
 ) -> CausalLM:
     """Build the model a source describes and load its weights.
 
@@ -131,7 +183,12 @@ def load_model(
 
     model = model_class(config, ops=backend, dtype=device.dtype, device="meta", quant=quant)
     bound = _bind(model, directory)
-    model.to_empty(device=target)
+    _materialize_model(
+        model,
+        target,
+        offload_experts_to_cpu=offload_experts_to_cpu,
+        offload_dense_mlp_to_cpu=offload_dense_mlp_to_cpu,
+    )
     model.tie_weights()
     model.initialize_buffers()
     _stream(model, bound)

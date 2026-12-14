@@ -16,6 +16,7 @@ add_library(ayaka_cuda_kernels SHARED
     kvcache/reshape_and_cache_kernel.cu
     kvcache/sphere_index_kernel.cu
     kvcache/sealkv_kernel.cu
+    kvcache/sealkv_fused_smem_attn.cu
     attention/paged_decode_splitkv.cu
     attention/paged_ragged_attention.cu
     attention/sealkv_paged_decode.cu
@@ -24,7 +25,10 @@ add_library(ayaka_cuda_kernels SHARED
     gemm/lut3_gemm.cu
     linear_attn/gdn_verify_factor.cu
     distributed/custom_allreduce.cu
+    cache/pure_cache.cu
     io/direct_io.cc
+    io/arena_io.cc
+    io/doorbell.cu
 )
 
 target_include_directories(ayaka_cuda_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)

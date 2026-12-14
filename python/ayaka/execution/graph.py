@@ -57,6 +57,7 @@ if TYPE_CHECKING:
     from ayaka.core.types import TokenId
     from ayaka.execution.inputs import InputBuilder
     from ayaka.execution.staged import StagedDecode, StagedVerify
+    from ayaka.kvcache.sealkv_manager import SealKVGraphBuffers, SealKVSessionManager
     from ayaka.models.base import CausalLM
     from ayaka.ops.attention import AttentionMetadata
     from ayaka.ops.kvcache import KVBuffers, LatentKVBuffers
@@ -117,6 +118,8 @@ class GraphRunner:
         verify_buckets: Sequence[int] = (),
         save_hidden: bool = False,
         feature_layer_ids: frozenset[int] = frozenset(),
+        sealkv_manager: SealKVSessionManager | None = None,
+        sealkv_layer_id_to_idx: Mapping[int, int] | None = None,
     ) -> None:
         if not model.ops.graph_safe:
             raise ConfigError(
@@ -152,7 +155,9 @@ class GraphRunner:
         # carries one block table, and a recurrent state or a latent cache has no verify kernel.
         # Such models still verify draft windows eagerly (or refuse speculation, see
         # ``speculative.proposer``).
-        verify_capturable = builder.num_groups == 1 and not latent_map and not state_map
+        verify_capturable = (
+            builder.num_groups == 1 and not latent_map and not state_map and sealkv_manager is None
+        )
         verify_usable = tuple(
             sorted({bucket for bucket in verify_buckets if 2 <= bucket <= builder.max_rows})
             if verify_capturable
@@ -193,6 +198,17 @@ class GraphRunner:
             if feature_layer_ids
             else None
         )
+        self._sealkv_manager = sealkv_manager
+        self._sealkv_layer_map: dict[int, int] = dict(sealkv_layer_id_to_idx or {})
+        self._sealkv_graph_bufs: SealKVGraphBuffers | None = None
+        if sealkv_manager is not None and self._sealkv_layer_map:
+            from ayaka.kvcache.sealkv_manager import SealKVGraphBuffers
+
+            self._sealkv_graph_bufs = SealKVGraphBuffers.allocate(
+                max_batch=max(usable),
+                max_blocks=builder.max_blocks,
+                device=resolved,
+            )
         self.replays = 0
         self.verify_replays = 0
 
@@ -389,6 +405,13 @@ class GraphRunner:
             for layer_id in layer_ids
         }
         linear_meta = self._builder.graph_linear_metadata(bucket) if self._state_buffers else None
+        sealkv_view = (
+            self._sealkv_manager.make_graph_view(
+                self._sealkv_layer_map, self._sealkv_graph_bufs, bucket
+            )
+            if self._sealkv_manager is not None and self._sealkv_graph_bufs is not None
+            else None
+        )
         context = ForwardContext(
             attention=metas[0],
             kv_buffers=self._kv_buffers,
@@ -397,6 +420,7 @@ class GraphRunner:
             state_buffers=self._state_buffers,
             linear_attention=linear_meta,
             feature_sink=self._feature_sink,
+            sealkv=sealkv_view,
         )
         # The same controls an eager step with only a structural mask builds, so the two draw
         # from the same float32 logits.
@@ -438,6 +462,8 @@ class GraphRunner:
         rows = torch.zeros((bucket, builder.max_blocks), dtype=torch.int32)
         for meta in self._meta[bucket]:
             self._model.ops.attention.update_graph_metadata(meta, lengths, rows)
+        if self._sealkv_graph_bufs is not None:
+            self._sealkv_graph_bufs.reset_for_capture(bucket)
         builder.reset_graph_inputs(bucket)
 
     def launch(
@@ -476,6 +502,15 @@ class GraphRunner:
         group_rows = staged.group_block_rows or (staged.block_rows,)
         for meta, rows in zip(self._meta[bucket], group_rows, strict=True):
             self._model.ops.attention.update_graph_metadata(meta, staged.kv_lengths, rows)
+        if self._sealkv_manager is not None and self._sealkv_graph_bufs is not None:
+            kv_lens = [start + 1 for start in step.start_positions]
+            self._sealkv_manager.stage_graph_decode(
+                step.request_ids,
+                kv_lens,
+                step.start_positions,
+                bucket,
+                self._sealkv_graph_bufs,
+            )
         if staged_hook is not None:
             staged_hook()
         if on_staged is not None:

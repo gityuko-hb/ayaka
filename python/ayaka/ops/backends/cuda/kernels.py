@@ -227,6 +227,26 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         ]
         lib.ayaka_sealkv_seal_blocks.restype = c_i32
 
+        if hasattr(lib, "ayaka_sealkv_seal_blocks_batched"):
+            lib.ayaka_sealkv_seal_blocks_batched.argtypes = [
+                c_vp,
+                c_vp,
+                c_vp,
+                c_vp,
+                c_vp,
+                c_i32,
+                c_i32,
+                c_i32,
+                c_i32,
+                c_i32,
+                c_i32,
+                c_i32,
+                c_i64,
+                c_i64,
+                c_vp,
+            ]
+            lib.ayaka_sealkv_seal_blocks_batched.restype = c_i32
+
         lib.ayaka_sealkv_unseal_blocks.argtypes = [
             c_vp,
             c_vp,
@@ -844,6 +864,57 @@ def sealkv_seal_blocks(
     )
     if rc != 0:
         raise BackendError(f"ayaka_sealkv_seal_blocks failed with status {rc}")
+
+
+def sealkv_seal_blocks_batched(
+    raw_cache: Tensor,
+    signs: Tensor,
+    src_block_ids: Tensor,
+    dst_block_ids: Tensor,
+    sealed_cache: Tensor,
+    *,
+    layout: KVLayoutKind,
+    bits: int,
+) -> bool:
+    """Seal ``src_block_ids -> dst_block_ids`` across all layers in a single CUDA launch.
+
+    Returns ``True`` when the native batched kernel ran, or ``False`` if the loaded library
+    predates ``ayaka_sealkv_seal_blocks_batched`` so callers can fall back to per-layer sealing.
+    """
+    lib = _require_lib()
+    if not hasattr(lib, "ayaka_sealkv_seal_blocks_batched"):
+        return False
+    num_seal = int(src_block_ids.numel())
+    num_layers = int(raw_cache.shape[0])
+    if num_seal == 0 or num_layers == 0:
+        return True
+    num_kv_heads = int(raw_cache.shape[3] if layout is KVLayoutKind.NHD else raw_cache.shape[2])
+    head_dim = int(raw_cache.shape[4])
+    layout_code = _LAYOUT_NHD if layout is KVLayoutKind.NHD else _LAYOUT_HND
+    raw_layer_stride = int(raw_cache.stride(0))
+    sealed_layer_stride = int(sealed_cache.stride(0))
+    rc = int(
+        lib.ayaka_sealkv_seal_blocks_batched(
+            ctypes.c_void_p(raw_cache.data_ptr()),
+            ctypes.c_void_p(signs.data_ptr()),
+            ctypes.c_void_p(src_block_ids.data_ptr()),
+            ctypes.c_void_p(dst_block_ids.data_ptr()),
+            ctypes.c_void_p(sealed_cache.data_ptr()),
+            num_layers,
+            num_seal,
+            num_kv_heads,
+            head_dim,
+            layout_code,
+            _dtype_code(raw_cache),
+            int(bits),
+            raw_layer_stride,
+            sealed_layer_stride,
+            ctypes.c_void_p(_current_stream_ptr(raw_cache)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_sealkv_seal_blocks_batched failed with status {rc}")
+    return True
 
 
 def sealkv_unseal_blocks(

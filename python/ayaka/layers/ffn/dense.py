@@ -298,6 +298,7 @@ class SplitGatedMLP(nn.Module):
         stream_chunks: int = 2,
         host_compute_max_rows: int = 0,
         route_host_compute: Callable[[int, int], bool] | None = None,
+        device: torch.device | str | None = None,
     ) -> SplitGatedMLP:
         """Split a loaded dense :class:`GatedMLP` cleanly into VRAM + pinned-host partitions."""
         gu_w = mlp.gate_up_proj.weight
@@ -312,7 +313,7 @@ class SplitGatedMLP(nn.Module):
             activation=resolved_act,
             ops=ops,
             dtype=gu_w.dtype,
-            device=gu_w.device,
+            device=gu_w.device if device is None else device,
             stream_chunks=stream_chunks,
             host_compute_max_rows=host_compute_max_rows,
             route_host_compute=route_host_compute,

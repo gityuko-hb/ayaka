@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "compute_budget",
+    "device_weights_bytes",
     "free_device_bytes",
     "library_versions",
     "max_running",
@@ -106,6 +107,7 @@ def compute_budget(
     *,
     initial_runtime_bytes: int = 0,
     drafts: tuple[DraftCost, ...] = (),
+    sealkv_fixed_bytes: int = 0,
 ) -> BudgetPlan:
     """Compute the engine's memory budget from free memory, weights, and KV/state geometry.
 
@@ -120,7 +122,8 @@ def compute_budget(
     kv_costs = tuple(
         KVCost(
             bytes_per_block=group.spec.bytes_per_block(),
-            fixed_bytes=group.spec.fixed_bytes(),
+            fixed_bytes=group.spec.fixed_bytes()
+            + (sealkv_fixed_bytes if getattr(group.spec, "is_sealkv", False) else 0),
             block_size=group.spec.block_size,
         )
         for group in groups
@@ -240,6 +243,40 @@ def _host_free_bytes_without_proc() -> int:
 def weights_bytes(model: CausalLM) -> int:
     """Bytes of the model's parameters, a shared (tied) tensor counted once."""
     return sum(parameter.numel() * parameter.element_size() for parameter in model.parameters())
+
+
+def device_weights_bytes(model: CausalLM, config: EngineConfig) -> int:
+    """VRAM-resident weight bytes after accounting for opt-in MoE/MLP host offloading."""
+    total = weights_bytes(model)
+    host_cfg = config.host_memory
+    if config.device.device_type == "cpu" or (
+        host_cfg.paged_expert_slots == 0 and host_cfg.mlp_vram_fraction >= 1.0
+    ):
+        return total
+    saved = 0
+    pool_bytes = 0
+    if host_cfg.paged_expert_slots > 0:
+        from ayaka.layers.ffn.moe import MoEBlock
+
+        moe_blocks = [m for m in model.modules() if isinstance(m, MoEBlock)]
+        if moe_blocks:
+            for blk in moe_blocks:
+                saved += sum(p.numel() * p.element_size() for p in blk.experts.parameters())
+            first = moe_blocks[0].experts
+            elem = first.gate_up_proj.element_size()
+            per_slot = (2 * first.intermediate_size * first.hidden_size) + (
+                first.hidden_size * first.intermediate_size
+            )
+            pool_bytes += host_cfg.paged_expert_slots * per_slot * elem
+    if host_cfg.mlp_vram_fraction < 1.0:
+        from ayaka.layers.ffn.dense import GatedMLP
+
+        host_frac = max(0.0, min(1.0, 1.0 - host_cfg.mlp_vram_fraction))
+        for mod in model.modules():
+            if isinstance(mod, GatedMLP) and mod.gate_up_proj.bias is None:
+                mlp_bytes = sum(p.numel() * p.element_size() for p in mod.parameters())
+                saved += int(mlp_bytes * host_frac)
+    return max(0, total - saved) + pool_bytes
 
 
 def max_running(config: EngineConfig, planned: int) -> int:

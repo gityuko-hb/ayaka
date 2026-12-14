@@ -171,6 +171,17 @@ class EngineConfig(ConfigMixin):
                 "DFLASH_NEEDS_DRAFT_MODEL",
                 "speculative.method='dflash' requires speculative.draft_model to be set",
             )
+        if (
+            self.cache.kv_dtype.startswith("sealkv_")
+            and self.speculative.enabled
+            and self.speculative.method == "mtp"
+        ):
+            raise ConfigError(
+                "engine.speculative",
+                "SEALKV_WITH_MTP",
+                "SealKV KV compression does not combine with MTP speculative decoding yet; "
+                "use --kv-dtype auto or another speculative method",
+            )
 
     @property
     def tokenizer_config(self) -> TokenizerConfig:

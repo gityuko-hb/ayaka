@@ -189,6 +189,7 @@ def configure_weight_offload(
                 ops=ops,
                 stream_chunks=host_cfg.mlp_stream_chunks,
                 route_host_compute=_route_host,
+                device=device,
             )
             setattr(parent, child_name, split)
             split_mlp_layers += 1

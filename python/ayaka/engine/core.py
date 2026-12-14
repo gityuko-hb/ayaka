@@ -370,7 +370,7 @@ class EngineCore:
                 has_constraint=request.constraint_id is not None,
                 prediction=request.prediction_token_ids,
             )
-            self.runner.admit_sealkv(
+            self.runner.register_sealkv_prompt(
                 request.request_id,
                 request.prompt_token_ids,
                 salt=request.cache_salt,
@@ -434,7 +434,7 @@ class EngineCore:
                     has_constraint=child.constraint_id is not None,
                     prediction=child.prediction_token_ids,
                 )
-                self.runner.admit_sealkv(
+                self.runner.register_sealkv_prompt(
                     child.request_id,
                     child.prompt_token_ids,
                     salt=child.cache_salt,
@@ -493,6 +493,13 @@ class EngineCore:
             OutOfMemoryError: If reallocating storage fails (previous pool stays intact).
         """
         self._require_running()
+        if self.runner.sealkv_manager is not None:
+            from ayaka.core.errors import UnsupportedFeatureError
+
+            raise UnsupportedFeatureError(
+                "resizing the KV pool dynamically is not supported while SealKV is active",
+                context={"features": ("resize_kv_pool", "sealkv")},
+            )
         if self._pending:
             self._buffered_outputs.extend(self._drain_pending())
         if self._scheduler.in_flight:

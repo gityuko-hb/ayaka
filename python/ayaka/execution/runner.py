@@ -247,9 +247,25 @@ class ModelRunner:
         return self._sealkv_manager
 
     @property
+    def sealkv_pool_bytes(self) -> int:
+        """Total VRAM bytes held by the active SealKVPool, or 0 when SealKV is inactive."""
+        return self._sealkv_manager.pool.nbytes if self._sealkv_manager is not None else 0
+
+    @property
     def verify_scratch(self) -> LinearVerifyScratch | None:
         """The GDN factor-buffer verify scratch and delayed-commit ledger, if active."""
         return self._verify_scratch
+
+    def register_sealkv_prompt(
+        self,
+        request_id: RequestId,
+        prompt: Sequence[TokenId],
+        *,
+        salt: str | None = None,
+    ) -> None:
+        """Register prompt metadata lazily with SealKV without allocating raw VRAM blocks."""
+        if self._sealkv_manager is not None:
+            self._sealkv_manager.register_pending(request_id, prompt, salt=salt)
 
     def admit_sealkv(
         self,
@@ -314,6 +330,8 @@ class ModelRunner:
             verify_buckets=verify_buckets,
             save_hidden=self._spec.needs_hidden,
             feature_layer_ids=frozenset(self._spec.feature_order),
+            sealkv_manager=self._sealkv_manager,
+            sealkv_layer_id_to_idx=self._sealkv_layer_id_to_idx,
         )
         captured = graph.capture()
         self._graph = graph
@@ -514,9 +532,7 @@ class ModelRunner:
                     # Row 0 is the pending input token; rows 1..acc_drafts are accepted drafts.
                     commit_len = min(rows_req, acc_drafts + 1)
                     accepted_rows = tuple(range(row_offset, row_offset + commit_len))
-                    self._verify_scratch.queue_commit(
-                        slot, accepted_rows, req_index_in_verify=idx
-                    )
+                    self._verify_scratch.queue_commit(slot, accepted_rows, req_index_in_verify=idx)
                 row_offset += rows_req
         self._notify_proposer(step, output, pending.hidden, from_graph=False)
         observe_step(self._spec.controller, step, output, pending.used_proposals, elapsed)
@@ -544,7 +560,7 @@ class ModelRunner:
             pending_disabled=self._spec.pending_disabled,
             vocab=self._vocab,
         )
-        can_use_graph = self._sealkv_manager is None and not (
+        can_use_graph = not (
             self._verify_scratch is not None
             and (step.mode is ForwardMode.VERIFY or self._verify_scratch.has_any_pending)
         )
@@ -640,9 +656,7 @@ class ModelRunner:
                 else:
                     drawn_eager, logprobs, step_hidden = self._forward(step, inputs)
                     pending_eager = None
-                    prompt = prompt_logprobs(
-                        self._model, step_hidden, step, vocab_size=self._vocab
-                    )
+                    prompt = prompt_logprobs(self._model, step_hidden, step, vocab_size=self._vocab)
                 return PendingStep(
                     step=step,
                     started=started,
@@ -831,6 +845,15 @@ class ModelRunner:
         )
         if verify_view is not None:
             verify_view.finish_flushes()
+        # Seal completed middle blocks immediately after every prefill/mixed chunk so raw ring
+        # blocks are reclaimed before the next chunk (prevents CapacityError on 8K-256K prompts).
+        if self._sealkv_manager is not None and step.mode in (
+            ForwardMode.PREFILL,
+            ForwardMode.MIXED,
+        ):
+            for idx, rid in enumerate(step.request_ids):
+                computed = step.start_positions[idx] + step.rows_per_request[idx]
+                self._sealkv_manager.seal_eligible(rid, computed_tokens=computed)
         save_prefill_checkpoints(step, capture, self._state_pool, self._state_checkpoints)
         count = int(inputs.logit_rows.shape[0])
         if count == 0:
@@ -889,9 +912,7 @@ class ModelRunner:
                 masks[index] = mask
         return masks
 
-    def _build_sealkv_view(
-        self, step: StepInput, inputs: ModelInputs
-    ) -> SealKVStepView | None:
+    def _build_sealkv_view(self, step: StepInput, inputs: ModelInputs) -> SealKVStepView | None:
         mgr = self._sealkv_manager
         if mgr is None or not self._sealkv_layer_id_to_idx:
             return None
@@ -915,6 +936,7 @@ class ModelRunner:
             inputs.attention.positions,
             is_decode=is_decode,
         )
+
     def _context(
         self,
         inputs: ModelInputs,
