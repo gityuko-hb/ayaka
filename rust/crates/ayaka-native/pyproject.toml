@@ -1,0 +1,16 @@
+# Built on its own with maturin: `uv run --with maturin maturin develop --release -m rust/crates/ayaka-native/Cargo.toml`.
+# The distribution needs its own name: without this file maturin falls back to the root pyproject.toml and
+# installs the extension as `ayaka-llm`, replacing the editable install of the `ayaka` package.
+[build-system]
+requires = ["maturin>=1.8,<2"]
+build-backend = "maturin"
+
+[project]
+name = "ayaka-native"
+requires-python = ">=3.13"
+dynamic = ["version"]
+dependencies = ["numpy"]
+
+[tool.maturin]
+module-name = "ayaka_native"
+features = ["extension-module"]
