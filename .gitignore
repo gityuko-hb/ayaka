@@ -8,7 +8,7 @@ __pycache__/
 *.dll
 *.pyd
 *.exp
-csrc/
+csrc/build/
 !rust/crates/*/src/build/
 python/ayaka/ops/backends/cuda/_lib/
 
