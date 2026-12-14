@@ -15,7 +15,12 @@ from typing import TYPE_CHECKING
 
 from ayaka.core.errors import EngineError
 from ayaka.kvcache.prefix.base import PrefixMatch
-from ayaka.kvcache.prefix.hashing import ChainRoot, chain_digests, root_digest
+from ayaka.kvcache.prefix.hashing import (
+    ChainRoot,
+    chain_digests,
+    root_digest,
+    sealkv_block_aux,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -67,11 +72,22 @@ class HashPrefixCache:
 
     def digests(self, parent: bytes, token_ids: Sequence[int]) -> list[bytes]:
         """Digests of the full blocks of ``token_ids``, chained from ``parent``."""
+        block_aux: dict[int, bytes] | None = None
+        if self._identity.codec.startswith("sealkv_"):
+            usable = len(token_ids) - self._identity.lookahead
+            full = usable // self._identity.block_size if usable > 0 else 0
+            if full > 0:
+                block_aux = sealkv_block_aux(
+                    full,
+                    self._identity.sink_blocks,
+                    sealed_codec=self._identity.codec,
+                )
         return chain_digests(
             parent,
             token_ids,
             self._identity.block_size,
             lookahead=self._identity.lookahead,
+            block_aux=block_aux,
         )
 
     def match(

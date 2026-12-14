@@ -41,6 +41,7 @@ if TYPE_CHECKING:
         KVCacheOps,
         LatentKVBuffers,
         RAW_CODEC,
+        SealKVStepView,
         SparseIndexBuffers,
         SUPPORTED_KV_CODECS,
     )
@@ -107,6 +108,7 @@ __all__ = [
     "RopeOps",
     "SUPPORTED_KV_CODECS",
     "SamplingOps",
+    "SealKVStepView",
     "SingleDeviceCollectives",
     "SparseIndexBuffers",
     "W4A16KernelRoute",
@@ -142,6 +144,7 @@ _EXPORTS = {
         "KVCacheOps",
         "LatentKVBuffers",
         "SparseIndexBuffers",
+        "SealKVStepView",
     ),
     "linear": (
         "LinearOps",

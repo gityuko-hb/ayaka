@@ -13,8 +13,16 @@ from dataclasses import dataclass
 from typing import Final, Literal, cast
 
 from ayaka.core.types import KVLayoutKind
+from ayaka.kvcache.sealkv import (
+    SEALKV_BLOCK_SIZE,
+    SEALKV_CODECS,
+    SEALKV_SUPPORTED_HEAD_DIMS,
+    sealkv_block_stride_bytes,
+    sealkv_codec_bits,
+)
 from ayaka.ops.kvcache import FP8_E4M3_CODEC, RAW_CODEC, SUPPORTED_KV_CODECS
 from ayaka.utils.dtypes import COMPUTE_DTYPES, DType
+from ayaka.utils.math_utils import div_ceil
 from ayaka.utils.validation import require_int, require_number
 
 __all__ = [
@@ -103,10 +111,20 @@ class KVSpec:
             raise TypeError("layout must be a KVLayoutKind member")
         if self.layout not in (KVLayoutKind.NHD, KVLayoutKind.HND):
             raise ValueError(f"layout must be NHD or HND, got {self.layout.name}")
-        if self.codec not in SUPPORTED_KV_CODECS:
-            raise ValueError(
-                f"codec must be one of {list(SUPPORTED_KV_CODECS)}, got {self.codec!r}"
-            )
+        all_codecs = (*SUPPORTED_KV_CODECS, *SEALKV_CODECS)
+        if self.codec not in all_codecs:
+            raise ValueError(f"codec must be one of {list(all_codecs)}, got {self.codec!r}")
+        if self.codec in SEALKV_CODECS:
+            if self.block_size != SEALKV_BLOCK_SIZE:
+                raise ValueError(
+                    f"SealKV codec {self.codec!r} requires block_size={SEALKV_BLOCK_SIZE}, "
+                    f"got {self.block_size}"
+                )
+            if self.head_dim not in SEALKV_SUPPORTED_HEAD_DIMS:
+                raise ValueError(
+                    f"SealKV codec {self.codec!r} requires head_dim in "
+                    f"{sorted(SEALKV_SUPPORTED_HEAD_DIMS)}, got {self.head_dim}"
+                )
         if self.window is not None:
             require_int(self.window, "window", minimum=1)
         scale = require_number(self.kv_scale, "kv_scale")
@@ -119,12 +137,25 @@ class KVSpec:
         """DType stored in the physical KV pool tensors."""
         return _storage_dtype(self.dtype, self.codec)
 
+    @property
+    def is_sealkv(self) -> bool:
+        """Whether this spec uses VRAM-resident SealKV compression."""
+        return self.codec in SEALKV_CODECS
+
     def bytes_per_token(self) -> int:
         """Bytes one token occupies across every layer of the group, keys and values."""
+        if self.codec in SEALKV_CODECS:
+            return div_ceil(self.bytes_per_block(), self.block_size)
         return self.storage_dtype.nbytes(2 * self.num_layers * self.num_kv_heads * self.head_dim)
 
     def bytes_per_block(self) -> int:
         """Bytes one block occupies across every layer of the group, keys and values."""
+        if self.codec in SEALKV_CODECS:
+            k_bits, v_bits = sealkv_codec_bits(self.codec)
+            per_layer = sealkv_block_stride_bytes(
+                self.num_kv_heads, self.head_dim, k_bits
+            ) + sealkv_block_stride_bytes(self.num_kv_heads, self.head_dim, v_bits)
+            return self.num_layers * per_layer
         return self.bytes_per_token() * self.block_size
 
     def fixed_bytes(self) -> int:

@@ -15,8 +15,11 @@ add_library(ayaka_cuda_kernels SHARED
     kvcache/fp8_codec_kernel.cu
     kvcache/reshape_and_cache_kernel.cu
     kvcache/sphere_index_kernel.cu
+    kvcache/sealkv_kernel.cu
     attention/paged_decode_splitkv.cu
     attention/paged_ragged_attention.cu
+    attention/sealkv_paged_decode.cu
+    attention/sealkv_paged_ragged.cu
     attention/build_metadata.cu
     distributed/custom_allreduce.cu
     gemm/lut3_gemm.cu

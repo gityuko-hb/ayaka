@@ -10,27 +10,34 @@ from typing import TYPE_CHECKING
 from ayaka.utils.lazy_exports import build_lazy_exports
 
 if TYPE_CHECKING:
-    from ayaka.kvcache.prefix.base import PrefixCache, PrefixMatch
-    from ayaka.kvcache.prefix.hash_cache import HashPrefixCache
+    from ayaka.kvcache.prefix.base import (
+        PrefixCache,
+        PrefixMatch,
+    )
+    from ayaka.kvcache.prefix.hash_cache import (
+        HashPrefixCache,
+    )
     from ayaka.kvcache.prefix.hashing import (
         CACHE_FORMAT_VERSION,
-        DIGEST_SIZE,
-        ChainRoot,
         chain_digests,
+        ChainRoot,
+        DIGEST_SIZE,
         image_span_block_aux,
         root_digest,
+        sealkv_block_aux,
     )
 
 __all__ = [
     "CACHE_FORMAT_VERSION",
-    "DIGEST_SIZE",
     "ChainRoot",
+    "DIGEST_SIZE",
     "HashPrefixCache",
     "PrefixCache",
     "PrefixMatch",
     "chain_digests",
     "image_span_block_aux",
     "root_digest",
+    "sealkv_block_aux",
 ]
 
 _EXPORTS = {
@@ -43,6 +50,7 @@ _EXPORTS = {
         "chain_digests",
         "image_span_block_aux",
         "root_digest",
+        "sealkv_block_aux",
     ),
 }
 

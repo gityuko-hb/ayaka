@@ -34,6 +34,13 @@ __all__ = [
     "paged_decode_splitkv",
     "paged_ragged_attention",
     "reshape_and_cache",
+    "sealkv_block_bytes",
+    "sealkv_paged_decode_splitkv",
+    "sealkv_paged_ragged_attention",
+    "sealkv_rdma_pack_blocks",
+    "sealkv_rdma_unpack_blocks",
+    "sealkv_seal_blocks",
+    "sealkv_unseal_blocks",
     "sphere_topk_cofetch",
     "symm_allreduce_1shot",
     "wht_int4_decode",
@@ -263,6 +270,123 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
             c_vp,
         ]
         lib.ayaka_gdn_commit_factors.restype = c_i32
+
+    if hasattr(lib, "ayaka_sealkv_block_bytes"):
+        lib.ayaka_sealkv_block_bytes.argtypes = [c_i32, c_i32]
+        lib.ayaka_sealkv_block_bytes.restype = c_i32
+
+        lib.ayaka_sealkv_seal_blocks.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_sealkv_seal_blocks.restype = c_i32
+
+        lib.ayaka_sealkv_unseal_blocks.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_sealkv_unseal_blocks.restype = c_i32
+
+        lib.ayaka_sealkv_rdma_pack_blocks.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_sealkv_rdma_pack_blocks.restype = c_i32
+
+        lib.ayaka_sealkv_rdma_unpack_blocks.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_sealkv_rdma_unpack_blocks.restype = c_i32
+
+        lib.ayaka_sealkv_paged_decode_splitkv.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_f32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_sealkv_paged_decode_splitkv.restype = c_i32
+
+        if hasattr(lib, "ayaka_sealkv_paged_ragged_attention"):
+            lib.ayaka_sealkv_paged_ragged_attention.argtypes = [
+                c_vp,
+                c_vp,
+                c_vp,
+                c_vp,
+                c_vp,
+                c_vp,
+                c_vp,
+                c_vp,
+                c_vp,
+                c_vp,
+                c_vp,
+                c_vp,
+                c_i32,
+                c_i32,
+                c_i32,
+                c_i32,
+                c_i32,
+                c_i32,
+                c_i32,
+                c_i32,
+                c_i32,
+                c_f32,
+                c_i32,
+                c_vp,
+            ]
+            lib.ayaka_sealkv_paged_ragged_attention.restype = c_i32
 
 
 def _load_library() -> ctypes.CDLL | None:
@@ -821,3 +945,269 @@ def gdn_commit_factors(
     )
     if rc != 0:
         raise BackendError(f"ayaka_gdn_commit_factors failed with status {rc}")
+
+
+def sealkv_block_bytes(head_dim: int, bits: int) -> int:
+    """Return 16-byte-aligned sealed record size in bytes from the native CUDA library."""
+    lib = _require_lib()
+    val = int(lib.ayaka_sealkv_block_bytes(int(head_dim), int(bits)))
+    if val <= 0:
+        raise BackendError(f"ayaka_sealkv_block_bytes rejected head_dim={head_dim}, bits={bits}")
+    return val
+
+
+def sealkv_seal_blocks(
+    raw_cache: Tensor,
+    signs: Tensor,
+    src_block_ids: Tensor,
+    dst_block_ids: Tensor,
+    sealed_cache: Tensor,
+    *,
+    layout: KVLayoutKind,
+    bits: int,
+) -> None:
+    """Fused SealKV VRAM block sealing (RHT + pairwise FP32 BMS + Lloyd-Max packing)."""
+    lib = _require_lib()
+    num_seal = int(src_block_ids.numel())
+    if num_seal == 0:
+        return
+    num_kv_heads = int(raw_cache.shape[2] if layout is KVLayoutKind.NHD else raw_cache.shape[1])
+    head_dim = int(raw_cache.shape[3])
+    layout_code = _LAYOUT_NHD if layout is KVLayoutKind.NHD else _LAYOUT_HND
+    rc = int(
+        lib.ayaka_sealkv_seal_blocks(
+            ctypes.c_void_p(raw_cache.data_ptr()),
+            ctypes.c_void_p(signs.data_ptr()),
+            ctypes.c_void_p(src_block_ids.data_ptr()),
+            ctypes.c_void_p(dst_block_ids.data_ptr()),
+            ctypes.c_void_p(sealed_cache.data_ptr()),
+            num_seal,
+            num_kv_heads,
+            head_dim,
+            layout_code,
+            _dtype_code(raw_cache),
+            int(bits),
+            ctypes.c_void_p(_current_stream_ptr(raw_cache)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_sealkv_seal_blocks failed with status {rc}")
+
+
+def sealkv_unseal_blocks(
+    sealed_cache: Tensor,
+    signs: Tensor,
+    src_block_ids: Tensor,
+    dst_block_ids: Tensor,
+    raw_cache: Tensor,
+    *,
+    layout: KVLayoutKind,
+    bits: int,
+) -> None:
+    """Fused SealKV VRAM block unsealing (Lloyd-Max unpack + BMS add + inverse RHT)."""
+    lib = _require_lib()
+    num_unseal = int(src_block_ids.numel())
+    if num_unseal == 0:
+        return
+    num_kv_heads = int(raw_cache.shape[2] if layout is KVLayoutKind.NHD else raw_cache.shape[1])
+    head_dim = int(raw_cache.shape[3])
+    layout_code = _LAYOUT_NHD if layout is KVLayoutKind.NHD else _LAYOUT_HND
+    rc = int(
+        lib.ayaka_sealkv_unseal_blocks(
+            ctypes.c_void_p(sealed_cache.data_ptr()),
+            ctypes.c_void_p(signs.data_ptr()),
+            ctypes.c_void_p(src_block_ids.data_ptr()),
+            ctypes.c_void_p(dst_block_ids.data_ptr()),
+            ctypes.c_void_p(raw_cache.data_ptr()),
+            num_unseal,
+            num_kv_heads,
+            head_dim,
+            layout_code,
+            _dtype_code(raw_cache),
+            int(bits),
+            ctypes.c_void_p(_current_stream_ptr(raw_cache)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_sealkv_unseal_blocks failed with status {rc}")
+
+
+def sealkv_rdma_pack_blocks(
+    sealed_cache: Tensor,
+    block_ids: Tensor,
+    rdma_slab: Tensor,
+    *,
+    block_stride_bytes: int,
+    aligned_stride_bytes: int,
+) -> None:
+    """Zero-CPU GPU gather from paged sealed VRAM blocks into a contiguous aligned RDMA slab."""
+    lib = _require_lib()
+    num_blocks = int(block_ids.numel())
+    if num_blocks == 0:
+        return
+    rc = int(
+        lib.ayaka_sealkv_rdma_pack_blocks(
+            ctypes.c_void_p(sealed_cache.data_ptr()),
+            ctypes.c_void_p(block_ids.data_ptr()),
+            ctypes.c_void_p(rdma_slab.data_ptr()),
+            num_blocks,
+            int(block_stride_bytes),
+            int(aligned_stride_bytes),
+            ctypes.c_void_p(_current_stream_ptr(sealed_cache)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_sealkv_rdma_pack_blocks failed with status {rc}")
+
+
+def sealkv_rdma_unpack_blocks(
+    rdma_slab: Tensor,
+    block_ids: Tensor,
+    sealed_cache: Tensor,
+    *,
+    block_stride_bytes: int,
+    aligned_stride_bytes: int,
+) -> None:
+    """Zero-CPU GPU scatter from an aligned RDMA slab into paged sealed VRAM blocks."""
+    lib = _require_lib()
+    num_blocks = int(block_ids.numel())
+    if num_blocks == 0:
+        return
+    rc = int(
+        lib.ayaka_sealkv_rdma_unpack_blocks(
+            ctypes.c_void_p(rdma_slab.data_ptr()),
+            ctypes.c_void_p(block_ids.data_ptr()),
+            ctypes.c_void_p(sealed_cache.data_ptr()),
+            num_blocks,
+            int(block_stride_bytes),
+            int(aligned_stride_bytes),
+            ctypes.c_void_p(_current_stream_ptr(sealed_cache)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_sealkv_rdma_unpack_blocks failed with status {rc}")
+
+
+def sealkv_paged_decode_splitkv(
+    q: Tensor,
+    raw_k: Tensor,
+    raw_v: Tensor,
+    sealed_k: Tensor,
+    sealed_v: Tensor,
+    signs: Tensor,
+    block_table: Tensor,
+    kv_lengths: Tensor,
+    out: Tensor,
+    *,
+    raw_layout: KVLayoutKind,
+    k_bits: int,
+    v_bits: int,
+    scale: float,
+    window: int | None = None,
+    sinks: Tensor | None = None,
+    num_splits: int = 1,
+    partial_o: Tensor | None = None,
+    partial_m: Tensor | None = None,
+    partial_l: Tensor | None = None,
+) -> None:
+    """Fused Split-KV FlashDecoding over mixed Raw (Sink/Window) + Sealed (BMS+RHT) VRAM blocks."""
+    lib = _require_lib()
+    batch, num_heads, head_dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
+    num_kv_heads = int(raw_k.shape[2] if raw_layout is KVLayoutKind.NHD else raw_k.shape[1])
+    max_blocks = int(block_table.shape[1])
+    layout_code = _LAYOUT_NHD if raw_layout is KVLayoutKind.NHD else _LAYOUT_HND
+    sinks_ptr = ctypes.c_void_p(sinks.data_ptr()) if sinks is not None else ctypes.c_void_p(0)
+    po_ptr = ctypes.c_void_p(partial_o.data_ptr()) if partial_o is not None else ctypes.c_void_p(0)
+    pm_ptr = ctypes.c_void_p(partial_m.data_ptr()) if partial_m is not None else ctypes.c_void_p(0)
+    pl_ptr = ctypes.c_void_p(partial_l.data_ptr()) if partial_l is not None else ctypes.c_void_p(0)
+    rc = int(
+        lib.ayaka_sealkv_paged_decode_splitkv(
+            ctypes.c_void_p(q.data_ptr()),
+            ctypes.c_void_p(raw_k.data_ptr()),
+            ctypes.c_void_p(raw_v.data_ptr()),
+            ctypes.c_void_p(sealed_k.data_ptr()),
+            ctypes.c_void_p(sealed_v.data_ptr()),
+            ctypes.c_void_p(signs.data_ptr()),
+            ctypes.c_void_p(block_table.data_ptr()),
+            ctypes.c_void_p(kv_lengths.data_ptr()),
+            sinks_ptr,
+            po_ptr,
+            pm_ptr,
+            pl_ptr,
+            ctypes.c_void_p(out.data_ptr()),
+            batch,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            max_blocks,
+            int(num_splits),
+            layout_code,
+            _dtype_code(q),
+            int(k_bits),
+            int(v_bits),
+            float(scale),
+            int(window) if window is not None else 0,
+            ctypes.c_void_p(_current_stream_ptr(q)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_sealkv_paged_decode_splitkv failed with status {rc}")
+
+
+def sealkv_paged_ragged_attention(
+    q: Tensor,
+    raw_k: Tensor,
+    raw_v: Tensor,
+    sealed_k: Tensor,
+    sealed_v: Tensor,
+    signs: Tensor,
+    block_table: Tensor,
+    kv_lengths: Tensor,
+    request_of_row: Tensor,
+    row_positions: Tensor,
+    out: Tensor,
+    *,
+    raw_layout: KVLayoutKind,
+    k_bits: int,
+    v_bits: int,
+    scale: float,
+    window: int | None = None,
+    sinks: Tensor | None = None,
+) -> None:
+    """Fused ragged attention (PREFILL/VERIFY/MIXED) over mixed Raw + Sealed VRAM blocks."""
+    lib = _require_lib()
+    total_rows, num_heads, head_dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
+    num_kv_heads = int(raw_k.shape[2] if raw_layout is KVLayoutKind.NHD else raw_k.shape[1])
+    max_blocks = int(block_table.shape[1])
+    layout_code = _LAYOUT_NHD if raw_layout is KVLayoutKind.NHD else _LAYOUT_HND
+    sinks_ptr = ctypes.c_void_p(sinks.data_ptr()) if sinks is not None else ctypes.c_void_p(0)
+    rc = int(
+        lib.ayaka_sealkv_paged_ragged_attention(
+            ctypes.c_void_p(q.data_ptr()),
+            ctypes.c_void_p(raw_k.data_ptr()),
+            ctypes.c_void_p(raw_v.data_ptr()),
+            ctypes.c_void_p(sealed_k.data_ptr()),
+            ctypes.c_void_p(sealed_v.data_ptr()),
+            ctypes.c_void_p(signs.data_ptr()),
+            ctypes.c_void_p(block_table.data_ptr()),
+            ctypes.c_void_p(kv_lengths.data_ptr()),
+            ctypes.c_void_p(request_of_row.data_ptr()),
+            ctypes.c_void_p(row_positions.data_ptr()),
+            sinks_ptr,
+            ctypes.c_void_p(out.data_ptr()),
+            total_rows,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            max_blocks,
+            layout_code,
+            _dtype_code(q),
+            int(k_bits),
+            int(v_bits),
+            float(scale),
+            int(window) if window is not None else 0,
+            ctypes.c_void_p(_current_stream_ptr(q)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_sealkv_paged_ragged_attention failed with status {rc}")
