@@ -32,7 +32,7 @@ __all__ = ["QuantFormat", "QuantProducer", "ScaleLayout", "read_quant_format"]
 type ScaleLayout = Literal["tensor", "channel", "block", "group"]
 """How many scales a weight has: one, one per output row, per ``[b0, b1]`` block, or per group."""
 
-type QuantProducer = Literal["fp8", "compressed-tensors", "mxfp4", "awq", "gptq"]
+type QuantProducer = Literal["fp8", "compressed-tensors", "mxfp4", "awq", "gptq", "lut3"]
 
 _LAYOUTS: Final[tuple[ScaleLayout, ...]] = ("tensor", "channel", "block", "group")
 #: Modules a recipe may leave unquantized: the output head is not a decoder linear layer.
@@ -94,6 +94,9 @@ class QuantFormat:
                 raise ValueError(
                     f"mxfp4 weight_dtype must be fp4_e2m1, got {self.weight_dtype.label}"
                 )
+        elif self.producer == "lut3":
+            if self.weight_dtype is not DType.INT3:
+                raise ValueError(f"lut3 weight_dtype must be int3, got {self.weight_dtype.label}")
         elif self.producer in ("awq", "gptq") or (
             self.producer == "compressed-tensors" and self.weight_dtype is DType.INT4
         ):
@@ -110,14 +113,19 @@ class QuantFormat:
         return self.weight_dtype.bits
 
     @property
+    def is_lut3(self) -> bool:
+        """Whether this format is 3-bit LUT-3 weight / 16-bit activation quantization."""
+        return self.weight_dtype is DType.INT3
+
+    @property
     def is_w4a16(self) -> bool:
         """Whether this format is 4-bit integer weight / 16-bit activation quantization."""
         return self.weight_dtype is DType.INT4
 
     @property
     def name(self) -> str:
-        """A short label: ``fp8_e4m3/block-128x128``, ``fp8_e4m3/channel``, ``int4/awq-g128``."""
-        if self.is_w4a16:
+        """A short label: ``fp8_e4m3/block-128x128``, ``int4/awq-g128``, ``int3/lut3-g128``."""
+        if self.is_lut3 or self.is_w4a16:
             kind = self.packing or self.producer
             return f"{self.weight_dtype.label}/{kind}-g{self.group_size}"
         if self.block is None:
@@ -157,10 +165,26 @@ def read_quant_format(config: Mapping[str, object]) -> QuantFormat | None:
                 block=(1, 32),
                 scale_name="scales",
             )
+        case "lut3":
+            group_size = _positive_int(block.get("group_size", 128), "group_size")
+            if group_size % 32 != 0:
+                raise _refused(f"lut3 group_size must be a multiple of 32, got {group_size}")
+            return QuantFormat(
+                producer="lut3",
+                weight_dtype=DType.INT3,
+                scale_layout="group",
+                block=None,
+                scale_name="weight_scale",
+                group_size=group_size,
+                weight_name="weight",
+                zero_point_name="weight_zero_point",
+                symmetric=True,
+                packing="lut3",
+            )
         case _:
             raise _refused(
                 f"quant_method {method!r} is not supported (supported: 'fp8', "
-                "'compressed-tensors', 'awq', 'gptq', 'mxfp4')"
+                "'compressed-tensors', 'awq', 'gptq', 'mxfp4', 'lut3')"
             )
 
 

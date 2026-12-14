@@ -26,6 +26,7 @@ __all__ = [
     "fp8_host_decode",
     "fp8_host_encode",
     "is_available",
+    "lut3_linear",
     "paged_decode_splitkv",
     "paged_ragged_attention",
     "reshape_and_cache",
@@ -189,6 +190,23 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         c_vp,
     ]
     lib.ayaka_build_decode_metadata_gpu.restype = c_i32
+
+    if hasattr(lib, "ayaka_lut3_linear"):
+        lib.ayaka_lut3_linear.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_lut3_linear.restype = c_i32
 
 
 def _load_library() -> ctypes.CDLL | None:
@@ -577,3 +595,46 @@ def build_decode_metadata_gpu(
     )
     if rc != 0:
         raise BackendError(f"ayaka_build_decode_metadata_gpu failed with status {rc}")
+
+
+def lut3_linear(
+    x: Tensor,
+    qweight: Tensor,
+    scales: Tensor,
+    lut: Tensor,
+    bias: Tensor | None,
+    out: Tensor,
+    *,
+    group_size: int = 128,
+) -> None:
+    """Universal-SM 3-bit LUT-3 (W3A16) weight-only linear GEMM/GEMV."""
+    lib = _require_lib()
+    if not hasattr(lib, "ayaka_lut3_linear"):
+        raise BackendError("ayaka_cuda_kernels was built without ayaka_lut3_linear")
+    flat_x = x.reshape(-1, x.shape[-1]).contiguous()
+    flat_out = out.view(-1, out.shape[-1])
+    m_dim, k_dim = int(flat_x.shape[0]), int(flat_x.shape[1])
+    n_dim = int(qweight.shape[0])
+    qw_c = qweight.contiguous()
+    sc_c = scales.contiguous()
+    lut_c = lut.float().contiguous()
+    bias_c = bias.contiguous() if bias is not None else None
+    bias_ptr = ctypes.c_void_p(bias_c.data_ptr()) if bias_c is not None else ctypes.c_void_p(0)
+    rc = int(
+        lib.ayaka_lut3_linear(
+            ctypes.c_void_p(flat_x.data_ptr()),
+            ctypes.c_void_p(qw_c.data_ptr()),
+            ctypes.c_void_p(sc_c.data_ptr()),
+            ctypes.c_void_p(lut_c.data_ptr()),
+            bias_ptr,
+            ctypes.c_void_p(flat_out.data_ptr()),
+            m_dim,
+            n_dim,
+            k_dim,
+            int(group_size),
+            _dtype_code(flat_x),
+            ctypes.c_void_p(_current_stream_ptr(flat_x)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_lut3_linear failed with status {rc}")
