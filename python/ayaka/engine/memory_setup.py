@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from ayaka.kvcache.codecs import resolve_host_codec
 from ayaka.kvcache.host_store import HostKVStore
 from ayaka.memory.host_policy import plan_host_memory
 
@@ -30,7 +31,8 @@ def configure_host_kv(
     if not host_cfg.enabled:
         kv.attach_storage(pools)
         return None
-    bytes_per_block = sum(pool.group.spec.bytes_per_block() for pool in pools)
+    codec = resolve_host_codec(host_cfg.host_codec)
+    bytes_per_block = sum(codec.encoded_block_bytes(pool.group.spec) for pool in pools)
     plan = plan_host_memory(host_cfg, bytes_per_block=bytes_per_block)
     if plan.max_blocks < 1:
         _LOG.warning(
@@ -46,12 +48,14 @@ def configure_host_kv(
         pinned=plan.pinned,
         allow_pageable=plan.allow_pageable,
         max_inflight_offloads=host_cfg.max_inflight_offloads,
+        codec=codec,
     )
     kv.attach_storage(pools, host_store=store)
     _LOG.info(
-        "host KV tier enabled: %d blocks (%d MiB, pinned=%s)",
+        "host KV tier enabled: %d blocks (%d MiB, pinned=%s, codec=%s)",
         plan.max_blocks,
         plan.budget_bytes // (1024 * 1024),
         store.pinned_memory,
+        store.codec_name,
     )
     return store

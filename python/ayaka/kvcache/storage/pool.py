@@ -194,6 +194,22 @@ class LatentKVPool:
             kpe_scale=spec.kv_scale,
         )
 
+    def block_tensors(self, block_id: int) -> tuple[Tensor, Tensor]:
+        """Return ``(ckv_block, kpe_block)`` slices across every layer of this group."""
+        return self._ckv[:, block_id], self._kpe[:, block_id]
+
+    def copy_block_from(
+        self,
+        block_id: int,
+        ckv_src: Tensor,
+        kpe_src: Tensor,
+        *,
+        non_blocking: bool = False,
+    ) -> None:
+        """Copy one block's compressed latent and rotary key slices into ``block_id``."""
+        self._ckv[:, block_id].copy_(ckv_src, non_blocking=non_blocking)
+        self._kpe[:, block_id].copy_(kpe_src, non_blocking=non_blocking)
+
 
 class RecurrentStatePool:
     """Fixed per-request recurrent SSM and causal conv1d state pool for linear-attention layers.

@@ -20,6 +20,7 @@ def test_host_memory_config_defaults_to_disabled() -> None:
     assert cfg.pinned is True
     assert cfg.allow_pageable is False
     assert cfg.max_inflight_offloads == 8
+    assert cfg.host_codec == "raw"
 
 
 def test_host_memory_config_validation() -> None:
@@ -33,6 +34,12 @@ def test_host_memory_config_validation() -> None:
         HostMemoryConfig(max_host_kv_mb=0)
     with pytest.raises(ValueError, match="max_inflight_offloads"):
         HostMemoryConfig(max_inflight_offloads=0)
+    with pytest.raises(TypeError, match="host_codec"):
+        HostMemoryConfig(host_codec=123)  # type: ignore[arg-type]
+    with pytest.raises(ConfigError):
+        HostMemoryConfig(host_codec="invalid")  # type: ignore[arg-type]
+    assert HostMemoryConfig(host_codec="fp8").host_codec == "fp8"
+    assert HostMemoryConfig(host_codec="wht_int4").host_codec == "wht_int4"
 
 
 def test_engine_config_carries_host_memory() -> None:

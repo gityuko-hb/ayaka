@@ -12,6 +12,14 @@ from ayaka.utils.lazy_exports import build_lazy_exports
 
 if TYPE_CHECKING:
     from ayaka.kvcache.blocks import Block, BlockPool
+    from ayaka.kvcache.codecs import (
+        WHT_INT4_SUPPORTED_HEAD_DIMS,
+        Fp8HostCodec,
+        HostCodec,
+        RawHostCodec,
+        WhtInt4HostCodec,
+        resolve_host_codec,
+    )
     from ayaka.kvcache.host_store import HostKVStats, HostKVStore
     from ayaka.kvcache.inflight import InFlightPrefixTracker
     from ayaka.kvcache.manager import KVCacheManager, KVCacheStats
@@ -39,10 +47,13 @@ if TYPE_CHECKING:
 __all__ = [
     "PADDING_BLOCK_ID",
     "PADDING_STATE_SLOT",
+    "WHT_INT4_SUPPORTED_HEAD_DIMS",
     "Block",
     "BlockPool",
     "BlockTable",
+    "Fp8HostCodec",
     "HashPrefixCache",
+    "HostCodec",
     "HostKVStats",
     "HostKVStore",
     "InFlightPrefixTracker",
@@ -58,18 +69,29 @@ __all__ = [
     "PrefixMatch",
     "PressureLevel",
     "PressureThresholds",
+    "RawHostCodec",
     "RecurrentStateGroup",
     "RecurrentStatePool",
     "RecurrentStateSpec",
     "ResizePlan",
     "StateCheckpointStore",
     "StateSlotPool",
+    "WhtInt4HostCodec",
     "evaluate_pressure",
     "plan_pool_resize",
+    "resolve_host_codec",
 ]
 
 _EXPORTS = {
     "blocks": ("Block", "BlockPool"),
+    "codecs": (
+        "WHT_INT4_SUPPORTED_HEAD_DIMS",
+        "Fp8HostCodec",
+        "HostCodec",
+        "RawHostCodec",
+        "WhtInt4HostCodec",
+        "resolve_host_codec",
+    ),
     "host_store": ("HostKVStats", "HostKVStore"),
     "inflight": ("InFlightPrefixTracker",),
     "manager": ("KVCacheManager", "KVCacheStats"),
