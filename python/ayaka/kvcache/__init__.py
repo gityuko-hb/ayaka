@@ -27,6 +27,14 @@ if TYPE_CHECKING:
     from ayaka.kvcache.prefix.hash_cache import HashPrefixCache
     from ayaka.kvcache.pressure import PressureLevel, PressureThresholds, evaluate_pressure
     from ayaka.kvcache.resize import ResizePlan, plan_pool_resize
+    from ayaka.kvcache.sparse_window import (
+        SparseWindowController,
+        SparseWindowSelection,
+        SphereBlockSummary,
+        apply_successor_cofetch,
+        build_sphere_index,
+        sphere_score_blocks,
+    )
     from ayaka.kvcache.state_slots import (
         PADDING_STATE_SLOT,
         StateCheckpointStore,
@@ -39,8 +47,12 @@ if TYPE_CHECKING:
         KVSpec,
         LatentKVGroup,
         LatentKVSpec,
+        LoopShareBinding,
         RecurrentStateGroup,
         RecurrentStateSpec,
+        SparseIndexCodec,
+        SparseIndexGroup,
+        SparseIndexSpec,
     )
     from ayaka.kvcache.table import BlockTable
 
@@ -66,6 +78,7 @@ __all__ = [
     "LatentKVPool",
     "LatentKVSpec",
     "LayerPromoteHandle",
+    "LoopShareBinding",
     "PrefixCache",
     "PrefixMatch",
     "PressureLevel",
@@ -75,12 +88,21 @@ __all__ = [
     "RecurrentStatePool",
     "RecurrentStateSpec",
     "ResizePlan",
+    "SparseIndexCodec",
+    "SparseIndexGroup",
+    "SparseIndexSpec",
+    "SparseWindowController",
+    "SparseWindowSelection",
+    "SphereBlockSummary",
     "StateCheckpointStore",
     "StateSlotPool",
     "WhtInt4HostCodec",
+    "apply_successor_cofetch",
+    "build_sphere_index",
     "evaluate_pressure",
     "plan_pool_resize",
     "resolve_host_codec",
+    "sphere_score_blocks",
 ]
 
 _EXPORTS = {
@@ -100,6 +122,14 @@ _EXPORTS = {
     "prefix.hash_cache": ("HashPrefixCache",),
     "pressure": ("PressureLevel", "PressureThresholds", "evaluate_pressure"),
     "resize": ("ResizePlan", "plan_pool_resize"),
+    "sparse_window": (
+        "SparseWindowController",
+        "SparseWindowSelection",
+        "SphereBlockSummary",
+        "apply_successor_cofetch",
+        "build_sphere_index",
+        "sphere_score_blocks",
+    ),
     "state_slots": ("PADDING_STATE_SLOT", "StateCheckpointStore", "StateSlotPool"),
     "storage.pool": ("KVPool", "LatentKVPool", "RecurrentStatePool"),
     "storage.spec": (
@@ -108,8 +138,12 @@ _EXPORTS = {
         "KVSpec",
         "LatentKVGroup",
         "LatentKVSpec",
+        "LoopShareBinding",
         "RecurrentStateGroup",
         "RecurrentStateSpec",
+        "SparseIndexCodec",
+        "SparseIndexGroup",
+        "SparseIndexSpec",
     ),
     "table": ("BlockTable",),
 }

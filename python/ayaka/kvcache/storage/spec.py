@@ -10,7 +10,7 @@ tensors to these geometries.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Final, cast
+from typing import Final, Literal, cast
 
 from ayaka.core.types import KVLayoutKind
 from ayaka.ops.kvcache import FP8_E4M3_CODEC, RAW_CODEC, SUPPORTED_KV_CODECS
@@ -23,9 +23,16 @@ __all__ = [
     "KVSpec",
     "LatentKVGroup",
     "LatentKVSpec",
+    "LoopShareBinding",
     "RecurrentStateGroup",
     "RecurrentStateSpec",
+    "SparseIndexCodec",
+    "SparseIndexGroup",
+    "SparseIndexSpec",
 ]
+
+type SparseIndexCodec = Literal["sphere_int4", "dsa_indexer"]
+_SPARSE_INDEX_CODECS: Final[tuple[SparseIndexCodec, ...]] = ("sphere_int4", "dsa_indexer")
 
 #: Block 0 of every pool is padding: it is never given to a request, so a block
 #: table entry of 0 means "no block" and padded batch rows have somewhere harmless
@@ -126,14 +133,42 @@ class KVSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class LoopShareBinding:
+    """Binds a looped transformer pass group to a source KV group (e.g. GLM-5.4 2-pass).
+
+    Pass 2 reuses the full-context KV (and optionally sparse top-k indices) from
+    ``source_group_index`` and allocates blocks in its own group only for a bounded
+    ``local_sliding_window`` when configured, avoiding duplicating full-context KV.
+    """
+
+    source_group_index: int
+    num_loops: int = 2
+    reuse_sparse_indices: bool = True
+    local_sliding_window: int | None = None
+
+    def __post_init__(self) -> None:
+        require_int(self.source_group_index, "source_group_index", minimum=0)
+        require_int(self.num_loops, "num_loops", minimum=2)
+        if not isinstance(cast("object", self.reuse_sparse_indices), bool):
+            raise TypeError("reuse_sparse_indices must be a bool")
+        if self.local_sliding_window is not None:
+            require_int(self.local_sliding_window, "local_sliding_window", minimum=1)
+
+
+@dataclass(frozen=True, slots=True)
 class KVGroup:
     """The layers that share one :class:`KVSpec`, and so one pool and one block pool."""
 
     layer_ids: tuple[int, ...]
     spec: KVSpec
+    loop_binding: LoopShareBinding | None = None
 
     def __post_init__(self) -> None:
         _validate_layer_ids(self.layer_ids, self.spec.num_layers)
+        if self.loop_binding is not None and not isinstance(
+            cast("object", self.loop_binding), LoopShareBinding
+        ):
+            raise TypeError("loop_binding must be a LoopShareBinding or None")
 
     def layer_index(self, layer_id: int) -> int:
         """Position of a model layer inside the group's tensors."""
@@ -285,4 +320,77 @@ class RecurrentStateGroup:
 
     def layer_index(self, layer_id: int) -> int:
         """Position of a model layer inside the group's state tensors."""
+        return _layer_index(self.layer_ids, layer_id)
+
+
+@dataclass(frozen=True, slots=True)
+class SparseIndexSpec:
+    """Geometry of a block-level sparse index group (``sphere_int4`` or ``dsa_indexer``).
+
+    For ``sphere_int4``, each block summary stores an INT4 WHT-rotated centroid
+    (``head_dim // 2`` bytes), an FP32 scale (4 bytes), and two FP16 Euclidean radii
+    ``(r_rope, r_nope)`` (4 bytes) = ``head_dim // 2 + 8`` bytes per head per layer
+    (136 bytes at ``head_dim=256``).
+    """
+
+    num_layers: int
+    num_kv_heads: int
+    head_dim: int
+    block_size: int
+    index_codec: SparseIndexCodec
+    rope_dim: int = 0
+    alpha: float = 0.25
+    beta: float = 0.10
+    cofetch_hops: int = 1
+
+    def __post_init__(self) -> None:
+        require_int(self.num_layers, "num_layers", minimum=1)
+        require_int(self.num_kv_heads, "num_kv_heads", minimum=1)
+        require_int(self.head_dim, "head_dim", minimum=1)
+        require_int(self.block_size, "block_size", minimum=1)
+        if cast("object", self.index_codec) not in _SPARSE_INDEX_CODECS:
+            raise ValueError(
+                f"index_codec must be one of {list(_SPARSE_INDEX_CODECS)}, got {self.index_codec!r}"
+            )
+        require_int(self.rope_dim, "rope_dim", minimum=0)
+        if self.rope_dim > self.head_dim:
+            raise ValueError(f"rope_dim ({self.rope_dim}) must be <= head_dim ({self.head_dim})")
+        alpha = require_number(self.alpha, "alpha")
+        beta = require_number(self.beta, "beta")
+        if alpha < 0.0:
+            raise ValueError(f"alpha must be >= 0, got {alpha}")
+        if beta < 0.0:
+            raise ValueError(f"beta must be >= 0, got {beta}")
+        object.__setattr__(self, "alpha", float(alpha))
+        object.__setattr__(self, "beta", float(beta))
+        require_int(self.cofetch_hops, "cofetch_hops", minimum=0)
+
+    def bytes_per_block(self) -> int:
+        """Bytes one sparse index block occupies across all layers and KV heads."""
+        if self.index_codec == "sphere_int4":
+            per_head = self.head_dim // 2 + 8
+        else:
+            per_head = 2 * self.head_dim
+        return self.num_layers * self.num_kv_heads * per_head
+
+    def fixed_bytes(self) -> int:
+        """Fixed per-engine bytes; zero for paged sparse index blocks."""
+        return 0
+
+
+@dataclass(frozen=True, slots=True)
+class SparseIndexGroup:
+    """Layers sharing one :class:`SparseIndexSpec`, optionally coupled with a KV group."""
+
+    layer_ids: tuple[int, ...]
+    spec: SparseIndexSpec
+    coupled_with: int | None = None
+
+    def __post_init__(self) -> None:
+        _validate_layer_ids(self.layer_ids, self.spec.num_layers)
+        if self.coupled_with is not None:
+            require_int(self.coupled_with, "coupled_with", minimum=0)
+
+    def layer_index(self, layer_id: int) -> int:
+        """Position of a model layer inside the sparse index group's tensors."""
         return _layer_index(self.layer_ids, layer_id)
