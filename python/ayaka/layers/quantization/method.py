@@ -186,6 +186,10 @@ def quant_method(format: QuantFormat | None) -> QuantMethod:  # noqa: A002  # th
     """The method that reads and runs checkpoints of ``format``; ``None`` is :data:`UNQUANTIZED`."""
     if format is None or format.producer == "mxfp4":
         return UNQUANTIZED
+    if format.is_lut3:
+        from ayaka.layers.quantization.lut3 import Lut3Method
+
+        return Lut3Method(format)
     if format.is_w4a16:
         from ayaka.layers.quantization.w4a16 import W4A16Method
 

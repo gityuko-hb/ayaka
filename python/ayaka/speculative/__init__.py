@@ -17,6 +17,13 @@ if TYPE_CHECKING:
         accept_one_point_batch,
         sanitize_drafts,
     )
+    from ayaka.speculative.confidence import (
+        DSparkGDNController,
+        DSparkGDNCostModel,
+        RaggedBatchPlan,
+        SequentialTempCalibrator,
+        expected_calibration_error,
+    )
     from ayaka.speculative.dflash import DFlashDraftProtocol, DFlashEmbedProtocol, DFlashProposer
     from ayaka.speculative.mtp import MTPEmbedProtocol, MTPLayerProtocol, MTPProposer
     from ayaka.speculative.ngram import LookupProposer, NgramIndex, naive_ngram_match
@@ -32,6 +39,7 @@ if TYPE_CHECKING:
         Proposal,
         Proposer,
     )
+    from ayaka.speculative.suffix import SuffixAutomaton, SuffixAutomatonProposer
     from ayaka.speculative.token_recycling import TokenRecyclingProposer
 
 __all__ = [
@@ -41,6 +49,8 @@ __all__ = [
     "DFlashDraftProtocol",
     "DFlashEmbedProtocol",
     "DFlashProposer",
+    "DSparkGDNController",
+    "DSparkGDNCostModel",
     "DraftController",
     "FixedController",
     "KVReadingProposer",
@@ -51,9 +61,14 @@ __all__ = [
     "NgramIndex",
     "Proposal",
     "Proposer",
+    "RaggedBatchPlan",
+    "SequentialTempCalibrator",
+    "SuffixAutomaton",
+    "SuffixAutomatonProposer",
     "TokenRecyclingProposer",
     "accept_one_point",
     "accept_one_point_batch",
+    "expected_calibration_error",
     "match_bucket",
     "naive_ngram_match",
     "sanitize_drafts",
@@ -66,11 +81,19 @@ _EXPORTS = {
         "accept_one_point_batch",
         "sanitize_drafts",
     ),
+    "confidence": (
+        "DSparkGDNController",
+        "DSparkGDNCostModel",
+        "RaggedBatchPlan",
+        "SequentialTempCalibrator",
+        "expected_calibration_error",
+    ),
     "dflash": ("DFlashDraftProtocol", "DFlashEmbedProtocol", "DFlashProposer"),
     "mtp": ("MTPEmbedProtocol", "MTPLayerProtocol", "MTPProposer"),
     "ngram": ("LookupProposer", "NgramIndex", "naive_ngram_match"),
     "policy": ("CostAwareController", "DraftController", "FixedController", "match_bucket"),
     "proposer": ("EMPTY_PROPOSAL", "KVReadingProposer", "Proposal", "Proposer"),
+    "suffix": ("SuffixAutomaton", "SuffixAutomatonProposer"),
     "token_recycling": ("TokenRecyclingProposer",),
 }
 

@@ -13,7 +13,7 @@ Implements :class:`ayaka.ops.linear_attention.LinearAttentionOps`:
 from __future__ import annotations
 
 import warnings
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -26,7 +26,16 @@ from ayaka.ops.backends.torch import linear_attention as reference
 from ayaka.ops.backends.torch._checks import require_index_tensor
 from ayaka.utils.import_utils import require_module
 
-__all__ = ["causal_conv1d", "gated_delta_rule", "kda_recurrence"]
+if TYPE_CHECKING:
+    from ayaka.ops.linear_attention import GDNCommitMode
+
+__all__ = [
+    "causal_conv1d",
+    "gated_delta_commit_factors",
+    "gated_delta_rule",
+    "gated_delta_verify_factor",
+    "kda_recurrence",
+]
 
 
 def _flashinfer() -> Any:
@@ -291,4 +300,70 @@ def kda_recurrence(
         scale=scale,
         use_qk_l2norm=use_qk_l2norm,
         out=out,
+    )
+
+
+def gated_delta_verify_factor(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    ssm_state: torch.Tensor,
+    state_slots: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    parent_idx: torch.Tensor | None,
+    stash_u: torch.Tensor,
+    stash_k: torch.Tensor,
+    stash_g_cum: torch.Tensor,
+    stash_g: torch.Tensor,
+    *,
+    scale: float | None,
+    use_qk_l2norm: bool,
+    out: torch.Tensor,
+) -> None:
+    """Delegate varlen GDN factor verify to native CUDA kernel / reference."""
+    reference.gated_delta_verify_factor(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        ssm_state,
+        state_slots,
+        cu_seqlens,
+        parent_idx,
+        stash_u,
+        stash_k,
+        stash_g_cum,
+        stash_g,
+        scale=scale,
+        use_qk_l2norm=use_qk_l2norm,
+        out=out,
+    )
+
+
+def gated_delta_commit_factors(
+    ssm_state: torch.Tensor,
+    state_slots: torch.Tensor,
+    accepted_counts: torch.Tensor,
+    accepted_rows: torch.Tensor,
+    stash_u: torch.Tensor,
+    stash_k: torch.Tensor,
+    stash_g_cum: torch.Tensor,
+    stash_g: torch.Tensor,
+    *,
+    mode: GDNCommitMode = "replay",
+) -> None:
+    """Delegate GDN factor commit to native CUDA kernel / reference."""
+    reference.gated_delta_commit_factors(
+        ssm_state,
+        state_slots,
+        accepted_counts,
+        accepted_rows,
+        stash_u,
+        stash_k,
+        stash_g_cum,
+        stash_g,
+        mode=mode,
     )

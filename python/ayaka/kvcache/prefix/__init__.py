@@ -17,7 +17,9 @@ if TYPE_CHECKING:
         DIGEST_SIZE,
         ChainRoot,
         chain_digests,
+        image_span_block_aux,
         root_digest,
+        sealkv_block_aux,
     )
 
 __all__ = [
@@ -28,13 +30,23 @@ __all__ = [
     "PrefixCache",
     "PrefixMatch",
     "chain_digests",
+    "image_span_block_aux",
     "root_digest",
+    "sealkv_block_aux",
 ]
 
 _EXPORTS = {
     "base": ("PrefixCache", "PrefixMatch"),
     "hash_cache": ("HashPrefixCache",),
-    "hashing": ("CACHE_FORMAT_VERSION", "DIGEST_SIZE", "ChainRoot", "chain_digests", "root_digest"),
+    "hashing": (
+        "CACHE_FORMAT_VERSION",
+        "DIGEST_SIZE",
+        "ChainRoot",
+        "chain_digests",
+        "image_span_block_aux",
+        "root_digest",
+        "sealkv_block_aux",
+    ),
 }
 
 __getattr__, __dir__ = build_lazy_exports(__name__, _EXPORTS, globals())

@@ -1,0 +1,1214 @@
+"""Thin ctypes bindings to Ayaka's C ABI CUDA kernels (``ayaka_cuda_kernels``).
+
+All entrypoints take contiguous CUDA PyTorch tensors and launch directly on
+``torch.cuda.current_stream()``, making every call CUDA-Graph-capture-safe with
+zero PyTorch C++ ABI coupling.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import sys
+from pathlib import Path
+from typing import TYPE_CHECKING, Final
+
+from ayaka.core.errors import BackendError
+from ayaka.core.types import KVLayoutKind
+from ayaka.utils.torch_utils import require_torch
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from torch import Tensor
+
+__all__ = [
+    "abi_version",
+    "build_decode_metadata_gpu",
+    "fp8_host_decode",
+    "fp8_host_encode",
+    "gdn_commit_factors",
+    "gdn_verify_factor",
+    "is_available",
+    "lut3_linear",
+    "paged_decode_splitkv",
+    "paged_ragged_attention",
+    "reshape_and_cache",
+    "sealkv_block_bytes",
+    "sealkv_paged_decode_splitkv",
+    "sealkv_paged_ragged_attention",
+    "sealkv_rdma_pack_blocks",
+    "sealkv_rdma_unpack_blocks",
+    "sealkv_seal_blocks",
+    "sealkv_unseal_blocks",
+    "sphere_topk_cofetch",
+    "symm_allreduce_1shot",
+    "wht_int4_decode",
+    "wht_int4_encode",
+]
+
+_DTYPE_BF16: Final[int] = 0
+_DTYPE_FP16: Final[int] = 1
+_DTYPE_FP32: Final[int] = 2
+
+_LAYOUT_NHD: Final[int] = 0
+_LAYOUT_HND: Final[int] = 1
+
+_lib_cache: ctypes.CDLL | None = None
+_lib_probed: bool = False
+
+
+def _candidate_library_paths() -> tuple[Path, ...]:
+    lib_name = "ayaka_cuda_kernels.dll" if sys.platform == "win32" else "libayaka_cuda_kernels.so"
+    here = Path(__file__).resolve().parent
+    repo_root = here.parents[4]
+    paths: list[Path] = []
+    env_override = os.environ.get("AYAKA_CUDA_KERNELS_LIB")
+    if env_override:
+        paths.append(Path(env_override))
+    paths.extend(
+        [
+            here / "_lib" / lib_name,
+            repo_root / "csrc" / "build" / "Release" / lib_name,
+            repo_root / "csrc" / "build" / lib_name,
+        ]
+    )
+    return tuple(paths)
+
+
+def _bind_signatures(lib: ctypes.CDLL) -> None:
+    c_vp = ctypes.c_void_p
+    c_i32 = ctypes.c_int32
+    c_i64 = ctypes.c_int64
+    c_f32 = ctypes.c_float
+
+    lib.ayaka_kernels_abi_version.argtypes = []
+    lib.ayaka_kernels_abi_version.restype = c_i32
+
+    lib.ayaka_wht_int4_encode.argtypes = [c_vp, c_vp, c_vp, c_i64, c_i32, c_i32, c_vp]
+    lib.ayaka_wht_int4_encode.restype = c_i32
+
+    lib.ayaka_wht_int4_decode.argtypes = [c_vp, c_vp, c_vp, c_i64, c_i32, c_i32, c_vp]
+    lib.ayaka_wht_int4_decode.restype = c_i32
+
+    lib.ayaka_fp8_host_encode.argtypes = [c_vp, c_vp, c_i64, c_i32, c_i32, c_vp]
+    lib.ayaka_fp8_host_encode.restype = c_i32
+
+    lib.ayaka_fp8_host_decode.argtypes = [c_vp, c_vp, c_i64, c_i32, c_i32, c_vp]
+    lib.ayaka_fp8_host_decode.restype = c_i32
+
+    lib.ayaka_reshape_and_cache.argtypes = [
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_f32,
+        c_f32,
+        c_vp,
+    ]
+    lib.ayaka_reshape_and_cache.restype = c_i32
+
+    lib.ayaka_sphere_topk_cofetch.argtypes = [
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_vp,
+    ]
+    lib.ayaka_sphere_topk_cofetch.restype = c_i32
+
+    lib.ayaka_paged_decode_splitkv.argtypes = [
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_f32,
+        c_f32,
+        c_f32,
+        c_i32,
+        c_vp,
+    ]
+    lib.ayaka_paged_decode_splitkv.restype = c_i32
+
+    lib.ayaka_paged_ragged_attention.argtypes = [
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_f32,
+        c_f32,
+        c_f32,
+        c_i32,
+        c_vp,
+    ]
+    lib.ayaka_paged_ragged_attention.restype = c_i32
+
+    lib.ayaka_build_decode_metadata_gpu.argtypes = [
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_vp,
+    ]
+    lib.ayaka_build_decode_metadata_gpu.restype = c_i32
+
+    if hasattr(lib, "ayaka_symm_allreduce_1shot"):
+        lib.ayaka_symm_allreduce_1shot.argtypes = [c_vp, c_vp, c_i32, c_i64, c_i32, c_vp]
+        lib.ayaka_symm_allreduce_1shot.restype = c_i32
+
+    if hasattr(lib, "ayaka_sealkv_block_bytes"):
+        lib.ayaka_sealkv_block_bytes.argtypes = [c_i32, c_i32]
+        lib.ayaka_sealkv_block_bytes.restype = c_i32
+
+        lib.ayaka_sealkv_seal_blocks.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_sealkv_seal_blocks.restype = c_i32
+
+        lib.ayaka_sealkv_unseal_blocks.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_sealkv_unseal_blocks.restype = c_i32
+
+        lib.ayaka_sealkv_rdma_pack_blocks.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_sealkv_rdma_pack_blocks.restype = c_i32
+
+        lib.ayaka_sealkv_rdma_unpack_blocks.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_sealkv_rdma_unpack_blocks.restype = c_i32
+
+        lib.ayaka_sealkv_paged_decode_splitkv.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_f32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_sealkv_paged_decode_splitkv.restype = c_i32
+
+        if hasattr(lib, "ayaka_sealkv_paged_ragged_attention"):
+            lib.ayaka_sealkv_paged_ragged_attention.argtypes = [
+                c_vp,
+                c_vp,
+                c_vp,
+                c_vp,
+                c_vp,
+                c_vp,
+                c_vp,
+                c_vp,
+                c_vp,
+                c_vp,
+                c_vp,
+                c_vp,
+                c_i32,
+                c_i32,
+                c_i32,
+                c_i32,
+                c_i32,
+                c_i32,
+                c_i32,
+                c_i32,
+                c_i32,
+                c_f32,
+                c_i32,
+                c_vp,
+            ]
+            lib.ayaka_sealkv_paged_ragged_attention.restype = c_i32
+
+    if hasattr(lib, "ayaka_lut3_linear"):
+        lib.ayaka_lut3_linear.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_lut3_linear.restype = c_i32
+
+    if hasattr(lib, "ayaka_gdn_verify_factor"):
+        lib.ayaka_gdn_verify_factor.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_f32,
+            c_i32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_gdn_verify_factor.restype = c_i32
+
+    if hasattr(lib, "ayaka_gdn_commit_factors"):
+        lib.ayaka_gdn_commit_factors.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_gdn_commit_factors.restype = c_i32
+
+
+def _load_library() -> ctypes.CDLL | None:
+    global _lib_cache, _lib_probed
+    if _lib_probed:
+        return _lib_cache
+    _lib_probed = True
+    for candidate in _candidate_library_paths():
+        if not candidate.is_file():
+            continue
+        try:
+            lib = ctypes.CDLL(str(candidate))
+            _bind_signatures(lib)
+        except OSError:
+            continue
+        _lib_cache = lib
+        return lib
+    return None
+
+
+def is_available() -> bool:
+    """Return ``True`` when the compiled native CUDA kernel library can be loaded."""
+    return _load_library() is not None
+
+
+def abi_version() -> int:
+    """Return compiled native library ABI version (raises if unavailable)."""
+    lib = _load_library()
+    if lib is None:
+        raise BackendError("ayaka_cuda_kernels library is not available")
+    return int(lib.ayaka_kernels_abi_version())
+
+
+def _dtype_code(tensor: Tensor) -> int:
+    torch = require_torch(capability="ops.cuda")
+    if tensor.dtype == torch.bfloat16:
+        return _DTYPE_BF16
+    if tensor.dtype == torch.float16:
+        return _DTYPE_FP16
+    if tensor.dtype == torch.float32:
+        return _DTYPE_FP32
+    raise BackendError(f"unsupported CUDA kernel tensor dtype: {tensor.dtype}")
+
+
+def _current_stream_ptr(tensor: Tensor) -> int:
+    torch = require_torch(capability="ops.cuda")
+    return int(torch.cuda.current_stream(tensor.device).cuda_stream)
+
+
+def _require_lib() -> ctypes.CDLL:
+    lib = _load_library()
+    if lib is None:
+        raise BackendError("ayaka_cuda_kernels library is not built or not found")
+    return lib
+
+
+def wht_int4_encode(src: Tensor, signs: Tensor, dst: Tensor) -> None:
+    """Fused warp-level FWHT + Rademacher sign + symmetric INT4 encode on CUDA."""
+    lib = _require_lib()
+    src_c = src.contiguous()
+    signs_c = signs.contiguous()
+    if not dst.is_contiguous():
+        raise BackendError("wht_int4_encode requires contiguous dst tensor")
+    head_dim = int(src_c.shape[-1])
+    num_rows = int(src_c.numel() // head_dim)
+    rc = int(
+        lib.ayaka_wht_int4_encode(
+            ctypes.c_void_p(src_c.data_ptr()),
+            ctypes.c_void_p(signs_c.data_ptr()),
+            ctypes.c_void_p(dst.data_ptr()),
+            num_rows,
+            head_dim,
+            _dtype_code(src_c),
+            ctypes.c_void_p(_current_stream_ptr(src_c)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_wht_int4_encode failed with status {rc}")
+
+
+def wht_int4_decode(src: Tensor, signs: Tensor, dst: Tensor) -> None:
+    """Fused warp-level symmetric INT4 unpack + inverse FWHT + signs decode on CUDA."""
+    lib = _require_lib()
+    src_c = src.contiguous()
+    signs_c = signs.contiguous()
+    if not dst.is_contiguous():
+        raise BackendError("wht_int4_decode requires contiguous dst tensor")
+    head_dim = int(dst.shape[-1])
+    num_rows = int(dst.numel() // head_dim)
+    rc = int(
+        lib.ayaka_wht_int4_decode(
+            ctypes.c_void_p(src_c.data_ptr()),
+            ctypes.c_void_p(signs_c.data_ptr()),
+            ctypes.c_void_p(dst.data_ptr()),
+            num_rows,
+            head_dim,
+            _dtype_code(dst),
+            ctypes.c_void_p(_current_stream_ptr(dst)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_wht_int4_decode failed with status {rc}")
+
+
+def fp8_host_encode(src: Tensor, dst: Tensor) -> None:
+    """Fused per-vector FP8 E4M3FN + FP32 scale encode on CUDA."""
+    lib = _require_lib()
+    src_c = src.contiguous()
+    if not dst.is_contiguous():
+        raise BackendError("fp8_host_encode requires contiguous dst tensor")
+    dim = int(src_c.shape[-1])
+    num_rows = int(src_c.numel() // dim)
+    rc = int(
+        lib.ayaka_fp8_host_encode(
+            ctypes.c_void_p(src_c.data_ptr()),
+            ctypes.c_void_p(dst.data_ptr()),
+            num_rows,
+            dim,
+            _dtype_code(src_c),
+            ctypes.c_void_p(_current_stream_ptr(src_c)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_fp8_host_encode failed with status {rc}")
+
+
+def fp8_host_decode(src: Tensor, dst: Tensor) -> None:
+    """Fused per-vector FP8 E4M3FN + FP32 scale decode on CUDA."""
+    lib = _require_lib()
+    src_c = src.contiguous()
+    if not dst.is_contiguous():
+        raise BackendError("fp8_host_decode requires contiguous dst tensor")
+    dim = int(dst.shape[-1])
+    num_rows = int(dst.numel() // dim)
+    rc = int(
+        lib.ayaka_fp8_host_decode(
+            ctypes.c_void_p(src_c.data_ptr()),
+            ctypes.c_void_p(dst.data_ptr()),
+            num_rows,
+            dim,
+            _dtype_code(dst),
+            ctypes.c_void_p(_current_stream_ptr(dst)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_fp8_host_decode failed with status {rc}")
+
+
+def reshape_and_cache(
+    k: Tensor,
+    v: Tensor,
+    k_cache: Tensor,
+    v_cache: Tensor,
+    slot_mapping: Tensor,
+    *,
+    layout: KVLayoutKind,
+    is_fp8: bool,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+) -> None:
+    """Fused single-launch KV cache store supporting NHD/HND and Raw/FP8 E4M3FN."""
+    lib = _require_lib()
+    torch = require_torch(capability="ops.cuda")
+    k_c = k.contiguous()
+    v_c = v.contiguous()
+    slots = slot_mapping.to(dtype=torch.int64).contiguous()
+    num_tokens, num_kv_heads, head_dim = (
+        int(k_c.shape[0]),
+        int(k_c.shape[1]),
+        int(k_c.shape[2]),
+    )
+    block_size = int(k_cache.shape[1] if layout is KVLayoutKind.NHD else k_cache.shape[2])
+    layout_code = _LAYOUT_NHD if layout is KVLayoutKind.NHD else _LAYOUT_HND
+    rc = int(
+        lib.ayaka_reshape_and_cache(
+            ctypes.c_void_p(k_c.data_ptr()),
+            ctypes.c_void_p(v_c.data_ptr()),
+            ctypes.c_void_p(k_cache.data_ptr()),
+            ctypes.c_void_p(v_cache.data_ptr()),
+            ctypes.c_void_p(slots.data_ptr()),
+            num_tokens,
+            num_kv_heads,
+            head_dim,
+            block_size,
+            layout_code,
+            _dtype_code(k_c),
+            1 if is_fp8 else 0,
+            float(k_scale),
+            float(v_scale),
+            ctypes.c_void_p(_current_stream_ptr(k_c)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_reshape_and_cache failed with status {rc}")
+
+
+def sphere_topk_cofetch(
+    queries: Tensor,
+    centroids: Tensor,
+    block_table: Tensor,
+    kv_num_blocks: Tensor,
+    out_indices: Tensor,
+    out_counts: Tensor,
+    *,
+    top_k: int,
+    sink_blocks: int,
+    local_blocks: int,
+) -> None:
+    """CUDA-Graph-safe centroid scoring + top-k + 1-hop co-fetch into static buffers."""
+    lib = _require_lib()
+    torch = require_torch(capability="ops.cuda")
+    q_c = queries.contiguous()
+    c_c = centroids.contiguous()
+    bt_c = block_table.to(dtype=torch.int32).contiguous()
+    nb_c = kv_num_blocks.to(dtype=torch.int32).contiguous()
+    batch, max_blocks = int(bt_c.shape[0]), int(bt_c.shape[1])
+    dim = int(q_c.shape[-1])
+    max_selected = int(out_indices.shape[1])
+    rc = int(
+        lib.ayaka_sphere_topk_cofetch(
+            ctypes.c_void_p(q_c.data_ptr()),
+            ctypes.c_void_p(c_c.data_ptr()),
+            ctypes.c_void_p(bt_c.data_ptr()),
+            ctypes.c_void_p(nb_c.data_ptr()),
+            ctypes.c_void_p(out_indices.data_ptr()),
+            ctypes.c_void_p(out_counts.data_ptr()),
+            batch,
+            max_blocks,
+            dim,
+            int(top_k),
+            int(sink_blocks),
+            int(local_blocks),
+            max_selected,
+            _dtype_code(q_c),
+            ctypes.c_void_p(_current_stream_ptr(q_c)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_sphere_topk_cofetch failed with status {rc}")
+
+
+def paged_decode_splitkv(
+    q: Tensor,
+    k_cache: Tensor,
+    v_cache: Tensor,
+    block_table: Tensor,
+    kv_lengths: Tensor,
+    out: Tensor,
+    *,
+    block_size: int,
+    layout: KVLayoutKind,
+    is_fp8: bool,
+    scale: float,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    window: int | None = None,
+    sinks: Tensor | None = None,
+    num_splits: int = 1,
+    partial_o: Tensor | None = None,
+    partial_m: Tensor | None = None,
+    partial_l: Tensor | None = None,
+) -> None:
+    """Fused Split-KV FlashDecoding over paged KV buffers (CUDA-Graph safe)."""
+    lib = _require_lib()
+    batch, num_heads, head_dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
+    num_kv_heads = int(k_cache.shape[2] if layout is KVLayoutKind.NHD else k_cache.shape[1])
+    max_blocks = int(block_table.shape[1])
+    layout_code = _LAYOUT_NHD if layout is KVLayoutKind.NHD else _LAYOUT_HND
+    sinks_ptr = ctypes.c_void_p(sinks.data_ptr()) if sinks is not None else ctypes.c_void_p(0)
+    po_ptr = ctypes.c_void_p(partial_o.data_ptr()) if partial_o is not None else ctypes.c_void_p(0)
+    pm_ptr = ctypes.c_void_p(partial_m.data_ptr()) if partial_m is not None else ctypes.c_void_p(0)
+    pl_ptr = ctypes.c_void_p(partial_l.data_ptr()) if partial_l is not None else ctypes.c_void_p(0)
+    rc = int(
+        lib.ayaka_paged_decode_splitkv(
+            ctypes.c_void_p(q.data_ptr()),
+            ctypes.c_void_p(k_cache.data_ptr()),
+            ctypes.c_void_p(v_cache.data_ptr()),
+            ctypes.c_void_p(block_table.data_ptr()),
+            ctypes.c_void_p(kv_lengths.data_ptr()),
+            sinks_ptr,
+            po_ptr,
+            pm_ptr,
+            pl_ptr,
+            ctypes.c_void_p(out.data_ptr()),
+            batch,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            int(block_size),
+            max_blocks,
+            int(num_splits),
+            layout_code,
+            _dtype_code(q),
+            1 if is_fp8 else 0,
+            float(scale),
+            float(k_scale),
+            float(v_scale),
+            int(window) if window is not None else 0,
+            ctypes.c_void_p(_current_stream_ptr(q)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_paged_decode_splitkv failed with status {rc}")
+
+
+def paged_ragged_attention(
+    q: Tensor,
+    k_cache: Tensor,
+    v_cache: Tensor,
+    block_table: Tensor,
+    kv_lengths: Tensor,
+    request_of_row: Tensor,
+    row_positions: Tensor,
+    out: Tensor,
+    *,
+    block_size: int,
+    layout: KVLayoutKind,
+    is_fp8: bool,
+    scale: float,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    window: int | None = None,
+    sinks: Tensor | None = None,
+) -> None:
+    """Unified ragged PagedAttention for PREFILL, VERIFY, and MIXED steps (CUDA-Graph safe)."""
+    lib = _require_lib()
+    total_rows, num_heads, head_dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
+    num_kv_heads = int(k_cache.shape[2] if layout is KVLayoutKind.NHD else k_cache.shape[1])
+    max_blocks = int(block_table.shape[1])
+    layout_code = _LAYOUT_NHD if layout is KVLayoutKind.NHD else _LAYOUT_HND
+    sinks_ptr = ctypes.c_void_p(sinks.data_ptr()) if sinks is not None else ctypes.c_void_p(0)
+    rc = int(
+        lib.ayaka_paged_ragged_attention(
+            ctypes.c_void_p(q.data_ptr()),
+            ctypes.c_void_p(k_cache.data_ptr()),
+            ctypes.c_void_p(v_cache.data_ptr()),
+            ctypes.c_void_p(block_table.data_ptr()),
+            ctypes.c_void_p(kv_lengths.data_ptr()),
+            ctypes.c_void_p(request_of_row.data_ptr()),
+            ctypes.c_void_p(row_positions.data_ptr()),
+            sinks_ptr,
+            ctypes.c_void_p(out.data_ptr()),
+            total_rows,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            int(block_size),
+            max_blocks,
+            layout_code,
+            _dtype_code(q),
+            1 if is_fp8 else 0,
+            float(scale),
+            float(k_scale),
+            float(v_scale),
+            int(window) if window is not None else 0,
+            ctypes.c_void_p(_current_stream_ptr(q)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_paged_ragged_attention failed with status {rc}")
+
+
+def build_decode_metadata_gpu(
+    kv_lengths: Tensor,
+    block_table: Tensor,
+    positions_out: Tensor,
+    slot_mapping_out: Tensor,
+    *,
+    block_size: int,
+) -> None:
+    """Compute decode ``positions`` and ``slot_mapping`` directly on GPU with 0 host sync."""
+    lib = _require_lib()
+    batch = int(kv_lengths.shape[0])
+    max_blocks = int(block_table.shape[1])
+    rc = int(
+        lib.ayaka_build_decode_metadata_gpu(
+            ctypes.c_void_p(kv_lengths.data_ptr()),
+            ctypes.c_void_p(block_table.data_ptr()),
+            ctypes.c_void_p(positions_out.data_ptr()),
+            ctypes.c_void_p(slot_mapping_out.data_ptr()),
+            batch,
+            max_blocks,
+            int(block_size),
+            ctypes.c_void_p(_current_stream_ptr(kv_lengths)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_build_decode_metadata_gpu failed with status {rc}")
+
+
+def symm_allreduce_1shot(peer_tensors: Sequence[Tensor], out: Tensor) -> None:
+    """CUDA-Graph-safe 1-shot symmetric AllReduce (sum) across 2, 4, or 8 peer device buffers."""
+    lib = _require_lib()
+    world_size = len(peer_tensors)
+    if world_size not in (2, 4, 8):
+        raise BackendError(f"symm_allreduce_1shot requires 2, 4, or 8 peers, got {world_size}")
+    ptrs_arr = (ctypes.c_void_p * world_size)(*(t.data_ptr() for t in peer_tensors))
+    rc = int(
+        lib.ayaka_symm_allreduce_1shot(
+            ctypes.byref(ptrs_arr),
+            ctypes.c_void_p(out.data_ptr()),
+            world_size,
+            int(out.numel()),
+            _dtype_code(out),
+            ctypes.c_void_p(_current_stream_ptr(out)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_symm_allreduce_1shot failed with status {rc}")
+
+
+def sealkv_block_bytes(head_dim: int, bits: int) -> int:
+    """Return 16-byte-aligned sealed record size in bytes from the native CUDA library."""
+    lib = _require_lib()
+    val = int(lib.ayaka_sealkv_block_bytes(int(head_dim), int(bits)))
+    if val <= 0:
+        raise BackendError(f"ayaka_sealkv_block_bytes rejected head_dim={head_dim}, bits={bits}")
+    return val
+
+
+def sealkv_seal_blocks(
+    raw_cache: Tensor,
+    signs: Tensor,
+    src_block_ids: Tensor,
+    dst_block_ids: Tensor,
+    sealed_cache: Tensor,
+    *,
+    layout: KVLayoutKind,
+    bits: int,
+) -> None:
+    """Fused SealKV VRAM block sealing (RHT + pairwise FP32 BMS + Lloyd-Max packing)."""
+    lib = _require_lib()
+    num_seal = int(src_block_ids.numel())
+    if num_seal == 0:
+        return
+    num_kv_heads = int(raw_cache.shape[2] if layout is KVLayoutKind.NHD else raw_cache.shape[1])
+    head_dim = int(raw_cache.shape[3])
+    layout_code = _LAYOUT_NHD if layout is KVLayoutKind.NHD else _LAYOUT_HND
+    rc = int(
+        lib.ayaka_sealkv_seal_blocks(
+            ctypes.c_void_p(raw_cache.data_ptr()),
+            ctypes.c_void_p(signs.data_ptr()),
+            ctypes.c_void_p(src_block_ids.data_ptr()),
+            ctypes.c_void_p(dst_block_ids.data_ptr()),
+            ctypes.c_void_p(sealed_cache.data_ptr()),
+            num_seal,
+            num_kv_heads,
+            head_dim,
+            layout_code,
+            _dtype_code(raw_cache),
+            int(bits),
+            ctypes.c_void_p(_current_stream_ptr(raw_cache)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_sealkv_seal_blocks failed with status {rc}")
+
+
+def sealkv_unseal_blocks(
+    sealed_cache: Tensor,
+    signs: Tensor,
+    src_block_ids: Tensor,
+    dst_block_ids: Tensor,
+    raw_cache: Tensor,
+    *,
+    layout: KVLayoutKind,
+    bits: int,
+) -> None:
+    """Fused SealKV VRAM block unsealing (Lloyd-Max unpack + BMS add + inverse RHT)."""
+    lib = _require_lib()
+    num_unseal = int(src_block_ids.numel())
+    if num_unseal == 0:
+        return
+    num_kv_heads = int(raw_cache.shape[2] if layout is KVLayoutKind.NHD else raw_cache.shape[1])
+    head_dim = int(raw_cache.shape[3])
+    layout_code = _LAYOUT_NHD if layout is KVLayoutKind.NHD else _LAYOUT_HND
+    rc = int(
+        lib.ayaka_sealkv_unseal_blocks(
+            ctypes.c_void_p(sealed_cache.data_ptr()),
+            ctypes.c_void_p(signs.data_ptr()),
+            ctypes.c_void_p(src_block_ids.data_ptr()),
+            ctypes.c_void_p(dst_block_ids.data_ptr()),
+            ctypes.c_void_p(raw_cache.data_ptr()),
+            num_unseal,
+            num_kv_heads,
+            head_dim,
+            layout_code,
+            _dtype_code(raw_cache),
+            int(bits),
+            ctypes.c_void_p(_current_stream_ptr(raw_cache)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_sealkv_unseal_blocks failed with status {rc}")
+
+
+def sealkv_rdma_pack_blocks(
+    sealed_cache: Tensor,
+    block_ids: Tensor,
+    rdma_slab: Tensor,
+    *,
+    block_stride_bytes: int,
+    aligned_stride_bytes: int,
+) -> None:
+    """Zero-CPU GPU gather from paged sealed VRAM blocks into a contiguous aligned RDMA slab."""
+    lib = _require_lib()
+    num_blocks = int(block_ids.numel())
+    if num_blocks == 0:
+        return
+    rc = int(
+        lib.ayaka_sealkv_rdma_pack_blocks(
+            ctypes.c_void_p(sealed_cache.data_ptr()),
+            ctypes.c_void_p(block_ids.data_ptr()),
+            ctypes.c_void_p(rdma_slab.data_ptr()),
+            num_blocks,
+            int(block_stride_bytes),
+            int(aligned_stride_bytes),
+            ctypes.c_void_p(_current_stream_ptr(sealed_cache)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_sealkv_rdma_pack_blocks failed with status {rc}")
+
+
+def sealkv_rdma_unpack_blocks(
+    rdma_slab: Tensor,
+    block_ids: Tensor,
+    sealed_cache: Tensor,
+    *,
+    block_stride_bytes: int,
+    aligned_stride_bytes: int,
+) -> None:
+    """Zero-CPU GPU scatter from an aligned RDMA slab into paged sealed VRAM blocks."""
+    lib = _require_lib()
+    num_blocks = int(block_ids.numel())
+    if num_blocks == 0:
+        return
+    rc = int(
+        lib.ayaka_sealkv_rdma_unpack_blocks(
+            ctypes.c_void_p(rdma_slab.data_ptr()),
+            ctypes.c_void_p(block_ids.data_ptr()),
+            ctypes.c_void_p(sealed_cache.data_ptr()),
+            num_blocks,
+            int(block_stride_bytes),
+            int(aligned_stride_bytes),
+            ctypes.c_void_p(_current_stream_ptr(sealed_cache)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_sealkv_rdma_unpack_blocks failed with status {rc}")
+
+
+def sealkv_paged_decode_splitkv(
+    q: Tensor,
+    raw_k: Tensor,
+    raw_v: Tensor,
+    sealed_k: Tensor,
+    sealed_v: Tensor,
+    signs: Tensor,
+    block_table: Tensor,
+    kv_lengths: Tensor,
+    out: Tensor,
+    *,
+    raw_layout: KVLayoutKind,
+    k_bits: int,
+    v_bits: int,
+    scale: float,
+    window: int | None = None,
+    sinks: Tensor | None = None,
+    num_splits: int = 1,
+    partial_o: Tensor | None = None,
+    partial_m: Tensor | None = None,
+    partial_l: Tensor | None = None,
+) -> None:
+    """Fused Split-KV FlashDecoding over mixed Raw (Sink/Window) + Sealed (BMS+RHT) VRAM blocks."""
+    lib = _require_lib()
+    batch, num_heads, head_dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
+    num_kv_heads = int(raw_k.shape[2] if raw_layout is KVLayoutKind.NHD else raw_k.shape[1])
+    max_blocks = int(block_table.shape[1])
+    layout_code = _LAYOUT_NHD if raw_layout is KVLayoutKind.NHD else _LAYOUT_HND
+    sinks_ptr = ctypes.c_void_p(sinks.data_ptr()) if sinks is not None else ctypes.c_void_p(0)
+    po_ptr = ctypes.c_void_p(partial_o.data_ptr()) if partial_o is not None else ctypes.c_void_p(0)
+    pm_ptr = ctypes.c_void_p(partial_m.data_ptr()) if partial_m is not None else ctypes.c_void_p(0)
+    pl_ptr = ctypes.c_void_p(partial_l.data_ptr()) if partial_l is not None else ctypes.c_void_p(0)
+    rc = int(
+        lib.ayaka_sealkv_paged_decode_splitkv(
+            ctypes.c_void_p(q.data_ptr()),
+            ctypes.c_void_p(raw_k.data_ptr()),
+            ctypes.c_void_p(raw_v.data_ptr()),
+            ctypes.c_void_p(sealed_k.data_ptr()),
+            ctypes.c_void_p(sealed_v.data_ptr()),
+            ctypes.c_void_p(signs.data_ptr()),
+            ctypes.c_void_p(block_table.data_ptr()),
+            ctypes.c_void_p(kv_lengths.data_ptr()),
+            sinks_ptr,
+            po_ptr,
+            pm_ptr,
+            pl_ptr,
+            ctypes.c_void_p(out.data_ptr()),
+            batch,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            max_blocks,
+            int(num_splits),
+            layout_code,
+            _dtype_code(q),
+            int(k_bits),
+            int(v_bits),
+            float(scale),
+            int(window) if window is not None else 0,
+            ctypes.c_void_p(_current_stream_ptr(q)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_sealkv_paged_decode_splitkv failed with status {rc}")
+
+
+def sealkv_paged_ragged_attention(
+    q: Tensor,
+    raw_k: Tensor,
+    raw_v: Tensor,
+    sealed_k: Tensor,
+    sealed_v: Tensor,
+    signs: Tensor,
+    block_table: Tensor,
+    kv_lengths: Tensor,
+    request_of_row: Tensor,
+    row_positions: Tensor,
+    out: Tensor,
+    *,
+    raw_layout: KVLayoutKind,
+    k_bits: int,
+    v_bits: int,
+    scale: float,
+    window: int | None = None,
+    sinks: Tensor | None = None,
+) -> None:
+    """Fused ragged attention (PREFILL/VERIFY/MIXED) over mixed Raw + Sealed VRAM blocks."""
+    lib = _require_lib()
+    total_rows, num_heads, head_dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
+    num_kv_heads = int(raw_k.shape[2] if raw_layout is KVLayoutKind.NHD else raw_k.shape[1])
+    max_blocks = int(block_table.shape[1])
+    layout_code = _LAYOUT_NHD if raw_layout is KVLayoutKind.NHD else _LAYOUT_HND
+    sinks_ptr = ctypes.c_void_p(sinks.data_ptr()) if sinks is not None else ctypes.c_void_p(0)
+    rc = int(
+        lib.ayaka_sealkv_paged_ragged_attention(
+            ctypes.c_void_p(q.data_ptr()),
+            ctypes.c_void_p(raw_k.data_ptr()),
+            ctypes.c_void_p(raw_v.data_ptr()),
+            ctypes.c_void_p(sealed_k.data_ptr()),
+            ctypes.c_void_p(sealed_v.data_ptr()),
+            ctypes.c_void_p(signs.data_ptr()),
+            ctypes.c_void_p(block_table.data_ptr()),
+            ctypes.c_void_p(kv_lengths.data_ptr()),
+            ctypes.c_void_p(request_of_row.data_ptr()),
+            ctypes.c_void_p(row_positions.data_ptr()),
+            sinks_ptr,
+            ctypes.c_void_p(out.data_ptr()),
+            total_rows,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            max_blocks,
+            layout_code,
+            _dtype_code(q),
+            int(k_bits),
+            int(v_bits),
+            float(scale),
+            int(window) if window is not None else 0,
+            ctypes.c_void_p(_current_stream_ptr(q)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_sealkv_paged_ragged_attention failed with status {rc}")
+
+
+def lut3_linear(
+    x: Tensor,
+    qweight: Tensor,
+    scales: Tensor,
+    lut: Tensor,
+    bias: Tensor | None,
+    out: Tensor,
+    *,
+    group_size: int = 128,
+) -> None:
+    """Universal-SM 3-bit LUT-3 (W3A16) fused linear projection on CUDA."""
+    lib = _require_lib()
+    if not hasattr(lib, "ayaka_lut3_linear"):
+        raise BackendError("ayaka_cuda_kernels was built without ayaka_lut3_linear")
+    flat_x = x.reshape(-1, x.shape[-1]).contiguous()
+    flat_out = out.view(-1, out.shape[-1])
+    m_dim, k_dim = int(flat_x.shape[0]), int(flat_x.shape[1])
+    n_dim = int(qweight.shape[0])
+    qw_c = qweight.contiguous()
+    sc_c = scales.contiguous()
+    lut_c = lut.float().contiguous()
+    bias_c = bias.contiguous() if bias is not None else None
+    bias_ptr = ctypes.c_void_p(bias_c.data_ptr()) if bias_c is not None else ctypes.c_void_p(0)
+    rc = int(
+        lib.ayaka_lut3_linear(
+            ctypes.c_void_p(flat_x.data_ptr()),
+            ctypes.c_void_p(qw_c.data_ptr()),
+            ctypes.c_void_p(sc_c.data_ptr()),
+            ctypes.c_void_p(lut_c.data_ptr()),
+            bias_ptr,
+            ctypes.c_void_p(flat_out.data_ptr()),
+            m_dim,
+            n_dim,
+            k_dim,
+            int(group_size),
+            _dtype_code(flat_x),
+            ctypes.c_void_p(_current_stream_ptr(flat_x)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_lut3_linear failed with status {rc}")
+
+
+def gdn_verify_factor(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    g: Tensor,
+    beta: Tensor,
+    ssm_state: Tensor,
+    state_slots: Tensor,
+    cu_seqlens: Tensor,
+    parent_idx: Tensor | None,
+    stash_u: Tensor,
+    stash_k: Tensor,
+    stash_g_cum: Tensor,
+    stash_g: Tensor,
+    out: Tensor,
+    *,
+    scale: float,
+    use_qk_l2norm: bool = True,
+) -> None:
+    """Varlen GDN speculative verify using fp32 factor buffer (u, k, G, g) without mutating S0."""
+    lib = _require_lib()
+    if not hasattr(lib, "ayaka_gdn_verify_factor"):
+        raise BackendError("ayaka_cuda_kernels was built without ayaka_gdn_verify_factor")
+    batch = int(state_slots.shape[0])
+    num_k_heads, k_dim = int(q.shape[1]), int(q.shape[2])
+    num_v_heads, v_dim = int(v.shape[1]), int(v.shape[2])
+    p_ptr = (
+        ctypes.c_void_p(parent_idx.contiguous().data_ptr())
+        if parent_idx is not None
+        else ctypes.c_void_p(0)
+    )
+    rc = int(
+        lib.ayaka_gdn_verify_factor(
+            ctypes.c_void_p(q.contiguous().data_ptr()),
+            ctypes.c_void_p(k.contiguous().data_ptr()),
+            ctypes.c_void_p(v.contiguous().data_ptr()),
+            ctypes.c_void_p(g.float().contiguous().data_ptr()),
+            ctypes.c_void_p(beta.float().contiguous().data_ptr()),
+            ctypes.c_void_p(ssm_state.data_ptr()),
+            ctypes.c_void_p(state_slots.contiguous().data_ptr()),
+            ctypes.c_void_p(cu_seqlens.contiguous().data_ptr()),
+            p_ptr,
+            ctypes.c_void_p(stash_u.data_ptr()),
+            ctypes.c_void_p(stash_k.data_ptr()),
+            ctypes.c_void_p(stash_g_cum.data_ptr()),
+            ctypes.c_void_p(stash_g.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            batch,
+            num_k_heads,
+            num_v_heads,
+            k_dim,
+            v_dim,
+            float(scale),
+            1 if use_qk_l2norm else 0,
+            _dtype_code(q),
+            ctypes.c_void_p(_current_stream_ptr(q)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_gdn_verify_factor failed with status {rc}")
+
+
+def gdn_commit_factors(
+    ssm_state: Tensor,
+    state_slots: Tensor,
+    accepted_counts: Tensor,
+    accepted_rows: Tensor,
+    stash_u: Tensor,
+    stash_k: Tensor,
+    stash_g_cum: Tensor,
+    stash_g: Tensor,
+    *,
+    mode: int = 0,
+) -> None:
+    """Commit accepted path from factor buffer into ssm_state (mode 0=replay, 1=closed_form)."""
+    lib = _require_lib()
+    if not hasattr(lib, "ayaka_gdn_commit_factors"):
+        raise BackendError("ayaka_cuda_kernels was built without ayaka_gdn_commit_factors")
+    batch = int(state_slots.shape[0])
+    num_v_heads = int(ssm_state.shape[1])
+    k_dim = int(ssm_state.shape[2])
+    v_dim = int(ssm_state.shape[3])
+    max_draft = int(accepted_rows.shape[1])
+    rc = int(
+        lib.ayaka_gdn_commit_factors(
+            ctypes.c_void_p(ssm_state.data_ptr()),
+            ctypes.c_void_p(state_slots.contiguous().data_ptr()),
+            ctypes.c_void_p(accepted_counts.contiguous().data_ptr()),
+            ctypes.c_void_p(accepted_rows.contiguous().data_ptr()),
+            ctypes.c_void_p(stash_u.data_ptr()),
+            ctypes.c_void_p(stash_k.data_ptr()),
+            ctypes.c_void_p(stash_g_cum.data_ptr()),
+            ctypes.c_void_p(stash_g.data_ptr()),
+            batch,
+            num_v_heads,
+            k_dim,
+            v_dim,
+            max_draft,
+            int(mode),
+            ctypes.c_void_p(_current_stream_ptr(ssm_state)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_gdn_commit_factors failed with status {rc}")

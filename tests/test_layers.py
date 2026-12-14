@@ -34,7 +34,7 @@ _LAYER_PACKAGES: tuple[tuple[str, ...], ...] = (
     ("weights", "sampling", "adapters"),
     ("layers", "kvcache", "moe"),
     ("models", "scheduler", "speculative"),
-    ("execution", "model_loader", "session", "distributed"),
+    ("execution", "model_loader", "session", "distributed", "cluster"),
     ("engine",),
     ("entrypoints",),
 )

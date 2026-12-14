@@ -226,7 +226,7 @@ def test_cli_doctor_json_and_text_output(
     payload = json.loads(capsys.readouterr().out)
     assert code == 0
     assert payload["ok"] is True
-    assert len(payload["checks"]) == 6
+    assert len(payload["checks"]) == 7
 
     code_text = main(["doctor"])
     out = capsys.readouterr().out

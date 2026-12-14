@@ -1,0 +1,21 @@
+[package]
+name = "ayaka-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Coarse-grained PyO3 + NumPy zero-copy native extension for Ayaka"
+
+[lib]
+name = "ayaka_native"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+ayaka-cluster = { path = "../ayaka-cluster" }
+ayaka-core = { path = "../ayaka-core" }
+numpy.workspace = true
+pyo3.workspace = true
+rustc-hash.workspace = true

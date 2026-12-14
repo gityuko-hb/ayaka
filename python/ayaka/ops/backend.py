@@ -370,6 +370,12 @@ def _load_flashinfer() -> BackendFamilies:
     return load()
 
 
+def _load_cuda() -> BackendFamilies:
+    from ayaka.ops.backends.cuda import load
+
+    return load()
+
+
 def _load_triton() -> BackendFamilies:
     from ayaka.ops.backends.triton import load
 
@@ -388,6 +394,19 @@ register_backend(
         multi_row_attention=True,
     ),
     _load_torch,
+)
+
+register_backend(
+    BackendCaps(
+        name="cuda",
+        families=frozenset({"attention", "kvcache"}),
+        platforms=frozenset({"linux", "win32"}),
+        devices=frozenset({"cuda"}),
+        dtypes=frozenset(COMPUTE_DTYPES),
+        graph_safe=frozenset({"attention", "kvcache"}),
+        multi_row_attention=True,
+    ),
+    _load_cuda,
 )
 
 register_backend(

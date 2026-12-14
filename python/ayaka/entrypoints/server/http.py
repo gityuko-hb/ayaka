@@ -165,8 +165,21 @@ async def _middleware(request: web.Request, handler: Handler) -> web.StreamRespo
 
 
 def _authorize(config: ServerConfig, request: web.Request) -> None:
+    if request.path == "/health":
+        return
+    if request.path.startswith("/admin/"):
+        admin_key = config.admin_api_key
+        if admin_key is None:
+            raise web.HTTPForbidden(text="admin endpoints require --admin-api-key")
+        offered = request.headers.get("x-admin-api-key")
+        if offered is None:
+            scheme, _, value = request.headers.get("Authorization", "").partition(" ")
+            offered = value.strip() if scheme.lower() == "bearer" else None
+        if offered is None or not hmac.compare_digest(offered.encode(), admin_key.encode()):
+            raise web.HTTPUnauthorized(text="a valid admin API key is required")
+        return
     key = config.api_key
-    if key is None or request.path == "/health":
+    if key is None:
         return
     offered = request.headers.get("x-api-key")
     if offered is None:

@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from torch import nn
 
     from ayaka.configs.model import ModelConfig
+    from ayaka.memory.expert_pool import ExpertPool, PagedExpertPool
     from ayaka.ops.backend import OpsBackend
 
 __all__ = ["MOE_RENAMES", "expert_parts", "moe_mlp"]
@@ -40,6 +41,7 @@ def moe_mlp(
     ops: OpsBackend,
     dtype: torch.dtype,
     device: torch.device | str | None,
+    expert_pool: ExpertPool | PagedExpertPool | None = None,
 ) -> nn.Module:
     """The feed-forward block of ``layer_id``: experts, or a gated MLP for a dense layer."""
     if layer_id in config.dense_layers:
@@ -61,6 +63,8 @@ def moe_mlp(
         ops=ops,
         dtype=dtype,
         device=device,
+        expert_pool=expert_pool,
+        layer_id=layer_id,
     )
 
 

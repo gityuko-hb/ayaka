@@ -23,6 +23,7 @@ if TYPE_CHECKING:
         load_backend,
         register_backend,
     )
+    from ayaka.ops.collectives import CollectiveOps, SingleDeviceCollectives
     from ayaka.ops.embedding import EmbeddingOps
     from ayaka.ops.kvcache import (
         FP8_E4M3_CODEC,
@@ -31,20 +32,14 @@ if TYPE_CHECKING:
         KVBuffers,
         KVCacheOps,
         LatentKVBuffers,
+        SealKVStepView,
+        SparseIndexBuffers,
     )
-    from ayaka.ops.linear import (
-        FP8_GEMM_MIN_SM,
-        W4A16_MIN_SM,
-        Fp8KernelRoute,
-        LinearOps,
-        W4A16KernelRoute,
-        W4Packing,
-        select_fp8_route,
-        select_w4a16_route,
-    )
+    from ayaka.ops.linear import LinearOps
     from ayaka.ops.linear_attention import (
         LinearAttentionMetadata,
         LinearAttentionOps,
+        LinearVerifyStepView,
         RecurrentStateBuffers,
     )
     from ayaka.ops.mla import MLAOps
@@ -55,26 +50,25 @@ if TYPE_CHECKING:
 
 __all__ = [
     "FP8_E4M3_CODEC",
-    "FP8_GEMM_MIN_SM",
     "GRAPH_FAMILIES",
     "RAW_CODEC",
     "SUPPORTED_KV_CODECS",
-    "W4A16_MIN_SM",
     "ActivationOps",
     "AttentionMetadata",
     "AttentionOps",
     "BackendCaps",
     "BackendFamilies",
+    "CollectiveOps",
     "DrawStream",
     "EmbeddingOps",
     "FamilyName",
-    "Fp8KernelRoute",
     "KVBuffers",
     "KVCacheOps",
     "LatentKVBuffers",
     "LinearAttentionMetadata",
     "LinearAttentionOps",
     "LinearOps",
+    "LinearVerifyStepView",
     "MLAOps",
     "MoeOps",
     "NormOps",
@@ -82,13 +76,12 @@ __all__ = [
     "RecurrentStateBuffers",
     "RopeOps",
     "SamplingOps",
-    "W4A16KernelRoute",
-    "W4Packing",
+    "SealKVStepView",
+    "SingleDeviceCollectives",
+    "SparseIndexBuffers",
     "available_backends",
     "load_backend",
     "register_backend",
-    "select_fp8_route",
-    "select_w4a16_route",
 ]
 
 _EXPORTS = {
@@ -104,6 +97,7 @@ _EXPORTS = {
         "load_backend",
         "register_backend",
     ),
+    "collectives": ("CollectiveOps", "SingleDeviceCollectives"),
     "embedding": ("EmbeddingOps",),
     "kvcache": (
         "FP8_E4M3_CODEC",
@@ -112,20 +106,14 @@ _EXPORTS = {
         "KVBuffers",
         "KVCacheOps",
         "LatentKVBuffers",
+        "SealKVStepView",
+        "SparseIndexBuffers",
     ),
-    "linear": (
-        "FP8_GEMM_MIN_SM",
-        "W4A16_MIN_SM",
-        "Fp8KernelRoute",
-        "LinearOps",
-        "W4A16KernelRoute",
-        "W4Packing",
-        "select_fp8_route",
-        "select_w4a16_route",
-    ),
+    "linear": ("LinearOps",),
     "linear_attention": (
         "LinearAttentionMetadata",
         "LinearAttentionOps",
+        "LinearVerifyStepView",
         "RecurrentStateBuffers",
     ),
     "mla": ("MLAOps",),

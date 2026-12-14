@@ -11,6 +11,12 @@ from typing import TYPE_CHECKING
 from ayaka.utils.lazy_exports import build_lazy_exports
 
 if TYPE_CHECKING:
+    from ayaka.scheduler.backend import (
+        NativeSchedulerAdapter,
+        SchedulerBackendInfo,
+        native_scheduler_available,
+        resolve_scheduler_backend,
+    )
     from ayaka.scheduler.composer import (
         ComposedStep,
         MixedBudgetComposer,
@@ -26,21 +32,36 @@ if TYPE_CHECKING:
     )
     from ayaka.scheduler.queue import RequestQueue, SchedulingPolicy, by_slo_slack
     from ayaka.scheduler.request import Request, RequestEvent, RequestStatus
+    from ayaka.scheduler.roofline import (
+        ExecutionPath,
+        HardwareProfile,
+        OnlineRooflineSwitcher,
+        RooflineDecision,
+        SpilledSegment,
+        crossover_batch_size,
+    )
     from ayaka.scheduler.scheduler import Scheduler
     from ayaka.scheduler.step import StepInput, StepOutput
 
 __all__ = [
     "ComposedStep",
     "DropRecomputePolicy",
+    "ExecutionPath",
+    "HardwareProfile",
     "MixedBudgetComposer",
+    "NativeSchedulerAdapter",
+    "OnlineRooflineSwitcher",
     "PreemptState",
     "PreemptionPolicy",
     "Request",
     "RequestEvent",
     "RequestQueue",
     "RequestStatus",
+    "RooflineDecision",
     "Scheduler",
+    "SchedulerBackendInfo",
     "SchedulingPolicy",
+    "SpilledSegment",
     "StepComposer",
     "StepInput",
     "StepOutput",
@@ -48,9 +69,18 @@ __all__ = [
     "SwapHandle",
     "SwapToHostPolicy",
     "by_slo_slack",
+    "crossover_batch_size",
+    "native_scheduler_available",
+    "resolve_scheduler_backend",
 ]
 
 _EXPORTS = {
+    "backend": (
+        "NativeSchedulerAdapter",
+        "SchedulerBackendInfo",
+        "native_scheduler_available",
+        "resolve_scheduler_backend",
+    ),
     "composer": ("ComposedStep", "MixedBudgetComposer", "StepComposer", "StrictSplitComposer"),
     "preemption": (
         "DropRecomputePolicy",
@@ -61,6 +91,14 @@ _EXPORTS = {
     ),
     "queue": ("RequestQueue", "SchedulingPolicy", "by_slo_slack"),
     "request": ("Request", "RequestEvent", "RequestStatus"),
+    "roofline": (
+        "ExecutionPath",
+        "HardwareProfile",
+        "OnlineRooflineSwitcher",
+        "RooflineDecision",
+        "SpilledSegment",
+        "crossover_batch_size",
+    ),
     "scheduler": ("Scheduler",),
     "step": ("StepInput", "StepOutput"),
 }

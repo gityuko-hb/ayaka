@@ -8,12 +8,21 @@ does not import torch.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol
 
 if TYPE_CHECKING:
     from torch import Tensor
 
-__all__ = ["LinearAttentionMetadata", "LinearAttentionOps", "RecurrentStateBuffers"]
+__all__ = [
+    "GDNCommitMode",
+    "LinearAttentionMetadata",
+    "LinearAttentionOps",
+    "LinearVerifyStepView",
+    "RecurrentStateBuffers",
+]
+
+type GDNCommitMode = Literal["replay", "closed_form"]
+"""How accepted GDN verify factors are committed: bitwise ``replay`` or fast ``closed_form``."""
 
 
 class RecurrentStateBuffers(NamedTuple):
@@ -69,6 +78,37 @@ class LinearAttentionMetadata:
     cu_seqlens: Tensor
     state_slots: Tensor
     rows_per_request: Tensor
+    is_verify: bool = False
+    parent_idx: Tensor | None = None
+
+
+class LinearVerifyStepView(Protocol):
+    """Per-step GDN factor-buffer verify and delayed-commit hook for ``ForwardContext``."""
+
+    def flush_layer_commits(
+        self,
+        layer_id: int,
+        ops: LinearAttentionOps,
+        state: RecurrentStateBuffers,
+        state_slots: Tensor,
+    ) -> None:
+        """Commit any pending accepted verify rows for ``state_slots`` into ``state``."""
+        ...
+
+    def factor_buffers(self, layer_id: int) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Return preallocated ``(stash_u, stash_k, stash_g_cum, stash_g)`` for ``layer_id``."""
+        ...
+
+    def record_conv_inputs(
+        self,
+        layer_id: int,
+        prev_conv: Tensor,
+        mixed_raw: Tensor,
+        cu_seqlens: Tensor,
+        state_slots: Tensor,
+    ) -> None:
+        """Record pre-verify conv ring state and inputs so delayed commit updates conv_state."""
+        ...
 
 
 class LinearAttentionOps(Protocol):
@@ -160,4 +200,47 @@ class LinearAttentionOps(Protocol):
         Same contract as :meth:`gated_delta_rule`, except ``g`` has shape
         ``[N, num_v_heads, key_head_dim]``.
         """
+        ...
+
+    def gated_delta_verify_factor(
+        self,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        g: Tensor,
+        beta: Tensor,
+        ssm_state: Tensor,
+        state_slots: Tensor,
+        cu_seqlens: Tensor,
+        parent_idx: Tensor | None,
+        stash_u: Tensor,
+        stash_k: Tensor,
+        stash_g_cum: Tensor,
+        stash_g: Tensor,
+        *,
+        scale: float | None,
+        use_qk_l2norm: bool,
+        out: Tensor,
+    ) -> None:
+        """Run zero-mutation varlen GDN speculative verify, stashing fp32 factors ``(u, k, G, g)``.
+
+        Never mutates ``ssm_state``. Supports chains (``parent_idx is None``) and small
+        speculative trees (``parent_idx[row]`` = local parent index in request, ``-1`` = root).
+        """
+        ...
+
+    def gated_delta_commit_factors(
+        self,
+        ssm_state: Tensor,
+        state_slots: Tensor,
+        accepted_counts: Tensor,
+        accepted_rows: Tensor,
+        stash_u: Tensor,
+        stash_k: Tensor,
+        stash_g_cum: Tensor,
+        stash_g: Tensor,
+        *,
+        mode: GDNCommitMode = "replay",
+    ) -> None:
+        """Commit accepted rows ``accepted_rows[r, :accepted_counts[r]]`` into ``ssm_state``."""
         ...
