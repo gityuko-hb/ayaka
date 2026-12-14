@@ -35,6 +35,13 @@ def verify_cache_integrity(
             pool.check_integrity()
         except EngineError as exc:
             problems.append(f"group {group}: {exc}")
+        expected_cached = sum(
+            1 for block_id in pool.free_queue() if pool.digest_of(block_id) is not None
+        )
+        if pool.cached_count != expected_cached:
+            problems.append(
+                f"group {group}: cached_count is {pool.cached_count}, expected {expected_cached}"
+            )
         seen: dict[int, int] = {}
         for request_id in committed:
             chain = table.blocks(request_id, group)

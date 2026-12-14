@@ -87,6 +87,7 @@ class BlockPool:
         self._head = _NONE
         self._tail = _NONE
         self._free_count = 0
+        self._cached_count = 0
         self._pinned_count = 0
         self._evictions = 0
         self._on_evict: Callable[[int, bytes], None] | None = None
@@ -108,7 +109,7 @@ class BlockPool:
     @property
     def cached_count(self) -> int:
         """Free blocks that still hold a registered digest and could be matched again."""
-        return sum(1 for block_id in self.free_queue() if self._digest[block_id] is not None)
+        return self._cached_count
 
     @property
     def evictions(self) -> int:
@@ -306,6 +307,7 @@ class BlockPool:
         self._head = _NONE
         self._tail = _NONE
         self._free_count = 0
+        self._cached_count = 0
         self._pinned_count = sum(1 for p in new_pin[PADDING_BLOCK_ID + 1 :] if p > 0)
         self._evictions += evicted_cached
 
@@ -368,6 +370,8 @@ class BlockPool:
         self._head = block_id
         self._queued[block_id] = 1
         self._free_count += 1
+        if self._digest[block_id] is not None:
+            self._cached_count += 1
 
     def _push_tail(self, block_id: int) -> None:
         self._next[block_id] = _NONE
@@ -379,6 +383,8 @@ class BlockPool:
         self._tail = block_id
         self._queued[block_id] = 1
         self._free_count += 1
+        if self._digest[block_id] is not None:
+            self._cached_count += 1
 
     def _unlink(self, block_id: int) -> None:
         before, after = self._prev[block_id], self._next[block_id]
@@ -393,6 +399,8 @@ class BlockPool:
         self._prev[block_id] = self._next[block_id] = _NONE
         self._queued[block_id] = 0
         self._free_count -= 1
+        if self._digest[block_id] is not None:
+            self._cached_count -= 1
 
     # -- checking --------------------------------------------------------------------------
 
@@ -430,6 +438,9 @@ class BlockPool:
                 problems.append(f"queue ends at {previous} but the tail is {self._tail}")
         if len(order) != self._free_count:
             problems.append(f"queue holds {len(order)} blocks but free_count is {self._free_count}")
+        cached_seen = sum(1 for queued_id in order if self._digest[queued_id] is not None)
+        if cached_seen != self._cached_count:
+            problems.append(f"cached_count is {self._cached_count}, expected {cached_seen}")
         pinned_seen = 0
         for candidate in range(PADDING_BLOCK_ID + 1, self._num_blocks):
             refs = self._ref[candidate]

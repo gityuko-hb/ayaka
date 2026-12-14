@@ -9,8 +9,10 @@ import sys
 import pytest
 
 from ayaka.core.errors import CapacityError, EngineError
+from ayaka.kvcache._integrity import verify_cache_integrity
 from ayaka.kvcache.blocks import Block, BlockPool
 from ayaka.kvcache.storage.spec import PADDING_BLOCK_ID
+from ayaka.kvcache.table import BlockTable
 
 pytestmark = pytest.mark.unit
 
@@ -239,6 +241,10 @@ def _corrupt_count(pool: BlockPool) -> None:
     pool._free_count += 1
 
 
+def _corrupt_cached_count(pool: BlockPool) -> None:
+    pool._cached_count += 1
+
+
 def _corrupt_leak(pool: BlockPool) -> None:
     pool._unlink(2)
 
@@ -272,6 +278,7 @@ def _corrupt_padding(pool: BlockPool) -> None:
     [
         _corrupt_ref,
         _corrupt_count,
+        _corrupt_cached_count,
         _corrupt_leak,
         _corrupt_free_with_refs,
         _corrupt_digest_table,
@@ -338,6 +345,7 @@ class ReferencePool:
 def _agree(pool: BlockPool, model: ReferencePool, num_blocks: int) -> None:
     assert pool.free_queue() == model.queue
     assert pool.free_count == len(model.queue)
+    assert pool.cached_count == sum(1 for block in model.queue if block in model.digest)
     assert pool.evictions == model.evictions
     for block in range(1, num_blocks):
         assert pool.ref_count(block) == model.ref[block]
@@ -409,6 +417,85 @@ def test_a_thousand_requests_leave_the_pool_whole() -> None:
 
     assert pool.free_count == 3999
     pool.check_integrity()
+
+
+@pytest.mark.unit
+def test_cached_count_is_o1_and_tracks_lifecycle_and_resize(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = BlockPool(6)
+    b1 = pool.allocate()
+    b2 = pool.allocate()
+    pool.register(b1, _digest(1))
+    pool.register(b2, _digest(2))
+    assert pool.cached_count == 0
+
+    pool.free(b1)
+    assert pool.cached_count == 1
+    pool.free(b2)
+    assert pool.cached_count == 2
+
+    # Pinning a free cached block removes it from the free queue; unpinning returns it.
+    pool.pin(b1)
+    assert pool.cached_count == 1
+    pool.unpin(b1)
+    assert pool.cached_count == 2
+
+    # Touching a free cached block takes it out of the free queue; freeing returns it.
+    pool.touch(b1)
+    assert pool.cached_count == 1
+    pool.free(b1)
+    assert pool.cached_count == 2
+
+    # Resize preserving b2 and dropping b1 keeps cached_count exact.
+    pool.apply_resize(4, {b2: 1})
+    assert pool.cached_count == 1
+    pool.check_integrity()
+
+    # cached_count must read the O(1) counter without walking the free queue.
+    def _forbid_walk() -> list[int]:
+        raise AssertionError("cached_count must not walk the free queue")
+
+    monkeypatch.setattr(pool, "free_queue", _forbid_walk)
+    monkeypatch.setattr(pool, "_walk", _forbid_walk)
+    assert pool.cached_count == 1
+
+
+@pytest.mark.unit
+def test_verify_cache_integrity_cross_checks_cached_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = BlockPool(4)
+    block = pool.allocate()
+    pool.register(block, _digest(1))
+    pool.free(block)
+    table = BlockTable(num_groups=1, max_requests=2, max_blocks_per_request=4)
+
+    verify_cache_integrity(
+        num_groups=1,
+        block_size=4,
+        pools=[pool],
+        table=table,
+        committed={},
+        chains={},
+        state_slots=None,
+        state_checkpoints=None,
+    )
+
+    # Even if pool.check_integrity is skipped, verify_cache_integrity catches a drifted count.
+    monkeypatch.setattr(pool, "check_integrity", lambda: None)
+    pool._cached_count += 1
+    with pytest.raises(EngineError, match=r"group 0: cached_count is 2, expected 1"):
+        verify_cache_integrity(
+            num_groups=1,
+            block_size=4,
+            pools=[pool],
+            table=table,
+            committed={},
+            chains={},
+            state_slots=None,
+            state_checkpoints=None,
+        )
 
 
 def test_importing_the_block_pool_does_not_import_torch() -> None:
