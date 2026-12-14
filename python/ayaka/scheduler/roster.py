@@ -45,6 +45,7 @@ class InFlight:
     #: holds the pending tokens it replaced.
     advanced: bool = False
     prior: tuple[TokenId | None, ...] = ()
+    prefill_count: int = 0
     request_id_set: frozenset[RequestId] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
