@@ -20,7 +20,7 @@ if TYPE_CHECKING:
         WhtInt4HostCodec,
         resolve_host_codec,
     )
-    from ayaka.kvcache.host_store import HostKVStats, HostKVStore
+    from ayaka.kvcache.host_store import HostKVStats, HostKVStore, LayerPromoteHandle
     from ayaka.kvcache.inflight import InFlightPrefixTracker
     from ayaka.kvcache.manager import KVCacheManager, KVCacheStats
     from ayaka.kvcache.prefix.base import PrefixCache, PrefixMatch
@@ -65,6 +65,7 @@ __all__ = [
     "LatentKVGroup",
     "LatentKVPool",
     "LatentKVSpec",
+    "LayerPromoteHandle",
     "PrefixCache",
     "PrefixMatch",
     "PressureLevel",
@@ -92,7 +93,7 @@ _EXPORTS = {
         "WhtInt4HostCodec",
         "resolve_host_codec",
     ),
-    "host_store": ("HostKVStats", "HostKVStore"),
+    "host_store": ("HostKVStats", "HostKVStore", "LayerPromoteHandle"),
     "inflight": ("InFlightPrefixTracker",),
     "manager": ("KVCacheManager", "KVCacheStats"),
     "prefix.base": ("PrefixCache", "PrefixMatch"),
