@@ -11,88 +11,63 @@ from typing import TYPE_CHECKING
 from ayaka.utils.lazy_exports import build_lazy_exports
 
 if TYPE_CHECKING:
-    from ayaka.kvcache.arena import (
-        ArenaStats,
-        BandKind,
-        MoveOp,
-        UnifiedArena,
-    )
+    from ayaka.kvcache.arena import ArenaStats, BandKind, MoveOp, UnifiedArena
     from ayaka.kvcache.backend import (
         BlockLedgerBackend,
-        create_kv_backend,
-        create_prefix_backend,
-        native_kvcache_available,
         NativeBlockLedgerBackend,
         NativePrefixBackend,
         PrefixBackend,
         PythonBlockLedgerBackend,
         PythonPrefixBackend,
+        create_kv_backend,
+        create_prefix_backend,
+        native_kvcache_available,
     )
-    from ayaka.kvcache.blocks import (
-        Block,
-        BlockPool,
-    )
+    from ayaka.kvcache.blocks import Block, BlockPool
     from ayaka.kvcache.codecs import (
+        WHT_INT4_SUPPORTED_HEAD_DIMS,
         Fp8HostCodec,
         HostCodec,
         RawHostCodec,
-        resolve_host_codec,
-        WHT_INT4_SUPPORTED_HEAD_DIMS,
         WhtInt4HostCodec,
+        resolve_host_codec,
     )
     from ayaka.kvcache.disk_store import (
-        direct_io_backend_name,
         DISK_KV_ALIGN_BYTES,
         DiskEntryKind,
         DiskKVStats,
         DiskKVStore,
+        direct_io_backend_name,
         probe_large_pages,
     )
-    from ayaka.kvcache.host_store import (
-        HostKVStats,
-        HostKVStore,
-        LayerPromoteHandle,
-    )
-    from ayaka.kvcache.inflight import (
-        InFlightPrefixTracker,
-    )
-    from ayaka.kvcache.manager import (
-        KVCacheManager,
-        KVCacheStats,
-    )
-    from ayaka.kvcache.prefix.base import (
-        PrefixCache,
-        PrefixMatch,
-    )
-    from ayaka.kvcache.prefix.hash_cache import (
-        HashPrefixCache,
-    )
-    from ayaka.kvcache.pressure import (
-        evaluate_pressure,
-        PressureLevel,
-        PressureThresholds,
-    )
-    from ayaka.kvcache.resize import (
-        plan_pool_resize,
-        ResizePlan,
-    )
+    from ayaka.kvcache.host_store import HostKVStats, HostKVStore, LayerPromoteHandle
+    from ayaka.kvcache.inflight import InFlightPrefixTracker
+    from ayaka.kvcache.manager import KVCacheManager, KVCacheStats
+    from ayaka.kvcache.prefix.base import PrefixCache, PrefixMatch
+    from ayaka.kvcache.prefix.hash_cache import HashPrefixCache
+    from ayaka.kvcache.pressure import PressureLevel, PressureThresholds, evaluate_pressure
+    from ayaka.kvcache.resize import ResizePlan, plan_pool_resize
     from ayaka.kvcache.sealkv import (
-        RdmaSlabDescriptor,
         SEALKV_BLOCK_SIZE,
-        sealkv_block_stride_bytes,
-        sealkv_codec_bits,
         SEALKV_CODECS,
         SEALKV_DEFAULT_SEED,
         SEALKV_K2V2_CODEC,
         SEALKV_K4V2_CODEC,
         SEALKV_K4V4_CODEC,
-        sealkv_rdma_aligned_stride,
         SEALKV_RDMA_PAGE_ALIGN,
-        sealkv_record_bytes,
         SEALKV_SUPPORTED_HEAD_DIMS,
+        RdmaSlabDescriptor,
         SealKVBuffers,
         SealKVPool,
         SealKVSpec,
+        sealkv_block_stride_bytes,
+        sealkv_codec_bits,
+        sealkv_decode_reference,
+        sealkv_ragged_reference,
+        sealkv_rdma_aligned_stride,
+        sealkv_record_bytes,
+        sealkv_seal_reference,
+        sealkv_unseal_reference,
     )
     from ayaka.kvcache.sealkv_manager import (
         SealKVAdmitResult,
@@ -101,12 +76,12 @@ if TYPE_CHECKING:
         SealKVStepAdapter,
     )
     from ayaka.kvcache.sparse_window import (
-        apply_successor_cofetch,
-        build_sphere_index,
         SparseWindowController,
         SparseWindowSelection,
-        sphere_score_blocks,
         SphereBlockSummary,
+        apply_successor_cofetch,
+        build_sphere_index,
+        sphere_score_blocks,
     )
     from ayaka.kvcache.state_slots import (
         PADDING_STATE_SLOT,
@@ -114,43 +89,48 @@ if TYPE_CHECKING:
         StateSlotPool,
     )
     from ayaka.kvcache.state_verify import (
-        factor_bytes_per_token,
         LayerFactorBuffers,
         LinearVerifyScratch,
         LinearVerifyStepAdapter,
         PendingGDNCommit,
+        factor_bytes_per_token,
         snapshot_bytes_per_token,
     )
-    from ayaka.kvcache.storage.pool import (
-        KVPool,
-        LatentKVPool,
-        RecurrentStatePool,
-    )
+    from ayaka.kvcache.storage.pool import KVPool, LatentKVPool, RecurrentStatePool
     from ayaka.kvcache.storage.spec import (
+        PADDING_BLOCK_ID,
         KVGroup,
         KVSpec,
         LatentKVGroup,
         LatentKVSpec,
         LoopShareBinding,
-        PADDING_BLOCK_ID,
         RecurrentStateGroup,
         RecurrentStateSpec,
         SparseIndexCodec,
         SparseIndexGroup,
         SparseIndexSpec,
     )
-    from ayaka.kvcache.table import (
-        BlockTable,
-    )
+    from ayaka.kvcache.table import BlockTable
 
 __all__ = [
+    "DISK_KV_ALIGN_BYTES",
+    "PADDING_BLOCK_ID",
+    "PADDING_STATE_SLOT",
+    "SEALKV_BLOCK_SIZE",
+    "SEALKV_CODECS",
+    "SEALKV_DEFAULT_SEED",
+    "SEALKV_K2V2_CODEC",
+    "SEALKV_K4V2_CODEC",
+    "SEALKV_K4V4_CODEC",
+    "SEALKV_RDMA_PAGE_ALIGN",
+    "SEALKV_SUPPORTED_HEAD_DIMS",
+    "WHT_INT4_SUPPORTED_HEAD_DIMS",
     "ArenaStats",
     "BandKind",
     "Block",
     "BlockLedgerBackend",
     "BlockPool",
     "BlockTable",
-    "DISK_KV_ALIGN_BYTES",
     "DiskEntryKind",
     "DiskKVStats",
     "DiskKVStore",
@@ -176,8 +156,6 @@ __all__ = [
     "MoveOp",
     "NativeBlockLedgerBackend",
     "NativePrefixBackend",
-    "PADDING_BLOCK_ID",
-    "PADDING_STATE_SLOT",
     "PendingGDNCommit",
     "PrefixBackend",
     "PrefixCache",
@@ -192,14 +170,6 @@ __all__ = [
     "RecurrentStatePool",
     "RecurrentStateSpec",
     "ResizePlan",
-    "SEALKV_BLOCK_SIZE",
-    "SEALKV_CODECS",
-    "SEALKV_DEFAULT_SEED",
-    "SEALKV_K2V2_CODEC",
-    "SEALKV_K4V2_CODEC",
-    "SEALKV_K4V4_CODEC",
-    "SEALKV_RDMA_PAGE_ALIGN",
-    "SEALKV_SUPPORTED_HEAD_DIMS",
     "SealKVAdmitResult",
     "SealKVBuffers",
     "SealKVManagerStats",
@@ -216,7 +186,6 @@ __all__ = [
     "StateCheckpointStore",
     "StateSlotPool",
     "UnifiedArena",
-    "WHT_INT4_SUPPORTED_HEAD_DIMS",
     "WhtInt4HostCodec",
     "apply_successor_cofetch",
     "build_sphere_index",
@@ -231,8 +200,12 @@ __all__ = [
     "resolve_host_codec",
     "sealkv_block_stride_bytes",
     "sealkv_codec_bits",
+    "sealkv_decode_reference",
+    "sealkv_ragged_reference",
     "sealkv_rdma_aligned_stride",
     "sealkv_record_bytes",
+    "sealkv_seal_reference",
+    "sealkv_unseal_reference",
     "snapshot_bytes_per_token",
     "sphere_score_blocks",
 ]
@@ -289,8 +262,12 @@ _EXPORTS = {
         "SealKVSpec",
         "sealkv_block_stride_bytes",
         "sealkv_codec_bits",
+        "sealkv_decode_reference",
+        "sealkv_ragged_reference",
         "sealkv_rdma_aligned_stride",
         "sealkv_record_bytes",
+        "sealkv_seal_reference",
+        "sealkv_unseal_reference",
     ),
     "sealkv_manager": (
         "SealKVAdmitResult",

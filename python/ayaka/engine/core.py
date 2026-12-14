@@ -370,7 +370,13 @@ class EngineCore:
                 has_constraint=request.constraint_id is not None,
                 prediction=request.prediction_token_ids,
             )
+            self.runner.admit_sealkv(
+                request.request_id,
+                request.prompt_token_ids,
+                salt=request.cache_salt,
+            )
         except BaseException:
+            self.runner.release_sealkv(request.request_id)
             self.runner.release_speculative(request.request_id)
             self._scheduler.abort(request.request_id, FinishReason.CANCELLED)
             self._discard_output(request.request_id)
@@ -428,8 +434,14 @@ class EngineCore:
                     has_constraint=child.constraint_id is not None,
                     prediction=child.prediction_token_ids,
                 )
+                self.runner.admit_sealkv(
+                    child.request_id,
+                    child.prompt_token_ids,
+                    salt=child.cache_salt,
+                )
         except BaseException:
             for child_id in added:
+                self.runner.release_sealkv(child_id)
                 self.runner.release_speculative(child_id)
                 self._scheduler.abort(child_id, FinishReason.CANCELLED)
             self._discard_output(children[0].request_id)
@@ -781,17 +793,20 @@ class EngineCore:
         penalties = runner.penalties
         constraints = runner.constraints
         has_spec = runner.proposer is not None
+        has_sealkv = runner.sealkv_manager is not None
         while events := self._scheduler.take_events():
-            if len(penalties) or len(constraints) or has_spec:
+            if len(penalties) or len(constraints) or has_spec or has_sealkv:
                 for event in events:
                     if event.finished:
                         penalties.drop(event.request_id)
                         constraints.drop(event.request_id)
                         runner.release_speculative(event.request_id)
+                        runner.release_sealkv(event.request_id)
                     elif event.token_ids:
                         penalties.commit(event.request_id, event.token_ids)
                         constraints.accept(event.request_id, event.token_ids)
                         runner.commit_speculative(event.request_id, event.token_ids)
+                        runner.commit_sealkv(event.request_id, event.token_ids)
             if self._output_thread is not None:
                 self._output_thread.submit(events)
             else:

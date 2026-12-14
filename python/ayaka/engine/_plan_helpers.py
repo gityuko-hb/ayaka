@@ -48,8 +48,21 @@ _HOST_MAX_RUNNING: Final = 8
 
 def resolve_kv_codec(config: EngineConfig) -> tuple[str, float]:
     """Validate and resolve the KV cache storage codec and static FP8 scale."""
-    if config.cache.kv_dtype == "auto":
+    mode = config.cache.kv_dtype
+    if mode == "auto":
         return RAW_CODEC, 1.0
+    if mode in ("sealkv_k4v4", "sealkv_k4v2", "sealkv_k2v2"):
+        if config.device.device_type != "cuda" or config.device.dtype not in (
+            DType.BF16,
+            DType.FP16,
+        ):
+            raise ConfigError(
+                "cache.kv_dtype",
+                "SEALKV_UNSUPPORTED",
+                f"--kv-dtype {mode} requires CUDA in fp16 or bf16 (got {config.device.device} / "
+                f"{config.device.dtype.label})",
+            )
+        return mode, 1.0
     if config.device.device_type != "cuda" or config.device.dtype not in (DType.BF16, DType.FP16):
         raise ConfigError(
             "cache.kv_dtype",

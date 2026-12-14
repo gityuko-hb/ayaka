@@ -12,10 +12,10 @@ from ayaka.utils.lazy_exports import build_lazy_exports
 
 if TYPE_CHECKING:
     from ayaka.scheduler.backend import (
-        native_scheduler_available,
         NativeSchedulerAdapter,
-        resolve_scheduler_backend,
         SchedulerBackendInfo,
+        native_scheduler_available,
+        resolve_scheduler_backend,
     )
     from ayaka.scheduler.composer import (
         ComposedStep,
@@ -30,31 +30,18 @@ if TYPE_CHECKING:
         SwapHandle,
         SwapToHostPolicy,
     )
-    from ayaka.scheduler.queue import (
-        by_slo_slack,
-        RequestQueue,
-        SchedulingPolicy,
-    )
-    from ayaka.scheduler.request import (
-        Request,
-        RequestEvent,
-        RequestStatus,
-    )
+    from ayaka.scheduler.queue import RequestQueue, SchedulingPolicy, by_slo_slack
+    from ayaka.scheduler.request import Request, RequestEvent, RequestStatus
     from ayaka.scheduler.roofline import (
-        crossover_batch_size,
         ExecutionPath,
         HardwareProfile,
         OnlineRooflineSwitcher,
         RooflineDecision,
         SpilledSegment,
+        crossover_batch_size,
     )
-    from ayaka.scheduler.scheduler import (
-        Scheduler,
-    )
-    from ayaka.scheduler.step import (
-        StepInput,
-        StepOutput,
-    )
+    from ayaka.scheduler.scheduler import Scheduler
+    from ayaka.scheduler.step import StepInput, StepOutput
 
 __all__ = [
     "ComposedStep",

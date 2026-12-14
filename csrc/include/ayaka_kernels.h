@@ -245,100 +245,6 @@ AYAKA_API int32_t ayaka_symm_allreduce_1shot(
     void* stream
 );
 
-/* Universal-SM 3-bit LUT-3 (W3A16) weight-only linear GEMM/GEMV.
- * x:          [M, K] in compute dtype (BF16/FP16/FP32)
- * qweight:    [N, (K / 32) * 3] int32 (32 3-bit indices packed per 3 uint32 words)
- * scales:     [N, K / group_size] in compute dtype
- * lut:        [8] float32 codebook (e.g. Lloyd-Max 3-bit or uniform symmetric)
- * bias:       optional [N] in compute dtype (or NULL)
- * out:        [M, N] in compute dtype
- */
-AYAKA_API int32_t ayaka_lut3_linear(
-    const void* x,
-    const int32_t* qweight,
-    const void* scales,
-    const float* lut,
-    const void* bias,
-    void* out,
-    int32_t M,
-    int32_t N,
-    int32_t K,
-    int32_t group_size,
-    int32_t dtype,
-    void* stream
-);
-
-/* Varlen Gated DeltaNet speculative verify using fp32 factor-buffer (u, k, G, g).
- * Never mutates ssm_state during verification; supports chains and trees via parent_idx.
- */
-AYAKA_API int32_t ayaka_gdn_verify_factor(
-    const void* q,
-    const void* k,
-    const void* v,
-    const float* g,
-    const float* beta,
-    const float* ssm_state,
-    const int32_t* state_slots,
-    const int32_t* cu_seqlens,
-    const int32_t* parent_idx,
-    float* stash_u,
-    float* stash_k,
-    float* stash_g_cum,
-    float* stash_g,
-    void* out,
-    int32_t batch,
-    int32_t num_k_heads,
-    int32_t num_v_heads,
-    int32_t k_dim,
-    int32_t v_dim,
-    float scale,
-    int32_t use_qk_l2norm,
-    int32_t dtype,
-    void* stream
-);
-
-/* Commit accepted prefix/tree path [0..accepted_counts[r]-1] from factor buffer into ssm_state.
- * mode == 0: sequential replay (bitwise oracle); mode == 1: single-pass closed-form.
- */
-AYAKA_API int32_t ayaka_gdn_commit_factors(
-    float* ssm_state,
-    const int32_t* state_slots,
-    const int32_t* accepted_counts,
-    const int32_t* accepted_rows,
-    const float* stash_u,
-    const float* stash_k,
-    const float* stash_g_cum,
-    const float* stash_g,
-    int32_t batch,
-    int32_t num_v_heads,
-    int32_t k_dim,
-    int32_t v_dim,
-    int32_t max_draft,
-    int32_t mode,
-    void* stream
-);
-
-/* L3 NVMe Direct I/O (Windows 11 IoRing / Win10 Overlapped / Linux io_uring & O_DIRECT)
- * and consumer OS Large-Page capability probe.
- */
-AYAKA_API const char* ayaka_direct_io_backend_name(void);
-
-AYAKA_API int32_t ayaka_direct_read_aligned(
-    const char* path,
-    uint64_t offset,
-    void* dst,
-    uint64_t nbytes
-);
-
-AYAKA_API int32_t ayaka_direct_write_aligned(
-    const char* path,
-    uint64_t offset,
-    const void* src,
-    uint64_t nbytes
-);
-
-AYAKA_API int64_t ayaka_probe_large_pages(int32_t* has_privilege_out);
-
 /* Return 16-byte-aligned byte size of one SealKV sealed (block, kv_head) record
  * for block_size=16, head_dim in {64, 128, 192, 256}, bits in {2, 4}.
  * Returns <= 0 on invalid arguments.
@@ -487,6 +393,100 @@ AYAKA_API int32_t ayaka_sealkv_paged_ragged_attention(
     int32_t window_size,
     void* stream
 );
+
+/* Universal-SM 3-bit LUT-3 (W3A16) weight-only linear GEMM/GEMV.
+ * x:          [M, K] in compute dtype (BF16/FP16/FP32)
+ * qweight:    [N, (K / 32) * 3] int32 (32 3-bit indices packed per 3 uint32 words)
+ * scales:     [N, K / group_size] in compute dtype
+ * lut:        [8] float32 codebook (e.g. Lloyd-Max 3-bit or uniform symmetric)
+ * bias:       optional [N] in compute dtype (or NULL)
+ * out:        [M, N] in compute dtype
+ */
+AYAKA_API int32_t ayaka_lut3_linear(
+    const void* x,
+    const int32_t* qweight,
+    const void* scales,
+    const float* lut,
+    const void* bias,
+    void* out,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t group_size,
+    int32_t dtype,
+    void* stream
+);
+
+/* Varlen Gated DeltaNet speculative verify using fp32 factor-buffer (u, k, G, g).
+ * Never mutates ssm_state during verification; supports chains and trees via parent_idx.
+ */
+AYAKA_API int32_t ayaka_gdn_verify_factor(
+    const void* q,
+    const void* k,
+    const void* v,
+    const float* g,
+    const float* beta,
+    const float* ssm_state,
+    const int32_t* state_slots,
+    const int32_t* cu_seqlens,
+    const int32_t* parent_idx,
+    float* stash_u,
+    float* stash_k,
+    float* stash_g_cum,
+    float* stash_g,
+    void* out,
+    int32_t batch,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t k_dim,
+    int32_t v_dim,
+    float scale,
+    int32_t use_qk_l2norm,
+    int32_t dtype,
+    void* stream
+);
+
+/* Commit accepted prefix/tree path [0..accepted_counts[r]-1] from factor buffer into ssm_state.
+ * mode == 0: sequential replay (bitwise oracle); mode == 1: single-pass closed-form.
+ */
+AYAKA_API int32_t ayaka_gdn_commit_factors(
+    float* ssm_state,
+    const int32_t* state_slots,
+    const int32_t* accepted_counts,
+    const int32_t* accepted_rows,
+    const float* stash_u,
+    const float* stash_k,
+    const float* stash_g_cum,
+    const float* stash_g,
+    int32_t batch,
+    int32_t num_v_heads,
+    int32_t k_dim,
+    int32_t v_dim,
+    int32_t max_draft,
+    int32_t mode,
+    void* stream
+);
+
+/* L3 NVMe Direct I/O (Windows 11 IoRing / Win10 Overlapped / Linux io_uring & O_DIRECT)
+ * and consumer OS Large-Page capability probe.
+ */
+AYAKA_API const char* ayaka_direct_io_backend_name(void);
+
+AYAKA_API int32_t ayaka_direct_read_aligned(
+    const char* path,
+    uint64_t offset,
+    void* dst,
+    uint64_t nbytes
+);
+
+AYAKA_API int32_t ayaka_direct_write_aligned(
+    const char* path,
+    uint64_t offset,
+    const void* src,
+    uint64_t nbytes
+);
+
+AYAKA_API int64_t ayaka_probe_large_pages(int32_t* has_privilege_out);
 
 #ifdef __cplusplus
 }

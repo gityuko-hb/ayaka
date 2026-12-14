@@ -556,7 +556,7 @@ def _kv_storage(config: EngineConfig, plan: EnginePlan, *, mtp_active: bool) -> 
         UnsupportedFeatureError: If the host tier is asked for a latent (MLA) KV cache.
     """
     from ayaka.core.errors import UnsupportedFeatureError
-    from ayaka.engine.memory_setup import configure_host_kv
+    from ayaka.engine.memory_setup import configure_disk_kv, configure_host_kv
     from ayaka.kvcache.storage.pool import KVPool, LatentKVPool, RecurrentStatePool
 
     device = config.device
@@ -607,6 +607,7 @@ def _kv_storage(config: EngineConfig, plan: EnginePlan, *, mtp_active: bool) -> 
             "host KV tiering is not supported for MLA latent KV caches yet",
             context={"features": ("host_kv",)},
         )
+    configure_disk_kv(config)
     return _KVStorage(kv, pools, state_pool, state_checkpoints)
 
 
@@ -646,6 +647,7 @@ def build_engine(
         CapacityError: If the weights and a context of KV do not fit the memory the config allows;
             raised by the plan, before a weight is read.
     """
+    from ayaka.engine.memory_setup import configure_weight_offload
     from ayaka.engine.speculation import build_speculation
     from ayaka.execution.runner import ModelRunner
     from ayaka.model_loader.loader import load_model
@@ -653,6 +655,7 @@ def build_engine(
     device = config.device
     engine_plan, ops, baseline_reserved = _plan(config)
     model = load_model(config.source, device, ops=ops)
+    configure_weight_offload(model, config, ops=ops, device=device.device)
     model_config = engine_plan.model_config
     group = engine_plan.group
     groups = engine_plan.groups
@@ -696,6 +699,9 @@ def build_engine(
         mtp_active=mtp_active,
         source=config.source,
         has_recurrent_state=state_group is not None,
+        recurrent_verify_supported=bool(
+            state_group is not None and state_group.spec.supports_verify
+        ),
     )
     proposer, controller, lookahead = (
         speculation.proposer,
@@ -709,19 +715,67 @@ def build_engine(
         max_chunk_tokens=plan.max_chunk_tokens,
         eos_token_ids=service.eos_token_ids,
     )
+    max_rows = ModelRunner.required_rows(
+        token_budget=scheduler.token_budget,
+        max_running=scheduler.max_running,
+        lookahead=lookahead,
+    )
+    sealkv_manager = None
+    sealkv_layer_ids: tuple[int, ...] = ()
+    if isinstance(group, KVGroup) and group.spec.is_sealkv:
+        from ayaka.kvcache.sealkv import SealKVPool, SealKVSpec
+        from ayaka.kvcache.sealkv_manager import SealKVSessionManager
+
+        sealkv_spec = SealKVSpec(
+            num_layers=group.spec.num_layers,
+            num_kv_heads=group.spec.num_kv_heads,
+            head_dim=group.spec.head_dim,
+            dtype=group.spec.dtype,
+            layout=group.spec.layout,
+            codec=group.spec.codec,
+        )
+        raw_cap = max(
+            2,
+            min(
+                blocks,
+                (sealkv_spec.sink_blocks + sealkv_spec.window_blocks + 2) * max(1, running),
+            ),
+        )
+        sealkv_pool = SealKVPool(
+            sealkv_spec,
+            num_raw_blocks=raw_cap,
+            num_sealed_blocks=max(2, blocks),
+            device=device.device,
+        )
+        sealkv_manager = SealKVSessionManager(
+            sealkv_pool,
+            model_id=f"{config.source.fingerprint}/{model_config.fingerprint}",
+            enable_prefix_cache=config.cache.prefix_cache,
+        )
+        sealkv_layer_ids = group.layer_ids
+    verify_scratch = None
+    if state_group is not None and state_group.spec.supports_verify and proposer is not None:
+        from ayaka.kvcache.state_verify import LinearVerifyScratch
+
+        verify_scratch = LinearVerifyScratch(
+            state_group.spec,
+            max_verify_rows=max_rows,
+            device=device.device,
+            layer_ids=state_group.layer_ids,
+        )
     runner = ModelRunner(
         model,
         pools,
         kv.table,
-        max_rows=ModelRunner.required_rows(
-            token_budget=scheduler.token_budget,
-            max_running=scheduler.max_running,
-            lookahead=lookahead,
-        ),
+        max_rows=max_rows,
         device=device.device,
         eos_token_ids=service.eos_token_ids,
         state_pool=state_pool,
         state_checkpoints=state_checkpoints,
+        sealkv_manager=sealkv_manager,
+        sealkv_layer_ids=sealkv_layer_ids,
+        verify_scratch=verify_scratch,
+        release_vision_after_prefill=(device.vision_load == "lazy"),
         speculative=spec_cfg,
         proposer=proposer,
         controller=controller,

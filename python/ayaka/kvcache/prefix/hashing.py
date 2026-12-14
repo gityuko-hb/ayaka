@@ -120,6 +120,30 @@ def root_digest(root: ChainRoot, salt: str | None) -> bytes:
     return hasher.digest()
 
 
+def sealkv_block_aux(
+    num_blocks: int,
+    sink_blocks: int,
+    *,
+    sealed_codec: str,
+) -> dict[int, bytes]:
+    """Build per-block auxiliary tags distinguishing Sink (raw) vs. Sealed (BMS) blocks.
+
+    Because SealKV computes each completed 16-token block's BMS mean via a deterministic
+    pairwise FP32 reduction, every sealed middle block is a pure function of its prefix
+    block tokens. Tagging ``blk_idx < sink_blocks`` as ``tier:sink:raw`` and
+    ``blk_idx >= sink_blocks`` as ``tier:sealed:<sealed_codec>`` prevents any digest
+    collision between raw Sink blocks and compressed Sealed blocks while allowing 100%
+    cross-request reuse of both tiers in :class:`~ayaka.kvcache.prefix.HashPrefixCache`.
+    """
+    require_int(num_blocks, "num_blocks", minimum=0)
+    require_int(sink_blocks, "sink_blocks", minimum=0)
+    if not sealed_codec:
+        raise ValueError("sealed_codec must be a non-empty string")
+    sink_tag = _field(b"tier:sink:raw")
+    sealed_tag = _field(f"tier:sealed:{sealed_codec}".encode())
+    return {idx: (sink_tag if idx < sink_blocks else sealed_tag) for idx in range(num_blocks)}
+
+
 def image_span_block_aux(
     image_spans: Sequence[ImageSpan],
     image_digests: Sequence[str],
@@ -150,30 +174,6 @@ def image_span_block_aux(
             entry = f"mm:{img_sha256}:{offset_in_media}".encode()
             parts.setdefault(blk_idx, []).append(_field(entry))
     return {blk_idx: b"".join(entries) for blk_idx, entries in parts.items()}
-
-
-def sealkv_block_aux(
-    num_blocks: int,
-    sink_blocks: int,
-    *,
-    sealed_codec: str,
-) -> dict[int, bytes]:
-    """Build per-block auxiliary tags distinguishing Sink (raw) vs. Sealed (BMS) blocks.
-
-    Because SealKV computes each completed 16-token block's BMS mean via a deterministic
-    pairwise FP32 reduction, every sealed middle block is a pure function of its prefix
-    block tokens. Tagging ``blk_idx < sink_blocks`` as ``tier:sink:raw`` and
-    ``blk_idx >= sink_blocks`` as ``tier:sealed:<sealed_codec>`` prevents any digest
-    collision between raw Sink blocks and compressed Sealed blocks while allowing 100%
-    cross-request reuse of both tiers in :class:`~ayaka.kvcache.prefix.HashPrefixCache`.
-    """
-    require_int(num_blocks, "num_blocks", minimum=0)
-    require_int(sink_blocks, "sink_blocks", minimum=0)
-    if not sealed_codec:
-        raise ValueError("sealed_codec must be a non-empty string")
-    sink_tag = _field(b"tier:sink:raw")
-    sealed_tag = _field(f"tier:sealed:{sealed_codec}".encode())
-    return {idx: (sink_tag if idx < sink_blocks else sealed_tag) for idx in range(num_blocks)}
 
 
 def chain_digests(

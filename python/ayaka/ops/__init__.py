@@ -11,74 +11,48 @@ from typing import TYPE_CHECKING
 from ayaka.utils.lazy_exports import build_lazy_exports
 
 if TYPE_CHECKING:
-    from ayaka.ops.activation import (
-        ActivationOps,
-    )
-    from ayaka.ops.attention import (
-        AttentionMetadata,
-        AttentionOps,
-    )
+    from ayaka.ops.activation import ActivationOps
+    from ayaka.ops.attention import AttentionMetadata, AttentionOps
     from ayaka.ops.backend import (
-        available_backends,
+        GRAPH_FAMILIES,
         BackendCaps,
         BackendFamilies,
         FamilyName,
-        GRAPH_FAMILIES,
-        load_backend,
         OpsBackend,
+        available_backends,
+        load_backend,
         register_backend,
     )
-    from ayaka.ops.collectives import (
-        CollectiveOps,
-        SingleDeviceCollectives,
-    )
-    from ayaka.ops.embedding import (
-        EmbeddingOps,
-    )
+    from ayaka.ops.collectives import CollectiveOps, SingleDeviceCollectives
+    from ayaka.ops.embedding import EmbeddingOps
     from ayaka.ops.kvcache import (
         FP8_E4M3_CODEC,
+        RAW_CODEC,
+        SUPPORTED_KV_CODECS,
         KVBuffers,
         KVCacheOps,
         LatentKVBuffers,
-        RAW_CODEC,
         SealKVStepView,
         SparseIndexBuffers,
-        SUPPORTED_KV_CODECS,
     )
-    from ayaka.ops.linear import (
-        FP8_GEMM_MIN_SM,
-        Fp8KernelRoute,
-        LinearOps,
-        select_fp8_route,
-        select_w4a16_route,
-        W4A16_MIN_SM,
-        W4A16KernelRoute,
-        W4Packing,
-    )
+    from ayaka.ops.linear import LinearOps
     from ayaka.ops.linear_attention import (
         LinearAttentionMetadata,
         LinearAttentionOps,
         LinearVerifyStepView,
         RecurrentStateBuffers,
     )
-    from ayaka.ops.mla import (
-        MLAOps,
-    )
-    from ayaka.ops.moe import (
-        MoeOps,
-    )
-    from ayaka.ops.norm import (
-        NormOps,
-    )
-    from ayaka.ops.rope import (
-        RopeOps,
-    )
-    from ayaka.ops.sampling import (
-        DrawStream,
-        SamplingOps,
-    )
+    from ayaka.ops.mla import MLAOps
+    from ayaka.ops.moe import MoeOps
+    from ayaka.ops.norm import NormOps
+    from ayaka.ops.rope import RopeOps
+    from ayaka.ops.sampling import DrawStream, SamplingOps
 
 __all__ = [
+    "FP8_E4M3_CODEC",
+    "GRAPH_FAMILIES",
+    "RAW_CODEC",
+    "SUPPORTED_KV_CODECS",
     "ActivationOps",
     "AttentionMetadata",
     "AttentionOps",
@@ -87,11 +61,7 @@ __all__ = [
     "CollectiveOps",
     "DrawStream",
     "EmbeddingOps",
-    "FP8_E4M3_CODEC",
-    "FP8_GEMM_MIN_SM",
     "FamilyName",
-    "Fp8KernelRoute",
-    "GRAPH_FAMILIES",
     "KVBuffers",
     "KVCacheOps",
     "LatentKVBuffers",
@@ -103,22 +73,15 @@ __all__ = [
     "MoeOps",
     "NormOps",
     "OpsBackend",
-    "RAW_CODEC",
     "RecurrentStateBuffers",
     "RopeOps",
-    "SUPPORTED_KV_CODECS",
     "SamplingOps",
     "SealKVStepView",
     "SingleDeviceCollectives",
     "SparseIndexBuffers",
-    "W4A16KernelRoute",
-    "W4A16_MIN_SM",
-    "W4Packing",
     "available_backends",
     "load_backend",
     "register_backend",
-    "select_fp8_route",
-    "select_w4a16_route",
 ]
 
 _EXPORTS = {
@@ -143,24 +106,15 @@ _EXPORTS = {
         "KVBuffers",
         "KVCacheOps",
         "LatentKVBuffers",
-        "SparseIndexBuffers",
         "SealKVStepView",
+        "SparseIndexBuffers",
     ),
-    "linear": (
-        "LinearOps",
-        "FP8_GEMM_MIN_SM",
-        "W4A16_MIN_SM",
-        "Fp8KernelRoute",
-        "W4A16KernelRoute",
-        "W4Packing",
-        "select_fp8_route",
-        "select_w4a16_route",
-    ),
+    "linear": ("LinearOps",),
     "linear_attention": (
         "LinearAttentionMetadata",
         "LinearAttentionOps",
-        "RecurrentStateBuffers",
         "LinearVerifyStepView",
+        "RecurrentStateBuffers",
     ),
     "mla": ("MLAOps",),
     "moe": ("MoeOps",),

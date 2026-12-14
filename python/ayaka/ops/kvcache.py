@@ -56,8 +56,8 @@ __all__ = [
     "KVBuffers",
     "KVCacheOps",
     "LatentKVBuffers",
-    "SparseIndexBuffers",
     "SealKVStepView",
+    "SparseIndexBuffers",
 ]
 
 #: Keys and values stored in the compute dtype, unchanged.

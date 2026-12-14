@@ -21,9 +21,9 @@ add_library(ayaka_cuda_kernels SHARED
     attention/sealkv_paged_decode.cu
     attention/sealkv_paged_ragged.cu
     attention/build_metadata.cu
-    distributed/custom_allreduce.cu
     gemm/lut3_gemm.cu
     linear_attn/gdn_verify_factor.cu
+    distributed/custom_allreduce.cu
     io/direct_io.cc
 )
 

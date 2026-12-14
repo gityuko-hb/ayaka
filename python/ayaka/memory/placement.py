@@ -31,7 +31,7 @@ __all__ = [
 class WeightRole(enum.StrEnum):
     """Semantic role and access frequency of a model parameter tensor."""
 
-    GDN_GATE = "gdn_gate"  # in_proj_a/b, A_log, dt_bias, conv1d — ultra-sensitive, keep BF16 VRAM
+    GDN_GATE = "gdn_gate"  # in_proj_a/b, A_log, dt_bias, conv1d — keep BF16 in VRAM
     GDN_PROJ = "gdn_proj"  # in_proj_qkv/z, out_proj — read every token
     ATTN = "attn"  # full-attention q/k/v/o — read every token
     FFN_GATE_UP = "ffn_gate_up"  # dense SwiGLU gate/up — tileable, largest footprint

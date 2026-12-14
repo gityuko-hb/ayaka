@@ -22,10 +22,10 @@ from ayaka.utils.validation import require_bool, require_int, require_number
 
 __all__ = ["CacheConfig", "KVDtypeMode"]
 
-type KVDtypeMode = Literal["auto", "fp8"]
-"""KV cache storage dtype policy: ``"auto"`` (compute dtype) or ``"fp8"`` (float8_e4m3fn)."""
+type KVDtypeMode = Literal["auto", "fp8", "sealkv_k4v4", "sealkv_k4v2", "sealkv_k2v2"]
+"""KV cache storage dtype policy: ``"auto"``, ``"fp8"``, or SealKV 4/2-bit codecs."""
 
-_KV_DTYPE_MODES: Final = ("auto", "fp8")
+_KV_DTYPE_MODES: Final = ("auto", "fp8", "sealkv_k4v4", "sealkv_k4v2", "sealkv_k2v2")
 
 
 @dataclass(frozen=True, slots=True)
