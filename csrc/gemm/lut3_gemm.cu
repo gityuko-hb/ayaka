@@ -735,4 +735,41 @@ AYAKA_API int32_t ayaka_lut3_linear(
     }
 }
 
+/* Breakthrough 1: Zero-HBM 4 KiB Super-Page LUT-3 linear path.
+ * Accepts pinned host/UVA 4 KiB-aligned packed LUT-3 qweight/scales slabs (e.g. cold MoE
+ * experts or dense tiles streamed via UnifiedIoLink) and computes directly via SMEM without
+ * allocating GPU HBM for the cold weight matrices.
+ */
+AYAKA_API int32_t ayaka_lut3_superpage_linear(
+    const void* x,
+    const int32_t* qweight_slab,
+    const void* scales_slab,
+    const float* lut,
+    const void* bias,
+    void* out,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t group_size,
+    int32_t dtype,
+    void* stream
+) {
+    const int32_t* dev_qw = qweight_slab;
+    const void* dev_sc = scales_slab;
+    cudaPointerAttributes attr{};
+    if (cudaPointerGetAttributes(&attr, qweight_slab) == cudaSuccess && attr.type == cudaMemoryTypeHost) {
+        void* p = nullptr;
+        if (cudaHostGetDevicePointer(&p, const_cast<int32_t*>(qweight_slab), 0u) == cudaSuccess && p) {
+            dev_qw = reinterpret_cast<const int32_t*>(p);
+        }
+    }
+    if (cudaPointerGetAttributes(&attr, scales_slab) == cudaSuccess && attr.type == cudaMemoryTypeHost) {
+        void* p = nullptr;
+        if (cudaHostGetDevicePointer(&p, const_cast<void*>(scales_slab), 0u) == cudaSuccess && p) {
+            dev_sc = p;
+        }
+    }
+    return ayaka_lut3_linear(x, dev_qw, dev_sc, lut, bias, out, M, N, K, group_size, dtype, stream);
+}
+
 }  // extern "C"

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch.nn import functional
 
+from ayaka.memory.pure_cache import PureCache, PureCacheKind, PureCacheStepResult
 from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
@@ -191,6 +192,7 @@ class PagedExpertPool:
         device: torch.device | str,
         ema_decay: float = 0.92,
         host_compute_max_rows: int = 0,
+        use_pure_cache: bool = True,
     ) -> None:
         self.capacity = require_int(slots, "slots", minimum=1)
         self.num_layers = require_int(num_layers, "num_layers", minimum=1)
@@ -230,6 +232,11 @@ class PagedExpertPool:
         # Dedicated async DMA stream + per-layer completion events on CUDA.
         self._dma_stream: Any = torch.cuda.Stream(device=dev) if dev.type == "cuda" else None
         self._layer_events: dict[int, Any] = {}
+        self._pure_cache: PureCache | None = (
+            PureCache(self.capacity, device=dev)
+            if (use_pure_cache and self.capacity >= 2)
+            else None
+        )
 
         self.hits = 0
         self.misses = 0
@@ -258,6 +265,44 @@ class PagedExpertPool:
             uploaded_bytes=self.uploaded_bytes,
         )
 
+    @property
+    def pure_cache(self) -> PureCache | None:
+        """Underlying GPU/CPU S3-FIFO :class:`PureCache` for in-graph expert eviction."""
+        return self._pure_cache
+
+    def route_with_pure_cache(
+        self,
+        layer_idx: int,
+        expert_ids: torch.Tensor,
+        *,
+        pin_on_hit: bool = False,
+        pin_on_admit: bool = False,
+    ) -> PureCacheStepResult:
+        """Run 100% GPU-resident S3-FIFO lookup/admit/evict for routed ``expert_ids``.
+
+        Returns 1-based physical slot indices (``0`` if all slots are pinned) matching
+        ``self.gate_up[slot]`` / ``self.down[slot]`` with zero host synchronization.
+        """
+        if self._pure_cache is None:
+            raise RuntimeError("PureCache is disabled or requires capacity >= 2")
+        self._validate_layer(layer_idx)
+        flat = expert_ids.reshape(-1).to(device=self._device, dtype=torch.int64)
+        # Pack (PureCacheKind.MOE_EXPERT << 62) | (layer_idx << 20) | expert_id in signed int64
+        # (bit 63 = 1 -> negative int64 with identical bit pattern to uint64).
+        kind_bits = -(1 << 63) if (int(PureCacheKind.MOE_EXPERT) & 2) else 0
+        kind_bits |= (int(PureCacheKind.MOE_EXPERT) & 1) << 62
+        keys = (flat & 0xFFFFF) | ((int(layer_idx) & 0xFFFFF) << 20) | kind_bits
+        res = self._pure_cache.step(keys, pin_on_hit=pin_on_hit, pin_on_admit=pin_on_admit)
+        # Map 0-based PureCache slots to 1-based PagedExpertPool slots (0 = sentinel)
+        slots_1based = torch.where(res.slots >= 0, res.slots + 1, torch.zeros_like(res.slots))
+        return PureCacheStepResult(
+            slots=slots_1based,
+            is_hit=res.is_hit,
+            evicted_keys=res.evicted_keys,
+            evicted_slots=res.evicted_slots + 1,
+            num_evicted=res.num_evicted,
+        )
+
     def clear(self) -> None:
         """Invalidate all slots (keeping fixed tensor addresses intact for CUDA Graphs)."""
         self._key_to_slot.clear()
@@ -270,6 +315,8 @@ class PagedExpertPool:
         self.slot_table.zero_()
         self.gate_up[0].zero_()
         self.down[0].zero_()
+        if self._pure_cache is not None:
+            self._pure_cache.reset()
         self.hits = self.misses = self.prefetches = self.evictions = self.host_compute_calls = 0
 
     def _validate_layer(self, layer_idx: int) -> None:
