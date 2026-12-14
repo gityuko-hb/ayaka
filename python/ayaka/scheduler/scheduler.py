@@ -144,7 +144,10 @@ class Scheduler:
         self._eos = frozenset(eos_token_ids)
         self._queue_timeout = queue_timeout
         self._clock = clock
-        self._queue = RequestQueue(resolve_policy(config.policy))
+        self._queue = RequestQueue(
+            resolve_policy(config.policy),
+            max_bypasses=config.max_bypasses if config.policy == "slo_slack" else None,
+        )
         self._roster = Roster(kv, self._queue)
         # Aliases of the roster's dicts, which it never rebinds.
         self._requests = self._roster.live
@@ -503,7 +506,10 @@ class Scheduler:
                 )
                 head.blocked_on = None
                 self._admit_delay = max(self._admit_delay, now - head.arrival)
-                self._queue.remove(head.request_id)
+                if self._config.policy == "cache_aware":
+                    self._queue.remove(head.request_id)
+                else:
+                    self._queue.pop()
                 for earlier in passed:
                     if not self._waits_for_sibling(earlier):
                         earlier.passed_over += 1

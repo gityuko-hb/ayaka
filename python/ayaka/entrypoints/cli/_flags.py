@@ -346,11 +346,12 @@ def _scheduling_flags(command: argparse.ArgumentParser) -> None:
     )
     order.add_argument(
         "--scheduling-policy",
-        choices=("fcfs", "priority", "cache_aware"),
+        choices=("fcfs", "priority", "cache_aware", "slo_slack"),
         default="fcfs",
-        help="queue order: fcfs; priority (a request's priority field, higher first); or "
+        help="queue order: fcfs; priority (a request's priority field, higher first); "
         "cache_aware (of the first waiting requests, the one with the longest prompt prefix "
-        "already in the prefix cache) (fcfs)",
+        "already in the prefix cache); or slo_slack (priority lane then tightest deadline slack, "
+        "with anti-starvation aging) (fcfs)",
     )
     order.add_argument(
         "--preemption-policy",

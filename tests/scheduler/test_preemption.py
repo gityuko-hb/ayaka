@@ -7,14 +7,26 @@ from prometheus_client import generate_latest
 
 from ayaka.configs.scheduler import SchedulerConfig
 from ayaka.core.types import FinishReason, ForwardMode, KVLayoutKind, RequestId
+from ayaka.kvcache.host_store import HostKVStore
 from ayaka.kvcache.manager import KVCacheManager
 from ayaka.kvcache.prefix.hash_cache import HashPrefixCache
 from ayaka.kvcache.prefix.hashing import ChainRoot
 from ayaka.kvcache.state_slots import StateCheckpointStore, StateSlotPool
-from ayaka.kvcache.storage.spec import KVGroup, KVSpec
+from ayaka.kvcache.storage.pool import KVPool, RecurrentStatePool
+from ayaka.kvcache.storage.spec import (
+    KVGroup,
+    KVSpec,
+    RecurrentStateGroup,
+    RecurrentStateSpec,
+)
 from ayaka.metrics.loggers import PrometheusStatLogger
 from ayaka.metrics.stats import IterationStats
-from ayaka.scheduler.preemption import select_victim
+from ayaka.scheduler.preemption import (
+    DropRecomputePolicy,
+    PreemptionPolicy,
+    SwapToHostPolicy,
+    select_victim,
+)
 from ayaka.scheduler.request import Request, RequestStatus
 from ayaka.scheduler.scheduler import Scheduler
 from ayaka.utils.dtypes import DType
@@ -366,3 +378,167 @@ def test_hybrid_preemption_resume_clears_state_restore_digest_on_miss() -> None:
     scheduler.update(runner.execute(resume_step))
     StepLoop(scheduler, runner, kv).run()
     kv.check_integrity()
+
+
+@pytest.mark.unit
+def test_swap_to_host_policy_preserves_full_tail_kv_and_hybrid_state() -> None:
+    torch = pytest.importorskip("torch")
+    kv_group = KVGroup(
+        layer_ids=(0, 1),
+        spec=KVSpec(
+            num_layers=2,
+            num_kv_heads=2,
+            head_dim=4,
+            block_size=BLOCK_SIZE,
+            dtype=DType.FP32,
+            layout=KVLayoutKind.NHD,
+        ),
+    )
+    state_group = RecurrentStateGroup(
+        layer_ids=(0,),
+        spec=RecurrentStateSpec(
+            num_layers=1,
+            num_v_heads=2,
+            key_head_dim=4,
+            value_head_dim=4,
+            conv_dim=4,
+            conv_kernel_size=3,
+            state_dtype=DType.FP32,
+            conv_dtype=DType.FP32,
+        ),
+    )
+    kv_pool = KVPool(kv_group, 8, device="cpu")
+    state_pool = RecurrentStatePool(state_group, 5, device="cpu")
+    host = HostKVStore([kv_group], capacity_blocks=8, pinned=False, allow_pageable=True)
+    ckpts = StateCheckpointStore(1024 * 1024, stride_blocks=1)
+    kv = KVCacheManager(
+        [kv_group],
+        [8],
+        max_requests=4,
+        max_blocks_per_request=8,
+        prefix=HashPrefixCache(
+            ChainRoot(model_id="hybrid", dtype="fp32", codec="raw", block_size=BLOCK_SIZE)
+        ),
+        host_store=host,
+        pools=[kv_pool],
+        state_slots=StateSlotPool(5),
+        state_checkpoints=ckpts,
+    )
+    policy = SwapToHostPolicy(min_swap_tokens=4, state_pool=state_pool)
+    assert isinstance(policy, PreemptionPolicy)
+    assert isinstance(DropRecomputePolicy(), PreemptionPolicy)
+    try:
+        # 6 computed tokens = 1 full block (4) + 1 partial tail block (2).
+        req = Request.from_tokenized(make_request("swap-req", 6, max_tokens=4), arrival=1.0)
+        req.output.append(99)
+        req.resuming = True
+        assert kv.allocate(req.request_id, 6)
+        kv.commit(req.request_id, 6)
+        req.computed = 6
+        blocks = kv.blocks(req.request_id)[0]
+        assert len(blocks) == 2
+
+        torch.manual_seed(123)
+        k0, v0 = kv_pool.block_tensors(blocks[0])
+        k1, v1 = kv_pool.block_tensors(blocks[1])
+        k0.copy_(torch.randn_like(k0))
+        v0.copy_(torch.randn_like(v0))
+        k1.copy_(torch.randn_like(k1))
+        v1.copy_(torch.randn_like(v1))
+        expected_blocks = [(k0.clone(), v0.clone()), (k1.clone(), v1.clone())]
+
+        slot = kv.state_slot(req.request_id)
+        bufs = state_pool.buffers(0)
+        bufs.ssm_state[slot].copy_(torch.randn_like(bufs.ssm_state[slot]))
+        bufs.conv_state[slot].copy_(torch.randn_like(bufs.conv_state[slot]))
+        expected_ssm = bufs.ssm_state[slot].clone()
+        expected_conv = bufs.conv_state[slot].clone()
+
+        state = policy.evict(req, kv, now=20.0)
+        assert state.mode == "swap_to_host"
+        assert state.swap_handle is not None
+        assert state.swap_handle.token_count == 6
+        assert len(state.swap_handle.block_digests) == 2
+        assert state.swap_handle.checkpoint_digest is not None
+        assert not kv.has(req.request_id)
+
+        # Zero device storage to prove resume truly restores from host RAM + state checkpoints.
+        kv_pool._k.zero_()
+        kv_pool._v.zero_()
+        state_pool.zero_slot(slot)
+
+        match, chunk = policy.try_resume(req, kv, budget=16)
+        assert match is not None
+        assert match.num_tokens == 6
+        assert chunk == 1
+        assert kv.num_committed(req.request_id) == 6
+        restored_blocks = kv.blocks(req.request_id)[0]
+        for idx, (exp_k, exp_v) in enumerate(expected_blocks):
+            got_k, got_v = kv_pool.block_tensors(restored_blocks[idx])
+            assert torch.equal(got_k, exp_k)
+            assert torch.equal(got_v, exp_v)
+        new_slot = kv.state_slot(req.request_id)
+        assert torch.equal(bufs.ssm_state[new_slot], expected_ssm)
+        assert torch.equal(bufs.conv_state[new_slot], expected_conv)
+        assert policy.swap_handle(req.request_id) is None
+        kv.free(req.request_id)
+        kv.check_integrity()
+    finally:
+        host.close()
+
+
+@pytest.mark.unit
+def test_swap_to_host_falls_back_to_drop_recompute_when_swap_pool_full_or_short() -> None:
+    kv_group = KVGroup(
+        layer_ids=(0, 1),
+        spec=KVSpec(
+            num_layers=2,
+            num_kv_heads=2,
+            head_dim=4,
+            block_size=BLOCK_SIZE,
+            dtype=DType.FP32,
+            layout=KVLayoutKind.NHD,
+        ),
+    )
+    kv_pool = KVPool(kv_group, 8, device="cpu")
+    host = HostKVStore([kv_group], capacity_blocks=2, pinned=False, allow_pageable=True)
+    kv = KVCacheManager(
+        [kv_group],
+        [8],
+        max_requests=4,
+        max_blocks_per_request=8,
+        host_store=host,
+        pools=[kv_pool],
+    )
+    policy = SwapToHostPolicy(min_swap_tokens=5, max_swap_blocks=2)
+    try:
+        # Below min_swap_tokens -> drop_recompute fallback.
+        short_req = Request.from_tokenized(make_request("short", 4, max_tokens=4), arrival=1.0)
+        assert kv.allocate(short_req.request_id, 4)
+        kv.commit(short_req.request_id, 4)
+        short_req.computed = 4
+        s_short = policy.evict(short_req, kv, now=5.0)
+        assert s_short.mode == "drop_recompute"
+        assert s_short.swap_handle is None
+
+        # First long request uses 2 swap blocks (filling capacity=2).
+        long1 = Request.from_tokenized(make_request("long1", 8, max_tokens=4), arrival=2.0)
+        assert kv.allocate(long1.request_id, 8)
+        kv.commit(long1.request_id, 8)
+        long1.computed = 8
+        s1 = policy.evict(long1, kv, now=6.0)
+        assert s1.mode == "swap_to_host"
+        assert s1.swap_handle is not None
+
+        # Second long request exceeds swap pool capacity -> falls back cleanly to drop_recompute.
+        long2 = Request.from_tokenized(make_request("long2", 8, max_tokens=4), arrival=3.0)
+        assert kv.allocate(long2.request_id, 8)
+        kv.commit(long2.request_id, 8)
+        long2.computed = 8
+        s2 = policy.evict(long2, kv, now=7.0)
+        assert s2.mode == "drop_recompute"
+        assert s2.swap_handle is None
+        assert not kv.has(long2.request_id)
+        kv.check_integrity()
+    finally:
+        host.close()

@@ -22,6 +22,7 @@ SchedulingPolicyName = Literal[
     "fcfs",  # first come, first served
     "priority",  # higher ``priority`` of the request first; ties go first come, first served
     "cache_aware",  # the longest prompt prefix already in the prefix cache first, near the head
+    "slo_slack",  # priority lane then tightest deadline slack, with anti-starvation aging
 ]
 """Order of the waiting queue. The comparison itself lives in ``ayaka.scheduler``."""
 
@@ -31,7 +32,7 @@ PreemptionPolicyName = Literal[
 ]
 """Policy for picking a running victim request under KV cache pressure."""
 
-_POLICIES: tuple[str, ...] = ("fcfs", "priority", "cache_aware")
+_POLICIES: tuple[str, ...] = ("fcfs", "priority", "cache_aware", "slo_slack")
 _PREEMPTION_POLICIES: tuple[str, ...] = ("newest", "lowest_progress")
 
 
@@ -79,6 +80,7 @@ class SchedulerConfig(ConfigMixin):
     pressure_critical: float = 0.92
     preemption_timeout: float | None = None
     prefix_wait_timeout: float | None = 5.0
+    max_bypasses: int = 8
     mixed_batches: bool = False
     async_scheduling: bool = False
 
@@ -88,6 +90,7 @@ class SchedulerConfig(ConfigMixin):
         require_int(self.max_tokens_per_step, "scheduler.max_tokens_per_step", minimum=1)
         require_int(self.max_waiting, "scheduler.max_waiting", minimum=1)
         require_int(self.max_consecutive_prefills, "scheduler.max_consecutive_prefills", minimum=1)
+        require_int(self.max_bypasses, "scheduler.max_bypasses", minimum=1)
         object.__setattr__(
             self, "mixed_batches", require_bool(self.mixed_batches, "scheduler.mixed_batches")
         )
