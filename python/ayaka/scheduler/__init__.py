@@ -26,6 +26,14 @@ if TYPE_CHECKING:
     )
     from ayaka.scheduler.queue import RequestQueue, SchedulingPolicy, by_slo_slack
     from ayaka.scheduler.request import Request, RequestEvent, RequestStatus
+    from ayaka.scheduler.roofline import (
+        ExecutionPath,
+        HardwareProfile,
+        OnlineRooflineSwitcher,
+        RooflineDecision,
+        SpilledSegment,
+        crossover_batch_size,
+    )
     from ayaka.scheduler.scheduler import Scheduler
     from ayaka.scheduler.step import StepInput, StepOutput
 
@@ -33,21 +41,27 @@ __all__ = [
     "ComposedStep",
     "DropRecomputePolicy",
     "MixedBudgetComposer",
+    "ExecutionPath",
+    "HardwareProfile",
+    "OnlineRooflineSwitcher",
     "PreemptState",
     "PreemptionPolicy",
     "Request",
     "RequestEvent",
     "RequestQueue",
     "RequestStatus",
+    "RooflineDecision",
     "Scheduler",
     "SchedulingPolicy",
     "StepComposer",
+    "SpilledSegment",
     "StepInput",
     "StepOutput",
     "StrictSplitComposer",
     "SwapHandle",
     "SwapToHostPolicy",
     "by_slo_slack",
+    "crossover_batch_size",
 ]
 
 _EXPORTS = {
@@ -61,6 +75,14 @@ _EXPORTS = {
     ),
     "queue": ("RequestQueue", "SchedulingPolicy", "by_slo_slack"),
     "request": ("Request", "RequestEvent", "RequestStatus"),
+    "roofline": (
+        "ExecutionPath",
+        "HardwareProfile",
+        "OnlineRooflineSwitcher",
+        "RooflineDecision",
+        "SpilledSegment",
+        "crossover_batch_size",
+    ),
     "scheduler": ("Scheduler",),
     "step": ("StepInput", "StepOutput"),
 }
