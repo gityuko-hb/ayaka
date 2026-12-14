@@ -32,6 +32,14 @@ class MoeOps(Protocol):
         """
         ...
 
+    def expert_rows(self, x: Tensor, gate_up: Tensor, down: Tensor, slots: Tensor) -> Tensor:
+        """Compute one unweighted SiLU expert per row before the top-k reduction.
+
+        ``x`` is [routes, H] and ``slots`` is a flat vector of valid device indices.
+        ``gate_up`` and ``down`` are stacked by slot. The result has the shape and dtype of x.
+        """
+        ...
+
     def experts(
         self,
         x: Tensor,
