@@ -22,16 +22,17 @@ __all__ = [
     "SpeculativeMethod",
 ]
 
-type SpeculativeMethod = Literal["lookup", "mtp", "dflash", "token_recycling"]
-type SpeculativeController = Literal["cost", "fixed"]
+type SpeculativeMethod = Literal["lookup", "suffix", "mtp", "dflash", "token_recycling"]
+type SpeculativeController = Literal["cost", "fixed", "dspark_gdn"]
 
 SPECULATIVE_METHODS: Final[tuple[SpeculativeMethod, ...]] = (
     "lookup",
+    "suffix",
     "mtp",
     "dflash",
     "token_recycling",
 )
-SPECULATIVE_CONTROLLERS: Final[tuple[SpeculativeController, ...]] = ("cost", "fixed")
+SPECULATIVE_CONTROLLERS: Final[tuple[SpeculativeController, ...]] = ("cost", "fixed", "dspark_gdn")
 
 
 @dataclass(frozen=True, slots=True)

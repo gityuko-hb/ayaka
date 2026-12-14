@@ -274,6 +274,7 @@ class RecurrentStateSpec:
     conv_kernel_size: int
     state_dtype: DType = DType.FP32
     conv_dtype: DType = DType.BF16
+    supports_verify: bool = True
 
     def __post_init__(self) -> None:
         require_int(self.num_layers, "num_layers", minimum=1)
