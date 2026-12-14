@@ -231,7 +231,9 @@ def test_a100_vision_parity_and_lazy_savings() -> None:
         assert eager["vision_loaded_at_startup"] is True
         assert lazy["vision_loaded_at_startup"] is False
         assert lazy["vision_loaded_after_text"] is False
-        assert lazy["vision_loaded_after_image"] is True
+        # Lazy mode loads the encoder for the image prefill and releases it right after
+        # (release_vision_after_prefill, #221); the exact greedy match above shows it ran.
+        assert lazy["vision_loaded_after_image"] is False
         assert (
             eager["torch_allocated_startup_bytes"] - lazy["torch_allocated_startup_bytes"]
         ) > 200 * 2**20
