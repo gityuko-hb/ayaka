@@ -725,6 +725,7 @@ def build_engine(
         speculative=spec_cfg,
         proposer=proposer,
         controller=controller,
+        max_in_flight=config.scheduler.max_in_flight,
     )
     startup = None
     if device.device_type == "cuda":

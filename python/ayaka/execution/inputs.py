@@ -655,8 +655,10 @@ class InputBuilder:
         indices = self._logit_rows.array
         written = 0
         offset = 0
-        for rows, wanted in zip(step.rows_per_request, step.need_logits, strict=True):
-            first = offset + (rows - 1 if step.mode is ForwardMode.PREFILL else 0)
+        for index, (rows, wanted) in enumerate(
+            zip(step.rows_per_request, step.need_logits, strict=True)
+        ):
+            first = offset + (rows - 1 if index < step.prefill_count else 0)
             last = offset + rows
             taken = last - first if wanted else 0
             if taken:
@@ -677,7 +679,7 @@ class InputBuilder:
             seed = resolve_seed(step.request_ids[index], params.seed)
             # The row's first produced token is one past the position of its input.
             first = step.start_positions[index] + 1
-            if step.mode is ForwardMode.PREFILL:
+            if index < step.prefill_count:
                 first = step.start_positions[index] + step.rows_per_request[index]
             span = slice(written, written + taken)
             self._seeds.array[span] = seed

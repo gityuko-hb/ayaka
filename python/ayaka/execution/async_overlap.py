@@ -10,7 +10,7 @@ CPU to prepare step ``t + 1`` while the GPU replays step ``t``.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import torch
 
@@ -21,10 +21,17 @@ if TYPE_CHECKING:
 
     from numpy.typing import NDArray
 
+    from ayaka.core.outputs import TokenLogprob
+    from ayaka.core.types import TokenId
+    from ayaka.execution.staged import ModelInputs
+    from ayaka.scheduler.step import StepInput, StepOutput
+    from ayaka.speculative.proposer import Proposal
+
 __all__ = [
     "DoubleBufferedStaging",
     "PackedMetadataSlab",
     "PendingSampledTokens",
+    "PendingStep",
     "RingStaging",
     "chain_sampled_tokens",
 ]
@@ -153,22 +160,29 @@ def chain_sampled_tokens(
     prev_token_sources: Sequence[tuple[int, int] | None],
     *,
     num_slots: int,
+    rows_per_request: Sequence[int] | None = None,
 ) -> None:
     """Copy previously sampled on-device tokens into ``token_ids_dev`` without host sync.
 
     Groups entries sharing the same previous ring slot so each distinct source slot runs
-    as a single vectorized gather + scatter on ``token_ids_dev.device``.
+    as a single vectorized gather + scatter on ``token_ids_dev.device``. When
+    ``rows_per_request`` is given (e.g. ``ForwardMode.MIXED``), each request writes to its
+    starting row offset rather than its request index.
     """
     if not prev_token_sources:
         return
     by_slot: dict[int, tuple[list[int], list[int]]] = {}
-    for dst_idx, source in enumerate(prev_token_sources):
+    row_offset = 0
+    for req_idx, source in enumerate(prev_token_sources):
+        dst_row = row_offset if rows_per_request is not None else req_idx
+        if rows_per_request is not None:
+            row_offset += rows_per_request[req_idx]
         if source is None:
             continue
         prev_step_id, prev_row_idx = source
         prev_slot = int(prev_step_id) % num_slots
         dst_list, src_list = by_slot.setdefault(prev_slot, ([], []))
-        dst_list.append(dst_idx)
+        dst_list.append(dst_row)
         src_list.append(prev_row_idx)
     device = token_ids_dev.device
     for prev_slot, (dst_indices, src_indices) in by_slot.items():
@@ -220,6 +234,7 @@ class RingStaging:
         self._h2d_events: list[Any] = [None] * self._num_slots
         self._compute_events: list[Any] = [None] * self._num_slots
         self._d2h_events: list[Any] = [None] * self._num_slots
+        self._builder_h2d_event: Any = None
 
     @property
     def num_slots(self) -> int:
@@ -243,6 +258,8 @@ class RingStaging:
         self,
         token_ids_dev: torch.Tensor,
         prev_token_sources: Sequence[tuple[int, int] | None],
+        *,
+        rows_per_request: Sequence[int] | None = None,
     ) -> None:
         """Patch ``token_ids_dev`` in-place from prior steps' on-device sampled token buffers."""
         chain_sampled_tokens(
@@ -250,7 +267,18 @@ class RingStaging:
             self._sampled_dev,
             prev_token_sources,
             num_slots=self._num_slots,
+            rows_per_request=rows_per_request,
         )
+
+    def wait_builder_h2d(self) -> None:
+        """Wait until the prior step's H2D copies from shared builder buffers have completed."""
+        if self._is_cuda and self._builder_h2d_event is not None:
+            self._builder_h2d_event.synchronize()
+
+    def record_builder_h2d(self) -> None:
+        """Record that shared builder H2D copies have been enqueued on the compute stream."""
+        if self._is_cuda:
+            self._builder_h2d_event = torch.cuda.current_stream(self._device).record_event()
 
     def begin_stage(self, slot: int) -> PackedMetadataSlab:
         """Ensure any previous GPU consumption of ``slot`` is finished before host overwrite."""
@@ -311,3 +339,39 @@ class DoubleBufferedStaging(RingStaging):
             device=device,
             num_slots=self.NUM_SLOTS,
         )
+
+
+@dataclass(slots=True)
+class PendingStep:
+    """In-flight handle returned by :meth:`~ayaka.execution.runner.ModelRunner.launch_step`.
+
+    Holds the step metadata and either an already-completed :class:`StepOutput` (for
+    synchronous barriers or errors) or an asynchronous :class:`PendingSampledTokens`
+    readback waiting on a CUDA copy-stream event.
+    """
+
+    step: StepInput
+    started: float
+    kind: Literal["ready", "graph_decode", "eager"]
+    ready_output: StepOutput | None = None
+    pending_tokens: PendingSampledTokens | None = None
+    drawn_tokens: list[TokenId] | None = None
+    inputs: ModelInputs | None = None
+    logprobs: Sequence[TokenLogprob | None] = ()
+    prompt_logprobs: tuple[tuple[TokenLogprob, ...], ...] = ()
+    hidden: torch.Tensor | None = None
+    draft_valid: Sequence[Sequence[bool]] | None = None
+    used_proposals: Sequence[Proposal] = ()
+    disabled: tuple[tuple[str, int], ...] = ()
+
+    @property
+    def step_id(self) -> int:
+        return self.step.step_id
+
+    def is_ready(self) -> bool:
+        """Non-blocking poll of whether this step's sampled tokens are ready on the host."""
+        if self.ready_output is not None or self.drawn_tokens is not None:
+            return True
+        if self.pending_tokens is None:
+            return True
+        return self.pending_tokens.is_ready()

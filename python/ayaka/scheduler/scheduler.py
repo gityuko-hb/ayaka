@@ -355,7 +355,7 @@ class Scheduler:
                 return None
 
     def _plan(self, lookahead: Mapping[RequestId, int]) -> StepInput | None:
-        if self._use_custom_composer:
+        if self._use_custom_composer or self._config.max_in_flight > 1:
             composed = self._composer.compose(
                 roster=self._roster,
                 queue=self._queue,
@@ -681,9 +681,12 @@ class Scheduler:
             prefill_count=prefill_count,
             prev_token_sources=tuple(sources) if has_chained else (),
         )
-        for index, (req, rows, _known, _need_logits) in enumerate(entries):
+        sampled_cursor = 0
+        for req, rows, _known, need_logits in entries:
             req.inflight_rows += rows
-            self._last_flight_slot[req.request_id] = (step.step_id, index)
+            if need_logits:
+                self._last_flight_slot[req.request_id] = (step.step_id, sampled_cursor)
+                sampled_cursor += rows if mode is ForwardMode.VERIFY else 1
         self._roster.add_inflight(step.request_ids)
         self._flights.append(
             InFlight(
@@ -843,7 +846,8 @@ class Scheduler:
         self._flights.popleft()
         self._roster.drop_inflight(flight.request_ids)
         for index, request_id in enumerate(flight.request_ids):
-            if self._last_flight_slot.get(request_id) == (flight.step_id, index):
+            last_slot = self._last_flight_slot.get(request_id)
+            if last_slot is not None and last_slot[0] == flight.step_id:
                 self._last_flight_slot.pop(request_id, None)
             live = self._requests.get(request_id)
             if live is not None and not flight.advanced:
