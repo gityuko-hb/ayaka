@@ -6,6 +6,9 @@ import ctypes
 from typing import TYPE_CHECKING
 
 import pytest
+
+pytest.importorskip("torch")
+
 import torch
 from torch.nn import functional
 
@@ -42,6 +45,7 @@ from ayaka.ops.backends.cuda.kernels import (
 )
 from ayaka.scheduler.backend import resolve_scheduler_backend
 from ayaka.utils.dtypes import DType
+from ayaka.utils.native_lib import load_native_kernels
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -191,9 +195,7 @@ def test_p1_fused_add_rms_norm_silu_mul_and_l2_pin() -> None:
     gate_up = torch.randn(16, 4096, device=device, dtype=dtype)
     out = torch.empty(16, 2048, device=device, dtype=dtype)
     fused_silu_and_mul(gate_up, out)
-    ref_act = (
-        functional.silu(gate_up[:, :2048].float()) * gate_up[:, 2048:].float()
-    ).to(dtype)
+    ref_act = (functional.silu(gate_up[:, :2048].float()) * gate_up[:, 2048:].float()).to(dtype)
     torch.testing.assert_close(out.float(), ref_act.float(), atol=2e-2, rtol=2e-2)
 
     # L2 persistence window & SealKV sink pinning
@@ -243,7 +245,8 @@ def test_p2_hugepage_ring_registered_ioring_coalesce_and_striping(tmp_path: Path
         arena_file = tmp_path / "p2_reg_arena.bin"
         link = UnifiedIoLink(arena_file, total_bytes=256 * 1024, queue_depth=64)
         try:
-            assert link.register_pinned_ring(ring) is True
+            # Registration is native only; without the library the link reports False and copies.
+            assert link.register_pinned_ring(ring) is (load_native_kernels() is not None)
             # Write 16 KiB via registered buffer into arena and read back into slot 1
             payload = bytes([i & 0xFF for i in range(16384)])
             ctypes.memmove(ring.slot_host_ptr(0), payload, len(payload))

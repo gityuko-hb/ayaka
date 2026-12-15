@@ -253,9 +253,7 @@ def test_qwen35_gdn_delayed_commit_greedy_parity_cpu() -> None:
     _init_model(model, seed=11)
 
     prompt = (1, 2, 3, 4, 5, 6, 7, 8, 2, 3, 4, 5)
-    base_tokens, base_verify, base_ssm, _ = _run_session(
-        model, prompt, max_tokens=10, device="cpu"
-    )
+    base_tokens, base_verify, base_ssm, _ = _run_session(model, prompt, max_tokens=10, device="cpu")
     assert base_verify == 0
     assert len(base_tokens) == 10
 
@@ -339,9 +337,7 @@ def test_qwen35_wired_gdn_verify_and_sealkv_cuda() -> None:
     _init_model(model, seed=41)
 
     prompt = tuple((i * 5 + 1) % 60 + 1 for i in range(48))
-    base_tokens, _, base_ssm, _ = _run_session(
-        model, prompt, max_tokens=12, device="cuda"
-    )
+    base_tokens, _, base_ssm, _ = _run_session(model, prompt, max_tokens=12, device="cuda")
     proposer = _MixedDraftProposer(base_tokens)
     controller = DSparkGDNController(
         DSparkGDNCostModel(weight_base_ms=14.0, c_gdn_per_token_ms=0.1, c_commit_ms=0.1)

@@ -6,6 +6,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+pytest.importorskip("torch")
+
 from ayaka.distributed.allreduce import SymmetricAllReduce
 from ayaka.distributed.groups import EmulatedFabric, ParallelTopology
 from ayaka.distributed.pipeline import PipelineStage, run_1f1b_pipeline

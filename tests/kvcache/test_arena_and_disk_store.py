@@ -195,8 +195,7 @@ def test_python_vs_rust_unified_arena_parity(tmp_path: Path) -> None:
     assert py_arena.on_step_processed(9) == rs_arena.on_step_processed(9) == 2
 
     py_moves = [
-        (m.vpage, m.src_phys, m.dst_phys)
-        for m in py_arena.flush_opportunistic(BandKind.GDN_STATE)
+        (m.vpage, m.src_phys, m.dst_phys) for m in py_arena.flush_opportunistic(BandKind.GDN_STATE)
     ]
     rs_moves = list(rs_arena.flush_opportunistic("gdn_state"))
     assert py_moves == rs_moves

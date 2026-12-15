@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import pytest
+
+pytest.importorskip("torch")
+
 import torch
 
 from ayaka.kvcache.state_verify import (
@@ -363,16 +366,42 @@ def test_cuda_gdn_verify_factor_and_commit_varlen_and_graph_capture(mode: str) -
         s_graph = s_init.clone()
         graph = torch.cuda.CUDAGraph()
         gated_delta_verify_factor(
-            q, k, v, g, beta, s_graph, slots, cu, None,
-            stash_u, stash_k, stash_g_cum, stash_g,
-            scale=scale, use_qk_l2norm=True, out=out_graph,
+            q,
+            k,
+            v,
+            g,
+            beta,
+            s_graph,
+            slots,
+            cu,
+            None,
+            stash_u,
+            stash_k,
+            stash_g_cum,
+            stash_g,
+            scale=scale,
+            use_qk_l2norm=True,
+            out=out_graph,
         )
         torch.cuda.synchronize()
         with torch.cuda.graph(graph):
             gated_delta_verify_factor(
-                q, k, v, g, beta, s_graph, slots, cu, None,
-                stash_u, stash_k, stash_g_cum, stash_g,
-                scale=scale, use_qk_l2norm=True, out=out_graph,
+                q,
+                k,
+                v,
+                g,
+                beta,
+                s_graph,
+                slots,
+                cu,
+                None,
+                stash_u,
+                stash_k,
+                stash_g_cum,
+                stash_g,
+                scale=scale,
+                use_qk_l2norm=True,
+                out=out_graph,
             )
         out_graph.zero_()
         graph.replay()

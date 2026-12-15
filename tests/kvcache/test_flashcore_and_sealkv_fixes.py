@@ -5,6 +5,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
+
+pytest.importorskip("torch")
+
 import torch
 
 from ayaka.configs.cache import CacheConfig
@@ -89,7 +92,7 @@ def test_sealkv_footprint_formulas_and_config_gates(tmp_path: Path) -> None:
     cfg_ok = EngineConfig(
         source=ModelSourceConfig("dummy"),
         device=DeviceConfig(device="cuda", dtype=DType.BF16, cuda_graph=True),
-        cache=CacheConfig(kv_dtype=SEALKV_K4V4_CODEC),
+        cache=CacheConfig(kv_dtype="sealkv_k4v4"),
         host_memory=HostMemoryConfig(disk_kv_dir=str(tmp_path / "ayaka_test_disk")),
     )
     assert cfg_ok.cache.kv_dtype == SEALKV_K4V4_CODEC
@@ -98,7 +101,7 @@ def test_sealkv_footprint_formulas_and_config_gates(tmp_path: Path) -> None:
         EngineConfig(
             source=ModelSourceConfig("dummy"),
             device=DeviceConfig(device="cuda", dtype=DType.BF16),
-            cache=CacheConfig(kv_dtype=SEALKV_K4V4_CODEC),
+            cache=CacheConfig(kv_dtype="sealkv_k4v4"),
             speculative=SpeculativeConfig(enabled=True, method="mtp"),
         )
     assert exc_info.value.code == "SEALKV_WITH_MTP"
