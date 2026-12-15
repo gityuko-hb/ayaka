@@ -28,6 +28,7 @@ __all__ = [
 
 
 class VisionTowerProtocol(Protocol):
+    def to_empty(self, *, device: str) -> object: ...
     @property
     def is_loaded(self) -> bool: ...
     def weight_bytes(self) -> int: ...
@@ -56,6 +57,7 @@ class VisionLifecycle:
         self._dtype = dtype
         self._device_fn = device_fn
         self._directory: Path | None = None
+        self._lazy = False
 
     @property
     def has_tower(self) -> bool:
@@ -73,6 +75,7 @@ class VisionLifecycle:
 
     def attach(self, directory: Path, *, lazy: bool) -> None:
         self._directory = directory
+        self._lazy = lazy
         if not lazy and self.has_tower:
             self.ensure_loaded()
 
@@ -88,10 +91,15 @@ class VisionLifecycle:
         )
 
     def encode(self, images: Sequence[ImageInput]) -> tuple[torch.Tensor, ...]:
-        self.ensure_loaded()
         if self._tower is None or self._spec is None:
             raise ModelLoadError("vision tower unavailable")
-        return self._tower.encode_images(images, self._spec)
+        try:
+            self.ensure_loaded()
+            return self._tower.encode_images(images, self._spec)
+        finally:
+            # Keep the checkpoint and tower structure for the next feature cache miss.
+            if self._lazy and self._tower.is_loaded:
+                self._tower.to_empty(device="meta")
 
     def release(self) -> None:
         self._tower = None

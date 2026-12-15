@@ -13,6 +13,7 @@ from ayaka.configs.device import DeviceConfig  # noqa: E402
 from ayaka.configs.model import ModelConfig  # noqa: E402
 from ayaka.configs.model_source import ModelSourceConfig, RequestFormat  # noqa: E402
 from ayaka.configs.scheduler import SchedulerConfig  # noqa: E402
+from ayaka.core.errors import InvalidRequestError  # noqa: E402
 from ayaka.core.multimodal import ImageInput, ImageSpan  # noqa: E402
 from ayaka.core.params import SamplingParams  # noqa: E402
 from ayaka.core.request import TokenizedRequest  # noqa: E402
@@ -308,7 +309,8 @@ def test_qwen3_5_lazy_load_text_stays_unloaded_then_image_runs_and_caches(
         if step is None:
             break
         scheduler.update(runner.execute(step))
-    assert lazy_model.vision_loaded()
+    assert not lazy_model.vision_loaded()
+    assert lazy_model.has_vision_tower()
     assert len(runner._vision_cache) == 1  # pyright: ignore[reportPrivateUsage]
 
     # Different image payload gets distinct cache salt (no cross-image hit) and adds entry
@@ -328,6 +330,16 @@ def test_qwen3_5_lazy_load_text_stays_unloaded_then_image_runs_and_caches(
             break
         scheduler.update(runner.execute(step))
     assert len(runner._vision_cache) == 2  # pyright: ignore[reportPrivateUsage]
+    assert not lazy_model.vision_loaded()
+    with pytest.raises(InvalidRequestError):
+        lazy_model.encode_images([ImageInput(data=shot.data[:12])])
+    assert not lazy_model.vision_loaded()
+    for image in (shot, shot2, shot):
+        [lazy_features] = lazy_model.encode_images([image])
+        [eager_features] = eager_model.encode_images([image])
+        torch.testing.assert_close(lazy_features, eager_features)
+        assert not lazy_model.vision_loaded()
+        assert eager_model.vision_loaded()
 
 
 @pytest.mark.unit

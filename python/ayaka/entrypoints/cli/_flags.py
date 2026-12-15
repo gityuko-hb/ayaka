@@ -279,7 +279,7 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         "--vision-load",
         choices=("eager", "lazy"),
         default="eager",
-        help="when to load a multimodal vision encoder: eager (startup) or lazy (first image)",
+        help="keep the vision encoder resident (eager) or load it only for uncached images (lazy)",
     )
     where.add_argument(
         "--no-prefix-cache",
