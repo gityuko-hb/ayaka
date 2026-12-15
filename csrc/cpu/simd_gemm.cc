@@ -25,10 +25,19 @@
 #include <intrin.h>
 #elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
 #include <cpuid.h>
-#include <x86intrin.h>
 #endif
 
 namespace {
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+// The _xgetbv intrinsic needs -mxsave on GCC, and this file is built without any ISA flag so that
+// probing stays safe on every x86 CPU. Callers check OSXSAVE before they read XCR0.
+uint64_t read_xcr0() {
+    uint32_t lo = 0, hi = 0;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    return (static_cast<uint64_t>(hi) << 32) | lo;
+}
+#endif
 
 int32_t detect_simd_level() {
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
@@ -74,7 +83,7 @@ int32_t detect_simd_level() {
     if (!has_osxsave || !has_avx || !has_fma) {
         return 0;
     }
-    uint64_t xcr0 = _xgetbv(0);
+    uint64_t xcr0 = read_xcr0();
     if ((xcr0 & 0x6ULL) != 0x6ULL) {
         return 0;
     }
