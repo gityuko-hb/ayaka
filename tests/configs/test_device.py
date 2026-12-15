@@ -20,7 +20,7 @@ class TestDeviceConfig:
         assert config.dtype is DType.FP32
         assert config.backends == ("torch",)
         assert not config.cuda_graph
-        assert config.graph_buckets == (1, 2, 4, 8)
+        assert config.graph_buckets == (1, 2, 4, 8, 16, 32)
         assert config.vision_load == "eager"
 
     def test_vision_load_modes(self) -> None:
@@ -127,7 +127,7 @@ class TestDeviceConfig:
         payload = DeviceConfig(dtype=DType.BF16).to_dict()
 
         assert payload["dtype"] == "bf16"
-        assert payload["graph_buckets"] == [1, 2, 4, 8]
+        assert payload["graph_buckets"] == [1, 2, 4, 8, 16, 32]
 
     def test_fingerprint_separates_dtypes(self) -> None:
         assert (

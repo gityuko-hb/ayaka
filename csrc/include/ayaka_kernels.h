@@ -677,11 +677,49 @@ AYAKA_API int32_t ayaka_fused_qkv_qknorm_rope_store(
     void* stream
 );
 
-/* Wave P1: Native CUDA Fused Add+RMSNorm, Fused SiLU+Mul, and L2 Persistence Window. */
+/* Variant accepting int32 positions directly (zero int32->int64 cast per layer). */
+AYAKA_API int32_t ayaka_fused_qkv_qknorm_rope_store_i32pos(
+    const void* qkv,
+    const void* q_norm_w,
+    const void* k_norm_w,
+    const float* cos_sin_cache,
+    const int32_t* positions,
+    const int64_t* slot_mapping,
+    void* q_out,
+    void* k_cache,
+    void* v_cache,
+    int32_t num_rows,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t rotary_dim,
+    int32_t interleaved,
+    int32_t block_size,
+    int32_t layout,
+    int32_t dtype,
+    int32_t is_fp8_cache,
+    float eps,
+    float k_scale,
+    float v_scale,
+    void* stream
+);
+
+/* Wave P1: Native CUDA Fused Add+RMSNorm, RMSNorm, Fused SiLU+Mul, ArgMax, and L2 Persistence. */
 AYAKA_API int32_t ayaka_fused_add_rms_norm(
     void* x,
     void* residual,
     const void* weight,
+    int32_t num_rows,
+    int32_t hidden_size,
+    float eps,
+    int32_t dtype,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_fused_rms_norm(
+    const void* x,
+    const void* weight,
+    void* out,
     int32_t num_rows,
     int32_t hidden_size,
     float eps,
@@ -694,6 +732,15 @@ AYAKA_API int32_t ayaka_fused_silu_and_mul(
     void* out,
     int32_t num_rows,
     int32_t inter_size,
+    int32_t dtype,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_fused_argmax(
+    const void* logits,
+    int64_t* out,
+    int32_t num_rows,
+    int32_t vocab_size,
     int32_t dtype,
     void* stream
 );

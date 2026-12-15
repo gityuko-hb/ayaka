@@ -168,34 +168,55 @@ class Attention(nn.Module):
 
             buffers = context.buffers(self.layer_id)
             meta = context.attention_for(self.layer_id)
-            if (
-                cuda_kernels.is_available()
-                and buffers.codec in (RAW_CODEC, FP8_E4M3_CODEC)
-            ):
+            if buffers.codec in (RAW_CODEC, FP8_E4M3_CODEC):
                 q = torch.empty(
                     (rows, self.num_heads, self.head_dim), dtype=qkv.dtype, device=qkv.device
                 )
-                fused_ok = cuda_kernels.fused_qkv_qknorm_rope_store(
-                    qkv,
-                    self.q_norm.weight if self.q_norm is not None else None,
-                    self.k_norm.weight if self.k_norm is not None else None,
-                    self.rotary.cache if self.rotary is not None else None,
-                    context.positions if self.rotary is not None else None,
-                    meta.slot_mapping,
-                    q,
-                    buffers.k,
-                    buffers.v,
-                    num_heads=self.num_heads,
-                    num_kv_heads=self.num_kv_heads,
-                    head_dim=self.head_dim,
-                    rotary_dim=self.rotary.rotary_dim if self.rotary is not None else 0,
-                    interleaved=self.rotary.interleaved if self.rotary is not None else False,
-                    layout=buffers.layout,
-                    is_fp8=(buffers.codec == FP8_E4M3_CODEC),
-                    eps=self.q_norm.eps if self.q_norm is not None else 1e-6,
-                    k_scale=buffers.k_scale,
-                    v_scale=buffers.v_scale,
-                )
+                fused_ok = False
+                if cuda_kernels.is_available():
+                    fused_ok = cuda_kernels.fused_qkv_qknorm_rope_store(
+                        qkv,
+                        self.q_norm.weight if self.q_norm is not None else None,
+                        self.k_norm.weight if self.k_norm is not None else None,
+                        self.rotary.cache if self.rotary is not None else None,
+                        context.positions if self.rotary is not None else None,
+                        meta.slot_mapping,
+                        q,
+                        buffers.k,
+                        buffers.v,
+                        num_heads=self.num_heads,
+                        num_kv_heads=self.num_kv_heads,
+                        head_dim=self.head_dim,
+                        rotary_dim=self.rotary.rotary_dim if self.rotary is not None else 0,
+                        interleaved=self.rotary.interleaved if self.rotary is not None else False,
+                        layout=buffers.layout,
+                        is_fp8=(buffers.codec == FP8_E4M3_CODEC),
+                        eps=self.q_norm.eps if self.q_norm is not None else 1e-6,
+                        k_scale=buffers.k_scale,
+                        v_scale=buffers.v_scale,
+                    )
+                if not fused_ok:
+                    from ayaka.ops.backends.triton import fused_ops as triton_fused
+
+                    fused_ok = triton_fused.triton_qkv_qknorm_rope_store(
+                        qkv,
+                        self.q_norm.weight if self.q_norm is not None else None,
+                        self.k_norm.weight if self.k_norm is not None else None,
+                        self.rotary.cache if self.rotary is not None else None,
+                        context.positions if self.rotary is not None else None,
+                        meta.slot_mapping,
+                        q,
+                        buffers.k,
+                        buffers.v,
+                        num_heads=self.num_heads,
+                        num_kv_heads=self.num_kv_heads,
+                        head_dim=self.head_dim,
+                        rotary_dim=self.rotary.rotary_dim if self.rotary is not None else 0,
+                        interleaved=self.rotary.interleaved if self.rotary is not None else False,
+                        layout=buffers.layout,
+                        is_fp8=(buffers.codec == FP8_E4M3_CODEC),
+                        eps=self.q_norm.eps if self.q_norm is not None else 1e-6,
+                    )
                 if fused_ok:
                     attended = torch.empty_like(q)
                     self._attention.attend(

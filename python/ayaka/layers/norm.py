@@ -43,6 +43,17 @@ class RMSNorm(nn.Module):
             normed = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)
             return (normed * (1.0 + self.weight.float())).to(x.dtype)
         out = torch.empty_like(x)
+        if x.is_cuda:
+            from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+            if cuda_kernels.is_available() and cuda_kernels.fused_rms_norm(
+                x, self.weight, out, eps=self.eps
+            ):
+                return out
+            from ayaka.ops.backends.triton import fused_ops as triton_fused
+
+            if triton_fused.triton_rms_norm(x, self.weight, out, eps=self.eps):
+                return out
         self._ops.rms_norm(x, self.weight, out, eps=self.eps)
         return out
 
@@ -52,6 +63,17 @@ class RMSNorm(nn.Module):
             residual.add_(x)
             x.copy_(self.forward(residual))
             return
+        if x.is_cuda:
+            from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+            if cuda_kernels.is_available() and cuda_kernels.fused_add_rms_norm(
+                x, residual, self.weight, eps=self.eps
+            ):
+                return
+            from ayaka.ops.backends.triton import fused_ops as triton_fused
+
+            if triton_fused.triton_fused_add_rms_norm(x, residual, self.weight, eps=self.eps):
+                return
         self._ops.fused_add_rms_norm(x, residual, self.weight, eps=self.eps)
 
 

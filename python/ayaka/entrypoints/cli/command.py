@@ -189,7 +189,22 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
     disk_kv_max_mb = int(getattr(args, "disk_kv_max_mb", 8192))
     paged_expert_slots = int(getattr(args, "paged_expert_slots", 0))
     mlp_vram_fraction = float(getattr(args, "mlp_vram_fraction", 1.0))
-    scheduler_backend = cast("SchedulerBackendName", getattr(args, "scheduler_backend", "python"))
+    scheduler_backend = cast("SchedulerBackendName", getattr(args, "scheduler_backend", "auto"))
+    raw_graph_buckets = getattr(args, "graph_buckets", None)
+    device_cfg = DeviceConfig(
+        device=args.device,
+        dtype=_DTYPES[args.dtype],
+        backends=tuple(name.strip() for name in args.backends.split(",") if name.strip()),
+        cuda_graph=args.cuda_graph,
+        vision_load=args.vision_load,
+    )
+    if raw_graph_buckets:
+        device_cfg = dataclasses.replace(
+            device_cfg,
+            graph_buckets=tuple(
+                int(part.strip()) for part in str(raw_graph_buckets).split(",") if part.strip()
+            ),
+        )
     speculative = SpeculativeConfig(
         enabled=args.speculative != "off",
         method="lookup" if args.speculative == "off" else args.speculative,
@@ -207,13 +222,7 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
         source=ModelSourceConfig(
             args.model, revision=args.revision, tokenizer=args.tokenizer, offline=args.offline
         ),
-        device=DeviceConfig(
-            device=args.device,
-            dtype=_DTYPES[args.dtype],
-            backends=tuple(name.strip() for name in args.backends.split(",") if name.strip()),
-            cuda_graph=args.cuda_graph,
-            vision_load=args.vision_load,
-        ),
+        device=device_cfg,
         cache=cache,
         scheduler=SchedulerConfig(
             max_running=max_running,

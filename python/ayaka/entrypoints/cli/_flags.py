@@ -229,6 +229,12 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         "a GPU, --no-cuda-graph runs every step eagerly",
     )
     where.add_argument(
+        "--graph-buckets",
+        default=None,
+        metavar="LIST",
+        help="decode batch sizes captured in CUDA graphs, comma separated (default: 1,2,4,8,16,32)",
+    )
+    where.add_argument(
         "--structured-backend",
         choices=("llguidance", "xgrammar"),
         default="llguidance",
@@ -362,9 +368,9 @@ def _scheduling_flags(command: argparse.ArgumentParser) -> None:
     order.add_argument(
         "--max-tokens-per-step",
         type=int,
-        default=2048,
+        default=8192,
         metavar="N",
-        help="most prompt tokens one prefill step computes, capped by the memory plan (2048)",
+        help="most prompt tokens one prefill step computes, capped by the memory plan (8192)",
     )
     order.add_argument(
         "--mixed-batches",
@@ -396,9 +402,9 @@ def _scheduling_flags(command: argparse.ArgumentParser) -> None:
     )
     order.add_argument(
         "--scheduler-backend",
-        choices=("python", "rust"),
-        default="python",
-        help="scheduler implementation backend: python or rust (ayaka_native PyO3) (python)",
+        choices=("auto", "python", "rust"),
+        default="auto",
+        help="scheduler implementation backend: auto, python, or rust (ayaka_native PyO3) (auto)",
     )
 
 

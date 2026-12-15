@@ -27,6 +27,11 @@ __all__ = [
     "build_decode_metadata_gpu",
     "fp8_host_decode",
     "fp8_host_encode",
+    "fused_add_rms_norm",
+    "fused_argmax",
+    "fused_qkv_qknorm_rope_store",
+    "fused_rms_norm",
+    "fused_silu_and_mul",
     "gdn_commit_factors",
     "gdn_verify_factor",
     "is_available",
@@ -41,6 +46,7 @@ __all__ = [
     "sealkv_rdma_unpack_blocks",
     "sealkv_seal_blocks",
     "sealkv_unseal_blocks",
+    "set_l2_persist_window",
     "sphere_topk_cofetch",
     "symm_allreduce_1shot",
     "wht_int4_decode",
@@ -346,23 +352,107 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
 
     if hasattr(lib, "ayaka_fused_qkv_qknorm_rope_store"):
         lib.ayaka_fused_qkv_qknorm_rope_store.argtypes = [
-            c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
-            c_i32, c_i32, c_i32, c_i32, c_i32, c_i32, c_i32, c_i32, c_i32, c_i32,
-            c_f32, c_f32, c_f32, c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_f32,
+            c_f32,
+            c_f32,
+            c_vp,
         ]
         lib.ayaka_fused_qkv_qknorm_rope_store.restype = c_i32
 
+    if hasattr(lib, "ayaka_fused_qkv_qknorm_rope_store_i32pos"):
+        lib.ayaka_fused_qkv_qknorm_rope_store_i32pos.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_f32,
+            c_f32,
+            c_f32,
+            c_vp,
+        ]
+        lib.ayaka_fused_qkv_qknorm_rope_store_i32pos.restype = c_i32
+
     if hasattr(lib, "ayaka_fused_add_rms_norm"):
         lib.ayaka_fused_add_rms_norm.argtypes = [
-            c_vp, c_vp, c_vp, c_i32, c_i32, c_f32, c_i32, c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_f32,
+            c_i32,
+            c_vp,
         ]
         lib.ayaka_fused_add_rms_norm.restype = c_i32
 
+    if hasattr(lib, "ayaka_fused_rms_norm"):
+        lib.ayaka_fused_rms_norm.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_f32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_fused_rms_norm.restype = c_i32
+
     if hasattr(lib, "ayaka_fused_silu_and_mul"):
         lib.ayaka_fused_silu_and_mul.argtypes = [
-            c_vp, c_vp, c_i32, c_i32, c_i32, c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_vp,
         ]
         lib.ayaka_fused_silu_and_mul.restype = c_i32
+
+    if hasattr(lib, "ayaka_fused_argmax"):
+        lib.ayaka_fused_argmax.argtypes = [
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_fused_argmax.restype = c_i32
 
     if hasattr(lib, "ayaka_set_l2_persist_window"):
         lib.ayaka_set_l2_persist_window.argtypes = [c_vp, ctypes.c_uint64, c_f32, c_vp]
@@ -1340,29 +1430,66 @@ def fused_qkv_qknorm_rope_store(
     lib = _require_lib()
     if not hasattr(lib, "ayaka_fused_qkv_qknorm_rope_store"):
         return False
-    qkv_c = qkv.contiguous()
+    torch = require_torch(capability="ops.cuda")
+    qkv_c = qkv if qkv.is_contiguous() else qkv.contiguous()
     num_rows = int(qkv_c.shape[0])
     if num_rows == 0:
         return True
     block_size = int(k_cache.shape[1] if layout is KVLayoutKind.NHD else k_cache.shape[2])
     layout_code = _LAYOUT_NHD if layout is KVLayoutKind.NHD else _LAYOUT_HND
-    pos64 = (
-        positions.to(dtype=slot_mapping.dtype).contiguous()
-        if positions is not None
-        else None
+    use_i32_pos = (
+        positions is not None
+        and positions.dtype == torch.int32
+        and hasattr(lib, "ayaka_fused_qkv_qknorm_rope_store_i32pos")
     )
-    qn_ptr = q_norm_weight.contiguous().data_ptr() if q_norm_weight is not None else 0
-    kn_ptr = k_norm_weight.contiguous().data_ptr() if k_norm_weight is not None else 0
-    cs_ptr = cos_sin_cache.float().contiguous().data_ptr() if cos_sin_cache is not None else 0
-    pos_ptr = pos64.data_ptr() if pos64 is not None else 0
+    if positions is None:
+        pos_tensor: Tensor | None = None
+    elif use_i32_pos:
+        pos_tensor = positions if positions.is_contiguous() else positions.contiguous()
+    else:
+        pos_tensor = (
+            positions
+            if (positions.dtype == torch.int64 and positions.is_contiguous())
+            else positions.to(dtype=torch.int64).contiguous()
+        )
+    qn_ptr = (
+        (q_norm_weight if q_norm_weight.is_contiguous() else q_norm_weight.contiguous()).data_ptr()
+        if q_norm_weight is not None
+        else 0
+    )
+    kn_ptr = (
+        (k_norm_weight if k_norm_weight.is_contiguous() else k_norm_weight.contiguous()).data_ptr()
+        if k_norm_weight is not None
+        else 0
+    )
+    cs_ptr = (
+        (
+            cos_sin_cache
+            if (cos_sin_cache.dtype == torch.float32 and cos_sin_cache.is_contiguous())
+            else cos_sin_cache.float().contiguous()
+        ).data_ptr()
+        if cos_sin_cache is not None
+        else 0
+    )
+    pos_ptr = pos_tensor.data_ptr() if pos_tensor is not None else 0
+    slots_c = (
+        slot_mapping
+        if (slot_mapping.dtype == torch.int64 and slot_mapping.is_contiguous())
+        else slot_mapping.to(dtype=torch.int64).contiguous()
+    )
+    fn = (
+        lib.ayaka_fused_qkv_qknorm_rope_store_i32pos
+        if use_i32_pos
+        else lib.ayaka_fused_qkv_qknorm_rope_store
+    )
     rc = int(
-        lib.ayaka_fused_qkv_qknorm_rope_store(
+        fn(
             ctypes.c_void_p(qkv_c.data_ptr()),
             ctypes.c_void_p(qn_ptr),
             ctypes.c_void_p(kn_ptr),
             ctypes.c_void_p(cs_ptr),
             ctypes.c_void_p(pos_ptr),
-            ctypes.c_void_p(slot_mapping.contiguous().data_ptr()),
+            ctypes.c_void_p(slots_c.data_ptr()),
             ctypes.c_void_p(q_out.data_ptr()),
             ctypes.c_void_p(k_cache.data_ptr()),
             ctypes.c_void_p(v_cache.data_ptr()),
@@ -1398,14 +1525,17 @@ def fused_add_rms_norm(
     lib = _require_lib()
     if not hasattr(lib, "ayaka_fused_add_rms_norm"):
         return False
+    if not x.is_contiguous() or (residual is not None and not residual.is_contiguous()):
+        return False
     flat_x = x.view(-1, x.shape[-1])
     num_rows, hidden = int(flat_x.shape[0]), int(flat_x.shape[1])
     res_ptr = residual.view(-1, hidden).data_ptr() if residual is not None else 0
+    w_c = weight if weight.is_contiguous() else weight.contiguous()
     rc = int(
         lib.ayaka_fused_add_rms_norm(
             ctypes.c_void_p(flat_x.data_ptr()),
             ctypes.c_void_p(res_ptr),
-            ctypes.c_void_p(weight.contiguous().data_ptr()),
+            ctypes.c_void_p(w_c.data_ptr()),
             num_rows,
             hidden,
             float(eps),
@@ -1418,12 +1548,50 @@ def fused_add_rms_norm(
     return True
 
 
+def fused_rms_norm(
+    x: Tensor,
+    weight: Tensor,
+    out: Tensor,
+    *,
+    eps: float = 1e-6,
+) -> bool:
+    """Universal SM 80+ vectorized 1-pass RMSNorm on CUDA."""
+    lib = _require_lib()
+    if not hasattr(lib, "ayaka_fused_rms_norm"):
+        return False
+    if not out.is_contiguous():
+        return False
+    flat_x = (x if x.is_contiguous() else x.contiguous()).view(-1, x.shape[-1])
+    flat_out = out.view(-1, out.shape[-1])
+    num_rows, hidden = int(flat_x.shape[0]), int(flat_x.shape[1])
+    w_c = weight if weight.is_contiguous() else weight.contiguous()
+    rc = int(
+        lib.ayaka_fused_rms_norm(
+            ctypes.c_void_p(flat_x.data_ptr()),
+            ctypes.c_void_p(w_c.data_ptr()),
+            ctypes.c_void_p(flat_out.data_ptr()),
+            num_rows,
+            hidden,
+            float(eps),
+            _dtype_code(flat_x),
+            ctypes.c_void_p(_current_stream_ptr(flat_x)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_fused_rms_norm failed with status {rc}")
+    return True
+
+
 def fused_silu_and_mul(gate_up: Tensor, out: Tensor) -> bool:
     """Universal SM 80+ 1-pass SiLU(gate) * up activation on CUDA."""
     lib = _require_lib()
     if not hasattr(lib, "ayaka_fused_silu_and_mul"):
         return False
-    flat_gu = gate_up.reshape(-1, gate_up.shape[-1]).contiguous()
+    if not out.is_contiguous():
+        return False
+    flat_gu = (gate_up if gate_up.is_contiguous() else gate_up.contiguous()).reshape(
+        -1, gate_up.shape[-1]
+    )
     num_rows = int(flat_gu.shape[0])
     inter = int(flat_gu.shape[1]) // 2
     rc = int(
@@ -1438,6 +1606,30 @@ def fused_silu_and_mul(gate_up: Tensor, out: Tensor) -> bool:
     )
     if rc != 0:
         raise BackendError(f"ayaka_fused_silu_and_mul failed with status {rc}")
+    return True
+
+
+def fused_argmax(logits: Tensor, out: Tensor) -> bool:
+    """Universal SM 80+ 1-launch deterministic smallest-id argmax on CUDA."""
+    lib = _require_lib()
+    if not hasattr(lib, "ayaka_fused_argmax"):
+        return False
+    if not out.is_contiguous():
+        return False
+    logits_c = logits if logits.is_contiguous() else logits.contiguous()
+    num_rows, vocab = int(logits_c.shape[0]), int(logits_c.shape[1])
+    rc = int(
+        lib.ayaka_fused_argmax(
+            ctypes.c_void_p(logits_c.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            num_rows,
+            vocab,
+            _dtype_code(logits_c),
+            ctypes.c_void_p(_current_stream_ptr(logits_c)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_fused_argmax failed with status {rc}")
     return True
 
 

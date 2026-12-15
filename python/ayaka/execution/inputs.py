@@ -422,18 +422,20 @@ class InputBuilder:
         rows[count:] = 0
 
         logit_counts = step.rows_per_request
-        greedy = self._sampling_batch(step, logit_counts).all_greedy
-        for buffer, neutral in (
-            (self._seeds, 0),
-            (self._positions, 0),
-            (self._sequences, 0),
-            (self._temperature, 1.0),
-            (self._top_k, 0),
-            (self._top_p, 1.0),
-            (self._min_p, 0.0),
-        ):
-            buffer.array[total_rows:bucket] = neutral
-            buffer.push(bucket)
+        _, greedy = self._fill_sampling_host(step, logit_counts)
+        if not greedy:
+            for buffer, neutral in (
+                (self._seeds, 0),
+                (self._positions, 0),
+                (self._sequences, 0),
+                (self._temperature, 1.0),
+                (self._top_k, 0),
+                (self._top_p, 1.0),
+                (self._min_p, 0.0),
+            ):
+                if total_rows < bucket:
+                    buffer.array[total_rows:bucket] = neutral
+                buffer.push(bucket)
 
         return StagedVerify(
             bucket=bucket,
@@ -571,24 +573,28 @@ class InputBuilder:
             self._state_slots.array[count:bucket] = 0
             self._state_slots.push(bucket)
 
-        logit_counts = (1,) * count
-        greedy = self._sampling_batch(step, logit_counts).all_greedy
-        for buffer, neutral in (
-            (self._seeds, 0),
-            (self._positions, 0),
-            (self._temperature, 0.0),
-            (self._top_k, 0),
-            (self._top_p, 1.0),
-            (self._min_p, 0.0),
-        ):
-            buffer.array[count:bucket] = neutral
-            buffer.push(bucket)
+        all_greedy = all(params.is_greedy for params in step.sampling_params)
+        if not all_greedy:
+            logit_counts = (1,) * count
+            self._fill_sampling_host(step, logit_counts)
+            for buffer, neutral in (
+                (self._seeds, 0),
+                (self._positions, 0),
+                (self._sequences, 0),
+                (self._temperature, 0.0),
+                (self._top_k, 0),
+                (self._top_p, 1.0),
+                (self._min_p, 0.0),
+            ):
+                if count < bucket:
+                    buffer.array[count:bucket] = neutral
+                buffer.push(bucket)
         return StagedDecode(
             bucket=bucket,
             count=count,
             kv_lengths=self._graph_lengths[:bucket],
             block_rows=group_rows[0],
-            all_greedy=greedy,
+            all_greedy=all_greedy,
             group_block_rows=tuple(group_rows),
             state_slots=self._state_slots.device[:bucket]
             if (step.state_slots or self._has_linear_attention)
@@ -670,7 +676,9 @@ class InputBuilder:
         self._logit_rows.push(written)
         return tuple(counts)
 
-    def _sampling_batch(self, step: StepInput, logit_counts: tuple[int, ...]) -> SamplingBatch:
+    def _fill_sampling_host(
+        self, step: StepInput, logit_counts: tuple[int, ...]
+    ) -> tuple[int, bool]:
         written = 0
         greedy = True
         for index, taken in enumerate(logit_counts):
@@ -697,16 +705,21 @@ class InputBuilder:
             self._top_p.array[span] = top_p
             self._min_p.array[span] = min_p
             written += taken
-        for buffer in (
-            self._seeds,
-            self._positions,
-            self._sequences,
-            self._temperature,
-            self._top_k,
-            self._top_p,
-            self._min_p,
-        ):
-            buffer.push(written)
+        return written, greedy
+
+    def _sampling_batch(self, step: StepInput, logit_counts: tuple[int, ...]) -> SamplingBatch:
+        written, greedy = self._fill_sampling_host(step, logit_counts)
+        if not greedy:
+            for buffer in (
+                self._seeds,
+                self._positions,
+                self._sequences,
+                self._temperature,
+                self._top_k,
+                self._top_p,
+                self._min_p,
+            ):
+                buffer.push(written)
         return SamplingBatch(
             seeds=self._seeds.device[:written],
             positions=self._positions.device[:written],

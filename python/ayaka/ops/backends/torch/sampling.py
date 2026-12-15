@@ -120,6 +120,11 @@ def argmax(logits: torch.Tensor, out: torch.Tensor) -> None:
     op = "sampling.argmax"
     _check_logits(op, logits)
     require_like(op, "out", out, logits.shape[:1], torch.int64)
+    if logits.is_cuda:
+        from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+        if cuda_kernels.is_available() and cuda_kernels.fused_argmax(logits, out):
+            return
     wide = logits.float()
     ids = torch.arange(wide.shape[-1], device=wide.device)
     # The smallest id among the maxima; torch.argmax does not promise which one it returns.

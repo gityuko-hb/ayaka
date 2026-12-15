@@ -290,27 +290,44 @@ class GraphRunner:
         builder = self._builder
         results: list[CapturedBucket] = []
         self._pool = torch.cuda.graph_pool_handle()
+        kept_buckets: list[int] = []
         for bucket in reversed(self._buckets):
             started = time.monotonic()
             torch.cuda.synchronize(self._device)
             before = torch.cuda.memory_reserved(self._device)
-            metas = tuple(
-                attention.graph_metadata(
-                    bucket, builder.max_blocks, builder.block_size, self._device
-                )
-                for _ in range(builder.num_groups)
-            )
-            self._meta[bucket] = metas
-            for greedy in (True, False):
-                for masked in (False, True):
-                    self._graphs[bucket, greedy, masked] = self._capture_one(
-                        bucket, greedy, masked, metas
+            try:
+                metas = tuple(
+                    attention.graph_metadata(
+                        bucket, builder.max_blocks, builder.block_size, self._device
                     )
-            torch.cuda.synchronize(self._device)
-            after = torch.cuda.memory_reserved(self._device)
-            results.append(
-                CapturedBucket(bucket, max(after - before, 0), time.monotonic() - started)
-            )
+                    for _ in range(builder.num_groups)
+                )
+                self._meta[bucket] = metas
+                for greedy in (True, False):
+                    for masked in (False, True):
+                        self._graphs[bucket, greedy, masked] = self._capture_one(
+                            bucket, greedy, masked, metas
+                        )
+                torch.cuda.synchronize(self._device)
+                after = torch.cuda.memory_reserved(self._device)
+                kept_buckets.append(bucket)
+                results.append(
+                    CapturedBucket(bucket, max(after - before, 0), time.monotonic() - started)
+                )
+            except torch.cuda.OutOfMemoryError as exc:
+                if bucket == 1:
+                    raise
+                self._meta.pop(bucket, None)
+                for greedy in (True, False):
+                    for masked in (False, True):
+                        self._graphs.pop((bucket, greedy, masked), None)
+                torch.cuda.empty_cache()
+                logger.warning(
+                    "dropping decode CUDA graph bucket %d due to out-of-memory: %s",
+                    bucket,
+                    exc,
+                )
+        self._buckets = tuple(sorted(kept_buckets))
         results.reverse()
         kept_verify: list[int] = []
         for vbucket in reversed(self._verify_buckets):

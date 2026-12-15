@@ -431,7 +431,7 @@ def stage_graph_step(
         )
     real = lengths > 0
     positions = torch.where(real, lengths - 1, 0)
-    block = block_rows.long().gather(1, (positions // block_size)[:, None])[:, 0]
+    block = block_rows[torch.arange(requests), positions // block_size].long()
     staging.positions.copy_(positions)
     staging.slot_mapping.copy_(torch.where(real, block * block_size + positions % block_size, 0))
     staging.kv_lengths.copy_(kv_lengths)
