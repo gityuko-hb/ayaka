@@ -572,9 +572,7 @@ def lut3_linear(
 
         if cuda_kernels.is_available():
             try:
-                cuda_kernels.lut3_linear(
-                    x, qweight, scales, lut, bias, out, group_size=group_size
-                )
+                cuda_kernels.lut3_linear(x, qweight, scales, lut, bias, out, group_size=group_size)
                 return
             except BackendError:
                 pass

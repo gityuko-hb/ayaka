@@ -103,9 +103,7 @@ def pack_lut3_weights(indices: torch.Tensor) -> torch.Tensor:
 def unpack_lut3_weights(qweight: torch.Tensor) -> torch.Tensor:
     """Unpack ``[N, (K // 32) * 3]`` int32 words into ``[N, K]`` int64 indices in ``[0..7]``."""
     if qweight.ndim != 2 or qweight.shape[1] % LUT3_WORDS_PER_BLOCK != 0:
-        raise ValueError(
-            f"qweight must be 2D [N, 3*blocks], got {list(qweight.shape)}"
-        )
+        raise ValueError(f"qweight must be 2D [N, 3*blocks], got {list(qweight.shape)}")
     out_features = qweight.shape[0]
     num_blocks = qweight.shape[1] // LUT3_WORDS_PER_BLOCK
     words = qweight.to(torch.int64).reshape(out_features, num_blocks, LUT3_WORDS_PER_BLOCK)

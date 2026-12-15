@@ -146,9 +146,7 @@ def _encode_frame(kind: int, payload: bytes) -> tuple[bytearray, int, int, int]:
 def _decode_frame(raw: memoryview, expected_kind: int) -> bytes:
     if len(raw) < _HEADER_SIZE:
         raise ValueError("corrupt L3 disk cache entry: truncated header")
-    magic, kind, _pad, ver, _flags, payload_len = struct.unpack(
-        _HEADER_FMT, raw[:_HEADER_SIZE]
-    )
+    magic, kind, _pad, ver, _flags, payload_len = struct.unpack(_HEADER_FMT, raw[:_HEADER_SIZE])
     if magic != _MAGIC or ver != 1:
         raise ValueError("corrupt L3 disk cache entry: invalid magic or version")
     if kind != expected_kind:

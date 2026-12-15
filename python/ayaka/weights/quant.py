@@ -105,9 +105,7 @@ class QuantFormat:
                 )
         elif self.producer == "lut3":
             if self.weight_dtype is not DType.INT3:
-                raise ValueError(
-                    f"lut3 weight_dtype must be int3, got {self.weight_dtype.label}"
-                )
+                raise ValueError(f"lut3 weight_dtype must be int3, got {self.weight_dtype.label}")
         elif self.producer in ("awq", "gptq") or (
             self.producer == "compressed-tensors" and self.weight_dtype is DType.INT4
         ):

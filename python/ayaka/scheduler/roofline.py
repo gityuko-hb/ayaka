@@ -61,11 +61,11 @@ class SpilledSegment:
 class HardwareProfile:
     """Observed or probed host/link throughput in SI units (bytes/s, FLOP/s, seconds)."""
 
-    bw_pcie_bps: float          # e.g. 52.8e9 (PCIe Gen5) or 25.0e9 (PCIe Gen4)
-    bw_cpu_bps: float           # e.g. 62.0e9 (DDR5 effective CPU GEMV read)
-    bw_dram_total_bps: float    # e.g. 80.0e9 (shared DRAM ceiling under concurrent DMA+CPU)
-    f_cpu_flops: float          # e.g. 1.5e12 (desktop Zen 5 quantized GEMV compute)
-    t_sync_s: float = 6e-6      # doorbell cuStreamWaitValue64 latency (~6 us/layer)
+    bw_pcie_bps: float  # e.g. 52.8e9 (PCIe Gen5) or 25.0e9 (PCIe Gen4)
+    bw_cpu_bps: float  # e.g. 62.0e9 (DDR5 effective CPU GEMV read)
+    bw_dram_total_bps: float  # e.g. 80.0e9 (shared DRAM ceiling under concurrent DMA+CPU)
+    f_cpu_flops: float  # e.g. 1.5e12 (desktop Zen 5 quantized GEMV compute)
+    t_sync_s: float = 6e-6  # doorbell cuStreamWaitValue64 latency (~6 us/layer)
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,7 +73,7 @@ class RooflineDecision:
     """Per-step execution choice returned by :class:`OnlineRooflineSwitcher`."""
 
     path: ExecutionPath
-    q_star: float               # PCIe share in [0.0, 1.0] (1.0 for STREAM, 0.0 for CPU)
+    q_star: float  # PCIe share in [0.0, 1.0] (1.0 for STREAM, 0.0 for CPU)
     b_eff: int
     b_star: float
     est_cpu_s: float
@@ -171,17 +171,23 @@ class OnlineRooflineSwitcher:
             )
 
         t_stream = segment.nbytes / self._bw_pcie
-        t_cpu = max(
-            segment.nbytes / self._bw_cpu,
-            (2.0 * segment.num_params * b_eff) / self._f_cpu,
-        ) + segment.num_sync_points * self._t_sync
+        t_cpu = (
+            max(
+                segment.nbytes / self._bw_cpu,
+                (2.0 * segment.num_params * b_eff) / self._f_cpu,
+            )
+            + segment.num_sync_points * self._t_sync
+        )
 
         bw_cpu_eff = min(self._bw_cpu, (self._f_cpu * segment.bits) / (16.0 * b_eff))
         q_star = self._bw_pcie / (self._bw_pcie + bw_cpu_eff)
-        t_hybrid = max(
-            segment.nbytes / (self._bw_pcie + bw_cpu_eff),
-            segment.nbytes / self._bw_dram,
-        ) + segment.num_sync_points * self._t_sync
+        t_hybrid = (
+            max(
+                segment.nbytes / (self._bw_pcie + bw_cpu_eff),
+                segment.nbytes / self._bw_dram,
+            )
+            + segment.num_sync_points * self._t_sync
+        )
 
         # Prefill always streams spilled weights to GPU (amortizes bytes across chunk).
         if is_prefill:

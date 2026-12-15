@@ -39,8 +39,8 @@ def _init_triton() -> bool:
         return _available
     _probed = True
     try:
-        import triton  # pyright: ignore[reportMissingImports]
-        import triton.language as tl  # pyright: ignore[reportMissingImports]
+        import triton  # pyright: ignore[reportMissingImports, reportMissingTypeStubs]
+        import triton.language as tl  # pyright: ignore[reportMissingImports, reportMissingTypeStubs]
     except Exception:
         _available = False
         return False

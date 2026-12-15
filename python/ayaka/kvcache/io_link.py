@@ -280,9 +280,7 @@ class UnifiedIoLink:
         )
         return rc == 0
 
-    def submit_batch_sync(
-        self, items: Sequence[IoBatchItem], *, coalesce: bool = True
-    ) -> None:
+    def submit_batch_sync(self, items: Sequence[IoBatchItem], *, coalesce: bool = True) -> None:
         """Execute a batch of 4 KiB-aligned Arena reads/writes synchronously via native IoRing."""
         if not items:
             return

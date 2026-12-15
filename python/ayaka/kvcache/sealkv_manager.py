@@ -578,9 +578,9 @@ class SealKVSessionManager:
             return False
         next_len = len(req.token_ids) + 1
         # Stay strictly inside current raw block so neither step N nor N+1 crosses a boundary.
-        return (next_len % SEALKV_BLOCK_SIZE) != 0 and (
-            next_len + 1
-        ) <= len(req.signed_blocks) * SEALKV_BLOCK_SIZE
+        return (next_len % SEALKV_BLOCK_SIZE) != 0 and (next_len + 1) <= len(
+            req.signed_blocks
+        ) * SEALKV_BLOCK_SIZE
 
     def can_overlap_decode(
         self,

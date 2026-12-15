@@ -72,10 +72,10 @@ def snapshot_bytes_per_token(spec: RecurrentStateSpec) -> int:
 class LayerFactorBuffers:
     """Per-layer fp32 factor-buffer views indexed by flat verified row ``[0..max_rows)``."""
 
-    stash_u: Tensor      # [max_rows, HV, V] fp32
-    stash_k: Tensor      # [max_rows, HV, K] fp32
+    stash_u: Tensor  # [max_rows, HV, V] fp32
+    stash_k: Tensor  # [max_rows, HV, K] fp32
     stash_g_cum: Tensor  # [max_rows, HV] fp32
-    stash_g: Tensor      # [max_rows, HV] fp32
+    stash_g: Tensor  # [max_rows, HV] fp32
 
 
 def _empty_conv_tails() -> dict[int, Tensor]:

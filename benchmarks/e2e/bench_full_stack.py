@@ -230,9 +230,7 @@ def _bench_split_mlp(iters: int) -> list[dict[str, Any]]:
                 "M": batch_m,
                 "double_buf_pcie_ms": round(t_stream, 4),
                 "host_spilled_mb": round(split_stream.host_weight_bytes / 1e6, 2),
-                "effective_gbps": round(
-                    split_stream.host_weight_bytes / (t_stream * 1e6), 2
-                ),
+                "effective_gbps": round(split_stream.host_weight_bytes / (t_stream * 1e6), 2),
             }
         )
     return results
@@ -281,9 +279,7 @@ def _bench_gdn_verify(iters: int) -> dict[str, Any]:
             out,
             scale=scale,
         )
-        gdn_commit_factors(
-            state, slots, acc_counts, acc_rows, u_buf, k_buf, g_cum, g_buf, mode=1
-        )
+        gdn_commit_factors(state, slots, acc_counts, acc_rows, u_buf, k_buf, g_cum, g_buf, mode=1)
     torch.cuda.synchronize()
     s1, e1 = torch.cuda.Event(True), torch.cuda.Event(True)
     s2, e2 = torch.cuda.Event(True), torch.cuda.Event(True)
@@ -309,9 +305,7 @@ def _bench_gdn_verify(iters: int) -> dict[str, Any]:
     e1.record()
     s2.record()
     for _ in range(iters):
-        gdn_commit_factors(
-            state, slots, acc_counts, acc_rows, u_buf, k_buf, g_cum, g_buf, mode=1
-        )
+        gdn_commit_factors(state, slots, acc_counts, acc_rows, u_buf, k_buf, g_cum, g_buf, mode=1)
     e2.record()
     torch.cuda.synchronize()
     snapshot_bytes = depth * state.numel() * 4
@@ -448,9 +442,7 @@ def _run_compare(args: argparse.Namespace) -> dict[str, Any]:
 
     ayaka_runs: dict[str, Any] = {}
     with LLM.from_config(cfg) as llm:
-        _ = llm.generate(
-            DEFAULT_PROMPTS[0][1], SamplingParams(temperature=0.0, max_tokens=16)
-        )
+        _ = llm.generate(DEFAULT_PROMPTS[0][1], SamplingParams(temperature=0.0, max_tokens=16))
         if torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats()
         for name, prompt in DEFAULT_PROMPTS:
@@ -496,9 +488,7 @@ def _run_compare(args: argparse.Namespace) -> dict[str, Any]:
         baselines[b_name] = {
             "url": b_url,
             "prompts": b_runs,
-            "median_ttft_ms": round(
-                statistics.median(r["ttft_ms"] for r in b_runs.values()), 2
-            ),
+            "median_ttft_ms": round(statistics.median(r["ttft_ms"] for r in b_runs.values()), 2),
         }
 
     return {

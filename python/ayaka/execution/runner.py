@@ -733,9 +733,7 @@ class ModelRunner:
                 self._graph is not None
                 and self._graph.bucket_for(step) is not None
                 and not self._needs_controls(step)
-                and self._sealkv_manager.can_overlap_decode(
-                    step.request_ids, step.start_positions
-                )
+                and self._sealkv_manager.can_overlap_decode(step.request_ids, step.start_positions)
             )
         return True
 

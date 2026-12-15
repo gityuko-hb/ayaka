@@ -474,11 +474,7 @@ class PagedExpertPool:
         w_gu = gate_up_host[expert_id]
         w_dn = down_host[expert_id]
         inner = self.intermediate_size
-        if (
-            w_gu.dtype == torch.bfloat16
-            and w_dn.dtype == torch.bfloat16
-            and has_native_cpu_simd()
-        ):
+        if w_gu.dtype == torch.bfloat16 and w_dn.dtype == torch.bfloat16 and has_native_cpu_simd():
             # Wave P3: Zero-copy AVX-512/AVX2 BF16 GEMV directly from pinned host RAM
             hidden = cpu_bf16_gemv(x_cpu, w_gu)
             act = functional.silu(hidden[..., :inner]) * hidden[..., inner:]

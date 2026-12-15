@@ -130,11 +130,11 @@ class DSparkGDNCostModel:
 
     bias_ms: float = 1.0
     alpha_per_req_ms: float = 0.25
-    weight_base_ms: float = 14.0      # resident ~14 ms; spilled 8 GB Gen5 ~151.5 ms
-    weight_ridge_tokens: int = 24     # RTX 5070 Ti W4A16 VRAM ridge ~24.5; PCIe5 ~416
-    weight_slope_ms: float = 0.55     # compute slope above ridge
+    weight_base_ms: float = 14.0  # resident ~14 ms; spilled 8 GB Gen5 ~151.5 ms
+    weight_ridge_tokens: int = 24  # RTX 5070 Ti W4A16 VRAM ridge ~24.5; PCIe5 ~416
+    weight_slope_ms: float = 0.55  # compute slope above ridge
     c_gdn_per_token_ms: float = 0.15  # varlen GDN verify cost per row
-    c_commit_ms: float = 0.35         # delayed factor-buffer commit
+    c_commit_ms: float = 0.35  # delayed factor-buffer commit
 
     def step_time_ms(self, batch_size: int, total_rows: int) -> float:
         """Predict verification step latency in milliseconds for ``(batch_size, M)``."""
