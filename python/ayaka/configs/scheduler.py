@@ -91,7 +91,7 @@ class SchedulerConfig(ConfigMixin):
     mixed_batches: bool = False
     async_scheduling: bool = False
     max_in_flight: int = 1
-    backend: SchedulerBackendName = "python"
+    backend: SchedulerBackendName = "auto"
 
     def __post_init__(self) -> None:
         if self.max_running is not None:

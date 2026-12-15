@@ -328,7 +328,8 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         "--disk-kv-dir",
         default=None,
         metavar="DIR",
-        help="directory for L3 NVMe Direct I/O disk KV store (off by default)",
+        help="directory for the disk KV store (off by default); the KV cache does not use the "
+        "store while serving yet",
     )
     where.add_argument(
         "--disk-kv-max-mb",
@@ -404,7 +405,8 @@ def _scheduling_flags(command: argparse.ArgumentParser) -> None:
         "--scheduler-backend",
         choices=("auto", "python", "rust"),
         default="auto",
-        help="scheduler implementation backend: auto, python, or rust (ayaka_native PyO3) (auto)",
+        help="scheduler implementation to ask for: auto, python or rust (ayaka_native). The engine "
+        "runs the Python scheduler with every value for now (auto)",
     )
 
 

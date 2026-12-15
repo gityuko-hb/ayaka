@@ -179,7 +179,7 @@ def test_cli_flags_and_removed_flags_fail_fast(tmp_path: Path) -> None:
             "--backends",
             "cuda,torch",
             "--kv-dtype",
-            "sealkv_k4v2",
+            "fp8",
             "--host-kv",
             "--host-kv-codec",
             "wht_int4",
@@ -200,7 +200,7 @@ def test_cli_flags_and_removed_flags_fail_fast(tmp_path: Path) -> None:
         ]
     )
     cfg = _engine_config(args)
-    assert cfg.cache.kv_dtype == "sealkv_k4v2"
+    assert cfg.cache.kv_dtype == "fp8"
     assert cfg.host_memory.enabled is True
     assert cfg.host_memory.host_codec == "wht_int4"
     assert cfg.host_memory.disk_kv_dir == str(tmp_path)

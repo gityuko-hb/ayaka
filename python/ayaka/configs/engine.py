@@ -182,6 +182,13 @@ class EngineConfig(ConfigMixin):
                 "SealKV KV compression does not combine with MTP speculative decoding yet; "
                 "use --kv-dtype auto or another speculative method",
             )
+        if self.cache.kv_dtype.startswith("sealkv_") and self.host_memory.enabled:
+            raise ConfigError(
+                "engine.host_memory",
+                "SEALKV_WITH_HOST_KV",
+                "the host KV tier copies the plain KV pool, which a SealKV engine does not use; "
+                "use --kv-dtype auto or drop --host-kv",
+            )
 
     @property
     def tokenizer_config(self) -> TokenizerConfig:

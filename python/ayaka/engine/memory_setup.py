@@ -98,6 +98,10 @@ def configure_disk_kv(config: EngineConfig) -> DiskKVStore | None:
         config.host_memory.disk_kv_max_mb,
         store.backend,
     )
+    _LOG.warning(
+        "host_memory.disk_kv_dir: the KV cache does not write to or read from the disk store yet, "
+        "so this setting has no effect on serving"
+    )
     return store
 
 
