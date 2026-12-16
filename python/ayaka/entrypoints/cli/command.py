@@ -231,6 +231,7 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
             preemption_policy=args.preemption_policy,
             mixed_batches=args.mixed_batches,
             async_scheduling=args.async_scheduling,
+            max_in_flight=int(getattr(args, "max_in_flight", 1)),
             backend=scheduler_backend,
         ),
         host_memory=HostMemoryConfig(

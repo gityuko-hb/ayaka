@@ -938,18 +938,15 @@ class ModelRunner:
             start + rows
             for start, rows in zip(step.start_positions, step.rows_per_request, strict=True)
         ]
-        req_of_row_list: list[int] = []
-        for idx, rows in enumerate(step.rows_per_request):
-            req_of_row_list.extend([idx] * rows)
-        req_of_row = torch.tensor(req_of_row_list, dtype=torch.int32, device=self._device)
         is_decode = step.mode is ForwardMode.DECODE and all(r == 1 for r in step.rows_per_request)
         return mgr.make_step_view(
             step.request_ids,
             self._sealkv_layer_id_to_idx,
             kv_lengths,
-            req_of_row,
+            inputs.attention.request_of_row,
             inputs.attention.positions,
             is_decode=is_decode,
+            host_rows=step.rows_per_request,
         )
 
     def _context(

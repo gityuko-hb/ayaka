@@ -77,6 +77,8 @@ def plan(
     kv_lengths: torch.Tensor,
     block_rows: torch.Tensor,
     block_size: int,
+    *,
+    host_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> AttentionMetadata:
     op = "attention.plan"
     require_index_tensor(op, "rows_per_request", rows_per_request, ndim=1)
@@ -91,15 +93,18 @@ def plan(
         )
     if block_size < 1:
         raise BackendError(f"{op}: block_size must be positive, got {block_size}")
-    rows, lengths = _host_ints(rows_per_request), _host_ints(kv_lengths)
+    counts, sizes, pages = host_inputs or (rows_per_request, kv_lengths, block_rows)
+    rows, lengths = _host_ints(counts), _host_ints(sizes)
     _check_step(op, mode, rows, lengths)
+    _check_table(op, pages, lengths, block_size, has_rows=sum(rows) > 0)
 
     device = rows_per_request.device
     table = block_rows.to(torch.int64)
-    _check_table(op, table, lengths, block_size, has_rows=sum(rows) > 0)
 
     rows64, lengths64 = rows_per_request.to(torch.int64), kv_lengths.to(torch.int64)
-    request_of_row = torch.repeat_interleave(torch.arange(batch, device=device), rows64)
+    request_of_row = torch.repeat_interleave(
+        torch.arange(batch, device=device), rows64, output_size=sum(rows)
+    )
     first_row = torch.cumsum(rows64, dim=0) - rows64
     within = torch.arange(sum(rows), device=device) - first_row[request_of_row]
     row_length = lengths64[request_of_row]

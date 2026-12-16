@@ -408,6 +408,13 @@ def _scheduling_flags(command: argparse.ArgumentParser) -> None:
         help="scheduler implementation to ask for: auto, python or rust (ayaka_native). The engine "
         "runs the Python scheduler with every value for now (auto)",
     )
+    order.add_argument(
+        "--max-in-flight",
+        type=int,
+        default=1,
+        metavar="N",
+        help="maximum overlapped decode steps in flight with --async-scheduling (1)",
+    )
 
 
 def _speculative_flags(command: argparse.ArgumentParser) -> None:
