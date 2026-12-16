@@ -405,8 +405,8 @@ def _scheduling_flags(command: argparse.ArgumentParser) -> None:
         "--scheduler-backend",
         choices=("auto", "python", "rust"),
         default="auto",
-        help="scheduler implementation to ask for: auto, python or rust (ayaka_native). The engine "
-        "runs the Python scheduler with every value for now (auto)",
+        help="scheduler implementation: auto/python use the Python scheduler; rust opts into "
+        "ayaka_native.NativeSchedulerCore when built and supported (auto)",
     )
 
 

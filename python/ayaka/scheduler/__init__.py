@@ -23,6 +23,7 @@ if TYPE_CHECKING:
         StepComposer,
         StrictSplitComposer,
     )
+    from ayaka.scheduler.native import NativeScheduler
     from ayaka.scheduler.preemption import (
         DropRecomputePolicy,
         PreemptionPolicy,
@@ -49,6 +50,7 @@ __all__ = [
     "ExecutionPath",
     "HardwareProfile",
     "MixedBudgetComposer",
+    "NativeScheduler",
     "NativeSchedulerAdapter",
     "OnlineRooflineSwitcher",
     "PreemptState",
@@ -82,6 +84,7 @@ _EXPORTS = {
         "resolve_scheduler_backend",
     ),
     "composer": ("ComposedStep", "MixedBudgetComposer", "StepComposer", "StrictSplitComposer"),
+    "native": ("NativeScheduler",),
     "preemption": (
         "DropRecomputePolicy",
         "PreemptState",

@@ -1027,3 +1027,51 @@ class TestMixedBatches:
 
         assert step is not None
         assert rid("a") not in step.request_ids or rid("bb") not in step.request_ids
+
+
+class TestNativeScheduler:
+    """End-to-end Rust NativeScheduler parity: prefill, decode, run_ahead, zero-copy table sync."""
+
+    def test_sync_and_run_ahead(self) -> None:
+        from ayaka.scheduler.backend import native_scheduler_available
+        from ayaka.scheduler.native import NativeScheduler
+
+        if not native_scheduler_available():
+            pytest.skip("ayaka_native Rust extension not available on sys.path")
+
+        kv = make_kv(64, max_requests=8, max_blocks=16)
+        sched = NativeScheduler(
+            SchedulerConfig(mixed_batches=True, async_scheduling=True, backend="rust"),
+            kv,
+            max_model_len=256,
+            eos_token_ids=(999,),
+            clock=Clock(),
+        )
+        sched.add_request(make_request("r1", 20, max_tokens=4))
+        s1 = sched.schedule()
+        assert s1 is not None
+        assert s1.mode is ForwardMode.PREFILL
+        assert len(s1.table_updates) > 0
+        assert int(kv.table.rows[0, s1.batch_rows[0], 0]) > 0
+        sched.update(StepOutput(step_id=s1.step_id, request_ids=s1.request_ids, tokens=((42,),)))
+        evs = sched.take_events()
+        assert len(evs) == 1
+        assert evs[0].token_ids == (42,)
+        assert not evs[0].finished
+
+        s2 = sched.schedule()
+        assert s2 is not None
+        assert s2.mode is ForwardMode.DECODE
+        assert s2.tokens == ((42,),)
+        s3 = sched.run_ahead(lambda _: True)
+        assert s3 is not None
+        assert s3.mode is ForwardMode.DECODE
+        assert s3.tokens == ((-1,),)
+        sched.update(StepOutput(step_id=s2.step_id, request_ids=s2.request_ids, tokens=((43,),)))
+        assert sched.take_events()[0].token_ids == (43,)
+        sched.update(StepOutput(step_id=s3.step_id, request_ids=s3.request_ids, tokens=((999,),)))
+        e3 = sched.take_events()
+        assert len(e3) == 1
+        assert e3[0].finished
+        assert e3[0].token_ids == (999,)
+        assert not sched.has_unfinished

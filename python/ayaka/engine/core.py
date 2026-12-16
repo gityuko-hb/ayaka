@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     from ayaka.kvcache.manager import KVCacheManager
     from ayaka.memory.budget import BudgetPlan
     from ayaka.metrics.manager import StatLoggerManager
+    from ayaka.scheduler.native import NativeScheduler
     from ayaka.scheduler.scheduler import Scheduler
     from ayaka.scheduler.stats import SchedulerStats
     from ayaka.scheduler.step import StepOutput
@@ -107,7 +108,7 @@ class EngineCore:
     def __init__(
         self,
         *,
-        scheduler: Scheduler,
+        scheduler: Scheduler | NativeScheduler,
         runner: ModelRunner,
         kv: KVCacheManager,
         input_processor: InputProcessor,
@@ -233,7 +234,7 @@ class EngineCore:
         )
 
     @property
-    def scheduler(self) -> Scheduler:
+    def scheduler(self) -> Scheduler | NativeScheduler:
         """The scheduler, for reading its counters; requests go through the engine."""
         return self._scheduler
 

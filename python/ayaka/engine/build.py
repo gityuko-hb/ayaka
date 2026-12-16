@@ -77,6 +77,7 @@ if TYPE_CHECKING:
     from ayaka.memory.budget import BudgetPlan
     from ayaka.metrics.loggers import StatLogger
     from ayaka.ops.backend import OpsBackend
+    from ayaka.scheduler.native import NativeScheduler
     from ayaka.tokenizers.contracts import LoadedTokenizer
 
 __all__ = ["STATS_LOG_INTERVAL", "EnginePlan", "build_engine", "plan_engine"]
@@ -760,13 +761,51 @@ def build_engine(
         speculation.controller,
         speculation.lookahead,
     )
-    scheduler = Scheduler(
-        config.scheduler,
-        kv,
-        max_model_len=context,
-        max_chunk_tokens=plan.max_chunk_tokens,
-        eos_token_ids=service.eos_token_ids,
+    from ayaka.scheduler.backend import resolve_scheduler_backend
+
+    sealkv_active = isinstance(group, KVGroup) and group.spec.is_sealkv
+    backend_info = resolve_scheduler_backend(config.scheduler.backend)
+    native_supported = (
+        proposer is None
+        and state_group is None
+        and not sealkv_active
+        and kv.host_store is None
+        and config.scheduler.max_in_flight == 1
+        and not any(
+            kv.loop_share_source(i) is not None or kv.coupled_group(i) is not None
+            for i in range(len(kv.groups))
+        )
     )
+    scheduler: Scheduler | NativeScheduler
+    if backend_info.requested == "rust" and backend_info.active == "rust" and native_supported:
+        from ayaka.scheduler.native import NativeScheduler
+
+        scheduler = NativeScheduler(
+            config.scheduler,
+            kv,
+            max_model_len=context,
+            max_chunk_tokens=plan.max_chunk_tokens,
+            eos_token_ids=service.eos_token_ids,
+        )
+        logger.info("scheduler backend: rust (ayaka_native.NativeSchedulerCore)")
+    else:
+        if (
+            backend_info.requested == "rust"
+            and backend_info.active == "rust"
+            and not native_supported
+        ):
+            logger.info(
+                "scheduler backend 'rust' requested, falling back to python "
+                "(requires standard KV without speculative/recurrent/sealkv/host_kv/"
+                "multi-in-flight)"
+            )
+        scheduler = Scheduler(
+            config.scheduler,
+            kv,
+            max_model_len=context,
+            max_chunk_tokens=plan.max_chunk_tokens,
+            eos_token_ids=service.eos_token_ids,
+        )
     max_rows = ModelRunner.required_rows(
         token_budget=scheduler.token_budget,
         max_running=scheduler.max_running,
