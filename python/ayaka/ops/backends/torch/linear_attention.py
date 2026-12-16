@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import cast
+import itertools
+from typing import NamedTuple, cast
 
 import torch
 from torch.nn import functional
@@ -15,8 +16,10 @@ from ayaka.ops.backends.torch._checks import (
 )
 
 __all__ = [
+    "GatedDeltaFactors",
     "causal_conv1d",
     "gated_delta_rule",
+    "gated_delta_verify",
     "kda_recurrence",
     "validate_conv1d_inputs",
     "validate_delta_inputs",
@@ -356,3 +359,78 @@ def kda_recurrence(
         out=out,
         per_channel_g=True,
     )
+
+
+class GatedDeltaFactors(NamedTuple):
+    """Per-token updates that allow later replay of an accepted prefix."""
+
+    keys: torch.Tensor
+    updates: torch.Tensor
+    decay: torch.Tensor
+    slots: tuple[int, ...]
+    offsets: tuple[int, ...]
+
+
+def gated_delta_verify(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    ssm_state: torch.Tensor,
+    state_slots: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    *,
+    scale: float | None = None,
+    use_qk_l2norm: bool = True,
+) -> tuple[torch.Tensor, GatedDeltaFactors]:
+    """Evaluate linear draft chains, leaving all live slots untouched.
+
+    Slot zero is padding. Empty chains are permitted. Offsets must cover all
+    rows and active slots must be distinct. The scratch contains no full
+    per-token state snapshots.
+    """
+    op = "linear_attention.gated_delta_verify"
+    output = torch.zeros_like(v)
+    rows, key_heads, value_heads, key_width, _ = validate_delta_inputs(
+        op, q, k, v, g, beta, ssm_state, state_slots, output, per_channel_g=False
+    )
+    require_index_tensor(op, "cu_seqlens", cu_seqlens, ndim=1)
+    offsets = tuple(_host_ints(cu_seqlens))
+    slots = tuple(_host_ints(state_slots))
+    if (
+        len(offsets) != len(slots) + 1
+        or offsets[0] != 0
+        or offsets[-1] != rows
+        or any(start > stop for start, stop in itertools.pairwise(offsets))
+    ):
+        raise BackendError(f"{op}: offsets must partition all draft rows")
+    if any(slot < 0 or slot >= ssm_state.shape[0] for slot in slots):
+        raise BackendError(f"{op}: slot outside the state pool")
+    active = [slot for slot in slots if slot]
+    if len(set(active)) != len(active):
+        raise BackendError(f"{op}: duplicate active slot")
+    queries = q.float()
+    keys = k.float()
+    if use_qk_l2norm:
+        queries = _l2_normalize(queries)
+        keys = _l2_normalize(keys)
+    queries = queries * (key_width**-0.5 if scale is None else scale)
+    repeat = value_heads // key_heads
+    keys = keys.repeat_interleave(repeat, dim=1)
+    queries = queries.repeat_interleave(repeat, dim=1)
+    decay = torch.exp(g.float())
+    updates = torch.zeros_like(v, dtype=torch.float32)
+    for request, slot in enumerate(slots):
+        if slot == 0:
+            continue
+        state = ssm_state[slot].float()
+        for row in range(offsets[request], offsets[request + 1]):
+            decayed = state * decay[row, :, None, None]
+            key = keys[row].unsqueeze(-1)
+            prediction = (decayed * key).sum(dim=-2)
+            update = (v[row].float() - prediction) * beta[row].float().unsqueeze(-1)
+            updates[row].copy_(update)
+            state = decayed + key * update.unsqueeze(-2)
+            output[row].copy_((state * queries[row].unsqueeze(-1)).sum(dim=-2))
+    return output, GatedDeltaFactors(keys, updates, decay, slots, offsets)
