@@ -125,3 +125,46 @@ def test_mixed_routes_stay_together_when_they_fit() -> None:
         [(indices, slots)] = list(pool.batches("L", gate_up, down, routes))
         assert torch.equal(pool.down[slots.long()].flatten(), routes.flatten()[indices])
     assert (pool.hits, pool.misses) == (2, 4)
+
+
+@pytest.mark.unit
+def test_frequency_eviction_protects_the_whole_routed_group() -> None:
+    pool = ExpertPool(2, 1, 1, device="cpu", dtype=torch.float32, eviction="lfu")
+    gate_up = torch.ones((6, 2, 1))
+    down = torch.arange(6, dtype=torch.float32).view(6, 1, 1)
+
+    def route(experts: list[int]) -> None:
+        visited: list[int] = []
+        for positions, slots in pool.batches(
+            "layer", gate_up, down, torch.tensor([experts], dtype=torch.int32)
+        ):
+            selected = [experts[index] for index in positions.tolist()]
+            assert pool.down[slots.long()].flatten().tolist() == selected
+            visited.extend(positions.tolist())
+        assert sorted(visited) == list(range(len(experts)))
+
+    for _ in range(4):
+        route([0])
+    route([1])
+    route([2])
+    hits = pool.hits
+    route([0])
+    assert pool.hits == hits + 1
+    route([2, 3])
+    route([4, 5, 4, 0, 1])
+    pool.clear()
+    assert (pool.hits, pool.misses, pool.uploaded_bytes) == (0, 0, 0)
+    route([5, 3])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("capacity", [1, 2, 3])
+def test_frequency_eviction_matches_resident_execution_after_reload(capacity: int) -> None:
+    pool = ExpertPool(capacity, 16, 12, device="cpu", dtype=torch.float32, eviction="lfu")
+    first, cached_first = _pair(pool, 11)
+    second, cached_second = _pair(pool, 17)
+    rows = torch.randn(8, 16, generator=torch.Generator().manual_seed(10))
+    for resident, cached in ((first, cached_first), (second, cached_second), (first, cached_first)):
+        torch.testing.assert_close(cached(rows), resident(rows), rtol=1e-5, atol=1e-5)
+    cached_first.load_state_dict(second.state_dict())
+    torch.testing.assert_close(cached_first(rows), second(rows), rtol=1e-5, atol=1e-5)
