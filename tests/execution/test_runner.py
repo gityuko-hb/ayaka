@@ -307,3 +307,34 @@ class TestStepErrors:
         [event] = stack.scheduler.take_events()
         assert event.finish_reason is FinishReason.ERROR
         stack.kv.check_integrity()
+
+
+def test_full_queue_rejects_launch_before_input_staging(monkeypatch: pytest.MonkeyPatch) -> None:
+    stack = build_tiny_stack(max_tokens_per_step=64)
+    scheduler, runner = stack.scheduler, stack.runner
+    prompt = _prompt(31, 7)
+    scheduler.add_request(_request("a", prompt, max_tokens=5))
+    prefill = scheduler.schedule()
+    assert prefill is not None
+    scheduler.update(runner.execute(prefill))
+    first = scheduler.schedule()
+    assert first is not None
+    launched = runner.launch(first)
+    ahead = scheduler.run_ahead(runner.can_run_ahead)
+    assert ahead is not None
+    second = runner.launch(ahead)
+
+    def unexpected_staging(*args: object, **kwargs: object) -> None:
+        pytest.fail("full queue reached input staging")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(runner.builder), "build", unexpected_staging)
+        with pytest.raises(EngineError, match="unread"):
+            runner.launch(ahead)
+    with pytest.raises(EngineError, match="oldest"):
+        runner.collect(second)
+    scheduler.update(runner.collect(launched))
+    scheduler.update(runner.collect(second))
+    with pytest.raises(EngineError, match="oldest"):
+        runner.collect(launched)
+    assert _run(stack)["a"] == greedy_reference(stack.state, stack.config, prompt, 5)
