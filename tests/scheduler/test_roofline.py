@@ -1,0 +1,87 @@
+"""Unit tests for OnlineRooflineSwitcher (EMA bandwidth tracking, hysteresis)."""
+
+from __future__ import annotations
+
+import pytest
+
+from ayaka.scheduler.roofline import (
+    ExecutionPath,
+    HardwareProfile,
+    OnlineRooflineSwitcher,
+    SpilledSegment,
+    crossover_batch_size,
+)
+
+pytestmark = pytest.mark.unit
+
+
+def _gen5_profile() -> HardwareProfile:
+    return HardwareProfile(
+        pcie_bytes_per_second=52.8e9,
+        host_bytes_per_second=62.0e9,
+        shared_bytes_per_second=62.0e9,
+        cpu_flops_per_second=1.5e12,
+    )
+
+
+def test_crossover_batch_size_and_hysteresis_switching() -> None:
+    profile = _gen5_profile()
+    crossover_rows = crossover_batch_size(profile, bits=4.25)
+    assert 7.0 < crossover_rows < 8.0
+
+    gibibyte = 1024**3
+    switcher = OnlineRooflineSwitcher(profile, hysteresis_steps=3)
+    segment = SpilledSegment(nbytes=8 * gibibyte, bits=4.25, num_sync_points=64)
+
+    # Low batch (B_eff = 1): CPU beats PCIe streaming.
+    first_decision = switcher.decide(segment, effective_rows=1)
+    assert first_decision.path is ExecutionPath.CPU
+
+    # Verify window (B_eff = 12 > B*): requires 3 consecutive hysteresis steps to flip.
+    assert switcher.decide(segment, effective_rows=12).path is ExecutionPath.CPU
+    assert switcher.decide(segment, effective_rows=12).path is ExecutionPath.CPU
+    switched_decision = switcher.decide(segment, effective_rows=12)
+    assert switched_decision.path is ExecutionPath.HYBRID
+    assert 0.55 < switched_decision.stream_fraction < 0.70
+    assert switched_decision.est_stream_s < switched_decision.est_cpu_s
+    assert switched_decision.switched is True
+
+    # Prefill streams the weights regardless of the decode policy.
+    switcher_pf = OnlineRooflineSwitcher(profile, hysteresis_steps=1)
+    assert (
+        switcher_pf.decide(segment, effective_rows=512, is_prefill=True).path
+        is ExecutionPath.STREAM
+    )
+
+
+def test_ema_bandwidth_observations_adapt_profile() -> None:
+    profile = _gen5_profile()
+    switcher = OnlineRooflineSwitcher(profile, ema_alpha=0.5, hysteresis_steps=1)
+    before = switcher.profile.pcie_bytes_per_second
+    switcher.observe(pcie_bps=10e9)
+    assert switcher.profile.pcie_bytes_per_second < before
+
+    before_cpu = switcher.profile.host_bytes_per_second
+    switcher.observe(cpu_bps=20e9)
+    assert switcher.profile.host_bytes_per_second < before_cpu
+
+
+def test_prefill_bypasses_decode_hysteresis_without_replacing_the_decode_choice() -> None:
+    switcher = OnlineRooflineSwitcher(_gen5_profile(), hysteresis_steps=3)
+    segment = SpilledSegment(nbytes=8 * 1024**3, bits=4.25)
+    assert switcher.decide(segment, effective_rows=1).path is ExecutionPath.CPU
+    assert (
+        switcher.decide(segment, effective_rows=512, is_prefill=True).path is ExecutionPath.STREAM
+    )
+    assert switcher.decide(segment, effective_rows=1).path is ExecutionPath.CPU
+
+
+def test_invalid_samples_leave_the_previous_profile_intact() -> None:
+    switcher = OnlineRooflineSwitcher(_gen5_profile())
+    with pytest.raises(ValueError, match="observations"):
+        switcher.observe(pcie_bps=100, cpu_flops=float("inf"))
+    assert switcher.profile == _gen5_profile()
+    with pytest.raises(ValueError, match="smoothing"):
+        OnlineRooflineSwitcher(_gen5_profile(), ema_alpha=2.0)
+    with pytest.raises(ValueError, match="throughput"):
+        HardwareProfile(0, 1, 1, 1)
