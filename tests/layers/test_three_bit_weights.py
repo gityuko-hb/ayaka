@@ -2,14 +2,15 @@
 
 import pytest
 
-from ayaka.layers.quantization.lut3 import (
+torch = pytest.importorskip("torch")
+
+from ayaka.layers.quantization.lut3 import (  # noqa: E402
     dequantize_lut3_weights,
     pack_lut3_weights,
     quantize_lut3_weights,
     unpack_lut3_weights,
 )
 
-torch = pytest.importorskip("torch")
 pytestmark = pytest.mark.unit
 
 
