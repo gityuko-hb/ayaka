@@ -17,6 +17,7 @@ from ayaka.ops.backends.torch._checks import (
 
 __all__ = [
     "GatedDeltaFactors",
+    "LinearVerifyScratch",
     "causal_conv1d",
     "gated_delta_rule",
     "gated_delta_verify",
@@ -434,3 +435,78 @@ def gated_delta_verify(
             state = decayed + key * update.unsqueeze(-2)
             output[row].copy_((state * queries[row].unsqueeze(-1)).sum(dim=-2))
     return output, GatedDeltaFactors(keys, updates, decay, slots, offsets)
+
+
+class LinearVerifyScratch:
+    """Single-use Torch reference for resolving or discarding verified chains.
+
+    Callers serialize access to the state pool. Keep one snapshot per active
+    request so stale results cannot overwrite a newer state, even in inference
+    mode where tensor version counters are unavailable.
+    """
+
+    def __init__(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        ssm_state: torch.Tensor,
+        state_slots: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        *,
+        scale: float | None = None,
+        use_qk_l2norm: bool = True,
+    ) -> None:
+        self.output, self._factors = gated_delta_verify(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            ssm_state,
+            state_slots,
+            cu_seqlens,
+            scale=scale,
+            use_qk_l2norm=use_qk_l2norm,
+        )
+        self._pool = ssm_state
+        self._initial = {slot: ssm_state[slot].clone() for slot in self._factors.slots if slot}
+        self._finished = False
+
+    def _check_open(self) -> None:
+        if self._finished:
+            raise BackendError("draft verification has already been resolved")
+
+    def discard(self) -> None:
+        """Reject every draft without writing to the state pool."""
+        self._check_open()
+        self._finished = True
+        self._initial.clear()
+
+    def commit(self, accepted: tuple[int, ...]) -> None:
+        """Replay the requested prefix for each chain after validating the whole batch."""
+        self._check_open()
+        factors = self._factors
+        if len(accepted) != len(factors.slots):
+            raise BackendError("expected one accepted count per chain")
+        pending: dict[int, torch.Tensor] = {}
+        for index, (slot, count) in enumerate(zip(factors.slots, accepted, strict=True)):
+            start = factors.offsets[index]
+            length = factors.offsets[index + 1] - start
+            if type(count) is not int or not 0 <= count <= length or (not slot and count):
+                raise BackendError("invalid accepted prefix length")
+            if count == 0:
+                continue
+            if not torch.equal(self._initial[slot], self._pool[slot]):
+                raise BackendError("recurrent state changed after verification")
+            state = self._initial[slot].float()
+            for row in range(start, start + count):
+                state = state * factors.decay[row, :, None, None] + factors.keys[row].unsqueeze(
+                    -1
+                ) * factors.updates[row].unsqueeze(-2)
+            pending[slot] = state
+        for slot, state in pending.items():
+            self._pool[slot].copy_(state)
+        self.discard()
