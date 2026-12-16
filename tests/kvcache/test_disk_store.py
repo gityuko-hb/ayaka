@@ -1,0 +1,71 @@
+"""A disk store counts the records left by the previous process."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import pytest
+
+from ayaka.kvcache.disk_store import DISK_KV_ALIGN_BYTES, DiskKVStore
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+pytestmark = pytest.mark.unit
+
+
+def test_reopen_counts_existing_entries_and_preserves_recent_reads(tmp_path: Path) -> None:
+    block = b"a" * 16
+    state = b"b" * 16
+    new = b"c" * 16
+    budget = 2 * DISK_KV_ALIGN_BYTES
+    initial = DiskKVStore(tmp_path, max_bytes=budget, min_free_bytes=0)
+    assert initial.put_block(block, b"original")
+    assert initial.put_state(state, b"state")
+    reopened = DiskKVStore(tmp_path, max_bytes=budget, min_free_bytes=0)
+    assert reopened.stats().used_bytes == budget
+    assert reopened.get_block(block) == b"original"
+    assert reopened.put_block(new, b"new")
+    assert reopened.get_state(state) is None
+    assert reopened.stats().evictions == 1
+    assert reopened.get_block(block) == b"original"
+    assert sum(path.stat().st_size for path in tmp_path.glob("*.ayk")) == budget
+
+
+def test_lower_quota_and_unrelated_files_after_restart(tmp_path: Path) -> None:
+    store = DiskKVStore(tmp_path, max_bytes=8192, min_free_bytes=0)
+    assert store.put_block(b"a" * 16, b"first")
+    assert store.put_state(b"a" * 16, b"second")
+    unrelated = tmp_path / "notes.ayk"
+    unrelated.write_bytes(b"untouched")
+    reopened = DiskKVStore(tmp_path, max_bytes=4096, min_free_bytes=0)
+    assert reopened.stats().num_entries == 1
+    assert reopened.stats().used_bytes == 4096
+    assert unrelated.read_bytes() == b"untouched"
+
+
+def test_failed_replace_keeps_the_original(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    digest = b"a" * 16
+    store = DiskKVStore(tmp_path, max_bytes=4096, min_free_bytes=0)
+    assert store.put_block(digest, b"original")
+    assert not store.put_block(digest, bytes(4096))
+
+    def fail_replace(*args: object) -> None:
+        raise OSError("publish failed")
+
+    monkeypatch.setattr(type(tmp_path), "replace", fail_replace)
+    with pytest.raises(OSError, match="publish failed"):
+        store.put_block(digest, b"replacement")
+    assert store.get_block(digest) == b"original"
+    assert store.stats().used_bytes == 4096
+    assert not list(tmp_path.glob("*.part"))
+
+
+def test_truncated_file_is_a_cache_miss(tmp_path: Path) -> None:
+    digest = b"c" * 16
+    store = DiskKVStore(tmp_path, max_bytes=4096, min_free_bytes=0)
+    assert store.put_block(digest, b"payload")
+    [published] = list(tmp_path.glob("*.ayk"))
+    published.write_bytes(b"bad")
+    assert store.get_block(digest) is None
+    assert store.stats().used_bytes == 0
