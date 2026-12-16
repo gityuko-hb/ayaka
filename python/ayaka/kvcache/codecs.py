@@ -8,10 +8,10 @@ import time.
 
 from __future__ import annotations
 
-import math
 from typing import TYPE_CHECKING, Final, Protocol, cast, runtime_checkable
 
 from ayaka.core.types import KVLayoutKind
+from ayaka.kvcache._hadamard import walsh_hadamard_transform
 from ayaka.kvcache.storage.spec import KVSpec, LatentKVSpec
 from ayaka.utils.torch_memory import empty_host_tensor
 from ayaka.utils.torch_utils import require_torch
@@ -215,35 +215,6 @@ class Fp8HostCodec:
         self._decode_one(v_src, v_dst)
 
 
-def _wht_block_size(head_dim: int) -> int:
-    """Largest power-of-two factor of ``head_dim`` (64 for 64/192/320, 128 for 128, 256 for 256)."""
-    return head_dim & -head_dim
-
-
-def _fwht_last_dim(x: Tensor) -> Tensor:
-    """Apply an orthonormal Sylvester Walsh-Hadamard transform along the last dimension.
-
-    For non-power-of-two supported widths (192 = 3*64, 320 = 5*64), applies a block-diagonal
-    orthonormal ``H_64`` across chunks, preserving exact orthonormality ``H @ H.T == I``.
-    """
-    dim = int(x.shape[-1])
-    block = _wht_block_size(dim)
-    orig_shape = x.shape
-    y = x.reshape(*orig_shape[:-1], dim // block, block)
-    stride = 1
-    while stride < block:
-        y = y.reshape(*y.shape[:-1], block // (2 * stride), 2, stride)
-        left = y[..., 0, :]
-        right = y[..., 1, :]
-        y = left.new_empty(y.shape)
-        y[..., 0, :] = left + right
-        y[..., 1, :] = left - right
-        y = y.reshape(*orig_shape[:-1], dim // block, block)
-        stride *= 2
-    y = y * (1.0 / math.sqrt(block))
-    return y.reshape(orig_shape)
-
-
 def _rademacher_signs(head_dim: int, seed: int, device: object) -> Tensor:
     """Deterministic ``{+1, -1}`` Rademacher diagonal vector for randomized WHT."""
     torch = require_torch(capability="host_kv_codec")
@@ -335,7 +306,7 @@ class WhtInt4HostCodec:
         if dim not in WHT_INT4_SUPPORTED_HEAD_DIMS:
             raise ValueError(f"WhtInt4HostCodec unsupported head_dim={dim}")
         signs = self.signs_for(dim, src.device)
-        rotated = _fwht_last_dim(src.to(torch.float32) * signs)
+        rotated = walsh_hadamard_transform(src.to(torch.float32) * signs)
         amax = rotated.abs().amax(dim=-1, keepdim=True)
         scale = torch.where(amax > 0.0, amax / _INT4_MAX, torch.ones_like(amax))
         q = torch.round(rotated / scale).clamp(-_INT4_MAX, _INT4_MAX).to(torch.int8)
@@ -363,7 +334,7 @@ class WhtInt4HostCodec:
         scale = staged[..., half:].contiguous().view(torch.float32)
         rotated = q * scale
         signs = self.signs_for(dim, dst.device)
-        restored = _fwht_last_dim(rotated) * signs
+        restored = walsh_hadamard_transform(rotated) * signs
         dst.copy_(restored.to(dst.dtype))
 
     def encode_into(self, k_src: Tensor, v_src: Tensor, k_dst: Tensor, v_dst: Tensor) -> None:
