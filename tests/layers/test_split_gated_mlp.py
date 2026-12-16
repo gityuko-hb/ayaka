@@ -2,11 +2,12 @@
 
 import pytest
 
-from ayaka.layers.ffn.dense import GatedActivation, GatedMLP
-from ayaka.ops.backend import load_backend
-from ayaka.utils.dtypes import DType
-
 torch = pytest.importorskip("torch")
+
+from ayaka.layers.ffn.dense import GatedActivation, GatedMLP  # noqa: E402
+from ayaka.ops.backend import load_backend  # noqa: E402
+from ayaka.utils.dtypes import DType  # noqa: E402
+
 pytestmark = pytest.mark.unit
 
 
