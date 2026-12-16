@@ -637,7 +637,7 @@ class Scheduler:
         Returns:
             The next step, now in flight behind the first, or ``None``.
         """
-        if len(self._flights) != 1:
+        if len(self._flights) != 1 or self._flights[0].advanced:
             return None
         flight = self._flights[0]
         if flight.mode is not ForwardMode.DECODE or any(rows != 1 for rows in flight.rows):
@@ -698,13 +698,19 @@ class Scheduler:
         """
         if not self._flights or not self._flights[0].advanced:
             return
+        if len(self._flights) != 1:
+            raise EngineError("drop the planned step before retreating")
         flight = self._flights[0]
+        pending: list[tuple[int, Request]] = []
         for index, request_id in enumerate(flight.request_ids):
             request = self._requests.get(request_id)
             if request is None:
                 continue
+            pending.append((index, request))
             if request.output[-1:] != [placeholder_token(index)]:
                 raise EngineError(f"request {request_id!r} lost its placeholder token")
+        for index, request in pending:
+            request_id = request.request_id
             request.output.pop()
             request.pending = flight.prior[index]
             request.computed -= 1
@@ -741,8 +747,6 @@ class Scheduler:
         if not self._flights:
             raise EngineError("update() called without a step in flight")
         flight = self._flights[0]
-        if output.error is None:
-            self._oom_retried = None
         if output.step_id != flight.step_id or output.request_ids != flight.request_ids:
             raise EngineError(
                 f"update() got an answer for step {output.step_id} {output.request_ids}, "
@@ -750,6 +754,8 @@ class Scheduler:
             )
         if flight.advanced and output.error is not None:
             raise EngineError("an error answer for a step planned ahead of: call retreat() first")
+        if output.error is None:
+            self._oom_retried = None
         self._flights.popleft()
         # A request in the step planned ahead keeps its KV until that step is answered too.
         base_releasable = (

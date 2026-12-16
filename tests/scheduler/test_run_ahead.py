@@ -156,3 +156,41 @@ def test_recover_from_oom_releases_requests_finished_in_the_prior_step() -> None
     assert scheduler.num_awaiting_release == 0
     scheduler.abort(rid("b"))
     assert scheduler._kv.free_counts == free  # pyright: ignore[reportPrivateUsage]
+
+
+def test_must_drop_newer_step_before_undoing_its_inputs() -> None:
+    scheduler = _scheduler()
+    first = _decoding(scheduler, "a")
+    ahead = scheduler.run_ahead(lambda _: True)
+    assert ahead is not None
+    with pytest.raises(EngineError, match="drop"):
+        scheduler.retreat()
+    scheduler.drop_ahead(ahead.step_id)
+    assert scheduler.run_ahead(lambda _: True) is None
+    scheduler.retreat()
+    scheduler.update(_answer(first, 20))
+    request = scheduler.get(rid("a"))
+    assert request is not None
+    assert request.output == [10, 20]
+
+
+def test_missing_later_placeholder_leaves_earlier_request_untouched() -> None:
+    scheduler = _scheduler()
+    first = _decoding(scheduler, "a", "b")
+    ahead = scheduler.run_ahead(lambda _: True)
+    assert ahead is not None
+    scheduler.drop_ahead(ahead.step_id)
+    earlier = scheduler.get(rid("a"))
+    later = scheduler.get(rid("b"))
+    assert earlier is not None
+    assert later is not None
+    before = (list(earlier.output), earlier.pending, earlier.computed)
+    token = later.output.pop()
+    with pytest.raises(EngineError, match="placeholder"):
+        scheduler.retreat()
+    assert (list(earlier.output), earlier.pending, earlier.computed) == before
+    later.output.append(token)
+    scheduler.retreat()
+    scheduler.update(_answer(first, 20, 21))
+    assert earlier.output == [10, 20]
+    assert later.output == [11, 21]
