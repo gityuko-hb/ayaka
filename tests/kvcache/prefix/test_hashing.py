@@ -8,12 +8,14 @@ from dataclasses import replace
 
 import pytest
 
+from ayaka.core.multimodal import ImageSpan
 from ayaka.kvcache.prefix import hashing
 from ayaka.kvcache.prefix.hashing import (
     CACHE_FORMAT_VERSION,
     DIGEST_SIZE,
     ChainRoot,
     chain_digests,
+    image_span_block_aux,
     root_digest,
 )
 
@@ -127,3 +129,61 @@ def test_aux_bytes_change_the_digest() -> None:
     root = root_digest(_IDENTITY, None)
 
     assert chain_digests(root, [1, 2, 3, 4], 4, aux=b"img") != chain_digests(root, [1, 2, 3, 4], 4)
+
+
+def test_nondefault_identity_uses_a_length_prefixed_extended_root() -> None:
+    identity = replace(
+        _IDENTITY, adapter_id="ab", weights_revision="cd", num_loops=2, host_codec="fp8"
+    )
+
+    def field(value: bytes) -> bytes:
+        return struct.pack("<I", len(value)) + value
+
+    payload = (
+        field(b"tiny/abc")
+        + field(b"fp16")
+        + field(b"raw")
+        + struct.pack("<III", 4, 2, 0)
+        + field(b"ab")
+        + field(b"cd")
+        + struct.pack("<I", 2)
+        + field(b"fp8")
+        + field(b"tenant")
+    )
+    assert root_digest(identity, "tenant") == hashlib.blake2b(payload, digest_size=16).digest()
+    identities = [
+        _IDENTITY,
+        replace(_IDENTITY, adapter_id="ab"),
+        replace(_IDENTITY, weights_revision="ab"),
+        replace(_IDENTITY, num_loops=2),
+        replace(_IDENTITY, host_codec="fp8"),
+        identity,
+        replace(identity, adapter_id="a", weights_revision="bcd"),
+    ]
+    assert len({root_digest(item, "tenant") for item in identities}) == len(identities)
+
+
+def test_image_blocks_preserve_plain_prefix_and_separate_image_positions() -> None:
+    root = root_digest(_IDENTITY, None)
+    tokens = list(range(16))
+    span = ImageSpan(image_index=1, token_offset=4, token_count=6)
+    first = image_span_block_aux([span], ["ignored", "first"], 4)
+    changed = image_span_block_aux([span], ["ignored", "second"], 4)
+    moved = image_span_block_aux([replace(span, token_offset=5)], ["ignored", "first"], 4)
+    assert set(first) == {1, 2}
+    plain = chain_digests(root, tokens, 4)
+    chains = [
+        chain_digests(root, tokens, 4, block_aux=metadata) for metadata in (first, changed, moved)
+    ]
+    for chain in chains:
+        assert chain[0] == plain[0]
+    for index in (1, 2, 3):
+        assert len({chain[index] for chain in [plain, *chains]}) == 4
+    assert chains[0][1] != chain_digests(plain[0], tokens[4:8], 4, aux=first[1])[0]
+
+
+def test_reject_missing_or_ambiguous_image_identity() -> None:
+    with pytest.raises(ValueError, match="digest"):
+        image_span_block_aux([ImageSpan(1, 0, 1)], ["only"], 4)
+    with pytest.raises(ValueError, match="lookahead"):
+        chain_digests(bytes(16), [1, 2, 3, 4, 5], 4, lookahead=1, block_aux={0: b"image"})
