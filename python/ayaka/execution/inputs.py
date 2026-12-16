@@ -96,6 +96,7 @@ class InputBuilder:
         target = torch.device(device)
         self._target = target
         self._attention = attention
+        self._plan_with_mirrors = getattr(attention, "plan_with_mirrors", None)
         self._table = table
         self._num_groups = table.num_groups
         self._block_size = block_size
@@ -134,12 +135,13 @@ class InputBuilder:
         self._placeholder_sources = _Mirrored((requests,), torch.int64, target)
         # Host staging of a graph step's lengths and block tables, handed to the backend.
         pinned = target.type != "cpu"
-        self._graph_lengths = torch.zeros(requests, dtype=torch.int32, pin_memory=pinned)
+        # One zero-length entry for verify padding even with every real slot occupied.
+        self._graph_lengths = torch.zeros(requests + 1, dtype=torch.int32, pin_memory=pinned)
         self._graph_rows = tuple(
-            torch.zeros((requests, max_blocks), dtype=torch.int32, pin_memory=pinned)
+            torch.zeros((requests + 1, max_blocks), dtype=torch.int32, pin_memory=pinned)
             for _ in range(self._num_groups)
         )
-        self._verify_rows = torch.zeros(requests, dtype=torch.int32, pin_memory=pinned)
+        self._verify_rows = torch.zeros(requests + 1, dtype=torch.int32, pin_memory=pinned)
         # The token masks the masked graph variants read, made by `graph_mask` (it knows the width).
         self._masks: _Mirrored | None = None
 
@@ -274,6 +276,23 @@ class InputBuilder:
         for group in range(self._num_groups):
             block_rows = self._group_block_rows[group][:count]
             torch.index_select(self._mirrors[group].device, 0, batch_dev, out=block_rows)
+            if self._plan_with_mirrors is not None:
+                host_inputs = (
+                    self._rows_per_request.host[:count],
+                    self._kv_lengths.host[:count],
+                    self._mirrors[group].host[list(batch_rows)],
+                )
+                group_attentions.append(
+                    self._plan_with_mirrors(
+                        step.mode,
+                        rows_dev,
+                        lens_dev,
+                        block_rows,
+                        self._block_size,
+                        host_inputs=host_inputs,
+                    )
+                )
+                continue
             group_attentions.append(
                 self._attention.plan(
                     step.mode,
@@ -404,12 +423,8 @@ class InputBuilder:
         rows_arr = self._verify_rows.numpy()
         rows_arr[:count] = step.rows_per_request
         pad_rows = bucket - total_rows
-        if count < self._max_requests:
-            rows_arr[count] = pad_rows
-            rows_arr[count + 1 :] = 0
-        elif pad_rows > 0:
-            # All max_requests slots are active; cannot add a separate padding request.
-            raise EngineError(f"step {step.step_id}: no padding slot left for bucket {bucket}")
+        rows_arr[count] = pad_rows
+        rows_arr[count + 1 :] = 0
 
         lengths = self._graph_lengths.numpy()
         lengths[:count] = [

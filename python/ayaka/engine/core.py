@@ -560,7 +560,10 @@ class EngineCore:
         if launched is not None:
             self._launched = None
             self._ran_step = True
-            return self._overlap(launched, self._launched_at, 0.0, [])
+            # A history-based proposer needs both committed tokens before drafting again.
+            return self._overlap(
+                launched, self._launched_at, 0.0, [], allow_ahead=runner.proposer is None
+            )
         planned = self._clock()
         step = scheduler.schedule(runner.plan_lookahead())
         schedule_seconds = self._clock() - planned
@@ -612,6 +615,8 @@ class EngineCore:
         started: float,
         schedule_seconds: float,
         outputs: list[RequestOutput],
+        *,
+        allow_ahead: bool = True,
     ) -> list[RequestOutput]:
         """Answer a launched decode step, planning and launching the next one before reading it.
 
@@ -623,7 +628,7 @@ class EngineCore:
         runner = self.runner
         ahead: LaunchedStep | None = None
         ahead_at = 0.0
-        if launched.failed is None:
+        if allow_ahead and launched.failed is None:
             planned = self._clock()
             following = scheduler.run_ahead(runner.can_run_ahead)
             schedule_seconds += self._clock() - planned
