@@ -288,11 +288,23 @@ def device_weights_bytes(model: CausalLM, config: EngineConfig) -> int:
             for blk in moe_blocks:
                 saved += sum(p.numel() * p.element_size() for p in blk.experts.parameters())
             first = moe_blocks[0].experts
-            elem = first.gate_up_proj.element_size()
+            is_fp8 = (
+                model.quant_format is not None
+                and model.config.architecture == "Qwen3_5MoeForConditionalGeneration"
+            )
+            elem = 1 if is_fp8 else first.gate_up_proj.element_size()
             per_slot = (2 * first.intermediate_size * first.hidden_size) + (
                 first.hidden_size * first.intermediate_size
             )
-            pool_bytes += host_cfg.paged_expert_slots * per_slot * elem
+            scale_bytes = 0
+            if is_fp8:
+                scale_bytes = (
+                    (2 * first.intermediate_size // 128) * (first.hidden_size // 128)
+                    + (first.hidden_size // 128) * (first.intermediate_size // 128)
+                ) * 4
+            # PagedExpertPool allocates (slots + 1) rows (incl. zero sentinel) plus slot_table.
+            pool_bytes += (host_cfg.paged_expert_slots + 1) * (per_slot * elem + scale_bytes)
+            pool_bytes += len(moe_blocks) * first.num_experts * 4
     if host_cfg.mlp_vram_fraction < 1.0:
         from ayaka.layers.ffn.dense import GatedMLP
 

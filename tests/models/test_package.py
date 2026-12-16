@@ -44,6 +44,7 @@ def test_the_public_names_are_the_ones_the_tree_lists() -> None:
         "Qwen3ForCausalLM",
         "Qwen3MoeForCausalLM",
         "Qwen3_5ForConditionalGeneration",
+        "Qwen3_5MoeForConditionalGeneration",
         "describe_dflash_bytes",
         "describe_dflash_kv_bytes_per_token",
         "describe_mimo_mtp_bytes",

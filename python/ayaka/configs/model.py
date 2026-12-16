@@ -264,6 +264,7 @@ class ModelConfig(ConfigMixin):
     norm_topk_prob: bool = False
     dense_layers: tuple[int, ...] = ()
     num_shared_experts: int = 0
+    shared_expert_intermediate_size: int = 0
     partial_rotary_factor: float = 1.0
     rope_interleave: bool = False
     layer_types: tuple[str, ...] = ()
@@ -364,6 +365,9 @@ class ModelConfig(ConfigMixin):
     def _check_experts(self) -> None:
         require_int(self.num_experts, "model.num_experts", minimum=0)
         require_int(self.experts_per_token, "model.experts_per_token", minimum=0)
+        require_int(
+            self.shared_expert_intermediate_size, "model.shared_expert_intermediate_size", minimum=0
+        )
         require_int(self.moe_intermediate_size, "model.moe_intermediate_size", minimum=0)
         require_bool(self.norm_topk_prob, "model.norm_topk_prob")
         if not isinstance(cast("object", self.dense_layers), tuple):

@@ -40,7 +40,10 @@ if TYPE_CHECKING:
     from ayaka.models.phi3 import Phi3ForCausalLM
     from ayaka.models.qwen2 import Qwen2ForCausalLM
     from ayaka.models.qwen3 import Qwen3ForCausalLM
-    from ayaka.models.qwen3_5 import Qwen3_5ForConditionalGeneration
+    from ayaka.models.qwen3_5 import (
+        Qwen3_5ForConditionalGeneration,
+        Qwen3_5MoeForConditionalGeneration,
+    )
     from ayaka.models.qwen3_moe import Qwen3MoeForCausalLM
     from ayaka.models.registry import register_model, resolve_model
 
@@ -64,6 +67,7 @@ __all__ = [
     "Qwen3ForCausalLM",
     "Qwen3MoeForCausalLM",
     "Qwen3_5ForConditionalGeneration",
+    "Qwen3_5MoeForConditionalGeneration",
     "describe_dflash_bytes",
     "describe_dflash_kv_bytes_per_token",
     "describe_mimo_mtp_bytes",
@@ -99,7 +103,7 @@ _EXPORTS = {
     "phi3": ("Phi3ForCausalLM",),
     "qwen2": ("Qwen2ForCausalLM",),
     "qwen3": ("Qwen3ForCausalLM",),
-    "qwen3_5": ("Qwen3_5ForConditionalGeneration",),
+    "qwen3_5": ("Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration"),
     "qwen3_moe": ("Qwen3MoeForCausalLM",),
     "registry": ("register_model", "resolve_model"),
 }

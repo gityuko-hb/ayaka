@@ -32,6 +32,7 @@ UNTIED_BY_DEFAULT: Final = frozenset(
         "Qwen3ForCausalLM",
         "Qwen3MoeForCausalLM",
         "Qwen3_5ForConditionalGeneration",
+        "Qwen3_5MoeForConditionalGeneration",
     }
 )
 
@@ -67,6 +68,7 @@ _ROPE_THETA_DEFAULT: Final = {
     "Qwen3ForCausalLM": 10000.0,
     "Qwen3MoeForCausalLM": 10000.0,
     "Qwen3_5ForConditionalGeneration": 10000000.0,
+    "Qwen3_5MoeForConditionalGeneration": 10000000.0,
 }
 
 
@@ -230,6 +232,13 @@ def parse_hf_model_fields(raw_config: Mapping[str, object]) -> dict[str, Any]:
         hidden = found.get("hidden_size")
         if type(hidden) is int:
             found["intermediate_size"] = 4 * hidden
+    text_moe = found.get("architecture") == "Qwen3_5MoeForConditionalGeneration"
+    if text_moe:
+        # The all-sparse checkpoint has no dense FFN width. Keep the shared
+        # expert width independent of both dense and routed projections.
+        shared = config.get("shared_expert_intermediate_size")
+        if shared is not None:
+            found.setdefault("intermediate_size", shared)
     missing = [name for name in ("architecture", *_HF_KEYS) if name not in found]
     if missing:
         raise ModelLoadError(
@@ -260,7 +269,7 @@ def parse_hf_model_fields(raw_config: Mapping[str, object]) -> dict[str, Any]:
     max_positions = cast("int", found["max_position_embeddings"])
     num_layers = cast("int", found["num_layers"])
     rope_fields = _hf_rope(config, architecture, max_positions)
-    vision_raw = raw_config.get("vision_config")
+    vision_raw = None if text_moe else raw_config.get("vision_config")
     vision_cfg = (
         dict(cast("Mapping[str, Any]", vision_raw)) if isinstance(vision_raw, Mapping) else None
     )
@@ -273,6 +282,9 @@ def parse_hf_model_fields(raw_config: Mapping[str, object]) -> dict[str, Any]:
         "num_kv_heads": heads if kv_heads is None else cast("int", kv_heads),
         "head_dim": cast("int", head_dim),
         "intermediate_size": cast("int", found["intermediate_size"]),
+        "shared_expert_intermediate_size": config.get("shared_expert_intermediate_size", 0)
+        if text_moe
+        else 0,
         "max_position_embeddings": max_positions,
         "hidden_act": cast("str", found["hidden_act"]),
         "norm_eps": cast("float", found["norm_eps"]),

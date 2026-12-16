@@ -18,15 +18,18 @@ from ayaka.kvcache.storage.spec import (
 from ayaka.layers.attention.linear import GatedDeltaNetAttention
 from ayaka.layers.embedding.token import LMHead, TokenEmbedding
 from ayaka.layers.ffn.dense import GatedMLP
+from ayaka.layers.ffn.moe import MoEBlock
 from ayaka.layers.linear import Linear
 from ayaka.layers.norm import RMSNorm
 from ayaka.layers.rope import RotaryEmbedding
+from ayaka.models._moe import expert_parts
 from ayaka.models._vision_common import VisionLifecycle
 from ayaka.models._vision_qwen3_5 import Qwen3_5VisionTower
 from ayaka.models.base import CausalLM
 from ayaka.ops.kvcache import RAW_CODEC
 from ayaka.utils.dtypes import DType
 from ayaka.weights.mapping import WeightMapping
+from ayaka.weights.spec import TensorSpec
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -41,7 +44,7 @@ if TYPE_CHECKING:
     from ayaka.ops.backend import OpsBackend
     from ayaka.weights.quant import QuantFormat, QuantPlan
 
-__all__ = ["Qwen3_5ForConditionalGeneration"]
+__all__ = ["Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration"]
 
 _PREFIX: Final = r"model\.(?:language_model\.)?"
 _RENAMES: Final = (
@@ -198,6 +201,46 @@ class _Qwen35FullAttention(nn.Module):
         return self.o_proj(out)
 
 
+class _SparseMLP(MoEBlock):
+    """Normalized top-k routed experts plus an independently gated shared expert."""
+
+    def __init__(
+        self,
+        config: ModelConfig,
+        *,
+        ops: OpsBackend,
+        dtype: torch.dtype,
+        device: torch.device | str | None,
+    ) -> None:
+        super().__init__(
+            config.hidden_size,
+            config.moe_intermediate_size,
+            config.num_experts,
+            config.experts_per_token,
+            renormalize=True,
+            ops=ops,
+            dtype=dtype,
+            device=device,
+        )
+        self.shared_expert = GatedMLP(
+            config.hidden_size,
+            config.shared_expert_intermediate_size,
+            activation="silu",
+            bias=False,
+            ops=ops,
+            dtype=dtype,
+            device=device,
+        )
+        self.shared_expert_gate = Linear(
+            config.hidden_size, 1, bias=False, ops=ops, dtype=dtype, device=device
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return super().forward(x) + torch.sigmoid(self.shared_expert_gate(x)) * self.shared_expert(
+            x
+        )
+
+
 class _Qwen35Block(nn.Module):
     def __init__(
         self,
@@ -265,6 +308,10 @@ class _Qwen35Block(nn.Module):
             dtype=dtype,
             device=device,
         )
+        self.mlp: nn.Module
+        if config.architecture == "Qwen3_5MoeForConditionalGeneration":
+            self.mlp = _SparseMLP(config, ops=ops, dtype=dtype, device=device)
+            return
         mlp_prefix = f"layers.{layer_id}.mlp"
         gate_up_q = quant_fn(f"{mlp_prefix}.gate_up_proj") if quant_fn is not None else None
         down_q = quant_fn(f"{mlp_prefix}.down_proj") if quant_fn is not None else None
@@ -586,6 +633,109 @@ class Qwen3_5ForConditionalGeneration(CausalLM):  # noqa: N801 -- matches Huggin
 
     def _check_part_pattern(self, name: str) -> bool:
         return bool(re.fullmatch(r"layers\.\d+\.mlp\.gate_up_proj\.(weight|bias)", name))
+
+
+class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):  # noqa: N801
+    """Text-only hybrid decoder with separate per-expert checkpoint projections."""
+
+    checkpoint_renames: ClassVar[tuple[tuple[str, str], ...]] = (
+        *_RENAMES,
+        (
+            rf"{_PREFIX}layers\.(\d+)\.mlp\.(gate|shared_expert_gate)\.weight",
+            r"layers.\1.mlp.\2.weight",
+        ),
+        (
+            rf"{_PREFIX}layers\.(\d+)\.mlp\.(experts\.\d+|shared_expert)\.(gate|up|down)_proj\.weight",
+            r"layers.\1.mlp.\2.\3_proj.weight",
+        ),
+    )
+
+    def __init__(
+        self,
+        config: ModelConfig,
+        *,
+        ops: OpsBackend,
+        dtype: DType,
+        device: torch.device | str | None = None,
+        quant: QuantFormat | None = None,
+        quant_plan: QuantPlan | None = None,
+        host_embedding: bool = False,
+    ) -> None:
+        if not config.is_moe or config.dense_layers or not config.shared_expert_intermediate_size:
+            raise ModelLoadError("Qwen3.5 MoE requires routed and shared experts in every layer")
+        if quant is not None and (quant.producer != "fp8" or quant.block != (128, 128)):
+            raise ModelLoadError(
+                "Qwen3.5 MoE only supports block FP8 128x128 or unquantized weights"
+            )
+        super().__init__(
+            config,
+            ops=ops,
+            dtype=dtype,
+            device=device,
+            quant=None,
+            quant_plan=quant_plan,
+            host_embedding=host_embedding,
+        )
+        self.quant_format = quant
+        self._pending: dict[str, torch.Tensor] = {}
+
+    def checkpoint_specs(self) -> list[TensorSpec]:
+        specs = super().checkpoint_specs()
+        if self.quant_format is None:
+            return specs
+        result: list[TensorSpec] = []
+        for spec in specs:
+            name = spec.name
+            if not name.startswith("layers.") or not name.endswith(
+                ("_proj.weight", "in_proj_qkv.weight", "in_proj_z.weight")
+            ):
+                result.append(spec)
+                continue
+            rows, cols = spec.shape
+            result.append(TensorSpec(name, spec.shape, DType.FP8_E4M3))
+            result.append(
+                TensorSpec(name + "_scale", ((rows + 127) // 128, (cols + 127) // 128), DType.FP32)
+            )
+        return result
+
+    def load_weight(self, name: str, tensor: torch.Tensor) -> None:
+        if self.quant_format is None or (
+            tensor.dtype != torch.float8_e4m3fn and not name.endswith(".weight_scale")
+        ):
+            super().load_weight(name, tensor)
+            return
+        weight_name = name.removesuffix("_scale")
+        if ".mlp.experts." in name:
+            target = self._part_target(weight_name)
+            if target is None:
+                raise ModelLoadError(f"unknown expert projection {weight_name}")
+            fused, start, rows = target
+            owner = self.get_submodule(fused.rsplit(".", 1)[0])
+            if hasattr(owner, "gate_up_scale"):
+                if name != weight_name:
+                    scale: torch.Tensor = getattr(
+                        owner, "gate_up_scale" if fused.endswith("gate_up_proj") else "down_scale"
+                    )
+                    scale[start // 128 : (start + rows) // 128].copy_(tensor)
+                else:
+                    super().load_weight(name, tensor)
+                return
+        # The two tensors may live in different shards. Never retain an mmap view.
+        other = self._pending.pop(weight_name, None)
+        if other is None:
+            self._pending[weight_name] = tensor.clone()
+            return
+        weight, scales = (tensor, other) if name == weight_name else (other, tensor)
+        rows, cols = weight.shape
+        expanded = scales.float().repeat_interleave(128, 0).repeat_interleave(128, 1)
+        super().load_weight(weight_name, weight.float() * expanded[:rows, :cols])
+
+    def stored_parts(self, name: str) -> tuple[tuple[str, int], ...]:
+        if name.endswith(".mlp.shared_expert.gate_up_proj.weight"):
+            base = name.removesuffix("gate_up_proj.weight")
+            width = self.config.shared_expert_intermediate_size
+            return ((base + "gate_proj.weight", width), (base + "up_proj.weight", width))
+        return expert_parts(self.config, name) or super().stored_parts(name)
 
 
 def _qwen3_5_delta(prompt_len: int, spans: Sequence[ImageSpan], merge: int) -> int:

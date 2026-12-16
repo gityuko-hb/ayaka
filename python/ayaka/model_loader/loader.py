@@ -93,20 +93,34 @@ def _materialize_model(
     Prevents large MoE (30B-100B+) or split-MLP models from allocating their full
     weight footprint on VRAM before ``configure_weight_offload`` attaches host pools.
     """
-    if target.type == "cpu" or (not offload_experts_to_cpu and not offload_dense_mlp_to_cpu):
+    if (not offload_experts_to_cpu and not offload_dense_mlp_to_cpu) or (
+        target.type == "cpu" and not (offload_experts_to_cpu and model.quant_format is not None)
+    ):
         model.to_empty(device=target)
         return
 
-    cpu_device = torch.device("cpu")
+    from ayaka.utils.torch_memory import empty_host_tensor
+
+    fp8_experts = (
+        offload_experts_to_cpu
+        and model.quant_format is not None
+        and model.config.architecture == "Qwen3_5MoeForConditionalGeneration"
+    )
+    if fp8_experts and (model.config.hidden_size % 128 or model.config.moe_intermediate_size % 128):
+        raise ModelLoadError("FP8 paging requires Qwen3.5 MoE with 128-aligned projections")
+
     host_params: set[int] = set()
+    fp8_experts_mods: list[torch.nn.Module] = []
     if offload_experts_to_cpu:
         from ayaka.layers.ffn.moe import MoEBlock
 
         for module in model.modules():
             if isinstance(module, MoEBlock):
+                if fp8_experts:
+                    fp8_experts_mods.append(module.experts)
                 for param in module.experts.parameters():
                     host_params.add(id(param))
-    if offload_dense_mlp_to_cpu:
+    if offload_dense_mlp_to_cpu and target.type != "cpu":
         from ayaka.layers.ffn.dense import GatedMLP
 
         for module in model.modules():
@@ -118,14 +132,39 @@ def _materialize_model(
         model.to_empty(device=target)
         return
 
+    pin_host = target.type == "cuda"
     for module in model.modules():
         for name, param in list(module.named_parameters(recurse=False)):
-            dst = cpu_device if id(param) in host_params else target
-            module.register_parameter(
-                name, torch.nn.Parameter(torch.empty_like(param, device=dst), requires_grad=False)
-            )
+            if id(param) in host_params:
+                p_dtype = (
+                    torch.float8_e4m3fn
+                    if fp8_experts and name in ("gate_up_proj", "down_proj")
+                    else param.dtype
+                )
+                tensor, _ = empty_host_tensor(
+                    tuple(param.shape),
+                    p_dtype,
+                    pinned=pin_host,
+                    allow_pageable=True,
+                )
+                module.register_parameter(name, torch.nn.Parameter(tensor, requires_grad=False))
+            else:
+                module.register_parameter(
+                    name,
+                    torch.nn.Parameter(torch.empty_like(param, device=target), requires_grad=False),
+                )
         for name, buf in list(module.named_buffers(recurse=False)):
             module.register_buffer(name, torch.empty_like(buf, device=target))
+    for exp_mod in fp8_experts_mods:
+        for sname, pname in (("gate_up_scale", "gate_up_proj"), ("down_scale", "down_proj")):
+            weight = exp_mod.get_parameter(pname)
+            scale_t, _ = empty_host_tensor(
+                (weight.shape[0] // 128, weight.shape[1] // 128),
+                torch.float32,
+                pinned=pin_host,
+                allow_pageable=True,
+            )
+            exp_mod.register_buffer(sname, scale_t)
 
 
 def load_model(

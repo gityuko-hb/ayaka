@@ -180,6 +180,17 @@ class MoEBlock(nn.Module):
         if not was_attached:
             self.register_load_state_dict_post_hook(self._invalidate)  # pyright: ignore[reportUnknownMemberType]
 
+    def expert_scales(self) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Stacked ``[E, 2I//128, H//128]`` and ``[E, H//128, I//128]`` FP32 block scales if FP8."""
+        if self.experts.gate_up_proj.dtype != torch.float8_e4m3fn:
+            return None
+        count = self.experts.num_experts
+        gu, dn = self.experts.stacked()
+        return (
+            self.experts.get_buffer("gate_up_scale").view(count, gu.shape[1] // 128, -1),
+            self.experts.get_buffer("down_scale").view(count, dn.shape[1] // 128, -1),
+        )
+
     def _offload_paged(
         self,
         pool: PagedExpertPool,
@@ -188,7 +199,7 @@ class MoEBlock(nn.Module):
         ids: torch.Tensor,
     ) -> torch.Tensor:
         # Inside CUDA Graph capture, execute 100% on-device through fixed-address slot_table!
-        if rows.is_cuda and torch.cuda.is_current_stream_capturing():
+        if rows.is_cuda and torch.cuda.is_current_stream_capturing() and not pool.fp8:
             slots = pool.lookup_slots_in_graph(self.layer_id, ids)
             num_rows, top_k = ids.shape
             each = self._moe.expert_rows(
@@ -208,6 +219,7 @@ class MoEBlock(nn.Module):
             weights,
             ids,
             self._moe.expert_rows,
+            scales=self.expert_scales(),
         )
 
     def _offload(

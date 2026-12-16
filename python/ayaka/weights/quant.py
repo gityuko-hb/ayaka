@@ -159,6 +159,12 @@ def read_quant_format(config: Mapping[str, object]) -> QuantFormat | None:
     method = block.get("quant_method")
     match method:
         case "fp8":
+            if config.get("architectures") == ["Qwen3_5MoeForConditionalGeneration"]:
+                # This decoder binds its own mixed-precision projections and checks
+                # each stored dtype and scale against the checkpoint manifest.
+                block = {
+                    key: value for key, value in block.items() if key != "modules_to_not_convert"
+                }
             return _hf_fp8(block)
         case "compressed-tensors":
             return _compressed_tensors(block)
