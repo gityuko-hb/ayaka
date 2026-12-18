@@ -602,6 +602,30 @@ mod tests {
     }
 
     #[test]
+    fn repeated_references_release_once_and_evict_once() {
+        let mut ledger = BlockLedger::new(3).unwrap();
+        let first = ledger.allocate().unwrap();
+        let other = ledger.allocate().unwrap();
+        let digest = Digest16([7; 16]);
+        assert!(ledger.register(first, digest).unwrap());
+        assert!(!ledger.register(other, digest).unwrap());
+        ledger.touch(first).unwrap();
+        ledger.pin(first).unwrap();
+        ledger.free_chain(&[first, first]).unwrap();
+        assert_eq!(ledger.ref_count(first).unwrap(), 0);
+        assert_eq!(ledger.lookup(digest), Some(first));
+        assert!(ledger.free_queue().is_empty());
+        ledger.check_integrity().unwrap();
+        ledger.unpin(first).unwrap();
+        assert_eq!(ledger.free_queue(), vec![first]);
+        assert_eq!(ledger.allocate().unwrap(), first);
+        assert_eq!(ledger.take_evicted(), vec![(first.0, digest)]);
+        assert!(ledger.take_evicted().is_empty());
+        assert_eq!(ledger.lookup(digest), None);
+        ledger.check_integrity().unwrap();
+    }
+
+    #[test]
     fn oversized_allocation_does_not_consume_capacity() {
         let mut ledger = BlockLedger::new(3).unwrap();
         let mut blocks = Vec::new();
