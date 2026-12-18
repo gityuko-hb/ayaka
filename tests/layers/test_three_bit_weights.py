@@ -1,5 +1,7 @@
 """Compare the tensor layout with a scalar little-endian bit stream."""
 
+from typing import Any
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -53,3 +55,23 @@ def test_bad_group_size_and_truncated_payload_fail_early() -> None:
         quantize_lut3_weights(torch.ones(1, 32), group_size=0)
     with pytest.raises(ValueError, match="qweight"):
         unpack_lut3_weights(torch.zeros(1, 2, dtype=torch.int32))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_rms_extremes_and_zero_group(dtype: Any) -> None:
+    weights = torch.tensor([1e19, 1e-25, 0.0, -1e19], dtype=dtype)[:, None].expand(4, 128)
+    packed, scales, book = quantize_lut3_weights(weights)
+    torch.testing.assert_close(scales[:, 0], weights[:, 0].abs(), rtol=0, atol=0)
+    dense = dequantize_lut3_weights(packed, scales, book)
+    assert torch.isfinite(dense).all()
+    assert torch.equal(dense.sign(), weights.sign())
+
+
+def test_zero_width_rejected_and_centroid_chunks_match() -> None:
+    with pytest.raises(ValueError, match="in_features"):
+        quantize_lut3_weights(torch.empty(1, 0))
+    packed, scales, book = quantize_lut3_weights(torch.ones(513, 128))
+    torch.testing.assert_close(packed[0], packed[-1])
+    book[0] = float("inf")
+    with pytest.raises(ValueError, match="finite"):
+        dequantize_lut3_weights(packed, scales, book)

@@ -142,7 +142,7 @@ def quantize_lut3_weights(
     if weight.ndim != 2:
         raise ValueError(f"weight must be 2D [N, K], got {list(weight.shape)}")
     out_features, in_features = weight.shape
-    if in_features % group_size != 0 or group_size % LUT3_BLOCK_ELEMS != 0:
+    if not in_features or in_features % group_size != 0 or group_size % LUT3_BLOCK_ELEMS != 0:
         raise ValueError(
             f"in_features ({in_features}) must be divisible by group_size ({group_size}) "
             f"and group_size must be a multiple of {LUT3_BLOCK_ELEMS}"
@@ -152,15 +152,25 @@ def quantize_lut3_weights(
         raise ValueError(f"lut must have exactly 8 entries, got {list(codebook.shape)}")
 
     num_groups = in_features // group_size
-    grouped_weights = weight.float().reshape(out_features, num_groups, group_size)
-    # Use root mean square scale so N(0, 1) Lloyd-Max centroids match weight dispersion.
-    rms = torch.sqrt((grouped_weights * grouped_weights).mean(dim=-1, keepdim=True))
-    normalized = grouped_weights / torch.where(rms == 0, torch.ones_like(rms), rms)
-    # Nearest centroid search over 8 LUT levels
-    distances = (normalized.unsqueeze(-1) - codebook.view(1, 1, 1, 8)).abs()
-    indices = distances.argmin(dim=-1).reshape(out_features, in_features)
-    qweight = pack_lut3_weights(indices)
-    scales = rms.squeeze(-1).to(weight.dtype)
+    dtype = torch.float64 if weight.dtype == torch.float64 else torch.float32
+    grouped = weight.to(dtype).reshape(out_features, num_groups, group_size)
+    peak = grouped.abs().amax(dim=-1, keepdim=True)
+    scaled = grouped / torch.where(peak == 0, torch.ones_like(peak), peak)
+    rms = scaled.square().mean(dim=-1, keepdim=True).sqrt()
+    normalized = scaled / torch.where(rms == 0, torch.ones_like(rms), rms)
+    scales = (peak * rms).squeeze(-1).to(weight.dtype)
+    if ((scales == 0) & (peak.squeeze(-1) != 0)).any().item() or not torch.isfinite(
+        scales
+    ).all().item():
+        raise ValueError("group RMS is not representable in the weight dtype")
+    # Bound the temporary distance table even for very wide projections.
+    flat = normalized.flatten()
+    indices = torch.empty_like(flat, dtype=torch.int64)
+    for start in range(0, flat.numel(), 65536):
+        part = flat[start : start + 65536]
+        nearest = (part[:, None] - codebook).abs().argmin(dim=-1)
+        indices[start : start + 65536] = nearest
+    qweight = pack_lut3_weights(indices.reshape(out_features, in_features))
     return qweight, scales, codebook
 
 
@@ -177,5 +187,11 @@ def dequantize_lut3_weights(
     groups = scales.shape[1]
     if not groups or not width or width % (groups * LUT3_BLOCK_ELEMS):
         raise ValueError("each group must contain whole packed blocks")
-    values = codebook.float()[indices].reshape(rows, groups, width // groups)
-    return (values * scales.float().unsqueeze(-1)).reshape(rows, width).to(scales.dtype)
+    if not torch.isfinite(codebook).all().item() or not torch.isfinite(scales).all().item():
+        raise ValueError("expected finite codebook and scales")
+    dtype = torch.float64 if scales.dtype == torch.float64 else torch.float32
+    values = codebook.to(dtype)[indices].reshape(rows, groups, width // groups)
+    dense = (values * scales.to(dtype).unsqueeze(-1)).reshape(rows, width).to(scales.dtype)
+    if not torch.isfinite(dense).all().item():
+        raise ValueError("dequantized weights exceed the output dtype")
+    return dense
