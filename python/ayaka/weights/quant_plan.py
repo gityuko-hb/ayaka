@@ -61,6 +61,16 @@ class QuantPlan:
                 return rule.quant
         return self.default
 
+    def unused_patterns(self, module_names: tuple[str, ...]) -> tuple[str, ...]:
+        """Return unmatched or shadowed patterns in declaration order for loader diagnostics."""
+        used: set[str] = set()
+        for name in module_names:
+            for rule in self.rules:
+                if rule.matches(name):
+                    used.add(rule.pattern)
+                    break
+        return tuple(rule.pattern for rule in self.rules if rule.pattern not in used)
+
     @property
     def producers(self) -> frozenset[str]:
         """All distinct quantization producers referenced by this plan."""
