@@ -573,7 +573,9 @@ impl SchedulerCore {
     /// Undo what `run_ahead_step` did to the oldest in-flight step (after `drop_ahead`).
     pub fn retreat(&mut self) -> Result<(), CoreError> {
         if self.flights.len() > 1 {
-            return Err(CoreError::Engine("drop the newer step before retreating".into()));
+            return Err(CoreError::Engine(
+                "drop the newer step before retreating".into(),
+            ));
         }
         let Some(front) = self.flights.front_mut() else {
             return Ok(());
