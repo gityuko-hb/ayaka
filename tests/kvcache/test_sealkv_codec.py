@@ -88,3 +88,20 @@ def test_reject_invalid_layout_before_reading_codes() -> None:
             bits=4,
             dtype=torch.float32,
         )
+
+
+@pytest.mark.parametrize("bad", ["zero", "nan", "half", "device"])
+def test_bad_signs_rejected_in_both_directions(bad: str) -> None:
+    raw = torch.ones(1, 16, 1, 192)
+    signs = torch.ones(192)
+    packed = sealkv_seal_reference(raw, signs, bits=4)
+    if bad == "half":
+        signs = signs.half()
+    elif bad == "device":
+        signs = signs.to("meta")
+    else:
+        signs[-1] = 0 if bad == "zero" else float("nan")
+    with pytest.raises(ValueError, match="signs"):
+        sealkv_seal_reference(raw, signs, bits=4)
+    with pytest.raises(ValueError, match="signs"):
+        sealkv_unseal_reference(packed, signs, head_dim=192, bits=4, dtype=raw.dtype)
