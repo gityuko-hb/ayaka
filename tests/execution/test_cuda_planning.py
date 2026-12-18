@@ -7,11 +7,11 @@ import pytest
 
 from ayaka.configs.scheduler import SchedulerConfig
 from ayaka.core.types import ForwardMode
-from ayaka.execution.graph import GraphRunner
-from ayaka.execution.inputs import InputBuilder
 from ayaka.scheduler.scheduler import Scheduler
 
 torch: Any = pytest.importorskip("torch")
+from ayaka.execution.graph import GraphRunner  # noqa: E402
+from ayaka.execution.inputs import InputBuilder  # noqa: E402
 from ayaka.ops.backends.cuda import attention  # noqa: E402
 from ayaka.ops.backends.cuda._prefill import fits_sdpa, prefill_sdpa  # noqa: E402
 from fake_runner import BLOCK_SIZE, make_kv, make_request  # noqa: E402
