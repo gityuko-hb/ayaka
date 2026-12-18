@@ -194,3 +194,28 @@ def test_missing_later_placeholder_leaves_earlier_request_untouched() -> None:
     scheduler.update(_answer(first, 20, 21))
     assert earlier.output == [10, 20]
     assert later.output == [11, 21]
+
+
+def test_mismatched_last_kv_count_aborts_before_first_rollback() -> None:
+    kv = make_kv(33, max_requests=4, max_blocks=16)
+    scheduler = Scheduler(SchedulerConfig(max_tokens_per_step=2048), kv)
+    first = _decoding(scheduler, "a", "b")
+    ahead = scheduler.run_ahead(lambda _: True)
+    assert ahead is not None
+    scheduler.drop_ahead(ahead.step_id)
+    earlier = scheduler.get(rid("a"))
+    assert earlier is not None
+    before = (list(earlier.output), earlier.pending, earlier.computed, kv.num_committed(rid("a")))
+    kv.uncommit(rid("b"), 1)
+    with pytest.raises(EngineError, match="committed KV"):
+        scheduler.retreat()
+    assert (
+        list(earlier.output),
+        earlier.pending,
+        earlier.computed,
+        kv.num_committed(rid("a")),
+    ) == before
+    kv.commit(rid("b"), 1)
+    scheduler.retreat()
+    scheduler.update(_answer(first, 20, 21))
+    kv.check_integrity()

@@ -709,6 +709,9 @@ class Scheduler:
             pending.append((index, request))
             if request.output[-1:] != [placeholder_token(index)]:
                 raise EngineError(f"request {request_id!r} lost its placeholder token")
+            committed = self._kv.num_committed(request_id)
+            if committed < 1 or committed != request.computed:
+                raise EngineError(f"request {request_id!r} has inconsistent committed KV length")
         for index, request in pending:
             request_id = request.request_id
             request.output.pop()
