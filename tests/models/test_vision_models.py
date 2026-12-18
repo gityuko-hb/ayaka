@@ -499,6 +499,7 @@ def test_gemma4_vision_tower_parity_with_transformers() -> None:
     torch.testing.assert_close(our_proj, hf_proj, atol=1e-4, rtol=1e-4)
 
 
+@pytest.mark.unit
 def test_partial_lazy_load_releases_shards_and_can_retry(tmp_path: Path) -> None:
     from unittest.mock import Mock
 
