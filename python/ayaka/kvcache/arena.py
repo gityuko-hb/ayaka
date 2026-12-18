@@ -50,6 +50,8 @@ class UnifiedArena:
         self._available = set(range(capacity))
         self._live: dict[int, tuple[BandKind, int]] = {}
         self._pending: dict[int, list[int]] = {}
+        # Inclusive, disjoint ranges keep sequential callbacks in constant space.
+        self._retired: list[tuple[int, int]] = []
 
     def resolve(self, page: int) -> int | None:
         entry = self._live.get(page)
@@ -80,6 +82,8 @@ class UnifiedArena:
         """Reject the entire release on duplicates, stale IDs or ownership mismatch."""
         if step_id is not None:
             require_int(step_id, "step_id", minimum=0)
+            if any(lo <= step_id <= hi for lo, hi in self._retired):
+                raise ValueError("cannot defer release to an already processed step")
         requested = tuple(pages)
         if len(set(requested)) != len(requested):
             raise ValueError("duplicate page in release")
@@ -100,6 +104,15 @@ class UnifiedArena:
     def on_step_processed(self, step_id: int) -> int:
         """Return only pages whose last reader was the completed step."""
         require_int(step_id, "step_id", minimum=0)
+        start = end = step_id
+        ranges: list[tuple[int, int]] = []
+        for lo, hi in self._retired:
+            if hi + 1 < start or lo > end + 1:
+                ranges.append((lo, hi))
+            else:
+                start, end = min(start, lo), max(end, hi)
+        ranges.append((start, end))
+        self._retired = ranges
         slots = self._pending.pop(step_id, [])
         self._available.update(slots)
         return len(slots)

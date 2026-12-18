@@ -44,3 +44,19 @@ def test_retiring_one_step_cannot_release_another_steps_pages() -> None:
     assert not set(reused).intersection(state)
     assert arena.on_step_processed(11) == 2
     arena.check_integrity()
+
+
+def test_late_release_is_atomic_even_after_callbacks_in_reverse_order() -> None:
+    arena = UnifiedArena(2)
+    pages = arena.acquire(BandKind.KV, 2)
+    assert arena.on_step_processed(12) == 0
+    assert arena.on_step_processed(10) == 0
+    arena.free(BandKind.KV, pages[:1], step_id=11)
+    before = arena.stats()
+    with pytest.raises(ValueError, match="processed"):
+        arena.free(BandKind.KV, pages[1:], step_id=12)
+    assert arena.stats() == before
+    assert arena.on_step_processed(11) == 1
+    assert arena.on_step_processed(11) == 0
+    arena.free(BandKind.KV, pages[1:])
+    arena.check_integrity()
