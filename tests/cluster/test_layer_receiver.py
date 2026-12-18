@@ -41,3 +41,25 @@ def test_expiry_between_receive_and_finish() -> None:
     receiver.receive("chat", source.epoch, 0, b"key", b"value", now_ms=2)
     with pytest.raises(ValueError, match="stale"):
         receiver.finish("decode", now_ms=3)
+
+
+@pytest.mark.parametrize("operation", ["discard", "expire", "receive"])
+def test_terminal_failure_drops_retained_layers(operation: str) -> None:
+    leases = RequestLeases()
+    grant = leases.acquire("r", "a", ttl_ms=5, now_ms=0)
+    assert grant is not None
+    receiver = LayerReceiver(leases, grant, expected_layers=2)
+    receiver.receive("r", grant.epoch, 1, b"key", b"value", now_ms=1)
+    with pytest.raises(ValueError, match="incomplete"):
+        receiver.finish("b", now_ms=2)
+    assert len(receiver._layers) == 1
+    if operation == "discard":
+        receiver.discard()
+        receiver.discard()
+        assert leases.current(grant, now_ms=3)
+    elif operation == "receive":
+        with pytest.raises(ValueError, match="stale"):
+            receiver.receive("r", grant.epoch, 0, b"k", b"v", now_ms=5)
+    with pytest.raises(ValueError, match="stale"):
+        receiver.finish("b", now_ms=3 if operation == "discard" else 5)
+    assert not receiver._layers

@@ -55,24 +55,39 @@ class LayerReceiver:
         self._count = require_int(expected_layers, "expected_layers", minimum=1)
         self._layers: dict[int, tuple[bytes, bytes]] = {}
 
+        self._closed = False
+
+    def discard(self) -> None:
+        """Drop all staged data permanently. Ownership stays with the coordinator."""
+        self._layers.clear()
+        self._closed = True
+
+    def _check_live(self, now_ms: int) -> None:
+        if self._closed or not self._leases.current(self._source, now_ms=now_ms):
+            self.discard()
+            raise ValueError("stale layer delivery")
+
     def receive(
         self, request_id: str, epoch: int, layer: int, key: bytes, value: bytes, *, now_ms: int
     ) -> None:
         """Reject stale or duplicate messages before retaining their payloads."""
+        self._check_live(now_ms)
         if (
             request_id != self._source.request_id
             or require_int(epoch, "epoch", minimum=1) != self._source.epoch
-            or not self._leases.current(self._source, now_ms=now_ms)
         ):
             raise ValueError("stale layer delivery")
         if require_int(layer, "layer") >= self._count or layer in self._layers:
             raise ValueError("unexpected layer index")
+        if not _is_buffer(key) or not _is_buffer(value):
+            raise TypeError("cache buffers must be bytes-like")
         if not key or not value:
             raise ValueError("empty key or value")
         self._layers[layer] = (bytes(key), bytes(value))
 
     def finish(self, recipient: str, *, now_ms: int) -> DecodeCache:
         """Recheck the lease when the last layer is consumed."""
+        self._check_live(now_ms)
         result = handoff_prefill(
             self._leases,
             self._source,
@@ -81,5 +96,5 @@ class LayerReceiver:
             expected_layers=self._count,
             now_ms=now_ms,
         )
-        self._layers.clear()
+        self.discard()
         return result
