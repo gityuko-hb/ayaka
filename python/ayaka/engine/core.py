@@ -689,7 +689,10 @@ class EngineCore:
         while len(self._pending) < scheduler.max_in_flight:
             if self._pending and runner.has_overlap_barrier():
                 break
-            lookahead = runner.plan_lookahead() if not self._pending else None
+            defer = getattr(scheduler, "defer_drafts", None)
+            lookahead = (
+                runner.plan_lookahead() if not self._pending and not (defer and defer()) else None
+            )
             step = scheduler.schedule(lookahead)
             outputs += self._deliver()
             if step is None:

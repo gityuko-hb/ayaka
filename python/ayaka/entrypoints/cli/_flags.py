@@ -383,7 +383,7 @@ def _scheduling_flags(command: argparse.ArgumentParser) -> None:
         "--async-scheduling",
         action="store_true",
         help="plan each decode step while the one before still runs on the device, so host "
-        "work overlaps compute; not with speculative decoding (off)",
+        "work overlaps compute. Verification steps wait for results (off)",
     )
     order.add_argument(
         "--scheduling-policy",

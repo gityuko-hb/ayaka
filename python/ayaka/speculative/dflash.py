@@ -189,7 +189,10 @@ class DFlashProposer:
                     if layer < len(cache):
                         part = torch.cat((cache[layer], part), dim=1)
                     if self._context_cap > 0 and part.shape[1] > self._context_cap:
-                        part = part[:, -self._context_cap :].contiguous()
+                        part = part[:, -self._context_cap :]
+                    # A single-head view can already be contiguous and retain the whole batch.
+                    if part.untyped_storage().nbytes() > part.numel() * part.element_size():
+                        part = part.clone(memory_format=torch.contiguous_format)
                     if layer < len(cache):
                         cache[layer] = part
                     else:
@@ -225,7 +228,8 @@ class DFlashProposer:
             inputs.append([state.last_token] + [self._mask_token_id] * (self._block_size - 1))
             starts.append(state.ctx_len)
             contexts.append((state.k_ctx, state.v_ctx))
-        if len(active) < 2:
+        lengths = [keys[0].shape[1] for keys, _ in contexts]
+        if len(active) < 2 or len(active) * max(lengths) > 2 * sum(lengths):
             for rid in active:
                 proposals[rid] = self.propose(rid, max_k)
             return proposals

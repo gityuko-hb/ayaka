@@ -49,6 +49,7 @@ def prepare_step_drafts(
     disabled = dict(pending_disabled)
     pending_disabled.clear()
     if step.mode is ForwardMode.PREFILL:
+        plans.clear()
         return None, (), None, ()
 
     if explicit_drafts is not None:
