@@ -1,7 +1,9 @@
 //! Step composition (`StrictSplit` / `MixedBudget`), preemption victim selection, and
 //! pure-Rust `SchedulerCore` matching `python/ayaka/scheduler/` semantics.
 
-use rustc_hash::FxHashMap;
+use std::collections::VecDeque;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::error::CoreError;
 use crate::ledger::BlockLedger;
@@ -213,7 +215,7 @@ pub fn next_chunk(prompt_length: u32, computed: u32, budget: u32, block_size: u3
     if remaining <= budget {
         return remaining;
     }
-    let aligned = budget - ((computed + budget) % block_size);
+    let aligned = budget.saturating_sub((computed + budget) % block_size);
     if aligned > 0 {
         aligned
     } else {
@@ -261,6 +263,8 @@ pub struct SchedulerSnapshot {
     pub free_blocks: Vec<u32>,
     pub cached_blocks: Vec<u32>,
     pub evictions: u64,
+    pub lookups: u64,
+    pub hit_tokens: u64,
     pub prefill_streak: u32,
     pub steps: u64,
 }
@@ -300,6 +304,7 @@ struct InFlightStep {
     prefill_count: usize,
     keys: Vec<ReqKey>,
     rows: Vec<u32>,
+    advanced: bool,
 }
 
 /// Pure-Rust self-contained scheduler + KV bookkeeper for parity testing, benchmarking, and PyO3.
@@ -316,7 +321,8 @@ pub struct SchedulerCore {
     queue: DaryQueue,
     roster: SlabRoster,
     composer: StepComposer,
-    flight: Option<InFlightStep>,
+    flights: VecDeque<InFlightStep>,
+    deferred_free: FxHashSet<ReqKey>,
     steps: u64,
     prefill_streak: u32,
     events: Vec<StepEvent>,
@@ -365,7 +371,8 @@ impl SchedulerCore {
             queue,
             roster: SlabRoster::new(),
             composer,
-            flight: None,
+            flights: VecDeque::with_capacity(2),
+            deferred_free: FxHashSet::default(),
             steps: 0,
             prefill_streak: 0,
             events: Vec::new(),
@@ -390,8 +397,29 @@ impl SchedulerCore {
         &mut self.composer
     }
 
+    pub fn in_flight(&self) -> bool {
+        !self.flights.is_empty()
+    }
+
     pub fn has_unfinished(&self) -> bool {
-        self.roster.live_len() > 0
+        self.roster.live_len() > 0 || !self.flights.is_empty()
+    }
+
+    /// Count all cached blocks, including a final full block omitted by scheduling.
+    pub fn cached_prefix_blocks(&mut self, tokens: &[u32], salt: Option<&str>) -> usize {
+        let Some(matcher) = &mut self.prefix else {
+            return 0;
+        };
+        let root = matcher.root(salt);
+        matcher
+            .digests(root, tokens)
+            .into_iter()
+            .take_while(|&digest| self.ledgers.iter().all(|l| l.lookup(digest).is_some()))
+            .count()
+    }
+
+    pub fn num_waiting(&self) -> usize {
+        self.queue.len()
     }
 
     pub fn snapshot(&self) -> SchedulerSnapshot {
@@ -402,6 +430,8 @@ impl SchedulerCore {
             free_blocks: self.ledgers.iter().map(BlockLedger::free_count).collect(),
             cached_blocks: self.ledgers.iter().map(BlockLedger::cached_count).collect(),
             evictions: self.ledgers.iter().map(BlockLedger::evictions).sum(),
+            lookups: self.lookups,
+            hit_tokens: self.hit_tokens,
             prefill_streak: self.prefill_streak,
             steps: self.steps,
         }
@@ -429,15 +459,13 @@ impl SchedulerCore {
         let Some(key) = self.roster.key_of(ext_id) else {
             return false;
         };
-        if let Some(flight) = &self.flight {
-            if flight.keys.contains(&key) {
-                if let Some(slot) = self.roster.get_mut(key) {
-                    if slot.abort_reason.is_none() {
-                        slot.abort_reason = Some(reason);
-                    }
+        if self.flights.iter().any(|f| f.keys.contains(&key)) {
+            if let Some(slot) = self.roster.get_mut(key) {
+                if slot.abort_reason.is_none() {
+                    slot.abort_reason = Some(reason);
                 }
-                return true;
             }
+            return true;
         }
         self.finish_request(key, reason, Vec::new());
         true
@@ -449,7 +477,7 @@ impl SchedulerCore {
         now_us: i64,
         lookahead: &FxHashMap<ReqKey, u32>,
     ) -> Result<Option<StepPlan>, CoreError> {
-        if self.flight.is_some() {
+        if !self.flights.is_empty() {
             return Err(CoreError::Engine(
                 "schedule_step called while a step is in flight".to_string(),
             ));
@@ -481,6 +509,155 @@ impl SchedulerCore {
         }
     }
 
+    /// Plan the next decode step ahead while the current decode step is in flight.
+    ///
+    /// Matches Python `Scheduler.run_ahead`: only fires when exactly one plain decode
+    /// step is in flight, nothing is waiting or preempted, every running request is in
+    /// that step, and none are in `blocked_ids`.
+    pub fn run_ahead_step(
+        &mut self,
+        now_us: i64,
+        blocked_ids: &FxHashSet<String>,
+    ) -> Result<Option<StepPlan>, CoreError> {
+        if self.flights.len() != 1 {
+            return Ok(None);
+        }
+        let flight = &self.flights[0];
+        if flight.mode != ForwardMode::Decode
+            || flight.advanced
+            || flight.rows.iter().any(|&r| r != 1)
+        {
+            return Ok(None);
+        }
+        if !self.queue.is_empty()
+            || self.roster.preempted_len() > 0
+            || self.state_slots.is_some()
+        {
+            return Ok(None);
+        }
+        if self.roster.running_len() != flight.keys.len() {
+            return Ok(None);
+        }
+        let keys = flight.keys.clone();
+        for &key in &keys {
+            let Some(slot) = self.roster.get(key) else {
+                return Ok(None);
+            };
+            if slot.status != RequestStatus::Running || blocked_ids.contains(&slot.ext_id) {
+                return Ok(None);
+            }
+            // Validate every row before advancing any request in the batch.
+            let Some(&committed) = self.committed.get(&key) else {
+                return Err(CoreError::Engine("in-flight request has no KV".into()));
+            };
+            for group in 0..self.ledgers.len() {
+                let blocks = self.table.num_blocks(key, group)?;
+                if committed / self.config.block_size >= blocks as u32 {
+                    return Err(CoreError::Engine("no room to commit decode token".into()));
+                }
+            }
+            if committed != slot.computed {
+                return Ok(None);
+            }
+        }
+        for &key in &keys {
+            self.commit_kv(key, 1)?;
+            if let Some(slot) = self.roster.get_mut(key) {
+                slot.computed += 1;
+            }
+        }
+        self.flights[0].advanced = true;
+
+        let max_tok_per_req =
+            (self.config.max_blocks_per_request as u32) * self.config.block_size;
+        let max_model_len = self.config.max_model_len;
+        let mut entries = Vec::with_capacity(keys.len());
+        for &key in &keys {
+            let (ext_id, row, computed, ends_now) = {
+                let s = self.roster.get(key).expect("in-flight key exists");
+                let ends = s.tokens_left(max_model_len) <= 1
+                    || s.abort_reason.is_some()
+                    || s.deadline_us.is_some_and(|dl| now_us > dl)
+                    || s.computed >= max_tok_per_req;
+                (s.ext_id.clone(), s.row as u32, s.computed, ends)
+            };
+            if ends_now {
+                continue;
+            }
+            if self.allocate_kv(key, 1, None)? {
+                entries.push(PlannedEntry {
+                    key,
+                    ext_id,
+                    row,
+                    rows: 1,
+                    start_pos: computed,
+                    need_logits: true,
+                    is_prefill: false,
+                });
+            }
+        }
+        if entries.is_empty() {
+            self.retreat()?;
+            return Ok(None);
+        }
+        self.prefill_streak = 0;
+        Ok(Some(self.issue_step(ForwardMode::Decode, 0, entries)))
+    }
+
+    /// Undo what `run_ahead_step` did to the oldest in-flight step (after `drop_ahead`).
+    pub fn retreat(&mut self) -> Result<(), CoreError> {
+        if self.flights.len() > 1 {
+            return Err(CoreError::Engine(
+                "drop the newer step before retreating".into(),
+            ));
+        }
+        let Some(front) = self.flights.front_mut() else {
+            return Ok(());
+        };
+        if !front.advanced {
+            return Ok(());
+        }
+        let keys = front.keys.clone();
+        front.advanced = false;
+        for key in keys {
+            if let Some(slot) = self.roster.get_mut(key) {
+                slot.computed = slot.computed.saturating_sub(1);
+            }
+            if let Some(c) = self.committed.get_mut(&key) {
+                *c = c.saturating_sub(1);
+            }
+        }
+        Ok(())
+    }
+
+    /// Drop the second in-flight step planned ahead when the first step fails.
+    pub fn drop_ahead(&mut self, step_id: u64) -> Result<(), CoreError> {
+        if self.flights.len() != 2 || self.flights.back().is_none_or(|f| f.step_id != step_id) {
+            return Err(CoreError::Engine(format!(
+                "step {step_id} is not a step planned ahead"
+            )));
+        }
+        self.flights.pop_back();
+        Ok(())
+    }
+
+    /// Retire a failed step without committing or publishing any of its rows.
+    pub fn fail_step(&mut self, step_id: u64) -> Result<(), CoreError> {
+        if self.flights.len() != 1 || self.flights[0].step_id != step_id {
+            return Err(CoreError::Engine(format!("cannot fail step {step_id}")));
+        }
+        self.retreat()?;
+        let flight = self.flights.pop_front().expect("validated flight");
+        for key in flight.keys {
+            if self.deferred_free.remove(&key) {
+                self.free_kv(key);
+            } else {
+                self.finish_request(key, FinishReason::Error, Vec::new());
+            }
+        }
+        Ok(())
+    }
+
     /// Apply runner outputs for the in-flight step.
     pub fn update_step(
         &mut self,
@@ -489,14 +666,15 @@ impl SchedulerCore {
         now_us: i64,
     ) -> Result<(), CoreError> {
         let flight = self
-            .flight
-            .take()
+            .flights
+            .pop_front()
             .ok_or_else(|| CoreError::Engine("update_step called without in-flight step".into()))?;
         if flight.step_id != step_id || emitted_per_req.len() != flight.keys.len() {
+            self.flights.push_front(flight);
             return Err(CoreError::Engine(format!(
                 "update_step mismatch: expected step {} ({} reqs), got step {} ({} reqs)",
-                flight.step_id,
-                flight.keys.len(),
+                self.flights[0].step_id,
+                self.flights[0].keys.len(),
                 step_id,
                 emitted_per_req.len()
             )));
@@ -506,6 +684,14 @@ impl SchedulerCore {
             (self.config.max_blocks_per_request as u32) * self.config.block_size;
 
         for (index, &key) in flight.keys.iter().enumerate() {
+            if self.deferred_free.contains(&key) {
+                let still_ref = self.flights.iter().any(|f| f.keys.contains(&key));
+                if !still_ref {
+                    self.deferred_free.remove(&key);
+                    self.free_kv(key);
+                }
+                continue;
+            }
             let rows = flight.rows[index];
             let produced = &emitted_per_req[index];
             let is_prefill = flight.mode == ForwardMode::Prefill
@@ -554,9 +740,11 @@ impl SchedulerCore {
                 let (acc, reason) = self.accept_tokens(key, produced)?;
                 emitted = acc;
                 finish_reason = reason;
-                self.commit_kv(key, emitted.len() as u32)?;
-                if let Some(slot) = self.roster.get_mut(key) {
-                    slot.computed += emitted.len() as u32;
+                if !flight.advanced {
+                    self.commit_kv(key, emitted.len() as u32)?;
+                    if let Some(slot) = self.roster.get_mut(key) {
+                        slot.computed += emitted.len() as u32;
+                    }
                 }
                 self.cache_full_blocks(key)?;
             }
@@ -574,7 +762,12 @@ impl SchedulerCore {
             }
 
             if let Some(reason) = finish_reason {
-                self.finish_request(key, reason, emitted);
+                let still_ref = self.flights.iter().any(|f| f.keys.contains(&key));
+                if still_ref {
+                    self.finish_request_deferred(key, reason, emitted);
+                } else {
+                    self.finish_request(key, reason, emitted);
+                }
             } else if !emitted.is_empty() {
                 if let Some(slot) = self.roster.get(key) {
                     self.events.push(StepEvent {
@@ -866,13 +1059,7 @@ impl SchedulerCore {
         &mut self,
         lookahead: &FxHashMap<ReqKey, u32>,
     ) -> Result<(Vec<PlannedEntry>, ForwardMode), CoreError> {
-        let decode_keys: Vec<ReqKey> = self
-            .roster
-            .running_order()
-            .iter()
-            .copied()
-            .filter(|k| self.roster.running_decode_bits().contains(k.idx as usize))
-            .collect();
+        let decode_keys = self.roster.decode_order().to_vec();
         let mut entries = Vec::with_capacity(decode_keys.len());
         let max_tok_per_req =
             (self.config.max_blocks_per_request as u32) * self.config.block_size;
@@ -933,12 +1120,13 @@ impl SchedulerCore {
         let step_id = self.steps;
         let keys: Vec<ReqKey> = entries.iter().map(|e| e.key).collect();
         let rows: Vec<u32> = entries.iter().map(|e| e.rows).collect();
-        self.flight = Some(InFlightStep {
+        self.flights.push_back(InFlightStep {
             step_id,
             mode,
             prefill_count,
             keys,
             rows,
+            advanced: false,
         });
         let table_updates = self.table.take_dirty();
         StepPlan {
@@ -1180,7 +1368,9 @@ impl SchedulerCore {
             slot.output_len += 1;
             slot.pending_token = Some(tok);
             emitted.push(tok);
-            if !slot.ignore_eos && eos.contains(&tok) {
+            if slot.output_len > slot.min_tokens
+                && (slot.stop_token_ids.contains(&tok) || (!slot.ignore_eos && eos.contains(&tok)))
+            {
                 reason = Some(FinishReason::Stop);
                 break;
             }
@@ -1199,6 +1389,23 @@ impl SchedulerCore {
             }
         }
         self.free_kv(key);
+        if let Some(slot) = self.roster.finish(key, reason) {
+            self.events.push(StepEvent {
+                ext_id: slot.ext_id,
+                token_ids: emitted,
+                finish_reason: Some(reason),
+                cached_tokens: slot.cached_tokens,
+            });
+        }
+    }
+
+    fn finish_request_deferred(&mut self, key: ReqKey, reason: FinishReason, emitted: Vec<u32>) {
+        if let Some(slot) = self.roster.get(key) {
+            if slot.status == RequestStatus::Waiting {
+                self.queue.remove(key);
+            }
+        }
+        self.deferred_free.insert(key);
         if let Some(slot) = self.roster.finish(key, reason) {
             self.events.push(StepEvent {
                 ext_id: slot.ext_id,

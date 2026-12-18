@@ -151,6 +151,8 @@ pub struct RequestSlot {
     pub prefix_cache: bool,
     pub cache_salt: Option<String>,
     pub ignore_eos: bool,
+    pub min_tokens: u32,
+    pub stop_token_ids: Vec<u32>,
     pub pending_token: Option<u32>,
     pub tokens: Vec<u32>,
     pub preempted_count: u32,
@@ -194,6 +196,8 @@ pub struct NewRequest {
     pub prefix_cache: bool,
     pub cache_salt: Option<String>,
     pub ignore_eos: bool,
+    pub min_tokens: u32,
+    pub stop_token_ids: Vec<u32>,
 }
 
 /// Generational slab owning all live requests, phase bitsets, and FIFO preempted queue.
@@ -206,6 +210,7 @@ pub struct SlabRoster {
     running_prefill_bits: SlotBitSet,
     running_decode_bits: SlotBitSet,
     running_order: Vec<ReqKey>,
+    decode_order: Vec<ReqKey>,
     preempted_order: VecDeque<ReqKey>,
     live_count: usize,
 }
@@ -263,6 +268,8 @@ impl SlabRoster {
             prefix_cache: req.prefix_cache,
             cache_salt: req.cache_salt,
             ignore_eos: req.ignore_eos,
+            min_tokens: req.min_tokens,
+            stop_token_ids: req.stop_token_ids,
             pending_token: None,
             tokens: req.tokens,
             preempted_count: 0,
@@ -342,6 +349,11 @@ impl SlabRoster {
         &self.running_order
     }
 
+    /// Order in which requests became ready for decode, including resumed requests.
+    pub fn decode_order(&self) -> &[ReqKey] {
+        &self.decode_order
+    }
+
     /// Mark `key` as `Running` in the appropriate phase bitset (`prefill` or `decode`).
     pub fn mark_running(&mut self, key: ReqKey, row: u32) -> Result<(), CoreError> {
         let is_prefilling = {
@@ -354,11 +366,13 @@ impl SlabRoster {
         };
         let idx = key.idx as usize;
         if is_prefilling {
-            self.running_decode_bits.clear(idx);
+            if self.running_decode_bits.contains(idx) {
+                self.decode_order.retain(|&k| k != key);
+                self.running_decode_bits.clear(idx);
+            }
             self.running_prefill_bits.set(idx);
         } else {
-            self.running_prefill_bits.clear(idx);
-            self.running_decode_bits.set(idx);
+            self.mark_decode(key)?;
         }
         if !self.running_order.contains(&key) {
             self.running_order.push(key);
@@ -375,7 +389,10 @@ impl SlabRoster {
         }
         let idx = key.idx as usize;
         self.running_prefill_bits.clear(idx);
-        self.running_decode_bits.set(idx);
+        if !self.running_decode_bits.contains(idx) {
+            self.running_decode_bits.set(idx);
+            self.decode_order.push(key);
+        }
         Ok(())
     }
 
@@ -396,6 +413,7 @@ impl SlabRoster {
         self.running_prefill_bits.clear(idx);
         self.running_decode_bits.clear(idx);
         self.running_order.retain(|&k| k != key);
+        self.decode_order.retain(|&k| k != key);
         self.preempted_order.push_back(key);
         Ok(())
     }
@@ -431,6 +449,7 @@ impl SlabRoster {
         self.running_prefill_bits.clear(idx);
         self.running_decode_bits.clear(idx);
         self.running_order.retain(|&k| k != key);
+        self.decode_order.retain(|&k| k != key);
         self.preempted_order.retain(|&k| k != key);
         self.live_count -= 1;
         self.free_slots.push(key.idx);
@@ -475,6 +494,8 @@ mod tests {
                 prefix_cache: true,
                 cache_salt: None,
                 ignore_eos: false,
+                min_tokens: 0,
+                stop_token_ids: vec![],
             })
             .unwrap();
         let k1 = roster
@@ -488,6 +509,8 @@ mod tests {
                 prefix_cache: true,
                 cache_salt: None,
                 ignore_eos: false,
+                min_tokens: 0,
+                stop_token_ids: vec![],
             })
             .unwrap();
 
@@ -527,6 +550,8 @@ mod tests {
                 prefix_cache: false,
                 cache_salt: None,
                 ignore_eos: false,
+                min_tokens: 0,
+                stop_token_ids: vec![],
             })
             .unwrap();
         assert_eq!(k2.idx, 0);

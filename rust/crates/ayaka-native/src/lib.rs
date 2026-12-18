@@ -16,11 +16,11 @@ use ayaka_core::{
     FinishReason, ForwardMode, HashPrefixMatcher, NewRequest, PreemptionPolicy, QueuePolicy,
     ReqKey, SchedulerCore, SchedulerCoreConfig, UnifiedArena,
 };
-use numpy::{PyArray3, PyReadonlyArray1, PyReadwriteArray3};
+use numpy::{PyArray3, PyReadonlyArray1, PyReadwriteArray3, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 type BatchAllocItem = (String, u32, Option<Vec<Vec<u32>>>);
 type BatchAllocResult = (Vec<bool>, Vec<(u32, u32, u32, u32)>);
@@ -729,6 +729,10 @@ pub struct NativeSchedulerSnapshot {
     #[pyo3(get)]
     pub evictions: u64,
     #[pyo3(get)]
+    pub lookups: u64,
+    #[pyo3(get)]
+    pub hit_tokens: u64,
+    #[pyo3(get)]
     pub prefill_streak: u32,
     #[pyo3(get)]
     pub steps: u64,
@@ -738,6 +742,7 @@ pub struct NativeSchedulerSnapshot {
 #[pyclass]
 pub struct NativeSchedulerCore {
     inner: SchedulerCore,
+    table_requests: usize,
 }
 
 #[pymethods]
@@ -762,7 +767,8 @@ impl NativeSchedulerCore {
         prefix_dtype = "bf16",
         prefix_codec = "raw",
         prefix_lookahead = 0,
-        max_bypasses = None
+        max_bypasses = None,
+        table_requests = None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -785,7 +791,14 @@ impl NativeSchedulerCore {
         prefix_codec: &str,
         prefix_lookahead: u32,
         max_bypasses: Option<u32>,
+        table_requests: Option<usize>,
     ) -> PyResult<Self> {
+        let table_requests = table_requests.unwrap_or(max_running);
+        if table_requests < max_running {
+            return Err(PyValueError::new_err(
+                "table_requests must cover max_running",
+            ));
+        }
         let queue_policy = match policy {
             "fcfs" => QueuePolicy::Fcfs,
             "priority" => QueuePolicy::Priority,
@@ -849,7 +862,10 @@ impl NativeSchedulerCore {
             eos_token_ids: eos_token_ids.unwrap_or_default(),
         };
         let inner = SchedulerCore::new(cfg, matcher, None, None).map_err(to_py_err)?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            table_requests,
+        })
     }
 
     #[pyo3(signature = (
@@ -861,7 +877,9 @@ impl NativeSchedulerCore {
         deadline_us = None,
         prefix_cache = true,
         cache_salt = None,
-        ignore_eos = false
+        ignore_eos = false,
+        min_tokens = 0,
+        stop_token_ids = None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn add_request(
@@ -876,6 +894,8 @@ impl NativeSchedulerCore {
         prefix_cache: bool,
         cache_salt: Option<String>,
         ignore_eos: bool,
+        min_tokens: u32,
+        stop_token_ids: Option<Vec<u32>>,
     ) -> PyResult<()> {
         let tok_vec: Vec<u32> = tokens.as_array().iter().copied().collect();
         py.allow_threads(|| {
@@ -889,6 +909,8 @@ impl NativeSchedulerCore {
                 prefix_cache,
                 cache_salt,
                 ignore_eos,
+                min_tokens,
+                stop_token_ids: stop_token_ids.unwrap_or_default(),
             })
         })
         .map_err(to_py_err)?;
@@ -899,13 +921,39 @@ impl NativeSchedulerCore {
         py.allow_threads(|| self.inner.abort(request_id, FinishReason::Cancelled))
     }
 
-    #[pyo3(signature = (now_us, lookahead = None))]
+    fn abort_with_reason(&mut self, py: Python<'_>, request_id: &str, reason: &str) -> bool {
+        let fr = match reason {
+            "stop" => FinishReason::Stop,
+            "length" => FinishReason::Length,
+            "timeout" => FinishReason::Timeout,
+            "error" => FinishReason::Error,
+            _ => FinishReason::Cancelled,
+        };
+        py.allow_threads(|| self.inner.abort(request_id, fr))
+    }
+
+    fn take_events(&mut self) -> Vec<NativeStepEvent> {
+        self.inner
+            .take_events()
+            .into_iter()
+            .map(|ev| NativeStepEvent {
+                request_id: ev.ext_id,
+                token_ids: ev.token_ids,
+                finish_reason: ev.finish_reason.map(|r| finish_reason_to_str(r).to_string()),
+                cached_tokens: ev.cached_tokens,
+            })
+            .collect()
+    }
+
+    #[pyo3(signature = (now_us, lookahead = None, table_out = None))]
     fn schedule_step(
         &mut self,
         py: Python<'_>,
         now_us: i64,
         lookahead: Option<HashMap<String, u32>>,
+        mut table_out: Option<PyReadwriteArray3<'_, i32>>,
     ) -> PyResult<Option<NativeStepPlan>> {
+        let dst = self.output_slice(table_out.as_mut())?;
         let plan_opt = py
             .allow_threads(|| {
                 let mut la_map: FxHashMap<ReqKey, u32> = FxHashMap::default();
@@ -920,7 +968,14 @@ impl NativeSchedulerCore {
             })
             .map_err(to_py_err)?;
 
-        Ok(plan_opt.map(|plan| NativeStepPlan {
+        let Some(plan) = plan_opt else {
+            return Ok(None);
+        };
+        if let Some(dst) = dst {
+            py.allow_threads(|| self.sync_dirty(&plan.table_updates, dst));
+        }
+
+        Ok(Some(NativeStepPlan {
             step_id: plan.step_id,
             mode: mode_to_str(plan.mode).to_string(),
             prefill_count: plan.prefill_count,
@@ -938,6 +993,68 @@ impl NativeSchedulerCore {
                 .collect(),
             table_updates: plan.table_updates,
         }))
+    }
+
+    #[pyo3(signature = (now_us, blocked_ids = None, table_out = None))]
+    fn run_ahead_step(
+        &mut self,
+        py: Python<'_>,
+        now_us: i64,
+        blocked_ids: Option<Vec<String>>,
+        mut table_out: Option<PyReadwriteArray3<'_, i32>>,
+    ) -> PyResult<Option<NativeStepPlan>> {
+        let dst = self.output_slice(table_out.as_mut())?;
+        let plan_opt = py
+            .allow_threads(|| {
+                let blocked: FxHashSet<String> = blocked_ids
+                    .map(|v| v.into_iter().collect())
+                    .unwrap_or_default();
+                self.inner.run_ahead_step(now_us, &blocked)
+            })
+            .map_err(to_py_err)?;
+
+        let Some(plan) = plan_opt else {
+            return Ok(None);
+        };
+        if let Some(dst) = dst {
+            py.allow_threads(|| self.sync_dirty(&plan.table_updates, dst));
+        }
+
+        Ok(Some(NativeStepPlan {
+            step_id: plan.step_id,
+            mode: mode_to_str(plan.mode).to_string(),
+            prefill_count: plan.prefill_count,
+            entries: plan
+                .entries
+                .into_iter()
+                .map(|e| NativePlannedEntry {
+                    request_id: e.ext_id,
+                    row: e.row,
+                    rows: e.rows,
+                    start_pos: e.start_pos,
+                    need_logits: e.need_logits,
+                    is_prefill: e.is_prefill,
+                })
+                .collect(),
+            table_updates: plan.table_updates,
+        }))
+    }
+
+    fn fail_step(&mut self, step_id: u64) -> PyResult<()> {
+        self.inner.fail_step(step_id).map_err(to_py_err)
+    }
+
+    fn retreat(&mut self) -> PyResult<()> {
+        self.inner.retreat().map_err(to_py_err)
+    }
+
+    fn drop_ahead(&mut self, step_id: u64) -> PyResult<()> {
+        self.inner.drop_ahead(step_id).map_err(to_py_err)
+    }
+
+    #[getter]
+    fn in_flight(&self) -> bool {
+        self.inner.in_flight()
     }
 
     fn update_step(
@@ -970,6 +1087,23 @@ impl NativeSchedulerCore {
         self.inner.has_unfinished()
     }
 
+    #[getter]
+    fn num_waiting(&self) -> usize {
+        self.inner.num_waiting()
+    }
+
+    fn check_integrity(&self) -> PyResult<()> {
+        for ledger in self.inner.ledgers() {
+            ledger.check_integrity().map_err(to_py_err)?;
+        }
+        Ok(())
+    }
+
+    #[pyo3(signature = (tokens, salt = None))]
+    fn cached_prefix_blocks(&mut self, tokens: Vec<u32>, salt: Option<&str>) -> usize {
+        self.inner.cached_prefix_blocks(&tokens, salt)
+    }
+
     fn snapshot(&self) -> NativeSchedulerSnapshot {
         let s = self.inner.snapshot();
         NativeSchedulerSnapshot {
@@ -979,8 +1113,49 @@ impl NativeSchedulerCore {
             free_blocks: s.free_blocks,
             cached_blocks: s.cached_blocks,
             evictions: s.evictions,
+            lookups: s.lookups,
+            hit_tokens: s.hit_tokens,
             prefill_streak: s.prefill_streak,
             steps: s.steps,
+        }
+    }
+}
+
+impl NativeSchedulerCore {
+    fn output_slice<'a>(
+        &self,
+        arr: Option<&'a mut PyReadwriteArray3<'_, i32>>,
+    ) -> PyResult<Option<&'a mut [i32]>> {
+        let Some(arr) = arr else {
+            return Ok(None);
+        };
+        let table = self.inner.table();
+        let shape = [
+            table.num_groups(),
+            self.table_requests,
+            table.max_blocks_per_request(),
+        ];
+        if arr.shape() != shape || !arr.is_c_contiguous() {
+            return Err(PyValueError::new_err(format!(
+                "table_out must be C-contiguous with shape {shape:?}"
+            )));
+        }
+        arr.as_slice_mut()
+            .map(Some)
+            .map_err(|_| PyValueError::new_err("table_out is not writable as a slice"))
+    }
+
+    fn sync_dirty(&self, dirty: &[(u32, u32, u32, u32)], dst: &mut [i32]) {
+        let table = self.inner.table();
+        let src = table.rows_flat();
+        let width = table.max_blocks_per_request();
+        for &(g, r, start, stop) in dirty {
+            // The engine may cap running requests below the physical table size.
+            let offset = |rows| ((g as usize) * rows + r as usize) * width + start as usize;
+            let from = offset(table.max_requests());
+            let to = offset(self.table_requests);
+            let count = (stop - start) as usize;
+            dst[to..to + count].copy_from_slice(&src[from..from + count]);
         }
     }
 }

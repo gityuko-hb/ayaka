@@ -89,6 +89,16 @@ jobs:
       - run: uv sync --extra cpu --extra serve --extra structured
       - run: uv run pytest -m "not gpu and not integration" --cov --cov-report=term-missing
       - run: uv run pytest --doctest-modules python/ayaka
+      - name: Exercise the compiled scheduler bridge
+        run: |
+          PYO3_PYTHON="$(uv run python -c 'import sys; print(sys.executable)')"
+          export PYO3_PYTHON
+          cargo test --locked --manifest-path rust/Cargo.toml -p ayaka-core
+          cargo build --locked --manifest-path rust/Cargo.toml -p ayaka-native --features extension-module
+          cp rust/target/debug/libayaka_native.so "$RUNNER_TEMP/ayaka_native.so"
+          export PYTHONPATH="$RUNNER_TEMP"
+          uv run python -c 'from ayaka_native import NativeSchedulerCore'
+          uv run pytest tests/scheduler/test_native_scheduler.py
 
   # Integration tests: they load real tokenizers built from scratch (no download) and spawn worker processes.
   # No torch is installed, so this job is light; the extras come from uv.lock like everything else.

@@ -123,6 +123,8 @@ fn bench_scheduler_loop(num_requests: usize) {
                 prefix_cache: true,
                 cache_salt: None,
                 ignore_eos: false,
+                min_tokens: 0,
+                stop_token_ids: vec![],
             })
             .expect("add request");
     }
