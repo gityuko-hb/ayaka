@@ -41,7 +41,7 @@ class LaunchedStep:
 
     Attributes:
         step: The step.
-        slot: The readback buffer its tokens are copied into; ``-1`` when the launch failed.
+        slot: Unique readback ticket for this launch; ``-1`` when the launch failed.
         count: Its sampled rows: one per request.
         logprobs: Per sampled row, its logprobs, when the step asked for them (they are made on
             the host when the step is launched).
@@ -71,7 +71,7 @@ class Readback:
         self._staged_event = torch.cuda.Event() if cuda else None
         self._staged = False
         self._next = 0
-        self._unread: list[int] = []
+        self._unread: list[tuple[int, int]] = []
 
     def wait_staged(self) -> None:
         """Wait until the input copies of the last launched step have run on the device."""
@@ -86,20 +86,23 @@ class Readback:
             self._staged = True
 
     def capture(self, builder: InputBuilder, count: int) -> int:
-        """Queue the copy of a step's ``count`` sampled tokens; returns the buffer it goes to.
+        """Queue the copy of a step's ``count`` sampled tokens; returns a unique ticket.
 
         Raises:
             EngineError: If two steps are already waiting to be read.
         """
         if len(self._unread) == len(self._slots):
             raise EngineError("two launched steps are unread; read one before launching another")
-        slot = self._next
-        self._next = (slot + 1) % len(self._slots)
+        if not 0 <= count <= self._slots[0].numel():
+            raise EngineError("sample count exceeds readback capacity")
+        ticket = self._next
+        slot = ticket % len(self._slots)
         builder.copy_sampled(count, self._slots[slot])
         if self._done:
             self._done[slot].record()
-        self._unread.append(slot)
-        return slot
+        self._unread.append((ticket, count))
+        self._next += 1
+        return ticket
 
     def read(self, slot: int, count: int) -> list[TokenId]:
         """Wait for a step's tokens and return them.
@@ -107,15 +110,21 @@ class Readback:
         Raises:
             EngineError: If ``slot`` is not the oldest unread step.
         """
-        if not self._unread or self._unread[0] != slot:
-            raise EngineError(f"readback buffer {slot} is read out of launch order")
-        self._unread.pop(0)
+        if not self._unread or self._unread[0] != (slot, count):
+            raise EngineError(
+                f"readback ticket {slot} or count {count} does not match the oldest launch"
+            )
+        slot %= len(self._slots)
         if self._done:
             self._done[slot].synchronize()
         tokens: list[int] = self._slots[slot][:count].numpy().tolist()
+        self._unread.pop(0)
         return tokens
 
     def reset(self) -> None:
         """Forget every unread step (after a failure that drops them)."""
+        self.wait_staged()
+        if self._done:
+            for ticket, _ in self._unread:
+                self._done[ticket % len(self._slots)].synchronize()
         self._unread.clear()
-        self._staged = False
