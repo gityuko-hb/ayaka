@@ -222,6 +222,17 @@ def _pairwise_mean_16_torch(x: Tensor) -> Tensor:
     return (octet_sums[..., 0, :, :] + octet_sums[..., 1, :, :]) * (1.0 / 16.0)
 
 
+def _validate_signs(signs: Tensor, blocks: Tensor, head_dim: int) -> None:
+    """Check one shared vector per reference call, outside the block loop."""
+    torch = require_torch(capability="sealkv")
+    if signs.shape != (head_dim,) or signs.dtype != torch.float32 or signs.device != blocks.device:
+        raise ValueError(
+            "signs must be a float32 vector on the block device with one entry per head dimension"
+        )
+    if not (signs.abs() == 1).all().item():
+        raise ValueError("signs must contain only -1 or +1")
+
+
 def sealkv_seal_reference(
     raw_blocks: Tensor,
     signs: Tensor,
@@ -244,8 +255,7 @@ def sealkv_seal_reference(
     if blk_size != SEALKV_BLOCK_SIZE:
         raise ValueError(f"SealKV requires block_size={SEALKV_BLOCK_SIZE}, got {blk_size}")
     rec_bytes = sealkv_record_bytes(head_dim, bits)
-    if signs.shape != (head_dim,):
-        raise ValueError("signs must have one entry per head dimension")
+    _validate_signs(signs, raw_blocks, head_dim)
     if raw_blocks.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise ValueError("raw blocks must use a floating-point compute dtype")
     device = raw_blocks.device
@@ -339,8 +349,7 @@ def sealkv_unseal_reference(
     num_blocks, num_kv_heads, record_bytes = sealed_blocks.shape
     if record_bytes != sealkv_record_bytes(head_dim, bits) or sealed_blocks.dtype != torch.uint8:
         raise ValueError("expected a packed uint8 record of the configured width")
-    if signs.shape != (head_dim,):
-        raise ValueError("signs must have one entry per head dimension")
+    _validate_signs(signs, sealed_blocks, head_dim)
     if dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise ValueError("output must use a floating-point compute dtype")
     device = sealed_blocks.device
