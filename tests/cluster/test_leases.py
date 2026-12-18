@@ -39,3 +39,19 @@ def test_expiry_is_reported_once_and_does_not_release_other_requests() -> None:
 def test_invalid_grant(key: str, owner: str, ttl: int) -> None:
     with pytest.raises(ValueError, match=r"name|ttl_ms"):
         RequestLeases().acquire(key, owner, ttl_ms=ttl, now_ms=0)
+
+
+@pytest.mark.parametrize("cleanup_first", [True, False])
+def test_cleanup_at_reacquisition_cannot_release_replacement(*, cleanup_first: bool) -> None:
+    leases = RequestLeases()
+    old = leases.acquire("request", "a", ttl_ms=5, now_ms=0)
+    assert old is not None
+    if cleanup_first:
+        assert leases.expire(now_ms=5) == (old,)
+    new = leases.acquire("request", "b", ttl_ms=5, now_ms=5)
+    assert new is not None
+    assert leases.expire(now_ms=5) == (() if cleanup_first else (old,))
+    assert leases.expire(now_ms=5) == ()
+    assert not leases.release(old, now_ms=5)
+    assert leases.current(new, now_ms=5)
+    assert leases.expire(now_ms=10) == (new,)

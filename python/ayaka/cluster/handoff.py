@@ -16,6 +16,10 @@ class DecodeCache:
     layers: tuple[tuple[bytes, bytes], ...]
 
 
+def _is_buffer(value: object) -> bool:
+    return isinstance(value, (bytes, bytearray, memoryview))
+
+
 def handoff_prefill(
     leases: RequestLeases,
     source: RequestLease,
@@ -27,8 +31,12 @@ def handoff_prefill(
 ) -> DecodeCache:
     """Validate raw key and value payloads before transferring request ownership."""
     require_int(expected_layers, "expected_layers", minimum=1)
+    if not leases.current(source, now_ms=now_ms):
+        raise ValueError("stale request lease")
     if len(layers) != expected_layers:
         raise ValueError("incomplete prefill cache")
+    if any(not _is_buffer(buf) for pair in layers for buf in pair):
+        raise TypeError("cache buffers must be bytes-like")
     if any(not key or not value for key, value in layers):
         raise ValueError("empty key or value")
     payload = tuple((bytes(key), bytes(value)) for key, value in layers)
