@@ -69,3 +69,40 @@ def test_truncated_file_is_a_cache_miss(tmp_path: Path) -> None:
     published.write_bytes(b"bad")
     assert store.get_block(digest) is None
     assert store.stats().used_bytes == 0
+
+
+@pytest.mark.parametrize("damage", ["version", "bit", "padding"])
+def test_invalid_new_record_cannot_evict_valid_cache(tmp_path: Path, damage: str) -> None:
+    store = DiskKVStore(tmp_path, max_bytes=16384, min_free_bytes=0)
+    assert store.put_block(bytes(16), b"keep")
+    assert store.put_state(bytes(16), b"discard")
+    path = next(tmp_path.glob("gdn_*.ayk"))
+    raw = bytearray(path.read_bytes())
+    if damage == "padding":
+        raw.extend(bytes(4096))
+    elif damage == "bit":
+        raw[24] ^= 1
+    else:
+        raw[10] = 1
+    path.write_bytes(raw)
+    reopened = DiskKVStore(tmp_path, max_bytes=8192 if damage == "padding" else 4096)
+    assert reopened.get_state(bytes(16)) is None
+    assert reopened.get_block(bytes(16)) == b"keep"
+    assert reopened.stats().used_bytes == 4096
+
+
+def test_payload_corruption_in_session_and_partial_write_recovery(tmp_path: Path) -> None:
+    store = DiskKVStore(tmp_path, min_free_bytes=0)
+    assert store.put_block(bytes(16), b"a")
+    path = next(tmp_path.glob("*.ayk"))
+    raw = bytearray(path.read_bytes())
+    raw[24] ^= 1
+    path.write_bytes(raw)
+    assert store.get_block(bytes(16)) is None
+    orphan = tmp_path / f".{path.stem}.{'b' * 32}.part"
+    other = tmp_path / f".{path.stem}.other.part"
+    orphan.write_bytes(bytes(4096))
+    other.write_bytes(b"unrelated")
+    DiskKVStore(tmp_path)
+    assert not orphan.exists()
+    assert other.read_bytes() == b"unrelated"

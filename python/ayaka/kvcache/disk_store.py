@@ -6,6 +6,7 @@ import re
 import shutil
 import struct
 import uuid
+import zlib
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,7 +26,7 @@ __all__ = [
 DISK_KV_ALIGN_BYTES: Final[int] = 4096
 
 _MAGIC: Final[bytes] = b"AYAKAKV1"
-_HEADER_FMT: Final[str] = "<8sBBHIQ"  # magic(8), kind(1), pad(1), ver(2), flags(4), payload_len(8)
+_HEADER_FMT: Final[str] = "<8sBBHIQ"  # magic(8), kind(1), pad(1), ver(2), crc32(4), payload_len(8)
 _HEADER_SIZE: Final[int] = struct.calcsize(_HEADER_FMT)
 
 
@@ -57,15 +58,39 @@ def _aligned_size(nbytes: int) -> int:
 def _decode_frame(raw: memoryview, expected_kind: int) -> bytes:
     if len(raw) < _HEADER_SIZE:
         raise ValueError("corrupt disk cache entry: truncated header")
-    magic, kind, _pad, ver, _flags, payload_len = struct.unpack(_HEADER_FMT, raw[:_HEADER_SIZE])
-    if magic != _MAGIC or ver != 1:
+    magic, kind, _pad, ver, checksum, payload_len = struct.unpack(_HEADER_FMT, raw[:_HEADER_SIZE])
+    if magic != _MAGIC or ver != 2:
         raise ValueError("corrupt disk cache entry: invalid magic or version")
     if kind != expected_kind:
         raise ValueError(f"entry kind mismatch: expected {expected_kind}, got {kind}")
     end = _HEADER_SIZE + payload_len
     if end > len(raw):
         raise ValueError("corrupt disk cache entry: truncated payload")
-    return bytes(raw[_HEADER_SIZE:end])
+    payload = raw[_HEADER_SIZE:end]
+    if len(raw) != _aligned_size(end) or zlib.crc32(payload) != checksum:
+        raise ValueError("corrupt disk cache entry: invalid alignment or checksum")
+    return bytes(payload)
+
+
+def _valid_record(path: Path, size: int, expected_kind: int) -> bool:
+    """Stream the checksum during recovery. Version 1 has no integrity data."""
+    with path.open("rb") as stream:
+        header = stream.read(_HEADER_SIZE)
+        if len(header) != _HEADER_SIZE:
+            return False
+        magic, kind, _, version, checksum, remaining = struct.unpack(_HEADER_FMT, header)
+        if (magic, kind, version) != (_MAGIC, expected_kind, 2) or _aligned_size(
+            _HEADER_SIZE + remaining
+        ) != size:
+            return False
+        actual = 0
+        while remaining:
+            chunk = stream.read(min(remaining, 1024**2))
+            if not chunk:
+                return False
+            actual = zlib.crc32(chunk, actual)
+            remaining -= len(chunk)
+        return actual == checksum
 
 
 class DiskKVStore:
@@ -91,12 +116,24 @@ class DiskKVStore:
         self._evictions = 0
         # Rebuild from complete published entries. A new session starts in write order.
         entries: list[tuple[int, Path, int]] = []
-        for path in self._root.glob("*.ayk"):
+        for path in self._root.iterdir():
+            # Only this store owns the directory. Leave unrelated and linked files alone.
+            if re.fullmatch(r"\.(kv|gdn)_[0-9a-f]{32}\.[0-9a-f]{32}\.part", path.name):
+                if not path.is_symlink() and path.is_file():
+                    path.unlink(missing_ok=True)
+                continue
             if not re.fullmatch(r"(kv|gdn)_[0-9a-f]{32}\.ayk", path.name):
                 continue
             if path.is_symlink() or not path.is_file():
                 continue
             info = path.stat()
+            kind = (
+                DiskEntryKind.KV_BLOCK if path.name.startswith("kv_") else DiskEntryKind.GDN_STATE
+            )
+            # Check even the newest records before trimming good entries on restart.
+            if info.st_size > self._max_bytes or not _valid_record(path, info.st_size, kind):
+                path.unlink(missing_ok=True)
+                continue
             entries.append((info.st_mtime_ns, path, info.st_size))
         for _, path, size in sorted(entries):
             self._lru[path.stem] = (path, size)
@@ -155,7 +192,7 @@ class DiskKVStore:
             return False
         target = self._entry_path(key)
         temporary = self._root / f".{key}.{uuid.uuid4().hex}.part"
-        header = struct.pack(_HEADER_FMT, _MAGIC, kind, 0, 1, 0, len(payload))
+        header = struct.pack(_HEADER_FMT, _MAGIC, kind, 0, 2, zlib.crc32(payload), len(payload))
         try:
             with temporary.open("xb") as file:
                 file.write(header)
