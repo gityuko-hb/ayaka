@@ -187,3 +187,17 @@ def test_reject_missing_or_ambiguous_image_identity() -> None:
         image_span_block_aux([ImageSpan(1, 0, 1)], ["only"], 4)
     with pytest.raises(ValueError, match="lookahead"):
         chain_digests(bytes(16), [1, 2, 3, 4, 5], 4, lookahead=1, block_aux={0: b"image"})
+
+
+@pytest.mark.parametrize("cut", [1, 2, 3])
+def test_chunked_image_digest_preserves_global_positions(cut: int) -> None:
+    root = root_digest(_IDENTITY, None)
+    tokens = list(range(16))
+    metadata = image_span_block_aux(
+        [ImageSpan(image_index=0, token_offset=6, token_count=7)], ["img"], 4
+    )
+    first = chain_digests(root, tokens[: cut * 4], 4, block_aux=metadata)
+    last = chain_digests(first[-1], tokens[cut * 4 :], 4, block_aux=metadata, first_block=cut)
+    assert first + last == chain_digests(root, tokens, 4, block_aux=metadata)
+    with pytest.raises(ValueError, match="first_block"):
+        chain_digests(root, tokens, 4, first_block=-1)

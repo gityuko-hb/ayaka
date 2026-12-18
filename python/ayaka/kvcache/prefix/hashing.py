@@ -152,6 +152,7 @@ def chain_digests(
     aux: bytes = b"",
     lookahead: int = 0,
     block_aux: Mapping[int, bytes] | None = None,
+    first_block: int = 0,
 ) -> list[bytes]:
     """Digests of the full blocks of ``token_ids``, chained from ``parent``.
 
@@ -162,11 +163,13 @@ def chain_digests(
         aux: Extra bytes folded into every block; empty for plain text.
         lookahead: Extra trailing tokens after each block that its KV depends on.
         block_aux: Optional per-block auxiliary bytes keyed by 0-based block index
-            (for example from :func:`image_span_block_aux`); pure-text blocks skip it.
+            (for example from :func:`image_span_block_aux`). Pure-text blocks skip it.
+        first_block: Index of the chunk's first block in the supplied metadata map.
 
     Returns:
         One digest per complete hashable block, in order.
     """
+    require_int(first_block, "first_block", minimum=0)
     if block_aux and (aux or lookahead):
         raise ValueError("per-block metadata requires zero lookahead and no shared auxiliary data")
     usable = len(token_ids) - lookahead
@@ -180,7 +183,7 @@ def chain_digests(
     digests: list[bytes] = []
     previous = parent
     for index in range(full):
-        metadata = block_aux.get(index) if block_aux else None
+        metadata = block_aux.get(first_block + index) if block_aux else None
         hasher = hashlib.blake2b(
             digest_size=DIGEST_SIZE, person=b"ayaka.image" if metadata is not None else b""
         )
