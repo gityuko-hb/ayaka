@@ -68,3 +68,14 @@ class RequestLeases:
         cleanup = (*self._superseded, *expired)
         self._superseded.clear()
         return cleanup
+
+    def handoff(self, lease: RequestLease, owner: str, *, now_ms: int) -> RequestLease:
+        """Replace the owner in a single coordinator turn without extending the deadline."""
+        if not owner.strip() or owner == lease.owner:
+            raise ValueError("a different owner is required")
+        if not self.current(lease, now_ms=now_ms):
+            raise ValueError("stale request lease")
+        self._epoch += 1
+        replacement = RequestLease(lease.request_id, owner, self._epoch, lease.expires_at_ms)
+        self._leases[lease.request_id] = replacement
+        return replacement
