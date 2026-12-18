@@ -6,7 +6,7 @@ import heapq
 from collections import OrderedDict
 from dataclasses import dataclass
 from itertools import batched
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 import torch
 from torch.nn import functional
@@ -19,6 +19,21 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
 __all__ = ["ExpertPool", "PagedExpertPool", "PagedExpertStats"]
+
+
+class _IndexedRows(Protocol):
+    def __call__(
+        self,
+        rows: torch.Tensor,
+        token_ids: torch.Tensor,
+        gate_up: torch.Tensor,
+        down: torch.Tensor,
+        slots: torch.Tensor,
+        /,
+        *,
+        gate_up_scale: torch.Tensor | None,
+        down_scale: torch.Tensor | None,
+    ) -> torch.Tensor | None: ...
 
 
 class ExpertPool:
@@ -470,6 +485,33 @@ class PagedExpertPool:
         else:
             _do_copy()
 
+    def _validate_host(
+        self,
+        gate_up: torch.Tensor,
+        down: torch.Tensor,
+        scales: tuple[torch.Tensor, torch.Tensor] | None,
+    ) -> None:
+        """Validate the entire source before a cache hit, eviction or DMA."""
+        if self.fp8 and (scales is None or len(scales) != 2):
+            raise ValueError("FP8 experts require both gate/up and down scales")
+        if not self.fp8 and scales is not None:
+            raise ValueError("scales are only valid for FP8 experts")
+        for i, (weight, slots) in enumerate(((gate_up, self.gate_up), (down, self.down))):
+            shape = (self.num_experts, *slots.shape[1:])
+            if weight.shape != shape or weight.dtype != slots.dtype or weight.device.type != "cpu":
+                raise ValueError(
+                    f"expected host expert weights of shape {shape} and dtype {slots.dtype}"
+                )
+            if scales is not None:
+                scale = scales[i]
+                expected = (self.num_experts, shape[1] // 128, shape[2] // 128)
+                if (
+                    scale.device.type != "cpu"
+                    or scale.dtype != torch.float32
+                    or scale.shape != expected
+                ):
+                    raise ValueError(f"expected host float32 FP8 scales of shape {expected}")
+
     def stage_experts(
         self,
         layer_idx: int,
@@ -488,16 +530,15 @@ class PagedExpertPool:
         with Layer ``L`` GPU compute.
         """
         self._validate_layer(layer_idx)
-        if gate_up_host.ndim != 3 or down_host.ndim != 3:
-            raise ValueError(
-                "gate_up_host and down_host must be 3D stacked tensors [E, 2I, H] and [E, H, I]"
-            )
+        self._validate_host(gate_up_host, down_host, scales)
         unique_ids = list(dict.fromkeys(int(e) for e in expert_ids))
+        if any(not 0 <= eid < self.num_experts for eid in unique_ids):
+            raise ValueError("expert_id out of range")
         protect = {(layer_idx, e) for e in unique_ids}
+        if len(protect | self._pinned) > self.capacity:
+            raise RuntimeError("insufficient unpinned expert slots")
         uploaded = 0
         for expert_id in unique_ids:
-            if not 0 <= expert_id < self.num_experts:
-                raise ValueError(f"expert_id {expert_id} out of range [0, {self.num_experts})")
             key = (layer_idx, expert_id)
             if key in self._key_to_slot:
                 self._touch(key)
@@ -618,11 +659,13 @@ class PagedExpertPool:
         ],
         *,
         scales: tuple[torch.Tensor, torch.Tensor] | None = None,
+        indexed_rows: _IndexedRows | None = None,
     ) -> torch.Tensor:
         """Exact MoE dispatch combining VRAM slot hits, LFU-evicted GPU misses, and optional
         Roofline host-CPU execution for cold low-batch experts.
         """
         self._validate_layer(layer_idx)
+        self._validate_host(gate_up_host, down_host, scales)
         self.wait_layer(layer_idx)
         num_rows, top_k = ids.shape
         each = rows.new_empty((ids.numel(), rows.shape[1]))
@@ -675,13 +718,11 @@ class PagedExpertPool:
             num_group_routes = len(flat_indices)
             avg_per_expert = num_group_routes / max(len(experts_group), 1)
             # Zero-copy Triton indexed kernel for decode / low-reuse batches (eliminates VRAM copy).
-            if rows.is_cuda and avg_per_expert <= 2.0:
-                from ayaka.ops.backends.triton.moe_offload import triton_indexed_moe_rows
-
+            if indexed_rows is not None and rows.is_cuda and avg_per_expert <= 2.0:
                 idx_t = torch.tensor(flat_indices, dtype=torch.long, device=rows.device)
                 slot_t = torch.tensor(slot_ids, dtype=torch.int32, device=rows.device)
                 tok_t = idx_t // top_k
-                vals = triton_indexed_moe_rows(
+                vals = indexed_rows(
                     rows,
                     tok_t,
                     self.gate_up,

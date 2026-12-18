@@ -160,8 +160,19 @@ def read_quant_format(config: Mapping[str, object]) -> QuantFormat | None:
     match method:
         case "fp8":
             if config.get("architectures") == ["Qwen3_5MoeForConditionalGeneration"]:
-                # This decoder binds its own mixed-precision projections and checks
-                # each stored dtype and scale against the checkpoint manifest.
+                # Text projections need block scales. Routing gates and the ignored
+                # vision tower may remain in their original dtype.
+                exclusions = block.get("modules_to_not_convert")
+                if exclusions is not None:
+                    if not isinstance(exclusions, list):
+                        raise _refused("modules_to_not_convert must be a list")
+                    for name in cast("list[object]", exclusions):
+                        if not isinstance(name, str) or not name:
+                            raise _refused("expected a non-empty module name")
+                        if "visual" not in name.split(".") and name.endswith(
+                            ("_proj", "in_proj_qkv", "in_proj_z")
+                        ):
+                            raise _refused(f"Qwen3.5 MoE requires block FP8 for {name}")
                 block = {
                     key: value for key, value in block.items() if key != "modules_to_not_convert"
                 }

@@ -211,6 +211,11 @@ class MoEBlock(nn.Module):
             ordered = each.float().view(num_rows, top_k, rows.shape[1])
             return (ordered * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
         gate_up, down = self.experts.stacked()
+        indexed_rows = None
+        if rows.is_cuda:
+            from ayaka.ops.backends.triton.moe_offload import triton_indexed_moe_rows
+
+            indexed_rows = triton_indexed_moe_rows
         return pool.dispatch_exact(
             self.layer_id,
             rows,
@@ -220,6 +225,7 @@ class MoEBlock(nn.Module):
             ids,
             self._moe.expert_rows,
             scales=self.expert_scales(),
+            indexed_rows=indexed_rows,
         )
 
     def _offload(

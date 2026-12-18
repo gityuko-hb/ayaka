@@ -283,3 +283,45 @@ def test_split_gated_mlp_cuda_double_buffered_stream_and_host_compute() -> None:
     assert split.stream_steps == 1
     assert torch.allclose(y_dec, dense(x_decode), atol=5e-2, rtol=5e-2)
     assert torch.allclose(y_ver, dense(x_verify), atol=5e-2, rtol=5e-2)
+
+
+@pytest.mark.parametrize("bad", ["missing", "dtype", "shape", "weights", "late_id"])
+def test_fp8_validation_precedes_eviction(bad: str) -> None:
+    pool = PagedExpertPool(1, 1, 2, 128, 128, dtype=torch.float32, device="cpu", fp8=True)
+    gu = torch.ones((2, 256, 128), dtype=torch.float8_e4m3fn)
+    dn = torch.ones((2, 128, 128), dtype=torch.float8_e4m3fn)
+    scales = (torch.full((2, 2, 1), 2.0), torch.full((2, 1, 1), 3.0))
+    with pytest.raises(ValueError, match="scales"):
+        pool.stage_experts(0, [0], gu, dn)
+    assert pool.stage_experts(0, [0], gu, dn, scales=scales) == 1
+    before = pool.stats()
+    invalid = {
+        "missing": None,
+        "dtype": (scales[0], scales[1].half()),
+        "shape": (scales[0], scales[1][:1]),
+    }.get(bad, scales)
+    with pytest.raises(ValueError, match=r"scales|weights|expert_id"):
+        pool.stage_experts(
+            0,
+            [1, 2] if bad == "late_id" else [1],
+            gu.float() if bad == "weights" else gu,
+            dn,
+            scales=invalid,
+        )
+    with pytest.raises(ValueError, match="scales"):
+        pool.dispatch_exact(
+            0,
+            torch.ones(1, 128),
+            gu,
+            dn,
+            torch.ones(1, 1),
+            torch.tensor([[1]]),
+            lambda *args: torch.empty(0),
+        )
+    assert pool.stats() == before
+    assert pool.slot_of(0, 0) == 1
+    assert pool.slot_of(0, 1) == 0
+    scales[0][1].fill_(4.0)
+    pool.stage_experts(0, [1], gu, dn, scales=scales)
+    assert pool.gate_up_scale is not None
+    torch.testing.assert_close(pool.gate_up_scale[1], scales[0][1])

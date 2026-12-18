@@ -362,3 +362,18 @@ def test_paged_fp8_qwen35_matches_resident_dequantization(tmp_path: Any) -> None
     block = "layers.0.mlp"
     assert paged.get_parameter(block + ".experts.gate_up_proj").dtype == torch.float8_e4m3fn
     torch.testing.assert_close(resident.get_submodule(block)(x), paged.get_submodule(block)(x))
+
+
+@pytest.mark.unit
+def test_fp8_text_projection_exclusion_is_explicit() -> None:
+    from ayaka.core.errors import ModelLoadError
+    from ayaka.weights.quant import read_quant_format
+
+    raw = _moe_config()
+    raw["quantization_config"] = {
+        "quant_method": "fp8",
+        "weight_block_size": [128, 128],
+        "modules_to_not_convert": ["model.language_model.layers.0.mlp.experts.1.down_proj"],
+    }
+    with pytest.raises(ModelLoadError, match="down_proj"):
+        read_quant_format(raw)
