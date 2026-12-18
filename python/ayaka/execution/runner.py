@@ -541,6 +541,7 @@ class ModelRunner:
         if not self.launchable(step):
             raise EngineError(f"step {step.step_id} cannot be launched without waiting")
         readback = self._readback
+        readback.check_capacity()
         readback.wait_staged()
         logprobs: tuple[TokenLogprob | None, ...] = ()
         try:
