@@ -5,10 +5,10 @@ from typing import Any
 import pytest
 
 from ayaka.configs.scheduler import SchedulerConfig
-from ayaka.execution.inputs import InputBuilder
 from ayaka.scheduler.scheduler import Scheduler
 
 torch: Any = pytest.importorskip("torch")
+from ayaka.execution.inputs import InputBuilder  # noqa: E402
 from ayaka.ops.backends.torch import attention  # noqa: E402
 from ayaka.speculative.dflash import DFlashProposer  # noqa: E402
 from fake_runner import BLOCK_SIZE, FakeRunner, make_kv, make_request, rid  # noqa: E402
