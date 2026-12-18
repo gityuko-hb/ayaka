@@ -196,7 +196,9 @@ def validate_delta_inputs(
     require_like(op, "k", k, (rows, num_k_heads, k_dim), q.dtype)
     require_like(op, "v", v, (rows, num_v_heads, v_dim), q.dtype)
     require_like(op, "out", out, (rows, num_v_heads, v_dim), q.dtype)
-    if num_k_heads == 0 or num_v_heads % num_k_heads:
+    if not k_dim or not v_dim:
+        raise BackendError(f"{op}: key and value widths must be positive")
+    if num_k_heads == 0 or num_v_heads == 0 or num_v_heads % num_k_heads:
         raise BackendError(
             f"{op}: num_v_heads ({num_v_heads}) must be a positive multiple of "
             f"num_k_heads ({num_k_heads})"

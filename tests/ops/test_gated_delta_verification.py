@@ -69,3 +69,45 @@ def test_invalid_draft_metadata_cannot_modify_live_state(
             rows, rows, rows, gate, gate, state, torch.tensor(slots), torch.tensor(offsets)
         )
     assert torch.equal(state, torch.ones_like(state))
+
+
+@pytest.mark.parametrize(("heads", "width", "value_width"), [(0, 4, 2), (1, 0, 2), (1, 4, 0)])
+def test_empty_head_dimensions_are_invalid(heads: int, width: int, value_width: int) -> None:
+    q = torch.ones(2, 1, width)
+    v = torch.ones(2, heads, value_width)
+    gate = torch.zeros(2, heads)
+    pool = torch.ones(2, heads, width, value_width)
+    with pytest.raises(BackendError, match="positive"):
+        gated_delta_verify(q, q, v, gate, gate, pool, torch.tensor([1]), torch.tensor([0, 2]))
+
+
+@pytest.mark.parametrize("name", ["bfloat16", "float16"])
+def test_empty_chains_and_custom_scale_match_prefill(name: str) -> None:
+    dtype = getattr(torch, name)
+    q = torch.ones(3, 1, 4, dtype=dtype)
+    v = torch.ones(3, 2, 2, dtype=dtype)
+    gate = torch.zeros(3, 2)
+    beta = torch.full_like(gate, 0.25)
+    state = torch.zeros(6, 2, 4, 2)
+    slots = torch.tensor([1, 2, 3, 4, 5])
+    offsets = torch.tensor([0, 0, 1, 1, 3, 3])
+    expected = torch.empty_like(v)
+    gated_delta_rule(
+        q,
+        q,
+        v,
+        gate,
+        beta,
+        state.clone(),
+        slots,
+        offsets,
+        is_prefill=True,
+        scale=0.25,
+        use_qk_l2norm=False,
+        out=expected,
+    )
+    actual, _ = gated_delta_verify(
+        q, q, v, gate, beta, state, slots, offsets, scale=0.25, use_qk_l2norm=False
+    )
+    torch.testing.assert_close(actual, expected)
+    assert not torch.count_nonzero(state)
