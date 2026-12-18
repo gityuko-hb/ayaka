@@ -59,6 +59,16 @@ class NativeSchedulerAdapter:
             require_int(token, "token") > 0xFFFFFFFF for token in prompt_tokens
         ):
             raise ValueError("token values and limit must fit an unsigned 32-bit integer")
+        for name, value, bits in (
+            ("priority", priority, 32),
+            ("arrival_us", arrival_us, 64),
+            ("deadline_us", deadline_us, 64),
+        ):
+            if value is None and name == "deadline_us":
+                continue
+            limit = 1 << (bits - 1)
+            if require_int(value, name, minimum=-limit) >= limit:
+                raise ValueError(f"{name} must fit a signed {bits}-bit integer")
         tokens = np.asarray(prompt_tokens, dtype=np.uint32, order="C")
         self._core.add_request(request_id, tokens, max_tokens, priority, arrival_us, deadline_us)
 

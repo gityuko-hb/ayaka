@@ -51,3 +51,20 @@ def test_compiled_admission_schedule_completion_and_cancel() -> None:
     adapter.add_request("cancel", [4], max_tokens=1, arrival_us=2)
     assert adapter.abort("cancel")
     assert not adapter.has_unfinished
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("name", "bits"), [("priority", 32), ("arrival_us", 64), ("deadline_us", 64)]
+)
+def test_native_signed_integer_bounds(name: str, bits: int) -> None:
+    core = Mock()
+    adapter = NativeSchedulerAdapter(core)
+    bound = 1 << (bits - 1)
+    for value in (-bound - 1, bound):
+        with pytest.raises(ValueError, match=name):
+            adapter.add_request("r", [1], max_tokens=1, **{name: value})
+    core.add_request.assert_not_called()
+    for value in (-bound, bound - 1):
+        adapter.add_request("r", [1], max_tokens=1, **{name: value})
+    assert core.add_request.call_count == 2
