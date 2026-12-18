@@ -68,3 +68,17 @@ def test_native_signed_integer_bounds(name: str, bits: int) -> None:
     for value in (-bound, bound - 1):
         adapter.add_request("r", [1], max_tokens=1, **{name: value})
     assert core.add_request.call_count == 2
+
+
+@pytest.mark.integration
+def test_expired_before_first_schedule_is_not_run() -> None:
+    native = pytest.importorskip(
+        "ayaka_native", reason="requires the separately built Rust scheduler"
+    )
+    core = native.NativeSchedulerCore([33], 4, 2, 8, 4, 32)
+    adapter = NativeSchedulerAdapter(core)
+    adapter.add_request("expired", [4], max_tokens=1, arrival_us=1, deadline_us=3)
+    assert core.schedule_step(4) is None
+    events = core.take_events()
+    assert [(e.request_id, e.finish_reason) for e in events] == [("expired", "TIMEOUT")]
+    assert not adapter.has_unfinished
