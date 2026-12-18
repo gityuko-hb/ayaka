@@ -27,9 +27,10 @@ class TorchProcessGroup:
 
     def all_reduce_sum(self, tensor: torch.Tensor) -> torch.Tensor:
         """Return the rank sum without modifying the input storage."""
+        import torch
         import torch.distributed as distributed
 
-        result = tensor.contiguous().clone()
+        result = tensor.clone(memory_format=torch.contiguous_format)
         distributed.all_reduce(result, group=self._group)
         return result
 

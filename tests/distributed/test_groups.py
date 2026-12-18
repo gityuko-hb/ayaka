@@ -37,6 +37,20 @@ def _rank(rank: int, uri: str) -> None:
             group.all_gather(values, dim=0), torch.cat([base, base + 1], dim=0)
         )
         torch.testing.assert_close(values, before)
+        assert not values.is_contiguous()
+        subgroup = distributed.new_group(ranks=[1])
+        if rank == 1:
+            assert isinstance(subgroup, distributed.ProcessGroup)
+            single = TorchProcessGroup(subgroup)
+            assert single.rank == 0
+            assert single.world_size == 1
+            reduced = single.all_reduce_sum(values)
+            assert reduced.is_contiguous()
+            assert reduced.data_ptr() != values.data_ptr()
+            torch.testing.assert_close(reduced, values)
+            empty = values[:0]
+            torch.testing.assert_close(single.all_gather(empty, dim=-2), empty)
+        distributed.barrier()
         with pytest.raises(ValueError, match="dimension"):
             group.all_gather(values, dim=2)
     finally:
