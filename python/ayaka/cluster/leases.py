@@ -22,6 +22,7 @@ class RequestLeases:
 
     def __init__(self) -> None:
         self._leases: dict[str, RequestLease] = {}
+        self._superseded: list[RequestLease] = []
         self._epoch = 0
         self._now_ms = 0
 
@@ -39,6 +40,8 @@ class RequestLeases:
         current = self._leases.get(request_id)
         if current is not None and now_ms < current.expires_at_ms:
             return None
+        if current is not None:
+            self._superseded.append(current)
         self._epoch += 1
         lease = RequestLease(request_id, owner, self._epoch, now_ms + ttl_ms)
         self._leases[request_id] = lease
@@ -62,4 +65,6 @@ class RequestLeases:
         expired = tuple(item for item in self._leases.values() if item.expires_at_ms <= now_ms)
         for lease in expired:
             del self._leases[lease.request_id]
-        return expired
+        cleanup = (*self._superseded, *expired)
+        self._superseded.clear()
+        return cleanup
