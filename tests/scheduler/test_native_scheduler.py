@@ -1,17 +1,26 @@
 """Parity tests for the compiled bridge, including failed and replayed steps."""
 
-from dataclasses import replace
+from __future__ import annotations
 
+import random
+from dataclasses import replace
+from typing import TYPE_CHECKING
+
+import numpy as np
 import pytest
 
 from ayaka.configs.scheduler import SchedulerConfig
-from ayaka.core.errors import EngineError, ErrorInfo, InvalidRequestError
+from ayaka.core.errors import EngineError, ErrorInfo, InvalidRequestError, UnsupportedFeatureError
 from ayaka.core.multimodal import ImageInput, ImageSpan
 from ayaka.core.outputs import TokenLogprob
-from ayaka.core.types import FinishReason, ForwardMode
+from ayaka.core.types import FinishReason, ForwardMode, RequestId
 from ayaka.scheduler.native import NativeScheduler
-from ayaka.scheduler.step import StepOutput
+from ayaka.scheduler.scheduler import Scheduler
+from ayaka.scheduler.step import StepInput, StepOutput
 from fake_runner import make_kv, make_request
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 pytestmark = pytest.mark.unit
 pytest.importorskip("ayaka_native", reason="requires compiled Rust scheduler")
@@ -234,3 +243,152 @@ def test_native_deadline_survives_sibling_deferral(*, blocked: bool) -> None:
     assert len(events) == 1
     assert events[0].finish_reason is FinishReason.TIMEOUT
     assert not sched.has_unfinished
+
+
+def test_native_engine_rejects_pool_changes_before_admitting_work(tmp_path: Path) -> None:
+    from ayaka.engine.build import build_engine
+    from tiny_model import tiny_engine_config, tiny_tokenizer, write_tiny_gpt2
+
+    checkpoint = write_tiny_gpt2(tmp_path)
+    config = tiny_engine_config(checkpoint.directory, backend="rust")
+    engine = build_engine(config, tokenizer=tiny_tokenizer())
+    try:
+        assert isinstance(engine.scheduler, NativeScheduler)
+        before = engine.kv.stats()
+        for pin in (False, True):
+            with pytest.raises(UnsupportedFeatureError, match="prewarm"):
+                engine.prewarm([1] * 16, pin=pin)
+        with pytest.raises(UnsupportedFeatureError, match="resize_kv_pool"):
+            engine.resize_kv_pool(10)
+        assert engine.kv.stats() == before
+        assert not engine.scheduler.has_unfinished
+    finally:
+        engine.shutdown()
+
+
+def test_native_ledger_owns_the_pool_and_prefix_counts() -> None:
+    kv = make_kv(33, prefix=True)
+    sched = NativeScheduler(SchedulerConfig(), kv)
+    request = make_request("a", 13, max_tokens=1)
+    sched.add_request(request)
+    step = sched.schedule()
+    assert step
+    assert kv.free_blocks == 28
+    assert kv.stats().num_requests == 1
+    with pytest.raises(UnsupportedFeatureError, match="resize"):
+        kv.resize((3,))
+    assert kv.usable_counts == (32,)
+    kv.check_integrity()
+    sched.update(StepOutput(step_id=step.step_id, request_ids=step.request_ids, tokens=((21,),)))
+    assert kv.free_counts == (32,)
+    assert kv.cached_prefix_blocks(request.prompt_token_ids[:12]) == 3
+    with pytest.raises(UnsupportedFeatureError, match="pin_prefix"):
+        kv.pin_prefix(request.prompt_token_ids)
+    kv.check_integrity()
+
+
+def test_oom_fails_the_whole_batch_without_retry() -> None:
+    sched = scheduler()
+    for name in ("a", "b"):
+        sched.add_request(make_request(name, 4))
+    step = sched.schedule()
+    assert step
+    assert len(step.request_ids) == 2
+    error = ErrorInfo(code="out_of_memory", message="test")
+    assert not sched.recover_from_oom(error)
+    assert {e.request_id: e.error for e in sched.take_events()} == {"a": error, "b": error}
+    assert not sched.has_unfinished
+
+
+@pytest.mark.parametrize("ahead", [True, False])
+def test_table_validation_precedes_flight_creation(
+    ahead: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kv = make_kv(groups=2)
+    sched = NativeScheduler(SchedulerConfig(max_running=2), kv)
+    sched.add_request(make_request("a", 4))
+    if ahead:
+        step = sched.schedule()
+        assert step
+        sched.update(
+            StepOutput(step_id=step.step_id, request_ids=step.request_ids, tokens=((21,),))
+        )
+        assert sched.schedule()
+
+    def plan() -> StepInput | None:
+        return sched.run_ahead(lambda _: True) if ahead else sched.schedule()
+
+    rows = kv.table.rows
+    before = kv.stats()
+    for bad in (rows.reshape(4, 2, 16), np.asfortranarray(rows), rows[:, :, ::-1]):
+        with monkeypatch.context() as patch:
+            patch.setattr(sched, "_table_rows", bad)
+            with pytest.raises(ValueError, match="table_out"):
+                plan()
+        assert kv.stats() == before
+    assert plan()
+    assert all(group.any() for group in rows)
+
+
+def _answer(step: StepInput) -> StepOutput:
+    tokens: list[tuple[int, ...]] = []
+    for i, rid in enumerate(step.request_ids):
+        base = sum(map(ord, rid))
+        pos = step.start_positions[i] + step.rows_per_request[i] - 1
+        token = 999 if (pos * 7 + base) % 13 == 0 else 100 + (base * 31 + pos * 17) % 400
+        tokens.append((token,) if step.need_logits[i] else ())
+    return StepOutput(step_id=step.step_id, request_ids=step.request_ids, tokens=tuple(tokens))
+
+
+def _trace(
+    cls: type[Scheduler] | type[NativeScheduler], seed: int, blocks: int, budget: int, ahead: bool
+) -> list[object]:
+    """Replay the same arrivals, aborts and sampled tokens on both schedulers."""
+    rng = random.Random(seed)  # noqa: S311 - deterministic scheduling test
+    kv = make_kv(blocks)
+    sched = cls(SchedulerConfig(max_tokens_per_step=budget), kv, eos_token_ids=(999,))
+    live: list[RequestId] = []
+    trace: list[object] = []
+    count = 0
+    for _ in range(60):
+        if rng.random() < 0.35 and count < 12:
+            count += 1
+            req = make_request(f"r{count}", rng.randint(1, 30), max_tokens=rng.randint(1, 20))
+            sched.add_request(req)
+            live.append(req.request_id)
+        if live and rng.random() < 0.06:
+            trace.append(sched.abort(rng.choice(live)))
+        step = sched.schedule()
+        later = (
+            sched.run_ahead(lambda _: True)
+            if ahead and step and step.mode is ForwardMode.DECODE
+            else None
+        )
+        for flight in (step, later):
+            if flight:
+                trace.append(
+                    (
+                        flight.mode,
+                        flight.request_ids,
+                        flight.rows_per_request,
+                        flight.start_positions,
+                        flight.tokens,
+                    )
+                )
+                sched.update(_answer(flight))
+            trace.append(
+                [(e.request_id, e.token_ids, e.finish_reason) for e in sched.take_events()]
+            )
+        trace.append(kv.free_blocks)
+        live = [rid for rid in live if sched.get(rid) is not None]
+    return trace
+
+
+@pytest.mark.parametrize(
+    ("seed", "blocks", "budget", "ahead"),
+    [(7, 14, 8, True), (136, 14, 8, True), (45, 14, 5, True), (16, 12, 6, False), (1, 20, 3, True)],
+)
+def test_seeded_scheduler_parity(seed: int, blocks: int, budget: int, ahead: bool) -> None:
+    assert _trace(NativeScheduler, seed, blocks, budget, ahead) == _trace(
+        Scheduler, seed, blocks, budget, ahead
+    )

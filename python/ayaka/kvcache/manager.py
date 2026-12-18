@@ -10,9 +10,9 @@ linear-attention models. It is pure bookkeeping: it never touches a tensor.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
-from ayaka.core.errors import EngineError
+from ayaka.core.errors import EngineError, UnsupportedFeatureError
 from ayaka.kvcache._integrity import (
     plan_group_allocation,
     resolve_group_block_caps,
@@ -83,6 +83,14 @@ class _Chain:
     registered: int = 0
 
 
+class _ExternalLedger(Protocol):
+    """Read-only access when the scheduler owns KV allocation and prefix state."""
+
+    def stats(self) -> KVCacheStats: ...
+    def check_integrity(self) -> None: ...
+    def cached_prefix_blocks(self, token_ids: Sequence[TokenId], salt: str | None) -> int: ...
+
+
 class KVCacheManager:
     """Hands blocks and recurrent state slots to requests, all groups or none."""
 
@@ -128,6 +136,7 @@ class KVCacheManager:
         self._pools = tuple(BlockPool(count) for count in num_blocks)
         self._storage_pools: tuple[KVPool, ...] | None = tuple(pools) if pools is not None else None
         self._host_store: HostKVStore | None = host_store
+        self._external: _ExternalLedger | None = None
         self._table = BlockTable(len(self._groups), max_requests, max_blocks_per_request)
         self._committed: dict[RequestId, int] = {}
         self._prefix = prefix
@@ -255,14 +264,33 @@ class KVCacheManager:
         usable = min(pool.num_blocks for pool in self._pools) - 1
         return min(self.max_tokens_per_request, usable * self._block_size)
 
+    def bind_external_ledger(self, ledger: _ExternalLedger) -> None:
+        """Hand an unused pool to the scheduler for the lifetime of this manager."""
+        self.require_local_ledger("bind_external_ledger")
+        if self._committed or any(pool.cached_count for pool in self._pools):
+            raise EngineError("cannot transfer a nonempty KV pool to an external ledger")
+        self._external = ledger
+
+    def require_local_ledger(self, feature: str) -> None:
+        """Reject changes that would invalidate the scheduler's block IDs."""
+        if self._external is not None:
+            raise UnsupportedFeatureError(
+                f"{feature} requires the Python scheduler because Rust owns the KV block ledger",
+                context={"features": (feature, "rust")},
+            )
+
     @property
     def free_blocks(self) -> int:
         """Blocks a request could still be given in the scarcest group."""
+        if self._external is not None:
+            return min(self.free_counts)
         return min(pool.free_count for pool in self._pools)
 
     @property
     def free_counts(self) -> tuple[int, ...]:
         """Free blocks per group."""
+        if self._external is not None:
+            return self._external.stats().free_blocks
         return tuple(pool.free_count for pool in self._pools)
 
     @property
@@ -362,6 +390,8 @@ class KVCacheManager:
 
     def stats(self) -> KVCacheStats:
         """The current occupancy."""
+        if self._external is not None:
+            return self._external.stats()
         slots, ckpts = self._state_slots, self._state_checkpoints
         return KVCacheStats(
             num_requests=len(self._committed),
@@ -498,10 +528,13 @@ class KVCacheManager:
 
     def cached_prefix_blocks(self, token_ids: Sequence[TokenId], salt: str | None = None) -> int:
         """Number of full blocks of ``token_ids`` currently cached across every VRAM pool."""
+        if self._external is not None:
+            return self._external.cached_prefix_blocks(token_ids, salt)
         return len(self._prefix_block_ids(token_ids, salt))
 
     def pin_prefix(self, token_ids: Sequence[TokenId], salt: str | None = None) -> int:
         """Pin every currently cached prefix block of ``token_ids`` in VRAM."""
+        self.require_local_ledger("pin_prefix")
         matched = self._prefix_block_ids(token_ids, salt)
         for ids in matched:
             for pool, block_id in zip(self._pools, ids, strict=True):
@@ -510,6 +543,7 @@ class KVCacheManager:
 
     def unpin_prefix(self, token_ids: Sequence[TokenId], salt: str | None = None) -> int:
         """Release one pin from every pinned cached prefix block of ``token_ids``."""
+        self.require_local_ledger("unpin_prefix")
         matched = self._prefix_block_ids(token_ids, salt)
         for ids in matched:
             for pool, block_id in zip(self._pools, ids, strict=True):
@@ -523,6 +557,7 @@ class KVCacheManager:
         self, request_id: RequestId, num_tokens: int, prefix: PrefixMatch | None = None
     ) -> bool:
         """Make room for ``num_tokens`` more tokens of a request, in every group/slot or none."""
+        self.require_local_ledger("allocate")
         require_int(num_tokens, "num_tokens")
         known = request_id in self._committed
         if prefix is not None and known:
@@ -654,6 +689,7 @@ class KVCacheManager:
 
     def resize(self, new_num_blocks_per_group: Sequence[int]) -> tuple[KVPool, ...]:
         """Atomically grow or compact-shrink every KV group to ``new_num_blocks_per_group``."""
+        self.require_local_ledger("resize")
         if len(new_num_blocks_per_group) != len(self._pools):
             raise ValueError(
                 f"{len(self._pools)} groups need {len(self._pools)} target block counts, "
@@ -682,6 +718,9 @@ class KVCacheManager:
 
     def check_integrity(self) -> None:
         """Verify the books, state slots, and checkpoint store against the table."""
+        if self._external is not None:
+            self._external.check_integrity()
+            return
         verify_cache_integrity(
             num_groups=len(self._groups),
             block_size=self._block_size,

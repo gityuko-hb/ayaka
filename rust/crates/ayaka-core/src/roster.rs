@@ -210,6 +210,7 @@ pub struct SlabRoster {
     running_prefill_bits: SlotBitSet,
     running_decode_bits: SlotBitSet,
     running_order: Vec<ReqKey>,
+    decode_order: Vec<ReqKey>,
     preempted_order: VecDeque<ReqKey>,
     live_count: usize,
 }
@@ -348,6 +349,11 @@ impl SlabRoster {
         &self.running_order
     }
 
+    /// Order in which requests became ready for decode, including resumed requests.
+    pub fn decode_order(&self) -> &[ReqKey] {
+        &self.decode_order
+    }
+
     /// Mark `key` as `Running` in the appropriate phase bitset (`prefill` or `decode`).
     pub fn mark_running(&mut self, key: ReqKey, row: u32) -> Result<(), CoreError> {
         let is_prefilling = {
@@ -360,11 +366,13 @@ impl SlabRoster {
         };
         let idx = key.idx as usize;
         if is_prefilling {
-            self.running_decode_bits.clear(idx);
+            if self.running_decode_bits.contains(idx) {
+                self.decode_order.retain(|&k| k != key);
+                self.running_decode_bits.clear(idx);
+            }
             self.running_prefill_bits.set(idx);
         } else {
-            self.running_prefill_bits.clear(idx);
-            self.running_decode_bits.set(idx);
+            self.mark_decode(key)?;
         }
         if !self.running_order.contains(&key) {
             self.running_order.push(key);
@@ -381,7 +389,10 @@ impl SlabRoster {
         }
         let idx = key.idx as usize;
         self.running_prefill_bits.clear(idx);
-        self.running_decode_bits.set(idx);
+        if !self.running_decode_bits.contains(idx) {
+            self.running_decode_bits.set(idx);
+            self.decode_order.push(key);
+        }
         Ok(())
     }
 
@@ -402,6 +413,7 @@ impl SlabRoster {
         self.running_prefill_bits.clear(idx);
         self.running_decode_bits.clear(idx);
         self.running_order.retain(|&k| k != key);
+        self.decode_order.retain(|&k| k != key);
         self.preempted_order.push_back(key);
         Ok(())
     }
@@ -437,6 +449,7 @@ impl SlabRoster {
         self.running_prefill_bits.clear(idx);
         self.running_decode_bits.clear(idx);
         self.running_order.retain(|&k| k != key);
+        self.decode_order.retain(|&k| k != key);
         self.preempted_order.retain(|&k| k != key);
         self.live_count -= 1;
         self.free_slots.push(key.idx);

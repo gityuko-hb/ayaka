@@ -466,8 +466,12 @@ class EngineCore:
 
         Returns:
             Number of full prefix blocks cached (and pinned when ``pin=True``).
+
+        Raises:
+            UnsupportedFeatureError: If the Rust scheduler owns the KV pool.
         """
         self._require_running()
+        self._kv.require_local_ledger("prewarm")
         if not self._kv.prefix_caching or len(prompt_token_ids) < self._kv.block_size:
             return 0
         req_id = RequestId(f"__prewarm__:{time.monotonic_ns()}")
@@ -490,10 +494,12 @@ class EngineCore:
 
         Raises:
             EngineError: If a step is currently in flight or the engine is shut down/dead.
+            UnsupportedFeatureError: If the Rust scheduler or SealKV is active.
             CapacityError: If the requested size cannot fit active and pinned blocks.
             OutOfMemoryError: If reallocating storage fails (previous pool stays intact).
         """
         self._require_running()
+        self._kv.require_local_ledger("resize_kv_pool")
         if self.runner.sealkv_manager is not None:
             from ayaka.core.errors import UnsupportedFeatureError
 

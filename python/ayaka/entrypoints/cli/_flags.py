@@ -406,7 +406,9 @@ def _scheduling_flags(command: argparse.ArgumentParser) -> None:
         choices=("auto", "python", "rust"),
         default="auto",
         help="scheduler implementation: auto/python use the Python scheduler; rust opts into "
-        "ayaka_native.NativeSchedulerCore when built and supported (auto)",
+        "ayaka_native.NativeSchedulerCore when built and supported. With Rust, an out-of-memory "
+        "error fails every request in the affected batch without retry. Pool resizing and "
+        "prefix prewarming are unavailable (auto)",
     )
 
 

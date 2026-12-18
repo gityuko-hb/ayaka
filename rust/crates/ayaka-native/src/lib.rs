@@ -16,7 +16,7 @@ use ayaka_core::{
     FinishReason, ForwardMode, HashPrefixMatcher, NewRequest, PreemptionPolicy, QueuePolicy,
     ReqKey, SchedulerCore, SchedulerCoreConfig, UnifiedArena,
 };
-use numpy::{PyArray3, PyReadonlyArray1, PyReadwriteArray3};
+use numpy::{PyArray3, PyReadonlyArray1, PyReadwriteArray3, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -729,6 +729,10 @@ pub struct NativeSchedulerSnapshot {
     #[pyo3(get)]
     pub evictions: u64,
     #[pyo3(get)]
+    pub lookups: u64,
+    #[pyo3(get)]
+    pub hit_tokens: u64,
+    #[pyo3(get)]
     pub prefill_streak: u32,
     #[pyo3(get)]
     pub steps: u64,
@@ -738,6 +742,7 @@ pub struct NativeSchedulerSnapshot {
 #[pyclass]
 pub struct NativeSchedulerCore {
     inner: SchedulerCore,
+    table_requests: usize,
 }
 
 #[pymethods]
@@ -762,7 +767,8 @@ impl NativeSchedulerCore {
         prefix_dtype = "bf16",
         prefix_codec = "raw",
         prefix_lookahead = 0,
-        max_bypasses = None
+        max_bypasses = None,
+        table_requests = None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -785,7 +791,14 @@ impl NativeSchedulerCore {
         prefix_codec: &str,
         prefix_lookahead: u32,
         max_bypasses: Option<u32>,
+        table_requests: Option<usize>,
     ) -> PyResult<Self> {
+        let table_requests = table_requests.unwrap_or(max_running);
+        if table_requests < max_running {
+            return Err(PyValueError::new_err(
+                "table_requests must cover max_running",
+            ));
+        }
         let queue_policy = match policy {
             "fcfs" => QueuePolicy::Fcfs,
             "priority" => QueuePolicy::Priority,
@@ -849,7 +862,10 @@ impl NativeSchedulerCore {
             eos_token_ids: eos_token_ids.unwrap_or_default(),
         };
         let inner = SchedulerCore::new(cfg, matcher, None, None).map_err(to_py_err)?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            table_requests,
+        })
     }
 
     #[pyo3(signature = (
@@ -937,6 +953,7 @@ impl NativeSchedulerCore {
         lookahead: Option<HashMap<String, u32>>,
         mut table_out: Option<PyReadwriteArray3<'_, i32>>,
     ) -> PyResult<Option<NativeStepPlan>> {
+        let dst = self.output_slice(table_out.as_mut())?;
         let plan_opt = py
             .allow_threads(|| {
                 let mut la_map: FxHashMap<ReqKey, u32> = FxHashMap::default();
@@ -954,12 +971,8 @@ impl NativeSchedulerCore {
         let Some(plan) = plan_opt else {
             return Ok(None);
         };
-        if let Some(ref mut arr) = table_out {
-            let dst = arr.as_slice_mut().map_err(|_| {
-                PyValueError::new_err("table_out must be a C-contiguous int32 NumPy array")
-            })?;
-            py.allow_threads(|| Self::sync_dirty(self.inner.table(), &plan.table_updates, dst))
-                .map_err(to_py_err)?;
+        if let Some(dst) = dst {
+            py.allow_threads(|| self.sync_dirty(&plan.table_updates, dst));
         }
 
         Ok(Some(NativeStepPlan {
@@ -990,6 +1003,7 @@ impl NativeSchedulerCore {
         blocked_ids: Option<Vec<String>>,
         mut table_out: Option<PyReadwriteArray3<'_, i32>>,
     ) -> PyResult<Option<NativeStepPlan>> {
+        let dst = self.output_slice(table_out.as_mut())?;
         let plan_opt = py
             .allow_threads(|| {
                 let blocked: FxHashSet<String> = blocked_ids
@@ -1002,12 +1016,8 @@ impl NativeSchedulerCore {
         let Some(plan) = plan_opt else {
             return Ok(None);
         };
-        if let Some(ref mut arr) = table_out {
-            let dst = arr.as_slice_mut().map_err(|_| {
-                PyValueError::new_err("table_out must be a C-contiguous int32 NumPy array")
-            })?;
-            py.allow_threads(|| Self::sync_dirty(self.inner.table(), &plan.table_updates, dst))
-                .map_err(to_py_err)?;
+        if let Some(dst) = dst {
+            py.allow_threads(|| self.sync_dirty(&plan.table_updates, dst));
         }
 
         Ok(Some(NativeStepPlan {
@@ -1077,6 +1087,23 @@ impl NativeSchedulerCore {
         self.inner.has_unfinished()
     }
 
+    #[getter]
+    fn num_waiting(&self) -> usize {
+        self.inner.num_waiting()
+    }
+
+    fn check_integrity(&self) -> PyResult<()> {
+        for ledger in self.inner.ledgers() {
+            ledger.check_integrity().map_err(to_py_err)?;
+        }
+        Ok(())
+    }
+
+    #[pyo3(signature = (tokens, salt = None))]
+    fn cached_prefix_blocks(&mut self, tokens: Vec<u32>, salt: Option<&str>) -> usize {
+        self.inner.cached_prefix_blocks(&tokens, salt)
+    }
+
     fn snapshot(&self) -> NativeSchedulerSnapshot {
         let s = self.inner.snapshot();
         NativeSchedulerSnapshot {
@@ -1086,6 +1113,8 @@ impl NativeSchedulerCore {
             free_blocks: s.free_blocks,
             cached_blocks: s.cached_blocks,
             evictions: s.evictions,
+            lookups: s.lookups,
+            hit_tokens: s.hit_tokens,
             prefill_streak: s.prefill_streak,
             steps: s.steps,
         }
@@ -1093,28 +1122,41 @@ impl NativeSchedulerCore {
 }
 
 impl NativeSchedulerCore {
-    fn sync_dirty(
-        table: &BlockTable,
-        dirty: &[(u32, u32, u32, u32)],
-        dst: &mut [i32],
-    ) -> Result<(), CoreError> {
-        let src = table.rows_flat();
-        if dst.len() != src.len() {
-            return Err(CoreError::InvalidArgument(format!(
-                "table_out length {} does not match {}",
-                dst.len(),
-                src.len()
+    fn output_slice<'a>(
+        &self,
+        arr: Option<&'a mut PyReadwriteArray3<'_, i32>>,
+    ) -> PyResult<Option<&'a mut [i32]>> {
+        let Some(arr) = arr else {
+            return Ok(None);
+        };
+        let table = self.inner.table();
+        let shape = [
+            table.num_groups(),
+            self.table_requests,
+            table.max_blocks_per_request(),
+        ];
+        if arr.shape() != shape || !arr.is_c_contiguous() {
+            return Err(PyValueError::new_err(format!(
+                "table_out must be C-contiguous with shape {shape:?}"
             )));
         }
-        let max_req = table.max_requests();
-        let max_blk = table.max_blocks_per_request();
+        arr.as_slice_mut()
+            .map(Some)
+            .map_err(|_| PyValueError::new_err("table_out is not writable as a slice"))
+    }
+
+    fn sync_dirty(&self, dirty: &[(u32, u32, u32, u32)], dst: &mut [i32]) {
+        let table = self.inner.table();
+        let src = table.rows_flat();
+        let width = table.max_blocks_per_request();
         for &(g, r, start, stop) in dirty {
-            let base = ((g as usize) * max_req + (r as usize)) * max_blk;
-            let lo = base + (start as usize);
-            let hi = base + (stop as usize);
-            dst[lo..hi].copy_from_slice(&src[lo..hi]);
+            // The engine may cap running requests below the physical table size.
+            let offset = |rows| ((g as usize) * rows + r as usize) * width + start as usize;
+            let from = offset(table.max_requests());
+            let to = offset(self.table_requests);
+            let count = (stop - start) as usize;
+            dst[to..to + count].copy_from_slice(&src[from..from + count]);
         }
-        Ok(())
     }
 }
 

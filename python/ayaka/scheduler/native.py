@@ -24,7 +24,7 @@ from ayaka.scheduler.stats import SchedulerStats
 from ayaka.scheduler.step import StepInput, StepOutput, placeholder_token
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Mapping
+    from collections.abc import Callable, Collection, Mapping, Sequence
 
     from numpy.typing import NDArray
 
@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from ayaka.core.params import SamplingParams
     from ayaka.core.request import TokenizedRequest
     from ayaka.core.types import TokenId
-    from ayaka.kvcache.manager import KVCacheManager
+    from ayaka.kvcache.manager import KVCacheManager, KVCacheStats
 
 __all__ = ["NativeScheduler"]
 
@@ -101,6 +101,14 @@ class _NativeSnapshotProto(Protocol):
     @property
     def free_blocks(self) -> list[int]: ...
     @property
+    def cached_blocks(self) -> list[int]: ...
+    @property
+    def evictions(self) -> int: ...
+    @property
+    def lookups(self) -> int: ...
+    @property
+    def hit_tokens(self) -> int: ...
+    @property
     def prefill_streak(self) -> int: ...
 
 
@@ -155,7 +163,40 @@ class _NativeSchedulerCoreProto(Protocol):
         now_us: int,
     ) -> list[_NativeEventProto]: ...
 
+    @property
+    def num_waiting(self) -> int: ...
+
+    def check_integrity(self) -> None: ...
+
+    def cached_prefix_blocks(self, tokens: list[int], salt: str | None) -> int: ...
+
     def snapshot(self) -> _NativeSnapshotProto: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _NativeLedger:
+    core: _NativeSchedulerCoreProto
+    usable: tuple[int, ...]
+
+    def check_integrity(self) -> None:
+        self.core.check_integrity()
+
+    def cached_prefix_blocks(self, token_ids: Sequence[TokenId], salt: str | None) -> int:
+        return self.core.cached_prefix_blocks(list(token_ids), salt)
+
+    def stats(self) -> KVCacheStats:
+        from ayaka.kvcache.manager import KVCacheStats
+
+        snap = self.core.snapshot()
+        return KVCacheStats(
+            num_requests=snap.num_running,
+            usable_blocks=self.usable,
+            free_blocks=tuple(snap.free_blocks),
+            cached_blocks=tuple(snap.cached_blocks),
+            evictions=snap.evictions,
+            lookups=snap.lookups,
+            hit_tokens=snap.hit_tokens,
+        )
 
 
 @dataclass(slots=True)
@@ -209,6 +250,7 @@ class NativeScheduler:
             num_blocks_per_group=num_blocks_per_group,
             block_size=int(kv.block_size),
             max_running=int(self._max_running),
+            table_requests=kv.table.max_requests,
             max_blocks_per_request=int(kv.table.max_blocks_per_request),
             max_waiting=int(config.max_waiting),
             max_tokens_per_step=int(self._budget),
@@ -223,6 +265,7 @@ class NativeScheduler:
             prefix_model_id="native" if kv.prefix_caching else None,
             eos_token_ids=[int(t) for t in eos_token_ids],
         )
+        kv.bind_external_ledger(_NativeLedger(self._core, kv.usable_counts))
         self._table_rows: NDArray[np.int32] = kv.table.rows
         self._meta: dict[RequestId, Request] = {}
         self._blocked: dict[RequestId, list[TokenizedRequest]] = {}
@@ -265,7 +308,7 @@ class NativeScheduler:
 
     @property
     def num_waiting(self) -> int:
-        return self._core.snapshot().num_waiting + sum(map(len, self._blocked.values()))
+        return self._core.num_waiting + sum(map(len, self._blocked.values()))
 
     @property
     def num_running(self) -> int:

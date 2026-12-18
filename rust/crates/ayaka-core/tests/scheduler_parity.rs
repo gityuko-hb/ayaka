@@ -424,3 +424,16 @@ print(json.dumps({"trace": trace, "finished": finished}))
 
     assert_eq!(rust_json.trim(), py_json.trim());
 }
+
+#[test]
+fn next_chunk_stays_within_a_sub_block_budget() {
+    assert_eq!(ayaka_core::next_chunk(20, 1, 2, 4), 2);
+    assert_eq!(ayaka_core::next_chunk(20, 3, 2, 4), 1);
+    assert_eq!(ayaka_core::next_chunk(5, 3, 2, 4), 2);
+    for computed in 0..32 {
+        for budget in 1..16 {
+            let chunk = ayaka_core::next_chunk(32, computed, budget, 16);
+            assert!((1..=budget.min(32 - computed)).contains(&chunk));
+        }
+    }
+}

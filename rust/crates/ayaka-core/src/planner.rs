@@ -215,7 +215,7 @@ pub fn next_chunk(prompt_length: u32, computed: u32, budget: u32, block_size: u3
     if remaining <= budget {
         return remaining;
     }
-    let aligned = budget - ((computed + budget) % block_size);
+    let aligned = budget.saturating_sub((computed + budget) % block_size);
     if aligned > 0 {
         aligned
     } else {
@@ -263,6 +263,8 @@ pub struct SchedulerSnapshot {
     pub free_blocks: Vec<u32>,
     pub cached_blocks: Vec<u32>,
     pub evictions: u64,
+    pub lookups: u64,
+    pub hit_tokens: u64,
     pub prefill_streak: u32,
     pub steps: u64,
 }
@@ -403,6 +405,23 @@ impl SchedulerCore {
         self.roster.live_len() > 0 || !self.flights.is_empty()
     }
 
+    /// Count all cached blocks, including a final full block omitted by scheduling.
+    pub fn cached_prefix_blocks(&mut self, tokens: &[u32], salt: Option<&str>) -> usize {
+        let Some(matcher) = &mut self.prefix else {
+            return 0;
+        };
+        let root = matcher.root(salt);
+        matcher
+            .digests(root, tokens)
+            .into_iter()
+            .take_while(|&digest| self.ledgers.iter().all(|l| l.lookup(digest).is_some()))
+            .count()
+    }
+
+    pub fn num_waiting(&self) -> usize {
+        self.queue.len()
+    }
+
     pub fn snapshot(&self) -> SchedulerSnapshot {
         SchedulerSnapshot {
             num_waiting: self.queue.len(),
@@ -411,6 +430,8 @@ impl SchedulerCore {
             free_blocks: self.ledgers.iter().map(BlockLedger::free_count).collect(),
             cached_blocks: self.ledgers.iter().map(BlockLedger::cached_count).collect(),
             evictions: self.ledgers.iter().map(BlockLedger::evictions).sum(),
+            lookups: self.lookups,
+            hit_tokens: self.hit_tokens,
             prefill_streak: self.prefill_streak,
             steps: self.steps,
         }
@@ -522,7 +543,20 @@ impl SchedulerCore {
             let Some(slot) = self.roster.get(key) else {
                 return Ok(None);
             };
-            if !blocked_ids.is_empty() && blocked_ids.contains(&slot.ext_id) {
+            if slot.status != RequestStatus::Running || blocked_ids.contains(&slot.ext_id) {
+                return Ok(None);
+            }
+            // Validate every row before advancing any request in the batch.
+            let Some(&committed) = self.committed.get(&key) else {
+                return Err(CoreError::Engine("in-flight request has no KV".into()));
+            };
+            for group in 0..self.ledgers.len() {
+                let blocks = self.table.num_blocks(key, group)?;
+                if committed / self.config.block_size >= blocks as u32 {
+                    return Err(CoreError::Engine("no room to commit decode token".into()));
+                }
+            }
+            if committed != slot.computed {
                 return Ok(None);
             }
         }
@@ -1025,13 +1059,7 @@ impl SchedulerCore {
         &mut self,
         lookahead: &FxHashMap<ReqKey, u32>,
     ) -> Result<(Vec<PlannedEntry>, ForwardMode), CoreError> {
-        let decode_keys: Vec<ReqKey> = self
-            .roster
-            .running_order()
-            .iter()
-            .copied()
-            .filter(|k| self.roster.running_decode_bits().contains(k.idx as usize))
-            .collect();
+        let decode_keys = self.roster.decode_order().to_vec();
         let mut entries = Vec::with_capacity(decode_keys.len());
         let max_tok_per_req =
             (self.config.max_blocks_per_request as u32) * self.config.block_size;
