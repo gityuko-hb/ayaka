@@ -287,6 +287,7 @@ class NativeScheduler:
         self,
         request: TokenizedRequest,
         *,
+        deadline: float | None = None,
         blocked_on: RequestId | None = None,
     ) -> None:
         rid = request.request_id
@@ -298,7 +299,7 @@ class NativeScheduler:
         check_kv_capacity(request, self._kv)
         if self.num_waiting >= self._config.max_waiting:
             raise OverloadedError("waiting queue is full")
-        live = Request.from_tokenized(request, arrival=self._clock())
+        live = Request.from_tokenized(request, arrival=self._clock(), deadline=deadline)
         parent = self._meta.get(blocked_on) if blocked_on is not None else None
         if parent is not None and parent.is_prefilling:
             self._blocked.setdefault(parent.request_id, []).append(request)
@@ -328,7 +329,7 @@ class NativeScheduler:
                 int(max_tok),
                 int(request.priority),
                 now_us,
-                None,
+                int(live.deadline * 1_000_000) if live.deadline is not None else None,
                 bool(request.prefix_cache and params.prompt_logprobs is None),
                 request.cache_salt,
                 bool(params.ignore_eos),

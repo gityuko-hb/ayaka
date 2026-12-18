@@ -215,3 +215,22 @@ class TestNativeScheduler:
         assert e3[0].finished
         assert e3[0].token_ids == (999,)
         assert not sched.has_unfinished
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_native_deadline_survives_sibling_deferral(*, blocked: bool) -> None:
+    now = 1.0
+    sched = NativeScheduler(SchedulerConfig(), make_kv(33), clock=lambda: now)
+    parent = make_request("parent", 4)
+    if blocked:
+        sched.add_request(parent)
+    child = make_request("child", 4)
+    sched.add_request(child, deadline=2.0, blocked_on=parent.request_id if blocked else None)
+    now = 3.0
+    if blocked:
+        assert sched.abort(parent.request_id)
+    assert sched.schedule() is None
+    events = [ev for ev in sched.take_events() if ev.request_id == child.request_id]
+    assert len(events) == 1
+    assert events[0].finish_reason is FinishReason.TIMEOUT
+    assert not sched.has_unfinished
