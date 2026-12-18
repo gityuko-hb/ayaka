@@ -303,7 +303,8 @@ def test_qwen3_5_matches_transformers_tiny_cpu(moe: bool) -> None:
 
 
 @pytest.mark.unit
-def test_paged_fp8_qwen35_matches_resident_dequantization(tmp_path: Any) -> None:
+@pytest.mark.parametrize("order", ["single", "weights-first", "scales-first"])
+def test_paged_fp8_qwen35_matches_resident_dequantization(tmp_path: Any, order: str) -> None:
     """Read block scales, routed and shared experts through the safetensors loader."""
     import json
 
@@ -344,7 +345,23 @@ def test_paged_fp8_qwen35_matches_resident_dequantization(tmp_path: Any) -> None
             value = value * 0.05
         state[name] = value
     (tmp_path / "config.json").write_text(json.dumps(raw), encoding="utf-8")
-    safetensors.save_file(state, str(tmp_path / "model.safetensors"))
+    if order == "single":
+        safetensors.save_file(state, str(tmp_path / "model.safetensors"))
+    else:
+        weight_map = {}
+        for idx in (1, 2):
+            scales_only = (idx == 1) == (order == "scales-first")
+            shard = {
+                name: value
+                for name, value in state.items()
+                if name.endswith("scale_inv") == scales_only
+            }
+            filename = f"model-{idx:05d}-of-00002.safetensors"
+            safetensors.save_file(shard, str(tmp_path / filename))
+            weight_map.update(dict.fromkeys(shard, filename))
+        (tmp_path / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": weight_map}), encoding="utf-8"
+        )
     src = ModelSourceConfig(str(tmp_path), offline=True)
     resident = load_model(src, DeviceConfig())
     paged = load_model(src, DeviceConfig(), offload_experts_to_cpu=True)
@@ -361,7 +378,10 @@ def test_paged_fp8_qwen35_matches_resident_dequantization(tmp_path: Any) -> None
     x = torch.randn((5, 128), generator=generator)
     block = "layers.0.mlp"
     assert paged.get_parameter(block + ".experts.gate_up_proj").dtype == torch.float8_e4m3fn
-    torch.testing.assert_close(resident.get_submodule(block)(x), paged.get_submodule(block)(x))
+    for batch in (x, x[:1], x.flip(0), x):
+        torch.testing.assert_close(
+            resident.get_submodule(block)(batch), paged.get_submodule(block)(batch)
+        )
 
 
 @pytest.mark.unit
