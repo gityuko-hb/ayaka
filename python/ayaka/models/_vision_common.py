@@ -98,7 +98,9 @@ class VisionLifecycle:
             return self._tower.encode_images(images, self._spec)
         finally:
             # Keep the checkpoint and tower structure for the next feature cache miss.
-            if self._lazy and self._tower.is_loaded:
+            # A shard can materialize only some parameters before loading fails.
+            # is_loaded may still be false, so reclaim the whole tower on either exit.
+            if self._lazy:
                 self._tower.to_empty(device="meta")
 
     def release(self) -> None:

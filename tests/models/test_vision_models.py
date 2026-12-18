@@ -497,3 +497,26 @@ def test_gemma4_vision_tower_parity_with_transformers() -> None:
         hf_proj = hf_embed(hf_soft)
         our_proj = ours(pixels, pos_ids)
     torch.testing.assert_close(our_proj, hf_proj, atol=1e-4, rtol=1e-4)
+
+
+def test_partial_lazy_load_releases_shards_and_can_retry(tmp_path: Path) -> None:
+    from unittest.mock import Mock
+
+    from ayaka.models._vision_common import VisionLifecycle
+
+    tower = Mock()
+    tower.is_loaded = False
+    tower.load_from_safetensors.side_effect = [OSError("second shard"), None]
+    expected = torch.ones(3)
+    tower.encode_images.return_value = (expected,)
+    lifecycle = VisionLifecycle(
+        tower, Mock(), dtype=torch.float32, device_fn=lambda: torch.device("cpu")
+    )
+    lifecycle.attach(tmp_path, lazy=True)
+    with pytest.raises(OSError, match="second shard"):
+        lifecycle.encode([])
+    tower.to_empty.assert_called_once_with(device="meta")
+    tower.encode_images.assert_not_called()
+    assert lifecycle.encode([])[0] is expected
+    assert tower.load_from_safetensors.call_count == 2
+    assert tower.to_empty.call_count == 2
