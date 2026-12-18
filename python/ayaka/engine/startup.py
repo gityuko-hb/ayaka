@@ -104,7 +104,9 @@ def startup_run(
     budget.reserve("workspace", min(retained, budget.free_bytes))
     budget.reserve("reserve", min(reserve, budget.free_bytes))
     captured = ()
-    if config.device.uses_cuda_graph:
+    # PagedExpertPool routes misses dynamically via host RAM + async H2D DMA;
+    # replaying a monolithic CUDA graph would drop non-resident experts to slot 0.
+    if config.device.uses_cuda_graph and config.host_memory.paged_expert_slots == 0:
         windows = verify_buckets(config, runner)
         captured = tuple(runner.capture_graphs(buckets, verify_buckets=windows))
         graph_bytes = sum(item.bytes for item in captured) + runner.extra_graph_bytes
@@ -165,4 +167,8 @@ def verify_buckets(config: EngineConfig, runner: ModelRunner) -> tuple[int, ...]
     max_rows = runner.builder.max_rows
     k = config.speculative.max_draft_tokens
     candidates = {2, 3, 4, 5, 6, 8, 9, 10, 12, 16, 24, 32, 48, 64, 1 + k}
+    # Include common full windows without increasing the peak graph scratch budget.
+    if config.speculative.controller == "fixed":
+        width = 1 + min(k, config.speculative.fixed_k)
+        candidates.update(n * width for n in config.device.graph_buckets if n * width <= 64)
     return tuple(sorted(b for b in candidates if 2 <= b <= max_rows))

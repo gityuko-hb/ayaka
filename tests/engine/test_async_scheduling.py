@@ -21,7 +21,6 @@ import pytest
 torch: Any = pytest.importorskip("torch")
 
 from ayaka.configs.speculative import SpeculativeConfig  # noqa: E402
-from ayaka.core.errors import ConfigError  # noqa: E402
 from ayaka.core.params import SamplingParams  # noqa: E402
 from ayaka.core.request import GenerateRequest  # noqa: E402
 from ayaka.core.types import FinishReason, RequestId  # noqa: E402
@@ -244,12 +243,18 @@ class TestAbort:
             engine.shutdown()
 
 
-class TestConfig:
-    def test_it_is_refused_with_speculative_decoding(self, checkpoint: TinyCheckpoint) -> None:
-        config = tiny_engine_config(checkpoint.directory, async_scheduling=True)
-
-        with pytest.raises(ConfigError, match="asynchronous scheduling"):
-            replace(config, speculative=SpeculativeConfig(enabled=True, method="lookup"))
+@pytest.mark.parametrize("method", ["lookup", "suffix", "token_recycling"])
+def test_speculative_overlap(checkpoint: TinyCheckpoint, method: Any) -> None:
+    config = tiny_engine_config(checkpoint.directory, async_scheduling=True, mixed_batches=True)
+    spec = SpeculativeConfig(enabled=True, method=method, controller="fixed", fixed_k=3)
+    engine, ahead = _engine(replace(config, speculative=spec))
+    try:
+        results = _drive(engine, [_request("one", _PROMPT, 24)])
+        assert results["one"][0] == _greedy(checkpoint, 24)
+        assert ahead[0] > 0
+        assert engine.runner.proposer is not None
+    finally:
+        engine.shutdown()
 
 
 @pytest.mark.gpu

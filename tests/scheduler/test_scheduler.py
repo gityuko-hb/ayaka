@@ -1016,7 +1016,7 @@ class TestMixedBatches:
 
         assert steps(mixed=True) < steps(mixed=False)
 
-    def test_draft_rows_turn_mixing_off(self) -> None:
+    def test_mixing_defers_draft_rows(self) -> None:
         loop = self._loop(mixed=True)
         loop.scheduler.add_request(make_request("a", 5, max_tokens=20))
         loop.step()
@@ -1026,4 +1026,6 @@ class TestMixedBatches:
         step = loop.step()
 
         assert step is not None
-        assert rid("a") not in step.request_ids or rid("bb") not in step.request_ids
+        assert step.request_ids == (rid("a"), rid("bb"))
+        assert step.mode is ForwardMode.PREFILL
+        assert step.rows_per_request[0] == 1

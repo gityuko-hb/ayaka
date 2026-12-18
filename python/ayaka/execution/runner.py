@@ -700,12 +700,14 @@ class ModelRunner:
     def can_run_ahead(self, request_id: RequestId) -> bool:
         """Whether a request may run a step before its last token is on the host.
 
-        Not with a speculative proposer, a penalty (its counts need every token) or an output
-        constraint (its matcher must take the token before the next mask). With SealKV active,
-        allowed for the 15/16 tokens that stay inside an already-allocated raw tail block.
+        A drafter reading model features, a penalty (its counts need every token) or an output
+        constraint (its matcher must take the token before the next mask) requires the previous
+        step to finish. With SealKV active, allowed for the 15/16 tokens that stay inside an
+        already-allocated raw tail block.
         """
         if (
-            self._spec.proposer is not None
+            self._spec.needs_hidden
+            or bool(self._spec.feature_order)
             or request_id in self._penalties
             or request_id in self._constraints
         ):

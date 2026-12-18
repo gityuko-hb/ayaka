@@ -378,7 +378,7 @@ class Scheduler:
                 prefill_count=composed.prefill_count,
             )
         ready = bool(self._running_decode)
-        if ready and self._mixes(lookahead):
+        if ready and self._mixes():
             mixed = self._plan_mixed()
             if mixed is not None:
                 return mixed
@@ -386,18 +386,35 @@ class Scheduler:
             return self._plan_decode(lookahead) or self._plan_prefill()
         return self._plan_prefill() or self._plan_decode(lookahead)
 
-    def _mixes(self, lookahead: Mapping[RequestId, int]) -> bool:
+    def _mixes(self) -> bool:
         """Whether decode rows may share a step with prefill chunks now.
 
-        Only with ``mixed_batches``, and not while a request asked for draft rows (a mixed step
-        gives every decoding request one row), the model keeps recurrent state, or a running
-        request has images (their positions are laid out by the step's mode).
+        Mixed steps defer any proposed drafts and consume only the pending token.
+        Recurrent state and image positions still require separate steps.
         """
         return (
             self._config.mixed_batches
-            and not any(lookahead.values())
             and self._kv.state_slots is None
             and not any(r.images for r in self._running.values())
+        )
+
+    def defer_drafts(self) -> bool:
+        """Avoid a draft forward when mixed prefill can use the pending decode rows.
+
+        This is a hint only. If KV pressure prevents mixing, plain decode remains valid.
+        """
+        return (
+            self._config.mixed_batches
+            and 0 < len(self._running_decode) < self._effective_budget
+            and self._mixes()
+            and self._has_prefill_work()
+        )
+
+    def _has_prefill_work(self) -> bool:
+        return (
+            bool(self._running_prefill)
+            or any(not r.images for r in self._roster.preempted.values())
+            or self._queue.peek() is not None
         )
 
     def _plan_mixed(self) -> StepInput | None:
@@ -409,12 +426,7 @@ class Scheduler:
         decoding = [r for r in self._running_decode.values() if r.pending is not None]
         if not decoding:
             return None
-        has_prefill_work = (
-            bool(self._running_prefill)
-            or any(not r.images for r in self._roster.preempted.values())
-            or self._queue.peek() is not None
-        )
-        if not has_prefill_work:
+        if not self._has_prefill_work():
             return None
         entries: list[tuple[Request, int, tuple[TokenId, ...], bool]] = []
         for request in decoding:

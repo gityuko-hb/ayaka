@@ -26,6 +26,7 @@ from ayaka.execution.drafts import PlannedDraft
 from ayaka.layers.context import FeatureSink
 from ayaka.sampling.penalties import uses_penalties
 from ayaka.speculative.confidence import DSparkGDNController
+from ayaka.speculative.dflash import DFlashProposer
 from ayaka.speculative.mtp import MTPProposer
 
 if TYPE_CHECKING:
@@ -207,13 +208,26 @@ class SpeculationState:
         )
         batch_size = len(self._requests)
         plan: dict[RequestId, int] = {}
+        batched = None
+        if isinstance(proposer, DFlashProposer) and batch_size > 1:
+            eligible_ids = [
+                rid for rid, state in self._requests.items() if state.disable_reason is None
+            ]
+            try:
+                batched = proposer.propose_batch(eligible_ids, max_k)
+            except Exception as exc:
+                self.fail("propose_batch", exc)
+                self._disabled("proposer_error")
+                return {}
         eligible: list[tuple[RequestId, _RequestState, Proposal]] = []
         for request_id, state in tuple(self._requests.items()):
             if state.disable_reason is not None:
                 self._disabled(state.disable_reason)
                 continue
             try:
-                proposal = proposer.propose(request_id, max_k)
+                proposal = (
+                    proposer.propose(request_id, max_k) if batched is None else batched[request_id]
+                )
             except Exception as exc:
                 self.fail("propose", exc)
                 self._disabled("proposer_error")

@@ -273,12 +273,8 @@ class GraphRunner:
         if step.mode is ForwardMode.VERIFY:
             if not self._verify_graphs:
                 return None
-            # When all max_requests slots are active and padding rows remain, we have no spare
-            # padding request row in the block table; only exact-row match can replay then.
             for bucket in self._verify_buckets:
-                if bucket >= step.num_rows and (
-                    step.num_requests < self._builder.max_requests or bucket == step.num_rows
-                ):
+                if bucket >= step.num_rows:
                     return bucket
             return None
         return None
@@ -340,7 +336,7 @@ class GraphRunner:
             try:
                 vmeta = attention.verify_graph_metadata(
                     vbucket,
-                    builder.max_requests,
+                    builder.max_requests + 1,
                     builder.max_blocks,
                     builder.block_size,
                     self._device,
@@ -405,10 +401,10 @@ class GraphRunner:
 
     def _reset_verify_inputs(self, bucket: int) -> None:
         builder = self._builder
-        rows = torch.zeros(builder.max_requests, dtype=torch.int32)
+        rows = torch.zeros(builder.max_requests + 1, dtype=torch.int32)
         rows[0] = bucket
-        lengths = torch.zeros(builder.max_requests, dtype=torch.int32)
-        table = torch.zeros((builder.max_requests, builder.max_blocks), dtype=torch.int32)
+        lengths = torch.zeros(builder.max_requests + 1, dtype=torch.int32)
+        table = torch.zeros((builder.max_requests + 1, builder.max_blocks), dtype=torch.int32)
         self._model.ops.attention.update_verify_graph_metadata(
             self._verify_meta[bucket], rows, lengths, table
         )

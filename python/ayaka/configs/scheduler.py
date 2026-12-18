@@ -63,13 +63,13 @@ class SchedulerConfig(ConfigMixin):
         mixed_batches: Put one row of every decoding request into each prefill
             step, so decoding goes on while prompts are prefilled; the step's
             token budget covers both. Such a step runs eagerly, not in a CUDA
-            graph. Off by default; refused with speculative decoding.
+            graph. Off by default. Mixed steps defer speculative drafts.
         async_scheduling: Plan the next decode step while the one before still runs, so the
             host's scheduling and output work overlaps the device's compute (the next step's
             input tokens are read on the device). A request with a penalty or an output
             constraint, and every step that is not a plain decode step, still waits for its
             answer; a request that meets a stop token runs one step more, whose token is
-            dropped. Off by default; refused with speculative decoding.
+            dropped. Off by default. Verification steps run synchronously.
 
     Raises:
         TypeError: If a field has the wrong type.
