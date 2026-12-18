@@ -848,22 +848,27 @@ class SealKVPool:
         block_table: Tensor,
         request_of_row: Tensor,
         row_positions: Tensor,
+        *,
+        slot_mapping: Tensor | None = None,
     ) -> None:
         """Write query rows ``k, v`` into positive raw blocks (zero-sync, CUDA-Graph-safe)."""
         buf = self.buffers(layer_id)
         torch = require_torch(capability="sealkv")
-        req_idx = request_of_row.long()
-        pos = row_positions.long()
-        blk_idx = pos // SEALKV_BLOCK_SIZE
-        tok_off = pos % SEALKV_BLOCK_SIZE
-        phys = block_table[req_idx, blk_idx].long()
         if buf.raw_k.device.type == "cuda":
             from ayaka.ops.backends.cuda import kernels as cuda_kernels
 
             if cuda_kernels.is_available():
-                slot_mapping = torch.where(
-                    phys > 0, phys * SEALKV_BLOCK_SIZE + tok_off, -1
-                ).contiguous()
+                if slot_mapping is None:
+                    req_idx = request_of_row.long()
+                    pos = row_positions.long()
+                    blk_idx = pos // SEALKV_BLOCK_SIZE
+                    tok_off = pos % SEALKV_BLOCK_SIZE
+                    phys = block_table[req_idx, blk_idx].long()
+                    resolved_slots = torch.where(
+                        phys > 0, phys * SEALKV_BLOCK_SIZE + tok_off, -1
+                    ).contiguous()
+                else:
+                    resolved_slots = slot_mapping
                 k_in = k.to(buf.raw_k.dtype) if k.dtype != buf.raw_k.dtype else k
                 v_in = v.to(buf.raw_v.dtype) if v.dtype != buf.raw_v.dtype else v
                 cuda_kernels.reshape_and_cache(
@@ -871,11 +876,16 @@ class SealKVPool:
                     v_in.contiguous(),
                     buf.raw_k,
                     buf.raw_v,
-                    slot_mapping,
+                    resolved_slots,
                     layout=buf.layout,
                     is_fp8=False,
                 )
                 return
+        req_idx = request_of_row.long()
+        pos = row_positions.long()
+        blk_idx = pos // SEALKV_BLOCK_SIZE
+        tok_off = pos % SEALKV_BLOCK_SIZE
+        phys = block_table[req_idx, blk_idx].long()
         mask = phys > 0
         if not bool(mask.any().item()):
             return
@@ -1125,6 +1135,9 @@ class SealKVPool:
         scale: float,
         window: int | None = None,
         sinks: Tensor | None = None,
+        has_sealed: bool = True,
+        host_rows: tuple[int, ...] | None = None,
+        host_lengths: tuple[int, ...] | None = None,
     ) -> None:
         """Run fused ragged PREFILL/VERIFY/MIXED attention directly over mixed Raw + Sealed VRAM."""
         buf = self.buffers(layer_id)
@@ -1143,6 +1156,53 @@ class SealKVPool:
                     if sinks is not None and sinks.dtype != torch.float32
                     else (sinks.contiguous() if sinks is not None else None)
                 )
+                if not has_sealed:
+                    from ayaka.ops.backends.cuda._prefill import fits_sdpa, prefill_sdpa
+
+                    # Fresh prefill has zero sealed blocks: bypass WHT overhead completely.
+                    if (
+                        sinks_f32 is None
+                        and window is None
+                        and q_c.dtype in (torch.float16, torch.bfloat16)
+                        and host_rows is not None
+                        and host_lengths is not None
+                        and fits_sdpa(
+                            host_rows, host_lengths, q_c.shape[1], q_c.shape[2], SEALKV_BLOCK_SIZE
+                        )
+                    ):
+                        raw_k = (
+                            buf.raw_k
+                            if buf.layout is KVLayoutKind.NHD
+                            else buf.raw_k.permute(0, 2, 1, 3)
+                        )
+                        raw_v = (
+                            buf.raw_v
+                            if buf.layout is KVLayoutKind.NHD
+                            else buf.raw_v.permute(0, 2, 1, 3)
+                        )
+                        prefill_sdpa(
+                            q_c, raw_k, raw_v, bt, host_rows, host_lengths, out, scale=scale
+                        )
+                        return
+                    cuda_kernels.paged_ragged_attention(
+                        q_c,
+                        buf.raw_k,
+                        buf.raw_v,
+                        bt,
+                        lens,
+                        req_row,
+                        pos,
+                        out,
+                        block_size=SEALKV_BLOCK_SIZE,
+                        layout=buf.layout,
+                        is_fp8=False,
+                        scale=scale,
+                        k_scale=1.0,
+                        v_scale=1.0,
+                        window=window,
+                        sinks=sinks_f32,
+                    )
+                    return
                 cuda_kernels.sealkv_paged_ragged_attention(
                     q_c,
                     buf.raw_k,

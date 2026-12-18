@@ -16,6 +16,7 @@ import torch
 from ayaka.core.errors import BackendError
 from ayaka.core.types import ForwardMode
 from ayaka.ops.attention import AttentionMetadata
+from ayaka.ops.backends.cuda._prefill import fits_sdpa, prefill_sdpa
 from ayaka.ops.backends.cuda.kernels import (
     build_decode_metadata_gpu,
     paged_decode_splitkv,
@@ -26,7 +27,7 @@ from ayaka.ops.backends.torch._checks import (
     require_index_tensor,
     require_like,
 )
-from ayaka.ops.backends.torch.kvcache import require_buffers
+from ayaka.ops.backends.torch.kvcache import nhd_view, require_buffers
 from ayaka.ops.kvcache import FP8_E4M3_CODEC, RAW_CODEC
 
 if TYPE_CHECKING:
@@ -38,6 +39,7 @@ __all__ = [
     "CudaRaggedGraphPlan",
     "attend",
     "choose_num_splits",
+    "decode_bucket_compatible",
     "graph_metadata",
     "mixed_graph_metadata",
     "plan",
@@ -56,6 +58,8 @@ class CudaAttentionPlan:
     """Lightweight marker for eager CUDA attention steps."""
 
     num_splits: int
+    host_rows: tuple[int, ...] | None = None
+    host_lengths: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -122,12 +126,21 @@ def _splitkv_workspace(
     return cached
 
 
+def _default_decode_splits(batch: int) -> int:
+    """Deterministic Split-KV count shared by eager and CUDA-graph decode."""
+    if batch <= 8:
+        return 4
+    return 1
+
+
 def plan(
     mode: ForwardMode,
     rows_per_request: torch.Tensor,
     kv_lengths: torch.Tensor,
     block_rows: torch.Tensor,
     block_size: int,
+    *,
+    host_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> AttentionMetadata:
     """Build step attention metadata on GPU without Python row loops."""
     op = "cuda.attention.plan"
@@ -159,14 +172,24 @@ def plan(
             slot_mapping=slots,
             kv_lengths=kv_len32,
             block_table=table32,
-            plan=CudaAttentionPlan(num_splits=0),
+            plan=CudaAttentionPlan(num_splits=_default_decode_splits(batch)),
         )
 
-    total_rows = int(rows64.sum().item())
+    host_rows: tuple[int, ...] | None = None
+    host_lengths: tuple[int, ...] | None = None
+    if host_inputs is not None:
+        h_rows, h_lens, _ = host_inputs
+        host_rows = tuple(int(h_rows[i].item()) for i in range(int(h_rows.numel())))
+        host_lengths = tuple(int(h_lens[i].item()) for i in range(int(h_lens.numel())))
+        total_rows = sum(host_rows)
+    else:
+        total_rows = int(rows64.sum().item())
     if mode is ForwardMode.IDLE and total_rows > 0:
         raise BackendError(f"{op}: IDLE step cannot have {total_rows} rows", context={"op": op})
 
-    req_of_row = torch.repeat_interleave(torch.arange(batch, device=device), rows64)
+    req_of_row = torch.repeat_interleave(
+        torch.arange(batch, device=device), rows64, output_size=total_rows
+    )
     first_row = torch.cumsum(rows64, dim=0) - rows64
     within = torch.arange(total_rows, device=device) - first_row[req_of_row]
     row_len = lengths64[req_of_row]
@@ -184,8 +207,15 @@ def plan(
         slot_mapping=slots,
         kv_lengths=lengths64.to(torch.int32),
         block_table=table32,
-        plan=CudaAttentionPlan(num_splits=1),
+        plan=CudaAttentionPlan(
+            num_splits=1,
+            host_rows=host_rows,
+            host_lengths=host_lengths,
+        ),
     )
+
+
+plan_with_mirrors = plan
 
 
 def attend(
@@ -271,6 +301,35 @@ def attend(
         )
         return
 
+    if (
+        meta.mode is ForwardMode.PREFILL
+        and not is_fp8
+        and sinks is None
+        and window is None
+        and q_c.dtype in (torch.float16, torch.bfloat16)
+        and isinstance(meta.plan, CudaAttentionPlan)
+        and meta.plan.host_rows is not None
+        and meta.plan.host_lengths is not None
+        and fits_sdpa(
+            meta.plan.host_rows,
+            meta.plan.host_lengths,
+            q_c.shape[1],
+            q_c.shape[2],
+            buffers.block_size,
+        )
+    ):
+        prefill_sdpa(
+            q_c,
+            nhd_view(buffers.k, buffers),
+            nhd_view(buffers.v, buffers),
+            bt,
+            meta.plan.host_rows,
+            meta.plan.host_lengths,
+            out,
+            scale=scale,
+        )
+        return
+
     paged_ragged_attention(
         q_c,
         buffers.k,
@@ -291,25 +350,31 @@ def attend(
     )
 
 
+def decode_bucket_compatible(batch: int, bucket: int) -> bool:
+    """Avoid changing the reduction order when padding a decode batch."""
+    return _default_decode_splits(batch) == _default_decode_splits(bucket)
+
+
 def graph_metadata(
     num_requests: int,
     max_blocks: int,
     block_size: int,
     device: torch.device,
     *,
-    num_splits: int = 4,
+    num_splits: int | None = None,
 ) -> AttentionMetadata:
     """Allocate fixed decode graph metadata; slot_mapping & positions are built on GPU."""
     if num_requests < 1 or max_blocks < 1 or block_size < 1:
         raise BackendError("cuda.attention.graph_metadata: dimensions must be positive")
     target = torch.device(device)
     pinned = target.type == "cuda"
+    resolved_splits = _default_decode_splits(num_requests) if num_splits is None else num_splits
     staging = CudaDecodeGraphPlan(
         kv_lengths_host=torch.zeros((num_requests,), dtype=torch.int32, pin_memory=pinned),
         block_table_host=torch.zeros(
             (num_requests, max_blocks), dtype=torch.int32, pin_memory=pinned
         ),
-        num_splits=max(1, min(num_splits, _MAX_SPLITS)),
+        num_splits=max(1, min(resolved_splits, _MAX_SPLITS)),
     )
     return AttentionMetadata(
         mode=ForwardMode.DECODE,
@@ -391,29 +456,50 @@ def _update_ragged_graph_metadata(
     kv_lengths: torch.Tensor,
     block_rows: torch.Tensor,
 ) -> None:
+    import numpy as np
+
     staging = meta.plan
     if not isinstance(staging, CudaRaggedGraphPlan) or not isinstance(
         meta.block_table, torch.Tensor
     ):
         raise BackendError(f"{op}: meta was not created by cuda ragged graph metadata")
-    max_requests = staging.block_table.shape[0]
     num_rows = staging.positions.shape[0]
     block_size = meta.block_size
-    rows64 = rows_per_request.long()
-    lengths64 = kv_lengths.long()
-    req_of_row = torch.repeat_interleave(torch.arange(max_requests, dtype=torch.int64), rows64)
-    first_row = torch.cumsum(rows64, dim=0) - rows64
-    within = torch.arange(num_rows, dtype=torch.int64) - first_row[req_of_row]
-    row_len = lengths64[req_of_row]
-    is_padding = row_len == 0
-    positions = torch.where(is_padding, 0, row_len - rows64[req_of_row] + within)
-    block = block_rows.long()[req_of_row, positions // block_size]
-    slots = torch.where(is_padding, 0, block * block_size + positions % block_size)
+
+    rows_np = rows_per_request.numpy()
+    lens_np = kv_lengths.numpy()
+    bt_np = block_rows.numpy()
+
+    req_np = staging.request_of_row.numpy()
+    pos_np = staging.positions.numpy()
+    slot_np = staging.slot_mapping.numpy()
+    offset = 0
+    for req_idx in range(len(rows_np)):
+        cnt = int(rows_np[req_idx])
+        if cnt <= 0:
+            continue
+        end = min(offset + cnt, num_rows)
+        actual = end - offset
+        req_np[offset:end] = req_idx
+        kv_l = int(lens_np[req_idx])
+        if kv_l <= 0:
+            pos_np[offset:end] = 0
+            slot_np[offset:end] = 0
+        else:
+            start_p = kv_l - cnt
+            p_slice = np.arange(start_p, start_p + actual, dtype=np.int32)
+            pos_np[offset:end] = p_slice
+            blk_ids = bt_np[req_idx, p_slice // block_size].astype(np.int64, copy=False)
+            slot_np[offset:end] = blk_ids * block_size + (p_slice % block_size)
+        offset = end
+        if offset >= num_rows:
+            break
+    if offset < num_rows:
+        req_np[offset:] = 0
+        pos_np[offset:] = 0
+        slot_np[offset:] = 0
 
     staging.rows_per_request.copy_(rows_per_request)
-    staging.request_of_row.copy_(req_of_row.to(torch.int32))
-    staging.positions.copy_(positions.to(torch.int32))
-    staging.slot_mapping.copy_(slots)
     staging.kv_lengths.copy_(kv_lengths)
     staging.block_table.copy_(block_rows)
     for dev_t, host_t in (

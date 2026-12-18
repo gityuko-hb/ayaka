@@ -96,12 +96,15 @@ class SealKVGraphBuffers:
     kv_lengths: Tensor
     req_of_row: Tensor
     row_positions: Tensor
+    slot_mapping: Tensor
     host_block_table: Tensor
     host_kv_lengths: Tensor
     host_row_positions: Tensor
+    host_slot_mapping: Tensor
     _host_block_table_alt: Tensor
     _host_kv_lengths_alt: Tensor
     _host_row_positions_alt: Tensor
+    _host_slot_mapping_alt: Tensor
 
     @classmethod
     def allocate(
@@ -121,16 +124,19 @@ class SealKVGraphBuffers:
             kv_lengths=torch.ones((max_batch,), dtype=torch.int32, device=dev),
             req_of_row=torch.arange(max_batch, dtype=torch.int32, device=dev),
             row_positions=torch.zeros((max_batch,), dtype=torch.int32, device=dev),
+            slot_mapping=torch.full((max_batch,), -1, dtype=torch.int64, device=dev),
             host_block_table=torch.zeros(
                 (max_batch, max_blocks), dtype=torch.int32, pin_memory=pin
             ),
             host_kv_lengths=torch.ones((max_batch,), dtype=torch.int32, pin_memory=pin),
             host_row_positions=torch.zeros((max_batch,), dtype=torch.int32, pin_memory=pin),
+            host_slot_mapping=torch.full((max_batch,), -1, dtype=torch.int64, pin_memory=pin),
             _host_block_table_alt=torch.zeros(
                 (max_batch, max_blocks), dtype=torch.int32, pin_memory=pin
             ),
             _host_kv_lengths_alt=torch.ones((max_batch,), dtype=torch.int32, pin_memory=pin),
             _host_row_positions_alt=torch.zeros((max_batch,), dtype=torch.int32, pin_memory=pin),
+            _host_slot_mapping_alt=torch.full((max_batch,), -1, dtype=torch.int64, pin_memory=pin),
         )
 
     def host_staging_slot(self, slot: int) -> tuple[Tensor, Tensor, Tensor]:
@@ -139,10 +145,15 @@ class SealKVGraphBuffers:
             return self.host_block_table, self.host_kv_lengths, self.host_row_positions
         return self._host_block_table_alt, self._host_kv_lengths_alt, self._host_row_positions_alt
 
+    def host_slot_mapping_slot(self, slot: int) -> Tensor:
+        """Return pinned host ``slot_mapping`` buffer for ``slot & 1``."""
+        return self.host_slot_mapping if (slot & 1) == 0 else self._host_slot_mapping_alt
+
     def reset_for_capture(self, bucket: int) -> None:
         self.block_table[:bucket].zero_()
         self.kv_lengths[:bucket].fill_(1)
         self.row_positions[:bucket].zero_()
+        self.slot_mapping[:bucket].fill_(-1)
 
 
 class SealKVSessionManager:
@@ -565,6 +576,7 @@ class SealKVSessionManager:
             request_of_row=graph_bufs.req_of_row[:bucket],
             row_positions=graph_bufs.row_positions[:bucket],
             is_decode=True,
+            slot_mapping=graph_bufs.slot_mapping[:bucket],
         )
 
     def can_run_ahead_request(self, request_id: str) -> bool:
@@ -612,26 +624,40 @@ class SealKVSessionManager:
         """Copy per-step SealKV decode metadata into fixed CUDA Graph buffers (zero alloc)."""
         count = len(request_ids)
         h_bt_full, h_len_full, h_pos_full = graph_bufs.host_staging_slot(slot)
+        h_slot_full = graph_bufs.host_slot_mapping_slot(slot)
         h_bt = h_bt_full[:bucket]
         h_len = h_len_full[:bucket]
         h_pos = h_pos_full[:bucket]
-        h_bt.zero_()
-        h_len.fill_(1)
-        h_pos.zero_()
+        h_slot = h_slot_full[:bucket]
+        h_bt_np = h_bt.numpy()
+        h_len_np = h_len.numpy()
+        h_pos_np = h_pos.numpy()
+        h_slot_np = h_slot.numpy()
+        h_bt_np.fill(0)
+        h_len_np.fill(1)
+        h_pos_np.fill(0)
+        h_slot_np.fill(-1)
         max_blks = graph_bufs.max_blocks
         for idx in range(count):
             rid = request_ids[idx]
             kv_len = int(kv_lengths[idx])
+            pos = int(positions[idx])
             self.ensure_capacity(rid, kv_len)
             blocks = self._requests[rid].signed_blocks
             n_copy = min(len(blocks), max_blks)
             if n_copy > 0:
-                h_bt[idx, :n_copy] = h_bt.new_tensor(blocks[:n_copy])
-            h_len[idx] = kv_len
-            h_pos[idx] = int(positions[idx])
+                h_bt_np[idx, :n_copy] = blocks[:n_copy]
+            h_len_np[idx] = kv_len
+            h_pos_np[idx] = pos
+            blk_idx = pos // SEALKV_BLOCK_SIZE
+            phys = blocks[blk_idx] if blk_idx < len(blocks) else 0
+            h_slot_np[idx] = (
+                phys * SEALKV_BLOCK_SIZE + (pos % SEALKV_BLOCK_SIZE) if phys > 0 else -1
+            )
         graph_bufs.block_table[:bucket].copy_(h_bt, non_blocking=True)
         graph_bufs.kv_lengths[:bucket].copy_(h_len, non_blocking=True)
         graph_bufs.row_positions[:bucket].copy_(h_pos, non_blocking=True)
+        graph_bufs.slot_mapping[:bucket].copy_(h_slot, non_blocking=True)
 
     def make_step_view(
         self,
@@ -642,16 +668,24 @@ class SealKVSessionManager:
         row_positions: Tensor,
         *,
         is_decode: bool,
+        host_rows: tuple[int, ...] | None = None,
     ) -> SealKVStepAdapter:
         """Construct a per-step :class:`SealKVStepAdapter` for ``ForwardContext.sealkv``."""
         for rid, length in zip(request_ids, kv_lengths, strict=True):
             self.ensure_capacity(rid, length)
         torch = require_torch(capability="sealkv")
         rows = [self._requests[rid].signed_blocks for rid in request_ids]
+        has_sealed = any(b < 0 for r in rows for b in r)
         max_blks = max((len(r) for r in rows), default=1)
         padded = [r + [0] * (max_blks - len(r)) for r in rows]
         bt = torch.tensor(padded, dtype=torch.int32, device=self._pool.device)
         kv_len = torch.tensor(list(kv_lengths), dtype=torch.int32, device=self._pool.device)
+        req_idx = request_of_row.long()
+        pos = row_positions.long()
+        phys = bt[req_idx, pos // SEALKV_BLOCK_SIZE].long()
+        slot_mapping = torch.where(
+            phys > 0, phys * SEALKV_BLOCK_SIZE + (pos % SEALKV_BLOCK_SIZE), -1
+        ).contiguous()
         return SealKVStepAdapter(
             pool=self._pool,
             layer_id_to_idx=layer_id_to_idx,
@@ -660,6 +694,10 @@ class SealKVSessionManager:
             request_of_row=request_of_row,
             row_positions=row_positions,
             is_decode=is_decode,
+            slot_mapping=slot_mapping,
+            has_sealed=has_sealed,
+            host_rows=host_rows,
+            host_lengths=tuple(int(v) for v in kv_lengths),
         )
 
 
@@ -674,9 +712,20 @@ class SealKVStepAdapter:
     request_of_row: Tensor
     row_positions: Tensor
     is_decode: bool
+    slot_mapping: Tensor | None = None
+    has_sealed: bool = True
+    host_rows: tuple[int, ...] | None = None
+    host_lengths: tuple[int, ...] | None = None
 
     def has_layer(self, layer_id: int) -> bool:
         return layer_id in self.layer_id_to_idx
+
+    def raw_store_target(self, layer_id: int) -> tuple[Tensor, Tensor, object, Tensor] | None:
+        """Return ``(raw_k, raw_v, layout, slot_mapping)`` for fused QKV+RoPE+store."""
+        if self.slot_mapping is None or layer_id not in self.layer_id_to_idx:
+            return None
+        buf = self.pool.buffers(self.layer_id_to_idx[layer_id])
+        return buf.raw_k, buf.raw_v, buf.layout, self.slot_mapping
 
     def store_raw(self, layer_id: int, k: Tensor, v: Tensor) -> None:
         pool_idx = self.layer_id_to_idx[layer_id]
@@ -687,6 +736,7 @@ class SealKVStepAdapter:
             self.block_table,
             self.request_of_row,
             self.row_positions,
+            slot_mapping=self.slot_mapping,
         )
 
     def attend(
@@ -723,4 +773,7 @@ class SealKVStepAdapter:
                 scale=scale,
                 window=window,
                 sinks=sinks,
+                has_sealed=self.has_sealed,
+                host_rows=self.host_rows,
+                host_lengths=self.host_lengths,
             )

@@ -157,78 +157,123 @@ class Attention(nn.Module):
 
         # Wave P1 Fast-Path: collapse 3x contiguous split + Q-RMSNorm + K-RMSNorm + RoPE +
         # KV cache store (7 launches + 5 HBM round-trips) into ONE single CUDA kernel launch!
-        if (
-            qkv.is_cuda
-            and self.qk_norm in (None, "head")
-            and self.head_dim <= 256
-            and context.sealkv is None
-        ):
+        if qkv.is_cuda and self.qk_norm in (None, "head") and self.head_dim <= 256:
             from ayaka.ops.backends.cuda import kernels as cuda_kernels
             from ayaka.ops.kvcache import FP8_E4M3_CODEC, RAW_CODEC
 
-            buffers = context.buffers(self.layer_id)
-            meta = context.attention_for(self.layer_id)
-            if buffers.codec in (RAW_CODEC, FP8_E4M3_CODEC):
-                q = torch.empty(
-                    (rows, self.num_heads, self.head_dim), dtype=qkv.dtype, device=qkv.device
-                )
-                fused_ok = False
-                if cuda_kernels.is_available():
-                    fused_ok = cuda_kernels.fused_qkv_qknorm_rope_store(
-                        qkv,
-                        self.q_norm.weight if self.q_norm is not None else None,
-                        self.k_norm.weight if self.k_norm is not None else None,
-                        self.rotary.cache if self.rotary is not None else None,
-                        context.positions if self.rotary is not None else None,
-                        meta.slot_mapping,
-                        q,
-                        buffers.k,
-                        buffers.v,
-                        num_heads=self.num_heads,
-                        num_kv_heads=self.num_kv_heads,
-                        head_dim=self.head_dim,
-                        rotary_dim=self.rotary.rotary_dim if self.rotary is not None else 0,
-                        interleaved=self.rotary.interleaved if self.rotary is not None else False,
-                        layout=buffers.layout,
-                        is_fp8=(buffers.codec == FP8_E4M3_CODEC),
-                        eps=self.q_norm.eps if self.q_norm is not None else 1e-6,
-                        k_scale=buffers.k_scale,
-                        v_scale=buffers.v_scale,
+            sealkv = context.sealkv
+            if sealkv is not None and sealkv.has_layer(self.layer_id):
+                raw_target_fn = getattr(sealkv, "raw_store_target", None)
+                raw_target = raw_target_fn(self.layer_id) if raw_target_fn is not None else None
+                if raw_target is not None and cuda_kernels.is_available():
+                    raw_k, raw_v, raw_layout, raw_slots = raw_target
+                    if raw_k.dtype == qkv.dtype:
+                        q = torch.empty(
+                            (rows, self.num_heads, self.head_dim),
+                            dtype=qkv.dtype,
+                            device=qkv.device,
+                        )
+                        if cuda_kernels.fused_qkv_qknorm_rope_store(
+                            qkv,
+                            self.q_norm.weight if self.q_norm is not None else None,
+                            self.k_norm.weight if self.k_norm is not None else None,
+                            self.rotary.cache if self.rotary is not None else None,
+                            context.positions if self.rotary is not None else None,
+                            raw_slots,
+                            q,
+                            raw_k,
+                            raw_v,
+                            num_heads=self.num_heads,
+                            num_kv_heads=self.num_kv_heads,
+                            head_dim=self.head_dim,
+                            rotary_dim=self.rotary.rotary_dim if self.rotary is not None else 0,
+                            interleaved=(
+                                self.rotary.interleaved if self.rotary is not None else False
+                            ),
+                            layout=raw_layout,
+                            is_fp8=False,
+                            eps=self.q_norm.eps if self.q_norm is not None else 1e-6,
+                            k_scale=1.0,
+                            v_scale=1.0,
+                        ):
+                            attended = torch.empty_like(q)
+                            sealkv.attend(
+                                self.layer_id,
+                                q,
+                                attended,
+                                scale=self.scale,
+                                window=self.window,
+                                sinks=self.sinks,
+                            )
+                            return self.o_proj(attended.reshape(rows, q_width))
+            elif sealkv is None:
+                buffers = context.buffers(self.layer_id)
+                meta = context.attention_for(self.layer_id)
+                if buffers.codec in (RAW_CODEC, FP8_E4M3_CODEC):
+                    q = torch.empty(
+                        (rows, self.num_heads, self.head_dim), dtype=qkv.dtype, device=qkv.device
                     )
-                if not fused_ok:
-                    from ayaka.ops.backends.triton import fused_ops as triton_fused
+                    fused_ok = False
+                    if cuda_kernels.is_available():
+                        fused_ok = cuda_kernels.fused_qkv_qknorm_rope_store(
+                            qkv,
+                            self.q_norm.weight if self.q_norm is not None else None,
+                            self.k_norm.weight if self.k_norm is not None else None,
+                            self.rotary.cache if self.rotary is not None else None,
+                            context.positions if self.rotary is not None else None,
+                            meta.slot_mapping,
+                            q,
+                            buffers.k,
+                            buffers.v,
+                            num_heads=self.num_heads,
+                            num_kv_heads=self.num_kv_heads,
+                            head_dim=self.head_dim,
+                            rotary_dim=self.rotary.rotary_dim if self.rotary is not None else 0,
+                            interleaved=(
+                                self.rotary.interleaved if self.rotary is not None else False
+                            ),
+                            layout=buffers.layout,
+                            is_fp8=(buffers.codec == FP8_E4M3_CODEC),
+                            eps=self.q_norm.eps if self.q_norm is not None else 1e-6,
+                            k_scale=buffers.k_scale,
+                            v_scale=buffers.v_scale,
+                        )
+                    if not fused_ok:
+                        from ayaka.ops.backends.triton import fused_ops as triton_fused
 
-                    fused_ok = triton_fused.triton_qkv_qknorm_rope_store(
-                        qkv,
-                        self.q_norm.weight if self.q_norm is not None else None,
-                        self.k_norm.weight if self.k_norm is not None else None,
-                        self.rotary.cache if self.rotary is not None else None,
-                        context.positions if self.rotary is not None else None,
-                        meta.slot_mapping,
-                        q,
-                        buffers.k,
-                        buffers.v,
-                        num_heads=self.num_heads,
-                        num_kv_heads=self.num_kv_heads,
-                        head_dim=self.head_dim,
-                        rotary_dim=self.rotary.rotary_dim if self.rotary is not None else 0,
-                        interleaved=self.rotary.interleaved if self.rotary is not None else False,
-                        layout=buffers.layout,
-                        is_fp8=(buffers.codec == FP8_E4M3_CODEC),
-                        eps=self.q_norm.eps if self.q_norm is not None else 1e-6,
-                    )
-                if fused_ok:
-                    attended = torch.empty_like(q)
-                    self._attention.attend(
-                        q,
-                        buffers,
-                        meta,
-                        attended,
-                        scale=self.scale,
-                        window=self.window,
-                        sinks=self.sinks,
-                    )
-                    return self.o_proj(attended.reshape(rows, q_width))
+                        fused_ok = triton_fused.triton_qkv_qknorm_rope_store(
+                            qkv,
+                            self.q_norm.weight if self.q_norm is not None else None,
+                            self.k_norm.weight if self.k_norm is not None else None,
+                            self.rotary.cache if self.rotary is not None else None,
+                            context.positions if self.rotary is not None else None,
+                            meta.slot_mapping,
+                            q,
+                            buffers.k,
+                            buffers.v,
+                            num_heads=self.num_heads,
+                            num_kv_heads=self.num_kv_heads,
+                            head_dim=self.head_dim,
+                            rotary_dim=self.rotary.rotary_dim if self.rotary is not None else 0,
+                            interleaved=(
+                                self.rotary.interleaved if self.rotary is not None else False
+                            ),
+                            layout=buffers.layout,
+                            is_fp8=(buffers.codec == FP8_E4M3_CODEC),
+                            eps=self.q_norm.eps if self.q_norm is not None else 1e-6,
+                        )
+                    if fused_ok:
+                        attended = torch.empty_like(q)
+                        self._attention.attend(
+                            q,
+                            buffers,
+                            meta,
+                            attended,
+                            scale=self.scale,
+                            window=self.window,
+                            sinks=self.sinks,
+                        )
+                        return self.o_proj(attended.reshape(rows, q_width))
 
         q, k, v = qkv.split([q_width, kv_width, kv_width], dim=-1)
         if self.q_norm is not None and self.k_norm is not None and self.qk_norm == "full":
