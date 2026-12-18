@@ -460,7 +460,13 @@ class LinearVerifyScratch:
         *,
         scale: float | None = None,
         use_qk_l2norm: bool = True,
+        slot_generations: list[int] | None = None,
     ) -> None:
+        # Supply the allocator's live list if slots may be recycled before resolution.
+        # Otherwise the caller must pin the slots through commit or discard.
+        if slot_generations is not None and len(slot_generations) != ssm_state.shape[0]:
+            raise BackendError("expected one generation per state slot")
+        self._generations = slot_generations
         self.output, self._factors = gated_delta_verify(
             q,
             k,
@@ -475,6 +481,11 @@ class LinearVerifyScratch:
         )
         self._pool = ssm_state
         self._initial = {slot: ssm_state[slot].clone() for slot in self._factors.slots if slot}
+        self._epochs = (
+            {slot: slot_generations[slot] for slot in self._initial}
+            if slot_generations is not None
+            else {}
+        )
         self._finished = False
 
     def _check_open(self) -> None:
@@ -486,6 +497,8 @@ class LinearVerifyScratch:
         self._check_open()
         self._finished = True
         self._initial.clear()
+        self._epochs.clear()
+        self._generations = None
 
     def commit(self, accepted: tuple[int, ...]) -> None:
         """Replay the requested prefix for each chain after validating the whole batch."""
@@ -501,6 +514,10 @@ class LinearVerifyScratch:
                 raise BackendError("invalid accepted prefix length")
             if count == 0:
                 continue
+            if self._generations is not None and (
+                slot >= len(self._generations) or self._generations[slot] != self._epochs[slot]
+            ):
+                raise BackendError("recurrent slot generation changed after verification")
             if not torch.equal(self._initial[slot], self._pool[slot]):
                 raise BackendError("recurrent state changed after verification")
             state = self._initial[slot].float()
