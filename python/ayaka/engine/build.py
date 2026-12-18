@@ -362,6 +362,8 @@ def _fingerprints(
     plain = base if kv_codec == RAW_CODEC else f"{base}+kv:{kv_codec}"
     if model_config.has_vision:
         plain = f"{plain}+vision:{config.device.vision_load}"
+    if config.host_memory.paged_expert_slots > 0:
+        plain = f"{plain}+paged:{config.host_memory.paged_expert_slots}"
     engine = plain
     if drafts:
         engine += "+" + "+".join(cost.name for cost in drafts)
@@ -439,7 +441,14 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int]:
         )
     stored = stored_weights(config.source)
     vision_weights = model.vision_weight_bytes()
-    base_weights = device_weights_bytes(model, config) if stored is None else stored[0]
+    if (
+        config.host_memory.paged_expert_slots > 0
+        or config.host_memory.mlp_vram_fraction < 1.0
+        or stored is None
+    ):
+        base_weights = device_weights_bytes(model, config)
+    else:
+        base_weights = stored[0]
     weights = base_weights + (vision_weights if device.vision_load == "eager" else 0)
     is_sealkv = isinstance(group, KVGroup) and group.spec.is_sealkv
     sealkv_fixed = 0

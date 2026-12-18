@@ -124,31 +124,50 @@ def configure_weight_offload(
 
         moe_blocks = [m for m in model.modules() if isinstance(m, MoEBlock)]
         if moe_blocks:
+            import torch as _torch
+
             first = moe_blocks[0]
+            is_fp8 = first.experts.gate_up_proj.dtype == _torch.float8_e4m3fn
+            compute_dtype = first.gate.weight.dtype
             paged_pool = PagedExpertPool(
                 slots=host_cfg.paged_expert_slots,
                 num_layers=len(moe_blocks),
                 num_experts=first.experts.num_experts,
                 hidden_size=first.experts.hidden_size,
                 intermediate_size=first.experts.intermediate_size,
-                dtype=first.experts.gate_up_proj.dtype,
+                dtype=compute_dtype,
                 device=device,
-                host_compute_max_rows=host_cfg.expert_host_compute_max_rows,
+                host_compute_max_rows=0 if is_fp8 else host_cfg.expert_host_compute_max_rows,
+                fp8=is_fp8,
             )
+            model.register_buffer("_expert_gate_up_cache", paged_pool.gate_up, persistent=False)
+            model.register_buffer("_expert_down_cache", paged_pool.down, persistent=False)
+            model.register_buffer(
+                "_expert_slot_table_cache", paged_pool.slot_table, persistent=False
+            )
+            if paged_pool.gate_up_scale is not None and paged_pool.down_scale is not None:
+                model.register_buffer(
+                    "_expert_gate_up_scale_cache", paged_pool.gate_up_scale, persistent=False
+                )
+                model.register_buffer(
+                    "_expert_down_scale_cache", paged_pool.down_scale, persistent=False
+                )
             per_layer_warm = max(1, host_cfg.paged_expert_slots // len(moe_blocks))
             for layer_idx, block in enumerate(moe_blocks):
                 block.attach_paged_pool(paged_pool, layer_id=layer_idx)
                 warm_ids = list(range(min(per_layer_warm, block.experts.num_experts)))
                 gu_3d, dn_3d = block.experts.stacked()
-                paged_pool.prefetch_layer(layer_idx, warm_ids, gu_3d, dn_3d)
+                scales = block.expert_scales()
+                paged_pool.prefetch_layer(layer_idx, warm_ids, gu_3d, dn_3d, scales=scales)
                 paged_pool.wait_layer(layer_idx)
             paged_moe_layers = len(moe_blocks)
             _LOG.info(
-                "PagedExpertPool enabled: %d slots across %d MoE layer(s) "
+                "PagedExpertPool enabled: %d slots (%s) across %d MoE layer(s) "
                 "(host_compute_max_rows=%d)",
                 host_cfg.paged_expert_slots,
+                "fp8" if is_fp8 else str(compute_dtype),
                 paged_moe_layers,
-                host_cfg.expert_host_compute_max_rows,
+                0 if is_fp8 else host_cfg.expert_host_compute_max_rows,
             )
 
     if host_cfg.mlp_vram_fraction < 1.0:

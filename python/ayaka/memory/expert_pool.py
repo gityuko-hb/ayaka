@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import heapq
 from collections import OrderedDict
 from dataclasses import dataclass
 from itertools import batched
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 import torch
 from torch.nn import functional
@@ -18,6 +19,21 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
 __all__ = ["ExpertPool", "PagedExpertPool", "PagedExpertStats"]
+
+
+class _IndexedRows(Protocol):
+    def __call__(
+        self,
+        rows: torch.Tensor,
+        token_ids: torch.Tensor,
+        gate_up: torch.Tensor,
+        down: torch.Tensor,
+        slots: torch.Tensor,
+        /,
+        *,
+        gate_up_scale: torch.Tensor | None,
+        down_scale: torch.Tensor | None,
+    ) -> torch.Tensor | None: ...
 
 
 class ExpertPool:
@@ -194,6 +210,7 @@ class PagedExpertPool:
         ema_decay: float = 0.92,
         host_compute_max_rows: int = 0,
         use_pure_cache: bool = True,
+        fp8: bool = False,
     ) -> None:
         self.capacity = require_int(slots, "slots", minimum=1)
         self.num_layers = require_int(num_layers, "num_layers", minimum=1)
@@ -206,20 +223,58 @@ class PagedExpertPool:
         if not 0.0 < ema_decay <= 1.0:
             raise ValueError(f"ema_decay must be in (0, 1], got {ema_decay}")
         self._ema_decay = float(ema_decay)
+        self.fp8 = bool(fp8)
+        self.compute_dtype = dtype
 
         dev = torch.device(device)
         self._device = dev
+        slot_dtype = torch.float8_e4m3fn if self.fp8 else dtype
         # Slot 0 is the zero-filled padding/miss sentinel; usable slots are 1..capacity.
         self.gate_up = torch.zeros(
-            self.capacity + 1, 2 * self.intermediate_size, self.hidden_size, dtype=dtype, device=dev
+            self.capacity + 1,
+            2 * self.intermediate_size,
+            self.hidden_size,
+            dtype=slot_dtype,
+            device=dev,
         )
         self.down = torch.zeros(
-            self.capacity + 1, self.hidden_size, self.intermediate_size, dtype=dtype, device=dev
+            self.capacity + 1,
+            self.hidden_size,
+            self.intermediate_size,
+            dtype=slot_dtype,
+            device=dev,
         )
+        if self.fp8:
+            if self.hidden_size % 128 or self.intermediate_size % 128:
+                raise ValueError("FP8 PagedExpertPool requires 128-aligned hidden/intermediate")
+            self.gate_up_scale: torch.Tensor | None = torch.zeros(
+                self.capacity + 1,
+                (2 * self.intermediate_size) // 128,
+                self.hidden_size // 128,
+                dtype=torch.float32,
+                device=dev,
+            )
+            self.down_scale: torch.Tensor | None = torch.zeros(
+                self.capacity + 1,
+                self.hidden_size // 128,
+                self.intermediate_size // 128,
+                dtype=torch.float32,
+                device=dev,
+            )
+        else:
+            self.gate_up_scale = None
+            self.down_scale = None
         self.slot_table = torch.zeros(
             (self.num_layers, self.num_experts), dtype=torch.int32, device=dev
         )
-        self.bytes_per_slot = (self.gate_up.nbytes + self.down.nbytes) // (self.capacity + 1)
+        scale_nbytes = (
+            (self.gate_up_scale.nbytes + self.down_scale.nbytes)
+            if self.gate_up_scale is not None and self.down_scale is not None
+            else 0
+        )
+        self.bytes_per_slot = (self.gate_up.nbytes + self.down.nbytes + scale_nbytes) // (
+            self.capacity + 1
+        )
 
         # Host-side bookkeeping synchronized with device slot_table.
         self._key_to_slot: dict[tuple[int, int], int] = {}
@@ -229,9 +284,15 @@ class PagedExpertPool:
         self._ema_scores: dict[tuple[int, int], float] = {}
         self._step_clock = 0
         self._last_touch: dict[tuple[int, int], int] = {}
+        self._evict_heap: list[tuple[float, int, tuple[int, int]]] = []
+        self._slot_table_dirty = False
 
-        # Dedicated async DMA stream + per-layer completion events on CUDA.
+        # Dedicated async DMA stream + reusable completion events on CUDA.
         self._dma_stream: Any = torch.cuda.Stream(device=dev) if dev.type == "cuda" else None
+        self._dma_events: tuple[Any, Any] = (
+            (torch.cuda.Event(), torch.cuda.Event()) if dev.type == "cuda" else (None, None)
+        )
+        self._compute_event: Any = torch.cuda.Event() if dev.type == "cuda" else None
         self._layer_events: dict[int, Any] = {}
         self._pure_cache: PureCache | None = (
             PureCache(self.capacity, device=dev)
@@ -312,6 +373,8 @@ class PagedExpertPool:
         self._pinned.clear()
         self._ema_scores.clear()
         self._last_touch.clear()
+        self._evict_heap.clear()
+        self._slot_table_dirty = False
         self._layer_events.clear()
         self.slot_table.zero_()
         self.gate_up[0].zero_()
@@ -326,27 +389,65 @@ class PagedExpertPool:
 
     def _touch(self, key: tuple[int, int]) -> None:
         self._step_clock += 1
-        prev = self._ema_scores.get(key, 0.0)
-        self._ema_scores[key] = prev * self._ema_decay + 1.0
+        score = self._ema_scores.get(key, 0.0) * self._ema_decay + 1.0
+        self._ema_scores[key] = score
         self._last_touch[key] = self._step_clock
+        heapq.heappush(self._evict_heap, (score, self._step_clock, key))
+        if len(self._evict_heap) > max(64, self.capacity * 4):
+            self._compact_heap()
 
-    def _select_victim_slot(self, protect: set[tuple[int, int]] | None = None) -> int:
+    def _compact_heap(self) -> None:
+        self._evict_heap = [
+            (self._ema_scores.get(k, 0.0), self._last_touch.get(k, 0), k) for k in self._key_to_slot
+        ]
+        heapq.heapify(self._evict_heap)
+
+    def _select_victim_slot(
+        self,
+        protect: set[tuple[int, int]] | None = None,
+        *,
+        update_slot_table: bool = True,
+    ) -> int:
         if self._free_slots:
             return self._free_slots.pop()
         victim_key: tuple[int, int] | None = None
-        victim_rank: tuple[float, int] | None = None
-        for key in self._key_to_slot:
-            if key in self._pinned or (protect is not None and key in protect):
+        deferred: list[tuple[float, int, tuple[int, int]]] = []
+        heap = self._evict_heap
+        key_to_slot = self._key_to_slot
+        ema_scores = self._ema_scores
+        last_touch = self._last_touch
+        pinned = self._pinned
+        while heap:
+            score, touch, key = heapq.heappop(heap)
+            if key not in key_to_slot:
                 continue
-            rank = (self._ema_scores.get(key, 0.0), self._last_touch.get(key, 0))
-            if victim_rank is None or rank < victim_rank:
-                victim_rank = rank
-                victim_key = key
+            if ema_scores.get(key, 0.0) != score or last_touch.get(key, 0) != touch:
+                continue
+            if key in pinned or (protect is not None and key in protect):
+                deferred.append((score, touch, key))
+                continue
+            victim_key = key
+            break
+        for item in deferred:
+            heapq.heappush(heap, item)
+        if victim_key is None:
+            # Fallback scan in case heap lacked an untouched entry.
+            victim_rank: tuple[float, int] | None = None
+            for key in key_to_slot:
+                if key in pinned or (protect is not None and key in protect):
+                    continue
+                rank = (ema_scores.get(key, 0.0), last_touch.get(key, 0))
+                if victim_rank is None or rank < victim_rank:
+                    victim_rank = rank
+                    victim_key = key
         if victim_key is None:
             raise RuntimeError("all slots in PagedExpertPool are pinned or protected")
-        slot = self._key_to_slot.pop(victim_key)
+        slot = key_to_slot.pop(victim_key)
         self._slot_to_key.pop(slot, None)
-        self.slot_table[victim_key[0], victim_key[1]] = 0
+        if update_slot_table:
+            self.slot_table[victim_key[0], victim_key[1]] = 0
+        else:
+            self._slot_table_dirty = True
         self.evictions += 1
         return slot
 
@@ -359,16 +460,57 @@ class PagedExpertPool:
         down_host: torch.Tensor,
         *,
         on_dma_stream: bool,
+        scales: tuple[torch.Tensor, torch.Tensor] | None = None,
+        update_slot_table: bool = True,
     ) -> None:
-        if on_dma_stream and self._dma_stream is not None:
-            with torch.cuda.stream(self._dma_stream):
-                self.gate_up[slot].copy_(gate_up_host[expert_id], non_blocking=True)
-                self.down[slot].copy_(down_host[expert_id], non_blocking=True)
-                self.slot_table[layer_idx, expert_id] = slot
-        else:
+        def _do_copy() -> None:
             self.gate_up[slot].copy_(gate_up_host[expert_id], non_blocking=True)
             self.down[slot].copy_(down_host[expert_id], non_blocking=True)
-            self.slot_table[layer_idx, expert_id] = slot
+            if (
+                self.fp8
+                and scales is not None
+                and self.gate_up_scale is not None
+                and self.down_scale is not None
+            ):
+                self.gate_up_scale[slot].copy_(scales[0][expert_id], non_blocking=True)
+                self.down_scale[slot].copy_(scales[1][expert_id], non_blocking=True)
+            if update_slot_table:
+                self.slot_table[layer_idx, expert_id] = slot
+            else:
+                self._slot_table_dirty = True
+
+        if on_dma_stream and self._dma_stream is not None:
+            with torch.cuda.stream(self._dma_stream):
+                _do_copy()
+        else:
+            _do_copy()
+
+    def _validate_host(
+        self,
+        gate_up: torch.Tensor,
+        down: torch.Tensor,
+        scales: tuple[torch.Tensor, torch.Tensor] | None,
+    ) -> None:
+        """Validate the entire source before a cache hit, eviction or DMA."""
+        if self.fp8 and (scales is None or len(scales) != 2):
+            raise ValueError("FP8 experts require both gate/up and down scales")
+        if not self.fp8 and scales is not None:
+            raise ValueError("scales are only valid for FP8 experts")
+        for i, (weight, slots) in enumerate(((gate_up, self.gate_up), (down, self.down))):
+            shape = (self.num_experts, *slots.shape[1:])
+            if weight.shape != shape or weight.dtype != slots.dtype or weight.device.type != "cpu":
+                raise ValueError(
+                    f"expected host expert weights of shape {shape} and dtype {slots.dtype}"
+                )
+            if scales is not None:
+                scale = scales[i]
+                expected = (self.num_experts, shape[1] // 128, shape[2] // 128)
+                if (
+                    scale.device.type != "cpu"
+                    or scale.dtype != torch.float32
+                    or scale.shape != expected
+                ):
+                    raise ValueError(f"expected host float32 FP8 scales of shape {expected}")
 
     def stage_experts(
         self,
@@ -379,6 +521,7 @@ class PagedExpertPool:
         *,
         pin: bool = False,
         async_dma: bool = False,
+        scales: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> int:
         """Load missing experts for ``layer_idx`` into VRAM slots and update ``slot_table``.
 
@@ -387,16 +530,15 @@ class PagedExpertPool:
         with Layer ``L`` GPU compute.
         """
         self._validate_layer(layer_idx)
-        if gate_up_host.ndim != 3 or down_host.ndim != 3:
-            raise ValueError(
-                "gate_up_host and down_host must be 3D stacked tensors [E, 2I, H] and [E, H, I]"
-            )
+        self._validate_host(gate_up_host, down_host, scales)
         unique_ids = list(dict.fromkeys(int(e) for e in expert_ids))
+        if any(not 0 <= eid < self.num_experts for eid in unique_ids):
+            raise ValueError("expert_id out of range")
         protect = {(layer_idx, e) for e in unique_ids}
+        if len(protect | self._pinned) > self.capacity:
+            raise RuntimeError("insufficient unpinned expert slots")
         uploaded = 0
         for expert_id in unique_ids:
-            if not 0 <= expert_id < self.num_experts:
-                raise ValueError(f"expert_id {expert_id} out of range [0, {self.num_experts})")
             key = (layer_idx, expert_id)
             if key in self._key_to_slot:
                 self._touch(key)
@@ -411,6 +553,7 @@ class PagedExpertPool:
                 gate_up_host,
                 down_host,
                 on_dma_stream=async_dma,
+                scales=scales,
             )
             self._key_to_slot[key] = slot
             self._slot_to_key[slot] = key
@@ -433,6 +576,8 @@ class PagedExpertPool:
         expert_ids: Sequence[int],
         gate_up_host: torch.Tensor,
         down_host: torch.Tensor,
+        *,
+        scales: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> int:
         """Asynchronously prefetch predicted/hot experts for ``layer_idx`` on the DMA stream."""
         return self.stage_experts(
@@ -442,6 +587,7 @@ class PagedExpertPool:
             down_host,
             pin=False,
             async_dma=True,
+            scales=scales,
         )
 
     def wait_layer(self, layer_idx: int) -> None:
@@ -460,6 +606,16 @@ class PagedExpertPool:
 
     def lookup_slots_in_graph(self, layer_idx: int, ids: torch.Tensor) -> torch.Tensor:
         """Pure-device CUDA-Graph-safe indirection ``ids -> slot_table[layer_idx, ids]``."""
+        if self._slot_table_dirty and not (
+            ids.is_cuda and torch.cuda.is_current_stream_capturing()
+        ):
+            host_table = torch.zeros(
+                (self.num_layers, self.num_experts), dtype=torch.int32, device="cpu"
+            )
+            for (l_idx, e_idx), s_idx in self._key_to_slot.items():
+                host_table[l_idx, e_idx] = s_idx
+            self.slot_table.copy_(host_table, non_blocking=True)
+            self._slot_table_dirty = False
         return self.slot_table[layer_idx].index_select(0, ids.reshape(-1).long()).view_as(ids)
 
     def _compute_cold_on_host(
@@ -501,11 +657,15 @@ class PagedExpertPool:
         expert_rows_fn: Callable[
             [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor
         ],
+        *,
+        scales: tuple[torch.Tensor, torch.Tensor] | None = None,
+        indexed_rows: _IndexedRows | None = None,
     ) -> torch.Tensor:
         """Exact MoE dispatch combining VRAM slot hits, LFU-evicted GPU misses, and optional
         Roofline host-CPU execution for cold low-batch experts.
         """
         self._validate_layer(layer_idx)
+        self._validate_host(gate_up_host, down_host, scales)
         self.wait_layer(layer_idx)
         num_rows, top_k = ids.shape
         each = rows.new_empty((ids.numel(), rows.shape[1]))
@@ -525,13 +685,25 @@ class PagedExpertPool:
             if key in self._key_to_slot:
                 self._touch(key)
                 hits.append(expert_id)
-            elif self.host_compute_max_rows > 0 and len(pos_list) <= self.host_compute_max_rows:
+            elif (
+                not self.fp8
+                and self.host_compute_max_rows > 0
+                and len(pos_list) <= self.host_compute_max_rows
+            ):
                 cold_host.append(expert_id)
                 self.misses += 1
             else:
                 gpu_misses.append(expert_id)
 
         self.hits += len(hits)
+
+        def _dequant_slot(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+            m, n = scale.shape
+            return (
+                (weight.view(m, 128, n, 128).float() * scale[:, None, :, None])
+                .reshape(weight.shape)
+                .to(rows.dtype)
+            )
 
         def _run_gpu_group(experts_group: Sequence[int]) -> None:
             flat_indices: list[int] = []
@@ -541,6 +713,44 @@ class PagedExpertPool:
                 p_list = positions[eid]
                 flat_indices.extend(p_list)
                 slot_ids.extend([slot] * len(p_list))
+            if not flat_indices:
+                return
+            num_group_routes = len(flat_indices)
+            avg_per_expert = num_group_routes / max(len(experts_group), 1)
+            # Zero-copy Triton indexed kernel for decode / low-reuse batches (eliminates VRAM copy).
+            if indexed_rows is not None and rows.is_cuda and avg_per_expert <= 2.0:
+                idx_t = torch.tensor(flat_indices, dtype=torch.long, device=rows.device)
+                slot_t = torch.tensor(slot_ids, dtype=torch.int32, device=rows.device)
+                tok_t = idx_t // top_k
+                vals = indexed_rows(
+                    rows,
+                    tok_t,
+                    self.gate_up,
+                    self.down,
+                    slot_t,
+                    gate_up_scale=self.gate_up_scale,
+                    down_scale=self.down_scale,
+                )
+                if vals is not None:
+                    each.index_copy_(0, idx_t, vals)
+                    return
+
+            if self.fp8:
+                gu_scale = self.gate_up_scale
+                dn_scale = self.down_scale
+                if gu_scale is None or dn_scale is None:
+                    raise RuntimeError("FP8 PagedExpertPool missing block scale buffers")
+                inner = self.intermediate_size
+                for eid in experts_group:
+                    slot = self._key_to_slot[layer_idx, eid]
+                    p_list = positions[eid]
+                    sub_idx = torch.tensor(p_list, dtype=torch.long, device=rows.device)
+                    gu_w = _dequant_slot(self.gate_up[slot], gu_scale[slot])
+                    dn_w = _dequant_slot(self.down[slot], dn_scale[slot])
+                    hidden = functional.linear(rows[sub_idx // top_k], gu_w)
+                    act = functional.silu(hidden[..., :inner]) * hidden[..., inner:]
+                    each.index_copy_(0, sub_idx, functional.linear(act, dn_w))
+                return
             idx_t = torch.tensor(flat_indices, dtype=torch.long, device=rows.device)
             slot_t = torch.tensor(slot_ids, dtype=torch.int32, device=rows.device)
             chunk = min(self.capacity, 32)
@@ -554,30 +764,118 @@ class PagedExpertPool:
                 )
                 each.index_copy_(0, sub_idx, vals)
 
-        if hits:
-            _run_gpu_group(hits)
+        def _stage_miss_chunk(
+            chunk_ids: Sequence[int],
+            *,
+            protect: set[tuple[int, int]],
+            on_dma: bool,
+            ev_slot: int = 0,
+        ) -> Any:
+            for eid in chunk_ids:
+                key = (layer_idx, eid)
+                if key not in self._key_to_slot:
+                    slot = self._select_victim_slot(protect=protect, update_slot_table=False)
+                    self._copy_into_slot(
+                        slot,
+                        layer_idx,
+                        eid,
+                        gate_up_host,
+                        down_host,
+                        on_dma_stream=on_dma,
+                        scales=scales,
+                        update_slot_table=False,
+                    )
+                    self._key_to_slot[key] = slot
+                    self._slot_to_key[slot] = key
+                    self._touch(key)
+                    self.misses += 1
+            if on_dma and self._dma_stream is not None:
+                ev = self._dma_events[ev_slot & 1]
+                ev.record(self._dma_stream)
+                return ev
+            return None
 
-        for eid in cold_host:
-            pos_list = positions[eid]
-            idx_t = torch.tensor(pos_list, dtype=torch.long, device=rows.device)
-            vals = self._compute_cold_on_host(rows[idx_t // top_k], gate_up_host, down_host, eid)
-            each.index_copy_(0, idx_t, vals)
+        use_async_dma = (
+            self._dma_stream is not None
+            and rows.is_cuda
+            and bool(gpu_misses)
+            and self.capacity >= 4
+            and gate_up_host.is_pinned()
+            and down_host.is_pinned()
+        )
+        if use_async_dma and self._dma_stream is not None:
+            compute_stream = torch.cuda.current_stream(rows.device)
+            dma_stream = self._dma_stream
+            chunk_size = min(16, max(1, self.capacity // 2))
+            miss_chunks = [list(c) for c in batched(gpu_misses, chunk_size, strict=False)]
+            # Protect all resident hit slots if they fit alongside chunk 0.
+            hit_protect: set[tuple[int, int]] = (
+                {(layer_idx, e) for e in hits}
+                if len(hits) + len(miss_chunks[0]) <= self.capacity
+                else set()
+            )
+            if hits and not hit_protect:
+                _run_gpu_group(hits)
+                hits_ran = True
+            else:
+                hits_ran = False
 
-        if gpu_misses:
-            for group in batched(gpu_misses, self.capacity, strict=False):
-                protect = {(layer_idx, e) for e in group}
-                for eid in group:
-                    key = (layer_idx, eid)
-                    if key not in self._key_to_slot:
-                        slot = self._select_victim_slot(protect=protect)
-                        self._copy_into_slot(
-                            slot, layer_idx, eid, gate_up_host, down_host, on_dma_stream=False
-                        )
-                        self._key_to_slot[key] = slot
-                        self._slot_to_key[slot] = key
-                        self._touch(key)
-                        self.misses += 1
+            prev_done = self._compute_event
+            prev_done.record(compute_stream)
+            dma_stream.wait_event(prev_done)
+            ready_ev = _stage_miss_chunk(
+                miss_chunks[0],
+                protect=hit_protect | {(layer_idx, e) for e in miss_chunks[0]},
+                on_dma=True,
+                ev_slot=0,
+            )
+            if hits and not hits_ran:
+                # Overlap hit compute on compute_stream with miss_chunks[0] H2D DMA!
+                _run_gpu_group(hits)
+                prev_done.record(compute_stream)
+
+            for idx, group in enumerate(miss_chunks):
+                if ready_ev is not None:
+                    compute_stream.wait_event(ready_ev)
+                next_ready = None
+                if idx + 1 < len(miss_chunks):
+                    nxt = miss_chunks[idx + 1]
+                    dma_stream.wait_event(prev_done)
+                    next_ready = _stage_miss_chunk(
+                        nxt,
+                        protect={(layer_idx, e) for e in group} | {(layer_idx, e) for e in nxt},
+                        on_dma=True,
+                        ev_slot=idx + 1,
+                    )
                 _run_gpu_group(group)
+                prev_done.record(compute_stream)
+                ready_ev = next_ready
+        else:
+            if hits:
+                _run_gpu_group(hits)
+
+            for eid in cold_host:
+                pos_list = positions[eid]
+                idx_t = torch.tensor(pos_list, dtype=torch.long, device=rows.device)
+                vals = self._compute_cold_on_host(
+                    rows[idx_t // top_k], gate_up_host, down_host, eid
+                )
+                each.index_copy_(0, idx_t, vals)
+
+            if gpu_misses:
+                for group in batched(gpu_misses, self.capacity, strict=False):
+                    protect = {(layer_idx, e) for e in group}
+                    _stage_miss_chunk(group, protect=protect, on_dma=False)
+                    _run_gpu_group(group)
+
+        if use_async_dma and cold_host:
+            for eid in cold_host:
+                pos_list = positions[eid]
+                idx_t = torch.tensor(pos_list, dtype=torch.long, device=rows.device)
+                vals = self._compute_cold_on_host(
+                    rows[idx_t // top_k], gate_up_host, down_host, eid
+                )
+                each.index_copy_(0, idx_t, vals)
 
         ordered = each.float().view(num_rows, top_k, rows.shape[1])
         return (ordered * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)

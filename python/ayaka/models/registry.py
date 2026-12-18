@@ -38,6 +38,7 @@ _BUILTIN: Final = {
     "Qwen2ForCausalLM": "ayaka.models.qwen2:Qwen2ForCausalLM",
     "Qwen3ForCausalLM": "ayaka.models.qwen3:Qwen3ForCausalLM",
     "Qwen3MoeForCausalLM": "ayaka.models.qwen3_moe:Qwen3MoeForCausalLM",
+    "Qwen3_5MoeForConditionalGeneration": "ayaka.models.qwen3_5:Qwen3_5MoeForConditionalGeneration",
     "Qwen3_5ForConditionalGeneration": "ayaka.models.qwen3_5:Qwen3_5ForConditionalGeneration",
 }
 
