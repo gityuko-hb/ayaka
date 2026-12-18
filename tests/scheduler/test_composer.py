@@ -48,3 +48,34 @@ def test_first_success_ends_planning(
     assert [entry[0] for entry in calls.mock_calls] == expected
     if "decode" in expected:
         calls.decode.assert_called_once_with(lookahead)
+
+
+def test_failed_mixed_prefill_preserves_decode_reservations() -> None:
+    from ayaka.configs.scheduler import SchedulerConfig
+    from ayaka.core.types import ForwardMode
+    from ayaka.scheduler.scheduler import Scheduler
+    from fake_runner import FakeRunner, make_kv, make_request, rid
+
+    # A single usable page has room for the pending token but no second prompt.
+    kv = make_kv(2, max_requests=2)
+    scheduler = Scheduler(SchedulerConfig(max_tokens_per_step=8, mixed_batches=True), kv)
+    runner = FakeRunner(kv)
+    scheduler.add_request(make_request("a", 2, max_tokens=2))
+    first = scheduler.schedule()
+    assert first is not None
+    scheduler.update(runner.execute(first))
+    scheduler.add_request(make_request("b", 2, max_tokens=1))
+    before = kv.blocks(rid("a"))
+    step = scheduler.schedule()
+    assert step is not None
+    assert step.mode is ForwardMode.DECODE
+    assert step.request_ids == (rid("a"),)
+    assert kv.blocks(rid("a")) == before
+    assert scheduler._prefill_streak == 0
+    scheduler.update(runner.execute(step))
+    kv.check_integrity()
+    next_step = scheduler.schedule()
+    assert next_step is not None
+    assert next_step.request_ids == (rid("b"),)
+    scheduler.update(runner.execute(next_step))
+    kv.check_integrity()
