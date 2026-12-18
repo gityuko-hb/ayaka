@@ -1157,6 +1157,8 @@ class SealKVPool:
                     else (sinks.contiguous() if sinks is not None else None)
                 )
                 if not has_sealed:
+                    from ayaka.ops.backends.cuda._prefill import fits_sdpa, prefill_sdpa
+
                     # Fresh prefill has zero sealed blocks: bypass WHT overhead completely.
                     if (
                         sinks_f32 is None
@@ -1164,10 +1166,10 @@ class SealKVPool:
                         and q_c.dtype in (torch.float16, torch.bfloat16)
                         and host_rows is not None
                         and host_lengths is not None
-                        and max(host_rows, default=0) >= 512
+                        and fits_sdpa(
+                            host_rows, host_lengths, q_c.shape[1], q_c.shape[2], SEALKV_BLOCK_SIZE
+                        )
                     ):
-                        from torch.nn import functional
-
                         raw_k = (
                             buf.raw_k
                             if buf.layout is KVLayoutKind.NHD
@@ -1178,33 +1180,9 @@ class SealKVPool:
                             if buf.layout is KVLayoutKind.NHD
                             else buf.raw_v.permute(0, 2, 1, 3)
                         )
-                        first = 0
-                        for r_idx, (cnt, kv_l) in enumerate(
-                            zip(host_rows, host_lengths, strict=True)
-                        ):
-                            if cnt and kv_l:
-                                nb = (kv_l + SEALKV_BLOCK_SIZE - 1) // SEALKV_BLOCK_SIZE
-                                blks = bt[r_idx, :nb].long()
-                                kr = raw_k[blks].flatten(0, 1)[:kv_l].transpose(0, 1).unsqueeze(0)
-                                vr = raw_v[blks].flatten(0, 1)[:kv_l].transpose(0, 1).unsqueeze(0)
-                                qr = q_c[first : first + cnt].transpose(0, 1).unsqueeze(0)
-                                if cnt == kv_l:
-                                    res = functional.scaled_dot_product_attention(
-                                        qr, kr, vr, is_causal=True, scale=scale, enable_gqa=True
-                                    )
-                                else:
-                                    kp = torch.arange(kv_l, device=q_c.device)[None, :]
-                                    qp = torch.arange(kv_l - cnt, kv_l, device=q_c.device)[:, None]
-                                    res = functional.scaled_dot_product_attention(
-                                        qr,
-                                        kr,
-                                        vr,
-                                        attn_mask=(kp <= qp),
-                                        scale=scale,
-                                        enable_gqa=True,
-                                    )
-                                out[first : first + cnt] = res.squeeze(0).transpose(0, 1)
-                            first += cnt
+                        prefill_sdpa(
+                            q_c, raw_k, raw_v, bt, host_rows, host_lengths, out, scale=scale
+                        )
                         return
                     cuda_kernels.paged_ragged_attention(
                         q_c,

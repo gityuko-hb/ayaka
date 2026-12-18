@@ -16,6 +16,7 @@ import torch
 from ayaka.core.errors import BackendError
 from ayaka.core.types import ForwardMode
 from ayaka.ops.attention import AttentionMetadata
+from ayaka.ops.backends.cuda._prefill import fits_sdpa, prefill_sdpa
 from ayaka.ops.backends.cuda.kernels import (
     build_decode_metadata_gpu,
     paged_decode_splitkv,
@@ -38,6 +39,7 @@ __all__ = [
     "CudaRaggedGraphPlan",
     "attend",
     "choose_num_splits",
+    "decode_bucket_compatible",
     "graph_metadata",
     "mixed_graph_metadata",
     "plan",
@@ -308,11 +310,18 @@ def attend(
         and isinstance(meta.plan, CudaAttentionPlan)
         and meta.plan.host_rows is not None
         and meta.plan.host_lengths is not None
-        and max(meta.plan.host_rows, default=0) >= 512
+        and fits_sdpa(
+            meta.plan.host_rows,
+            meta.plan.host_lengths,
+            q_c.shape[1],
+            q_c.shape[2],
+            buffers.block_size,
+        )
     ):
-        _attend_prefill_sdpa(
+        prefill_sdpa(
             q_c,
-            buffers,
+            nhd_view(buffers.k, buffers),
+            nhd_view(buffers.v, buffers),
             bt,
             meta.plan.host_rows,
             meta.plan.host_lengths,
@@ -341,42 +350,9 @@ def attend(
     )
 
 
-def _attend_prefill_sdpa(
-    q: torch.Tensor,
-    buffers: KVBuffers,
-    block_table: torch.Tensor,
-    host_rows: tuple[int, ...],
-    host_lengths: tuple[int, ...],
-    out: torch.Tensor,
-    *,
-    scale: float,
-) -> None:
-    """Tensor-Core Flash/SDPA fast path for long raw-BF16/FP16 prefill requests."""
-    from torch.nn import functional
-
-    keys = nhd_view(buffers.k, buffers)
-    values = nhd_view(buffers.v, buffers)
-    block_size = buffers.block_size
-    first = 0
-    for req, (count, length) in enumerate(zip(host_rows, host_lengths, strict=True)):
-        if count and length:
-            n_blocks = (length + block_size - 1) // block_size
-            blocks = block_table[req, :n_blocks].long()
-            k_req = keys[blocks].flatten(0, 1)[:length].transpose(0, 1).unsqueeze(0)
-            v_req = values[blocks].flatten(0, 1)[:length].transpose(0, 1).unsqueeze(0)
-            q_req = q[first : first + count].transpose(0, 1).unsqueeze(0)
-            if count == length:
-                res = functional.scaled_dot_product_attention(
-                    q_req, k_req, v_req, is_causal=True, scale=scale, enable_gqa=True
-                )
-            else:
-                k_pos = torch.arange(length, device=q.device)[None, :]
-                q_pos = torch.arange(length - count, length, device=q.device)[:, None]
-                res = functional.scaled_dot_product_attention(
-                    q_req, k_req, v_req, attn_mask=(k_pos <= q_pos), scale=scale, enable_gqa=True
-                )
-            out[first : first + count] = res.squeeze(0).transpose(0, 1)
-        first += count
+def decode_bucket_compatible(batch: int, bucket: int) -> bool:
+    """Avoid changing the reduction order when padding a decode batch."""
+    return _default_decode_splits(batch) == _default_decode_splits(bucket)
 
 
 def graph_metadata(

@@ -96,6 +96,7 @@ class InputBuilder:
         target = torch.device(device)
         self._target = target
         self._attention = attention
+        self._plan_with_mirrors = getattr(attention, "plan_with_mirrors", None)
         self._table = table
         self._num_groups = table.num_groups
         self._block_size = block_size
@@ -274,6 +275,23 @@ class InputBuilder:
         for group in range(self._num_groups):
             block_rows = self._group_block_rows[group][:count]
             torch.index_select(self._mirrors[group].device, 0, batch_dev, out=block_rows)
+            if self._plan_with_mirrors is not None:
+                host_inputs = (
+                    self._rows_per_request.host[:count],
+                    self._kv_lengths.host[:count],
+                    self._mirrors[group].host[list(batch_rows)],
+                )
+                group_attentions.append(
+                    self._plan_with_mirrors(
+                        step.mode,
+                        rows_dev,
+                        lens_dev,
+                        block_rows,
+                        self._block_size,
+                        host_inputs=host_inputs,
+                    )
+                )
+                continue
             group_attentions.append(
                 self._attention.plan(
                     step.mode,

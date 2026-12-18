@@ -263,8 +263,11 @@ class GraphRunner:
         if step.mode is ForwardMode.DECODE:
             if not self._graphs or step.num_rows != step.num_requests:
                 return None
+            compatible = getattr(self._model.ops.attention, "decode_bucket_compatible", None)
             for bucket in self._buckets:
-                if bucket >= step.num_requests:
+                if bucket >= step.num_requests and (
+                    compatible is None or compatible(step.num_requests, bucket)
+                ):
                     return bucket
             return None
         if step.mode is ForwardMode.VERIFY:
