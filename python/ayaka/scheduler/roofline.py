@@ -76,7 +76,7 @@ class RooflineDecision:
     path: ExecutionPath
     stream_fraction: float  # PCIe share in [0.0, 1.0] (1.0 for STREAM, 0.0 for CPU)
     effective_rows: int
-    crossover_rows: float
+    crossover_rows: float  # Ideal compute/transfer crossover, excluding synchronization.
     est_cpu_s: float
     est_stream_s: float
     est_hybrid_s: float
@@ -84,7 +84,10 @@ class RooflineDecision:
 
 
 def crossover_batch_size(profile: HardwareProfile, bits: float) -> float:
-    """Closed-form crossover ``B*`` where GPU PCIe streaming beats CPU tile compute.
+    """Ideal crossover between GPU PCIe streaming and CPU tile compute.
+
+    This estimate excludes synchronization, segment size, hybrid execution and
+    hysteresis. Use the decision's path and timing estimates for a specific segment.
 
     For a faster link the crossover is one row. Otherwise:
     ``B* = F_cpu * bits / (16 * BW_pcie)``.

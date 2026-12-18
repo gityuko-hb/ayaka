@@ -85,3 +85,23 @@ def test_invalid_samples_leave_the_previous_profile_intact() -> None:
         OnlineRooflineSwitcher(_gen5_profile(), ema_alpha=2.0)
     with pytest.raises(ValueError, match="throughput"):
         HardwareProfile(0, 1, 1, 1)
+
+
+def test_sync_cost_can_make_streaming_optimal_before_ideal_crossover() -> None:
+    profile = HardwareProfile(
+        pcie_bytes_per_second=1e9,
+        host_bytes_per_second=2e9,
+        shared_bytes_per_second=2e9,
+        cpu_flops_per_second=1e12,
+        sync_seconds=6e-6,
+    )
+    switcher = OnlineRooflineSwitcher(profile, hysteresis_steps=1)
+    result = switcher.decide(
+        SpilledSegment(nbytes=4096, bits=4, num_sync_points=64), effective_rows=1
+    )
+    assert result.crossover_rows == pytest.approx(250)
+    assert result.path is ExecutionPath.STREAM
+    assert result.est_stream_s == pytest.approx(4.096e-6)
+    assert result.est_cpu_s == pytest.approx(386.048e-6)
+    empty = switcher.decide(SpilledSegment(nbytes=0, bits=4, num_sync_points=64), effective_rows=1)
+    assert empty.est_cpu_s == empty.est_stream_s == empty.est_hybrid_s == 0
