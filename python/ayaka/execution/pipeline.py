@@ -85,14 +85,18 @@ class Readback:
             self._staged_event.record()
             self._staged = True
 
+    def check_capacity(self) -> None:
+        """Reject a launch before it can change model or sampling state."""
+        if len(self._unread) == len(self._slots):
+            raise EngineError("two launched steps are unread; read one before launching another")
+
     def capture(self, builder: InputBuilder, count: int) -> int:
         """Queue the copy of a step's ``count`` sampled tokens; returns a unique ticket.
 
         Raises:
             EngineError: If two steps are already waiting to be read.
         """
-        if len(self._unread) == len(self._slots):
-            raise EngineError("two launched steps are unread; read one before launching another")
+        self.check_capacity()
         if not 0 <= count <= self._slots[0].numel():
             raise EngineError("sample count exceeds readback capacity")
         ticket = self._next
