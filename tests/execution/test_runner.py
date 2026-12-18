@@ -324,6 +324,10 @@ def test_full_queue_rejects_launch_before_input_staging(monkeypatch: pytest.Monk
     assert ahead is not None
     second = runner.launch(ahead)
 
+    rng = torch.random.get_rng_state().clone()
+    table = stack.kv.table.rows.copy()
+    cache = [(buf.k.clone(), buf.v.clone()) for buf in runner.kv_buffers.values()]
+
     def unexpected_staging(*args: object, **kwargs: object) -> None:
         pytest.fail("full queue reached input staging")
 
@@ -331,10 +335,19 @@ def test_full_queue_rejects_launch_before_input_staging(monkeypatch: pytest.Monk
         patch.setattr(type(runner.builder), "build", unexpected_staging)
         with pytest.raises(EngineError, match="unread"):
             runner.launch(ahead)
+    assert torch.equal(torch.random.get_rng_state(), rng)
+    assert (stack.kv.table.rows == table).all()
+    for buf, (keys, values) in zip(runner.kv_buffers.values(), cache, strict=True):
+        torch.testing.assert_close(buf.k, keys, equal_nan=True)
+        torch.testing.assert_close(buf.v, values, equal_nan=True)
     with pytest.raises(EngineError, match="oldest"):
         runner.collect(second)
     scheduler.update(runner.collect(launched))
     scheduler.update(runner.collect(second))
     with pytest.raises(EngineError, match="oldest"):
         runner.collect(launched)
+    next_step = scheduler.schedule()
+    assert next_step is not None
+    scheduler.update(runner.collect(runner.launch(next_step)))
+    stack.kv.check_integrity()
     assert _run(stack)["a"] == greedy_reference(stack.state, stack.config, prompt, 5)
