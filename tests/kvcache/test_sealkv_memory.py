@@ -41,3 +41,18 @@ def test_one_byte_short_cannot_fund_a_sealed_block() -> None:
     plan = plan_sealkv_memory(spec, budget_bytes=minimum, max_running=1, chunk_tokens=16)
     assert plan.sealed_blocks == 1
     assert plan.allocated_bytes == minimum
+
+
+@pytest.mark.parametrize("running", [1, 7, 65])
+@pytest.mark.parametrize("chunk", [15, 16, 17, 1025])
+def test_shared_chunk_rounding_and_exact_budget(running: int, chunk: int) -> None:
+    spec = SealKVSpec(2, 3, 192, DType.BF16, sink_blocks=1, window_blocks=3)
+    chunks = (chunk + 15) // 16
+    fixed = (6 * running + 2 * chunks + 1) * spec.raw_bytes_per_block() + 192 * 4
+    minimum = fixed + spec.sealed_bytes_per_block()
+    with pytest.raises(ValueError, match=str(minimum)):
+        plan_sealkv_memory(spec, budget_bytes=minimum - 1, max_running=running, chunk_tokens=chunk)
+    plan = plan_sealkv_memory(spec, budget_bytes=minimum, max_running=running, chunk_tokens=chunk)
+    assert plan.fixed_bytes == fixed
+    assert plan.allocated_bytes == minimum
+    assert plan.sealed_blocks == 1
