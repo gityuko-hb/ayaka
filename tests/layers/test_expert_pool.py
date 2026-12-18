@@ -168,3 +168,28 @@ def test_frequency_eviction_matches_resident_execution_after_reload(capacity: in
         torch.testing.assert_close(cached(rows), resident(rows), rtol=1e-5, atol=1e-5)
     cached_first.load_state_dict(second.state_dict())
     torch.testing.assert_close(cached_first(rows), second(rows), rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.unit
+def test_frequency_is_local_to_resident_layer_and_expert() -> None:
+    pool = ExpertPool(2, 1, 1, device="cpu", dtype=torch.float32, eviction="lfu")
+
+    def route(layer: int, expert: int) -> None:
+        weights = torch.arange(3, dtype=torch.float32).view(3, 1, 1) + 10 * layer
+        for _, slots in pool.batches(
+            layer, torch.ones((3, 2, 1)), weights, torch.tensor([[expert]], dtype=torch.int32)
+        ):
+            assert pool.down[slots.long()].item() == 10 * layer + expert
+
+    for _ in range(3):
+        route(0, 0)
+    route(1, 0)
+    route(1, 1)
+    for _ in range(4):
+        route(1, 1)
+    route(1, 2)
+    misses = pool.misses
+    route(1, 1)
+    assert pool.misses == misses
+    route(0, 0)
+    assert pool.misses == misses + 1
