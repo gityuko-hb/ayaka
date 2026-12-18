@@ -151,6 +151,8 @@ pub struct RequestSlot {
     pub prefix_cache: bool,
     pub cache_salt: Option<String>,
     pub ignore_eos: bool,
+    pub min_tokens: u32,
+    pub stop_token_ids: Vec<u32>,
     pub pending_token: Option<u32>,
     pub tokens: Vec<u32>,
     pub preempted_count: u32,
@@ -194,6 +196,8 @@ pub struct NewRequest {
     pub prefix_cache: bool,
     pub cache_salt: Option<String>,
     pub ignore_eos: bool,
+    pub min_tokens: u32,
+    pub stop_token_ids: Vec<u32>,
 }
 
 /// Generational slab owning all live requests, phase bitsets, and FIFO preempted queue.
@@ -263,6 +267,8 @@ impl SlabRoster {
             prefix_cache: req.prefix_cache,
             cache_salt: req.cache_salt,
             ignore_eos: req.ignore_eos,
+            min_tokens: req.min_tokens,
+            stop_token_ids: req.stop_token_ids,
             pending_token: None,
             tokens: req.tokens,
             preempted_count: 0,
@@ -475,6 +481,8 @@ mod tests {
                 prefix_cache: true,
                 cache_salt: None,
                 ignore_eos: false,
+                min_tokens: 0,
+                stop_token_ids: vec![],
             })
             .unwrap();
         let k1 = roster
@@ -488,6 +496,8 @@ mod tests {
                 prefix_cache: true,
                 cache_salt: None,
                 ignore_eos: false,
+                min_tokens: 0,
+                stop_token_ids: vec![],
             })
             .unwrap();
 
@@ -527,6 +537,8 @@ mod tests {
                 prefix_cache: false,
                 cache_salt: None,
                 ignore_eos: false,
+                min_tokens: 0,
+                stop_token_ids: vec![],
             })
             .unwrap();
         assert_eq!(k2.idx, 0);

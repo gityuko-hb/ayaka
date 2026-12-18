@@ -861,7 +861,9 @@ impl NativeSchedulerCore {
         deadline_us = None,
         prefix_cache = true,
         cache_salt = None,
-        ignore_eos = false
+        ignore_eos = false,
+        min_tokens = 0,
+        stop_token_ids = None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn add_request(
@@ -876,6 +878,8 @@ impl NativeSchedulerCore {
         prefix_cache: bool,
         cache_salt: Option<String>,
         ignore_eos: bool,
+        min_tokens: u32,
+        stop_token_ids: Option<Vec<u32>>,
     ) -> PyResult<()> {
         let tok_vec: Vec<u32> = tokens.as_array().iter().copied().collect();
         py.allow_threads(|| {
@@ -889,6 +893,8 @@ impl NativeSchedulerCore {
                 prefix_cache,
                 cache_salt,
                 ignore_eos,
+                min_tokens,
+                stop_token_ids: stop_token_ids.unwrap_or_default(),
             })
         })
         .map_err(to_py_err)?;
@@ -1022,6 +1028,10 @@ impl NativeSchedulerCore {
                 .collect(),
             table_updates: plan.table_updates,
         }))
+    }
+
+    fn fail_step(&mut self, step_id: u64) -> PyResult<()> {
+        self.inner.fail_step(step_id).map_err(to_py_err)
     }
 
     fn retreat(&mut self) -> PyResult<()> {

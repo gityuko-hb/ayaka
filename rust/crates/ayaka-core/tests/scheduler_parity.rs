@@ -112,6 +112,8 @@ fn run_rust_random_trace(
                 prefix_cache: true,
                 cache_salt: None,
                 ignore_eos: false,
+                min_tokens: 0,
+                stop_token_ids: vec![],
             })
             .unwrap();
         now_us += 1_000;
@@ -148,6 +150,8 @@ fn run_rust_random_trace(
                     prefix_cache: true,
                     cache_salt: None,
                     ignore_eos: false,
+                    min_tokens: 0,
+                    stop_token_ids: vec![],
                 })
                 .unwrap();
             now_us += 1_000;

@@ -16,9 +16,10 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 import numpy as np
 
-from ayaka.core.errors import EngineError, ErrorInfo, OverloadedError
+from ayaka.core.errors import EngineError, ErrorInfo, InvalidRequestError, OverloadedError
 from ayaka.core.types import FinishReason, ForwardMode, RequestId
-from ayaka.scheduler.request import RequestEvent
+from ayaka.scheduler.planning import check_context, check_kv_capacity, prompt_targets
+from ayaka.scheduler.request import Request, RequestEvent
 from ayaka.scheduler.stats import SchedulerStats
 from ayaka.scheduler.step import StepInput, StepOutput, placeholder_token
 
@@ -120,6 +121,8 @@ class _NativeSchedulerCoreProto(Protocol):
         prefix_cache: bool = True,
         cache_salt: str | None = None,
         ignore_eos: bool = False,
+        min_tokens: int = 0,
+        stop_token_ids: list[int] | None = None,
     ) -> None: ...
 
     def abort_with_reason(self, request_id: str, reason: str) -> bool: ...
@@ -140,6 +143,7 @@ class _NativeSchedulerCoreProto(Protocol):
         table_out: NDArray[np.int32] | None = None,
     ) -> _NativePlanProto | None: ...
 
+    def fail_step(self, step_id: int) -> None: ...
     def retreat(self) -> None: ...
 
     def drop_ahead(self, step_id: int) -> None: ...
@@ -155,23 +159,13 @@ class _NativeSchedulerCoreProto(Protocol):
 
 
 @dataclass(slots=True)
-class _ReqMeta:
-    request_id: RequestId
-    prompt: tuple[TokenId, ...]
-    params: SamplingParams
-    sequence_index: int
-    pending: TokenId | None = None
-    output_len: int = 0
-
-
-@dataclass(slots=True)
 class _FlightMeta:
     step_id: int
     mode: ForwardMode
     request_ids: tuple[RequestId, ...]
     rows: tuple[int, ...]
+    starts: tuple[int, ...]
     advanced: bool = False
-    prior_pending: tuple[TokenId | None, ...] = ()
 
 
 class NativeScheduler:
@@ -194,7 +188,6 @@ class NativeScheduler:
         self._kv = kv
         self._clock = clock
         self._max_model_len = max_model_len
-        self._eos: frozenset[TokenId] = frozenset(eos_token_ids)
         self._budget = (
             min(config.max_tokens_per_step, max_chunk_tokens)
             if max_chunk_tokens is not None
@@ -207,7 +200,7 @@ class NativeScheduler:
             else kv.table.max_requests
         )
 
-        num_blocks_per_group = [int(c) for c in kv.usable_counts]
+        num_blocks_per_group = [int(c) + 1 for c in kv.usable_counts]
         composer_name = "mixed_budget" if config.mixed_batches else "strict_split"
         preempt_name = (
             "lowest_progress" if config.preemption_policy == "lowest_progress" else "newest"
@@ -231,11 +224,14 @@ class NativeScheduler:
             eos_token_ids=[int(t) for t in eos_token_ids],
         )
         self._table_rows: NDArray[np.int32] = kv.table.rows
-        self._meta: dict[RequestId, _ReqMeta] = {}
+        self._meta: dict[RequestId, Request] = {}
         self._blocked: dict[RequestId, list[TokenizedRequest]] = {}
         self._flights: list[_FlightMeta] = []
         self._events: list[RequestEvent] = []
         self._last_stats: SchedulerStats | None = None
+        self._finished = self._aborted = self._failed = self._settled = 0
+        self._queue_delay = 0.0
+        self._deferred: set[RequestId] = set()
 
     # -- properties matching Scheduler -----------------------------------------------------
 
@@ -265,17 +261,21 @@ class NativeScheduler:
 
     @property
     def num_awaiting_release(self) -> int:
-        return 0
+        return len(self._deferred)
 
     @property
     def num_waiting(self) -> int:
-        return self._core.snapshot().num_waiting
+        return self._core.snapshot().num_waiting + sum(map(len, self._blocked.values()))
 
     @property
     def num_running(self) -> int:
         return self._core.snapshot().num_running
 
-    def get(self, request_id: RequestId) -> _ReqMeta | None:
+    @property
+    def num_preempted(self) -> int:
+        return self._core.snapshot().num_preempted
+
+    def get(self, request_id: RequestId) -> Request | None:
         return self._meta.get(request_id)
 
     # -- lifecycle -------------------------------------------------------------------------
@@ -290,20 +290,27 @@ class NativeScheduler:
         blocked_on: RequestId | None = None,
     ) -> None:
         rid = request.request_id
-        if rid in self._meta:
-            raise EngineError(f"request {rid!r} is already live")
-        if blocked_on is not None and blocked_on in self._meta:
-            self._blocked.setdefault(blocked_on, []).append(request)
-            self._meta[rid] = _ReqMeta(
-                request_id=rid,
-                prompt=request.prompt_token_ids,
-                params=request.sampling,
-                sequence_index=request.sequence_index,
-            )
+        if rid in self._meta or rid in self._deferred:
+            raise InvalidRequestError(f"request {rid!r} is already live")
+        if request.images or request.image_spans:
+            raise InvalidRequestError("image inputs require the Python scheduler")
+        check_context(request, self._max_model_len)
+        check_kv_capacity(request, self._kv)
+        if self.num_waiting >= self._config.max_waiting:
+            raise OverloadedError("waiting queue is full")
+        live = Request.from_tokenized(request, arrival=self._clock())
+        parent = self._meta.get(blocked_on) if blocked_on is not None else None
+        if parent is not None and parent.is_prefilling:
+            self._blocked.setdefault(parent.request_id, []).append(request)
+            self._meta[rid] = live
             return
-        self._admit_native(request)
+        self._admit_native(request, live)
 
-    def _admit_native(self, request: TokenizedRequest) -> None:
+    def _unblock(self, rid: RequestId) -> None:
+        for child in self._blocked.pop(rid, []):
+            self._admit_native(child, self._meta[child.request_id])
+
+    def _admit_native(self, request: TokenizedRequest, live: Request) -> None:
         rid = request.request_id
         params = request.sampling
         max_tok = params.max_tokens
@@ -312,7 +319,7 @@ class NativeScheduler:
                 max_tok = max(1, self._max_model_len - len(request.prompt_token_ids))
             else:
                 max_tok = self._kv.max_tokens_per_request
-        now_us = self._now_us()
+        now_us = int(live.arrival * 1_000_000)
         toks_arr = np.asarray(request.prompt_token_ids, dtype=np.uint32)
         try:
             self._core.add_request(
@@ -322,20 +329,17 @@ class NativeScheduler:
                 int(request.priority),
                 now_us,
                 None,
-                bool(request.prefix_cache),
+                bool(request.prefix_cache and params.prompt_logprobs is None),
                 request.cache_salt,
                 bool(params.ignore_eos),
+                params.min_tokens,
+                list(params.stop_token_ids),
             )
         except (ValueError, RuntimeError) as exc:
             if "waiting queue is full" in str(exc) or "max_waiting" in str(exc):
                 raise OverloadedError(str(exc)) from exc
             raise EngineError(str(exc)) from exc
-        self._meta[rid] = _ReqMeta(
-            request_id=rid,
-            prompt=request.prompt_token_ids,
-            params=params,
-            sequence_index=request.sequence_index,
-        )
+        self._meta[rid] = live
 
     def abort(self, request_id: RequestId, reason: FinishReason = FinishReason.CANCELLED) -> bool:
         for parent, children in list(self._blocked.items()):
@@ -346,6 +350,8 @@ class NativeScheduler:
                 else:
                     del self._blocked[parent]
                 self._meta.pop(request_id, None)
+                self._aborted += 1
+                self._unblock(request_id)
                 self._events.append(RequestEvent(request_id=request_id, finish_reason=reason))
                 return True
         aborted = self._core.abort_with_reason(request_id, reason.value)
@@ -386,9 +392,13 @@ class NativeScheduler:
             need_logits.append(bool(entry.need_logits))
             params_list.append(meta.params)
             seq_indices.append(meta.sequence_index)
-            output_lens.append(meta.output_len)
+            output_lens.append(len(meta.output) + int(ahead))
             if entry.is_prefill:
-                tokens_list.append(meta.prompt[sp : sp + int(entry.rows)])
+                if meta.row < 0:
+                    self._queue_delay = max(self._queue_delay, self._clock() - meta.arrival)
+                meta.row = int(entry.row)
+                meta.computed = sp
+                tokens_list.append(meta.tokens_between(sp, sp + int(entry.rows)))
             elif ahead:
                 tokens_list.append((placeholder_token(index_in_first[rid]),))
             else:
@@ -404,6 +414,7 @@ class NativeScheduler:
                 mode=mode,
                 request_ids=t_req_ids,
                 rows=t_rows,
+                starts=tuple(start_pos),
             )
         )
         return StepInput(
@@ -421,6 +432,12 @@ class NativeScheduler:
             ),
             sequence_indices=tuple(seq_indices),
             output_lengths=tuple(output_lens),
+            prompt_targets=tuple(
+                prompt_targets(self._meta[rid], rows) if entry.is_prefill else ()
+                for rid, rows, entry in zip(req_ids, t_rows, entries, strict=True)
+            )
+            if any(params.prompt_logprobs is not None for params in params_list)
+            else (),
             prefill_count=int(plan.prefill_count) if mode is ForwardMode.MIXED else -1,
         )
 
@@ -444,28 +461,16 @@ class NativeScheduler:
         plan = self._core.run_ahead_step(self._now_us(), None, self._table_rows)
         if plan is None:
             return None
-        prior: list[TokenId | None] = []
-        for idx, rid in enumerate(first.request_ids):
-            meta = self._meta[rid]
-            prior.append(meta.pending)
-            meta.pending = placeholder_token(idx)
-            meta.output_len += 1
         first.advanced = True
-        first.prior_pending = tuple(prior)
         return self._plan_to_step(plan, ahead=True)
 
     def retreat(self) -> None:
         if not self._flights or not self._flights[0].advanced:
             return
+        if len(self._flights) != 1:
+            raise EngineError("drop the newer step before retreating")
         self._core.retreat()
-        first = self._flights[0]
-        for idx, rid in enumerate(first.request_ids):
-            meta = self._meta.get(rid)
-            if meta is not None:
-                meta.pending = first.prior_pending[idx]
-                meta.output_len = max(0, meta.output_len - 1)
-        first.advanced = False
-        first.prior_pending = ()
+        self._flights[0].advanced = False
 
     def drop_ahead(self, step_id: int) -> None:
         if len(self._flights) != 2 or self._flights[-1].step_id != step_id:
@@ -482,65 +487,42 @@ class NativeScheduler:
         if output.step_id != flight.step_id or output.request_ids != flight.request_ids:
             raise EngineError(f"update() got step {output.step_id}, expected {flight.step_id}")
         if output.error is not None:
-            self._flights.pop(0)
-            for rid in flight.request_ids:
-                self._core.abort_with_reason(rid, FinishReason.ERROR.value)
-                self._meta.pop(rid, None)
-                self._events.append(
-                    RequestEvent(
-                        request_id=rid,
-                        finish_reason=FinishReason.ERROR,
-                        error=output.error,
-                    )
-                )
-            self._core.take_events()
-            self._record_stats(flight, emitted=0)
+            self._fail(flight, output.error)
             return
 
-        self._flights.pop(0)
-        emitted_per_req: list[list[int]] = []
-        for idx, rid in enumerate(flight.request_ids):
-            toks = list(output.tokens[idx])
-            emitted_per_req.append([int(t) for t in toks])
+        native_events = self._core.update_step(
+            flight.step_id, [list(tokens) for tokens in output.tokens], self._now_us()
+        )
+        self._retire(flight)
+        for index, rid in enumerate(flight.request_ids):
             meta = self._meta.get(rid)
-            if meta is not None and toks:
-                meta.pending = toks[-1]
-                if not flight.advanced:
-                    meta.output_len += len(toks)
-                if not meta.params.ignore_eos and meta.params.stop_token_ids:
-                    for t in toks:
-                        if t in meta.params.stop_token_ids:
-                            self._core.abort_with_reason(rid, FinishReason.STOP.value)
-                            break
-
-        native_events = self._core.update_step(flight.step_id, emitted_per_req, self._now_us())
-        emitted_count = 0
-        for ev in native_events:
-            emitted_count += len(ev.token_ids)
+            if meta is not None:
+                start = flight.starts[index]
+                if output.prompt_logprobs:
+                    meta.record_prompt_logprobs(start, output.prompt_logprobs[index])
+                meta.computed = start + flight.rows[index]
         self._drain_native_events(native_events, output=output)
+        self._record_stats(flight, emitted=sum(len(ev.token_ids) for ev in native_events))
 
-        # Unblock sibling requests waiting on a parent's prefill completion.
-        if self._blocked:
-            for rid in flight.request_ids:
-                waiting_children = self._blocked.pop(rid, None)
-                if waiting_children:
-                    for child in waiting_children:
-                        self._admit_native(child)
+    def _retire(self, flight: _FlightMeta) -> None:
+        self._flights.pop(0)
+        for rid in flight.request_ids:
+            if rid in self._deferred:
+                self._deferred.remove(rid)
+                self._settled += 1
 
-        self._record_stats(flight, emitted=emitted_count)
+    def _fail(self, flight: _FlightMeta, error: ErrorInfo) -> None:
+        if len(self._flights) != 1:
+            raise EngineError("drop the newer step before failing the current step")
+        self._core.fail_step(flight.step_id)
+        self._retire(flight)
+        self._drain_native_events(self._core.take_events(), error=error)
+        self._record_stats(flight, emitted=0)
 
     def recover_from_oom(self, error: ErrorInfo) -> bool:
         if not self._flights:
             raise EngineError("recover_from_oom() called without a step in flight")
-        flight = self._flights.pop(0)
-        for rid in flight.request_ids:
-            self._core.abort_with_reason(rid, FinishReason.ERROR.value)
-            self._meta.pop(rid, None)
-            self._events.append(
-                RequestEvent(request_id=rid, finish_reason=FinishReason.ERROR, error=error)
-            )
-        self._core.take_events()
-        self._record_stats(flight, emitted=0)
+        self._fail(self._flights[0], error)
         return False
 
     def _drain_native_events(
@@ -548,6 +530,7 @@ class NativeScheduler:
         native_events: list[_NativeEventProto],
         *,
         output: StepOutput | None = None,
+        error: ErrorInfo | None = None,
     ) -> None:
         lp_by_req = (
             {rid: output.logprobs[i] for i, rid in enumerate(output.request_ids)}
@@ -559,7 +542,13 @@ class NativeScheduler:
             reason = (
                 _FINISH_MAP.get(ev.finish_reason.lower()) if ev.finish_reason is not None else None
             )
+            meta = self._meta[rid]
             toks = tuple(int(t) for t in ev.token_ids)
+            if toks:
+                meta.output.extend(toks)
+                meta.pending = toks[-1]
+            if toks or reason is not None:
+                self._unblock(rid)
             stop_reason: TokenId | None = None
             if reason is FinishReason.STOP and toks:
                 stop_reason = toks[-1]
@@ -572,10 +561,22 @@ class NativeScheduler:
                     stop_reason=stop_reason,
                     logprobs=lp,
                     cached_tokens=int(ev.cached_tokens),
+                    prompt_logprobs=meta.take_prompt_logprobs(),
+                    error=error if reason is FinishReason.ERROR else None,
                 )
             )
             if reason is not None:
-                self._meta.pop(rid, None)
+                self._meta.pop(rid)
+                if reason in (FinishReason.ERROR, FinishReason.TIMEOUT):
+                    self._failed += 1
+                elif reason is FinishReason.CANCELLED:
+                    self._aborted += 1
+                else:
+                    self._finished += 1
+                if any(rid in pending.request_ids for pending in self._flights):
+                    self._deferred.add(rid)
+                elif meta.row >= 0:
+                    self._settled += 1
 
     def _record_stats(self, flight: _FlightMeta, *, emitted: int) -> None:
         snap = self._core.snapshot()
@@ -583,18 +584,21 @@ class NativeScheduler:
             step_id=flight.step_id,
             mode=flight.mode,
             num_running=int(snap.num_running),
-            num_waiting=int(snap.num_waiting),
+            num_waiting=int(snap.num_waiting) + sum(map(len, self._blocked.values())),
             num_preempted=int(snap.num_preempted),
             num_scheduled_tokens=sum(flight.rows),
             num_new_tokens=emitted,
-            num_finished=0,
-            num_aborted=0,
-            num_failed=0,
-            num_settled=0,
+            num_finished=self._finished,
+            num_aborted=self._aborted,
+            num_failed=self._failed,
+            num_settled=self._settled,
             prefill_streak=int(snap.prefill_streak),
-            max_queue_delay=0.0,
+            max_queue_delay=self._queue_delay,
             kv_free_blocks=tuple(int(b) for b in snap.free_blocks),
         )
+
+        self._finished = self._aborted = self._failed = self._settled = 0
+        self._queue_delay = 0.0
 
     def take_events(self) -> list[RequestEvent]:
         out = self._events

@@ -767,6 +767,7 @@ def build_engine(
     backend_info = resolve_scheduler_backend(config.scheduler.backend)
     native_supported = (
         proposer is None
+        and not model_config.has_vision
         and state_group is None
         and not sealkv_active
         and kv.host_store is None
@@ -796,7 +797,7 @@ def build_engine(
         ):
             logger.info(
                 "scheduler backend 'rust' requested, falling back to python "
-                "(requires standard KV without speculative/recurrent/sealkv/host_kv/"
+                "(requires text-only standard KV without speculative/recurrent/sealkv/host_kv/"
                 "multi-in-flight)"
             )
         scheduler = Scheduler(

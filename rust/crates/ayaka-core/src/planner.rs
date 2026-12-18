@@ -572,6 +572,9 @@ impl SchedulerCore {
 
     /// Undo what `run_ahead_step` did to the oldest in-flight step (after `drop_ahead`).
     pub fn retreat(&mut self) -> Result<(), CoreError> {
+        if self.flights.len() > 1 {
+            return Err(CoreError::Engine("drop the newer step before retreating".into()));
+        }
         let Some(front) = self.flights.front_mut() else {
             return Ok(());
         };
@@ -599,6 +602,23 @@ impl SchedulerCore {
             )));
         }
         self.flights.pop_back();
+        Ok(())
+    }
+
+    /// Retire a failed step without committing or publishing any of its rows.
+    pub fn fail_step(&mut self, step_id: u64) -> Result<(), CoreError> {
+        if self.flights.len() != 1 || self.flights[0].step_id != step_id {
+            return Err(CoreError::Engine(format!("cannot fail step {step_id}")));
+        }
+        self.retreat()?;
+        let flight = self.flights.pop_front().expect("validated flight");
+        for key in flight.keys {
+            if self.deferred_free.remove(&key) {
+                self.free_kv(key);
+            } else {
+                self.finish_request(key, FinishReason::Error, Vec::new());
+            }
+        }
         Ok(())
     }
 
@@ -1318,7 +1338,9 @@ impl SchedulerCore {
             slot.output_len += 1;
             slot.pending_token = Some(tok);
             emitted.push(tok);
-            if !slot.ignore_eos && eos.contains(&tok) {
+            if slot.output_len > slot.min_tokens
+                && (slot.stop_token_ids.contains(&tok) || (!slot.ignore_eos && eos.contains(&tok)))
+            {
                 reason = Some(FinishReason::Stop);
                 break;
             }

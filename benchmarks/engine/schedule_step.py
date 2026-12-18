@@ -8,15 +8,18 @@ Admission, plan inspection, updates and event draining are outside the timer.
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import sys
 from dataclasses import replace
 from pathlib import Path
 from time import perf_counter_ns
+from typing import Any
 
 import numpy as np
 
 from ayaka.configs.scheduler import SchedulerConfig
+from ayaka.scheduler.native import NativeScheduler
 from ayaka.scheduler.scheduler import Scheduler
 from ayaka.scheduler.step import StepOutput
 
@@ -24,7 +27,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests" / "_support
 from fake_runner import make_kv, make_request
 
 
-def measure(n: int, case: str, native: bool, repeats: int) -> dict[str, object]:
+def measure(
+    n: int, case: str, native: bool, repeats: int, *, adapter: bool = False
+) -> dict[str, object]:
     prefix = case in ("cold", "warm")
     mixed = case == "mixed"
     pressure = case == "pressure"
@@ -38,10 +43,11 @@ def measure(n: int, case: str, native: bool, repeats: int) -> dict[str, object]:
     high = 0.999 if pressure else 0.80
 
     def run_trial(trial: int) -> None:
+        engine: Any
         if native:
-            from ayaka_native import NativeSchedulerCore
+            core_cls = importlib.import_module("ayaka_native").NativeSchedulerCore
 
-            engine = NativeSchedulerCore(
+            engine = core_cls(
                 [blocks],
                 4,
                 n,
@@ -56,7 +62,7 @@ def measure(n: int, case: str, native: bool, repeats: int) -> dict[str, object]:
                 prefix_dtype="fp32",
             )
         else:
-            engine = Scheduler(
+            engine = (NativeScheduler if adapter else Scheduler)(
                 SchedulerConfig(
                     max_running=n,
                     max_tokens_per_step=budget,
@@ -125,7 +131,7 @@ def measure(n: int, case: str, native: bool, repeats: int) -> dict[str, object]:
     for trial in range(repeats + 3):
         run_trial(trial)
     return {
-        "backend": "rust" if native else "python",
+        "backend": "rust-core" if native else "rust-adapter" if adapter else "python",
         "case": case,
         "n": n,
         "shapes": sorted(shapes),
@@ -145,5 +151,10 @@ if __name__ == "__main__":
         for scenario in ("decode", "verify", "cold", "warm", "mixed", "pressure"):
             if size == 1 and scenario in ("mixed", "pressure"):
                 continue
+            if args.native and scenario != "verify":
+                print(
+                    json.dumps(measure(size, scenario, False, args.repeats, adapter=True)),
+                    flush=True,
+                )
             for rust in range(1 + args.native):
                 print(json.dumps(measure(size, scenario, bool(rust), args.repeats)), flush=True)

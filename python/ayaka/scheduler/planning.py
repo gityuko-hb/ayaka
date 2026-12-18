@@ -28,6 +28,7 @@ __all__ = [
     "grant_chunk",
     "grant_rows",
     "next_chunk",
+    "prompt_targets",
     "waits_for_inflight_prefix",
 ]
 
@@ -133,7 +134,7 @@ def build_step_input(
     if mode is ForwardMode.PREFILL and any(
         r.params.prompt_logprobs is not None for r, _, _, _ in entries
     ):
-        targets = tuple(_prompt_targets(r, rows) for r, rows, _, _ in entries)
+        targets = tuple(prompt_targets(r, rows) for r, rows, _, _ in entries)
     return StepInput(
         step_id=step_id,
         mode=mode,
@@ -159,7 +160,7 @@ def build_step_input(
     )
 
 
-def _prompt_targets(request: Request, rows: int) -> tuple[TokenId, ...]:
+def prompt_targets(request: Request, rows: int) -> tuple[TokenId, ...]:
     """The prompt tokens that follow the rows of a prefill chunk, for ``prompt_logprobs``.
 
     Row ``j`` of the chunk sits at position ``computed + j`` and predicts the token after it; only
