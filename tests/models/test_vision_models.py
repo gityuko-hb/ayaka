@@ -13,6 +13,7 @@ from ayaka.configs.device import DeviceConfig  # noqa: E402
 from ayaka.configs.model import ModelConfig  # noqa: E402
 from ayaka.configs.model_source import ModelSourceConfig, RequestFormat  # noqa: E402
 from ayaka.configs.scheduler import SchedulerConfig  # noqa: E402
+from ayaka.core.errors import InvalidRequestError  # noqa: E402
 from ayaka.core.multimodal import ImageInput, ImageSpan  # noqa: E402
 from ayaka.core.params import SamplingParams  # noqa: E402
 from ayaka.core.request import TokenizedRequest  # noqa: E402
@@ -308,7 +309,8 @@ def test_qwen3_5_lazy_load_text_stays_unloaded_then_image_runs_and_caches(
         if step is None:
             break
         scheduler.update(runner.execute(step))
-    assert lazy_model.vision_loaded()
+    assert not lazy_model.vision_loaded()
+    assert lazy_model.has_vision_tower()
     assert len(runner._vision_cache) == 1  # pyright: ignore[reportPrivateUsage]
 
     # Different image payload gets distinct cache salt (no cross-image hit) and adds entry
@@ -328,6 +330,16 @@ def test_qwen3_5_lazy_load_text_stays_unloaded_then_image_runs_and_caches(
             break
         scheduler.update(runner.execute(step))
     assert len(runner._vision_cache) == 2  # pyright: ignore[reportPrivateUsage]
+    assert not lazy_model.vision_loaded()
+    with pytest.raises(InvalidRequestError):
+        lazy_model.encode_images([ImageInput(data=shot.data[:12])])
+    assert not lazy_model.vision_loaded()
+    for image in (shot, shot2, shot):
+        [lazy_features] = lazy_model.encode_images([image])
+        [eager_features] = eager_model.encode_images([image])
+        torch.testing.assert_close(lazy_features, eager_features)
+        assert not lazy_model.vision_loaded()
+        assert eager_model.vision_loaded()
 
 
 @pytest.mark.unit
@@ -485,3 +497,27 @@ def test_gemma4_vision_tower_parity_with_transformers() -> None:
         hf_proj = hf_embed(hf_soft)
         our_proj = ours(pixels, pos_ids)
     torch.testing.assert_close(our_proj, hf_proj, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.unit
+def test_partial_lazy_load_releases_shards_and_can_retry(tmp_path: Path) -> None:
+    from unittest.mock import Mock
+
+    from ayaka.models._vision_common import VisionLifecycle
+
+    tower = Mock()
+    tower.is_loaded = False
+    tower.load_from_safetensors.side_effect = [OSError("second shard"), None]
+    expected = torch.ones(3)
+    tower.encode_images.return_value = (expected,)
+    lifecycle = VisionLifecycle(
+        tower, Mock(), dtype=torch.float32, device_fn=lambda: torch.device("cpu")
+    )
+    lifecycle.attach(tmp_path, lazy=True)
+    with pytest.raises(OSError, match="second shard"):
+        lifecycle.encode([])
+    tower.to_empty.assert_called_once_with(device="meta")
+    tower.encode_images.assert_not_called()
+    assert lifecycle.encode([])[0] is expected
+    assert tower.load_from_safetensors.call_count == 2
+    assert tower.to_empty.call_count == 2
