@@ -32,7 +32,7 @@ Rather than optimizing for only one card, Ayaka positions explicitly across thre
 | --- | --- | --- | --- |
 | **Tier 1: Entry / Floor (4–8 GB VRAM)** | RTX 3050/4050/4060 Laptop (WSL2 & Linux) | Proves memory discipline, `ayaka plan`, W4A16 execution, and host offload; keeps small models genuinely runnable | 1B–3B in fp16/bf16; 7B–8B in W4A16 (M7); small MoE with RAM offload (M9) |
 | **Tier 2: Primary Sweet Spot (12–24 GB VRAM)** | NVIDIA L4 24 GB, RTX 3090/4090/5070 Ti/5080 | **Flagship daily-driver coding-agent tier** for `0.2.0`+ PyPI adoption and head-to-head benchmarks | 7B–9B in bf16/FP8 (with DFlash/MTP); 14B (Phi-4) in fast FP8; 27B–30B MoE (Qwen3-30B-A3B) in FP8/W4 with RAM offload |
-| **Tier 3: Frontier Local (32–64 GB+ VRAM)** | RTX 5090, dual-24 GB, 48–64 GB workstation / multi-GPU | High-context Frontier MoE, multi-GPU TP/PP, P/D disaggregation | DeepSeek/Qwen/GLM/MiniMax Frontier MoE (M11), Kimi K3 (M12) |
+| **Tier 3: Frontier Local (32–64 GB+ VRAM)** | RTX 5090, dual-24 GB, 48–64 GB workstation / multi-GPU | High-context Frontier MoE, multi-GPU PP/EP/TP | Qwen/DeepSeek/GLM/MiniMax Frontier MoE (M11), Amazon Ergo (M12) |
 
 > **Honest floor rule**: If a coding tool's full prompt or a model's full context does not fit a
 > Tier 1 (4 GB) card, `ayaka plan --for <tool>` and `docs/CAPABILITIES.md` state that plainly with

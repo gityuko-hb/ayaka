@@ -3,7 +3,9 @@
 - **Goal:** Turn Ayaka into a complete local coding-agent backend — split cleanly into **Tier 1:
   Core Agent Runtime** (required for `v0.2.0-a7` and `0.2.0` GA) and **Tier 2: Extended Platform**
   (strictly gated by RFC + value/overhead measurements).
-- **Status:** Planned (not filed yet)
+- **Status:** Planned (not filed yet). Checked against `main` on `2026-12-12`: `previous_response_id` is refused,
+  `thinking.budget_tokens` is validated but not enforced, there is no MCP server, and `reasoning_effort`
+  already reaches the prompt template. Step 4 is ready.
 - **Target Checkpoint:** `v0.2.0-a7`
 
 ## Exit Conditions (Tier 1 Core)
@@ -68,10 +70,10 @@
   closed reasoning + tool-call outputs.
 
 #### `M10-N04` — Built-In Local MCP Server (`--mcp`)
-- **Status:** `BLOCKED`
-- **Depends On:** `M6-N01`
+- **Status:** `READY`
+- **Depends On:** `M6-N01` (merged)
 - **Hardware:** `CPU`
-- **Touches:** `python/ayaka/entrypoints/mcp/`, `python/ayaka/entrypoints/cli.py`, `docs/SAFETY.md`, `tests/entrypoints/`
+- **Touches:** `python/ayaka/entrypoints/mcp/`, `python/ayaka/entrypoints/cli/command.py`, `docs/SAFETY.md`, `tests/entrypoints/`
 - **Deliverable:**
   - Opt-in MCP server exposing `plan`, `bench`, `doctor`, `connect`, `status`, and `stop` tools over
     stdio / loopback HTTP with explicit auth & read/write separation (no unauthenticated remote

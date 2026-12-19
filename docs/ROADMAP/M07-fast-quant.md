@@ -4,9 +4,9 @@
   4-bit weight execution (`W4A16`, prioritizing safetensors INT4/AWQ/GPTQ via Marlin/Triton) so 14B
   models run fast on 12–24 GB cards and 7B–8B models fit fast on 4–8 GB laptops — using existing
   GPU kernel libraries without requiring custom `csrc/` compilation yet.
-- **Status:** Planned (not filed yet). It starts after the memory exit audit (memory step 10).
+- **Status:** Merged (#155); every L4 gate passes. Open: RTX 3050 and A100 runs. The step statuses below are the original plan; current ones are in [EXECUTION_GRAPH.md](EXECUTION_GRAPH.md).
 - **Target Checkpoint:** `v0.2.0-a3` (also triggers early parallel spike native kernel engine step 0 upon completion)
-- **Hardware this round:** NVIDIA A100-SXM4-80GB (sm_80) is the development GPU. sm_80 has no FP8 tensor cores, so on A100 an FP8 checkpoint runs as weight-only FP8 (W8A16) kernels. Native FP8 GEMM remains an sm_89+ path (NVIDIA L4 and newer). The L4 gates in this file stay unverified until they run on an NVIDIA L4, and the RTX 3050 gates until they run on that card. No L4 or RTX 3050 result is claimed here.
+- **Hardware this round:** NVIDIA A100-SXM4-80GB (sm_80) is the development GPU. sm_80 has no FP8 tensor cores, so on A100 an FP8 checkpoint runs as weight-only FP8 (W8A16) kernels. Native FP8 GEMM remains an sm_89+ path (NVIDIA L4 and newer). The L4 gates in this file stay unverified until they run on an NVIDIA L4, and the RTX 3050 gates until they run on that card. The L4 results since then are in `docs/EXPERIMENTS.md`.
 - **Reference models this round:** `Qwen/Qwen3-8B` (bf16), with `Qwen/Qwen3-8B-FP8` and `Qwen/Qwen3-8B-AWQ` for quantized kernels and `z-lab/Qwen3-8B-DFlash-b16` for speculative decoding; `Qwen/Qwen3-0.6B` for fast tests.
 
 ## Exit Conditions

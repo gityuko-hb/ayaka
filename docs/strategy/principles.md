@@ -61,16 +61,16 @@ Derived from `docs/SAFETY.md` and non-negotiable across all future milestones (i
     published to PyPI. Proves end-to-end serving, coding-tool integration, dense/MoE models, and
     FP8 correctness (M0–M3).
   - **`0.2.0-a1` .. `0.2.0-a7` (Internal Milestone Checkpoints)**: Internal pre-release tags after
-    each milestone passes its exit conditions (`a1` M4 Speculative, `a2` M5 Serving Core v2, `a3`
-    M6 Memory, `a4` M7 Fast Quant, `a5` M8 Hybrid/Vision, `a6` M9 MoE Small Machines, `a7` M10
-    Agent Platform) to anchor regression tracking and `benchmarks/history/`.
+    each milestone passes its exit conditions (`a1` M5 Serving Core v2, `a2` M6 Memory, `a3` M7 Fast
+    Quant, `a4` M4 Speculative, `a5` M8 Hybrid/Vision, `a6` M9 MoE Small Machines, `a7` M10 Agent
+    Platform) to anchor regression tracking.
   - **`0.2.0` (First Public PyPI Launch — M4 through M11 Complete)**: Published to PyPI
     (`ayaka-llm`) and announced publicly once **M11 (Frontier MoE)** passes. Delivers the complete
     single-machine coding-agent stack: exact-output speculation, request-scoped render/parsers &
     gRPC, OOM-resilient host KV memory, fast FP8/W4A16, hybrid/state/vision, RAM-offloaded MoE,
     core agent platform/MCP, and Frontier MoE on 8–64 GB.
-  - **`0.3.0` (M12 + M13)**: Multi-GPU scale-out (TP/PP/EP, P/D split, `Kimi K3`) + native C++/CUDA
-    kernel engine (`kops`/`csrc/`) & native Windows wheels without WSL2.
+  - **`0.3.0` (M12 + M13)**: Multi-GPU scale-out (PP/EP/TP, Amazon Ergo) + native CUDA kernels
+    (`kops`, from the `kernel-ops` repository) & native Windows without WSL2.
   - **`0.4.0` (M14)**: Multi-agent & distributed prefix/KV/state fabric, swarm QoS lanes, and
     opt-in persistent session/KV snapshots.
   - **`1.0.0` GA (M15)**: Omni-modal computer-use streaming (screen/video/audio), frozen public

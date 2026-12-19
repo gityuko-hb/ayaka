@@ -3,25 +3,26 @@
 This document records Ayaka's major technical bets, why each was chosen, what risks it carries, and
 what evidence triggers a course correction.
 
-## Bet 1: Python-First Engine + Modular `ops` Backend Contract (Defer `csrc/` Until Necessary)
+## Bet 1: Python-First Engine + Modular `ops` Backend Contract (Native Kernels Stay Outside)
 
 - **Choice**: Keep the engine core, scheduler, KV manager, models, and HTTP server in strictly typed
   Python 3.13, delegating heavy GPU ops through `ayaka.ops` backend contracts (`torch`,
-  `flashinfer`, and upcoming `triton` / quantized GEMM backends).
+  `flashinfer`, `triton`, and the planned `kops`).
 - **Critical update from M3 (#121)**: PyTorch slice-dequantization makes FP8 decode `0.11–0.12×`
   of bf16 on an NVIDIA L4 (`1.78 tok/s` vs `15.6 tok/s`). Waiting until the late "Windows native"
   milestone to fix this would block 14B+ and 4–8 GB usability for months.
-- **Course correction (M7)**: Unlock fast **FP8 GEMM** and **W4A16** using **existing GPU kernel
+- **Course correction (M7, done in #155)**: Unlock fast **FP8 GEMM** and **W4A16** using **existing GPU kernel
   libraries** (`torch._scaled_mm`, `FlashInfer` FP8/GEMM ops, `Triton` block-FP8 kernels, and/or
-  `Marlin` W4A16 kernels) behind the `ayaka.ops` quantization contract — keeping hatchling as the
-  build backend until `csrc/` is genuinely needed.
-- **When `csrc/` (`scikit-build-core` + `CMakeLists.txt`) triggers**:
-  1. Run a small **binding ADR + 2-kernel CUDA graph spike (`M13-N00`)** right after **M7
-     (`0.2.0-a4`)**, in parallel with M8/M9, to de-risk C++/CUDA integration early (especially if
-     M9 MoE offload needs custom DMA kernels).
-  2. Activate full native `csrc/` development (**M13**, targeting `0.3.0`) when a measured
-     bottleneck cannot be solved by FlashInfer/Triton (e.g., fused MoE RAM offload DMA/kernels,
-     Blackwell FP4/FP8 fused ops, fused sampling/KV codecs) or for native **Windows without WSL2**.
+  `Marlin` W4A16 kernels) behind the `ayaka.ops` quantization contract. Result on L4: 2.32x bf16 in
+  4-bit, 0.75x of llama.cpp.
+- **Where native code goes (decided `2026-12-12`)**: CUDA kernels live in the separate `kernel-ops`
+  project and are rewritten gradually, one kernel at a time; Ayaka keeps hatchling and its current
+  backends until each replacement is proven. This replaces the earlier plan of `csrc/` +
+  `scikit-build-core` inside Ayaka. Loading them through a C ABI and `ctypes` is proposed (`M13-N00`).
+- **When a native kernel is used**:
+  1. **Now** for 4-bit MoE (`M13-N00`, `M13-N01`), because M9 and M11 need it and no other backend has it.
+  2. **Later** (M13, `0.3.0`) where a measured bottleneck remains, or for native **Windows without
+     WSL2**. A kernel becomes a default only after it beats the current one on L4 or A100.
 - **Non-negotiable invariant**: `import ayaka` must always succeed on machines without CUDA (CPU
   fallback or clean capability error).
 
@@ -104,10 +105,15 @@ what evidence triggers a course correction.
   decoupling immediately without adding a Rust/PyO3 toolchain, while leaving a clean drop-in seam if
   high-concurrency profiling ever justifies a Rust processor later.
 
-## Bet 8: Quantized MoE + Host-RAM/SSD Expert Offload (M9 & M11)
+## Bet 8: One Expert Table from 8 GB Laptops to 8 GPUs (M9, M11 & M12)
 
-- **Choice**: Run M7 (FP8 & W4A16) *before* M9 (MoE on small machines) so large sparse models
-  (e.g., `Qwen3-30B-A3B`: 61 GB in bf16 -> ~30 GB in FP8 / ~16 GB in W4) fit cleanly inside
-  standard 32–64 GB host RAM, backed by a measured miss-cost model and profile-guided expert cache.
+- **Choice**: Keep every expert in host RAM and cache the hot ones in one LRU pool in VRAM. One table
+  maps each expert to VRAM, RAM, SSD or another GPU, so the same engine runs `Qwen3-30B-A3B` on a
+  laptop (M9), `Qwen4-35B-A3B` on 8–24 GB (M11), and Amazon Ergo on several GPUs (M12).
+- **Rule**: an expert that is not in VRAM goes over PCIe and is computed on the GPU, so tokens stay
+  identical to a model that fits. Computing it on the CPU, as Strata and FreeToken do, is faster when
+  RAM is, but changes the arithmetic: opt-in only, behind a KL gate.
+- **Trade-off**: a miss is known only after the router has run, so decoding uses one CUDA graph per
+  MoE segment and one device read between them.
 - **Why**: Sparse MoE architectures offer Frontier coding intelligence at 2B–4B active parameters
   per token — the single highest-leverage way to bring frontier coding quality to 8–24 GB GPUs.

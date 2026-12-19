@@ -7,7 +7,8 @@
   (`llguidance` + **`xgrammar`**, 6 constraint kinds including `STRUCTURAL_TAG`, plus `rollback` /
   `validate_tokens` as the grammar contract that speculative decoding uses later), and **dual gRPC services** (Engine/Inference
   seam + Engine-free Render/Parse) — all in pure Python 3.13 with lazy imports and optional extras.
-- **Status:** Next (not filed yet)
+- **Status:** Merged (#134, #137–#139). Open: the exit audit (step 12) on L4. No XGrammar vs LLGuidance result is recorded,
+  and the gRPC gate misses at 8 streams on A100. The step statuses below are the original plan; current ones are in [EXECUTION_GRAPH.md](EXECUTION_GRAPH.md).
 - **Target Checkpoint:** `v0.2.0-a1` (internal tag on the road to `0.2.0` GA)
 - **Order:** First milestone of the round (Serving Core v2, memory, fast quantized kernels, speculative decoding). It starts on `main`, where the models and quantization milestone is done.
 - **Hardware this round:** NVIDIA A100-SXM4-80GB (sm_80) is the development GPU. Gates written for the NVIDIA L4 stay unverified until they run on an NVIDIA L4; no L4 result is claimed in this file.

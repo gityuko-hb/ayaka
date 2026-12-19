@@ -14,7 +14,7 @@
 2. Public Python API (`ayaka`), HTTP/MCP wire contracts, and external `ops`/model plugin ABI are
    frozen, documented, and covered by backward-compatibility contract tests.
 3. Full security, privacy, and supply-chain audit (MCP controls, persistent sessions, native
-   `csrc/` memory safety, safetensors/GGUF parsers, signed wheel artifacts) completes with zero
+   kernel memory safety, safetensors/GGUF parsers, signed wheel artifacts) completes with zero
    open critical/high findings.
 4. Multi-tier `docs/CAPABILITIES.md` covers all 3 hardware tiers (`4–8 GB`, `12–24 GB`,
    `32–64 GB+` & multi-GPU) on both Linux and native Windows, backed 100% by raw `results.json`.
@@ -61,9 +61,9 @@
 - **Status:** `BLOCKED`
 - **Depends On:** `M15-N03`
 - **Hardware:** `CPU` + `GPU`
-- **Touches:** `csrc/`, `python/ayaka/weights/`, `python/ayaka/entrypoints/mcp/`, `docs/SAFETY.md`, `.github/workflows/`
+- **Touches:** `kernel-ops`, `python/ayaka/weights/`, `python/ayaka/entrypoints/mcp/`, `docs/SAFETY.md`, `.github/workflows/`
 - **Deliverable:**
-  - Threat-model review and fuzzing of native `csrc/` memory boundaries, safetensors/GGUF parsers,
+  - Threat-model review and fuzzing of native kernel memory boundaries, safetensors/GGUF parsers,
     MCP auth/loopback isolation, opt-in persistent KV encryption, and signed reproducible wheel
     builds (SLSA / attestations).
 - **Exit Check:** Audit report closed with zero open critical/high vulnerabilities; fuzz tests
@@ -84,4 +84,4 @@
 - High-frequency visual frame streaming competing with text KV cache on Tier 1/2 GPUs.
 - Premature ABI freeze locking in an inflexible kernel/plugin interface before real third-party
   adoption.
-- Security regressions in native `csrc/` parsers or MCP control endpoints.
+- Security regressions in native kernels, parsers or MCP control endpoints.

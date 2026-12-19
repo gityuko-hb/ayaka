@@ -79,6 +79,13 @@ def test_expired_before_first_schedule_is_not_run() -> None:
     adapter = NativeSchedulerAdapter(core)
     adapter.add_request("expired", [4], max_tokens=1, arrival_us=1, deadline_us=3)
     assert core.schedule_step(4) is None
-    events = core.take_events()
-    assert [(e.request_id, e.finish_reason) for e in events] == [("expired", "TIMEOUT")]
+    assert not adapter.has_unfinished
+
+    # The binding drains pending events only when a real step completes.
+    adapter.add_request("live", [5], max_tokens=1, arrival_us=5)
+    plan = core.schedule_step(5)
+    assert [entry.request_id for entry in plan.entries] == ["live"]
+    events = core.update_step(plan.step_id, [[12]], 6)
+    assert [e.finish_reason for e in events if e.request_id == "expired"] == ["TIMEOUT"]
+    assert [e.token_ids for e in events if e.request_id == "live"] == [[12]]
     assert not adapter.has_unfinished

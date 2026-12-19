@@ -1,9 +1,9 @@
 # Ayaka Strategy
 
 Internal strategy documentation for **Ayaka** (`ayaka-llm` distribution, `ayaka` Python package).
-These files live under `docs/strategy/` and remain untracked by `.gitignore`; public claims live
-exclusively in the allowlisted pages under `docs/` and must always be backed by committed
-measurements in `docs/EXPERIMENTS.md` and `docs/CAPABILITIES.md`.
+These files live under `docs/strategy/` and are tracked in git; public claims live exclusively in the
+public pages under `docs/` and must always be backed by measurements in `docs/EXPERIMENTS.md` and
+`docs/CAPABILITIES.md`.
 
 ## North Star
 
@@ -32,18 +32,18 @@ measurement honesty.**
 ## Strategic Priorities & Long-Horizon Arc (2026-11)
 
 1. **`0.2.0` GA (M4 – M11) — Complete Single-Machine Coding-Agent & Frontier MoE Engine**:
-   - Track internal progress via pre-release checkpoints (`v0.2.0-a1` after M4 through `v0.2.0-a7`
-     after M10), launching `ayaka-llm 0.2.0` publicly on PyPI once **M11 (Frontier MoE)** passes.
+   - Track internal progress via pre-release checkpoints (`a1` M5, `a2` M6, `a3` M7, `a4` M4, `a5` M8,
+     `a6` M9, `a7` M10), launching `ayaka-llm 0.2.0` publicly on PyPI once **M11 (Frontier MoE)** passes.
    - Delivers exact-output speculation (M4), **Serving Core v2** with dedicated prompt rendering,
      request-scoped output interpretation (`none` & `thinking`), multi-family reasoning/tool
      parsers, and Engine + Render gRPC (M5), crash-proof memory & host-RAM KV tiering (M6), fast
      FP8 & W4A16 quantized GEMM via FlashInfer/Triton/Marlin (M7), hybrid GDN/MLA/vision (M8),
      RAM-offloaded MoE verified vs Strata & FreeToken (M9), agent platform & MCP (M10), and
-     Frontier MoE with sparse attention, Engram, RAM+SSD hierarchy, and FP4 (M11).
+     Frontier MoE with sparse attention, n-gram tables, and FP4 experts, `Qwen4-35B-A3B` first (M11).
 2. **`0.3.0` (M12 – M13) — Scale-Out & Native Kernel Engine (`kops` / Windows Native)**:
-   - Multi-GPU TP/PP/EP, P/D disaggregation, and `Kimi K3`-class scale-out (M12), paired with the
-     native C++/CUDA kernel engine (`csrc/`, Blackwell FP4/FP8 fused kernels, MoE offload DMA) and
-     native Windows wheels without WSL2 (M13 — de-risked early by spike `M13-N00` right after M7).
+   - Multi-GPU PP/EP/TP up to Amazon Ergo (M12), paired with native CUDA kernels from the separate
+     `kernel-ops` repository and native Windows without WSL2 (M13). Its first two steps run early,
+     because the 4-bit MoE of M9 needs them.
 3. **`0.4.0` (M14) — Multi-Agent & Distributed Prefix Fabric**:
    - Zero-copy shared prefix/KV/state trees for coding-agent swarms, cross-agent speculative KV
      prewarm, multi-tenant interactive QoS priority lanes, and opt-in persistent session/KV
@@ -59,12 +59,12 @@ measurement honesty.**
 - **Not a GUI chat app or wrapper ecosystem.** Ayaka is an engine, CLI, and protocol server; coding
   agents and editors are the UI.
 - **Not chasing unverified leaderboard claims.** Every headline number is measured on named
-  hardware with raw `results.json` and pre-registered thresholds.
+  hardware with its raw runs in the PR and pre-registered thresholds.
 - **Not supporting unsafe checkpoint formats.** Pickle weights (`.bin`, `.pt`) and implicit remote
   code execution stay rejected by default.
 - **Not rewriting every kernel in C++/CUDA prematurely.** Use PyTorch, FlashInfer, Triton, and
-  proven quantized GEMM kernels first; invest in `csrc/` only where existing kernels cannot meet a
-  measured gate or where Windows native requires it.
+  proven quantized GEMM kernels first; use a `kernel-ops` kernel only where existing kernels cannot
+  meet a measured gate or where Windows native requires it.
 
 ## Document Index
 
