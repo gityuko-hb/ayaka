@@ -47,15 +47,15 @@ def _init_triton() -> bool:
 
     @triton.jit
     def _rms_norm_kernel(
-        x_ptr: Any,
-        w_ptr: Any,
-        out_ptr: Any,
-        stride_x: Any,
-        stride_out: Any,
-        hidden_dim: Any,
-        eps: Any,
+        x_ptr,
+        w_ptr,
+        out_ptr,
+        stride_x,
+        stride_out,
+        hidden_dim,
+        eps,
         block_size: tl.constexpr,  # type: ignore[valid-type]
-    ) -> None:
+    ):
         row = tl.program_id(0)
         cols = tl.arange(0, block_size)
         mask = cols < hidden_dim
@@ -67,15 +67,15 @@ def _init_triton() -> bool:
 
     @triton.jit
     def _fused_add_rms_norm_kernel(
-        x_ptr: Any,
-        res_ptr: Any,
-        w_ptr: Any,
-        stride_x: Any,
-        stride_res: Any,
-        hidden_dim: Any,
-        eps: Any,
+        x_ptr,
+        res_ptr,
+        w_ptr,
+        stride_x,
+        stride_res,
+        hidden_dim,
+        eps,
         block_size: tl.constexpr,  # type: ignore[valid-type]
-    ) -> None:
+    ):
         row = tl.program_id(0)
         cols = tl.arange(0, block_size)
         mask = cols < hidden_dim
@@ -90,12 +90,12 @@ def _init_triton() -> bool:
 
     @triton.jit
     def _silu_and_mul_kernel(
-        gu_ptr: Any,
-        out_ptr: Any,
-        inter_size: Any,
-        total_elems: Any,
+        gu_ptr,
+        out_ptr,
+        inter_size,
+        total_elems,
         block_size: tl.constexpr,  # type: ignore[valid-type]
-    ) -> None:
+    ):
         pid = tl.program_id(0)
         offsets = pid * block_size + tl.arange(0, block_size)
         mask = offsets < total_elems
@@ -109,31 +109,31 @@ def _init_triton() -> bool:
 
     @triton.jit
     def _qkv_qknorm_rope_store_kernel(
-        qkv_ptr: Any,
-        qn_ptr: Any,
-        kn_ptr: Any,
-        cs_ptr: Any,
-        pos_ptr: Any,
-        slot_ptr: Any,
-        q_out_ptr: Any,
-        k_cache_ptr: Any,
-        v_cache_ptr: Any,
-        num_heads: Any,
-        num_kv_heads: Any,
-        block_size: Any,
-        eps: Any,
+        qkv_ptr,
+        qn_ptr,
+        kn_ptr,
+        cs_ptr,
+        pos_ptr,
+        slot_ptr,
+        q_out_ptr,
+        k_cache_ptr,
+        v_cache_ptr,
+        num_heads,
+        num_kv_heads,
+        block_size,
+        eps,
         has_qn: tl.constexpr,  # type: ignore[valid-type]
         has_kn: tl.constexpr,  # type: ignore[valid-type]
         has_rope: tl.constexpr,  # type: ignore[valid-type]
         is_nhd: tl.constexpr,  # type: ignore[valid-type]
         head_dim: tl.constexpr,  # type: ignore[valid-type]
         half_dim: tl.constexpr,  # type: ignore[valid-type]
-    ) -> None:
+    ):
         pid = tl.program_id(0)
         total_heads = num_heads + 2 * num_kv_heads
         row = pid // total_heads
         h_idx = pid % total_heads
-        src_base = (row * total_heads + h_idx) * head_dim
+        src_base = (row.to(tl.int64) * total_heads + h_idx) * head_dim
 
         if h_idx >= num_heads + num_kv_heads:
             slot = tl.load(slot_ptr + row).to(tl.int64)
@@ -143,12 +143,12 @@ def _init_triton() -> bool:
             blk = slot // block_size
             off = slot % block_size
             if is_nhd:
-                dst_base = ((blk * block_size + off) * num_kv_heads + kv_h) * head_dim
+                v_dst_base = ((blk * block_size + off) * num_kv_heads + kv_h) * head_dim
             else:
-                dst_base = ((blk * num_kv_heads + kv_h) * block_size + off) * head_dim
+                v_dst_base = ((blk * num_kv_heads + kv_h) * block_size + off) * head_dim
             d = tl.arange(0, head_dim)
             v = tl.load(qkv_ptr + src_base + d)
-            tl.store(v_cache_ptr + dst_base + d, v)
+            tl.store(v_cache_ptr + v_dst_base + d, v)
             return
 
         is_q = h_idx < num_heads
@@ -189,19 +189,19 @@ def _init_triton() -> bool:
             x1 = nx1
 
         if is_q:
-            dst_base = (row * num_heads + h_idx) * head_dim
-            tl.store(q_out_ptr + dst_base + d_lo, x0)
-            tl.store(q_out_ptr + dst_base + d_hi, x1)
+            q_dst_base = (row.to(tl.int64) * num_heads + h_idx) * head_dim
+            tl.store(q_out_ptr + q_dst_base + d_lo, x0)
+            tl.store(q_out_ptr + q_dst_base + d_hi, x1)
         else:
             kv_h = h_idx - num_heads
             blk = slot // block_size
             off = slot % block_size
             if is_nhd:
-                dst_base = ((blk * block_size + off) * num_kv_heads + kv_h) * head_dim
+                k_dst_base = ((blk * block_size + off) * num_kv_heads + kv_h) * head_dim
             else:
-                dst_base = ((blk * num_kv_heads + kv_h) * block_size + off) * head_dim
-            tl.store(k_cache_ptr + dst_base + d_lo, x0)
-            tl.store(k_cache_ptr + dst_base + d_hi, x1)
+                k_dst_base = ((blk * num_kv_heads + kv_h) * block_size + off) * head_dim
+            tl.store(k_cache_ptr + k_dst_base + d_lo, x0)
+            tl.store(k_cache_ptr + k_dst_base + d_hi, x1)
 
     _kernels["triton"] = triton
     _kernels["rms_norm"] = _rms_norm_kernel
