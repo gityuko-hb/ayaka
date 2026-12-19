@@ -57,11 +57,7 @@ pub struct RooflineDecision {
 }
 
 /// Crossover effective batch size `B*` above which PCIe streaming beats host CPU compute.
-pub fn crossover_batch_size(
-    hw: &HardwareProfile,
-    weight_bytes: u64,
-    weight_elems: u64,
-) -> f64 {
+pub fn crossover_batch_size(hw: &HardwareProfile, weight_bytes: u64, weight_elems: u64) -> f64 {
     if weight_elems == 0 || hw.host_cpu_tflops <= 0.0 || hw.pcie_h2d_gbps <= 0.0 {
         return 1.0;
     }
@@ -128,7 +124,8 @@ impl OnlineRooflineSwitcher {
             act_bytes / (self.hw.pcie_d2h_gbps * 1e6) + act_bytes / (self.hw.pcie_h2d_gbps * 1e6);
         let host_bw_ms = bytes / (self.hw.host_ram_gbps * 1e6);
         let host_compute_ms = flops / (self.hw.host_cpu_tflops * 1e9);
-        let host_ms = act_xfer_ms + host_bw_ms.max(host_compute_ms) + self.hw.cpu_dispatch_overhead_ms;
+        let host_ms =
+            act_xfer_ms + host_bw_ms.max(host_compute_ms) + self.hw.cpu_dispatch_overhead_ms;
 
         let preferred = if host_ms < offload_ms {
             ExecutionPath::HostCompute

@@ -162,11 +162,7 @@ impl NativePrefixMatcher {
     }
 
     #[pyo3(signature = (salt = None))]
-    fn root_digest<'py>(
-        &mut self,
-        py: Python<'py>,
-        salt: Option<&str>,
-    ) -> Bound<'py, PyBytes> {
+    fn root_digest<'py>(&mut self, py: Python<'py>, salt: Option<&str>) -> Bound<'py, PyBytes> {
         let d = self.inner.root(salt);
         PyBytes::new(py, d.as_bytes())
     }
@@ -289,9 +285,7 @@ impl NativeKVBookkeeper {
         }
         let shared = prefix_blocks.and_then(|g| g.first()).map_or(0, Vec::len);
         if let Some(groups) = prefix_blocks {
-            if groups.len() != self.ledgers.len()
-                || groups.iter().any(|ids| ids.len() != shared)
-            {
+            if groups.len() != self.ledgers.len() || groups.iter().any(|ids| ids.len() != shared) {
                 return Err(CoreError::InvalidArgument(
                     "prefix_blocks group count or block lengths mismatch".to_string(),
                 ));
@@ -350,7 +344,8 @@ impl NativeKVBookkeeper {
                     }
                     self.table.append(key, g, &bids)?;
                 }
-                self.committed.insert(key, (shared as u32) * self.block_size);
+                self.committed
+                    .insert(key, (shared as u32) * self.block_size);
             }
         }
         let mut newly = Vec::new();
@@ -408,8 +403,8 @@ impl NativeKVBookkeeper {
         for count in num_blocks_per_group {
             ledgers.push(BlockLedger::new(count).map_err(to_py_err)?);
         }
-        let table =
-            BlockTable::new(ledgers.len(), max_requests, max_blocks_per_request).map_err(to_py_err)?;
+        let table = BlockTable::new(ledgers.len(), max_requests, max_blocks_per_request)
+            .map_err(to_py_err)?;
         Ok(Self {
             ledgers,
             table,
@@ -439,7 +434,9 @@ impl NativeKVBookkeeper {
 
     fn blocks_of(&self, request_id: &str) -> PyResult<Vec<Vec<u32>>> {
         let Some(&key) = self.req_keys.get(request_id) else {
-            return Err(PyValueError::new_err(format!("unknown request {request_id:?}")));
+            return Err(PyValueError::new_err(format!(
+                "unknown request {request_id:?}"
+            )));
         };
         let mut out = Vec::with_capacity(self.ledgers.len());
         for g in 0..self.ledgers.len() {
@@ -594,9 +591,10 @@ impl NativeKVBookkeeper {
     ) -> PyResult<()> {
         let ids: Vec<u32> = block_ids.as_array().iter().copied().collect();
         py.allow_threads(|| -> Result<(), CoreError> {
-            let ledger = self.ledgers.get_mut(group).ok_or_else(|| {
-                CoreError::InvalidArgument(format!("group {group} out of range"))
-            })?;
+            let ledger = self
+                .ledgers
+                .get_mut(group)
+                .ok_or_else(|| CoreError::InvalidArgument(format!("group {group} out of range")))?;
             for raw in ids {
                 ledger.pin(BlockId(raw))?;
             }
@@ -614,9 +612,10 @@ impl NativeKVBookkeeper {
     ) -> PyResult<()> {
         let ids: Vec<u32> = block_ids.as_array().iter().copied().collect();
         py.allow_threads(|| -> Result<(), CoreError> {
-            let ledger = self.ledgers.get_mut(group).ok_or_else(|| {
-                CoreError::InvalidArgument(format!("group {group} out of range"))
-            })?;
+            let ledger = self
+                .ledgers
+                .get_mut(group)
+                .ok_or_else(|| CoreError::InvalidArgument(format!("group {group} out of range")))?;
             for raw in ids {
                 ledger.unpin(BlockId(raw))?;
             }
@@ -642,7 +641,11 @@ impl NativeKVBookkeeper {
     fn stats(&self) -> NativeKVStats {
         NativeKVStats {
             num_requests: self.committed.len(),
-            usable_blocks: self.ledgers.iter().map(BlockLedger::usable_blocks).collect(),
+            usable_blocks: self
+                .ledgers
+                .iter()
+                .map(BlockLedger::usable_blocks)
+                .collect(),
             free_blocks: self.ledgers.iter().map(BlockLedger::free_count).collect(),
             cached_blocks: self.ledgers.iter().map(BlockLedger::cached_count).collect(),
             pinned_blocks: self.ledgers.iter().map(BlockLedger::pinned_count).collect(),
@@ -820,11 +823,7 @@ impl NativeSchedulerCore {
                 decode_per_req_ms: 0.25,
                 prefill_ms_per_token: 0.05,
             },
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "unknown composer {other:?}"
-                )))
-            }
+            other => return Err(PyValueError::new_err(format!("unknown composer {other:?}"))),
         };
         let preempt = match preemption_policy {
             "newest" => PreemptionPolicy::Newest,
@@ -836,8 +835,8 @@ impl NativeSchedulerCore {
             }
         };
         let matcher = if let Some(model_id) = prefix_model_id {
-            let mut root =
-                ChainRoot::new(model_id, prefix_dtype, prefix_codec, block_size).map_err(to_py_err)?;
+            let mut root = ChainRoot::new(model_id, prefix_dtype, prefix_codec, block_size)
+                .map_err(to_py_err)?;
             root.lookahead = prefix_lookahead;
             Some(HashPrefixMatcher::new(root).map_err(to_py_err)?)
         } else {
@@ -939,7 +938,9 @@ impl NativeSchedulerCore {
             .map(|ev| NativeStepEvent {
                 request_id: ev.ext_id,
                 token_ids: ev.token_ids,
-                finish_reason: ev.finish_reason.map(|r| finish_reason_to_str(r).to_string()),
+                finish_reason: ev
+                    .finish_reason
+                    .map(|r| finish_reason_to_str(r).to_string()),
                 cached_tokens: ev.cached_tokens,
             })
             .collect()
@@ -1076,7 +1077,9 @@ impl NativeSchedulerCore {
             .map(|ev| NativeStepEvent {
                 request_id: ev.ext_id,
                 token_ids: ev.token_ids,
-                finish_reason: ev.finish_reason.map(|r| finish_reason_to_str(r).to_string()),
+                finish_reason: ev
+                    .finish_reason
+                    .map(|r| finish_reason_to_str(r).to_string()),
                 cached_tokens: ev.cached_tokens,
             })
             .collect())
@@ -1231,7 +1234,11 @@ impl NativeUnifiedArena {
     }
 
     #[pyo3(signature = (band, max_moves = 4096))]
-    fn flush_opportunistic(&mut self, band: &str, max_moves: usize) -> PyResult<Vec<(u32, u32, u32)>> {
+    fn flush_opportunistic(
+        &mut self,
+        band: &str,
+        max_moves: usize,
+    ) -> PyResult<Vec<(u32, u32, u32)>> {
         let kind = parse_band(band)?;
         Ok(self
             .inner
@@ -1452,8 +1459,8 @@ impl NativePdMutex {
     #[staticmethod]
     #[pyo3(signature = (wal_path, tick_ms = 10, block_size = 10000))]
     fn with_wal(wal_path: &str, tick_ms: u64, block_size: u64) -> PyResult<Self> {
-        let inner = PdMutexEngine::with_wal(tick_ms, wal_path, block_size)
-            .map_err(to_py_cluster_err)?;
+        let inner =
+            PdMutexEngine::with_wal(tick_ms, wal_path, block_size).map_err(to_py_cluster_err)?;
         Ok(Self { inner })
     }
 
@@ -1472,7 +1479,10 @@ impl NativePdMutex {
             parsed_keys.push(LockKey::new(sc, rk));
         }
         let (ok, replies) = py
-            .allow_threads(|| self.inner.acquire_batch(&parsed_keys, owner_id, ttl_ms, now_ms))
+            .allow_threads(|| {
+                self.inner
+                    .acquire_batch(&parsed_keys, owner_id, ttl_ms, now_ms)
+            })
             .map_err(to_py_cluster_err)?;
         let py_replies = replies
             .into_iter()
@@ -1518,7 +1528,8 @@ impl NativePdMutex {
         owner_id: &str,
         now_ms: u64,
     ) -> (bool, Vec<NativeLeaseReply>) {
-        let (ok, replies) = py.allow_threads(|| self.inner.release_batch(&leases, owner_id, now_ms));
+        let (ok, replies) =
+            py.allow_threads(|| self.inner.release_batch(&leases, owner_id, now_ms));
         let py_replies = replies
             .into_iter()
             .map(|r| NativeLeaseReply {

@@ -529,10 +529,7 @@ impl SchedulerCore {
         {
             return Ok(None);
         }
-        if !self.queue.is_empty()
-            || self.roster.preempted_len() > 0
-            || self.state_slots.is_some()
-        {
+        if !self.queue.is_empty() || self.roster.preempted_len() > 0 || self.state_slots.is_some() {
             return Ok(None);
         }
         if self.roster.running_len() != flight.keys.len() {
@@ -568,8 +565,7 @@ impl SchedulerCore {
         }
         self.flights[0].advanced = true;
 
-        let max_tok_per_req =
-            (self.config.max_blocks_per_request as u32) * self.config.block_size;
+        let max_tok_per_req = (self.config.max_blocks_per_request as u32) * self.config.block_size;
         let max_model_len = self.config.max_model_len;
         let mut entries = Vec::with_capacity(keys.len());
         for &key in &keys {
@@ -680,8 +676,7 @@ impl SchedulerCore {
             )));
         }
 
-        let max_tok_per_req =
-            (self.config.max_blocks_per_request as u32) * self.config.block_size;
+        let max_tok_per_req = (self.config.max_blocks_per_request as u32) * self.config.block_size;
 
         for (index, &key) in flight.keys.iter().enumerate() {
             if self.deferred_free.contains(&key) {
@@ -998,7 +993,8 @@ impl SchedulerCore {
                 && remaining > 0
                 && self.roster.running_len() < self.config.max_running
             {
-                if self.roster.running_len() > 0 && self.utilization() >= self.composer.pressure_high
+                if self.roster.running_len() > 0
+                    && self.utilization() >= self.composer.pressure_high
                 {
                     break;
                 }
@@ -1061,8 +1057,7 @@ impl SchedulerCore {
     ) -> Result<(Vec<PlannedEntry>, ForwardMode), CoreError> {
         let decode_keys = self.roster.decode_order().to_vec();
         let mut entries = Vec::with_capacity(decode_keys.len());
-        let max_tok_per_req =
-            (self.config.max_blocks_per_request as u32) * self.config.block_size;
+        let max_tok_per_req = (self.config.max_blocks_per_request as u32) * self.config.block_size;
 
         for key in decode_keys {
             let (pending_present, computed, left) = {
@@ -1308,7 +1303,9 @@ impl SchedulerCore {
             let tokens = &self
                 .roster
                 .get(key)
-                .ok_or_else(|| CoreError::Engine("request missing during cache_full_blocks".into()))?
+                .ok_or_else(|| {
+                    CoreError::Engine("request missing during cache_full_blocks".into())
+                })?
                 .tokens;
             let end_tok = full * block_size + lookahead;
             if end_tok <= tokens.len() {

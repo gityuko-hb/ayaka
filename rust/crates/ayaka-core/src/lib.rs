@@ -32,8 +32,8 @@ pub use planner::{
 pub use prefix::{HashPrefixMatcher, PrefixMatch};
 pub use queue::{DaryQueue, QueueKey, QueuePolicy};
 pub use roofline::{
-    crossover_batch_size, ExecutionPath, HardwareProfile, OnlineRooflineSwitcher,
-    RooflineDecision, SpilledSegment,
+    crossover_batch_size, ExecutionPath, HardwareProfile, OnlineRooflineSwitcher, RooflineDecision,
+    SpilledSegment,
 };
 pub use roster::{FinishReason, NewRequest, RequestSlot, RequestStatus, SlabRoster, SlotBitSet};
 pub use state::{StateCheckpointStore, StateSlotPool, PADDING_STATE_SLOT};

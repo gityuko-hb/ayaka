@@ -48,7 +48,10 @@ impl HashPrefixMatcher {
     }
 
     /// Construct a matcher for `identity` using `format_version` (`1` = main v1, `2` = v2).
-    pub fn with_format_version(identity: ChainRoot, format_version: u32) -> Result<Self, CoreError> {
+    pub fn with_format_version(
+        identity: ChainRoot,
+        format_version: u32,
+    ) -> Result<Self, CoreError> {
         identity.validate()?;
         Ok(Self {
             identity,
@@ -184,7 +187,9 @@ mod tests {
         let mut g1 = BlockLedger::new(8).unwrap();
 
         let tokens: Vec<u32> = (1..=8).collect();
-        let first = matcher.match_pools(&[g0.clone(), g1.clone()], &tokens, None, b"", None).unwrap();
+        let first = matcher
+            .match_pools(&[g0.clone(), g1.clone()], &tokens, None, b"", None)
+            .unwrap();
         assert_eq!(first.num_blocks, 0);
         assert_eq!(first.digests.len(), 2);
 
@@ -199,7 +204,9 @@ mod tests {
         }
 
         // Exact 8-token prompt (2 full blocks) must back off to 1 block (4 tokens).
-        let exact = matcher.match_pools(&[g0.clone(), g1.clone()], &tokens, None, b"", None).unwrap();
+        let exact = matcher
+            .match_pools(&[g0.clone(), g1.clone()], &tokens, None, b"", None)
+            .unwrap();
         assert_eq!(exact.num_blocks, 1);
         assert_eq!(exact.num_tokens, 4);
         assert_eq!(exact.blocks[0], vec![BlockId(1)]);
@@ -207,7 +214,9 @@ mod tests {
 
         // Adding 1 trailing token allows matching both full blocks (8 tokens).
         let longer: Vec<u32> = (1..=9).collect();
-        let hit2 = matcher.match_pools(&[g0, g1], &longer, None, b"", None).unwrap();
+        let hit2 = matcher
+            .match_pools(&[g0, g1], &longer, None, b"", None)
+            .unwrap();
         assert_eq!(hit2.num_blocks, 2);
         assert_eq!(hit2.num_tokens, 8);
         assert_eq!(hit2.blocks[0], vec![BlockId(1), BlockId(2)]);

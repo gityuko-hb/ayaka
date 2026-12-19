@@ -282,9 +282,10 @@ impl PdMutexEngine {
         self.wheel.advance(now_ms, &mut due);
         let mut expired = Vec::new();
         for item in due {
-            let is_live_match = self.entries.get(&item.key).is_some_and(|e| {
-                e.lease_id == item.lease_id && e.expires_at_ms <= now_ms
-            });
+            let is_live_match = self
+                .entries
+                .get(&item.key)
+                .is_some_and(|e| e.lease_id == item.lease_id && e.expires_at_ms <= now_ms);
             if is_live_match {
                 if let Some(entry) = self.entries.remove(&item.key) {
                     self.by_lease_id.remove(&entry.lease_id);
@@ -454,13 +455,15 @@ impl PdMutexEngine {
             });
         };
         let expired_or_mismatch = match self.entries.get(&key) {
-            None => return Ok(LeaseReply {
-                granted: false,
-                lease_id: 0,
-                fence_epoch: self.current_fence_epoch(),
-                expires_at_ms: 0,
-                current_owner: String::new(),
-            }),
+            None => {
+                return Ok(LeaseReply {
+                    granted: false,
+                    lease_id: 0,
+                    fence_epoch: self.current_fence_epoch(),
+                    expires_at_ms: 0,
+                    current_owner: String::new(),
+                })
+            }
             Some(e) if e.expires_at_ms <= now_ms => true,
             Some(e) if e.owner_id != from_owner || e.fence_epoch != expected_fence => {
                 return Ok(LeaseReply {
@@ -530,7 +533,10 @@ impl PdMutexEngine {
                 current_owner: String::new(),
             };
         };
-        if entry.owner_id != owner_id || entry.fence_epoch != expected_fence || entry.expires_at_ms <= now_ms {
+        if entry.owner_id != owner_id
+            || entry.fence_epoch != expected_fence
+            || entry.expires_at_ms <= now_ms
+        {
             return LeaseReply {
                 granted: false,
                 lease_id: entry.lease_id,
@@ -775,9 +781,7 @@ mod tests {
 
         // Release k2, then batch acquire succeeds for all 3 in one shot
         engine.release(held.lease_id, "other", held.fence_epoch, 120);
-        let (ok2, replies2) = engine
-            .acquire_batch(&[k1, k2, k3], "p0", 500, 130)
-            .unwrap();
+        let (ok2, replies2) = engine.acquire_batch(&[k1, k2, k3], "p0", 500, 130).unwrap();
         assert!(ok2);
         assert!(replies2.iter().all(|r| r.granted));
         assert_eq!(engine.active_leases(), 3);

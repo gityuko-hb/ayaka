@@ -191,9 +191,7 @@ mod tests {
         let mut mgr = PeerLeaseManager::new();
         let d = Digest16([0xAB; 16]);
 
-        let hint = mgr
-            .advertise_soft("peer-a", 0, 5, d, 200, 1000)
-            .unwrap();
+        let hint = mgr.advertise_soft("peer-a", 0, 5, d, 200, 1000).unwrap();
         let found = mgr.lookup_soft(&[d], 1050);
         assert_eq!(found[0].as_ref(), Some(&hint));
         assert_eq!(mutex.active_leases(), 0); // kSoft holds no PDMutex pin
