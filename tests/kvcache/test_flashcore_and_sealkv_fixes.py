@@ -16,7 +16,7 @@ from ayaka.configs.engine import EngineConfig
 from ayaka.configs.host_memory import HostMemoryConfig
 from ayaka.configs.model_source import ModelSourceConfig
 from ayaka.configs.speculative import SpeculativeConfig
-from ayaka.core.errors import ConfigError
+from ayaka.core.errors import CapacityError, ConfigError
 from ayaka.core.types import KVLayoutKind
 from ayaka.kvcache.io_link import (
     ARENA_PAGE_BYTES,
@@ -496,3 +496,107 @@ def test_cuda_pure_cache_native_and_paged_expert_pool_in_graph() -> None:
     eids = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32, device=device)
     res_e = pool.route_with_pure_cache(0, eids)
     assert int((res_e.slots > 0).sum().item()) == 4
+
+
+@pytest.mark.unit
+def test_sealkv_session_manager_atomic_rollback_on_capacity_error() -> None:
+    """CapacityError mid-operation must roll back partial touches, allocations, and counters."""
+    spec = SealKVSpec(
+        num_layers=1,
+        num_kv_heads=1,
+        head_dim=64,
+        dtype=DType.BF16,
+        codec=SEALKV_K4V4_CODEC,
+        sink_blocks=1,
+        window_blocks=1,
+    )
+
+    # 1. admit() / _activate_pending(): prefix hits + insufficient raw free blocks
+    pool_admit = SealKVPool(spec, num_raw_blocks=5, num_sealed_blocks=5, device="cpu")
+    mgr_admit = SealKVSessionManager(pool_admit, model_id="m-admit", enable_prefix_cache=True)
+    seed_tokens = list(range(100, 148))  # 3 blocks: sink(0), mid(1), win(2)
+    mgr_admit.admit("seed", seed_tokens)
+    assert mgr_admit.seal_eligible("seed") == 1
+    mgr_admit.release("seed")
+
+    # Occupy 2 raw blocks (4 usable - 2 = 2 free raw blocks remain, including cached sink block).
+    mgr_admit.admit("holder", list(range(500, 532)))
+    snap = mgr_admit.stats()
+    assert snap.raw_free_blocks == 2
+
+    # Register pending request sharing all 3 seed blocks + needing 3 more blocks (4 total > 2 free).
+    fail_tokens = seed_tokens + list(range(200, 248))
+    mgr_admit.register_pending("pending-fail", fail_tokens)
+    with pytest.raises(CapacityError):
+        mgr_admit.ensure_capacity("pending-fail", len(fail_tokens))
+
+    assert mgr_admit.has_request("pending-fail")
+    assert "pending-fail" in mgr_admit._pending
+    assert "pending-fail" not in mgr_admit._requests
+    assert mgr_admit.stats() == snap
+
+    # Verify existing cached sink + sealed prefix digests survived untouched.
+    retry_res = mgr_admit.admit("retry-hit", seed_tokens)
+    assert retry_res.matched_sink_blocks == 1
+    assert retry_res.matched_sealed_blocks == 1
+
+    # 2. append_tokens() and ensure_capacity(): CapacityError leaves ledger and pool intact
+    mgr_admit.release("retry-hit")
+    # Re-drain remaining 1 raw block via active requests cleanly
+    pool_ext = SealKVPool(spec, num_raw_blocks=3, num_sealed_blocks=3, device="cpu")
+    mgr_ext = SealKVSessionManager(pool_ext, model_id="m-ext", enable_prefix_cache=True)
+    mgr_ext.admit("active", list(range(1, 33)))  # uses 2/2 usable raw blocks
+    ext_snap = mgr_ext.stats()
+    assert ext_snap.raw_free_blocks == 0
+    before_blocks = tuple(mgr_ext._requests["active"].signed_blocks)
+    with pytest.raises(CapacityError):
+        mgr_ext.append_tokens("active", [99, 100])
+    assert mgr_ext._requests["active"].token_ids == list(range(1, 33))
+    assert mgr_ext._requests["active"].computed_tokens == 32
+    assert tuple(mgr_ext._requests["active"].signed_blocks) == before_blocks
+    assert mgr_ext.stats() == ext_snap
+
+    with pytest.raises(CapacityError):
+        mgr_ext.ensure_capacity("active", 64)
+    assert tuple(mgr_ext._requests["active"].signed_blocks) == before_blocks
+    assert mgr_ext.stats() == ext_snap
+
+    # 3. seal_eligible(): reused cached sealed hit + multiple new seals > free sealed blocks
+    pool_seal = SealKVPool(spec, num_raw_blocks=16, num_sealed_blocks=3, device="cpu")
+    mgr_seal = SealKVSessionManager(pool_seal, model_id="m-seal", enable_prefix_cache=True)
+    prefix_16 = list(range(10, 26))
+    blk1 = list(range(30, 46))
+    r1_tokens = prefix_16 + blk1 + list(range(70, 86))  # [sink, blk1, win]
+    r2_tokens = prefix_16 + blk1 + list(range(90, 138))  # [sink, blk1, mid2, mid3, win]
+    mgr_seal.admit("r1", r1_tokens)
+    mgr_seal.admit("r2", r2_tokens)  # admitted before r1 seals blk1, so r2 holds all raw blocks
+    assert mgr_seal.seal_eligible("r1") == 1  # seals blk1 into 1 of 2 usable sealed blocks
+    mgr_seal.release("r1")  # blk1 is now cached (ref=0) in sealed pool -> sealed_free_blocks == 2
+    seal_snap = mgr_seal.stats()
+    assert seal_snap.sealed_free_blocks == 2
+    r2_blocks_before = tuple(mgr_seal._requests["r2"].signed_blocks)
+
+    # r2 reuses cached blk1 (free sealed 2 -> 1) and needs 2 new sealed blocks -> fail!
+    with pytest.raises(CapacityError):
+        mgr_seal.seal_eligible("r2")
+    assert mgr_seal.stats().raw_free_blocks == seal_snap.raw_free_blocks
+    assert mgr_seal.stats().sealed_free_blocks == seal_snap.sealed_free_blocks
+    assert mgr_seal.stats().total_sealed_transitions == seal_snap.total_sealed_transitions
+    assert mgr_seal.stats().prefix_sealed_hits == seal_snap.prefix_sealed_hits
+    assert tuple(mgr_seal._requests["r2"].signed_blocks) == r2_blocks_before
+
+    # Verify cached blk1 digest survived and can be reused by a smaller request needing 0 new seals
+    r3_admit = mgr_seal.admit("r3", prefix_16 + blk1 + list(range(200, 216)))
+    assert r3_admit.matched_sealed_blocks == 1
+
+    # 4. import_rdma_sealed_blocks(): CapacityError leaks zero sealed blocks
+    pool_rdma = SealKVPool(spec, num_raw_blocks=8, num_sealed_blocks=4, device="cpu")
+    mgr_rdma = SealKVSessionManager(pool_rdma, model_id="m-rdma", enable_prefix_cache=True)
+    mgr_rdma.admit("src", list(range(1, 65)))  # 4 blocks: 2 middle
+    assert mgr_rdma.seal_eligible("src") == 2  # uses 2/3 usable sealed blocks (1 free left)
+    k_slab, v_slab, desc = mgr_rdma.export_rdma_sealed_blocks("src", 0)
+    rdma_snap = mgr_rdma.stats()
+    assert rdma_snap.sealed_free_blocks == 1
+    with pytest.raises(CapacityError):
+        mgr_rdma.import_rdma_sealed_blocks(0, k_slab, v_slab, desc)
+    assert mgr_rdma.stats() == rdma_snap
