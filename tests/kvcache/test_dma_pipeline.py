@@ -85,6 +85,33 @@ def test_prefix_reordered_and_repeated(device: str, codec: str, layer_major: boo
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("layer_major", [False, True])
+def test_adjacent_slots_wait_for_pending_offloads(layer_major: bool) -> None:
+    """A strided host slice must not be packed before its CUDA writes finish."""
+    group = _group()
+    pool = KVPool(group, 6, device="cuda")
+    host = HostKVStore([group], 2, layer_major=layer_major)
+    try:
+        for block in (1, 2):
+            for tensor in pool.block_tensors(block):
+                tensor.fill_(block)
+        torch.cuda._sleep(20_000_000)
+        assert host.offload(0, 1, b"a", pool)
+        assert host.offload(0, 2, b"b", pool)
+        assert host.promote(b"b", [5], [pool])
+        handle = host.promote_batch_pipelined([b"a", b"b"], [[3], [4]], [pool])
+        assert handle is not None
+        handle.wait_all()
+        for tensor in pool.block_tensors(5):
+            assert (tensor == 2).all()
+        for block in (1, 2):
+            for tensor in pool.block_tensors(block + 2):
+                assert (tensor == block).all()
+    finally:
+        host.close()
+
+
+@pytest.mark.gpu
 def test_eviction_waits_for_other_stream_read() -> None:
     group = _group()
     pool = KVPool(group, 5, device="cuda")
