@@ -73,6 +73,12 @@ def _kernels_sha256() -> str | None:
     return hashlib.sha256(root.read_bytes()).hexdigest() if root.is_file() else None
 
 
+def _package_tree() -> str:
+    """The git tree of ``python/``: equal trees are the same engine, whatever the commit."""
+    command = ["git", "-C", str(HERE), "rev-parse", "HEAD:python"]
+    return subprocess.run(command, capture_output=True, text=True, check=True).stdout.strip()  # noqa: S603
+
+
 def metadata(args: argparse.Namespace) -> dict[str, Any]:
     """The machine, the commit, the command and the idle GPU state before the server starts."""
     from _machine import machine
@@ -86,6 +92,7 @@ def metadata(args: argparse.Namespace) -> dict[str, Any]:
         "engine_versions": args.engine_versions,
         "command": shlex.join(args.server),
         "machine": where,
+        "python_tree": _package_tree(),
         "cuda_kernels_sha256": _kernels_sha256(),
         "idle_gpu": _gpu(),
     }
