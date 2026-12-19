@@ -4,7 +4,7 @@
 //! for async-overlap scheduling, fail-fast capacity checks, and bounded lazy compaction.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use crate::error::CoreError;
 
@@ -70,6 +70,8 @@ pub struct UnifiedArena {
     tile_holes: BinaryHeap<Reverse<u32>>,
     /// Physical pages logically freed during `fwd_id` awaiting `on_step_processed(fwd_id)`.
     pending: HashMap<u64, Vec<PendingEntry>>,
+    // Completed ids coalesce even when the completion callbacks arrive out of order.
+    retired: Vec<(u64, u64)>,
     used_gdn: usize,
     used_kv: usize,
     used_tile: usize,
@@ -95,6 +97,7 @@ impl UnifiedArena {
             kv_holes: BinaryHeap::new(),
             tile_holes: BinaryHeap::new(),
             pending: HashMap::new(),
+            retired: Vec::new(),
             used_gdn: 0,
             used_kv: 0,
             used_tile: 0,
@@ -119,7 +122,8 @@ impl UnifiedArena {
 
     /// Snapshot current occupancy, frontiers, and pending WAR-deferred pages.
     pub fn stats(&self) -> ArenaStats {
-        let total_phys_occupied = self.used_gdn + self.used_kv + self.used_tile + self.pending_count;
+        let total_phys_occupied =
+            self.used_gdn + self.used_kv + self.used_tile + self.pending_count;
         ArenaStats {
             capacity: self.capacity,
             used_gdn: self.used_gdn,
@@ -153,7 +157,10 @@ impl UnifiedArena {
     fn free_middle_slots_for_tile(&self) -> usize {
         let lo = self.low_frontier;
         let hi = self.high_boundary();
-        self.p2v[lo..hi].iter().filter(|slot| slot.is_none()).count()
+        self.p2v[lo..hi]
+            .iter()
+            .filter(|slot| slot.is_none())
+            .count()
     }
 
     /// Acquire `count` virtual pages in `band`.
@@ -282,8 +289,18 @@ impl UnifiedArena {
         vpages: &[u32],
         fwd_id: Option<u64>,
     ) -> Result<(), CoreError> {
-        // Validate every vpage before mutating state (atomic).
+        if let Some(id) = fwd_id {
+            if self.retired.iter().any(|&(lo, hi)| lo <= id && id <= hi) {
+                return Err(CoreError::InvalidArgument("step already processed".into()));
+            }
+        }
+        let mut seen = HashSet::with_capacity(vpages.len());
         for &vp in vpages {
+            if !seen.insert(vp) {
+                return Err(CoreError::InvalidArgument(
+                    "duplicate page in release".into(),
+                ));
+            }
             match self.v2p.get(&vp) {
                 Some(&(owner_band, _)) if owner_band == band => {}
                 Some(&(owner_band, _)) => {
@@ -307,10 +324,11 @@ impl UnifiedArena {
                 BandKind::Tile => self.used_tile -= 1,
             }
             if let Some(step_id) = fwd_id {
-                self.pending
-                    .entry(step_id)
-                    .or_default()
-                    .push(PendingEntry { band, vpage: vp, phys });
+                self.pending.entry(step_id).or_default().push(PendingEntry {
+                    band,
+                    vpage: vp,
+                    phys,
+                });
                 self.pending_count += 1;
             } else {
                 self.reclaim_physical(band, phys);
@@ -321,6 +339,16 @@ impl UnifiedArena {
 
     /// Retire all physical pages deferred on `fwd_id` so they become reusable immediately.
     pub fn on_step_processed(&mut self, fwd_id: u64) -> usize {
+        let (mut first, mut last) = (fwd_id, fwd_id);
+        self.retired.retain(|&(lo, hi)| {
+            if hi.saturating_add(1) < first || last.saturating_add(1) < lo {
+                return true;
+            }
+            first = first.min(lo);
+            last = last.max(hi);
+            false
+        });
+        self.retired.push((first, last));
         let Some(entries) = self.pending.remove(&fwd_id) else {
             return 0;
         };
@@ -475,7 +503,9 @@ impl UnifiedArena {
         for (&vp, &(band, phys)) in &self.v2p {
             let idx = phys as usize;
             if idx >= self.capacity {
-                return Err(CoreError::Engine(format!("vpage {vp} out of range phys {phys}")));
+                return Err(CoreError::Engine(format!(
+                    "vpage {vp} out of range phys {phys}"
+                )));
             }
             if self.p2v[idx] != Some((band, vp)) {
                 return Err(CoreError::Engine(format!(
@@ -533,7 +563,9 @@ mod tests {
         arena.check_integrity().unwrap();
 
         // WAR-deferred free: logical free immediate, physical held until on_step_processed
-        arena.free(BandKind::GdnState, &gdn[1..3], Some(42)).unwrap();
+        arena
+            .free(BandKind::GdnState, &gdn[1..3], Some(42))
+            .unwrap();
         assert_eq!(arena.resolve(gdn[1]), None);
         assert_eq!(arena.stats().pending_free, 2);
         // Compaction must NOT move while pending WAR frees exist
@@ -558,6 +590,23 @@ mod tests {
         let before = arena.stats();
         assert!(arena.acquire(BandKind::GdnState, 2).is_err());
         assert_eq!(arena.stats(), before);
+        arena.check_integrity().unwrap();
+    }
+
+    #[test]
+    fn late_and_duplicate_releases_leave_pages_live() {
+        let mut arena = UnifiedArena::new(2).unwrap();
+        let pages = arena.acquire(BandKind::Kv, 2).unwrap();
+        arena.on_step_processed(12);
+        arena.on_step_processed(10);
+        assert!(arena
+            .free(BandKind::Kv, &[pages[0], pages[0]], None)
+            .is_err());
+        assert!(arena.free(BandKind::Kv, &pages, Some(12)).is_err());
+        assert_eq!(arena.resolve(pages[0]), Some(1));
+        arena.free(BandKind::Kv, &pages, Some(11)).unwrap();
+        assert_eq!(arena.on_step_processed(11), 2);
+        assert_eq!(arena.on_step_processed(11), 0);
         arena.check_integrity().unwrap();
     }
 }

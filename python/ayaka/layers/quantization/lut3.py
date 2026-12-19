@@ -16,6 +16,7 @@ from torch import nn
 
 from ayaka.core.errors import ModelLoadError
 from ayaka.utils.dtypes import DType
+from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -29,6 +30,7 @@ __all__ = [
     "LUT3_WORDS_PER_BLOCK",
     "UNIFORM_SYM_3BIT_LUT",
     "Lut3Method",
+    "dequantize_lut3_weights",
     "pack_lut3_weights",
     "quantize_lut3_weights",
     "unpack_lut3_weights",
@@ -70,31 +72,35 @@ def pack_lut3_weights(indices: torch.Tensor) -> torch.Tensor:
             f"indices must be 2D [N, K] with K divisible by {LUT3_BLOCK_ELEMS}, "
             f"got {list(indices.shape)}"
         )
+    if indices.dtype not in (torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64):
+        raise ValueError("indices must be integers")
+    if ((indices < 0) | (indices > 7)).any().item():
+        raise ValueError("indices must be in the range 0 to 7")
     out_features, in_features = indices.shape
     num_blocks = in_features // LUT3_BLOCK_ELEMS
-    q = indices.to(torch.int64).reshape(out_features, num_blocks, LUT3_BLOCK_ELEMS) & 0x7
+    codes = indices.to(torch.int64).reshape(out_features, num_blocks, LUT3_BLOCK_ELEMS) & 0x7
 
-    w0 = torch.zeros((out_features, num_blocks), dtype=torch.int64, device=indices.device)
-    w1 = torch.zeros_like(w0)
-    w2 = torch.zeros_like(w0)
+    first_word = torch.zeros((out_features, num_blocks), dtype=torch.int64, device=indices.device)
+    second_word = torch.zeros_like(first_word)
+    third_word = torch.zeros_like(first_word)
 
     for i in range(LUT3_BLOCK_ELEMS):
-        bit_pos = 3 * i
-        word_idx = bit_pos >> 5
-        shift = bit_pos & 31
-        val = q[:, :, i]
-        if word_idx == 0:
-            w0 |= (val << shift) & 0xFFFFFFFF
+        bit_position = 3 * i
+        word_index = bit_position >> 5
+        shift = bit_position & 31
+        code = codes[:, :, i]
+        if word_index == 0:
+            first_word |= (code << shift) & 0xFFFFFFFF
             if shift > 29:
-                w1 |= val >> (32 - shift)
-        elif word_idx == 1:
-            w1 |= (val << shift) & 0xFFFFFFFF
+                second_word |= code >> (32 - shift)
+        elif word_index == 1:
+            second_word |= (code << shift) & 0xFFFFFFFF
             if shift > 29:
-                w2 |= val >> (32 - shift)
+                third_word |= code >> (32 - shift)
         else:
-            w2 |= (val << shift) & 0xFFFFFFFF
+            third_word |= (code << shift) & 0xFFFFFFFF
 
-    packed = torch.stack((w0, w1, w2), dim=-1).reshape(
+    packed = torch.stack((first_word, second_word, third_word), dim=-1).reshape(
         out_features, num_blocks * LUT3_WORDS_PER_BLOCK
     )
     return packed.to(torch.int32)
@@ -104,30 +110,32 @@ def unpack_lut3_weights(qweight: torch.Tensor) -> torch.Tensor:
     """Unpack ``[N, (K // 32) * 3]`` int32 words into ``[N, K]`` int64 indices in ``[0..7]``."""
     if qweight.ndim != 2 or qweight.shape[1] % LUT3_WORDS_PER_BLOCK != 0:
         raise ValueError(f"qweight must be 2D [N, 3*blocks], got {list(qweight.shape)}")
+    if qweight.dtype != torch.int32:
+        raise ValueError("packed weights must be int32")
     out_features = qweight.shape[0]
     num_blocks = qweight.shape[1] // LUT3_WORDS_PER_BLOCK
     words = qweight.to(torch.int64).reshape(out_features, num_blocks, LUT3_WORDS_PER_BLOCK)
     words = words & 0xFFFFFFFF
-    w0, w1, w2 = words[:, :, 0], words[:, :, 1], words[:, :, 2]
+    first_word, second_word, third_word = words[:, :, 0], words[:, :, 1], words[:, :, 2]
 
     out = torch.empty(
         (out_features, num_blocks, LUT3_BLOCK_ELEMS), dtype=torch.int64, device=qweight.device
     )
     for i in range(LUT3_BLOCK_ELEMS):
-        bit_pos = 3 * i
-        word_idx = bit_pos >> 5
-        shift = bit_pos & 31
-        if word_idx == 0:
-            val = (w0 >> shift) & 0x7
+        bit_position = 3 * i
+        word_index = bit_position >> 5
+        shift = bit_position & 31
+        if word_index == 0:
+            code = (first_word >> shift) & 0x7
             if shift > 29:
-                val |= (w1 << (32 - shift)) & 0x7
-        elif word_idx == 1:
-            val = (w1 >> shift) & 0x7
+                code |= (second_word << (32 - shift)) & 0x7
+        elif word_index == 1:
+            code = (second_word >> shift) & 0x7
             if shift > 29:
-                val |= (w2 << (32 - shift)) & 0x7
+                code |= (third_word << (32 - shift)) & 0x7
         else:
-            val = (w2 >> shift) & 0x7
-        out[:, :, i] = val
+            code = (third_word >> shift) & 0x7
+        out[:, :, i] = code
     return out.reshape(out_features, num_blocks * LUT3_BLOCK_ELEMS)
 
 
@@ -139,32 +147,68 @@ def quantize_lut3_weights(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Quantize a ``[N, K]`` floating weight matrix into ``(qweight, scales, lut_tensor)``.
 
-    Normalizes each ``group_size`` group by its RMS standard deviation (matching the
+    Normalizes each ``group_size`` group by its root mean square (matching the
     Gaussian Lloyd-Max codebook) and assigns each weight to its nearest codebook entry.
     """
+    require_int(group_size, "group_size", minimum=1)
+    if not weight.is_floating_point() or not torch.isfinite(weight).all().item():
+        raise ValueError("expected finite floating point weights")
     if weight.ndim != 2:
         raise ValueError(f"weight must be 2D [N, K], got {list(weight.shape)}")
     out_features, in_features = weight.shape
-    if in_features % group_size != 0 or group_size % LUT3_BLOCK_ELEMS != 0:
+    if not in_features or in_features % group_size != 0 or group_size % LUT3_BLOCK_ELEMS != 0:
         raise ValueError(
             f"in_features ({in_features}) must be divisible by group_size ({group_size}) "
             f"and group_size must be a multiple of {LUT3_BLOCK_ELEMS}"
         )
-    lut_t = torch.tensor(list(lut), dtype=torch.float32, device=weight.device)
-    if lut_t.shape != (8,):
-        raise ValueError(f"lut must have exactly 8 entries, got {list(lut_t.shape)}")
+    codebook = torch.tensor(list(lut), dtype=torch.float32, device=weight.device)
+    if codebook.shape != (8,) or not torch.isfinite(codebook).all().item():
+        raise ValueError(f"lut must have exactly 8 entries, got {list(codebook.shape)}")
 
     num_groups = in_features // group_size
-    w_f = weight.float().reshape(out_features, num_groups, group_size)
-    # Use population RMS scale so N(0, 1) Lloyd-Max centroids match weight dispersion.
-    rms = torch.sqrt((w_f * w_f).mean(dim=-1, keepdim=True).clamp(min=1e-12))
-    normalized = w_f / rms
-    # Nearest centroid search over 8 LUT levels
-    dists = (normalized.unsqueeze(-1) - lut_t.view(1, 1, 1, 8)).abs()
-    indices = dists.argmin(dim=-1).reshape(out_features, in_features)
-    qweight = pack_lut3_weights(indices)
-    scales = rms.squeeze(-1).to(weight.dtype)
-    return qweight, scales, lut_t
+    dtype = torch.float64 if weight.dtype == torch.float64 else torch.float32
+    grouped = weight.to(dtype).reshape(out_features, num_groups, group_size)
+    peak = grouped.abs().amax(dim=-1, keepdim=True)
+    scaled = grouped / torch.where(peak == 0, torch.ones_like(peak), peak)
+    rms = scaled.square().mean(dim=-1, keepdim=True).sqrt()
+    normalized = scaled / torch.where(rms == 0, torch.ones_like(rms), rms)
+    scales = (peak * rms).squeeze(-1).to(weight.dtype)
+    if ((scales == 0) & (peak.squeeze(-1) != 0)).any().item() or not torch.isfinite(
+        scales
+    ).all().item():
+        raise ValueError("group RMS is not representable in the weight dtype")
+    # Bound the temporary distance table even for very wide projections.
+    flat = normalized.flatten()
+    indices = torch.empty_like(flat, dtype=torch.int64)
+    for start in range(0, flat.numel(), 65536):
+        part = flat[start : start + 65536]
+        nearest = (part[:, None] - codebook).abs().argmin(dim=-1)
+        indices[start : start + 65536] = nearest
+    qweight = pack_lut3_weights(indices.reshape(out_features, in_features))
+    return qweight, scales, codebook
+
+
+def dequantize_lut3_weights(
+    packed: torch.Tensor, scales: torch.Tensor, codebook: torch.Tensor
+) -> torch.Tensor:
+    """Rebuild a dense matrix for reference projections using one scale per group."""
+    indices = unpack_lut3_weights(packed)
+    rows, width = indices.shape
+    if codebook.shape != (8,) or not codebook.is_floating_point():
+        raise ValueError("expected eight floating point codebook entries")
+    if scales.ndim != 2 or scales.shape[0] != rows or not scales.is_floating_point():
+        raise ValueError("invalid scale shape or dtype")
+    groups = scales.shape[1]
+    if not groups or not width or width % (groups * LUT3_BLOCK_ELEMS):
+        raise ValueError("each group must contain whole packed blocks")
+    if not torch.isfinite(codebook).all().item() or not torch.isfinite(scales).all().item():
+        raise ValueError("expected finite codebook and scales")
+    dtype = torch.float64 if scales.dtype == torch.float64 else torch.float32
+    values = codebook.to(dtype)[indices].reshape(rows, groups, width // groups)
+    dense = (values * scales.to(dtype).unsqueeze(-1)).reshape(rows, width).to(scales.dtype)
+    if not torch.isfinite(dense).all().item():
+        raise ValueError("dequantized weights exceed the output dtype")
+    return dense
 
 
 class Lut3Method:

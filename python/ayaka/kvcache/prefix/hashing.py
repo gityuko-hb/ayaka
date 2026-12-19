@@ -8,7 +8,10 @@ size, the cache format and the salt that isolates one tenant from another::
     root = blake2b(len(model_id) || model_id || dtype || codec || block_size ||
                    CACHE_FORMAT_VERSION || lookahead || adapter_id || weights_revision ||
                    num_loops || host_codec || len(salt) || salt)
-    d_i  = blake2b(d_{i-1} || tokens of block i as little-endian uint32 || aux || block_aux[i])
+    d_i  = blake2b(d_{i-1} || tokens of block i as little-endian uint32 || aux)
+
+Blocks with metadata use a distinct domain prefix and length-frame both auxiliary fields.
+Only the explicit legacy reader uses the version 1 identity.
 
 Every integer is little-endian and every variable-length field carries its length, so two
 different inputs never concatenate to the same bytes. Digests are 16 bytes of BLAKE2b from the
@@ -43,6 +46,7 @@ __all__ = [
     "chain_digests",
     "image_span_block_aux",
     "root_digest",
+    "root_digest_v1",
     "sealkv_block_aux",
 ]
 
@@ -97,6 +101,28 @@ def _field(data: bytes) -> bytes:
     return _U32.pack(len(data)) + data
 
 
+def root_digest_v1(root: ChainRoot, salt: str | None) -> bytes:
+    """Read legacy plain-text identities without dropping nondefault identity fields."""
+    if (
+        root.adapter_id
+        or root.weights_revision
+        or root.num_loops != 1
+        or root.host_codec != "raw"
+        or root.sink_blocks
+        or root.sealkv_seed
+    ):
+        raise ValueError("extended identity requires version 2")
+    hasher = hashlib.blake2b(digest_size=DIGEST_SIZE)
+    hasher.update(_field(root.model_id.encode()))
+    hasher.update(_field(root.dtype.encode()))
+    hasher.update(_field(root.codec.encode()))
+    hasher.update(_U32.pack(root.block_size))
+    hasher.update(_U32.pack(1))
+    hasher.update(_U32.pack(root.lookahead))
+    hasher.update(_field((salt or "").encode()))
+    return hasher.digest()
+
+
 def root_digest(root: ChainRoot, salt: str | None) -> bytes:
     """The digest every chain of this model, format and salt starts from.
 
@@ -149,31 +175,26 @@ def image_span_block_aux(
     image_digests: Sequence[str],
     block_size: int,
 ) -> dict[int, bytes]:
-    """Build per-block auxiliary bytes for blocks overlapping multimodal :class:`ImageSpan` ranges.
+    """Frame each image identity and geometry in the blocks that contain its tokens.
 
-    Only blocks that intersect at least one ``ImageSpan`` receive an entry
-    ``mm:<img_sha256>:<offset_in_media>``; pure-text blocks are omitted (zero overhead).
+    The digest list follows the image list, so multiple spans can reuse an image.
     """
     require_int(block_size, "block_size", minimum=1)
-    if len(image_spans) != len(image_digests):
-        raise ValueError(
-            f"image_spans ({len(image_spans)}) and image_digests ({len(image_digests)}) "
-            "must have the same length"
-        )
     parts: dict[int, list[bytes]] = {}
-    for span, img_sha256 in zip(image_spans, image_digests, strict=True):
-        start_tok = span.token_offset
-        end_tok = span.token_offset + span.token_count
-        if end_tok <= start_tok:
-            continue
-        first_blk = start_tok // block_size
-        last_blk = (end_tok - 1) // block_size
-        for blk_idx in range(first_blk, last_blk + 1):
-            blk_start = blk_idx * block_size
-            offset_in_media = max(0, blk_start - start_tok)
-            entry = f"mm:{img_sha256}:{offset_in_media}".encode()
-            parts.setdefault(blk_idx, []).append(_field(entry))
-    return {blk_idx: b"".join(entries) for blk_idx, entries in parts.items()}
+    for span in image_spans:
+        if span.image_index >= len(image_digests):
+            raise ValueError("missing digest for image span")
+        identity = image_digests[span.image_index]
+        if not identity:
+            raise ValueError("image digest must be nonempty")
+        start = span.token_offset
+        end = start + span.token_count
+        for block in range(start // block_size, (end - 1) // block_size + 1):
+            offset = start - block * block_size
+            geometry = struct.pack("<qIIII", offset, span.token_count, *span.grid_thw)
+            tag = f"mm:{identity}:{max(0, -offset)}".encode()
+            parts.setdefault(block, []).append(_field(tag) + geometry)
+    return {block: b"".join(entries) for block, entries in parts.items()}
 
 
 def chain_digests(
@@ -184,6 +205,7 @@ def chain_digests(
     aux: bytes = b"",
     lookahead: int = 0,
     block_aux: Mapping[int, bytes] | None = None,
+    first_block: int = 0,
 ) -> list[bytes]:
     """Digests of the full blocks of ``token_ids``, chained from ``parent``.
 
@@ -194,11 +216,15 @@ def chain_digests(
         aux: Extra bytes folded into every block; empty for plain text.
         lookahead: Extra trailing tokens after each block that its KV depends on.
         block_aux: Optional per-block auxiliary bytes keyed by 0-based block index
-            (for example from :func:`image_span_block_aux`); pure-text blocks skip it.
+            (for example from :func:`image_span_block_aux`). Pure-text blocks skip it.
+        first_block: Index of the chunk's first block in the supplied metadata map.
 
     Returns:
         One digest per complete hashable block, in order.
     """
+    require_int(first_block, "first_block", minimum=0)
+    if block_aux and lookahead:
+        raise ValueError("per-block metadata requires zero lookahead")
     usable = len(token_ids) - lookahead
     full = usable // block_size if usable > 0 else 0
     if full == 0:
@@ -210,14 +236,16 @@ def chain_digests(
     digests: list[bytes] = []
     previous = parent
     for index in range(full):
-        hasher = hashlib.blake2b(previous, digest_size=DIGEST_SIZE)
+        metadata = block_aux.get(first_block + index) if block_aux else None
+        hasher = hashlib.blake2b(digest_size=DIGEST_SIZE)
+        if metadata is not None:
+            hasher.update(b"ayaka.block.v2\0")
+        hasher.update(previous)
         hasher.update(view[index * stride : (index + 1) * stride + tail])
         if aux:
-            hasher.update(aux)
-        if block_aux is not None:
-            per_block = block_aux.get(index)
-            if per_block:
-                hasher.update(per_block)
+            hasher.update(_field(aux) if metadata is not None else aux)
+        if metadata is not None:
+            hasher.update(_field(metadata))
         previous = hasher.digest()
         digests.append(previous)
     return digests

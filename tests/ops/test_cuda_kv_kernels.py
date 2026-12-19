@@ -19,7 +19,8 @@ def test_wht_int4_cuda_matches_torch_reference(head_dim: int) -> None:
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("CUDA device required")
-    from ayaka.kvcache.codecs import WhtInt4HostCodec, _fwht_last_dim
+    from ayaka.kvcache._hadamard import walsh_hadamard_transform
+    from ayaka.kvcache.codecs import WhtInt4HostCodec
     from ayaka.ops.backends.cuda import kernels
 
     if not kernels.is_available():
@@ -32,7 +33,7 @@ def test_wht_int4_cuda_matches_torch_reference(head_dim: int) -> None:
     x = torch.randn((2, 4, 16, head_dim), dtype=torch.bfloat16, device=device)
 
     # Pure-PyTorch reference encode
-    rotated = _fwht_last_dim(x.float() * signs)
+    rotated = walsh_hadamard_transform(x.float() * signs)
     amax = rotated.abs().amax(dim=-1, keepdim=True)
     scale = torch.where(amax > 0.0, amax / 7.0, torch.ones_like(amax))
     q = torch.round(rotated / scale).clamp(-7.0, 7.0).to(torch.int8)
@@ -54,7 +55,7 @@ def test_wht_int4_cuda_matches_torch_reference(head_dim: int) -> None:
     hi = ((ref_packed[..., : head_dim // 2] >> 4) & 0x0F).to(torch.int8) - 8
     q_ref = torch.stack((lo, hi), dim=-1).flatten(-2).float()
     s_ref = ref_packed[..., head_dim // 2 :].contiguous().view(torch.float32)
-    ref_restored.copy_((_fwht_last_dim(q_ref * s_ref) * signs).to(x.dtype))
+    ref_restored.copy_((walsh_hadamard_transform(q_ref * s_ref) * signs).to(x.dtype))
 
     # Verify cosine similarity vs original and closeness to PyTorch reference
     cos_orig = torch.nn.functional.cosine_similarity(

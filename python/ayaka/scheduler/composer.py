@@ -13,6 +13,7 @@ is ``PREFILL``, ``DECODE``, ``VERIFY``, or ``MIXED``.
 from __future__ import annotations
 
 import math
+from abc import ABCMeta
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
@@ -28,7 +29,7 @@ from ayaka.scheduler.request import RequestStatus
 from ayaka.utils.validation import require_int, require_number
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     from ayaka.core.types import RequestId, TokenId
     from ayaka.kvcache.inflight import InFlightPrefixTracker
@@ -36,11 +37,13 @@ if TYPE_CHECKING:
     from ayaka.scheduler.queue import RequestQueue
     from ayaka.scheduler.request import Request
     from ayaka.scheduler.roster import Roster
+    from ayaka.scheduler.step import StepInput
 
 __all__ = [
     "ComposedStep",
     "MixedBudgetComposer",
     "StepComposer",
+    "StepStrategy",
     "StrictSplitComposer",
 ]
 
@@ -58,8 +61,37 @@ class ComposedStep:
     next_prefill_streak: int = 0
 
 
+class StepComposer(metaclass=ABCMeta):  # noqa: B024 - concrete policy with virtual strategies
+    """Try eligible mixed steps before applying the prefill fairness limit.
+
+    A planner may return no step, for example when a prefill is waiting for
+    cache space. Stop at the first usable plan because planning reserves rows.
+    """
+
+    def __init__(self, max_consecutive_prefills: int) -> None:
+        self._limit = max_consecutive_prefills
+
+    def compose(
+        self,
+        *,
+        decode_ready: bool,
+        prefill_streak: int,
+        lookahead: Mapping[RequestId, int],
+        mixed: Callable[[], StepInput | None] | None,
+        prefill: Callable[[], StepInput | None],
+        decode: Callable[[Mapping[RequestId, int]], StepInput | None],
+    ) -> StepInput | None:
+        if decode_ready and mixed is not None:
+            step = mixed()
+            if step is not None:
+                return step
+        if decode_ready and prefill_streak >= self._limit:
+            return decode(lookahead) or prefill()
+        return prefill() or decode(lookahead)
+
+
 @runtime_checkable
-class StepComposer(Protocol):
+class StepStrategy(Protocol):
     """Strategy that composes the next batch of prefill/decode entries for a step."""
 
     def compose(
@@ -501,3 +533,7 @@ class MixedBudgetComposer:
             admit_delay=admit_delay,
             next_prefill_streak=prefill_streak + 1,
         )
+
+
+StepComposer.register(StrictSplitComposer)
+StepComposer.register(MixedBudgetComposer)

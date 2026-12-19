@@ -1,17 +1,9 @@
-"""Online Roofline execution switcher for spilled dense tiles and MoE experts.
-
-Computes the exact crossover batch size ``B* = F_cpu * bits / (16 * BW_pcie)`` and
-bandwidth-optimal hybrid split fraction ``q*(B_eff)`` as a function of the effective
-step token count ``B_eff = sum(1 + K_r)`` (counting every speculative verification row).
-Updates hardware bandwidth EMAs continuously from observed transfers and enforces
-hysteresis so CUDA-graph plan tiers never thrash.
-
-Pure Python (no torch or CUDA imports).
-"""
+"""Estimate host execution, transfer and hybrid costs for spilled weights."""
 
 from __future__ import annotations
 
 import enum
+import math
 from dataclasses import dataclass
 
 from ayaka.utils.validation import require_int
@@ -48,7 +40,7 @@ class SpilledSegment:
     def __post_init__(self) -> None:
         require_int(self.nbytes, "nbytes", minimum=0)
         require_int(self.num_sync_points, "num_sync_points", minimum=0)
-        if self.bits <= 0.0:
+        if not math.isfinite(self.bits) or self.bits <= 0.0:
             raise ValueError(f"bits must be positive, got {self.bits}")
 
     @property
@@ -57,15 +49,98 @@ class SpilledSegment:
         return (8.0 * self.nbytes) / self.bits
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class HardwareProfile:
     """Observed or probed host/link throughput in SI units (bytes/s, FLOP/s, seconds)."""
 
-    bw_pcie_bps: float  # e.g. 52.8e9 (PCIe Gen5) or 25.0e9 (PCIe Gen4)
-    bw_cpu_bps: float  # e.g. 62.0e9 (DDR5 effective CPU GEMV read)
-    bw_dram_total_bps: float  # e.g. 80.0e9 (shared DRAM ceiling under concurrent DMA+CPU)
-    f_cpu_flops: float  # e.g. 1.5e12 (desktop Zen 5 quantized GEMV compute)
-    t_sync_s: float = 6e-6  # doorbell cuStreamWaitValue64 latency (~6 us/layer)
+    pcie_bytes_per_second: float
+    host_bytes_per_second: float
+    shared_bytes_per_second: float
+    cpu_flops_per_second: float
+    sync_seconds: float
+
+    def __init__(
+        self,
+        pcie_bytes_per_second: float | None = None,
+        host_bytes_per_second: float | None = None,
+        shared_bytes_per_second: float | None = None,
+        cpu_flops_per_second: float | None = None,
+        sync_seconds: float | None = None,
+        *,
+        bw_pcie_bps: float | None = None,
+        bw_cpu_bps: float | None = None,
+        bw_dram_total_bps: float | None = None,
+        f_cpu_flops: float | None = None,
+        t_sync_s: float | None = None,
+    ) -> None:
+        if bw_pcie_bps is not None:
+            if pcie_bytes_per_second is not None:
+                raise ValueError("duplicate pcie_bytes_per_second")
+            pcie_bytes_per_second = bw_pcie_bps
+        if pcie_bytes_per_second is None:
+            raise TypeError("missing pcie_bytes_per_second")
+        object.__setattr__(self, "pcie_bytes_per_second", pcie_bytes_per_second)
+        if bw_cpu_bps is not None:
+            if host_bytes_per_second is not None:
+                raise ValueError("duplicate host_bytes_per_second")
+            host_bytes_per_second = bw_cpu_bps
+        if host_bytes_per_second is None:
+            raise TypeError("missing host_bytes_per_second")
+        object.__setattr__(self, "host_bytes_per_second", host_bytes_per_second)
+        if bw_dram_total_bps is not None:
+            if shared_bytes_per_second is not None:
+                raise ValueError("duplicate shared_bytes_per_second")
+            shared_bytes_per_second = bw_dram_total_bps
+        if shared_bytes_per_second is None:
+            raise TypeError("missing shared_bytes_per_second")
+        object.__setattr__(self, "shared_bytes_per_second", shared_bytes_per_second)
+        if f_cpu_flops is not None:
+            if cpu_flops_per_second is not None:
+                raise ValueError("duplicate cpu_flops_per_second")
+            cpu_flops_per_second = f_cpu_flops
+        if cpu_flops_per_second is None:
+            raise TypeError("missing cpu_flops_per_second")
+        object.__setattr__(self, "cpu_flops_per_second", cpu_flops_per_second)
+        if t_sync_s is not None:
+            if sync_seconds is not None:
+                raise ValueError("duplicate sync_seconds")
+            sync_seconds = t_sync_s
+        if sync_seconds is None:
+            sync_seconds = 6e-6
+        object.__setattr__(self, "sync_seconds", sync_seconds)
+        self.__post_init__()
+
+    @property
+    def bw_pcie_bps(self) -> float:
+        return self.pcie_bytes_per_second
+
+    @property
+    def bw_cpu_bps(self) -> float:
+        return self.host_bytes_per_second
+
+    @property
+    def bw_dram_total_bps(self) -> float:
+        return self.shared_bytes_per_second
+
+    @property
+    def f_cpu_flops(self) -> float:
+        return self.cpu_flops_per_second
+
+    @property
+    def t_sync_s(self) -> float:
+        return self.sync_seconds
+
+    def __post_init__(self) -> None:
+        rates = (
+            self.pcie_bytes_per_second,
+            self.host_bytes_per_second,
+            self.shared_bytes_per_second,
+            self.cpu_flops_per_second,
+        )
+        if any(not math.isfinite(rate) or rate <= 0 for rate in rates):
+            raise ValueError("throughput must be finite and positive")
+        if not math.isfinite(self.sync_seconds) or self.sync_seconds < 0:
+            raise ValueError("synchronization time must be finite and nonnegative")
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,24 +148,41 @@ class RooflineDecision:
     """Per-step execution choice returned by :class:`OnlineRooflineSwitcher`."""
 
     path: ExecutionPath
-    q_star: float  # PCIe share in [0.0, 1.0] (1.0 for STREAM, 0.0 for CPU)
-    b_eff: int
-    b_star: float
+    stream_fraction: float  # PCIe share in [0.0, 1.0] (1.0 for STREAM, 0.0 for CPU)
+    effective_rows: int
+    crossover_rows: float  # Ideal compute/transfer crossover, excluding synchronization.
     est_cpu_s: float
     est_stream_s: float
     est_hybrid_s: float
     switched: bool
 
+    @property
+    def b_eff(self) -> int:
+        return self.effective_rows
+
+    @property
+    def q_star(self) -> float:
+        return self.stream_fraction
+
+    @property
+    def b_star(self) -> float:
+        return self.crossover_rows
+
 
 def crossover_batch_size(profile: HardwareProfile, bits: float) -> float:
-    """Closed-form crossover ``B*`` where GPU PCIe streaming beats CPU tile compute.
+    """Ideal crossover between GPU PCIe streaming and CPU tile compute.
 
-    When ``BW_pcie >= BW_cpu``, GPU streaming wins from ``B_eff = 1``. Otherwise:
+    This estimate excludes synchronization, segment size, hybrid execution and
+    hysteresis. Use the decision's path and timing estimates for a specific segment.
+
+    For a faster link the crossover is one row. Otherwise:
     ``B* = F_cpu * bits / (16 * BW_pcie)``.
     """
-    if profile.bw_pcie_bps >= profile.bw_cpu_bps:
+    if not math.isfinite(bits) or bits <= 0.0:
+        raise ValueError("bits must be finite and positive")
+    if profile.pcie_bytes_per_second >= profile.host_bytes_per_second:
         return 1.0
-    return (profile.f_cpu_flops * bits) / (16.0 * profile.bw_pcie_bps)
+    return (profile.cpu_flops_per_second * bits) / (16.0 * profile.pcie_bytes_per_second)
 
 
 class OnlineRooflineSwitcher:
@@ -104,11 +196,13 @@ class OnlineRooflineSwitcher:
         hysteresis_steps: int = 3,
         min_switch_gain: float = 0.10,
     ) -> None:
-        self._bw_pcie = initial.bw_pcie_bps
-        self._bw_cpu = initial.bw_cpu_bps
-        self._bw_dram = initial.bw_dram_total_bps
-        self._f_cpu = initial.f_cpu_flops
-        self._t_sync = initial.t_sync_s
+        if not 0 < ema_alpha <= 1 or not 0 <= min_switch_gain <= 1:
+            raise ValueError("invalid smoothing factor or switching threshold")
+        self._bw_pcie = initial.pcie_bytes_per_second
+        self._bw_cpu = initial.host_bytes_per_second
+        self._bw_dram = initial.shared_bytes_per_second
+        self._f_cpu = initial.cpu_flops_per_second
+        self._t_sync = initial.sync_seconds
         self._alpha = ema_alpha
         self._hysteresis = require_int(hysteresis_steps, "hysteresis_steps", minimum=1)
         self._min_gain = min_switch_gain
@@ -120,11 +214,11 @@ class OnlineRooflineSwitcher:
     def profile(self) -> HardwareProfile:
         """Current EMA-smoothed hardware profile."""
         return HardwareProfile(
-            bw_pcie_bps=self._bw_pcie,
-            bw_cpu_bps=self._bw_cpu,
-            bw_dram_total_bps=self._bw_dram,
-            f_cpu_flops=self._f_cpu,
-            t_sync_s=self._t_sync,
+            pcie_bytes_per_second=self._bw_pcie,
+            host_bytes_per_second=self._bw_cpu,
+            shared_bytes_per_second=self._bw_dram,
+            cpu_flops_per_second=self._f_cpu,
+            sync_seconds=self._t_sync,
         )
 
     def observe(
@@ -136,52 +230,62 @@ class OnlineRooflineSwitcher:
         cpu_flops: float | None = None,
     ) -> None:
         """Update bandwidth/compute EMAs from actual measured step timings."""
-        a = self._alpha
+        samples = (pcie_bps, cpu_bps, dram_total_bps, cpu_flops)
+        if any(value is not None and not math.isfinite(value) for value in samples):
+            raise ValueError("observations must be finite")
+        smoothing = self._alpha
         if pcie_bps is not None and pcie_bps > 0:
-            self._bw_pcie = (1.0 - a) * self._bw_pcie + a * pcie_bps
+            self._bw_pcie = (1.0 - smoothing) * self._bw_pcie + smoothing * pcie_bps
         if cpu_bps is not None and cpu_bps > 0:
-            self._bw_cpu = (1.0 - a) * self._bw_cpu + a * cpu_bps
+            self._bw_cpu = (1.0 - smoothing) * self._bw_cpu + smoothing * cpu_bps
         if dram_total_bps is not None and dram_total_bps > 0:
-            self._bw_dram = (1.0 - a) * self._bw_dram + a * dram_total_bps
+            self._bw_dram = (1.0 - smoothing) * self._bw_dram + smoothing * dram_total_bps
         if cpu_flops is not None and cpu_flops > 0:
-            self._f_cpu = (1.0 - a) * self._f_cpu + a * cpu_flops
+            self._f_cpu = (1.0 - smoothing) * self._f_cpu + smoothing * cpu_flops
 
     def decide(
         self,
         segment: SpilledSegment,
         *,
-        b_eff: int,
+        effective_rows: int | None = None,
+        b_eff: int | None = None,
         is_prefill: bool = False,
     ) -> RooflineDecision:
         """Select ``CPU``, ``STREAM``, or ``HYBRID(q*)`` with hysteresis."""
-        require_int(b_eff, "b_eff", minimum=1)
-        prof = self.profile
-        b_star = crossover_batch_size(prof, segment.bits)
+        if effective_rows is None:
+            effective_rows = b_eff
+        elif b_eff is not None:
+            raise ValueError("duplicate effective row count")
+        if effective_rows is None:
+            raise TypeError("missing effective row count")
+        require_int(effective_rows, "effective_rows", minimum=1)
+        profile = self.profile
+        crossover_rows = crossover_batch_size(profile, segment.bits)
 
         if segment.nbytes == 0:
             return RooflineDecision(
                 path=ExecutionPath.STREAM,
-                q_star=1.0,
-                b_eff=b_eff,
-                b_star=b_star,
+                stream_fraction=1.0,
+                effective_rows=effective_rows,
+                crossover_rows=crossover_rows,
                 est_cpu_s=0.0,
                 est_stream_s=0.0,
                 est_hybrid_s=0.0,
                 switched=False,
             )
 
-        t_stream = segment.nbytes / self._bw_pcie
-        t_cpu = (
+        transfer_seconds = segment.nbytes / self._bw_pcie
+        cpu_seconds = (
             max(
                 segment.nbytes / self._bw_cpu,
-                (2.0 * segment.num_params * b_eff) / self._f_cpu,
+                (2.0 * segment.num_params * effective_rows) / self._f_cpu,
             )
             + segment.num_sync_points * self._t_sync
         )
 
-        bw_cpu_eff = min(self._bw_cpu, (self._f_cpu * segment.bits) / (16.0 * b_eff))
-        q_star = self._bw_pcie / (self._bw_pcie + bw_cpu_eff)
-        t_hybrid = (
+        bw_cpu_eff = min(self._bw_cpu, (self._f_cpu * segment.bits) / (16.0 * effective_rows))
+        stream_fraction = self._bw_pcie / (self._bw_pcie + bw_cpu_eff)
+        hybrid_seconds = (
             max(
                 segment.nbytes / (self._bw_pcie + bw_cpu_eff),
                 segment.nbytes / self._bw_dram,
@@ -189,22 +293,24 @@ class OnlineRooflineSwitcher:
             + segment.num_sync_points * self._t_sync
         )
 
-        # Prefill always streams spilled weights to GPU (amortizes bytes across chunk).
-        if is_prefill:
-            chosen = ExecutionPath.STREAM
-        else:
-            candidates = {
-                ExecutionPath.CPU: t_cpu,
-                ExecutionPath.STREAM: t_stream,
-                ExecutionPath.HYBRID: t_hybrid,
-            }
-            chosen = min(candidates, key=lambda p: candidates[p])
-
         times = {
-            ExecutionPath.CPU: t_cpu,
-            ExecutionPath.STREAM: t_stream,
-            ExecutionPath.HYBRID: t_hybrid,
+            ExecutionPath.CPU: cpu_seconds,
+            ExecutionPath.STREAM: transfer_seconds,
+            ExecutionPath.HYBRID: hybrid_seconds,
         }
+        # Prefill uses a separate policy and must not change the decode streak.
+        if is_prefill:
+            return RooflineDecision(
+                path=ExecutionPath.STREAM,
+                stream_fraction=1.0,
+                effective_rows=effective_rows,
+                crossover_rows=crossover_rows,
+                est_cpu_s=cpu_seconds,
+                est_stream_s=transfer_seconds,
+                est_hybrid_s=hybrid_seconds,
+                switched=False,
+            )
+        chosen = min(times, key=times.__getitem__)
         switched = False
         if self._active_path is None:
             self._active_path = chosen
@@ -235,16 +341,16 @@ class OnlineRooflineSwitcher:
         final_q = (
             1.0
             if final_path is ExecutionPath.STREAM
-            else (0.0 if final_path is ExecutionPath.CPU else q_star)
+            else (0.0 if final_path is ExecutionPath.CPU else stream_fraction)
         )
         return RooflineDecision(
             path=final_path,
-            q_star=final_q,
-            b_eff=b_eff,
-            b_star=b_star,
-            est_cpu_s=t_cpu,
-            est_stream_s=t_stream,
-            est_hybrid_s=t_hybrid,
+            stream_fraction=final_q,
+            effective_rows=effective_rows,
+            crossover_rows=crossover_rows,
+            est_cpu_s=cpu_seconds,
+            est_stream_s=transfer_seconds,
+            est_hybrid_s=hybrid_seconds,
             switched=switched,
         )
 

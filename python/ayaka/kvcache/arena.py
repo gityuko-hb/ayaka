@@ -16,7 +16,7 @@ from __future__ import annotations
 import heapq
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from ayaka.core.errors import CapacityError, EngineError
 from ayaka.utils.validation import require_int
@@ -76,6 +76,7 @@ class UnifiedArena:
         self._used_kv = 0
         self._used_tile = 0
         self._pending_count = 0
+        self._retired: list[tuple[int, int]] = []
 
     @property
     def capacity(self) -> int:
@@ -123,6 +124,8 @@ class UnifiedArena:
     def acquire(self, band: BandKind, count: int) -> tuple[int, ...]:
         """Acquire ``count`` virtual pages in ``band``, failing fast without partial mutation."""
         n = require_int(count, "count", minimum=0)
+        if not isinstance(cast("object", band), BandKind):
+            raise TypeError("unknown page band")
         if n == 0:
             return ()
         middle = self._free_middle_slots()
@@ -203,16 +206,30 @@ class UnifiedArena:
         vpages: Sequence[int],
         *,
         fwd_id: int | None = None,
+        step_id: int | None = None,
     ) -> None:
         """Logically free ``vpages`` immediately; defer physical reuse until ``fwd_id`` retires."""
-        # Atomic validation pass
+        if step_id is not None:
+            if fwd_id is not None:
+                raise ValueError("supply only one step identifier")
+            fwd_id = step_id
+        if fwd_id is not None:
+            require_int(fwd_id, "step_id", minimum=0)
+            if any(lo <= fwd_id <= hi for lo, hi in self._retired):
+                raise ValueError("cannot defer release to an already processed step")
+        if not isinstance(cast("object", band), BandKind):
+            raise TypeError("unknown page band")
+        vpages = tuple(vpages)
+        if len(set(vpages)) != len(vpages):
+            raise ValueError("duplicate page in release")
         for vp in vpages:
+            require_int(vp, "page", minimum=1)
             entry = self._v2p.get(vp)
             if entry is None:
-                raise ValueError(f"vpage {vp} is not live in arena")
+                raise ValueError(f"vpage {vp} is not owned by the arena")
             if entry[0] is not band:
                 raise ValueError(
-                    f"vpage {vp} belongs to {entry[0].value}, cannot free from {band.value}"
+                    f"vpage {vp} is owned by {entry[0].value}, cannot free from {band.value}"
                 )
 
         for vp in vpages:
@@ -231,6 +248,16 @@ class UnifiedArena:
 
     def on_step_processed(self, fwd_id: int) -> int:
         """Retire all physical pages deferred on ``fwd_id`` and return the count reclaimed."""
+        require_int(fwd_id, "fwd_id", minimum=0)
+        start = end = fwd_id
+        ranges: list[tuple[int, int]] = []
+        for lo, hi in self._retired:
+            if hi + 1 < start or lo > end + 1:
+                ranges.append((lo, hi))
+            else:
+                start, end = min(start, lo), max(end, hi)
+        ranges.append((start, end))
+        self._retired = ranges
         entries = self._pending.pop(fwd_id, None)
         if not entries:
             return 0
@@ -338,6 +365,10 @@ class UnifiedArena:
             or counts[BandKind.TILE] != self._used_tile
         ):
             raise EngineError("arena band counters disagree with v2p table")
+        for entries in self._pending.values():
+            for band, page, phys in entries:
+                if self._p2v[phys] != (band, page) or page in self._v2p:
+                    raise EngineError("pending page ownership is inconsistent")
         pending_total = sum(len(v) for v in self._pending.values())
         if pending_total != self._pending_count:
             raise EngineError("arena pending_count disagrees with pending map")

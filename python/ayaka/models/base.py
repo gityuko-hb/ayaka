@@ -72,7 +72,8 @@ if TYPE_CHECKING:
     from ayaka.memory.placement import WeightRole
     from ayaka.ops.backend import OpsBackend
     from ayaka.weights.mapping import WeightMapping
-    from ayaka.weights.quant import QuantFormat, QuantPlan
+    from ayaka.weights.quant import QuantFormat
+    from ayaka.weights.quant_plan import QuantPlan
 
 __all__ = ["CausalLM"]
 
@@ -128,7 +129,7 @@ class CausalLM(nn.Module, ABC):
     ) -> None:
         super().__init__()
         from ayaka.layers.quantization.method import quant_method
-        from ayaka.weights.quant import QuantPlan as _QuantPlan
+        from ayaka.weights.quant_plan import QuantPlan as _QuantPlan
 
         effective_plan = quant_plan if quant_plan is not None else _QuantPlan.uniform(quant)
         for producer in effective_plan.producers:

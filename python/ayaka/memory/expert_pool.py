@@ -6,7 +6,7 @@ import heapq
 from collections import OrderedDict
 from dataclasses import dataclass
 from itertools import batched
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import torch
 from torch.nn import functional
@@ -41,6 +41,8 @@ class ExpertPool:
 
     Each layer supplies its own stable key and CPU views of its immutable parameters.
     A consumer must finish enqueueing reads of a yielded batch before requesting the next.
+    Optional LFU counts uses since each expert became resident, breaking ties
+    by recency. A group being staged keeps its slots until it has been consumed.
     Counters count distinct (layer, expert) requests per routing step, including warm hits.
     """
 
@@ -52,7 +54,12 @@ class ExpertPool:
         *,
         dtype: torch.dtype,
         device: torch.device | str,
+        eviction: Literal["lru", "lfu"] = "lru",
     ) -> None:
+        if eviction not in ("lru", "lfu"):
+            raise ValueError("eviction must be lru or lfu")
+        self._eviction = eviction
+        self._frequency: dict[tuple[object, int], int] = {}
         self.capacity = require_int(slots, "slots", minimum=1)
         self.hidden_size = require_int(hidden_size, "hidden_size", minimum=1)
         self.intermediate_size = require_int(intermediate_size, "intermediate_size", minimum=1)
@@ -76,11 +83,28 @@ class ExpertPool:
     def clear(self) -> None:
         """Invalidate every slot after reloading weights and restart accounting."""
         self._lru.clear()
+        self._frequency.clear()
         self.hits = self.misses = 0
 
-    def _upload(self, key: tuple[object, int], gate_up: torch.Tensor, down: torch.Tensor) -> int:
+    def _upload(
+        self,
+        key: tuple[object, int],
+        gate_up: torch.Tensor,
+        down: torch.Tensor,
+        protected: set[int] | None,
+    ) -> int:
         if len(self._lru) == self.capacity:
-            _, slot = self._lru.popitem(last=False)
+            if self._eviction == "lfu":
+                candidates = (
+                    resident
+                    for resident in self._lru
+                    if protected is None or resident[0] != key[0] or resident[1] not in protected
+                )
+                victim = min(candidates, key=self._frequency.__getitem__)
+                slot = self._lru.pop(victim)
+                del self._frequency[victim]
+            else:
+                _, slot = self._lru.popitem(last=False)
         else:
             slot = len(self._lru)
         expert = key[1]
@@ -92,6 +116,8 @@ class ExpertPool:
             self.clear()
             raise
         self._lru[key] = slot
+        if self._eviction == "lfu":
+            self._frequency[key] = 1
         self.misses += 1
         return slot
 
@@ -134,6 +160,8 @@ class ExpertPool:
             key = (layer, expert)
             if key in self._lru:
                 self._lru.move_to_end(key)
+                if self._eviction == "lfu":
+                    self._frequency[key] += 1
                 hits.append(expert)
             else:
                 misses.append(expert)
@@ -154,16 +182,18 @@ class ExpertPool:
         # loading the misses cannot evict them. Keep one product shape for
         # mixed and cold decode so BF16 rounding does not depend on cache state.
         if hits and misses and len(positions) <= self.capacity:
+            protected = set(positions) if self._eviction == "lfu" else None
             for expert in misses:
-                self._upload((layer, expert), gate_up, down)
+                self._upload((layer, expert), gate_up, down, protected)
             yield routes(list(positions))
             return
 
         if hits:
             yield routes(hits)
         for group in batched(misses, self.capacity, strict=False):
+            protected = set(group) if self._eviction == "lfu" else None
             for expert in group:
-                self._upload((layer, expert), gate_up, down)
+                self._upload((layer, expert), gate_up, down, protected)
             yield routes(group)
 
 

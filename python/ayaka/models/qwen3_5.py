@@ -42,7 +42,8 @@ if TYPE_CHECKING:
     from ayaka.layers.quantization.method import QuantMethod
     from ayaka.memory.placement import WeightRole
     from ayaka.ops.backend import OpsBackend
-    from ayaka.weights.quant import QuantFormat, QuantPlan
+    from ayaka.weights.quant import QuantFormat
+    from ayaka.weights.quant_plan import QuantPlan
 
 __all__ = ["Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration"]
 

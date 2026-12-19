@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+import itertools
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 import torch
 from torch.nn import functional
@@ -18,9 +19,12 @@ if TYPE_CHECKING:
     from ayaka.ops.linear_attention import GDNCommitMode
 
 __all__ = [
+    "GatedDeltaFactors",
+    "LinearVerifyScratch",
     "causal_conv1d",
     "gated_delta_commit_factors",
     "gated_delta_rule",
+    "gated_delta_verify",
     "gated_delta_verify_factor",
     "kda_recurrence",
     "validate_conv1d_inputs",
@@ -197,7 +201,9 @@ def validate_delta_inputs(
     require_like(op, "k", k, (rows, num_k_heads, k_dim), q.dtype)
     require_like(op, "v", v, (rows, num_v_heads, v_dim), q.dtype)
     require_like(op, "out", out, (rows, num_v_heads, v_dim), q.dtype)
-    if num_k_heads == 0 or num_v_heads % num_k_heads:
+    if not k_dim or not v_dim:
+        raise BackendError(f"{op}: key and value widths must be positive")
+    if num_k_heads == 0 or num_v_heads == 0 or num_v_heads % num_k_heads:
         raise BackendError(
             f"{op}: num_v_heads ({num_v_heads}) must be a positive multiple of "
             f"num_k_heads ({num_k_heads})"
@@ -524,3 +530,170 @@ def gated_delta_commit_factors(
                 w = torch.exp(g_last - stash_g_cum[row]).view(num_v_heads, 1, 1)
                 state = state + w * (stash_k[row].unsqueeze(-1) * stash_u[row].unsqueeze(-2))
         ssm_state[slot].copy_(state.to(ssm_state.dtype))
+
+
+class GatedDeltaFactors(NamedTuple):
+    """Per-token updates that allow later replay of an accepted prefix."""
+
+    keys: torch.Tensor
+    updates: torch.Tensor
+    decay: torch.Tensor
+    slots: tuple[int, ...]
+    offsets: tuple[int, ...]
+
+
+def gated_delta_verify(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    ssm_state: torch.Tensor,
+    state_slots: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    *,
+    scale: float | None = None,
+    use_qk_l2norm: bool = True,
+) -> tuple[torch.Tensor, GatedDeltaFactors]:
+    """Evaluate linear draft chains, leaving all live slots untouched.
+
+    Slot zero is padding. Empty chains are permitted. Offsets must cover all
+    rows and active slots must be distinct. The scratch contains no full
+    per-token state snapshots.
+    """
+    op = "linear_attention.gated_delta_verify"
+    output = torch.zeros_like(v)
+    rows, key_heads, value_heads, key_width, _ = validate_delta_inputs(
+        op, q, k, v, g, beta, ssm_state, state_slots, output, per_channel_g=False
+    )
+    require_index_tensor(op, "cu_seqlens", cu_seqlens, ndim=1)
+    offsets = tuple(_host_ints(cu_seqlens))
+    slots = tuple(_host_ints(state_slots))
+    if (
+        len(offsets) != len(slots) + 1
+        or offsets[0] != 0
+        or offsets[-1] != rows
+        or any(start > stop for start, stop in itertools.pairwise(offsets))
+    ):
+        raise BackendError(f"{op}: offsets must partition all draft rows")
+    if any(slot < 0 or slot >= ssm_state.shape[0] for slot in slots):
+        raise BackendError(f"{op}: slot outside the state pool")
+    active = [slot for slot in slots if slot]
+    if len(set(active)) != len(active):
+        raise BackendError(f"{op}: duplicate active slot")
+    queries = q.float()
+    keys = k.float()
+    if use_qk_l2norm:
+        queries = _l2_normalize(queries)
+        keys = _l2_normalize(keys)
+    queries = queries * (key_width**-0.5 if scale is None else scale)
+    repeat = value_heads // key_heads
+    keys = keys.repeat_interleave(repeat, dim=1)
+    queries = queries.repeat_interleave(repeat, dim=1)
+    decay = torch.exp(g.float())
+    updates = torch.zeros_like(v, dtype=torch.float32)
+    for request, slot in enumerate(slots):
+        if slot == 0:
+            continue
+        state = ssm_state[slot].float()
+        for row in range(offsets[request], offsets[request + 1]):
+            decayed = state * decay[row, :, None, None]
+            key = keys[row].unsqueeze(-1)
+            prediction = (decayed * key).sum(dim=-2)
+            update = (v[row].float() - prediction) * beta[row].float().unsqueeze(-1)
+            updates[row].copy_(update)
+            state = decayed + key * update.unsqueeze(-2)
+            output[row].copy_((state * queries[row].unsqueeze(-1)).sum(dim=-2))
+    return output, GatedDeltaFactors(keys, updates, decay, slots, offsets)
+
+
+class LinearVerifyScratch:
+    """Single-use Torch reference for resolving or discarding verified chains.
+
+    Callers serialize access to the state pool. Keep one snapshot per active
+    request so stale results cannot overwrite a newer state, even in inference
+    mode where tensor version counters are unavailable.
+    """
+
+    def __init__(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        ssm_state: torch.Tensor,
+        state_slots: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        *,
+        scale: float | None = None,
+        use_qk_l2norm: bool = True,
+        slot_generations: list[int] | None = None,
+    ) -> None:
+        # Supply the allocator's live list if slots may be recycled before resolution.
+        # Otherwise the caller must pin the slots through commit or discard.
+        if slot_generations is not None and len(slot_generations) != ssm_state.shape[0]:
+            raise BackendError("expected one generation per state slot")
+        self._generations = slot_generations
+        self.output, self._factors = gated_delta_verify(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            ssm_state,
+            state_slots,
+            cu_seqlens,
+            scale=scale,
+            use_qk_l2norm=use_qk_l2norm,
+        )
+        self._pool = ssm_state
+        self._initial = {slot: ssm_state[slot].clone() for slot in self._factors.slots if slot}
+        self._epochs = (
+            {slot: slot_generations[slot] for slot in self._initial}
+            if slot_generations is not None
+            else {}
+        )
+        self._finished = False
+
+    def _check_open(self) -> None:
+        if self._finished:
+            raise BackendError("draft verification has already been resolved")
+
+    def discard(self) -> None:
+        """Reject every draft without writing to the state pool."""
+        self._check_open()
+        self._finished = True
+        self._initial.clear()
+        self._epochs.clear()
+        self._generations = None
+
+    def commit(self, accepted: tuple[int, ...]) -> None:
+        """Replay the requested prefix for each chain after validating the whole batch."""
+        self._check_open()
+        factors = self._factors
+        if len(accepted) != len(factors.slots):
+            raise BackendError("expected one accepted count per chain")
+        pending: dict[int, torch.Tensor] = {}
+        for index, (slot, count) in enumerate(zip(factors.slots, accepted, strict=True)):
+            start = factors.offsets[index]
+            length = factors.offsets[index + 1] - start
+            if type(count) is not int or not 0 <= count <= length or (not slot and count):
+                raise BackendError("invalid accepted prefix length")
+            if count == 0:
+                continue
+            if self._generations is not None and (
+                slot >= len(self._generations) or self._generations[slot] != self._epochs[slot]
+            ):
+                raise BackendError("recurrent slot generation changed after verification")
+            if not torch.equal(self._initial[slot], self._pool[slot]):
+                raise BackendError("recurrent state changed after verification")
+            state = self._initial[slot].float()
+            for row in range(start, start + count):
+                state = state * factors.decay[row, :, None, None] + factors.keys[row].unsqueeze(
+                    -1
+                ) * factors.updates[row].unsqueeze(-2)
+            pending[slot] = state
+        for slot, state in pending.items():
+            self._pool[slot].copy_(state)
+        self.discard()

@@ -17,6 +17,7 @@ from ayaka.kvcache.prefix.hashing import (
     chain_digests,
     image_span_block_aux,
     root_digest,
+    root_digest_v1,
 )
 
 pytestmark = pytest.mark.unit
@@ -176,3 +177,100 @@ def test_multimodal_per_block_aux_preserves_text_prefix_and_isolates_image_block
     assert digests_a[1] != plain[1]
     assert digests_a[1] != digests_b[1]
     assert digests_a[2] != digests_b[2]
+
+
+def test_nondefault_identity_uses_a_length_prefixed_extended_root() -> None:
+    identity = replace(
+        _IDENTITY, adapter_id="ab", weights_revision="cd", num_loops=2, host_codec="fp8"
+    )
+
+    def field(value: bytes) -> bytes:
+        return struct.pack("<I", len(value)) + value
+
+    payload = (
+        field(b"tiny/abc")
+        + field(b"fp16")
+        + field(b"raw")
+        + struct.pack("<III", 4, 2, 0)
+        + field(b"ab")
+        + field(b"cd")
+        + struct.pack("<I", 2)
+        + field(b"fp8")
+        + field(b"tenant")
+    )
+    assert root_digest(identity, "tenant") == hashlib.blake2b(payload, digest_size=16).digest()
+    identities = [
+        _IDENTITY,
+        replace(_IDENTITY, adapter_id="ab"),
+        replace(_IDENTITY, weights_revision="ab"),
+        replace(_IDENTITY, num_loops=2),
+        replace(_IDENTITY, host_codec="fp8"),
+        identity,
+        replace(identity, adapter_id="a", weights_revision="bcd"),
+    ]
+    assert len({root_digest(item, "tenant") for item in identities}) == len(identities)
+
+
+def test_image_blocks_preserve_plain_prefix_and_separate_image_positions() -> None:
+    root = root_digest(_IDENTITY, None)
+    tokens = list(range(16))
+    span = ImageSpan(image_index=1, token_offset=4, token_count=6)
+    first = image_span_block_aux([span], ["ignored", "first"], 4)
+    changed = image_span_block_aux([span], ["ignored", "second"], 4)
+    moved = image_span_block_aux([replace(span, token_offset=5)], ["ignored", "first"], 4)
+    assert set(first) == {1, 2}
+    plain = chain_digests(root, tokens, 4)
+    chains = [
+        chain_digests(root, tokens, 4, block_aux=metadata) for metadata in (first, changed, moved)
+    ]
+    for chain in chains:
+        assert chain[0] == plain[0]
+    for index in (1, 2, 3):
+        assert len({chain[index] for chain in [plain, *chains]}) == 4
+    assert chains[0][1] != chain_digests(plain[0], tokens[4:8], 4, aux=first[1])[0]
+
+
+def test_reject_missing_or_ambiguous_image_identity() -> None:
+    with pytest.raises(ValueError, match="digest"):
+        image_span_block_aux([ImageSpan(1, 0, 1)], ["only"], 4)
+    with pytest.raises(ValueError, match="lookahead"):
+        chain_digests(bytes(16), [1, 2, 3, 4, 5], 4, lookahead=1, block_aux={0: b"image"})
+
+
+@pytest.mark.parametrize("cut", [1, 2, 3])
+def test_chunked_image_digest_preserves_global_positions(cut: int) -> None:
+    root = root_digest(_IDENTITY, None)
+    tokens = list(range(16))
+    metadata = image_span_block_aux(
+        [ImageSpan(image_index=0, token_offset=6, token_count=7)], ["img"], 4
+    )
+    first = chain_digests(root, tokens[: cut * 4], 4, block_aux=metadata)
+    last = chain_digests(first[-1], tokens[cut * 4 :], 4, block_aux=metadata, first_block=cut)
+    assert first + last == chain_digests(root, tokens, 4, block_aux=metadata)
+    with pytest.raises(ValueError, match="first_block"):
+        chain_digests(root, tokens, 4, first_block=-1)
+
+
+def test_legacy_fixed_vectors_catch_a_silent_format_change() -> None:
+    # Recomputed from the layout in the module docstring; change only with a version bump.
+    root = root_digest_v1(_IDENTITY, None)
+    chain = chain_digests(root, [1, 2, 3, 4, 5, 6, 7, 8], 4)
+
+    assert root.hex() == "e499ceb10cddaf9c9f88fe08f2c238e3"
+    assert [d.hex() for d in chain] == [
+        "257c3f2ae96f095040cb36829f09ddd8",
+        "f730581d6ee5e1dfd1a551222619e215",
+    ]
+
+
+def test_image_geometry_matches_native_default_grid() -> None:
+    root = root_digest(ChainRoot("qwen3-8b", "bf16", "raw", 4), "tenant-a")
+    span = ImageSpan(0, 2, 5)
+    metadata = image_span_block_aux([span], ["deadbeef"], 4)
+    tokens = list(range(10, 101, 10))
+    chain = chain_digests(root, tokens, 4, aux=b"global-aux", block_aux=metadata)
+    assert [digest.hex() for digest in chain] == [
+        "808a69ffd257079e5af1a1312b4b7e8f",
+        "e15db959bd150b2402e89bc84297234b",
+    ]
+    assert metadata != image_span_block_aux([replace(span, grid_thw=(1, 1, 5))], ["deadbeef"], 4)

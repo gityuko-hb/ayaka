@@ -120,7 +120,7 @@ pub fn root_digest(root: &ChainRoot, salt: Option<&str>) -> Digest16 {
 }
 
 /// Build per-block auxiliary bytes for blocks overlapping multimodal `(token_offset, token_count)`
-/// spans, matching `image_span_block_aux` in Python byte-for-byte.
+/// spans with the default (1, 1, 1) grid. For other grids pass Python-framed metadata.
 pub fn image_span_block_aux(
     image_spans: &[(usize, usize)],
     image_digests: &[&str],
@@ -140,7 +140,16 @@ pub fn image_span_block_aux(
     }
     let mut out: FxHashMap<usize, Vec<u8>> = FxHashMap::default();
     for (&(start_tok, token_count), &img_sha256) in image_spans.iter().zip(image_digests.iter()) {
-        let end_tok = start_tok.saturating_add(token_count);
+        if img_sha256.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "image digest must be nonempty".into(),
+            ));
+        }
+        let count = u32::try_from(token_count)
+            .map_err(|_| CoreError::InvalidArgument("image too large".into()))?;
+        let end_tok = start_tok
+            .checked_add(token_count)
+            .ok_or_else(|| CoreError::InvalidArgument("image span overflow".into()))?;
         if end_tok <= start_tok {
             continue;
         }
@@ -155,6 +164,13 @@ pub fn image_span_block_aux(
             let len = u32::try_from(bytes.len()).expect("entry length fits in u32");
             buf.extend_from_slice(&len.to_le_bytes());
             buf.extend_from_slice(bytes);
+            let offset = i64::try_from(start_tok as i128 - blk_start as i128)
+                .map_err(|_| CoreError::InvalidArgument("image offset too large".into()))?;
+            buf.extend_from_slice(&offset.to_le_bytes());
+            buf.extend_from_slice(&count.to_le_bytes());
+            for _ in 0..3 {
+                buf.extend_from_slice(&1u32.to_le_bytes());
+            }
         }
     }
     Ok(out)
@@ -184,21 +200,21 @@ pub fn chain_digests_into(
     let mut previous = parent;
     for index in 0..full {
         let mut hasher = Blake2b16::new();
+        let metadata = block_aux.and_then(|map| map.get(&index));
+        if metadata.is_some() {
+            hasher.update(b"ayaka.block.v2\0");
+        }
         hasher.update(previous.as_bytes());
         let start = index * block_size;
         let end = start + block_size + lookahead;
         for &tok in &tokens[start..end] {
             hasher.update(tok.to_le_bytes());
         }
-        if !aux.is_empty() {
+        if let Some(bytes) = metadata {
+            update_field(&mut hasher, aux);
+            update_field(&mut hasher, bytes);
+        } else {
             hasher.update(aux);
-        }
-        if let Some(map) = block_aux {
-            if let Some(per_block) = map.get(&index) {
-                if !per_block.is_empty() {
-                    hasher.update(per_block);
-                }
-            }
         }
         previous = finalize16(hasher);
         out.push(previous);
@@ -215,7 +231,9 @@ pub fn chain_digests(
     block_aux: Option<&FxHashMap<usize, Vec<u8>>>,
 ) -> Vec<Digest16> {
     let mut out = Vec::new();
-    chain_digests_into(parent, tokens, block_size, lookahead, aux, block_aux, &mut out);
+    chain_digests_into(
+        parent, tokens, block_size, lookahead, aux, block_aux, &mut out,
+    );
     out
 }
 
@@ -262,7 +280,7 @@ mod tests {
         let aux_map = image_span_block_aux(&[(2, 5)], &["deadbeef"], 4).unwrap();
         let c3 = chain_digests(d1_salt, &toks, 4, 0, b"global-aux", Some(&aux_map));
         assert_eq!(c3.len(), 2);
-        assert_eq!(c3[0].to_hex(), "6c5f1886e0766221e3341322540c9496");
-        assert_eq!(c3[1].to_hex(), "fe5e8808d9384b4859f43d9248cf6f6e");
+        assert_eq!(c3[0].to_hex(), "808a69ffd257079e5af1a1312b4b7e8f");
+        assert_eq!(c3[1].to_hex(), "e15db959bd150b2402e89bc84297234b");
     }
 }

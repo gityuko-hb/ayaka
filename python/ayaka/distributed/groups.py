@@ -218,6 +218,8 @@ class TorchProcessGroup:
         self._group = group
         self._world_size = int(dist.get_world_size(group))
         self._rank = int(dist.get_rank(group))
+        if self._rank < 0 or self._world_size < 1:
+            raise ValueError("this rank must belong to the process group")
 
     @property
     def world_size(self) -> int:
@@ -228,13 +230,16 @@ class TorchProcessGroup:
         return self._rank
 
     def all_reduce_sum(self, tensor: Tensor) -> Tensor:
-        out = tensor.clone()
+        out = tensor.clone(memory_format=torch.contiguous_format)
         self._dist.all_reduce(out, op=self._dist.ReduceOp.SUM, group=self._group)
         return out
 
     def all_gather(self, tensor: Tensor, *, dim: int = -1) -> Tensor:
-        bufs = [torch.empty_like(tensor) for _ in range(self._world_size)]
-        self._dist.all_gather(bufs, tensor.contiguous(), group=self._group)
+        if not -tensor.ndim <= dim < tensor.ndim:
+            raise ValueError("invalid gather dimension")
+        source = tensor.contiguous()
+        bufs = [torch.empty_like(source) for _ in range(self._world_size)]
+        self._dist.all_gather(bufs, source, group=self._group)
         return torch.cat(bufs, dim=dim)
 
     def all_to_all(self, chunks: Sequence[Tensor]) -> list[Tensor]:

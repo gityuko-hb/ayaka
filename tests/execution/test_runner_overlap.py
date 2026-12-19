@@ -11,7 +11,7 @@ from ayaka.configs.scheduler import SchedulerConfig
 from ayaka.core.params import SamplingParams
 from ayaka.core.request import TokenizedRequest
 from ayaka.core.types import ForwardMode, RequestId
-from ayaka.scheduler.composer import MixedBudgetComposer, StepComposer
+from ayaka.scheduler.composer import MixedBudgetComposer, StepStrategy
 from ayaka.scheduler.scheduler import Scheduler
 
 torch: Any = pytest.importorskip("torch")
@@ -57,7 +57,7 @@ def _make_overlap_pair(
         max_tokens_per_step=max_tokens_per_step,
         max_in_flight=max_in_flight,
     )
-    step_composer: StepComposer | None = (
+    step_composer: StepStrategy | None = (
         MixedBudgetComposer() if composer == "mixed_budget" else None
     )
     scheduler = Scheduler(

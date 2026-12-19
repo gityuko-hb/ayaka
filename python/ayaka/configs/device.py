@@ -51,7 +51,7 @@ class DeviceConfig(ConfigMixin):
             duplicates; sizes above the engine's running requests are dropped. A decode step
             replays the smallest bucket that holds it. Validated even when ``cuda_graph`` is off.
         vision_load: When to load a multimodal vision encoder (``"eager"`` at startup or
-            ``"lazy"`` on the first image request).
+            ``"lazy"`` only while encoding uncached images).
 
     Raises:
         TypeError: If a field has the wrong type (a raw string for ``dtype``, a

@@ -21,6 +21,7 @@ if TYPE_CHECKING:
         L3Store,
     )
     from ayaka.cluster.lease_renewer import AsyncLeaseRenewer
+    from ayaka.cluster.leases import RequestLease, RequestLeases
     from ayaka.cluster.pd_mutex import (
         ExpiredLease,
         FencedTransferGuard,
@@ -117,6 +118,8 @@ __all__ = [
     "PipelinedHandoffMessage",
     "PrefillRoleCoordinator",
     "PrefillTransferState",
+    "RequestLease",
+    "RequestLeases",
     "ShmChunkDescriptor",
     "ShmCompressedTransport",
     "SoftHint",
@@ -129,6 +132,7 @@ __all__ = [
 ]
 
 _EXPORTS = {
+    "leases": ("RequestLease", "RequestLeases"),
     "admission": ("DecodeAdmissionGate", "HeadroomReservation"),
     "l3_store": (
         "InMemoryL3Store",

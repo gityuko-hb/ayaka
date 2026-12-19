@@ -21,11 +21,11 @@ Importing this module does not import torch.
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, NamedTuple, cast
 
 from ayaka.core.types import KVLayoutKind
+from ayaka.kvcache._hadamard import walsh_hadamard_transform
 from ayaka.utils.dtypes import COMPUTE_DTYPES, DType
 from ayaka.utils.math_utils import div_ceil
 from ayaka.utils.torch_utils import require_torch, resolve_device
@@ -368,26 +368,6 @@ class RdmaSlabDescriptor:
     is_sealed: bool = True
 
 
-def _fwht_last_dim(x: Tensor) -> Tensor:
-    """Orthonormal Sylvester Walsh-Hadamard transform along the last dimension."""
-    dim = int(x.shape[-1])
-    block = dim & -dim
-    orig_shape = x.shape
-    y = x.reshape(*orig_shape[:-1], dim // block, block)
-    stride = 1
-    while stride < block:
-        y = y.reshape(*y.shape[:-1], block // (2 * stride), 2, stride)
-        left = y[..., 0, :]
-        right = y[..., 1, :]
-        y = left.new_empty(y.shape)
-        y[..., 0, :] = left + right
-        y[..., 1, :] = left - right
-        y = y.reshape(*orig_shape[:-1], dim // block, block)
-        stride *= 2
-    y = y * (1.0 / math.sqrt(block))
-    return y.reshape(orig_shape)
-
-
 def _rademacher_signs(head_dim: int, seed: int, device: Any) -> Tensor:
     """Deterministic ``{+1, -1}`` Rademacher sign vector matching ``WhtInt4HostCodec``."""
     torch = require_torch(capability="sealkv")
@@ -400,10 +380,21 @@ def _rademacher_signs(head_dim: int, seed: int, device: Any) -> Tensor:
 
 def _pairwise_mean_16_torch(x: Tensor) -> Tensor:
     """Bit-exact 4-stage pairwise FP32 mean across dim=-3 (size 16)."""
-    s0 = x[..., 0::2, :, :] + x[..., 1::2, :, :]
-    p0 = s0[..., 0::2, :, :] + s0[..., 1::2, :, :]
-    q0 = p0[..., 0::2, :, :] + p0[..., 1::2, :, :]
-    return (q0[..., 0, :, :] + q0[..., 1, :, :]) * (1.0 / 16.0)
+    pair_sums = x[..., 0::2, :, :] + x[..., 1::2, :, :]
+    quartet_sums = pair_sums[..., 0::2, :, :] + pair_sums[..., 1::2, :, :]
+    octet_sums = quartet_sums[..., 0::2, :, :] + quartet_sums[..., 1::2, :, :]
+    return (octet_sums[..., 0, :, :] + octet_sums[..., 1, :, :]) * (1.0 / 16.0)
+
+
+def _validate_signs(signs: Tensor, blocks: Tensor, head_dim: int) -> None:
+    """Check one shared vector per reference call, outside the block loop."""
+    torch = require_torch(capability="sealkv")
+    if signs.shape != (head_dim,) or signs.dtype != torch.float32 or signs.device != blocks.device:
+        raise ValueError(
+            "signs must be a float32 vector on the block device with one entry per head dimension"
+        )
+    if not (signs.abs() == 1).all().item():
+        raise ValueError("signs must contain only -1 or +1")
 
 
 def sealkv_seal_reference(
@@ -412,7 +403,7 @@ def sealkv_seal_reference(
     *,
     bits: int,
 ) -> Tensor:
-    """Pure-PyTorch bit-exact reference implementation of SealKV block sealing.
+    """Torch reference implementation of SealKV block sealing.
 
     Args:
         raw_blocks: ``[N, 16, num_kv_heads, head_dim]`` in BF16/FP16/FP32.
@@ -424,75 +415,83 @@ def sealkv_seal_reference(
     """
     torch = require_torch(capability="sealkv")
 
-    n, blk_size, num_kv_heads, head_dim = raw_blocks.shape
+    num_blocks, blk_size, num_kv_heads, head_dim = raw_blocks.shape
     if blk_size != SEALKV_BLOCK_SIZE:
         raise ValueError(f"SealKV requires block_size={SEALKV_BLOCK_SIZE}, got {blk_size}")
     rec_bytes = sealkv_record_bytes(head_dim, bits)
+    _validate_signs(signs, raw_blocks, head_dim)
+    if raw_blocks.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError("raw blocks must use a floating-point compute dtype")
     device = raw_blocks.device
 
-    # 1. Orthonormal RHT
-    rot = _fwht_last_dim(raw_blocks.float() * signs.float())  # [N, 16, H, D]
+    rotated = walsh_hadamard_transform(raw_blocks.float() * signs.float())  # [N, 16, H, D]
 
-    # 2. Deterministic pairwise FP32 BMS across 16 tokens
-    mu = _pairwise_mean_16_torch(rot)  # [N, H, D]
-    amax = mu.abs().amax(dim=-1, keepdim=True)  # [N, H, 1]
-    m_raw = torch.where(amax > 0.0, (amax / 7.0).clamp(max=65504.0), torch.zeros_like(amax))
-    m_fp16 = m_raw.to(torch.float16)
-    m_hat = m_fp16.float()
-    inv_m = torch.where(m_hat > 0.0, 1.0 / m_hat.clamp(min=1e-7), torch.zeros_like(m_hat))
-    q_mu = torch.where(
-        m_hat > 0.0,
-        torch.round(mu * inv_m).clamp(-7.0, 7.0),
-        torch.zeros_like(mu),
+    block_mean = _pairwise_mean_16_torch(rotated)  # [N, H, D]
+    amax = block_mean.abs().amax(dim=-1, keepdim=True)  # [N, H, 1]
+    mean_magnitude = torch.where(
+        amax > 0.0, (amax / 7.0).clamp(max=65504.0), torch.zeros_like(amax)
     )
-    u_mu = (q_mu.to(torch.int32) + 8).to(torch.uint8)  # [N, H, D]
-    mu_hat = m_hat * (u_mu.float() - 8.0)  # [N, H, D]
+    stored_mean_scale = mean_magnitude.to(torch.float16)
+    mean_scale = stored_mean_scale.float()
+    inverse_mean_scale = torch.where(
+        mean_scale > 0.0, 1.0 / mean_scale.clamp(min=1e-7), torch.zeros_like(mean_scale)
+    )
+    quantized_mean = torch.where(
+        mean_scale > 0.0,
+        torch.round(block_mean * inverse_mean_scale).clamp(-7.0, 7.0),
+        torch.zeros_like(block_mean),
+    )
+    mean_codes = (quantized_mean.to(torch.int32) + 8).to(torch.uint8)  # [N, H, D]
+    restored_mean = mean_scale * (mean_codes.float() - 8.0)  # [N, H, D]
 
-    # 3. Subtract reconstructed mean & per-token population std normalization
-    e = rot - mu_hat.unsqueeze(1)  # [N, 16, H, D]
-    rho = torch.sqrt((e * e).mean(dim=-1, keepdim=True))  # [N, 16, H, 1]
-    a_raw = torch.where(rho > 0.0, rho.clamp(max=65504.0), torch.zeros_like(rho))
-    a_fp16 = a_raw.to(torch.float16)
-    a_hat = a_fp16.float()
-    inv_a = torch.where(a_hat > 0.0, 1.0 / a_hat.clamp(min=1e-7), torch.zeros_like(a_hat))
-    e_norm = e * inv_a  # [N, 16, H, D]
+    residual = rotated - restored_mean.unsqueeze(1)  # [N, 16, H, D]
+    residual_rms = torch.sqrt((residual * residual).mean(dim=-1, keepdim=True))  # [N, 16, H, 1]
+    scale_values = torch.where(
+        residual_rms > 0.0, residual_rms.clamp(max=65504.0), torch.zeros_like(residual_rms)
+    )
+    stored_scales = scale_values.to(torch.float16)
+    residual_scale = stored_scales.float()
+    inverse_residual_scale = torch.where(
+        residual_scale > 0.0, 1.0 / residual_scale.clamp(min=1e-7), torch.zeros_like(residual_scale)
+    )
+    normalized = residual * inverse_residual_scale  # [N, 16, H, D]
 
     # Transpose to [N, H, 16, D] for per-head record packing
-    e_norm_h = e_norm.permute(0, 2, 1, 3).contiguous()
-    a_fp16_h = a_fp16.squeeze(-1).permute(0, 2, 1).contiguous()  # [N, H, 16]
+    normalized_heads = normalized.permute(0, 2, 1, 3).contiguous()
+    head_scales = stored_scales.squeeze(-1).permute(0, 2, 1).contiguous()  # [N, H, 16]
 
-    out = torch.zeros((n, num_kv_heads, rec_bytes), dtype=torch.uint8, device=device)
+    out = torch.zeros((num_blocks, num_kv_heads, rec_bytes), dtype=torch.uint8, device=device)
     codes_len = SEALKV_BLOCK_SIZE * ((head_dim * bits) // 8)
     scales_off = codes_len
     mean_codes_off = scales_off + SEALKV_BLOCK_SIZE * 2
     mean_scale_off = mean_codes_off + (head_dim // 2)
 
     if bits == 4:
-        ax = e_norm_h.abs()
-        mag = torch.zeros_like(ax, dtype=torch.int32)
+        absolute = normalized_heads.abs()
+        magnitude = torch.zeros_like(absolute, dtype=torch.int32)
         for thresh in _LM4_THRESHOLDS:
-            mag = mag + (ax >= thresh).to(torch.int32)
-        u = torch.where(e_norm_h >= 0.0, 8 + mag, 7 - mag).to(torch.uint8)
-        packed = (u[..., 0::2] & 0x0F) | ((u[..., 1::2] & 0x0F) << 4)
+            magnitude = magnitude + (absolute >= thresh).to(torch.int32)
+        codes = torch.where(normalized_heads >= 0.0, 8 + magnitude, 7 - magnitude).to(torch.uint8)
+        packed = (codes[..., 0::2] & 0x0F) | ((codes[..., 1::2] & 0x0F) << 4)
     else:
-        ax = e_norm_h.abs()
-        mag = (ax >= _LM2_THRESHOLD).to(torch.int32)
-        u = torch.where(e_norm_h >= 0.0, 2 + mag, 1 - mag).to(torch.uint8)
+        absolute = normalized_heads.abs()
+        magnitude = (absolute >= _LM2_THRESHOLD).to(torch.int32)
+        codes = torch.where(normalized_heads >= 0.0, 2 + magnitude, 1 - magnitude).to(torch.uint8)
         packed = (
-            (u[..., 0::4] & 0x03)
-            | ((u[..., 1::4] & 0x03) << 2)
-            | ((u[..., 2::4] & 0x03) << 4)
-            | ((u[..., 3::4] & 0x03) << 6)
+            (codes[..., 0::4] & 0x03)
+            | ((codes[..., 1::4] & 0x03) << 2)
+            | ((codes[..., 2::4] & 0x03) << 4)
+            | ((codes[..., 3::4] & 0x03) << 6)
         )
 
-    out[..., :codes_len].copy_(packed.reshape(n, num_kv_heads, codes_len))
+    out[..., :codes_len].copy_(packed.reshape(num_blocks, num_kv_heads, codes_len))
     out[..., scales_off : scales_off + SEALKV_BLOCK_SIZE * 2].copy_(
-        a_fp16_h.view(torch.uint8).reshape(n, num_kv_heads, SEALKV_BLOCK_SIZE * 2)
+        head_scales.view(torch.uint8).reshape(num_blocks, num_kv_heads, SEALKV_BLOCK_SIZE * 2)
     )
-    packed_mean = (u_mu[..., 0::2] & 0x0F) | ((u_mu[..., 1::2] & 0x0F) << 4)
+    packed_mean = (mean_codes[..., 0::2] & 0x0F) | ((mean_codes[..., 1::2] & 0x0F) << 4)
     out[..., mean_codes_off : mean_codes_off + head_dim // 2].copy_(packed_mean)
     out[..., mean_scale_off : mean_scale_off + 2].copy_(
-        m_fp16.view(torch.uint8).reshape(n, num_kv_heads, 2)
+        stored_mean_scale.view(torch.uint8).reshape(num_blocks, num_kv_heads, 2)
     )
     return out
 
@@ -505,13 +504,18 @@ def sealkv_unseal_reference(
     bits: int,
     dtype: Any,
 ) -> Tensor:
-    """Pure-PyTorch bit-exact reference implementation of SealKV block unsealing.
+    """Torch reference implementation of SealKV block unsealing.
 
     Returns ``[N, 16, num_kv_heads, head_dim]`` in ``dtype``.
     """
     torch = require_torch(capability="sealkv")
 
-    n, num_kv_heads, _rec_bytes = sealed_blocks.shape
+    num_blocks, num_kv_heads, record_bytes = sealed_blocks.shape
+    if record_bytes != sealkv_record_bytes(head_dim, bits) or sealed_blocks.dtype != torch.uint8:
+        raise ValueError("expected a packed uint8 record of the configured width")
+    _validate_signs(signs, sealed_blocks, head_dim)
+    if dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError("output must use a floating-point compute dtype")
     device = sealed_blocks.device
     row_bytes = (head_dim * bits) // 8
     codes_len = SEALKV_BLOCK_SIZE * row_bytes
@@ -520,45 +524,49 @@ def sealkv_unseal_reference(
     mean_scale_off = mean_codes_off + (head_dim // 2)
 
     raw_codes = sealed_blocks[..., :codes_len].reshape(
-        n, num_kv_heads, SEALKV_BLOCK_SIZE, row_bytes
+        num_blocks, num_kv_heads, SEALKV_BLOCK_SIZE, row_bytes
     )
-    a_hat = (
+    residual_scale = (
         sealed_blocks[..., scales_off : scales_off + SEALKV_BLOCK_SIZE * 2]
         .contiguous()
         .view(torch.float16)
-        .reshape(n, num_kv_heads, SEALKV_BLOCK_SIZE, 1)
+        .reshape(num_blocks, num_kv_heads, SEALKV_BLOCK_SIZE, 1)
         .float()
     )
     mean_codes = sealed_blocks[..., mean_codes_off : mean_codes_off + head_dim // 2]
-    m_hat = (
+    mean_scale = (
         sealed_blocks[..., mean_scale_off : mean_scale_off + 2]
         .contiguous()
         .view(torch.float16)
-        .reshape(n, num_kv_heads, 1)
+        .reshape(num_blocks, num_kv_heads, 1)
         .float()
     )
 
     mu_lo = (mean_codes & 0x0F).to(torch.int32) - 8
     mu_hi = ((mean_codes >> 4) & 0x0F).to(torch.int32) - 8
-    mu_hat = torch.stack((mu_lo, mu_hi), dim=-1).flatten(-2).float() * m_hat  # [N, H, D]
+    restored_mean = (
+        torch.stack((mu_lo, mu_hi), dim=-1).flatten(-2).float() * mean_scale
+    )  # [N, H, D]
 
     if bits == 4:
-        lut = torch.tensor(_LM4_CENTROIDS, dtype=torch.float32, device=device)
+        centroids = torch.tensor(_LM4_CENTROIDS, dtype=torch.float32, device=device)
         lo = (raw_codes & 0x0F).long()
         hi = ((raw_codes >> 4) & 0x0F).long()
-        idx = torch.stack((lo, hi), dim=-1).flatten(-2)
-        z = lut[idx]
+        indices = torch.stack((lo, hi), dim=-1).flatten(-2)
+        residuals = centroids[indices]
     else:
-        lut = torch.tensor(_LM2_CENTROIDS, dtype=torch.float32, device=device)
-        c0 = (raw_codes & 0x03).long()
-        c1 = ((raw_codes >> 2) & 0x03).long()
-        c2 = ((raw_codes >> 4) & 0x03).long()
-        c3 = ((raw_codes >> 6) & 0x03).long()
-        idx = torch.stack((c0, c1, c2, c3), dim=-1).flatten(-2)
-        z = lut[idx]
+        centroids = torch.tensor(_LM2_CENTROIDS, dtype=torch.float32, device=device)
+        first_code = (raw_codes & 0x03).long()
+        second_code = ((raw_codes >> 2) & 0x03).long()
+        third_code = ((raw_codes >> 4) & 0x03).long()
+        fourth_code = ((raw_codes >> 6) & 0x03).long()
+        indices = torch.stack((first_code, second_code, third_code, fourth_code), dim=-1).flatten(
+            -2
+        )
+        residuals = centroids[indices]
 
-    rot = a_hat * z + mu_hat.unsqueeze(2)  # [N, H, 16, D]
-    restored = _fwht_last_dim(rot) * signs.float()
+    rotated = residual_scale * residuals + restored_mean.unsqueeze(2)  # [N, H, 16, D]
+    restored = walsh_hadamard_transform(rotated) * signs.float()
     return restored.permute(0, 2, 1, 3).contiguous().to(dtype)
 
 

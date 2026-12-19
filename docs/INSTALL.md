@@ -55,6 +55,36 @@ A machine without a GPU:
 uv sync --extra cpu --extra serve --extra structured --extra hf
 ```
 
+### Optional native backends in a source checkout
+
+The Python package uses Hatchling. A regular install does not build the CUDA library or
+the Rust scheduler. The default ops backend is `torch` and the default scheduler is Python.
+
+For the CUDA backend, install CMake 3.24 or newer, a CUDA toolkit with `nvcc` and a compatible
+C++ compiler. Build for your GPU's compute capability. For example, for SM 8.6 run:
+
+```sh
+uv run python csrc/build_kernels.py --archs 86
+```
+
+The script stages the shared library in the CUDA backend's `_lib` directory. Use
+`--device cuda --backends cuda,torch` to select CUDA first and keep Torch available for
+other operations. To use SealKV, choose `--kv-dtype sealkv_k4v4`, `sealkv_k4v2` or
+`sealkv_k2v2`. These modes cannot be combined with `--host-kv` or MTP speculation.
+
+For the optional Rust scheduler, install a Rust toolchain and build the Python extension
+from the workspace in this checkout:
+
+```sh
+uv run --with maturin maturin develop --release --manifest-path rust/crates/ayaka-native/Cargo.toml --features extension-module
+```
+
+Select `--scheduler-backend rust` for text-only, standard KV decoding with one step in flight.
+The engine falls back to Python when the binding is unavailable or the configuration needs
+speculation, vision, recurrent state, SealKV, host KV, shared loop blocks or multiple steps
+in flight. Check the startup log to see which scheduler is active. The Rust scheduler does
+not support dynamic pool resizing or prefix prewarming.
+
 ## 3. WSL2
 
 - Install the NVIDIA driver on Windows; WSL2 uses it, and nothing NVIDIA is installed inside Linux except the CUDA

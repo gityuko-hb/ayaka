@@ -752,6 +752,7 @@ class ModelRunner:
         if not self.launchable(step):
             raise EngineError(f"step {step.step_id} cannot be launched without waiting")
         readback = self._readback
+        readback.check_capacity()
         readback.wait_staged()
         logprobs: tuple[TokenLogprob | None, ...] = ()
         try:
@@ -841,7 +842,14 @@ class ModelRunner:
         embeds, mrope_pos, rope_offsets, bidir_spans = prepare_multimodal_inputs(
             self._model, self._vision_cache, step, inputs, self._device
         )
-        if self._release_vision_after_prefill and step.mode is ForwardMode.PREFILL and step.images:
+        # Lazy encoders already emptied their weights. Keep their tower and checkpoint
+        # attached so a second, uncached image can reload them.
+        if (
+            self._release_vision_after_prefill
+            and step.mode is ForwardMode.PREFILL
+            and step.images
+            and self._model.vision_loaded()
+        ):
             self._model.release_vision()
         verify_view = (
             self._verify_scratch.make_step_view() if self._verify_scratch is not None else None

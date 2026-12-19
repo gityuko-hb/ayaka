@@ -163,7 +163,11 @@ impl BlockLedger {
     }
 
     /// All-or-nothing batch allocation of `count` blocks into `out`.
-    pub fn allocate_batch(&mut self, count: usize, out: &mut Vec<BlockId>) -> Result<(), CoreError> {
+    pub fn allocate_batch(
+        &mut self,
+        count: usize,
+        out: &mut Vec<BlockId>,
+    ) -> Result<(), CoreError> {
         if count > self.free_count as usize {
             return Err(CoreError::Capacity(format!(
                 "requested {count} blocks, only {} free",
@@ -191,7 +195,9 @@ impl BlockLedger {
                 )));
             }
         }
-        self.ref_cnt[idx] += 1;
+        self.ref_cnt[idx] = self.ref_cnt[idx]
+            .checked_add(1)
+            .ok_or_else(|| CoreError::Capacity("too many references".into()))?;
         Ok(())
     }
 
@@ -218,6 +224,17 @@ impl BlockLedger {
 
     /// Drop one reference on each block in reverse order (leaf-first LRU).
     pub fn free_chain(&mut self, block_ids: &[BlockId]) -> Result<(), CoreError> {
+        let mut releases = FxHashMap::default();
+        for &block in block_ids {
+            let count = releases.entry(block).or_insert(0usize);
+            *count += 1;
+            if *count > self.ref_count(block)? as usize {
+                return Err(CoreError::Engine(format!(
+                    "excess releases for block {}",
+                    block.0
+                )));
+            }
+        }
         for &block_id in block_ids.iter().rev() {
             self.free(block_id)?;
         }
@@ -246,7 +263,9 @@ impl BlockLedger {
             }
             self.pinned_count += 1;
         }
-        self.pin_cnt[idx] += 1;
+        self.pin_cnt[idx] = self.pin_cnt[idx]
+            .checked_add(1)
+            .ok_or_else(|| CoreError::Capacity("too many pins".into()))?;
         Ok(())
     }
 
@@ -462,7 +481,9 @@ impl BlockLedger {
                 pinned_seen += 1;
             }
             if queued != seen.contains(&candidate) {
-                problems.push(format!("block {candidate} queued flag disagrees with queue"));
+                problems.push(format!(
+                    "block {candidate} queued flag disagrees with queue"
+                ));
             }
             if queued && (refs != 0 || pins != 0) {
                 problems.push(format!(
@@ -483,9 +504,13 @@ impl BlockLedger {
         }
 
         for (&digest, &owner) in &self.by_digest {
-            if owner == 0 || owner >= self.num_blocks || self.digests[owner as usize] != Some(digest)
+            if owner == 0
+                || owner >= self.num_blocks
+                || self.digests[owner as usize] != Some(digest)
             {
-                problems.push(format!("digest table points at block {owner}, which disagrees"));
+                problems.push(format!(
+                    "digest table points at block {owner}, which disagrees"
+                ));
             }
         }
         let registered = self.digests.iter().filter(|d| d.is_some()).count();
@@ -603,7 +628,14 @@ mod tests {
     fn matches_python_block_pool_transitions() {
         let root = ChainRoot::new("qwen3-8b", "bf16", "raw", 4).unwrap();
         let d_root = root_digest(&root, None);
-        let digests = chain_digests(d_root, &[10, 20, 30, 40, 50, 60, 70, 80, 90, 100], 4, 0, b"", None);
+        let digests = chain_digests(
+            d_root,
+            &[10, 20, 30, 40, 50, 60, 70, 80, 90, 100],
+            4,
+            0,
+            b"",
+            None,
+        );
 
         let mut ledger = BlockLedger::new(6).unwrap();
         let b1 = ledger.allocate().unwrap();
@@ -668,6 +700,99 @@ mod tests {
         assert_eq!(ledger.num_blocks(), 5);
         assert_eq!(ledger.cached_count(), 2);
         assert_eq!(ledger.evictions(), 2);
+        ledger.check_integrity().unwrap();
+    }
+    #[test]
+    fn pinned_blocks_wait_for_release_before_eviction() {
+        let digests = [Digest16([1; 16]), Digest16([2; 16])];
+        let mut ledger = BlockLedger::new(6).unwrap();
+        let first = ledger.allocate().unwrap();
+        let second = ledger.allocate().unwrap();
+        let third = ledger.allocate().unwrap();
+        assert_eq!([first.0, second.0, third.0], [1, 2, 3]);
+
+        assert!(ledger.register(first, digests[0]).unwrap());
+        assert!(ledger.register(second, digests[1]).unwrap());
+        ledger.pin(first).unwrap();
+        ledger.free_chain(&[first, second, third]).unwrap();
+
+        let order: Vec<u32> = ledger.free_queue().iter().map(|b| b.0).collect();
+        assert_eq!(order, vec![3, 4, 5, 2]);
+        assert_eq!(ledger.free_count(), 4);
+        assert_eq!(ledger.cached_count(), 1);
+        assert_eq!(ledger.pinned_count(), 1);
+        assert_eq!(ledger.evictions(), 0);
+        ledger.check_integrity().unwrap();
+
+        ledger.unpin(first).unwrap();
+        let order: Vec<u32> = ledger.free_queue().iter().map(|b| b.0).collect();
+        assert_eq!(order, vec![3, 4, 5, 2, 1]);
+        assert_eq!(ledger.free_count(), 5);
+        assert_eq!(ledger.cached_count(), 2);
+        assert_eq!(ledger.pinned_count(), 0);
+        ledger.check_integrity().unwrap();
+
+        let mut batch = Vec::new();
+        ledger.allocate_batch(4, &mut batch).unwrap();
+        let allocs: Vec<u32> = batch.iter().map(|b| b.0).collect();
+        assert_eq!(allocs, vec![3, 4, 5, 2]);
+        let order: Vec<u32> = ledger.free_queue().iter().map(|b| b.0).collect();
+        assert_eq!(order, vec![1]);
+        assert_eq!(ledger.free_count(), 1);
+        assert_eq!(ledger.cached_count(), 1);
+        assert_eq!(ledger.evictions(), 1);
+        assert_eq!(ledger.take_evicted(), vec![(2, digests[1])]);
+        ledger.check_integrity().unwrap();
+    }
+
+    #[test]
+    fn invalid_chain_preserves_all_references() {
+        let mut ledger = BlockLedger::new(4).unwrap();
+        let first = ledger.allocate().unwrap();
+        let second = ledger.allocate().unwrap();
+        for invalid in [first, BlockId(0), BlockId(4)] {
+            assert!(ledger.free_chain(&[invalid, first, second]).is_err());
+            assert_eq!(ledger.ref_count(first).unwrap(), 1);
+            assert_eq!(ledger.ref_count(second).unwrap(), 1);
+            ledger.check_integrity().unwrap();
+        }
+        ledger.touch(first).unwrap();
+        ledger.free_chain(&[first, first, second]).unwrap();
+        assert_eq!(ledger.free_count(), 3);
+        ledger.check_integrity().unwrap();
+    }
+
+    #[test]
+    fn repeated_references_release_once_and_evict_once() {
+        let mut ledger = BlockLedger::new(3).unwrap();
+        let first = ledger.allocate().unwrap();
+        let other = ledger.allocate().unwrap();
+        let digest = Digest16([7; 16]);
+        assert!(ledger.register(first, digest).unwrap());
+        assert!(!ledger.register(other, digest).unwrap());
+        ledger.touch(first).unwrap();
+        ledger.pin(first).unwrap();
+        ledger.free_chain(&[first, first]).unwrap();
+        assert_eq!(ledger.ref_count(first).unwrap(), 0);
+        assert_eq!(ledger.lookup(digest), Some(first));
+        assert!(ledger.free_queue().is_empty());
+        ledger.check_integrity().unwrap();
+        ledger.unpin(first).unwrap();
+        assert_eq!(ledger.free_queue(), vec![first]);
+        assert_eq!(ledger.allocate().unwrap(), first);
+        assert_eq!(ledger.take_evicted(), vec![(first.0, digest)]);
+        assert!(ledger.take_evicted().is_empty());
+        assert_eq!(ledger.lookup(digest), None);
+        ledger.check_integrity().unwrap();
+    }
+
+    #[test]
+    fn oversized_allocation_does_not_consume_capacity() {
+        let mut ledger = BlockLedger::new(3).unwrap();
+        let mut blocks = Vec::new();
+        assert!(ledger.allocate_batch(3, &mut blocks).is_err());
+        assert!(blocks.is_empty());
+        assert_eq!(ledger.free_count(), 2);
         ledger.check_integrity().unwrap();
     }
 }

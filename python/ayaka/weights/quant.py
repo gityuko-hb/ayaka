@@ -20,18 +20,16 @@ Only what Ayaka runs is accepted; anything else is refused with the reason, neve
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, Literal, cast
 
 from ayaka.core.errors import ModelLoadError
 from ayaka.utils.dtypes import DType
+from ayaka.weights.quant_plan import ModuleQuantRule, QuantPlan
 
 __all__ = [
-    "ModuleQuantRule",
     "QuantFormat",
-    "QuantPlan",
     "QuantProducer",
     "ScaleLayout",
     "qwen3_5_target13_quant_plan",
@@ -443,55 +441,6 @@ def _refused(reason: str) -> ModelLoadError:
     return ModelLoadError(
         f"quantization_config: {reason}", context={"field": "quantization_config"}
     )
-
-
-@dataclass(frozen=True, slots=True)
-class ModuleQuantRule:
-    """Per-module quantization rule matching canonical model parameter prefixes."""
-
-    pattern: str
-    quant: QuantFormat | None
-
-    def matches(self, module_name: str) -> bool:
-        """Return True when ``pattern`` fully matches ``module_name``."""
-        return re.fullmatch(self.pattern, module_name) is not None
-
-
-@dataclass(frozen=True, slots=True)
-class QuantPlan:
-    """Sensitivity-aware per-module quantization plan for hybrid and dense checkpoints.
-
-    Rules are checked in order; the first matching rule decides the module's
-    :class:`QuantFormat` (``None`` keeps the module in the compute dtype, e.g. BF16
-    for GDN decay/update gates ``in_proj_a`` / ``in_proj_b``). Unmatched modules
-    inherit ``default``.
-    """
-
-    default: QuantFormat | None = None
-    rules: tuple[ModuleQuantRule, ...] = ()
-
-    @classmethod
-    def uniform(cls, quant: QuantFormat | None) -> QuantPlan:
-        """Build a single-recipe plan identical to legacy uniform checkpoints."""
-        return cls(default=quant, rules=())
-
-    def format_for(self, module_name: str) -> QuantFormat | None:
-        """Resolve the :class:`QuantFormat` assigned to ``module_name``."""
-        for rule in self.rules:
-            if rule.matches(module_name):
-                return rule.quant
-        return self.default
-
-    @property
-    def producers(self) -> frozenset[str]:
-        """All distinct quantization producers referenced by this plan."""
-        out: set[str] = set()
-        if self.default is not None:
-            out.add(self.default.producer)
-        for rule in self.rules:
-            if rule.quant is not None:
-                out.add(rule.quant.producer)
-        return frozenset(out)
 
 
 def qwen3_5_target13_quant_plan(*, group_size: int = 128) -> QuantPlan:

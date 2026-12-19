@@ -14,9 +14,11 @@ Importing this module does not import torch.
 from __future__ import annotations
 
 import ctypes
+import re
 import shutil
 import struct
 import uuid
+import zlib
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,7 +40,7 @@ __all__ = [
 DISK_KV_ALIGN_BYTES: Final[int] = 4096
 
 _MAGIC: Final[bytes] = b"AYAKAKV1"
-_HEADER_FMT: Final[str] = "<8sBBHIQ"  # magic(8), kind(1), pad(1), ver(2), flags(4), payload_len(8)
+_HEADER_FMT: Final[str] = "<8sBBHIQ"  # magic(8), kind(1), pad(1), ver(2), crc32(4), payload_len(8)
 _HEADER_SIZE: Final[int] = struct.calcsize(_HEADER_FMT)
 
 
@@ -137,7 +139,7 @@ def _encode_frame(kind: int, payload: bytes) -> tuple[bytearray, int, int, int]:
     total_raw = _HEADER_SIZE + len(payload)
     aligned = _aligned_size(total_raw)
     buf, off, addr = _alloc_aligned_buffer(aligned)
-    header = struct.pack(_HEADER_FMT, _MAGIC, kind, 0, 1, 0, len(payload))
+    header = struct.pack(_HEADER_FMT, _MAGIC, kind, 0, 2, zlib.crc32(payload), len(payload))
     buf[off : off + _HEADER_SIZE] = header
     buf[off + _HEADER_SIZE : off + _HEADER_SIZE + len(payload)] = payload
     return buf, off, addr, aligned
@@ -145,16 +147,40 @@ def _encode_frame(kind: int, payload: bytes) -> tuple[bytearray, int, int, int]:
 
 def _decode_frame(raw: memoryview, expected_kind: int) -> bytes:
     if len(raw) < _HEADER_SIZE:
-        raise ValueError("corrupt L3 disk cache entry: truncated header")
-    magic, kind, _pad, ver, _flags, payload_len = struct.unpack(_HEADER_FMT, raw[:_HEADER_SIZE])
-    if magic != _MAGIC or ver != 1:
-        raise ValueError("corrupt L3 disk cache entry: invalid magic or version")
+        raise ValueError("corrupt disk cache entry: truncated header")
+    magic, kind, _pad, ver, checksum, payload_len = struct.unpack(_HEADER_FMT, raw[:_HEADER_SIZE])
+    if magic != _MAGIC or ver != 2:
+        raise ValueError("corrupt disk cache entry: invalid magic or version")
     if kind != expected_kind:
         raise ValueError(f"entry kind mismatch: expected {expected_kind}, got {kind}")
     end = _HEADER_SIZE + payload_len
     if end > len(raw):
-        raise ValueError("corrupt L3 disk cache entry: truncated payload")
-    return bytes(raw[_HEADER_SIZE:end])
+        raise ValueError("corrupt disk cache entry: truncated payload")
+    payload = raw[_HEADER_SIZE:end]
+    if len(raw) != _aligned_size(end) or zlib.crc32(payload) != checksum:
+        raise ValueError("corrupt disk cache entry: invalid alignment or checksum")
+    return bytes(payload)
+
+
+def _valid_record(path: Path, size: int, expected_kind: int) -> bool:
+    """Stream the checksum during recovery. Version 1 has no integrity data."""
+    with path.open("rb") as stream:
+        header = stream.read(_HEADER_SIZE)
+        if len(header) != _HEADER_SIZE:
+            return False
+        magic, kind, _, version, checksum, remaining = struct.unpack(_HEADER_FMT, header)
+        if (magic, kind, version) != (_MAGIC, expected_kind, 2) or _aligned_size(
+            _HEADER_SIZE + remaining
+        ) != size:
+            return False
+        actual = 0
+        while remaining:
+            chunk = stream.read(min(remaining, 1024**2))
+            if not chunk:
+                return False
+            actual = zlib.crc32(chunk, actual)
+            remaining -= len(chunk)
+        return actual == checksum
 
 
 class DiskKVStore:
@@ -184,6 +210,31 @@ class DiskKVStore:
         self._misses = 0
         self._writes = 0
         self._evictions = 0
+        # Rebuild from complete published entries. A new session starts in write order.
+        entries: list[tuple[int, Path, int]] = []
+        for path in self._root.iterdir():
+            # Only this store owns the directory. Leave unrelated and linked files alone.
+            if re.fullmatch(r"\.(kv|gdn)_[0-9a-f]{32}\.[0-9a-f]{32}\.part", path.name):
+                if not path.is_symlink() and path.is_file():
+                    path.unlink(missing_ok=True)
+                continue
+            if not re.fullmatch(r"(kv|gdn)_[0-9a-f]{32}\.ayk", path.name):
+                continue
+            if path.is_symlink() or not path.is_file():
+                continue
+            info = path.stat()
+            kind = (
+                DiskEntryKind.KV_BLOCK if path.name.startswith("kv_") else DiskEntryKind.GDN_STATE
+            )
+            # Check even the newest records before trimming good entries on restart.
+            if info.st_size > self._max_bytes or not _valid_record(path, info.st_size, kind):
+                path.unlink(missing_ok=True)
+                continue
+            entries.append((info.st_mtime_ns, path, info.st_size))
+        for _, path, size in sorted(entries):
+            self._lru[path.stem] = (path, size)
+            self._used_bytes += size
+        self._trim()
 
     @property
     def root(self) -> Path:
@@ -206,102 +257,90 @@ class DiskKVStore:
         )
 
     def _entry_key(self, kind: int, digest: bytes) -> str:
+        if len(digest) != 16:
+            raise ValueError("a cache digest must contain 16 bytes")
+        if kind not in (DiskEntryKind.KV_BLOCK, DiskEntryKind.GDN_STATE):
+            raise ValueError("unknown record kind")
         prefix = "kv" if kind == DiskEntryKind.KV_BLOCK else "gdn"
         return f"{prefix}_{digest.hex()}"
 
     def _entry_path(self, key: str) -> Path:
         return self._root / f"{key}.ayk"
 
-    def _evict_for(self, needed_bytes: int) -> None:
-        while self._lru and (self._used_bytes + needed_bytes > self._max_bytes):
-            _old_key, (old_path, old_size) = self._lru.popitem(last=False)
-            self._used_bytes -= old_size
+    def _remove(self, key: str) -> None:
+        path, size = self._lru[key]
+        path.unlink(missing_ok=True)
+        del self._lru[key]
+        self._used_bytes -= size
+
+    def _trim(self) -> None:
+        while self._used_bytes > self._max_bytes:
+            self._remove(next(iter(self._lru)))
             self._evictions += 1
-            old_path.unlink(missing_ok=True)
-        if self._min_free_bytes > 0:
-            while self._lru:
-                free = shutil.disk_usage(self._root).free
-                if free >= self._min_free_bytes + needed_bytes:
-                    break
-                _old_key, (old_path, old_size) = self._lru.popitem(last=False)
-                self._used_bytes -= old_size
-                self._evictions += 1
-                old_path.unlink(missing_ok=True)
 
     def _put_raw(self, kind: int, digest: bytes, payload: bytes) -> bool:
         key = self._entry_key(kind, digest)
-        buf, off, addr, aligned = _encode_frame(kind, payload)
-        if aligned > self._max_bytes:
+        size = _aligned_size(_HEADER_SIZE + len(payload))
+        if (
+            size > self._max_bytes
+            or shutil.disk_usage(self._root).free < self._min_free_bytes + size
+        ):
             return False
-        if key in self._lru:
-            old_path, old_size = self._lru.pop(key)
-            self._used_bytes -= old_size
-            old_path.unlink(missing_ok=True)
-        self._evict_for(aligned)
-        final_path = self._entry_path(key)
-        tmp_path = self._root / f".tmp_{key}_{uuid.uuid4().hex}.part"
-        wrote_native = False
-        if self._native is not None:
-            rc = int(
-                self._native.ayaka_direct_write_aligned(
-                    str(tmp_path).encode("utf-8"),
-                    0,
-                    ctypes.c_void_p(addr),
-                    aligned,
+        target = self._entry_path(key)
+        temporary = self._root / f".{key}.{uuid.uuid4().hex}.part"
+        buf, off, addr, aligned = _encode_frame(kind, payload)
+        try:
+            if (
+                self._native is None
+                or self._native.ayaka_direct_write_aligned(
+                    str(temporary).encode("utf-8"), 0, ctypes.c_void_p(addr), aligned
                 )
-            )
-            wrote_native = rc == 0
-        if not wrote_native:
-            with tmp_path.open("wb") as fh:
-                fh.write(memoryview(buf)[off : off + aligned])
-        tmp_path.replace(final_path)
-        self._lru[key] = (final_path, aligned)
-        self._used_bytes += aligned
+                != 0
+            ):
+                temporary.write_bytes(memoryview(buf)[off : off + aligned])
+            temporary.replace(target)
+        finally:
+            temporary.unlink(missing_ok=True)
+        old = self._lru.pop(key, None)
+        if old is not None:
+            self._used_bytes -= old[1]
+        self._lru[key] = (target, size)
+        self._used_bytes += size
         self._writes += 1
+        self._trim()
         return True
 
     def _get_raw(self, kind: int, digest: bytes) -> bytes | None:
         key = self._entry_key(kind, digest)
         entry = self._lru.get(key)
         if entry is None:
-            path = self._entry_path(key)
-            if not path.is_file():
-                self._misses += 1
-                return None
-            size = path.stat().st_size
-            entry = (path, size)
-            self._lru[key] = entry
-            self._used_bytes += size
+            self._misses += 1
+            return None
         path, size = entry
-        if not path.is_file() or size < _HEADER_SIZE:
-            self._lru.pop(key, None)
-            self._used_bytes = max(0, self._used_bytes - size)
+        try:
+            if path.is_symlink() or size % DISK_KV_ALIGN_BYTES or path.stat().st_size != size:
+                raise ValueError("invalid cache entry")
+            if self._native is not None:
+                buf, off, addr = _alloc_aligned_buffer(size)
+                if (
+                    self._native.ayaka_direct_read_aligned(
+                        str(path).encode("utf-8"), 0, ctypes.c_void_p(addr), size
+                    )
+                    == 0
+                ):
+                    raw = memoryview(buf)[off : off + size]
+                else:
+                    raw = memoryview(path.read_bytes())
+            else:
+                raw = memoryview(path.read_bytes())
+            data = _decode_frame(raw, kind)
+        except (FileNotFoundError, ValueError):
+            self._remove(key)
             self._misses += 1
             return None
         self._lru.move_to_end(key)
-
-        read_native = False
-        if self._native is not None and (size % DISK_KV_ALIGN_BYTES) == 0:
-            buf, off, addr = _alloc_aligned_buffer(size)
-            rc = int(
-                self._native.ayaka_direct_read_aligned(
-                    str(path).encode("utf-8"),
-                    0,
-                    ctypes.c_void_p(addr),
-                    size,
-                )
-            )
-            if rc == 0:
-                read_native = True
-                data = _decode_frame(memoryview(buf)[off : off + size], kind)
-                self._hits += 1
-                return data
-        if not read_native:
-            raw = path.read_bytes()
-            data = _decode_frame(memoryview(raw), kind)
-            self._hits += 1
-            return data
-        return None
+        self._hits += 1
+        return data
 
     def put_block(self, digest: bytes, payload: bytes) -> bool:
         """Persist a KV/SealKV block keyed by ``digest`` (4 KiB-aligned atomic publish)."""

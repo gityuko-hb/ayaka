@@ -53,8 +53,8 @@ fn digest16_v2_fields_and_multimodal_aux_match_python() {
     assert_eq!(
         c3.iter().map(|d| d.to_hex()).collect::<Vec<_>>(),
         vec![
-            "6c5f1886e0766221e3341322540c9496",
-            "fe5e8808d9384b4859f43d9248cf6f6e",
+            "808a69ffd257079e5af1a1312b4b7e8f",
+            "e15db959bd150b2402e89bc84297234b",
         ]
     );
 }
