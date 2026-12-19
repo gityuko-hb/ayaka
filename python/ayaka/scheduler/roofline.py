@@ -143,7 +143,17 @@ class HardwareProfile:
             raise ValueError("synchronization time must be finite and nonnegative")
 
 
-@dataclass(frozen=True, slots=True)
+def _decision_field[T](name: str, value: T | None, alias: T | None = None) -> T:
+    if alias is not None:
+        if value is not None:
+            raise TypeError(f"duplicate {name}")
+        return alias
+    if value is None:
+        raise TypeError(f"missing {name}")
+    return value
+
+
+@dataclass(frozen=True, slots=True, init=False)
 class RooflineDecision:
     """Per-step execution choice returned by :class:`OnlineRooflineSwitcher`."""
 
@@ -155,6 +165,34 @@ class RooflineDecision:
     est_stream_s: float
     est_hybrid_s: float
     switched: bool
+
+    def __init__(
+        self,
+        path: ExecutionPath,
+        stream_fraction: float | None = None,
+        effective_rows: int | None = None,
+        crossover_rows: float | None = None,
+        est_cpu_s: float | None = None,
+        est_stream_s: float | None = None,
+        est_hybrid_s: float | None = None,
+        switched: bool | None = None,
+        *,
+        q_star: float | None = None,
+        b_eff: int | None = None,
+        b_star: float | None = None,
+    ) -> None:
+        """Accept q_star, b_eff and b_star as aliases for the corresponding fields."""
+        fraction = _decision_field("stream_fraction", stream_fraction, q_star)
+        rows = _decision_field("effective_rows", effective_rows, b_eff)
+        crossover = _decision_field("crossover_rows", crossover_rows, b_star)
+        object.__setattr__(self, "path", path)
+        object.__setattr__(self, "stream_fraction", fraction)
+        object.__setattr__(self, "effective_rows", rows)
+        object.__setattr__(self, "crossover_rows", crossover)
+        object.__setattr__(self, "est_cpu_s", _decision_field("est_cpu_s", est_cpu_s))
+        object.__setattr__(self, "est_stream_s", _decision_field("est_stream_s", est_stream_s))
+        object.__setattr__(self, "est_hybrid_s", _decision_field("est_hybrid_s", est_hybrid_s))
+        object.__setattr__(self, "switched", _decision_field("switched", switched))
 
     @property
     def b_eff(self) -> int:

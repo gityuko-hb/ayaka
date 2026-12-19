@@ -21,6 +21,7 @@ if TYPE_CHECKING:
         ComposedStep,
         MixedBudgetComposer,
         StepComposer,
+        StepStrategy,
         StrictSplitComposer,
     )
     from ayaka.scheduler.native import NativeScheduler
@@ -67,6 +68,7 @@ __all__ = [
     "StepComposer",
     "StepInput",
     "StepOutput",
+    "StepStrategy",
     "StrictSplitComposer",
     "SwapHandle",
     "SwapToHostPolicy",
@@ -83,7 +85,13 @@ _EXPORTS = {
         "native_scheduler_available",
         "resolve_scheduler_backend",
     ),
-    "composer": ("ComposedStep", "MixedBudgetComposer", "StepComposer", "StrictSplitComposer"),
+    "composer": (
+        "ComposedStep",
+        "MixedBudgetComposer",
+        "StepComposer",
+        "StepStrategy",
+        "StrictSplitComposer",
+    ),
     "native": ("NativeScheduler",),
     "preemption": (
         "DropRecomputePolicy",

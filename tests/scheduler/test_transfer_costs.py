@@ -8,6 +8,7 @@ from ayaka.scheduler.roofline import (
     ExecutionPath,
     HardwareProfile,
     OnlineRooflineSwitcher,
+    RooflineDecision,
     SpilledSegment,
     crossover_batch_size,
 )
@@ -105,3 +106,35 @@ def test_sync_cost_can_make_streaming_optimal_before_ideal_crossover() -> None:
     assert result.est_cpu_s == pytest.approx(386.048e-6)
     empty = switcher.decide(SpilledSegment(nbytes=0, bits=4, num_sync_points=64), effective_rows=1)
     assert empty.est_cpu_s == empty.est_stream_s == empty.est_hybrid_s == 0
+
+
+def test_roofline_decision_accepts_both_sets_of_field_names() -> None:
+    legacy = RooflineDecision(
+        path=ExecutionPath.HYBRID,
+        q_star=0.25,
+        b_eff=4,
+        b_star=8.5,
+        est_cpu_s=2.0,
+        est_stream_s=3.0,
+        est_hybrid_s=1.0,
+        switched=False,
+    )
+    current = RooflineDecision(
+        path=ExecutionPath.HYBRID,
+        stream_fraction=0.25,
+        effective_rows=4,
+        crossover_rows=8.5,
+        est_cpu_s=2.0,
+        est_stream_s=3.0,
+        est_hybrid_s=1.0,
+        switched=False,
+    )
+    assert legacy == current == RooflineDecision(ExecutionPath.HYBRID, 0.25, 4, 8.5, 2, 3, 1, False)
+    assert (current.q_star, current.b_eff, current.b_star) == (0.25, 4, 8.5)
+
+
+def test_roofline_decision_rejects_ambiguous_or_missing_fields() -> None:
+    with pytest.raises(TypeError, match="stream_fraction"):
+        RooflineDecision(ExecutionPath.CPU, 0, 1, 4, 0, 0, 0, False, q_star=1)
+    with pytest.raises(TypeError, match="switched"):
+        RooflineDecision(ExecutionPath.CPU, 0, 1, 4, 0, 0, 0)

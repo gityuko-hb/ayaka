@@ -68,6 +68,13 @@ class StepComposer(metaclass=ABCMeta):  # noqa: B024 - concrete policy with virt
     cache space. Stop at the first usable plan because planning reserves rows.
     """
 
+    @classmethod
+    def __subclasshook__(cls, subclass: type[object], /) -> bool:
+        # Keep the structural runtime check for user-defined planning strategies.
+        if cls is StepComposer and issubclass(subclass, StepStrategy):
+            return True
+        return NotImplemented
+
     def __init__(self, max_consecutive_prefills: int) -> None:
         self._limit = max_consecutive_prefills
 
@@ -533,7 +540,3 @@ class MixedBudgetComposer:
             admit_delay=admit_delay,
             next_prefill_streak=prefill_streak + 1,
         )
-
-
-StepComposer.register(StrictSplitComposer)
-StepComposer.register(MixedBudgetComposer)

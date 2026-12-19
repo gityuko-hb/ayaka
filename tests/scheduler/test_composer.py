@@ -171,3 +171,13 @@ def test_mixed_budget_composer_schedules_and_commits_mixed_steps_end_to_end() ->
     assert tuple(emitted[r_decode.request_id]) == expected_tokens(r_decode)[0]
     assert tuple(emitted[r_prefill.request_id]) == expected_tokens(r_prefill)[0]
     kv.check_integrity()
+
+
+def test_custom_composer_is_recognized_without_registration() -> None:
+    class CustomComposer:
+        def compose(self, **kwargs: object) -> None:
+            return None
+
+    assert isinstance(CustomComposer(), StepComposer)
+    assert issubclass(CustomComposer, StepComposer)
+    assert not isinstance(object(), StepComposer)
