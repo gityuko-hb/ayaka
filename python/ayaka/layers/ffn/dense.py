@@ -6,9 +6,12 @@ from typing import TYPE_CHECKING, Literal
 
 import torch
 from torch import nn
+from torch.nn import functional
 
 from ayaka.layers.activation import GELU, GELUAndMul, SiLUAndMul
 from ayaka.layers.linear import Linear
+from ayaka.layers.quantization.method import UNQUANTIZED
+from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
     from ayaka.layers.quantization.method import QuantMethod
@@ -127,3 +130,37 @@ class GatedMLP(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Map ``[..., hidden_size]`` to ``[..., hidden_size]``."""
         return self.down_proj(self.act(self.gate_up_proj(x)))
+
+    def forward_split(self, x: torch.Tensor, first_channels: int) -> torch.Tensor:
+        """Evaluate two disjoint channel ranges and add the output bias once.
+
+        The split is in intermediate channels. Both halves of the packed gate
+        and up projection must use the same interval. The two outer boundaries
+        use the original forward path. Interior splits require dense weights.
+        """
+        width = self.down_proj.in_features
+        require_int(first_channels, "first_channels", minimum=0)
+        if first_channels > width:
+            raise ValueError("first_channels exceeds the intermediate width")
+        if first_channels in (0, width):
+            return self.forward(x)
+        if self.gate_up_proj.method is not UNQUANTIZED or self.down_proj.method is not UNQUANTIZED:
+            raise ValueError("splitting requires unquantized projections")
+
+        def project(start: int, stop: int) -> torch.Tensor:
+            gate = self.gate_up_proj
+            bias = gate.bias
+            gated = functional.linear(
+                x, gate.weight[start:stop], None if bias is None else bias[start:stop]
+            )
+            up = functional.linear(
+                x,
+                gate.weight[width + start : width + stop],
+                None if bias is None else bias[width + start : width + stop],
+            )
+            activated = self.act(torch.cat((gated, up), dim=-1))
+            return functional.linear(activated, self.down_proj.weight[:, start:stop])
+
+        result = project(0, first_channels) + project(first_channels, width)
+        bias = self.down_proj.bias
+        return result if bias is None else result + bias
