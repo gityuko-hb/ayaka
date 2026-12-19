@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, ClassVar, Protocol
+from typing import TYPE_CHECKING, ClassVar, Protocol, runtime_checkable
 
 import torch
 
@@ -32,6 +32,16 @@ class DFlashDraftProtocol(Protocol):
         positions: torch.Tensor,
         ctx_ks: Sequence[torch.Tensor],
         ctx_vs: Sequence[torch.Tensor],
+    ) -> torch.Tensor: ...
+
+
+@runtime_checkable
+class _BatchedDraft(Protocol):
+    def forward_blocks(
+        self,
+        noise_embeds: torch.Tensor,
+        positions: torch.Tensor,
+        contexts: Sequence[tuple[Sequence[torch.Tensor], Sequence[torch.Tensor]]],
     ) -> torch.Tensor: ...
 
 
@@ -126,6 +136,7 @@ class DFlashProposer:
                 allowed_tokens=allowed_tokens,
             )
 
+    @torch.inference_mode()
     def observe_features(
         self,
         request_ids: Sequence[RequestId],
@@ -136,6 +147,9 @@ class DFlashProposer:
     ) -> None:
         """Append newly committed target layer features to each request's DFlash context KV."""
         offset = 0
+        segments: list[torch.Tensor] = []
+        locations: list[torch.Tensor] = []
+        updates: list[tuple[_DFlashRequestState, int, int, tuple[TokenId, ...]]] = []
         for idx, request_id in enumerate(request_ids):
             total_rows = rows_per_request[idx]
             row_start = offset
@@ -145,42 +159,93 @@ class DFlashProposer:
                 continue
             emitted = emitted_tokens[idx] if idx < len(emitted_tokens) else ()
             start_pos = start_positions[idx]
-            # For prefill chunks (which emit either 0 on intermediate or 1 token on final chunk),
-            # every chunk row belongs to committed prompt positions. For verify/decode, only the
-            # first len(emitted) rows were accepted/committed!
-            if not emitted:
-                kept = total_rows
-            elif start_pos == state.ctx_len and total_rows > len(emitted) and len(emitted) == 1:
-                # Could be either a multi-token prefill final chunk OR a verify step rejecting all
-                # drafts (kept=1). Distinguish cleanly by checking state.last_token: before prefill
-                # ends, state.last_token is None; once prefill has emitted, state.last_token is set!
-                kept = total_rows if state.last_token is None else 1
-            else:
-                kept = min(len(emitted), total_rows)
-            if kept <= 0:
+            # A re-prefill after eviction replaces the old context. A fresh request
+            # may also start part way through the prompt on a prefix cache hit.
+            if start_pos != state.ctx_len:
+                state.k_ctx.clear()
+                state.v_ctx.clear()
+                state.last_token = None
+            # Once the prompt has emitted its first token, only the committed
+            # part of the verification window may enter the drafter's context.
+            kept = total_rows if state.last_token is None else min(len(emitted), total_rows)
+            if not kept:
                 continue
+            segments.append(features[row_start : row_start + kept])
+            locations.append(torch.arange(start_pos, start_pos + kept, device=self._device))
+            updates.append((state, start_pos, kept, emitted))
 
-            new_feats = features[row_start : row_start + kept]
-            positions = torch.arange(
-                start_pos, start_pos + kept, dtype=torch.int64, device=self._device
-            )
-            ks, vs = self._draft.compute_context_kv(new_feats, positions)
-            if not state.k_ctx:
-                state.k_ctx = ks
-                state.v_ctx = vs
-            else:
-                cap = self._context_cap
-                for layer_idx in range(len(ks)):
-                    k_cat = torch.cat([state.k_ctx[layer_idx], ks[layer_idx]], dim=1)
-                    v_cat = torch.cat([state.v_ctx[layer_idx], vs[layer_idx]], dim=1)
-                    if cap > 0 and k_cat.shape[1] > cap:
-                        k_cat = k_cat[:, -cap:].contiguous()
-                        v_cat = v_cat[:, -cap:].contiguous()
-                    state.k_ctx[layer_idx] = k_cat
-                    state.v_ctx[layer_idx] = v_cat
+        if not updates:
+            return
+        # Project once per step, even when acceptance lengths differ between requests.
+        ks, vs = self._draft.compute_context_kv(
+            segments[0] if len(segments) == 1 else torch.cat(segments),
+            locations[0] if len(locations) == 1 else torch.cat(locations),
+        )
+        offset = 0
+        for state, start_pos, kept, emitted in updates:
+            for cache, projected in ((state.k_ctx, ks), (state.v_ctx, vs)):
+                for layer, values in enumerate(projected):
+                    part = values[:, offset : offset + kept]
+                    if layer < len(cache):
+                        part = torch.cat((cache[layer], part), dim=1)
+                    if self._context_cap > 0 and part.shape[1] > self._context_cap:
+                        part = part[:, -self._context_cap :]
+                    # A single-head view can already be contiguous and retain the whole batch.
+                    if part.untyped_storage().nbytes() > part.numel() * part.element_size():
+                        part = part.clone(memory_format=torch.contiguous_format)
+                    if layer < len(cache):
+                        cache[layer] = part
+                    else:
+                        cache.append(part)
+            offset += kept
             state.ctx_len = start_pos + kept
             if emitted:
                 state.last_token = emitted[-1]
+
+    @torch.inference_mode()
+    def propose_batch(
+        self, request_ids: Sequence[RequestId], max_k: int
+    ) -> dict[RequestId, Proposal]:
+        """One shared embedding, draft forward, vocabulary projection and ID readback."""
+
+        if (
+            max_k <= 0
+            or self._lookup is not None
+            or self._confidence_threshold > 0
+            or not isinstance(self._draft, _BatchedDraft)
+        ):
+            return {rid: self.propose(rid, max_k) for rid in request_ids}
+        proposals = dict.fromkeys(request_ids, EMPTY_PROPOSAL)
+        active: list[RequestId] = []
+        inputs: list[list[int]] = []
+        starts: list[int] = []
+        contexts: list[tuple[list[torch.Tensor], list[torch.Tensor]]] = []
+        for rid in request_ids:
+            state = self._states.get(rid)
+            if state is None or state.disabled or state.last_token is None or not state.k_ctx:
+                continue
+            active.append(rid)
+            inputs.append([state.last_token] + [self._mask_token_id] * (self._block_size - 1))
+            starts.append(state.ctx_len)
+            contexts.append((state.k_ctx, state.v_ctx))
+        lengths = [keys[0].shape[1] for keys, _ in contexts]
+        if len(active) < 2 or len(active) * max(lengths) > 2 * sum(lengths):
+            for rid in active:
+                proposals[rid] = self.propose(rid, max_k)
+            return proposals
+        ids = torch.tensor(inputs, dtype=torch.int64, device=self._device)
+        pos = torch.tensor(starts, device=self._device)[:, None] + torch.arange(
+            self._block_size, device=self._device
+        )
+        hidden = self._draft.forward_blocks(self._embed(ids.flatten()), pos.flatten(), contexts)
+        limit = min(max_k, self._block_size - 1)
+        selected = hidden.view(len(active), self._block_size, -1)[:, 1 : 1 + limit].flatten(0, 1)
+        picked = self._compute_logits(selected).argmax(-1).view(len(active), limit).cpu().numpy()
+        for rid, row in zip(active, picked, strict=True):
+            proposals[rid] = Proposal(
+                tokens=tuple(map(int, row)), confidence=limit, source=self.name
+            )
+        return proposals
 
     def propose(self, request_id: RequestId, max_k: int) -> Proposal:
         if max_k <= 0:

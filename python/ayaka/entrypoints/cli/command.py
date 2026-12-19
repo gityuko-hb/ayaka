@@ -21,14 +21,14 @@ from __future__ import annotations
 import dataclasses
 import logging
 import sys
-from typing import TYPE_CHECKING, Final, TextIO
+from typing import TYPE_CHECKING, Final, TextIO, cast
 
 from ayaka.configs.cache import CacheConfig
 from ayaka.configs.device import DeviceConfig
-from ayaka.configs.engine import EngineConfig
-from ayaka.configs.host_memory import HostMemoryConfig
+from ayaka.configs.engine import EngineConfig, check_removed_flags
+from ayaka.configs.host_memory import HostCodecName, HostMemoryConfig
 from ayaka.configs.model_source import ModelSourceConfig
-from ayaka.configs.scheduler import SchedulerConfig
+from ayaka.configs.scheduler import SchedulerBackendName, SchedulerConfig
 from ayaka.configs.speculative import (
     SpeculativeConfig,
 )
@@ -84,8 +84,13 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the command line and return its exit code."""
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        check_removed_flags(raw_argv)
+    except ConfigError as exc:
+        return _report(exc)
     parser = _parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     if args.command is None:
         parser.print_usage(sys.stderr)
         say("error: no command given; try 'ayaka run --help' or 'ayaka serve --help'")
@@ -179,6 +184,27 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
     host_kv = bool(getattr(args, "host_kv", False))
     ram_keep = float(getattr(args, "ram_keep", 0.20))
     host_kv_max_mb = getattr(args, "host_kv_max_mb", None)
+    host_kv_codec = cast("HostCodecName", getattr(args, "host_kv_codec", "raw"))
+    disk_kv_dir = getattr(args, "disk_kv_dir", None)
+    disk_kv_max_mb = int(getattr(args, "disk_kv_max_mb", 8192))
+    paged_expert_slots = int(getattr(args, "paged_expert_slots", 0))
+    mlp_vram_fraction = float(getattr(args, "mlp_vram_fraction", 1.0))
+    scheduler_backend = cast("SchedulerBackendName", getattr(args, "scheduler_backend", "auto"))
+    raw_graph_buckets = getattr(args, "graph_buckets", None)
+    device_cfg = DeviceConfig(
+        device=args.device,
+        dtype=_DTYPES[args.dtype],
+        backends=tuple(name.strip() for name in args.backends.split(",") if name.strip()),
+        cuda_graph=args.cuda_graph,
+        vision_load=args.vision_load,
+    )
+    if raw_graph_buckets:
+        device_cfg = dataclasses.replace(
+            device_cfg,
+            graph_buckets=tuple(
+                int(part.strip()) for part in str(raw_graph_buckets).split(",") if part.strip()
+            ),
+        )
     speculative = SpeculativeConfig(
         enabled=args.speculative != "off",
         method="lookup" if args.speculative == "off" else args.speculative,
@@ -196,13 +222,7 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
         source=ModelSourceConfig(
             args.model, revision=args.revision, tokenizer=args.tokenizer, offline=args.offline
         ),
-        device=DeviceConfig(
-            device=args.device,
-            dtype=_DTYPES[args.dtype],
-            backends=tuple(name.strip() for name in args.backends.split(",") if name.strip()),
-            cuda_graph=args.cuda_graph,
-            vision_load=args.vision_load,
-        ),
+        device=device_cfg,
         cache=cache,
         scheduler=SchedulerConfig(
             max_running=max_running,
@@ -211,12 +231,19 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
             preemption_policy=args.preemption_policy,
             mixed_batches=args.mixed_batches,
             async_scheduling=args.async_scheduling,
+            max_in_flight=int(getattr(args, "max_in_flight", 1)),
+            backend=scheduler_backend,
         ),
         host_memory=HostMemoryConfig(
             enabled=host_kv,
             ram_keep_fraction=ram_keep,
             max_host_kv_mb=host_kv_max_mb,
             allow_pageable=(args.device == "cpu"),
+            host_codec=host_kv_codec,
+            disk_kv_dir=disk_kv_dir,
+            disk_kv_max_mb=disk_kv_max_mb,
+            paged_expert_slots=paged_expert_slots,
+            mlp_vram_fraction=mlp_vram_fraction,
         ),
         structured_backend=args.structured_backend,
         speculative=speculative,

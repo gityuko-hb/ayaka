@@ -1,0 +1,65 @@
+cmake_minimum_required(VERSION 3.24)
+project(ayaka_cuda_kernels LANGUAGES CXX CUDA)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CUDA_STANDARD 17)
+set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES "80;86;89;90" CACHE STRING "CUDA SM targets")
+endif()
+
+add_library(ayaka_cuda_kernels SHARED
+    kvcache/wht_int4_kernel.cu
+    kvcache/fp8_codec_kernel.cu
+    kvcache/reshape_and_cache_kernel.cu
+    kvcache/sphere_index_kernel.cu
+    kvcache/sealkv_kernel.cu
+    kvcache/sealkv_fused_smem_attn.cu
+    attention/paged_decode_splitkv.cu
+    attention/paged_ragged_attention.cu
+    attention/sealkv_paged_decode.cu
+    attention/sealkv_paged_ragged.cu
+    attention/build_metadata.cu
+    gemm/lut3_gemm.cu
+    ops/fused_qkv_rope_store.cu
+    ops/fused_norm_act.cu
+    linear_attn/gdn_verify_factor.cu
+    distributed/custom_allreduce.cu
+    cache/pure_cache.cu
+    io/direct_io.cc
+    io/arena_io.cc
+    io/doorbell.cu
+    io/hugepage_ring.cu
+    cpu/numa_affinity.cc
+    cpu/simd_gemm.cc
+    cpu/simd_gemm_avx2.cc
+    cpu/simd_gemm_avx512.cc
+)
+
+if(MSVC)
+    set_source_files_properties(cpu/simd_gemm_avx2.cc PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_source_files_properties(cpu/simd_gemm_avx512.cc PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|i[3-6]86")
+    set_source_files_properties(cpu/simd_gemm_avx2.cc PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+    set_source_files_properties(cpu/simd_gemm_avx512.cc PROPERTIES COMPILE_OPTIONS "-mavx512f;-mfma")
+endif()
+
+target_include_directories(ayaka_cuda_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_definitions(ayaka_cuda_kernels PRIVATE AYAKA_BUILD_SHARED=1)
+
+set_target_properties(ayaka_cuda_kernels PROPERTIES
+    CUDA_SEPARABLE_COMPILATION OFF
+    POSITION_INDEPENDENT_CODE ON
+)
+
+target_compile_options(ayaka_cuda_kernels PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math;-O3>
+)
+
+if(MSVC)
+    target_compile_options(ayaka_cuda_kernels PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/O2>
+    )
+endif()

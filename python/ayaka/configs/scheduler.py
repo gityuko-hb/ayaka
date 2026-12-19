@@ -16,7 +16,12 @@ from ayaka.configs.base import ConfigMixin
 from ayaka.core.errors import ConfigError
 from ayaka.utils.validation import require_bool, require_int, require_number
 
-__all__ = ["PreemptionPolicyName", "SchedulerConfig", "SchedulingPolicyName"]
+__all__ = [
+    "PreemptionPolicyName",
+    "SchedulerBackendName",
+    "SchedulerConfig",
+    "SchedulingPolicyName",
+]
 
 SchedulingPolicyName = Literal[
     "fcfs",  # first come, first served
@@ -34,6 +39,8 @@ PreemptionPolicyName = Literal[
 
 _POLICIES: tuple[str, ...] = ("fcfs", "priority", "cache_aware", "slo_slack")
 _PREEMPTION_POLICIES: tuple[str, ...] = ("newest", "lowest_progress")
+SchedulerBackendName = Literal["auto", "python", "rust"]
+_SCHEDULER_BACKENDS: tuple[str, ...] = ("auto", "python", "rust")
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,13 +63,13 @@ class SchedulerConfig(ConfigMixin):
         mixed_batches: Put one row of every decoding request into each prefill
             step, so decoding goes on while prompts are prefilled; the step's
             token budget covers both. Such a step runs eagerly, not in a CUDA
-            graph. Off by default; refused with speculative decoding.
+            graph. Off by default. Mixed steps defer speculative drafts.
         async_scheduling: Plan the next decode step while the one before still runs, so the
             host's scheduling and output work overlaps the device's compute (the next step's
             input tokens are read on the device). A request with a penalty or an output
             constraint, and every step that is not a plain decode step, still waits for its
             answer; a request that meets a stop token runs one step more, whose token is
-            dropped. Off by default; refused with speculative decoding.
+            dropped. Off by default. Verification steps run synchronously.
 
     Raises:
         TypeError: If a field has the wrong type.
@@ -71,7 +78,7 @@ class SchedulerConfig(ConfigMixin):
     """
 
     max_running: int | None = None
-    max_tokens_per_step: int = 2048
+    max_tokens_per_step: int = 8192
     max_waiting: int = 1024
     policy: SchedulingPolicyName = "fcfs"
     max_consecutive_prefills: int = 2
@@ -83,6 +90,8 @@ class SchedulerConfig(ConfigMixin):
     max_bypasses: int = 8
     mixed_batches: bool = False
     async_scheduling: bool = False
+    max_in_flight: int = 1
+    backend: SchedulerBackendName = "auto"
 
     def __post_init__(self) -> None:
         if self.max_running is not None:
@@ -99,6 +108,7 @@ class SchedulerConfig(ConfigMixin):
             "async_scheduling",
             require_bool(self.async_scheduling, "scheduler.async_scheduling"),
         )
+        require_int(self.max_in_flight, "scheduler.max_in_flight", minimum=1)
         if cast("object", self.policy) not in _POLICIES:
             raise ConfigError("scheduler.policy", "INVALID_CHOICE", f"must be one of {_POLICIES}")
         if cast("object", self.preemption_policy) not in _PREEMPTION_POLICIES:
@@ -106,6 +116,12 @@ class SchedulerConfig(ConfigMixin):
                 "scheduler.preemption_policy",
                 "INVALID_CHOICE",
                 f"must be one of {_PREEMPTION_POLICIES}",
+            )
+        if cast("object", self.backend) not in _SCHEDULER_BACKENDS:
+            raise ConfigError(
+                "scheduler.backend",
+                "INVALID_CHOICE",
+                f"must be one of {_SCHEDULER_BACKENDS}",
             )
         high = require_number(self.pressure_high, "scheduler.pressure_high")
         critical = require_number(self.pressure_critical, "scheduler.pressure_critical")

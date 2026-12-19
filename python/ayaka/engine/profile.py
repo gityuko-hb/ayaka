@@ -437,10 +437,22 @@ def measure_startup(
     import torch
 
     chunk = max(1, min(chunk_tokens, usable_blocks * block_size, model.config.context_length))
-    weights = sum(p.numel() * p.element_size() for p in model.parameters()) + (
-        model.vision_weight_bytes() if model.vision_loaded() else 0
-    )
+    weights = sum(
+        p.nbytes for p in model.parameters() if p.device.type == device.torch_device.type
+    ) + (model.vision_weight_bytes() if model.vision_loaded() else 0)
     target = device.torch_device
+    weights += sum(
+        buf.nbytes
+        for name, buf in model.named_buffers()
+        if name
+        in (
+            "_expert_gate_up_cache",
+            "_expert_down_cache",
+            "_expert_gate_up_scale_cache",
+            "_expert_down_scale_cache",
+            "_expert_slot_table_cache",
+        )
+    )
     attention = model.ops.attention
 
     latent_map = dict(latent_kv_buffers or {})

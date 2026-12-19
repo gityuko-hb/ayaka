@@ -20,7 +20,14 @@ if TYPE_CHECKING:
     from ayaka.weights.manifest import WeightManifest
     from ayaka.weights.mapping import WeightMapping
     from ayaka.weights.mxfp4 import FP4_E2M1_LUT, dequantize_mxfp4, mxfp4_lut
-    from ayaka.weights.quant import QuantFormat, QuantProducer, ScaleLayout, read_quant_format
+    from ayaka.weights.quant import (
+        QuantFormat,
+        QuantProducer,
+        ScaleLayout,
+        qwen3_5_target13_quant_plan,
+        read_quant_format,
+    )
+    from ayaka.weights.quant_plan import ModuleQuantRule, QuantPlan
     from ayaka.weights.safetensors import SafetensorsFile
     from ayaka.weights.spec import TensorSpec
     from ayaka.weights.tensor import TensorRef
@@ -30,7 +37,9 @@ __all__ = [
     "GGMLType",
     "GGUFFile",
     "GGUFTensor",
+    "ModuleQuantRule",
     "QuantFormat",
+    "QuantPlan",
     "QuantProducer",
     "SafetensorsFile",
     "ScaleLayout",
@@ -41,6 +50,7 @@ __all__ = [
     "dequantize_mxfp4",
     "gguf_hf_config",
     "mxfp4_lut",
+    "qwen3_5_target13_quant_plan",
     "read_gguf",
     "read_quant_format",
 ]
@@ -50,7 +60,14 @@ _EXPORTS = {
     "manifest": ("WeightManifest",),
     "mapping": ("WeightMapping",),
     "mxfp4": ("FP4_E2M1_LUT", "dequantize_mxfp4", "mxfp4_lut"),
-    "quant": ("QuantFormat", "QuantProducer", "ScaleLayout", "read_quant_format"),
+    "quant_plan": ("ModuleQuantRule", "QuantPlan"),
+    "quant": (
+        "QuantFormat",
+        "QuantProducer",
+        "ScaleLayout",
+        "qwen3_5_target13_quant_plan",
+        "read_quant_format",
+    ),
     "safetensors": ("SafetensorsFile",),
     "spec": ("TensorSpec",),
     "tensor": ("TensorRef",),

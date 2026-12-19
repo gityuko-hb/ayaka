@@ -1,0 +1,790 @@
+#pragma once
+
+#include <stdint.h>
+
+#ifdef _WIN32
+  #ifdef AYAKA_BUILD_SHARED
+    #define AYAKA_API __declspec(dllexport)
+  #else
+    #define AYAKA_API __declspec(dllimport)
+  #endif
+#else
+  #define AYAKA_API __attribute__((visibility("default")))
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Dtype enum matching Python wrapper:
+ *   0 = bfloat16
+ *   1 = float16
+ *   2 = float32
+ */
+enum AyakaDType {
+    AYAKA_DTYPE_BF16 = 0,
+    AYAKA_DTYPE_FP16 = 1,
+    AYAKA_DTYPE_FP32 = 2,
+};
+
+/* Layout enum for KV cache buffers:
+ *   0 = NHD: [num_blocks, block_size, num_kv_heads, head_dim]
+ *   1 = HND: [num_blocks, num_kv_heads, block_size, head_dim]
+ */
+enum AyakaKVLayout {
+    AYAKA_LAYOUT_NHD = 0,
+    AYAKA_LAYOUT_HND = 1,
+};
+
+/* Query compiled ABI version and CUDA capability support. */
+AYAKA_API int32_t ayaka_kernels_abi_version(void);
+
+/* Fused warp-level randomized FWHT + symmetric INT4 encode.
+ * src:   [num_rows, head_dim] contiguous tensor in dtype (BF16/FP16/FP32)
+ * signs: [head_dim] float32 Rademacher sign vector in {-1.0f, +1.0f}
+ * dst:   [num_rows, head_dim/2 + 4] uint8 contiguous buffer (packed nibbles + fp32 scale)
+ * Returns 0 on success, non-zero error code otherwise.
+ */
+AYAKA_API int32_t ayaka_wht_int4_encode(
+    const void* src,
+    const float* signs,
+    uint8_t* dst,
+    int64_t num_rows,
+    int32_t head_dim,
+    int32_t dtype,
+    void* stream
+);
+
+/* Fused warp-level symmetric INT4 unpack + inverse FWHT + Rademacher signs decode.
+ * src:   [num_rows, head_dim/2 + 4] uint8 contiguous buffer
+ * signs: [head_dim] float32 Rademacher sign vector in {-1.0f, +1.0f}
+ * dst:   [num_rows, head_dim] contiguous tensor in dtype (BF16/FP16/FP32)
+ */
+AYAKA_API int32_t ayaka_wht_int4_decode(
+    const uint8_t* src,
+    const float* signs,
+    void* dst,
+    int64_t num_rows,
+    int32_t head_dim,
+    int32_t dtype,
+    void* stream
+);
+
+/* Fused per-vector FP8 E4M3FN + FP32 scale host codec encode.
+ * src: [num_rows, dim] in dtype (BF16/FP16/FP32)
+ * dst: [num_rows, dim + 4] uint8 (fp8 bytes + fp32 scale)
+ */
+AYAKA_API int32_t ayaka_fp8_host_encode(
+    const void* src,
+    uint8_t* dst,
+    int64_t num_rows,
+    int32_t dim,
+    int32_t dtype,
+    void* stream
+);
+
+/* Fused per-vector FP8 E4M3FN + FP32 scale host codec decode.
+ * src: [num_rows, dim + 4] uint8
+ * dst: [num_rows, dim] in dtype (BF16/FP16/FP32)
+ */
+AYAKA_API int32_t ayaka_fp8_host_decode(
+    const uint8_t* src,
+    void* dst,
+    int64_t num_rows,
+    int32_t dim,
+    int32_t dtype,
+    void* stream
+);
+
+/* Fused reshape_and_cache for KV store (NHD or HND, Raw or FP8 E4M3FN).
+ * k_in, v_in:     [num_tokens, num_kv_heads, head_dim] in dtype (BF16/FP16/FP32)
+ * k_cache, v_cache: [num_blocks, block_size, num_kv_heads, head_dim] (NHD)
+ *                or [num_blocks, num_kv_heads, block_size, head_dim] (HND)
+ * slot_mapping:   [num_tokens] int64 (slot = block_id * block_size + offset; <0 skipped)
+ * is_fp8_cache:   0 = cache dtype matches input dtype; 1 = uint8 (fp8_e4m3fn)
+ */
+AYAKA_API int32_t ayaka_reshape_and_cache(
+    const void* k_in,
+    const void* v_in,
+    void* k_cache,
+    void* v_cache,
+    const int64_t* slot_mapping,
+    int32_t num_tokens,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t block_size,
+    int32_t layout,
+    int32_t dtype,
+    int32_t is_fp8_cache,
+    float k_scale,
+    float v_scale,
+    void* stream
+);
+
+/* Fused CUDA-Graph-safe SphereIndex centroid scoring + top-k + 1-hop co-fetch.
+ * queries:       [batch, dim] float32 (or BF16/FP16 via dtype)
+ * centroids:     [num_pool_blocks, dim] in same dtype
+ * block_table:   [batch, max_blocks] int32 physical block IDs
+ * kv_num_blocks: [batch] int32 valid logical blocks per request
+ * out_indices:   [batch, max_selected] int32 selected logical block indices (-1 padded)
+ * out_counts:    [batch] int32 number of valid selected blocks per request
+ */
+AYAKA_API int32_t ayaka_sphere_topk_cofetch(
+    const void* queries,
+    const void* centroids,
+    const int32_t* block_table,
+    const int32_t* kv_num_blocks,
+    int32_t* out_indices,
+    int32_t* out_counts,
+    int32_t batch,
+    int32_t max_blocks,
+    int32_t dim,
+    int32_t top_k,
+    int32_t sink_blocks,
+    int32_t local_blocks,
+    int32_t max_selected,
+    int32_t dtype,
+    void* stream
+);
+
+/* Fused Split-KV FlashDecoding over paged KV cache (NHD/HND, Raw/FP8, Window, Sinks).
+ * q:          [batch, num_heads, head_dim] in dtype
+ * k_cache:    [num_blocks, ...] in dtype (or uint8 if is_fp8_cache=1)
+ * v_cache:    [num_blocks, ...]
+ * block_table:[batch, max_blocks] int32
+ * kv_lengths: [batch] int32
+ * sinks:      nullable [num_heads] float32
+ * partial_o:  [batch, num_heads, num_splits, head_dim] float32 (unused when num_splits==1)
+ * partial_m:  [batch, num_heads, num_splits] float32 (unused when num_splits==1)
+ * partial_l:  [batch, num_heads, num_splits] float32 (unused when num_splits==1)
+ * out:        [batch, num_heads, head_dim] in dtype
+ */
+AYAKA_API int32_t ayaka_paged_decode_splitkv(
+    const void* q,
+    const void* k_cache,
+    const void* v_cache,
+    const int32_t* block_table,
+    const int32_t* kv_lengths,
+    const float* sinks,
+    float* partial_o,
+    float* partial_m,
+    float* partial_l,
+    void* out,
+    int32_t batch,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t block_size,
+    int32_t max_blocks,
+    int32_t num_splits,
+    int32_t layout,
+    int32_t dtype,
+    int32_t is_fp8_cache,
+    float scale,
+    float k_scale,
+    float v_scale,
+    int32_t window_size,
+    void* stream
+);
+
+/* Unified ragged PagedAttention for PREFILL, VERIFY, and MIXED steps.
+ * q:              [total_rows, num_heads, head_dim] in dtype
+ * k_cache, v_cache: paged KV buffers
+ * block_table:    [num_requests, max_blocks] int32
+ * kv_lengths:     [num_requests] int32
+ * request_of_row: [total_rows] int32
+ * row_positions:  [total_rows] int32
+ * sinks:          nullable [num_heads] float32
+ * out:            [total_rows, num_heads, head_dim] in dtype
+ */
+AYAKA_API int32_t ayaka_paged_ragged_attention(
+    const void* q,
+    const void* k_cache,
+    const void* v_cache,
+    const int32_t* block_table,
+    const int32_t* kv_lengths,
+    const int32_t* request_of_row,
+    const int32_t* row_positions,
+    const float* sinks,
+    void* out,
+    int32_t total_rows,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t block_size,
+    int32_t max_blocks,
+    int32_t layout,
+    int32_t dtype,
+    int32_t is_fp8_cache,
+    float scale,
+    float k_scale,
+    float v_scale,
+    int32_t window_size,
+    void* stream
+);
+
+/* Zero-sync on-GPU decode metadata builder: fills positions and slot_mapping. */
+AYAKA_API int32_t ayaka_build_decode_metadata_gpu(
+    const int32_t* kv_lengths,
+    const int32_t* block_table,
+    int32_t* positions_out,
+    int64_t* slot_mapping_out,
+    int32_t batch,
+    int32_t max_blocks,
+    int32_t block_size,
+    void* stream
+);
+
+/* CUDA-Graph-safe 1-shot symmetric IPC AllReduce (sum) across world_size in {2, 4, 8}. */
+AYAKA_API int32_t ayaka_symm_allreduce_1shot(
+    const void* const* peer_ptrs,
+    void* out,
+    int32_t world_size,
+    int64_t numel,
+    int32_t dtype,
+    void* stream
+);
+
+/* Return 16-byte-aligned byte size of one SealKV sealed (block, kv_head) record
+ * for block_size=16, head_dim in {64, 128, 192, 256}, bits in {2, 4}.
+ * Returns <= 0 on invalid arguments.
+ */
+AYAKA_API int32_t ayaka_sealkv_block_bytes(int32_t head_dim, int32_t bits);
+
+/* Fused SealKV VRAM block sealing (RHT + deterministic pairwise FP32 BMS +
+ * per-token std normalization + Lloyd-Max 4-bit/2-bit packing).
+ * raw_cache:       [num_raw_blocks, block_size=16, num_kv_heads, head_dim] (NHD)
+ *               or [num_raw_blocks, num_kv_heads, block_size=16, head_dim] (HND)
+ * signs:           [head_dim] float32 Rademacher sign vector in {-1.0f, +1.0f}
+ * src_block_ids:   [num_seal] int32 raw physical block IDs (> 0)
+ * dst_block_ids:   [num_seal] int32 sealed physical block IDs (> 0)
+ * sealed_cache:    [num_sealed_blocks, num_kv_heads, block_bytes] uint8
+ * bits:            4 (4-bit Lloyd-Max) or 2 (2-bit Lloyd-Max)
+ */
+AYAKA_API int32_t ayaka_sealkv_seal_blocks(
+    const void* raw_cache,
+    const float* signs,
+    const int32_t* src_block_ids,
+    const int32_t* dst_block_ids,
+    uint8_t* sealed_cache,
+    int32_t num_seal,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t layout,
+    int32_t dtype,
+    int32_t bits,
+    void* stream
+);
+
+/* Multi-layer 1-launch fused SealKV block sealing across all num_layers in parallel. */
+AYAKA_API int32_t ayaka_sealkv_seal_blocks_batched(
+    const void* raw_cache,
+    const float* signs,
+    const int32_t* src_block_ids,
+    const int32_t* dst_block_ids,
+    uint8_t* sealed_cache,
+    int32_t num_layers,
+    int32_t num_seal,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t layout,
+    int32_t dtype,
+    int32_t bits,
+    int64_t raw_layer_stride_elems,
+    int64_t sealed_layer_stride_bytes,
+    void* stream
+);
+
+/* Fused SealKV VRAM block unsealing (Lloyd-Max unpack + BMS mean add + inverse RHT).
+ * sealed_cache:    [num_sealed_blocks, num_kv_heads, block_bytes] uint8
+ * signs:           [head_dim] float32 Rademacher sign vector in {-1.0f, +1.0f}
+ * src_block_ids:   [num_unseal] int32 sealed physical block IDs (> 0)
+ * dst_block_ids:   [num_unseal] int32 raw physical block IDs (> 0)
+ * raw_cache:       [num_raw_blocks, ...] in dtype (NHD or HND)
+ */
+AYAKA_API int32_t ayaka_sealkv_unseal_blocks(
+    const uint8_t* sealed_cache,
+    const float* signs,
+    const int32_t* src_block_ids,
+    const int32_t* dst_block_ids,
+    void* raw_cache,
+    int32_t num_unseal,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t layout,
+    int32_t dtype,
+    int32_t bits,
+    void* stream
+);
+
+/* MFlashKV-style zero-CPU GPU gather from paged sealed_cache into a contiguous,
+ * page/cacheline-aligned RDMA/NVMe-oF slab buffer:
+ * sealed_cache:  [num_sealed_blocks, block_stride_bytes] uint8 (block_stride = num_kv_heads * block_bytes)
+ * block_ids:     [num_blocks] int32 sealed physical block IDs
+ * rdma_slab:     [num_blocks, aligned_stride_bytes] uint8 (zero-padded tail per block)
+ */
+AYAKA_API int32_t ayaka_sealkv_rdma_pack_blocks(
+    const uint8_t* sealed_cache,
+    const int32_t* block_ids,
+    uint8_t* rdma_slab,
+    int32_t num_blocks,
+    int32_t block_stride_bytes,
+    int32_t aligned_stride_bytes,
+    void* stream
+);
+
+/* Inverse GPU scatter from a contiguous aligned RDMA/NVMe-oF slab back into paged sealed_cache. */
+AYAKA_API int32_t ayaka_sealkv_rdma_unpack_blocks(
+    const uint8_t* rdma_slab,
+    const int32_t* block_ids,
+    uint8_t* sealed_cache,
+    int32_t num_blocks,
+    int32_t block_stride_bytes,
+    int32_t aligned_stride_bytes,
+    void* stream
+);
+
+/* Fused Split-KV FlashDecoding directly over mixed Raw (Sink/Window) + Sealed (BMS+RHT)
+ * paged KV cache on VRAM. Works on all SMs (SM 80/86/89/90) with zero SMEM LUT.
+ *
+ * block_table: [batch, max_blocks] int32 signed physical block IDs:
+ *   entry == 0 : padding
+ *   entry >  0 : raw_k / raw_v physical block ID (entry)
+ *   entry <  0 : sealed_k / sealed_v physical block ID (-entry)
+ * k_bits, v_bits: 4 or 2 (e.g. K4V4 = (4,4), K4V2 = (4,2), K2V2 = (2,2))
+ */
+AYAKA_API int32_t ayaka_sealkv_paged_decode_splitkv(
+    const void* q,
+    const void* raw_k,
+    const void* raw_v,
+    const uint8_t* sealed_k,
+    const uint8_t* sealed_v,
+    const float* signs,
+    const int32_t* block_table,
+    const int32_t* kv_lengths,
+    const float* sinks,
+    float* partial_o,
+    float* partial_m,
+    float* partial_l,
+    void* out,
+    int32_t batch,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t max_blocks,
+    int32_t num_splits,
+    int32_t raw_layout,
+    int32_t dtype,
+    int32_t k_bits,
+    int32_t v_bits,
+    float scale,
+    int32_t window_size,
+    void* stream
+);
+
+/* Fused ragged PagedAttention for PREFILL, VERIFY, and MIXED steps over mixed
+ * Raw (Sink/Window) + Sealed (BMS+RHT) VRAM blocks. Allows chunked prefill and
+ * speculative verification to attend directly over sealed prefix-cached blocks.
+ */
+AYAKA_API int32_t ayaka_sealkv_paged_ragged_attention(
+    const void* q,
+    const void* raw_k,
+    const void* raw_v,
+    const uint8_t* sealed_k,
+    const uint8_t* sealed_v,
+    const float* signs,
+    const int32_t* block_table,
+    const int32_t* kv_lengths,
+    const int32_t* request_of_row,
+    const int32_t* row_positions,
+    const float* sinks,
+    void* out,
+    int32_t total_rows,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t max_blocks,
+    int32_t raw_layout,
+    int32_t dtype,
+    int32_t k_bits,
+    int32_t v_bits,
+    float scale,
+    int32_t window_size,
+    void* stream
+);
+
+/* Universal-SM 3-bit LUT-3 (W3A16) weight-only linear GEMM/GEMV.
+ * x:          [M, K] in compute dtype (BF16/FP16/FP32)
+ * qweight:    [N, (K / 32) * 3] int32 (32 3-bit indices packed per 3 uint32 words)
+ * scales:     [N, K / group_size] in compute dtype
+ * lut:        [8] float32 codebook (e.g. Lloyd-Max 3-bit or uniform symmetric)
+ * bias:       optional [N] in compute dtype (or NULL)
+ * out:        [M, N] in compute dtype
+ */
+AYAKA_API int32_t ayaka_lut3_linear(
+    const void* x,
+    const int32_t* qweight,
+    const void* scales,
+    const float* lut,
+    const void* bias,
+    void* out,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t group_size,
+    int32_t dtype,
+    void* stream
+);
+
+/* Varlen Gated DeltaNet speculative verify using fp32 factor-buffer (u, k, G, g).
+ * Never mutates ssm_state during verification; supports chains and trees via parent_idx.
+ */
+AYAKA_API int32_t ayaka_gdn_verify_factor(
+    const void* q,
+    const void* k,
+    const void* v,
+    const float* g,
+    const float* beta,
+    const float* ssm_state,
+    const int32_t* state_slots,
+    const int32_t* cu_seqlens,
+    const int32_t* parent_idx,
+    float* stash_u,
+    float* stash_k,
+    float* stash_g_cum,
+    float* stash_g,
+    void* out,
+    int32_t batch,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t k_dim,
+    int32_t v_dim,
+    float scale,
+    int32_t use_qk_l2norm,
+    int32_t dtype,
+    void* stream
+);
+
+/* Commit accepted prefix/tree path [0..accepted_counts[r]-1] from factor buffer into ssm_state.
+ * mode == 0: sequential replay (bitwise oracle); mode == 1: single-pass closed-form.
+ */
+AYAKA_API int32_t ayaka_gdn_commit_factors(
+    float* ssm_state,
+    const int32_t* state_slots,
+    const int32_t* accepted_counts,
+    const int32_t* accepted_rows,
+    const float* stash_u,
+    const float* stash_k,
+    const float* stash_g_cum,
+    const float* stash_g,
+    int32_t batch,
+    int32_t num_v_heads,
+    int32_t k_dim,
+    int32_t v_dim,
+    int32_t max_draft,
+    int32_t mode,
+    void* stream
+);
+
+/* L3 NVMe Direct I/O (Windows 11 IoRing / Win10 Overlapped / Linux io_uring & O_DIRECT)
+ * and consumer OS Large-Page capability probe.
+ */
+AYAKA_API const char* ayaka_direct_io_backend_name(void);
+
+AYAKA_API int32_t ayaka_direct_read_aligned(
+    const char* path,
+    uint64_t offset,
+    void* dst,
+    uint64_t nbytes
+);
+
+AYAKA_API int32_t ayaka_direct_write_aligned(
+    const char* path,
+    uint64_t offset,
+    const void* src,
+    uint64_t nbytes
+);
+
+AYAKA_API int64_t ayaka_probe_large_pages(int32_t* has_privilege_out);
+
+/* PureCache: GPU-Resident S3-FIFO + 4-bit CMS + Pin Bitmask Multi-Object Slot Table.
+ * Keys encode [63:62] ObjKind (0=KV_PAGE, 1=GDN_CKPT, 2=MOE_EXPERT, 3=DENSE_TILE)
+ * and [61:0] obj_id. 100% CUDA-Graph-safe, SM 80+ compatible.
+ */
+AYAKA_API int32_t ayaka_pure_cache_create(
+    int32_t capacity,
+    float probation_ratio,
+    void** handle_out
+);
+
+AYAKA_API int32_t ayaka_pure_cache_destroy(void* handle);
+
+AYAKA_API int32_t ayaka_pure_cache_reset(void* handle, void* stream);
+
+AYAKA_API int32_t ayaka_pure_cache_step(
+    void* handle,
+    const uint64_t* keys_in,
+    int32_t n_keys,
+    int32_t* slots_out,
+    uint8_t* is_hit_out,
+    uint64_t* evicted_keys_out,
+    int32_t* evicted_slots_out,
+    int32_t* num_evicted_out,
+    int32_t pin_on_hit,
+    int32_t pin_on_admit,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_pure_cache_set_pin(
+    void* handle,
+    const int32_t* slots,
+    int32_t n_slots,
+    int32_t pin_val,
+    void* stream
+);
+
+/* UnifiedIoLink Tier B: Pre-allocated Single-File Batched Arena I/O + WRR QoS
+ * and Zero-Spin GPU<->Host Doorbell (cuStreamWriteValue64 / WaitValue64).
+ */
+typedef struct AyakaIoBatchDesc {
+    uint64_t arena_offset;   /* 4 KiB-aligned offset in arena file */
+    void*    host_buf;       /* 4 KiB-aligned pinned host buffer */
+    uint32_t nbytes;         /* 4 KiB-aligned byte length */
+    uint8_t  op;             /* 0 = READ, 1 = WRITE */
+    uint8_t  prio;           /* 0 = LOW (bg seal write), 1 = HIGH (prefetch read) */
+    uint16_t flags;          /* reserved (0) */
+} AyakaIoBatchDesc;
+
+AYAKA_API const char* ayaka_arena_io_backend_name(void);
+
+AYAKA_API int32_t ayaka_arena_open(
+    const char* path,
+    uint64_t total_bytes,
+    uint32_t queue_depth,
+    void** handle_out
+);
+
+AYAKA_API int32_t ayaka_arena_close(void* handle);
+
+AYAKA_API int32_t ayaka_arena_submit_batch(
+    void* handle,
+    const AyakaIoBatchDesc* descs,
+    uint32_t count
+);
+
+AYAKA_API int32_t ayaka_arena_register_buffer(
+    void* handle,
+    void* slab_ptr,
+    uint64_t slab_bytes
+);
+
+/* Wave P2: 2 MiB HugePage Zero-Bounce Pinned Ring Slab (NVMe Direct I/O + GPU UVA). */
+AYAKA_API int32_t ayaka_pinned_slab_alloc(
+    uint64_t nbytes,
+    int32_t register_cuda,
+    void** handle_out,
+    void** host_ptr_out,
+    uint64_t* dev_ptr_out,
+    int32_t* used_hugepages_out
+);
+
+AYAKA_API int32_t ayaka_pinned_slab_free(void* handle);
+
+AYAKA_API int32_t ayaka_doorbell_alloc(void** handle_out, uint64_t** host_ptr_out);
+AYAKA_API int32_t ayaka_doorbell_free(void* handle);
+AYAKA_API int32_t ayaka_doorbell_stream_signal(
+    void* handle,
+    int32_t slot_index,
+    uint64_t value,
+    void* stream
+);
+AYAKA_API int32_t ayaka_doorbell_stream_wait(
+    void* handle,
+    int32_t slot_index,
+    uint64_t target_value,
+    void* stream
+);
+
+/* Breakthrough 1: Zero-HBM Compute-in-Finish Cold SealKV Attention directly in SMEM
+ * from pinned Host/UVA 4 KiB Super-Page slabs, with optional online-softmax merge against
+ * Hot VRAM Sink/Window attention (hot_o, hot_m, hot_l).
+ */
+AYAKA_API int32_t ayaka_sealkv_cold_smem_attention(
+    const void* q,
+    const uint8_t* cold_k_slab,
+    const uint8_t* cold_v_slab,
+    const int32_t* cold_offsets,
+    const float* signs,
+    const float* hot_o,
+    const float* hot_m,
+    const float* hot_l,
+    void* out,
+    float* out_m,
+    float* out_l,
+    int32_t batch,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t k_aligned_stride,
+    int32_t v_aligned_stride,
+    int32_t k_bits,
+    int32_t v_bits,
+    int32_t dtype,
+    float scale,
+    void* stream
+);
+
+/* Breakthrough 1: Zero-HBM 4 KiB Super-Page LUT-3 linear path (pinned UVA slab -> SMEM). */
+AYAKA_API int32_t ayaka_lut3_superpage_linear(
+    const void* x,
+    const int32_t* qweight_slab,
+    const void* scales_slab,
+    const float* lut,
+    const void* bias,
+    void* out,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t group_size,
+    int32_t dtype,
+    void* stream
+);
+
+/* Wave P1: 1-Launch Fused QKV Split + Optional Head QK-RMSNorm + RoPE + KV Cache Store. */
+AYAKA_API int32_t ayaka_fused_qkv_qknorm_rope_store(
+    const void* qkv,
+    const void* q_norm_w,
+    const void* k_norm_w,
+    const float* cos_sin_cache,
+    const int64_t* positions,
+    const int64_t* slot_mapping,
+    void* q_out,
+    void* k_cache,
+    void* v_cache,
+    int32_t num_rows,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t rotary_dim,
+    int32_t interleaved,
+    int32_t block_size,
+    int32_t layout,
+    int32_t dtype,
+    int32_t is_fp8_cache,
+    float eps,
+    float k_scale,
+    float v_scale,
+    void* stream
+);
+
+/* Variant accepting int32 positions directly (zero int32->int64 cast per layer). */
+AYAKA_API int32_t ayaka_fused_qkv_qknorm_rope_store_i32pos(
+    const void* qkv,
+    const void* q_norm_w,
+    const void* k_norm_w,
+    const float* cos_sin_cache,
+    const int32_t* positions,
+    const int64_t* slot_mapping,
+    void* q_out,
+    void* k_cache,
+    void* v_cache,
+    int32_t num_rows,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t rotary_dim,
+    int32_t interleaved,
+    int32_t block_size,
+    int32_t layout,
+    int32_t dtype,
+    int32_t is_fp8_cache,
+    float eps,
+    float k_scale,
+    float v_scale,
+    void* stream
+);
+
+/* Wave P1: Native CUDA Fused Add+RMSNorm, RMSNorm, Fused SiLU+Mul, ArgMax, and L2 Persistence. */
+AYAKA_API int32_t ayaka_fused_add_rms_norm(
+    void* x,
+    void* residual,
+    const void* weight,
+    int32_t num_rows,
+    int32_t hidden_size,
+    float eps,
+    int32_t dtype,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_fused_rms_norm(
+    const void* x,
+    const void* weight,
+    void* out,
+    int32_t num_rows,
+    int32_t hidden_size,
+    float eps,
+    int32_t dtype,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_fused_silu_and_mul(
+    const void* gate_up,
+    void* out,
+    int32_t num_rows,
+    int32_t inter_size,
+    int32_t dtype,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_fused_argmax(
+    const void* logits,
+    int64_t* out,
+    int32_t num_rows,
+    int32_t vocab_size,
+    int32_t dtype,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_set_l2_persist_window(
+    void* base_ptr,
+    uint64_t num_bytes,
+    float hit_ratio,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_reset_l2_persist_window(void* stream);
+
+/* Wave P3: Runtime CPUID-Dispatched Multi-Threaded CPU SIMD GEMM & NUMA Pinning. */
+AYAKA_API int32_t ayaka_cpu_simd_level(void);
+
+AYAKA_API int32_t ayaka_cpu_bf16_gemv(
+    const float* x,
+    const uint16_t* w_bf16,
+    const float* bias,
+    float* out,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t num_threads
+);
+
+AYAKA_API int32_t ayaka_cpu_lut3_linear(
+    const float* x,
+    const int32_t* qweight,
+    const float* scales,
+    const float* lut,
+    const float* bias,
+    float* out,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t group_size,
+    int32_t num_threads
+);
+
+AYAKA_API int32_t ayaka_numa_physical_cores(void);
+AYAKA_API int32_t ayaka_pin_current_thread(int32_t logical_core);
+
+#ifdef __cplusplus
+}
+#endif

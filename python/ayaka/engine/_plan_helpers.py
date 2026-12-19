@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from ayaka.core.errors import (
     AyakaError,
@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "compute_budget",
+    "device_weights_bytes",
     "free_device_bytes",
     "library_versions",
     "max_running",
@@ -48,8 +49,21 @@ _HOST_MAX_RUNNING: Final = 8
 
 def resolve_kv_codec(config: EngineConfig) -> tuple[str, float]:
     """Validate and resolve the KV cache storage codec and static FP8 scale."""
-    if config.cache.kv_dtype == "auto":
+    mode = config.cache.kv_dtype
+    if mode == "auto":
         return RAW_CODEC, 1.0
+    if mode in ("sealkv_k4v4", "sealkv_k4v2", "sealkv_k2v2"):
+        if config.device.device_type != "cuda" or config.device.dtype not in (
+            DType.BF16,
+            DType.FP16,
+        ):
+            raise ConfigError(
+                "cache.kv_dtype",
+                "SEALKV_UNSUPPORTED",
+                f"--kv-dtype {mode} requires CUDA in fp16 or bf16 (got {config.device.device} / "
+                f"{config.device.dtype.label})",
+            )
+        return mode, 1.0
     if config.device.device_type != "cuda" or config.device.dtype not in (DType.BF16, DType.FP16):
         raise ConfigError(
             "cache.kv_dtype",
@@ -93,6 +107,7 @@ def compute_budget(
     *,
     initial_runtime_bytes: int = 0,
     drafts: tuple[DraftCost, ...] = (),
+    sealkv_fixed_bytes: int = 0,
 ) -> BudgetPlan:
     """Compute the engine's memory budget from free memory, weights, and KV/state geometry.
 
@@ -107,7 +122,8 @@ def compute_budget(
     kv_costs = tuple(
         KVCost(
             bytes_per_block=group.spec.bytes_per_block(),
-            fixed_bytes=group.spec.fixed_bytes(),
+            fixed_bytes=group.spec.fixed_bytes()
+            + (sealkv_fixed_bytes if getattr(group.spec, "is_sealkv", False) else 0),
             block_size=group.spec.block_size,
         )
         for group in groups
@@ -170,7 +186,7 @@ def library_versions(backends: Iterable[str]) -> dict[str, str]:
 
 def free_device_bytes(device: DeviceConfig) -> tuple[DeviceInfo, int]:
     """Return the configured device and its free memory before this engine takes any."""
-    from ayaka.device.info import probe_devices
+    from ayaka.device.info import DeviceInfo, probe_devices
 
     wanted = device.device_index or 0
     for found in probe_devices():
@@ -185,6 +201,31 @@ def free_device_bytes(device: DeviceConfig) -> tuple[DeviceInfo, int]:
                     context={"device": device.device},
                 )
             return found, free
+    if device.device_type == "cuda":
+        # Fallback to PyTorch CUDA runtime when nvidia-ml-py (pynvml) is not installed
+        # (common on Windows workstations with CUDA Toolkit + PyTorch).
+        try:
+            import torch
+
+            if torch.cuda.is_available() and wanted < torch.cuda.device_count():
+                free_b, total_b = torch.cuda.mem_get_info(wanted)
+                get_props: Any = getattr(torch.cuda, "get_device_properties")  # noqa: B009
+                props: Any = get_props(wanted)
+                if free_b > 0:
+                    return (
+                        DeviceInfo(
+                            kind="cuda",
+                            index=wanted,
+                            name=str(props.name),
+                            total_bytes=int(total_b),
+                            free_bytes=int(free_b),
+                            compute_capability=(int(props.major), int(props.minor)),
+                            num_sms=int(props.multi_processor_count),
+                        ),
+                        int(free_b),
+                    )
+        except Exception:  # noqa: S110 - fall through to CapabilityError
+            pass
     raise CapabilityError(
         f"device.{device.device}",
         detail=f"no {device.device} device was found",
@@ -227,6 +268,52 @@ def _host_free_bytes_without_proc() -> int:
 def weights_bytes(model: CausalLM) -> int:
     """Bytes of the model's parameters, a shared (tied) tensor counted once."""
     return sum(parameter.numel() * parameter.element_size() for parameter in model.parameters())
+
+
+def device_weights_bytes(model: CausalLM, config: EngineConfig) -> int:
+    """VRAM-resident weight bytes after accounting for opt-in MoE/MLP host offloading."""
+    total = weights_bytes(model)
+    host_cfg = config.host_memory
+    if config.device.device_type == "cpu" or (
+        host_cfg.paged_expert_slots == 0 and host_cfg.mlp_vram_fraction >= 1.0
+    ):
+        return total
+    saved = 0
+    pool_bytes = 0
+    if host_cfg.paged_expert_slots > 0:
+        from ayaka.layers.ffn.moe import MoEBlock
+
+        moe_blocks = [m for m in model.modules() if isinstance(m, MoEBlock)]
+        if moe_blocks:
+            for blk in moe_blocks:
+                saved += sum(p.numel() * p.element_size() for p in blk.experts.parameters())
+            first = moe_blocks[0].experts
+            is_fp8 = (
+                model.quant_format is not None
+                and model.config.architecture == "Qwen3_5MoeForConditionalGeneration"
+            )
+            elem = 1 if is_fp8 else first.gate_up_proj.element_size()
+            per_slot = (2 * first.intermediate_size * first.hidden_size) + (
+                first.hidden_size * first.intermediate_size
+            )
+            scale_bytes = 0
+            if is_fp8:
+                scale_bytes = (
+                    (2 * first.intermediate_size // 128) * (first.hidden_size // 128)
+                    + (first.hidden_size // 128) * (first.intermediate_size // 128)
+                ) * 4
+            # PagedExpertPool allocates (slots + 1) rows (incl. zero sentinel) plus slot_table.
+            pool_bytes += (host_cfg.paged_expert_slots + 1) * (per_slot * elem + scale_bytes)
+            pool_bytes += len(moe_blocks) * first.num_experts * 4
+    if host_cfg.mlp_vram_fraction < 1.0:
+        from ayaka.layers.ffn.dense import GatedMLP
+
+        host_frac = max(0.0, min(1.0, 1.0 - host_cfg.mlp_vram_fraction))
+        for mod in model.modules():
+            if isinstance(mod, GatedMLP) and mod.gate_up_proj.bias is None:
+                mlp_bytes = sum(p.numel() * p.element_size() for p in mod.parameters())
+                saved += int(mlp_bytes * host_frac)
+    return max(0, total - saved) + pool_bytes
 
 
 def max_running(config: EngineConfig, planned: int) -> int:

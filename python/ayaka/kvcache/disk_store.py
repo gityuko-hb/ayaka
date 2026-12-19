@@ -1,7 +1,19 @@
-"""Bounded filesystem cache for KV blocks and recurrent state checkpoints."""
+"""L3 NVMe Direct I/O KV & GDN-state checkpoint store (4 KiB-aligned, atomic publish, LRU).
+
+Persists sealed/raw KV blocks and GDN recurrent-state checkpoints onto local NVMe SSDs:
+- Every payload is framed with a 4 KiB-aligned header + zero-padded 4 KiB body so Direct I/O
+  (Windows 11 ``IoRing`` / Win10 overlapped ``FILE_FLAG_NO_BUFFERING`` / Linux ``io_uring`` /
+  ``O_DIRECT``) transfers without page-cache pollution.
+- Writes go to a temporary file and publish atomically via :func:`os.replace` so concurrent
+  readers or crashes never see half-written blocks.
+- Maintains an LRU index bounded by ``max_bytes`` and ``min_free_bytes`` disk headroom.
+
+Importing this module does not import torch.
+"""
 
 from __future__ import annotations
 
+import ctypes
 import re
 import shutil
 import struct
@@ -20,9 +32,11 @@ __all__ = [
     "DiskEntryKind",
     "DiskKVStats",
     "DiskKVStore",
+    "direct_io_backend_name",
+    "probe_large_pages",
 ]
 
-#: File sizes include padding to whole 4 KiB pages.
+#: Mandatory sector/page alignment for Direct I/O (Windows IoRing / Linux O_DIRECT).
 DISK_KV_ALIGN_BYTES: Final[int] = 4096
 
 _MAGIC: Final[bytes] = b"AYAKAKV1"
@@ -39,7 +53,7 @@ class DiskEntryKind:
 
 @dataclass(frozen=True, slots=True)
 class DiskKVStats:
-    """Live disk cache occupancy and hit/miss counters."""
+    """Live L3 disk cache occupancy and hit/miss counters."""
 
     backend: str
     num_entries: int
@@ -51,8 +65,84 @@ class DiskKVStats:
     evictions: int
 
 
+def _load_native_io() -> ctypes.CDLL | None:
+    """Resolve the staged native shared library exposing Direct I/O C ABI if compiled."""
+    lib_dir = Path(__file__).resolve().parents[1] / "ops" / "backends" / "cuda" / "_lib"
+    names = ("ayaka_cuda_kernels.dll", "libayaka_cuda_kernels.so", "libayaka_cuda_kernels.dylib")
+    for name in names:
+        candidate = lib_dir / name
+        if candidate.is_file():
+            try:
+                lib = ctypes.CDLL(str(candidate))
+                fn_name = lib.ayaka_direct_io_backend_name
+                fn_name.argtypes = []
+                fn_name.restype = ctypes.c_char_p
+                fn_read = lib.ayaka_direct_read_aligned
+                fn_read.argtypes = [
+                    ctypes.c_char_p,
+                    ctypes.c_uint64,
+                    ctypes.c_void_p,
+                    ctypes.c_uint64,
+                ]
+                fn_read.restype = ctypes.c_int32
+                fn_write = lib.ayaka_direct_write_aligned
+                fn_write.argtypes = [
+                    ctypes.c_char_p,
+                    ctypes.c_uint64,
+                    ctypes.c_void_p,
+                    ctypes.c_uint64,
+                ]
+                fn_write.restype = ctypes.c_int32
+                fn_lp = lib.ayaka_probe_large_pages
+                fn_lp.argtypes = [ctypes.POINTER(ctypes.c_int32)]
+                fn_lp.restype = ctypes.c_int64
+                return lib
+            except (OSError, AttributeError):
+                return None
+    return None
+
+
+def direct_io_backend_name() -> str:
+    """Return active L3 Direct I/O backend name (e.g. ``win_ioring`` or ``python_aligned``)."""
+    lib = _load_native_io()
+    if lib is not None:
+        raw = lib.ayaka_direct_io_backend_name()
+        if raw:
+            return raw.decode("ascii", errors="replace")
+    return "python_aligned"
+
+
+def probe_large_pages() -> tuple[int, bool]:
+    """Return ``(large_page_bytes, privilege_granted)`` from the OS / native probe."""
+    lib = _load_native_io()
+    if lib is not None:
+        flag = ctypes.c_int32(0)
+        size = int(lib.ayaka_probe_large_pages(ctypes.byref(flag)))
+        return size, bool(flag.value)
+    return 0, False
+
+
 def _aligned_size(nbytes: int) -> int:
     return div_ceil(nbytes, DISK_KV_ALIGN_BYTES) * DISK_KV_ALIGN_BYTES
+
+
+def _alloc_aligned_buffer(size: int) -> tuple[bytearray, int, int]:
+    """Allocate a bytearray containing a ``DISK_KV_ALIGN_BYTES``-aligned slice of ``size`` bytes."""
+    raw = bytearray(size + DISK_KV_ALIGN_BYTES)
+    base_addr = ctypes.addressof(ctypes.c_char.from_buffer(raw))
+    rem = base_addr % DISK_KV_ALIGN_BYTES
+    offset = 0 if rem == 0 else (DISK_KV_ALIGN_BYTES - rem)
+    return raw, offset, base_addr + offset
+
+
+def _encode_frame(kind: int, payload: bytes) -> tuple[bytearray, int, int, int]:
+    total_raw = _HEADER_SIZE + len(payload)
+    aligned = _aligned_size(total_raw)
+    buf, off, addr = _alloc_aligned_buffer(aligned)
+    header = struct.pack(_HEADER_FMT, _MAGIC, kind, 0, 2, zlib.crc32(payload), len(payload))
+    buf[off : off + _HEADER_SIZE] = header
+    buf[off + _HEADER_SIZE : off + _HEADER_SIZE + len(payload)] = payload
+    return buf, off, addr, aligned
 
 
 def _decode_frame(raw: memoryview, expected_kind: int) -> bytes:
@@ -94,7 +184,7 @@ def _valid_record(path: Path, size: int, expected_kind: int) -> bool:
 
 
 class DiskKVStore:
-    """Single-owner directory of page-aligned cache records with bounded storage."""
+    """4 KiB-aligned L3 NVMe store for KV blocks and GDN state checkpoints with LRU eviction."""
 
     def __init__(
         self,
@@ -102,12 +192,18 @@ class DiskKVStore:
         *,
         max_bytes: int = 8 * 1024**3,
         min_free_bytes: int = 256 * 1024**2,
+        use_native_direct_io: bool = True,
     ) -> None:
         self._root = Path(root)
         self._root.mkdir(parents=True, exist_ok=True)
         self._max_bytes = require_int(max_bytes, "max_bytes", minimum=DISK_KV_ALIGN_BYTES)
         self._min_free_bytes = require_int(min_free_bytes, "min_free_bytes", minimum=0)
-        self._backend = "python_aligned"
+        self._native = _load_native_io() if use_native_direct_io else None
+        self._backend = (
+            self._native.ayaka_direct_io_backend_name().decode("ascii", errors="replace")
+            if self._native is not None
+            else "python_aligned"
+        )
         self._lru: OrderedDict[str, tuple[Path, int]] = OrderedDict()
         self._used_bytes = 0
         self._hits = 0
@@ -192,12 +288,16 @@ class DiskKVStore:
             return False
         target = self._entry_path(key)
         temporary = self._root / f".{key}.{uuid.uuid4().hex}.part"
-        header = struct.pack(_HEADER_FMT, _MAGIC, kind, 0, 2, zlib.crc32(payload), len(payload))
+        buf, off, addr, aligned = _encode_frame(kind, payload)
         try:
-            with temporary.open("xb") as file:
-                file.write(header)
-                file.write(payload)
-                file.write(bytes(size - len(payload) - len(header)))
+            if (
+                self._native is None
+                or self._native.ayaka_direct_write_aligned(
+                    str(temporary).encode("utf-8"), 0, ctypes.c_void_p(addr), aligned
+                )
+                != 0
+            ):
+                temporary.write_bytes(memoryview(buf)[off : off + aligned])
             temporary.replace(target)
         finally:
             temporary.unlink(missing_ok=True)
@@ -220,7 +320,20 @@ class DiskKVStore:
         try:
             if path.is_symlink() or size % DISK_KV_ALIGN_BYTES or path.stat().st_size != size:
                 raise ValueError("invalid cache entry")
-            data = _decode_frame(memoryview(path.read_bytes()), kind)
+            if self._native is not None:
+                buf, off, addr = _alloc_aligned_buffer(size)
+                if (
+                    self._native.ayaka_direct_read_aligned(
+                        str(path).encode("utf-8"), 0, ctypes.c_void_p(addr), size
+                    )
+                    == 0
+                ):
+                    raw = memoryview(buf)[off : off + size]
+                else:
+                    raw = memoryview(path.read_bytes())
+            else:
+                raw = memoryview(path.read_bytes())
+            data = _decode_frame(raw, kind)
         except (FileNotFoundError, ValueError):
             self._remove(key)
             self._misses += 1
@@ -244,3 +357,21 @@ class DiskKVStore:
     def get_state(self, digest: bytes) -> bytes | None:
         """Load a persisted GDN recurrent-state checkpoint by ``digest``, or ``None``."""
         return self._get_raw(DiskEntryKind.GDN_STATE, digest)
+
+    def delete(self, digest: bytes, *, kind: int = DiskEntryKind.KV_BLOCK) -> bool:
+        """Remove one persisted entry if present."""
+        key = self._entry_key(kind, digest)
+        entry = self._lru.pop(key, None)
+        if entry is None:
+            return False
+        path, size = entry
+        self._used_bytes = max(0, self._used_bytes - size)
+        path.unlink(missing_ok=True)
+        return True
+
+    def clear(self) -> None:
+        """Delete every entry tracked by this store."""
+        for _key, (path, _size) in self._lru.items():
+            path.unlink(missing_ok=True)
+        self._lru.clear()
+        self._used_bytes = 0

@@ -41,6 +41,7 @@ from __future__ import annotations
 import gc
 import threading
 import time
+from collections import deque
 from dataclasses import replace
 from typing import TYPE_CHECKING, Final
 
@@ -64,11 +65,13 @@ if TYPE_CHECKING:
     from ayaka.engine.output import OutputProcessor
     from ayaka.engine.profile import StartupReport
     from ayaka.engine.recorder import SessionRecorder
+    from ayaka.execution.async_overlap import PendingStep
     from ayaka.execution.pipeline import LaunchedStep
     from ayaka.execution.runner import ModelRunner
     from ayaka.kvcache.manager import KVCacheManager
     from ayaka.memory.budget import BudgetPlan
     from ayaka.metrics.manager import StatLoggerManager
+    from ayaka.scheduler.native import NativeScheduler
     from ayaka.scheduler.scheduler import Scheduler
     from ayaka.scheduler.stats import SchedulerStats
     from ayaka.scheduler.step import StepOutput
@@ -105,7 +108,7 @@ class EngineCore:
     def __init__(
         self,
         *,
-        scheduler: Scheduler,
+        scheduler: Scheduler | NativeScheduler,
         runner: ModelRunner,
         kv: KVCacheManager,
         input_processor: InputProcessor,
@@ -153,6 +156,8 @@ class EngineCore:
         # The decode step launched ahead and not read yet, and when it was launched.
         self._launched: LaunchedStep | None = None
         self._launched_at = 0.0
+        self._pending: deque[tuple[PendingStep, float]] = deque()
+        self._buffered_outputs: list[RequestOutput] = []
 
     @property
     def ran_step(self) -> bool:
@@ -229,7 +234,7 @@ class EngineCore:
         )
 
     @property
-    def scheduler(self) -> Scheduler:
+    def scheduler(self) -> Scheduler | NativeScheduler:
         """The scheduler, for reading its counters; requests go through the engine."""
         return self._scheduler
 
@@ -251,11 +256,18 @@ class EngineCore:
         return self._stats
 
     @property
+    def num_in_flight(self) -> int:
+        """Number of asynchronously launched steps awaiting resolution."""
+        return len(self._pending)
+
+    @property
     def has_unfinished(self) -> bool:
         """Whether any request is waiting, running or has output still to be delivered."""
         thread = self._output_thread
         return (
-            self._scheduler.has_unfinished
+            bool(self._pending)
+            or bool(self._buffered_outputs)
+            or self._scheduler.has_unfinished
             or self._output.num_active > 0
             or self._launched is not None
             or (thread is not None and thread.busy)
@@ -359,7 +371,13 @@ class EngineCore:
                 has_constraint=request.constraint_id is not None,
                 prediction=request.prediction_token_ids,
             )
+            self.runner.register_sealkv_prompt(
+                request.request_id,
+                request.prompt_token_ids,
+                salt=request.cache_salt,
+            )
         except BaseException:
+            self.runner.release_sealkv(request.request_id)
             self.runner.release_speculative(request.request_id)
             self._scheduler.abort(request.request_id, FinishReason.CANCELLED)
             self._discard_output(request.request_id)
@@ -417,8 +435,14 @@ class EngineCore:
                     has_constraint=child.constraint_id is not None,
                     prediction=child.prediction_token_ids,
                 )
+                self.runner.register_sealkv_prompt(
+                    child.request_id,
+                    child.prompt_token_ids,
+                    salt=child.cache_salt,
+                )
         except BaseException:
             for child_id in added:
+                self.runner.release_sealkv(child_id)
                 self.runner.release_speculative(child_id)
                 self._scheduler.abort(child_id, FinishReason.CANCELLED)
             self._discard_output(children[0].request_id)
@@ -442,8 +466,12 @@ class EngineCore:
 
         Returns:
             Number of full prefix blocks cached (and pinned when ``pin=True``).
+
+        Raises:
+            UnsupportedFeatureError: If the Rust scheduler owns the KV pool.
         """
         self._require_running()
+        self._kv.require_local_ledger("prewarm")
         if not self._kv.prefix_caching or len(prompt_token_ids) < self._kv.block_size:
             return 0
         req_id = RequestId(f"__prewarm__:{time.monotonic_ns()}")
@@ -466,10 +494,21 @@ class EngineCore:
 
         Raises:
             EngineError: If a step is currently in flight or the engine is shut down/dead.
+            UnsupportedFeatureError: If the Rust scheduler or SealKV is active.
             CapacityError: If the requested size cannot fit active and pinned blocks.
             OutOfMemoryError: If reallocating storage fails (previous pool stays intact).
         """
         self._require_running()
+        self._kv.require_local_ledger("resize_kv_pool")
+        if self.runner.sealkv_manager is not None:
+            from ayaka.core.errors import UnsupportedFeatureError
+
+            raise UnsupportedFeatureError(
+                "resizing the KV pool dynamically is not supported while SealKV is active",
+                context={"features": ("resize_kv_pool", "sealkv")},
+            )
+        if self._pending:
+            self._buffered_outputs.extend(self._drain_pending())
         if self._scheduler.in_flight:
             raise EngineError("cannot resize KV pool while a step is in flight")
         targets = (
@@ -499,7 +538,23 @@ class EngineCore:
         except Exception as exc:
             raise self._die(exc) from exc
 
+    def drain(self) -> list[RequestOutput]:
+        """Resolve every in-flight overlapped step in FIFO order and return all outputs."""
+        self._require_running()
+        try:
+            outputs = list(self._buffered_outputs)
+            self._buffered_outputs.clear()
+            outputs += self._drain_pending()
+            return outputs
+        except Exception as exc:
+            raise self._die(exc) from exc
+
     def _cycle(self) -> list[RequestOutput]:
+        if self._scheduler.max_in_flight > 1 or self._pending or self._buffered_outputs:
+            return self._cycle_overlap()
+        return self._cycle_single()
+
+    def _cycle_single(self) -> list[RequestOutput]:
         scheduler = self._scheduler
         runner = self.runner
         thread = self._output_thread
@@ -512,7 +567,10 @@ class EngineCore:
         if launched is not None:
             self._launched = None
             self._ran_step = True
-            return self._overlap(launched, self._launched_at, 0.0, [])
+            # A history-based proposer needs both committed tokens before drafting again.
+            return self._overlap(
+                launched, self._launched_at, 0.0, [], allow_ahead=runner.proposer is None
+            )
         planned = self._clock()
         step = scheduler.schedule(runner.plan_lookahead())
         schedule_seconds = self._clock() - planned
@@ -564,6 +622,8 @@ class EngineCore:
         started: float,
         schedule_seconds: float,
         outputs: list[RequestOutput],
+        *,
+        allow_ahead: bool = True,
     ) -> list[RequestOutput]:
         """Answer a launched decode step, planning and launching the next one before reading it.
 
@@ -575,7 +635,7 @@ class EngineCore:
         runner = self.runner
         ahead: LaunchedStep | None = None
         ahead_at = 0.0
-        if launched.failed is None:
+        if allow_ahead and launched.failed is None:
             planned = self._clock()
             following = scheduler.run_ahead(runner.can_run_ahead)
             schedule_seconds += self._clock() - planned
@@ -612,6 +672,102 @@ class EngineCore:
         if ahead is not None:
             self._launched = ahead
             self._launched_at = ahead_at
+        return outputs
+
+    def _cycle_overlap(self) -> list[RequestOutput]:
+        scheduler = self._scheduler
+        runner = self.runner
+        thread = self._output_thread
+        if thread is not None:
+            thread.raise_if_failed()
+            for request_id, reason in thread.take_aborts():
+                scheduler.abort(request_id, reason)
+        self._ran_step = False
+        outputs: list[RequestOutput] = []
+        if self._buffered_outputs:
+            outputs.extend(self._buffered_outputs)
+            self._buffered_outputs.clear()
+
+        made_progress = False
+        while self._pending and self._pending[0][0].is_ready():
+            outputs += self._resolve_oldest()
+            made_progress = True
+
+        while len(self._pending) < scheduler.max_in_flight:
+            if self._pending and runner.has_overlap_barrier():
+                break
+            defer = getattr(scheduler, "defer_drafts", None)
+            lookahead = (
+                runner.plan_lookahead() if not self._pending and not (defer and defer()) else None
+            )
+            step = scheduler.schedule(lookahead)
+            outputs += self._deliver()
+            if step is None:
+                break
+            made_progress = True
+            self._ran_step = True
+            if not self._pending and not runner.can_overlap(step):
+                started = self._clock()
+                answer = runner.execute(step)
+                outputs += self._apply_answer(answer, self._clock() - started)
+                return outputs
+            started = self._clock()
+            self._pending.append((runner.launch_step(step), started))
+            if not runner.can_overlap(step):
+                break
+
+        if not outputs and self._pending:
+            outputs += self._resolve_oldest()
+            made_progress = True
+
+        if not made_progress and not outputs and not self._pending:
+            if thread is not None:
+                thread.raise_if_failed()
+                if thread.busy:
+                    thread.wait_idle(_OUTPUT_WAIT_SECONDS)
+                    thread.raise_if_failed()
+                    return outputs
+            if self.has_unfinished:
+                raise EngineError(
+                    f"the scheduler has nothing to run but {self._output.num_active} "
+                    "requests are unfinished"
+                )
+        return outputs
+
+    def _drain_pending(self) -> list[RequestOutput]:
+        outputs: list[RequestOutput] = []
+        while self._pending:
+            outputs += self._resolve_oldest()
+        return outputs
+
+    def _resolve_oldest(self) -> list[RequestOutput]:
+        pending, started = self._pending.popleft()
+        answer = self.runner.resolve(pending)
+        return self._apply_answer(answer, self._clock() - started)
+
+    def _apply_answer(self, answer: StepOutput, seconds: float) -> list[RequestOutput]:
+        scheduler = self._scheduler
+        if answer.error is not None and answer.error.code == "out_of_memory":
+            while self._pending:
+                later, _ = self._pending.popleft()
+                self.runner.resolve(later)
+            scheduler.recover_from_oom(answer.error)
+            self._record_iteration(scheduler.take_stats(), seconds)
+            outputs = self._deliver()
+            self._kv.check_integrity()
+            return outputs
+        applied = self._clock()
+        scheduler.update(answer)
+        counts = scheduler.take_stats()
+        outputs = self._deliver()
+        self._record_iteration(
+            counts,
+            seconds,
+            answer,
+            output_seconds=self._clock() - applied,
+        )
+        if answer.error is not None:
+            self._kv.check_integrity()
         return outputs
 
     def _record_iteration(
@@ -659,17 +815,20 @@ class EngineCore:
         penalties = runner.penalties
         constraints = runner.constraints
         has_spec = runner.proposer is not None
+        has_sealkv = runner.sealkv_manager is not None
         while events := self._scheduler.take_events():
-            if len(penalties) or len(constraints) or has_spec:
+            if len(penalties) or len(constraints) or has_spec or has_sealkv:
                 for event in events:
                     if event.finished:
                         penalties.drop(event.request_id)
                         constraints.drop(event.request_id)
                         runner.release_speculative(event.request_id)
+                        runner.release_sealkv(event.request_id)
                     elif event.token_ids:
                         penalties.commit(event.request_id, event.token_ids)
                         constraints.accept(event.request_id, event.token_ids)
                         runner.commit_speculative(event.request_id, event.token_ids)
+                        runner.commit_sealkv(event.request_id, event.token_ids)
             if self._output_thread is not None:
                 self._output_thread.submit(events)
             else:
@@ -683,6 +842,11 @@ class EngineCore:
         """Stop accepting work, release device buffers and close the tokenizer."""
         if self._closed:
             return
+        if self._pending and self._runner is not None:
+            while self._pending:
+                later, _ = self._pending.popleft()
+                self._runner.resolve(later)
+        self._buffered_outputs.clear()
         self._closed = True
         self._launched = None
         if self._output_thread is not None:

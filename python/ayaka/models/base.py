@@ -69,9 +69,11 @@ if TYPE_CHECKING:
     from ayaka.core.types import KVLayoutKind
     from ayaka.layers.context import ForwardContext
     from ayaka.layers.quantization.method import QuantMethod
+    from ayaka.memory.placement import WeightRole
     from ayaka.ops.backend import OpsBackend
     from ayaka.weights.mapping import WeightMapping
     from ayaka.weights.quant import QuantFormat
+    from ayaka.weights.quant_plan import QuantPlan
 
 __all__ = ["CausalLM"]
 
@@ -123,24 +125,42 @@ class CausalLM(nn.Module, ABC):
         dtype: DType,
         device: torch.device | str | None = None,
         quant: QuantFormat | None = None,
+        quant_plan: QuantPlan | None = None,
     ) -> None:
         super().__init__()
         from ayaka.layers.quantization.method import quant_method
+        from ayaka.weights.quant_plan import QuantPlan as _QuantPlan
 
-        if quant is not None and (
-            not self.quantizable or quant.producer not in self.supported_quants
-        ):
-            raise ModelLoadError(
-                f"{config.architecture} does not run quantized checkpoints "
-                f"({quant.producer}, {quant.name})",
-                context={"architecture": config.architecture, "quantization": quant.name},
-            )
+        effective_plan = quant_plan if quant_plan is not None else _QuantPlan.uniform(quant)
+        for producer in effective_plan.producers:
+            if not self.quantizable or producer not in self.supported_quants:
+                label = quant.name if quant is not None else producer
+                raise ModelLoadError(
+                    f"{config.architecture} does not run quantized checkpoints "
+                    f"({producer}, {label})",
+                    context={"architecture": config.architecture, "quantization": label},
+                )
         self.config = config
         self.ops = ops
         self.compute_dtype = dtype
-        self.quant_format = quant
-        self.quant_method: QuantMethod = quant_method(quant)
+        self.quant_format = quant if quant is not None else effective_plan.default
+        self.quant_plan: QuantPlan = effective_plan
+        self.quant_method: QuantMethod = quant_method(self.quant_format)
         self._parts: dict[str, tuple[str, int, int, int]] | None = None
+
+    def quant_method_for(self, module_name: str) -> QuantMethod:
+        """Resolve the per-module :class:`QuantMethod` from :attr:`quant_plan`."""
+        from ayaka.layers.quantization.method import quant_method
+
+        return quant_method(self.quant_plan.format_for(module_name))
+
+    def weight_roles(self) -> dict[str, WeightRole]:
+        """Declare semantic :class:`WeightRole` per module for placement planning."""
+        return {}
+
+    def mtp_layers(self) -> tuple[nn.Module, ...]:
+        """Return speculative multi-token-prediction layers owned by this model, if any."""
+        return ()
 
     @classmethod
     @abstractmethod

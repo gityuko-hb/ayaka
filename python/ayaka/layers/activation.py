@@ -49,6 +49,15 @@ class SiLUAndMul(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Return ``silu(a) * b`` as a new tensor."""
         out = x.new_empty((*x.shape[:-1], x.shape[-1] // 2))
+        if x.is_cuda:
+            from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+            if cuda_kernels.is_available() and cuda_kernels.fused_silu_and_mul(x, out):
+                return out
+            from ayaka.ops.backends.triton import fused_ops as triton_fused
+
+            if triton_fused.triton_silu_and_mul(x, out):
+                return out
         self._ops.silu_and_mul(x, out)
         return out
 

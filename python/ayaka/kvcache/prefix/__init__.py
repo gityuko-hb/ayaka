@@ -19,6 +19,7 @@ if TYPE_CHECKING:
         chain_digests,
         image_span_block_aux,
         root_digest,
+        sealkv_block_aux,
     )
 
 __all__ = [
@@ -31,6 +32,7 @@ __all__ = [
     "chain_digests",
     "image_span_block_aux",
     "root_digest",
+    "sealkv_block_aux",
 ]
 
 _EXPORTS = {
@@ -43,6 +45,7 @@ _EXPORTS = {
         "chain_digests",
         "image_span_block_aux",
         "root_digest",
+        "sealkv_block_aux",
     ),
 }
 

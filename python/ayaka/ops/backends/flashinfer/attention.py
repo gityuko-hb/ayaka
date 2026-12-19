@@ -112,6 +112,8 @@ class FlashInferPlan:
     last_page_len: torch.Tensor
     mla_kv_len: torch.Tensor
     real_rows: torch.Tensor
+    pad_rows: torch.Tensor
+    all_real: bool = False
     host_rows: tuple[int, ...] = ()
     host_kv_lengths: tuple[int, ...] = ()
     graph: _GraphBuffers | None = None
@@ -143,6 +145,7 @@ class _GraphBuffers:
     indices_device: torch.Tensor
     last_host: torch.Tensor
     real_host: torch.Tensor
+    pad_host: torch.Tensor
     wrappers: dict[tuple[KVLayoutKind, torch.dtype, int], Any]
     mla_wrappers: dict[tuple[int, int, int], Any]
     qo_indptr: torch.Tensor | None = None
@@ -244,6 +247,7 @@ def plan(
         ]
     )
     real_rows = base.kv_lengths.long().index_select(0, base.request_of_row.long()) > 0
+    all_real = all(length > 0 for length in lengths_list)
     holder = FlashInferPlan(
         decode=mode is ForwardMode.DECODE,
         block_size=block_size,
@@ -253,6 +257,8 @@ def plan(
         last_page_len=_ints(last),
         mla_kv_len=mla_kv_len,
         real_rows=real_rows,
+        pad_rows=~real_rows,
+        all_real=all_real,
         host_rows=tuple(rows_list),
         host_kv_lengths=tuple(lengths_list),
     )
@@ -445,7 +451,8 @@ def attend(
             lse_e = lse.float()
         sink_gate = torch.sigmoid(lse_e - sinks.float()[None, :]).unsqueeze(-1)
         out.copy_((out.float() * sink_gate).to(out.dtype))
-    out.masked_fill_(~holder.real_rows[:, None, None], 0.0)
+    if holder.graph is not None or not holder.all_real:
+        out.masked_fill_(holder.pad_rows[:, None, None], 0.0)
 
 
 def graph_metadata(
@@ -474,6 +481,7 @@ def graph_metadata(
         indices_device=torch.zeros(capacity, dtype=torch.int32, device=target),
         last_host=host(num_requests),
         real_host=host(num_requests, torch.bool),
+        pad_host=host(num_requests, torch.bool),
         wrappers={},
         mla_wrappers={},
     )
@@ -490,6 +498,8 @@ def graph_metadata(
         last_page_len=_ints(last),
         mla_kv_len=_ints([1] * num_requests),
         real_rows=torch.zeros(num_requests, dtype=torch.bool, device=target),
+        pad_rows=torch.ones(num_requests, dtype=torch.bool, device=target),
+        all_real=False,
         graph=buffers,
     )
     return replace(base, plan=holder)
@@ -511,19 +521,39 @@ def update_graph_metadata(
         )
     graph = holder.graph
     reference.stage_graph_step(op, meta, holder.graph.staging, kv_lengths, block_rows)
-    lengths = _host_ints(kv_lengths)
-    _, kv_indptr, indices, last = _csr([1] * len(lengths), lengths, block_rows, meta.block_size)
-    used = len(indices)
-    graph.indptr_host.copy_(_ints(kv_indptr))
-    graph.last_host.copy_(_ints(last))
-    graph.indices_host[:used].copy_(_ints(indices))
+    block_size = meta.block_size
+    lens_np = kv_lengths.numpy()
+    table_np = block_rows.numpy()
+    indptr_np = graph.indptr_host.numpy()
+    last_np = graph.last_host.numpy()
+    indices_np = graph.indices_host.numpy()
+    indptr_np[0] = 0
+    cursor = 0
+    num_req = int(lens_np.shape[0])
+    for idx in range(num_req):
+        length = int(lens_np[idx])
+        if length > 0:
+            pages = (length + block_size - 1) // block_size
+            indices_np[cursor : cursor + pages] = table_np[idx, :pages]
+            last_np[idx] = length - (pages - 1) * block_size
+        else:
+            pages = 1
+            indices_np[cursor] = 0
+            last_np[idx] = 1
+        cursor += pages
+        indptr_np[idx + 1] = cursor
+    used = cursor
     graph.indices_device[:used].copy_(graph.indices_host[:used], non_blocking=True)
     holder.kv_indptr = graph.indptr_host
     holder.kv_indices = graph.indices_device[:used]
     holder.last_page_len = graph.last_host
-    holder.mla_kv_len = _ints([length if length else 1 for length in lengths])
-    graph.real_host.copy_(kv_lengths > 0)
+    if holder.mla_replanners:
+        holder.mla_kv_len = torch.where(kv_lengths > 0, kv_lengths, 1)
+    real_np = lens_np > 0
+    graph.real_host.numpy()[:] = real_np
+    graph.pad_host.numpy()[:] = ~real_np
     holder.real_rows.copy_(graph.real_host, non_blocking=True)
+    holder.pad_rows.copy_(graph.pad_host, non_blocking=True)
     if holder.planned:
         device = holder.real_rows.device
         for key in list(holder.planned):
@@ -558,6 +588,7 @@ def verify_graph_metadata(
         indices_device=torch.zeros(capacity, dtype=torch.int32, device=target),
         last_host=host(max_requests),
         real_host=host(num_rows, torch.bool),
+        pad_host=host(num_rows, torch.bool),
         wrappers={},
         mla_wrappers={},
         qo_indptr=torch.zeros(max_requests + 1, dtype=torch.int32, device=target),
@@ -577,6 +608,8 @@ def verify_graph_metadata(
         last_page_len=_ints(last),
         mla_kv_len=_ints([1] * max_requests),
         real_rows=torch.zeros(num_rows, dtype=torch.bool, device=target),
+        pad_rows=torch.ones(num_rows, dtype=torch.bool, device=target),
+        all_real=False,
         graph=buffers,
     )
     return replace(base, plan=holder)
@@ -622,8 +655,11 @@ def update_verify_graph_metadata(
     holder.kv_indptr = graph.indptr_host
     holder.kv_indices = graph.indices_device[:used]
     holder.last_page_len = graph.last_host
-    graph.real_host.copy_(staging.kv_lengths.long()[staging.request_of_row.long()] > 0)
+    real_mask = staging.kv_lengths.long()[staging.request_of_row.long()] > 0
+    graph.real_host.copy_(real_mask)
+    graph.pad_host.copy_(~real_mask)
     holder.real_rows.copy_(graph.real_host, non_blocking=True)
+    holder.pad_rows.copy_(graph.pad_host, non_blocking=True)
     if holder.planned:
         device = holder.real_rows.device
         for key in list(holder.planned):

@@ -56,7 +56,7 @@ from ayaka.core.errors import (
 from ayaka.core.types import FinishReason, ForwardMode
 from ayaka.kvcache.inflight import InFlightPrefixTracker
 from ayaka.kvcache.pressure import PressureLevel, PressureThresholds, evaluate_pressure
-from ayaka.scheduler.composer import StepComposer
+from ayaka.scheduler.composer import StepComposer, StrictSplitComposer
 from ayaka.scheduler.planning import (
     build_step_input,
     check_context,
@@ -75,7 +75,7 @@ from ayaka.scheduler.step import placeholder_token
 from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Mapping
+    from collections.abc import Callable, Collection, Mapping, Sequence
 
     from ayaka.configs.scheduler import SchedulerConfig
     from ayaka.core.errors import ErrorInfo
@@ -83,6 +83,7 @@ if TYPE_CHECKING:
     from ayaka.core.request import TokenizedRequest
     from ayaka.core.types import RequestId, TokenId
     from ayaka.kvcache.manager import KVCacheManager
+    from ayaka.scheduler.composer import StepStrategy
     from ayaka.scheduler.step import StepInput, StepOutput
 
 __all__ = ["CACHE_AWARE_MAX_PASSES", "CACHE_AWARE_WINDOW", "Scheduler"]
@@ -126,6 +127,7 @@ class Scheduler:
         eos_token_ids: Collection[TokenId] = (),
         queue_timeout: float | None = None,
         clock: Callable[[], float] = time.monotonic,
+        composer: StepStrategy | None = None,
     ) -> None:
         if max_model_len is not None:
             require_int(max_model_len, "max_model_len", minimum=1)
@@ -156,15 +158,26 @@ class Scheduler:
         self._running_prefill = self._roster.running_prefill
         self._running_decode = self._roster.running_decode
         self._awaiting = self._roster.awaiting
-        # The steps handed out and not answered yet, oldest first: one, or two when the next
-        # step was planned ahead.
+        self._max_in_flight = config.max_in_flight
+        # The steps handed out and not answered yet, oldest first.
         self._flights: deque[InFlight] = deque()
+        self._last_flight_slot: dict[RequestId, tuple[int, int]] = {}
         self._steps = 0
-        self._composer = StepComposer(config.max_consecutive_prefills)
         self._prefill_streak = 0
         self._admit_delay = 0.0
         self._oom_recoveries = 0
         self._inflight_prefixes = InFlightPrefixTracker()
+        self._use_custom_composer = composer is not None
+        self._order = StepComposer(config.max_consecutive_prefills)
+        self._composer: StepStrategy = (
+            composer
+            if composer is not None
+            else StrictSplitComposer(
+                max_consecutive_prefills=config.max_consecutive_prefills,
+                pressure_thresholds=self._thresholds,
+                prefix_wait_timeout=config.prefix_wait_timeout,
+            )
+        )
         # The minimal step that ran out of memory once and is retried before it fails.
         self._oom_retried: tuple[RequestId, ...] | None = None
         self._stats: SchedulerStats | None = None
@@ -213,8 +226,18 @@ class Scheduler:
 
     @property
     def in_flight(self) -> bool:
-        """Whether a step was handed out and its ``update`` has not come yet."""
+        """Whether at least one step was handed out and its ``update`` has not come yet."""
         return bool(self._flights)
+
+    @property
+    def num_in_flight(self) -> int:
+        """Number of steps currently in flight awaiting :meth:`update`."""
+        return len(self._flights)
+
+    @property
+    def max_in_flight(self) -> int:
+        """Maximum concurrent in-flight steps allowed (1 = synchronous, >= 2 = overlap)."""
+        return self._max_in_flight
 
     def get(self, request_id: RequestId) -> Request | None:
         """The live record of a request that has not finished; do not change it."""
@@ -307,10 +330,17 @@ class Scheduler:
         Raises:
             EngineError: If the previous step has not been updated.
         """
-        if self._flights:
+        if len(self._flights) >= self._max_in_flight:
             raise EngineError("schedule() called while a step is in flight; call update() first")
-        self._roster.expire(self._clock(), self._queue_timeout, self._config.preemption_timeout)
         extra = lookahead or {}
+        if self._flights:
+            # Overlap barrier: speculative VERIFY steps require synchronous drain first.
+            if any(f.mode is ForwardMode.VERIFY for f in self._flights) or any(
+                v > 0 for v in extra.values()
+            ):
+                return None
+            return self._plan({})
+        self._roster.expire(self._clock(), self._queue_timeout, self._config.preemption_timeout)
         while True:
             step = self._plan(extra)
             if step is not None:
@@ -326,28 +356,67 @@ class Scheduler:
                 return None
 
     def _plan(self, lookahead: Mapping[RequestId, int]) -> StepInput | None:
+        if self._use_custom_composer or self._config.max_in_flight > 1:
+            composed = self._composer.compose(
+                roster=self._roster,
+                queue=self._queue,
+                kv=self._kv,
+                inflight_prefixes=self._inflight_prefixes,
+                budget=self._effective_budget,
+                max_running=self._max_running,
+                max_model_len=self._max_model_len,
+                lookahead=lookahead,
+                now=self._clock(),
+                prefill_streak=self._prefill_streak,
+            )
+            if composed is None:
+                return None
+            self._admit_delay = max(self._admit_delay, composed.admit_delay)
+            self._prefill_streak = composed.next_prefill_streak
+            return self._issue(
+                composed.mode,
+                composed.entries,
+                prefill_count=composed.prefill_count,
+            )
         ready = bool(self._running_decode)
-        return self._composer.compose(
+        return self._order.compose(
             decode_ready=ready,
             prefill_streak=self._prefill_streak,
             lookahead=lookahead,
-            mixed=self._plan_mixed if ready and self._mixes(lookahead) else None,
+            mixed=self._plan_mixed if ready and self._mixes() else None,
             prefill=self._plan_prefill,
             decode=self._plan_decode,
         )
 
-    def _mixes(self, lookahead: Mapping[RequestId, int]) -> bool:
+    def _mixes(self) -> bool:
         """Whether decode rows may share a step with prefill chunks now.
 
-        Only with ``mixed_batches``, and not while a request asked for draft rows (a mixed step
-        gives every decoding request one row), the model keeps recurrent state, or a running
-        request has images (their positions are laid out by the step's mode).
+        Mixed steps defer any proposed drafts and consume only the pending token.
+        Recurrent state and image positions still require separate steps.
         """
         return (
             self._config.mixed_batches
-            and not any(lookahead.values())
             and self._kv.state_slots is None
             and not any(r.images for r in self._running.values())
+        )
+
+    def defer_drafts(self) -> bool:
+        """Avoid a draft forward when mixed prefill can use the pending decode rows.
+
+        This is a hint only. If KV pressure prevents mixing, plain decode remains valid.
+        """
+        return (
+            self._config.mixed_batches
+            and 0 < len(self._running_decode) < self._effective_budget
+            and self._mixes()
+            and self._has_prefill_work()
+        )
+
+    def _has_prefill_work(self) -> bool:
+        return (
+            bool(self._running_prefill)
+            or any(not r.images for r in self._roster.preempted.values())
+            or self._queue.peek() is not None
         )
 
     def _plan_mixed(self) -> StepInput | None:
@@ -359,12 +428,7 @@ class Scheduler:
         decoding = [r for r in self._running_decode.values() if r.pending is not None]
         if not decoding:
             return None
-        has_prefill_work = (
-            bool(self._running_prefill)
-            or any(not r.images for r in self._roster.preempted.values())
-            or self._queue.peek() is not None
-        )
-        if not has_prefill_work:
+        if not self._has_prefill_work():
             return None
         entries: list[tuple[Request, int, tuple[TokenId, ...], bool]] = []
         for request in decoding:
@@ -600,11 +664,44 @@ class Scheduler:
     def _issue(
         self,
         mode: ForwardMode,
-        entries: list[tuple[Request, int, tuple[TokenId, ...], bool]],
+        entries: Sequence[tuple[Request, int, tuple[TokenId, ...], bool]],
+        *,
+        prefill_count: int | None = None,
     ) -> StepInput:
-        """Freeze the entries into a ``StepInput`` and remember it as the step in flight."""
+        """Freeze the entries into a ``StepInput`` and remember it as a step in flight."""
         self._steps += 1
-        step = build_step_input(self._steps, mode, entries, self._kv)
+        resolved_prefill = (
+            prefill_count
+            if prefill_count is not None
+            else (len(entries) if mode is ForwardMode.PREFILL else 0)
+        )
+        sources: list[tuple[int, int] | None] = []
+        has_chained = False
+        for index, (req, _rows, _known, _need_logits) in enumerate(entries):
+            is_decode_entry = mode in (ForwardMode.DECODE, ForwardMode.VERIFY) or (
+                mode is ForwardMode.MIXED and index >= resolved_prefill
+            )
+            prev = self._last_flight_slot.get(req.request_id) if is_decode_entry else None
+            if prev is not None and req.inflight_rows > 0:
+                sources.append(prev)
+                has_chained = True
+            else:
+                sources.append(None)
+        step = build_step_input(
+            self._steps,
+            mode,
+            entries,
+            self._kv,
+            prefill_count=prefill_count,
+            prev_token_sources=tuple(sources) if has_chained else (),
+        )
+        sampled_cursor = 0
+        for req, rows, _known, need_logits in entries:
+            req.inflight_rows += rows
+            if need_logits:
+                self._last_flight_slot[req.request_id] = (step.step_id, sampled_cursor)
+                sampled_cursor += rows if mode is ForwardMode.VERIFY else 1
+        self._roster.add_inflight(step.request_ids)
         self._flights.append(
             InFlight(
                 step_id=step.step_id,
@@ -612,6 +709,7 @@ class Scheduler:
                 request_ids=step.request_ids,
                 rows=step.rows_per_request,
                 max_queue_delay=self._admit_delay,
+                prefill_count=step.prefill_count,
             )
         )
         self._admit_delay = 0.0
@@ -657,6 +755,7 @@ class Scheduler:
             prior.append(request.pending)
             self._kv.commit(request.request_id, 1)
             request.computed += 1
+            request.inflight_rows = max(0, request.inflight_rows - 1)
             token = placeholder_token(index)
             request.output.append(token)
             request.pending = token
@@ -717,6 +816,7 @@ class Scheduler:
             request.output.pop()
             request.pending = flight.prior[index]
             request.computed -= 1
+            request.inflight_rows += 1
             self._kv.uncommit(request_id, 1)
         self._flights[0] = replace(flight, advanced=False, prior=())
 
@@ -731,7 +831,14 @@ class Scheduler:
         """
         if len(self._flights) != 2 or self._flights[-1].step_id != step_id:
             raise EngineError(f"step {step_id} is not a step planned ahead")
-        self._flights.pop()
+        dropped = self._flights.pop()
+        self._roster.drop_inflight(dropped.request_ids)
+        for index, request_id in enumerate(dropped.request_ids):
+            if self._last_flight_slot.get(request_id) == (dropped.step_id, index):
+                self._last_flight_slot.pop(request_id, None)
+            live = self._requests.get(request_id)
+            if live is not None:
+                live.inflight_rows = max(0, live.inflight_rows - dropped.rows[index])
 
     # -- update ----------------------------------------------------------------------------
 
@@ -755,12 +862,20 @@ class Scheduler:
                 f"update() got an answer for step {output.step_id} {output.request_ids}, "
                 f"but step {flight.step_id} {flight.request_ids} is in flight"
             )
-        if flight.advanced and output.error is not None:
-            raise EngineError("an error answer for a step planned ahead of: call retreat() first")
         if output.error is None:
             self._oom_retried = None
+        if flight.advanced and output.error is not None:
+            raise EngineError("an error answer for a step planned ahead of: call retreat() first")
         self._flights.popleft()
-        # A request in the step planned ahead keeps its KV until that step is answered too.
+        self._roster.drop_inflight(flight.request_ids)
+        for index, request_id in enumerate(flight.request_ids):
+            last_slot = self._last_flight_slot.get(request_id)
+            if last_slot is not None and last_slot[0] == flight.step_id:
+                self._last_flight_slot.pop(request_id, None)
+            live = self._requests.get(request_id)
+            if live is not None and not flight.advanced:
+                live.inflight_rows = max(0, live.inflight_rows - flight.rows[index])
+        # A request in a later step keeps its KV until that step is answered too.
         base_releasable = (
             flight.request_id_set if output.releasable is None else frozenset(output.releasable)
         )
@@ -777,7 +892,11 @@ class Scheduler:
         for index, request_id in enumerate(flight.request_ids):
             request = self._requests.get(request_id)
             if request is None:
-                continue  # it ended at the answer of the step before; this token is dropped
+                # Request already finished in an earlier overlapped step: discard extra tokens
+                # and free its KV once this final referencing step retires.
+                if request_id in releasable:
+                    self._roster.release((request_id,))
+                continue
             emitted += self._apply(
                 request,
                 flight,
@@ -800,13 +919,25 @@ class Scheduler:
         of memory too. Returns ``True`` if the batch was reduced or retried without
         failing a request, ``False`` if the minimal request was ended with ``error``.
         """
-        if len(self._flights) != 1 or self._flights[0].advanced:
+        if not self._flights:
+            raise EngineError("recover_from_oom() called without a step in flight")
+        if self._flights[0].advanced:
             raise EngineError(
                 "recover_from_oom() needs exactly one step in flight, not planned ahead of"
             )
         flight = self._flights.popleft()
-        # Requests finished in the prior step stayed in ``awaiting`` only while this flight
-        # could still read their KV; drop them now that this flight is done.
+        rolled_back = [flight, *self._flights]
+        self._flights.clear()
+        for pending in rolled_back:
+            self._roster.drop_inflight(pending.request_ids)
+            for index, request_id in enumerate(pending.request_ids):
+                if self._last_flight_slot.get(request_id) == (pending.step_id, index):
+                    self._last_flight_slot.pop(request_id, None)
+                live = self._requests.get(request_id)
+                if live is not None:
+                    live.inflight_rows = max(0, live.inflight_rows - pending.rows[index])
+                elif request_id in self._awaiting:
+                    self._roster.release((request_id,))
         self._roster.release(flight.request_ids)
         self._oom_recoveries += 1
         recovered = True
@@ -814,7 +945,9 @@ class Scheduler:
             victim = select_victim(self._running.values(), self._config.preemption_policy)
             self._inflight_prefixes.complete(victim.request_id)
             self._roster.preempt(victim, now=self._clock())
-            if flight.mode is ForwardMode.PREFILL and max(flight.rows) > self._kv.block_size:
+            if flight.mode in (ForwardMode.PREFILL, ForwardMode.MIXED) and (
+                max(flight.rows) > self._kv.block_size
+            ):
                 self._effective_budget = max(self._kv.block_size, max(flight.rows) // 2)
         elif (
             len(self._running) == 1
@@ -878,7 +1011,10 @@ class Scheduler:
         emitted: tuple[TokenId, ...] = ()
         reason: FinishReason | None = None
         stop: TokenId | None = None
-        if flight.mode is ForwardMode.PREFILL:
+        is_prefill_entry = flight.mode is ForwardMode.PREFILL or (
+            flight.mode is ForwardMode.MIXED and index < flight.prefill_count
+        )
+        if is_prefill_entry:
             if output.prompt_logprobs and output.prompt_logprobs[index]:
                 request.record_prompt_logprobs(request.computed, output.prompt_logprobs[index])
             self._kv.commit(request.request_id, rows)

@@ -24,8 +24,12 @@ if TYPE_CHECKING:
 
     from ayaka.core.types import ForwardMode
     from ayaka.ops.attention import AttentionMetadata
-    from ayaka.ops.kvcache import KVBuffers, LatentKVBuffers
-    from ayaka.ops.linear_attention import LinearAttentionMetadata, RecurrentStateBuffers
+    from ayaka.ops.kvcache import KVBuffers, LatentKVBuffers, SealKVStepView
+    from ayaka.ops.linear_attention import (
+        LinearAttentionMetadata,
+        LinearVerifyStepView,
+        RecurrentStateBuffers,
+    )
 
 __all__ = ["FeatureSink", "ForwardContext", "StateCheckpointCapture"]
 
@@ -136,6 +140,8 @@ class ForwardContext:
     rope_position_offsets: Tensor | None = None
     bidirectional_spans: tuple[tuple[int, int], ...] = ()
     feature_sink: FeatureSink | None = None
+    sealkv: SealKVStepView | None = None
+    linear_verify: LinearVerifyStepView | None = None
 
     def __post_init__(self) -> None:
         # Private read-only copies: the runner may keep reusing the dicts it built this from.

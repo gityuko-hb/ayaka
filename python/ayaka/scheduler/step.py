@@ -35,7 +35,9 @@ if TYPE_CHECKING:
 
 __all__ = ["StepInput", "StepOutput", "placeholder_row", "placeholder_token"]
 
-_STEP_MODES: Final = frozenset({ForwardMode.PREFILL, ForwardMode.DECODE, ForwardMode.VERIFY})
+_STEP_MODES: Final = frozenset(
+    {ForwardMode.PREFILL, ForwardMode.DECODE, ForwardMode.VERIFY, ForwardMode.MIXED}
+)
 
 
 def placeholder_token(row: int) -> TokenId:
@@ -112,6 +114,8 @@ class StepInput:
     image_spans: tuple[tuple[ImageSpan, ...], ...] = ()
     prompt_lengths: tuple[int, ...] = ()
     prompt_targets: tuple[tuple[TokenId, ...], ...] = ()
+    prefill_count: int = -1
+    prev_token_sources: tuple[tuple[int, int] | None, ...] = ()
 
     def __post_init__(self) -> None:
         lengths = {
@@ -139,6 +143,7 @@ class StepInput:
             ("image_spans", self.image_spans),
             ("prompt_lengths", self.prompt_lengths),
             ("prompt_targets", self.prompt_targets),
+            ("prev_token_sources", self.prev_token_sources),
         ):
             if values:
                 lengths[name] = len(values)
@@ -151,8 +156,35 @@ class StepInput:
             raise EngineError(f"step {self.step_id} lists a request twice")
         if len(set(self.batch_rows)) != len(self.batch_rows):
             raise EngineError(f"step {self.step_id} puts two requests on one batch row")
-        for rows, start, known in zip(
-            self.rows_per_request, self.start_positions, self.tokens, strict=True
+        count = len(self.request_ids)
+        resolved_prefill = self.prefill_count
+        if resolved_prefill == -1:
+            if self.mode is ForwardMode.PREFILL:
+                resolved_prefill = count
+            elif self.mode in (ForwardMode.DECODE, ForwardMode.VERIFY):
+                resolved_prefill = 0
+            else:
+                raise EngineError(
+                    f"step {self.step_id}: a MIXED step requires 0 < prefill_count < {count}"
+                )
+            object.__setattr__(self, "prefill_count", resolved_prefill)
+        if self.mode is ForwardMode.PREFILL and resolved_prefill != count:
+            raise EngineError(
+                f"step {self.step_id}: a PREFILL step must have prefill_count == {count}, "
+                f"got {resolved_prefill}"
+            )
+        if self.mode in (ForwardMode.DECODE, ForwardMode.VERIFY) and resolved_prefill != 0:
+            raise EngineError(
+                f"step {self.step_id}: a {self.mode.name} step must have prefill_count == 0, "
+                f"got {resolved_prefill}"
+            )
+        if self.mode is ForwardMode.MIXED and not (0 < resolved_prefill < count):
+            raise EngineError(
+                f"step {self.step_id}: a MIXED step requires 0 < prefill_count < {count}, "
+                f"got {resolved_prefill}"
+            )
+        for index, (rows, start, known) in enumerate(
+            zip(self.rows_per_request, self.start_positions, self.tokens, strict=True)
         ):
             if rows < 1 or start < 0:
                 raise EngineError(
@@ -160,7 +192,7 @@ class StepInput:
                 )
             if not 1 <= len(known) <= rows:
                 raise EngineError(f"step {self.step_id}: {len(known)} known tokens for {rows} rows")
-            if self.mode is ForwardMode.PREFILL and len(known) != rows:
+            if index < resolved_prefill and len(known) != rows:
                 raise EngineError(f"step {self.step_id}: a prefill chunk knows all its tokens")
             if self.mode is ForwardMode.DECODE and rows != 1:
                 raise EngineError(f"step {self.step_id}: a DECODE step has one row per request")

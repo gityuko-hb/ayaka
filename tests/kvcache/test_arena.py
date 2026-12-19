@@ -60,3 +60,14 @@ def test_late_release_is_atomic_even_after_callbacks_in_reverse_order() -> None:
     assert arena.on_step_processed(11) == 0
     arena.free(BandKind.KV, pages[1:])
     arena.check_integrity()
+
+
+def test_deferred_free_uses_same_retirement_history_for_both_callers() -> None:
+    arena = UnifiedArena(2)
+    pages = arena.acquire(BandKind.KV, 2)
+    arena.free(BandKind.KV, pages[:1], fwd_id=8)
+    assert arena.on_step_processed(8) == 1
+    with pytest.raises(ValueError, match="processed"):
+        arena.free(BandKind.KV, pages[1:], step_id=8)
+    assert arena.resolve(pages[1]) is not None
+    arena.check_integrity()

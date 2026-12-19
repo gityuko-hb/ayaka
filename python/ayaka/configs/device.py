@@ -66,7 +66,7 @@ class DeviceConfig(ConfigMixin):
     dtype: DType = DType.FP32
     backends: tuple[str, ...] = ("torch",)
     cuda_graph: bool | None = None
-    graph_buckets: tuple[int, ...] = (1, 2, 4, 8)
+    graph_buckets: tuple[int, ...] = (1, 2, 4, 8, 16, 32)
     vision_load: Literal["eager", "lazy"] = "eager"
 
     def __post_init__(self) -> None:

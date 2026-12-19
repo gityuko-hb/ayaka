@@ -370,6 +370,12 @@ def _load_flashinfer() -> BackendFamilies:
     return load()
 
 
+def _load_cuda() -> BackendFamilies:
+    from ayaka.ops.backends.cuda import load
+
+    return load()
+
+
 def _load_triton() -> BackendFamilies:
     from ayaka.ops.backends.triton import load
 
@@ -388,6 +394,19 @@ register_backend(
         multi_row_attention=True,
     ),
     _load_torch,
+)
+
+register_backend(
+    BackendCaps(
+        name="cuda",
+        families=frozenset({"activation", "attention", "kvcache", "norm"}),
+        platforms=frozenset({"linux", "win32"}),
+        devices=frozenset({"cuda"}),
+        dtypes=frozenset(COMPUTE_DTYPES),
+        graph_safe=frozenset({"activation", "attention", "kvcache", "norm"}),
+        multi_row_attention=True,
+    ),
+    _load_cuda,
 )
 
 register_backend(
@@ -415,4 +434,52 @@ register_backend(
         min_compute_capability=(8, 0),
     ),
     _load_triton,
+)
+
+
+def _load_paged() -> BackendFamilies:
+    from ayaka.ops.backends.triton import load
+
+    load()
+    from ayaka.ops.backends.triton.paged import PagedAttention
+
+    return {"attention": PagedAttention()}
+
+
+register_backend(
+    BackendCaps(
+        name="triton_paged",
+        families=frozenset({"attention"}),
+        platforms=frozenset({"linux"}),
+        devices=frozenset({"cuda"}),
+        dtypes=frozenset({DType.FP16, DType.BF16}),
+        graph_safe=frozenset({"attention"}),
+        multi_row_attention=True,
+        attention_head_dims=frozenset({64, 128, 256}),
+        min_compute_capability=(8, 0),
+    ),
+    _load_paged,
+)
+
+
+def _load_stable() -> BackendFamilies:
+    from ayaka.ops.backends.triton import load
+
+    load()
+    from ayaka.ops.backends.triton.stable import StableLinear
+
+    return {"linear": StableLinear()}
+
+
+register_backend(
+    BackendCaps(
+        name="triton_stable",
+        families=frozenset({"linear"}),
+        platforms=frozenset({"linux"}),
+        devices=frozenset({"cuda"}),
+        dtypes=frozenset({DType.FP16, DType.BF16}),
+        graph_safe=frozenset({"linear"}),
+        min_compute_capability=(8, 0),
+    ),
+    _load_stable,
 )

@@ -56,6 +56,8 @@ __all__ = [
     "KVBuffers",
     "KVCacheOps",
     "LatentKVBuffers",
+    "SealKVStepView",
+    "SparseIndexBuffers",
 ]
 
 #: Keys and values stored in the compute dtype, unchanged.
@@ -146,6 +148,59 @@ class LatentKVBuffers(NamedTuple):
     def qk_rope_head_dim(self) -> int:
         """Decoupled rotary key head dimension."""
         return int(self.kpe.shape[2])
+
+
+class SparseIndexBuffers(NamedTuple):
+    """Per-layer block-level sparse index tensors (SphereIndex INT4 centroids, scales, radii).
+
+    Attributes:
+        centroids: Packed INT4 WHT centroids of shape ``[num_blocks, num_kv_heads, head_dim // 2]``
+            (``uint8``) or uncompressed summary vectors.
+        scales: Per-block FP32 dequantization scales of shape ``[num_blocks, num_kv_heads, 1]``.
+        radii: Per-block FP16 Euclidean radii ``(r_rope, r_nope)`` of shape
+            ``[num_blocks, num_kv_heads, 2]``.
+        rope_dim: Number of leading rotary dimensions per head (0 for full-RoPE or no split).
+    """
+
+    centroids: Tensor
+    scales: Tensor
+    radii: Tensor
+    rope_dim: int = 0
+
+    @property
+    def num_blocks(self) -> int:
+        """Blocks tracked in the sparse index pool, block 0 included."""
+        return int(self.centroids.shape[0])
+
+    @property
+    def num_kv_heads(self) -> int:
+        """KV heads per block summary."""
+        return int(self.centroids.shape[1])
+
+
+class SealKVStepView(Protocol):
+    """Per-step SealKV hook passed through ``ForwardContext`` to full-attention layers."""
+
+    def has_layer(self, layer_id: int) -> bool:
+        """Return True if ``layer_id`` is backed by this SealKV pool."""
+        ...
+
+    def store_raw(self, layer_id: int, k: Tensor, v: Tensor) -> None:
+        """Write new query-row keys and values into raw Sink/Window blocks."""
+        ...
+
+    def attend(
+        self,
+        layer_id: int,
+        q: Tensor,
+        out: Tensor,
+        *,
+        scale: float,
+        window: int | None = None,
+        sinks: Tensor | None = None,
+    ) -> None:
+        """Attend over mixed Raw Sink/Window and Sealed Middle blocks."""
+        ...
 
 
 class KVCacheOps(Protocol):

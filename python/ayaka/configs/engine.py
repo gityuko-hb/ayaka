@@ -19,7 +19,7 @@ building, not an input. Checks that need it happen there.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal, cast
+from typing import Final, Literal, cast
 
 from ayaka.configs.base import ConfigMixin
 from ayaka.configs.cache import CacheConfig
@@ -32,7 +32,28 @@ from ayaka.configs.tokenizer import TokenizerConfig, tokenizer_config_from_sourc
 from ayaka.core.errors import ConfigError
 from ayaka.utils.validation import require_int
 
-__all__ = ["EngineConfig"]
+__all__ = ["REMOVED_FLAGS", "EngineConfig", "check_removed_flags"]
+
+#: CLI / config flags that were removed or renamed; fail-fast with migration guidance.
+REMOVED_FLAGS: Final[dict[str, str]] = {
+    "--disable-cuda-graph": "use --no-cuda-graph",
+    "--enable-host-kv": "use --host-kv (with optional --host-kv-max-mb <MB> / --host-kv-codec)",
+    "--speculative-draft-tokens": "use --spec-max-draft-tokens <K>",
+    "--kv-fp8": "use --kv-dtype fp8 (or sealkv_k4v4 / sealkv_k4v2 / sealkv_k2v2)",
+}
+
+
+def check_removed_flags(argv: tuple[str, ...] | list[str]) -> None:
+    """Fail fast when a caller passes a removed flag instead of ignoring or overriding it."""
+    for token in argv:
+        flag = token.split("=", 1)[0]
+        replacement = REMOVED_FLAGS.get(flag)
+        if replacement is not None:
+            raise ConfigError(
+                flag,
+                "REMOVED_FLAG",
+                f"flag {flag!r} was removed; {replacement}",
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,20 +113,6 @@ class EngineConfig(ConfigMixin):
         ):
             if not isinstance(cast("object", getattr(self, name)), kind):
                 raise TypeError(f"engine.{name} must be a {kind.__name__}")
-        if self.scheduler.mixed_batches and self.speculative.enabled:
-            raise ConfigError(
-                "scheduler.mixed_batches",
-                "MIXED_BATCHES_WITH_SPECULATION",
-                "mixed prefill and decode steps do not combine with speculative decoding yet; "
-                "turn one of them off",
-            )
-        if self.scheduler.async_scheduling and self.speculative.enabled:
-            raise ConfigError(
-                "scheduler.async_scheduling",
-                "ASYNC_SCHEDULING_WITH_SPECULATION",
-                "asynchronous scheduling does not combine with speculative decoding yet; "
-                "turn one of them off",
-            )
         tokenizer = cast("object", self.tokenizer)
         if tokenizer is not None and not isinstance(tokenizer, TokenizerConfig):
             raise TypeError("engine.tokenizer must be a TokenizerConfig or None")
@@ -149,6 +156,24 @@ class EngineConfig(ConfigMixin):
                 "engine.speculative.draft_model",
                 "DFLASH_NEEDS_DRAFT_MODEL",
                 "speculative.method='dflash' requires speculative.draft_model to be set",
+            )
+        if (
+            self.cache.kv_dtype.startswith("sealkv_")
+            and self.speculative.enabled
+            and self.speculative.method == "mtp"
+        ):
+            raise ConfigError(
+                "engine.speculative",
+                "SEALKV_WITH_MTP",
+                "SealKV KV compression does not combine with MTP speculative decoding yet; "
+                "use --kv-dtype auto or another speculative method",
+            )
+        if self.cache.kv_dtype.startswith("sealkv_") and self.host_memory.enabled:
+            raise ConfigError(
+                "engine.host_memory",
+                "SEALKV_WITH_HOST_KV",
+                "the host KV tier copies the plain KV pool, which a SealKV engine does not use; "
+                "use --kv-dtype auto or drop --host-kv",
             )
 
     @property

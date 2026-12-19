@@ -58,5 +58,7 @@ def _rank(rank: int, uri: str) -> None:
 
 
 @pytest.mark.integration
-def test_two_cpu_ranks(tmp_path: Path) -> None:
+def test_two_cpu_ranks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Spawned ranks need to import this test module under pytest's importlib mode.
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
     spawn(_rank, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2, join=True)

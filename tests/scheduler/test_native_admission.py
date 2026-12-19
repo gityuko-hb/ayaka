@@ -89,3 +89,16 @@ def test_expired_before_first_schedule_is_not_run() -> None:
     assert [e.finish_reason for e in events if e.request_id == "expired"] == ["TIMEOUT"]
     assert [e.token_ids for e in events if e.request_id == "live"] == [[12]]
     assert not adapter.has_unfinished
+
+
+@pytest.mark.unit
+def test_explicit_abort_reason_and_arrival_alias() -> None:
+    core = Mock()
+    adapter = NativeSchedulerAdapter(core)
+    adapter.add_request("r", [1], max_tokens=2, now_us=10, deadline_us=13)
+    assert core.add_request.call_args.args[-2:] == (10, 13)
+    adapter.abort("r", "TIMEOUT")
+    core.abort_with_reason.assert_called_once_with("r", "timeout")
+    with pytest.raises(ValueError, match="arrival"):
+        adapter.add_request("bad", [1], max_tokens=1, now_us=8, arrival_us=9)
+    assert core.add_request.call_count == 1

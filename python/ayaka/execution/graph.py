@@ -57,6 +57,7 @@ if TYPE_CHECKING:
     from ayaka.core.types import TokenId
     from ayaka.execution.inputs import InputBuilder
     from ayaka.execution.staged import StagedDecode, StagedVerify
+    from ayaka.kvcache.sealkv_manager import SealKVGraphBuffers, SealKVSessionManager
     from ayaka.models.base import CausalLM
     from ayaka.ops.attention import AttentionMetadata
     from ayaka.ops.kvcache import KVBuffers, LatentKVBuffers
@@ -117,6 +118,8 @@ class GraphRunner:
         verify_buckets: Sequence[int] = (),
         save_hidden: bool = False,
         feature_layer_ids: frozenset[int] = frozenset(),
+        sealkv_manager: SealKVSessionManager | None = None,
+        sealkv_layer_id_to_idx: Mapping[int, int] | None = None,
     ) -> None:
         if not model.ops.graph_safe:
             raise ConfigError(
@@ -152,7 +155,9 @@ class GraphRunner:
         # carries one block table, and a recurrent state or a latent cache has no verify kernel.
         # Such models still verify draft windows eagerly (or refuse speculation, see
         # ``speculative.proposer``).
-        verify_capturable = builder.num_groups == 1 and not latent_map and not state_map
+        verify_capturable = (
+            builder.num_groups == 1 and not latent_map and not state_map and sealkv_manager is None
+        )
         verify_usable = tuple(
             sorted({bucket for bucket in verify_buckets if 2 <= bucket <= builder.max_rows})
             if verify_capturable
@@ -193,6 +198,17 @@ class GraphRunner:
             if feature_layer_ids
             else None
         )
+        self._sealkv_manager = sealkv_manager
+        self._sealkv_layer_map: dict[int, int] = dict(sealkv_layer_id_to_idx or {})
+        self._sealkv_graph_bufs: SealKVGraphBuffers | None = None
+        if sealkv_manager is not None and self._sealkv_layer_map:
+            from ayaka.kvcache.sealkv_manager import SealKVGraphBuffers
+
+            self._sealkv_graph_bufs = SealKVGraphBuffers.allocate(
+                max_batch=max(usable),
+                max_blocks=builder.max_blocks,
+                device=resolved,
+            )
         self.replays = 0
         self.verify_replays = 0
 
@@ -247,19 +263,18 @@ class GraphRunner:
         if step.mode is ForwardMode.DECODE:
             if not self._graphs or step.num_rows != step.num_requests:
                 return None
+            compatible = getattr(self._model.ops.attention, "decode_bucket_compatible", None)
             for bucket in self._buckets:
-                if bucket >= step.num_requests:
+                if bucket >= step.num_requests and (
+                    compatible is None or compatible(step.num_requests, bucket)
+                ):
                     return bucket
             return None
         if step.mode is ForwardMode.VERIFY:
             if not self._verify_graphs:
                 return None
-            # When all max_requests slots are active and padding rows remain, we have no spare
-            # padding request row in the block table; only exact-row match can replay then.
             for bucket in self._verify_buckets:
-                if bucket >= step.num_rows and (
-                    step.num_requests < self._builder.max_requests or bucket == step.num_rows
-                ):
+                if bucket >= step.num_rows:
                     return bucket
             return None
         return None
@@ -274,27 +289,44 @@ class GraphRunner:
         builder = self._builder
         results: list[CapturedBucket] = []
         self._pool = torch.cuda.graph_pool_handle()
+        kept_buckets: list[int] = []
         for bucket in reversed(self._buckets):
             started = time.monotonic()
             torch.cuda.synchronize(self._device)
             before = torch.cuda.memory_reserved(self._device)
-            metas = tuple(
-                attention.graph_metadata(
-                    bucket, builder.max_blocks, builder.block_size, self._device
-                )
-                for _ in range(builder.num_groups)
-            )
-            self._meta[bucket] = metas
-            for greedy in (True, False):
-                for masked in (False, True):
-                    self._graphs[bucket, greedy, masked] = self._capture_one(
-                        bucket, greedy, masked, metas
+            try:
+                metas = tuple(
+                    attention.graph_metadata(
+                        bucket, builder.max_blocks, builder.block_size, self._device
                     )
-            torch.cuda.synchronize(self._device)
-            after = torch.cuda.memory_reserved(self._device)
-            results.append(
-                CapturedBucket(bucket, max(after - before, 0), time.monotonic() - started)
-            )
+                    for _ in range(builder.num_groups)
+                )
+                self._meta[bucket] = metas
+                for greedy in (True, False):
+                    for masked in (False, True):
+                        self._graphs[bucket, greedy, masked] = self._capture_one(
+                            bucket, greedy, masked, metas
+                        )
+                torch.cuda.synchronize(self._device)
+                after = torch.cuda.memory_reserved(self._device)
+                kept_buckets.append(bucket)
+                results.append(
+                    CapturedBucket(bucket, max(after - before, 0), time.monotonic() - started)
+                )
+            except torch.cuda.OutOfMemoryError as exc:
+                if bucket == 1:
+                    raise
+                self._meta.pop(bucket, None)
+                for greedy in (True, False):
+                    for masked in (False, True):
+                        self._graphs.pop((bucket, greedy, masked), None)
+                torch.cuda.empty_cache()
+                logger.warning(
+                    "dropping decode CUDA graph bucket %d due to out-of-memory: %s",
+                    bucket,
+                    exc,
+                )
+        self._buckets = tuple(sorted(kept_buckets))
         results.reverse()
         kept_verify: list[int] = []
         for vbucket in reversed(self._verify_buckets):
@@ -304,7 +336,7 @@ class GraphRunner:
             try:
                 vmeta = attention.verify_graph_metadata(
                     vbucket,
-                    builder.max_requests,
+                    builder.max_requests + 1,
                     builder.max_blocks,
                     builder.block_size,
                     self._device,
@@ -369,10 +401,10 @@ class GraphRunner:
 
     def _reset_verify_inputs(self, bucket: int) -> None:
         builder = self._builder
-        rows = torch.zeros(builder.max_requests, dtype=torch.int32)
+        rows = torch.zeros(builder.max_requests + 1, dtype=torch.int32)
         rows[0] = bucket
-        lengths = torch.zeros(builder.max_requests, dtype=torch.int32)
-        table = torch.zeros((builder.max_requests, builder.max_blocks), dtype=torch.int32)
+        lengths = torch.zeros(builder.max_requests + 1, dtype=torch.int32)
+        table = torch.zeros((builder.max_requests + 1, builder.max_blocks), dtype=torch.int32)
         self._model.ops.attention.update_verify_graph_metadata(
             self._verify_meta[bucket], rows, lengths, table
         )
@@ -389,6 +421,13 @@ class GraphRunner:
             for layer_id in layer_ids
         }
         linear_meta = self._builder.graph_linear_metadata(bucket) if self._state_buffers else None
+        sealkv_view = (
+            self._sealkv_manager.make_graph_view(
+                self._sealkv_layer_map, self._sealkv_graph_bufs, bucket
+            )
+            if self._sealkv_manager is not None and self._sealkv_graph_bufs is not None
+            else None
+        )
         context = ForwardContext(
             attention=metas[0],
             kv_buffers=self._kv_buffers,
@@ -397,6 +436,7 @@ class GraphRunner:
             state_buffers=self._state_buffers,
             linear_attention=linear_meta,
             feature_sink=self._feature_sink,
+            sealkv=sealkv_view,
         )
         # The same controls an eager step with only a structural mask builds, so the two draw
         # from the same float32 logits.
@@ -438,6 +478,8 @@ class GraphRunner:
         rows = torch.zeros((bucket, builder.max_blocks), dtype=torch.int32)
         for meta in self._meta[bucket]:
             self._model.ops.attention.update_graph_metadata(meta, lengths, rows)
+        if self._sealkv_graph_bufs is not None:
+            self._sealkv_graph_bufs.reset_for_capture(bucket)
         builder.reset_graph_inputs(bucket)
 
     def launch(
@@ -446,6 +488,7 @@ class GraphRunner:
         masks: Mapping[int, NDArray[np.uint32]] | None = None,
         *,
         staged_hook: Callable[[], None] | None = None,
+        on_staged: Callable[[], None] | None = None,
     ) -> StagedDecode:
         """Write ``step`` into the graph's inputs and queue its replay; wait for nothing.
 
@@ -458,6 +501,8 @@ class GraphRunner:
                 constraint, by index in the step. Any entry replays a graph that applies the
                 masks; every request without one allows every token.
             staged_hook: Called once the step's inputs are queued, before the replay.
+            on_staged: Optional callback invoked on the compute stream after staging inputs
+                and before graph replay (used for on-device token chaining and H2D events).
 
         Raises:
             EngineError: If no captured bucket can replay the step (check :meth:`bucket_for`).
@@ -473,8 +518,20 @@ class GraphRunner:
         group_rows = staged.group_block_rows or (staged.block_rows,)
         for meta, rows in zip(self._meta[bucket], group_rows, strict=True):
             self._model.ops.attention.update_graph_metadata(meta, staged.kv_lengths, rows)
+        if self._sealkv_manager is not None and self._sealkv_graph_bufs is not None:
+            kv_lens = [start + 1 for start in step.start_positions]
+            self._sealkv_manager.stage_graph_decode(
+                step.request_ids,
+                kv_lens,
+                step.start_positions,
+                bucket,
+                self._sealkv_graph_bufs,
+                slot=step.step_id & 1,
+            )
         if staged_hook is not None:
             staged_hook()
+        if on_staged is not None:
+            on_staged()
         self._graphs[bucket, staged.all_greedy, masked].replay()
         self.replays += 1
         return staged

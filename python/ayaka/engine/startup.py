@@ -54,15 +54,24 @@ def startup_run(
     holds them apart from the model's own, so the reconciliation counts them once.
     """
     from ayaka.device.context import Device
+    from ayaka.kvcache.sealkv import SEALKV_CODECS
+    from ayaka.ops.kvcache import RAW_CODEC
 
     target = Device(config.device.device)
     buckets = tuple(bucket for bucket in config.device.graph_buckets if bucket <= running) or (1,)
     pool_seq = pools if isinstance(pools, Sequence) else (pools,)
-    kv_total_bytes = sum(pool.nbytes for pool in pool_seq)
+    sealkv_bytes = getattr(runner, "sealkv_pool_bytes", 0)
+    kv_total_bytes = sum(pool.nbytes for pool in pool_seq) + sealkv_bytes
     state_bytes = state_pool.nbytes if state_pool is not None else 0
+    # Plain dummy prefill during startup measurement runs without a SealKVStepView; present the
+    # minimal plain pool as RAW_CODEC so the attention store op succeeds without BackendError.
+    measure_kv_buffers = {
+        layer_id: (buf._replace(codec=RAW_CODEC) if buf.codec in SEALKV_CODECS else buf)
+        for layer_id, buf in runner.kv_buffers.items()
+    }
     profile = measure_startup(
         runner.model,
-        runner.kv_buffers,
+        measure_kv_buffers,
         key=key,
         device=target,
         baseline_bytes=baseline,
@@ -95,7 +104,9 @@ def startup_run(
     budget.reserve("workspace", min(retained, budget.free_bytes))
     budget.reserve("reserve", min(reserve, budget.free_bytes))
     captured = ()
-    if config.device.uses_cuda_graph:
+    # PagedExpertPool routes misses dynamically via host RAM + async H2D DMA;
+    # replaying a monolithic CUDA graph would drop non-resident experts to slot 0.
+    if config.device.uses_cuda_graph and config.host_memory.paged_expert_slots == 0:
         windows = verify_buckets(config, runner)
         captured = tuple(runner.capture_graphs(buckets, verify_buckets=windows))
         graph_bytes = sum(item.bytes for item in captured) + runner.extra_graph_bytes
@@ -156,4 +167,8 @@ def verify_buckets(config: EngineConfig, runner: ModelRunner) -> tuple[int, ...]
     max_rows = runner.builder.max_rows
     k = config.speculative.max_draft_tokens
     candidates = {2, 3, 4, 5, 6, 8, 9, 10, 12, 16, 24, 32, 48, 64, 1 + k}
+    # Include common full windows without increasing the peak graph scratch budget.
+    if config.speculative.controller == "fixed":
+        width = 1 + min(k, config.speculative.fixed_k)
+        candidates.update(n * width for n in config.device.graph_buckets if n * width <= 64)
     return tuple(sorted(b for b in candidates if 2 <= b <= max_rows))

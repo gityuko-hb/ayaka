@@ -1,33 +1,15 @@
-//! Flat Structure-of-Arrays (SoA) `BlockLedger` for cache ownership and eviction.
+//! Flat Structure-of-Arrays (SoA) `BlockLedger` matching `python/ayaka/kvcache/blocks.py`.
 //!
 //! All counters (`free_count`, `cached_count`, `pinned_count`, `evictions`) are maintained in O(1).
 //! Free blocks form an intrusive doubly-linked list (leaf-first LRU when chains are freed in
 //! reverse order). Evicted `(block_id, digest)` pairs are buffered in `evicted_out` so callers
 //! can drain them in batches without per-block closure allocations.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub enum LedgerError {
-    InvalidArgument(String),
-    Capacity(String),
-    Engine(String),
-}
+use crate::error::CoreError;
+use crate::types::{BlockId, Digest16};
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
-pub struct Digest16(pub [u8; 16]);
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
-pub struct BlockId(pub u32);
-
-impl BlockId {
-    fn index(self) -> usize {
-        self.0 as usize
-    }
-    fn is_padding(self) -> bool {
-        self.0 == 0
-    }
-}
 const NONE: u32 = u32::MAX;
 const FLAG_QUEUED: u8 = 1 << 0;
 
@@ -41,7 +23,7 @@ pub struct BlockLedger {
     next: Vec<u32>,
     flags: Vec<u8>,
     digests: Vec<Option<Digest16>>,
-    by_digest: HashMap<Digest16, u32>,
+    by_digest: FxHashMap<Digest16, u32>,
     head: u32,
     tail: u32,
     free_count: u32,
@@ -53,9 +35,9 @@ pub struct BlockLedger {
 
 impl BlockLedger {
     /// Create a ledger of `num_blocks` blocks (including padding block 0); requires `num_blocks >= 2`.
-    pub fn new(num_blocks: u32) -> Result<Self, LedgerError> {
+    pub fn new(num_blocks: u32) -> Result<Self, CoreError> {
         if num_blocks < 2 {
-            return Err(LedgerError::InvalidArgument(format!(
+            return Err(CoreError::InvalidArgument(format!(
                 "num_blocks must be >= 2, got {num_blocks}"
             )));
         }
@@ -68,7 +50,7 @@ impl BlockLedger {
             next: vec![NONE; n],
             flags: vec![0; n],
             digests: vec![None; n],
-            by_digest: HashMap::default(),
+            by_digest: FxHashMap::default(),
             head: NONE,
             tail: NONE,
             free_count: 0,
@@ -115,27 +97,27 @@ impl BlockLedger {
         self.evictions
     }
 
-    pub fn ref_count(&self, block_id: BlockId) -> Result<u32, LedgerError> {
+    pub fn ref_count(&self, block_id: BlockId) -> Result<u32, CoreError> {
         self.check_id(block_id)?;
         Ok(self.ref_cnt[block_id.index()])
     }
 
-    pub fn pin_count(&self, block_id: BlockId) -> Result<u32, LedgerError> {
+    pub fn pin_count(&self, block_id: BlockId) -> Result<u32, CoreError> {
         self.check_id(block_id)?;
         Ok(self.pin_cnt[block_id.index()])
     }
 
-    pub fn is_pinned(&self, block_id: BlockId) -> Result<bool, LedgerError> {
+    pub fn is_pinned(&self, block_id: BlockId) -> Result<bool, CoreError> {
         self.check_id(block_id)?;
         Ok(self.pin_cnt[block_id.index()] > 0)
     }
 
-    pub fn is_free(&self, block_id: BlockId) -> Result<bool, LedgerError> {
+    pub fn is_free(&self, block_id: BlockId) -> Result<bool, CoreError> {
         self.check_id(block_id)?;
         Ok((self.flags[block_id.index()] & FLAG_QUEUED) != 0)
     }
 
-    pub fn digest_of(&self, block_id: BlockId) -> Result<Option<Digest16>, LedgerError> {
+    pub fn digest_of(&self, block_id: BlockId) -> Result<Option<Digest16>, CoreError> {
         self.check_id(block_id)?;
         Ok(self.digests[block_id.index()])
     }
@@ -164,9 +146,9 @@ impl BlockLedger {
     // -- mutations ----------------------------------------------------------------------------
 
     /// Allocate the head of the free queue (`ref_cnt = 1`), evicting its digest if cached.
-    pub fn allocate(&mut self) -> Result<BlockId, LedgerError> {
+    pub fn allocate(&mut self) -> Result<BlockId, CoreError> {
         if self.free_count == 0 {
-            return Err(LedgerError::Capacity("no free block".to_string()));
+            return Err(CoreError::Capacity("no free block".to_string()));
         }
         let raw = self.head;
         self.unlink(raw);
@@ -185,9 +167,9 @@ impl BlockLedger {
         &mut self,
         count: usize,
         out: &mut Vec<BlockId>,
-    ) -> Result<(), LedgerError> {
+    ) -> Result<(), CoreError> {
         if count > self.free_count as usize {
-            return Err(LedgerError::Capacity(format!(
+            return Err(CoreError::Capacity(format!(
                 "requested {count} blocks, only {} free",
                 self.free_count
             )));
@@ -200,14 +182,14 @@ impl BlockLedger {
     }
 
     /// Increment reference count on a shared block; unlinks it if currently queued.
-    pub fn touch(&mut self, block_id: BlockId) -> Result<(), LedgerError> {
+    pub fn touch(&mut self, block_id: BlockId) -> Result<(), CoreError> {
         self.check_id(block_id)?;
         let idx = block_id.index();
         if self.ref_cnt[idx] == 0 {
             if (self.flags[idx] & FLAG_QUEUED) != 0 {
                 self.unlink(block_id.0);
             } else if self.pin_cnt[idx] == 0 {
-                return Err(LedgerError::Engine(format!(
+                return Err(CoreError::Engine(format!(
                     "block {} has no references and is not free",
                     block_id.0
                 )));
@@ -215,16 +197,16 @@ impl BlockLedger {
         }
         self.ref_cnt[idx] = self.ref_cnt[idx]
             .checked_add(1)
-            .ok_or_else(|| LedgerError::Capacity("too many references".into()))?;
+            .ok_or_else(|| CoreError::Capacity("too many references".into()))?;
         Ok(())
     }
 
     /// Drop one reference; if `ref_cnt == 0 && pin_cnt == 0`, return to head (uncached) or tail (cached).
-    pub fn free(&mut self, block_id: BlockId) -> Result<(), LedgerError> {
+    pub fn free(&mut self, block_id: BlockId) -> Result<(), CoreError> {
         self.check_id(block_id)?;
         let idx = block_id.index();
         if self.ref_cnt[idx] == 0 {
-            return Err(LedgerError::Engine(format!(
+            return Err(CoreError::Engine(format!(
                 "block {} is already free",
                 block_id.0
             )));
@@ -241,13 +223,13 @@ impl BlockLedger {
     }
 
     /// Drop one reference on each block in reverse order (leaf-first LRU).
-    pub fn free_chain(&mut self, block_ids: &[BlockId]) -> Result<(), LedgerError> {
-        let mut releases = HashMap::new();
+    pub fn free_chain(&mut self, block_ids: &[BlockId]) -> Result<(), CoreError> {
+        let mut releases = FxHashMap::default();
         for &block in block_ids {
             let count = releases.entry(block).or_insert(0usize);
             *count += 1;
             if *count > self.ref_count(block)? as usize {
-                return Err(LedgerError::Engine(format!(
+                return Err(CoreError::Engine(format!(
                     "excess releases for block {}",
                     block.0
                 )));
@@ -260,11 +242,11 @@ impl BlockLedger {
     }
 
     /// Pin a referenced or cached block so LRU eviction skips it.
-    pub fn pin(&mut self, block_id: BlockId) -> Result<(), LedgerError> {
+    pub fn pin(&mut self, block_id: BlockId) -> Result<(), CoreError> {
         self.check_id(block_id)?;
         let idx = block_id.index();
         if self.ref_cnt[idx] == 0 && self.digests[idx].is_none() {
-            return Err(LedgerError::Engine(format!(
+            return Err(CoreError::Engine(format!(
                 "block {} has no content to pin",
                 block_id.0
             )));
@@ -272,7 +254,7 @@ impl BlockLedger {
         if self.pin_cnt[idx] == 0 {
             if self.ref_cnt[idx] == 0 {
                 if (self.flags[idx] & FLAG_QUEUED) == 0 {
-                    return Err(LedgerError::Engine(format!(
+                    return Err(CoreError::Engine(format!(
                         "block {} is unreferenced and not queued",
                         block_id.0
                     )));
@@ -283,16 +265,16 @@ impl BlockLedger {
         }
         self.pin_cnt[idx] = self.pin_cnt[idx]
             .checked_add(1)
-            .ok_or_else(|| LedgerError::Capacity("too many pins".into()))?;
+            .ok_or_else(|| CoreError::Capacity("too many pins".into()))?;
         Ok(())
     }
 
     /// Release one pin; unreferenced blocks rejoin the free queue at head (uncached) or tail (cached).
-    pub fn unpin(&mut self, block_id: BlockId) -> Result<(), LedgerError> {
+    pub fn unpin(&mut self, block_id: BlockId) -> Result<(), CoreError> {
         self.check_id(block_id)?;
         let idx = block_id.index();
         if self.pin_cnt[idx] == 0 {
-            return Err(LedgerError::Engine(format!(
+            return Err(CoreError::Engine(format!(
                 "block {} is not pinned",
                 block_id.0
             )));
@@ -312,17 +294,17 @@ impl BlockLedger {
     }
 
     /// Register a referenced block under `digest`. Returns `Ok(false)` if another block already holds it.
-    pub fn register(&mut self, block_id: BlockId, digest: Digest16) -> Result<bool, LedgerError> {
+    pub fn register(&mut self, block_id: BlockId, digest: Digest16) -> Result<bool, CoreError> {
         self.check_id(block_id)?;
         let idx = block_id.index();
         if self.ref_cnt[idx] == 0 {
-            return Err(LedgerError::Engine(format!(
+            return Err(CoreError::Engine(format!(
                 "block {} is not referenced and cannot be registered",
                 block_id.0
             )));
         }
         if self.digests[idx].is_some() {
-            return Err(LedgerError::Engine(format!(
+            return Err(CoreError::Engine(format!(
                 "block {} is already registered",
                 block_id.0
             )));
@@ -335,11 +317,111 @@ impl BlockLedger {
         Ok(true)
     }
 
+    /// Rebuild ledger arrays for `new_num_blocks` applying `old_id -> new_id` compaction.
+    pub fn apply_resize(
+        &mut self,
+        new_num_blocks: u32,
+        remap: &FxHashMap<u32, u32>,
+    ) -> Result<(), CoreError> {
+        if new_num_blocks < 2 {
+            return Err(CoreError::InvalidArgument(format!(
+                "new_num_blocks must be >= 2, got {new_num_blocks}"
+            )));
+        }
+        let n = new_num_blocks as usize;
+        let mut new_ref = vec![0u32; n];
+        let mut new_pin = vec![0u32; n];
+        let mut new_digests: Vec<Option<Digest16>> = vec![None; n];
+        let mut new_by_digest: FxHashMap<Digest16, u32> = FxHashMap::default();
+
+        let old_free_order = self.free_queue();
+        let mut evicted_cached: u64 = 0;
+
+        for old_id in 1..self.num_blocks {
+            let old_idx = old_id as usize;
+            let digest = self.digests[old_idx];
+            match remap.get(&old_id).copied() {
+                None => {
+                    if self.ref_cnt[old_idx] > 0 || self.pin_cnt[old_idx] > 0 {
+                        return Err(CoreError::Engine(format!(
+                            "resize remap dropped active or pinned block {old_id}"
+                        )));
+                    }
+                    if let Some(d) = digest {
+                        evicted_cached += 1;
+                        self.evicted_out.push((old_id, d));
+                    }
+                }
+                Some(new_id) => {
+                    if new_id == 0 || new_id >= new_num_blocks {
+                        return Err(CoreError::InvalidArgument(format!(
+                            "remapped block id {new_id} is outside 1..{}",
+                            new_num_blocks - 1
+                        )));
+                    }
+                    let new_idx = new_id as usize;
+                    new_ref[new_idx] = self.ref_cnt[old_idx];
+                    new_pin[new_idx] = self.pin_cnt[old_idx];
+                    new_digests[new_idx] = digest;
+                    if let Some(d) = digest {
+                        new_by_digest.insert(d, new_id);
+                    }
+                }
+            }
+        }
+
+        let mut preserved_free = Vec::new();
+        for old_block in old_free_order {
+            if let Some(&new_id) = remap.get(&old_block.0) {
+                let idx = new_id as usize;
+                if new_ref[idx] == 0 && new_pin[idx] == 0 {
+                    preserved_free.push(new_id);
+                }
+            }
+        }
+
+        self.num_blocks = new_num_blocks;
+        self.pinned_count = new_pin[1..].iter().filter(|&&p| p > 0).count() as u32;
+        self.ref_cnt = new_ref;
+        self.pin_cnt = new_pin;
+        self.prev = vec![NONE; n];
+        self.next = vec![NONE; n];
+        self.flags = vec![0; n];
+        self.digests = new_digests;
+        self.by_digest = new_by_digest;
+        self.head = NONE;
+        self.tail = NONE;
+        self.free_count = 0;
+        self.cached_count = 0;
+        self.evictions += evicted_cached;
+
+        let mut seen_free: FxHashSet<u32> = FxHashSet::default();
+        for new_id in preserved_free {
+            seen_free.insert(new_id);
+            if self.digests[new_id as usize].is_none() {
+                self.push_head(new_id);
+            } else {
+                self.push_tail(new_id);
+            }
+        }
+        for new_id in 1..new_num_blocks {
+            let idx = new_id as usize;
+            if !seen_free.contains(&new_id) && self.ref_cnt[idx] == 0 && self.pin_cnt[idx] == 0 {
+                if self.digests[idx].is_none() {
+                    self.push_head(new_id);
+                } else {
+                    self.push_tail(new_id);
+                }
+            }
+        }
+        self.check_integrity()
+    }
+
     /// Verify all internal ledger invariants in one pass.
-    pub fn check_integrity(&self) -> Result<(), LedgerError> {
+    pub fn check_integrity(&self) -> Result<(), CoreError> {
         let mut problems: Vec<String> = Vec::new();
         let mut order: Vec<u32> = Vec::with_capacity(self.free_count as usize);
-        let mut seen: HashSet<u32> = HashSet::default();
+        let mut seen: FxHashSet<u32> = FxHashSet::default();
         let mut cur = self.head;
         let mut previous = NONE;
         let mut broken = false;
@@ -450,7 +532,7 @@ impl BlockLedger {
         if problems.is_empty() {
             Ok(())
         } else {
-            Err(LedgerError::Engine(format!(
+            Err(CoreError::Engine(format!(
                 "block ledger is inconsistent: {}",
                 problems.join("; ")
             )))
@@ -460,14 +542,14 @@ impl BlockLedger {
     // -- internal intrusive doubly-linked list ------------------------------------------------
 
     #[inline]
-    fn check_id(&self, block_id: BlockId) -> Result<(), LedgerError> {
+    fn check_id(&self, block_id: BlockId) -> Result<(), CoreError> {
         if block_id.is_padding() {
-            return Err(LedgerError::InvalidArgument(
+            return Err(CoreError::InvalidArgument(
                 "block 0 is the padding block and has no bookkeeping".to_string(),
             ));
         }
         if block_id.0 >= self.num_blocks {
-            return Err(LedgerError::InvalidArgument(format!(
+            return Err(CoreError::InvalidArgument(format!(
                 "block id {} is outside 1..{}",
                 block_id.0,
                 self.num_blocks - 1
@@ -540,7 +622,86 @@ impl BlockLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hashing::{chain_digests, root_digest, ChainRoot};
 
+    #[test]
+    fn matches_python_block_pool_transitions() {
+        let root = ChainRoot::new("qwen3-8b", "bf16", "raw", 4).unwrap();
+        let d_root = root_digest(&root, None);
+        let digests = chain_digests(
+            d_root,
+            &[10, 20, 30, 40, 50, 60, 70, 80, 90, 100],
+            4,
+            0,
+            b"",
+            None,
+        );
+
+        let mut ledger = BlockLedger::new(6).unwrap();
+        let b1 = ledger.allocate().unwrap();
+        let b2 = ledger.allocate().unwrap();
+        let b3 = ledger.allocate().unwrap();
+        assert_eq!([b1.0, b2.0, b3.0], [1, 2, 3]);
+
+        assert!(ledger.register(b1, digests[0]).unwrap());
+        assert!(ledger.register(b2, digests[1]).unwrap());
+        ledger.pin(b1).unwrap();
+        ledger.free_chain(&[b1, b2, b3]).unwrap();
+
+        let q: Vec<u32> = ledger.free_queue().iter().map(|b| b.0).collect();
+        assert_eq!(q, vec![3, 4, 5, 2]);
+        assert_eq!(ledger.free_count(), 4);
+        assert_eq!(ledger.cached_count(), 1);
+        assert_eq!(ledger.pinned_count(), 1);
+        assert_eq!(ledger.evictions(), 0);
+        ledger.check_integrity().unwrap();
+
+        ledger.unpin(b1).unwrap();
+        let q: Vec<u32> = ledger.free_queue().iter().map(|b| b.0).collect();
+        assert_eq!(q, vec![3, 4, 5, 2, 1]);
+        assert_eq!(ledger.free_count(), 5);
+        assert_eq!(ledger.cached_count(), 2);
+        assert_eq!(ledger.pinned_count(), 0);
+        ledger.check_integrity().unwrap();
+
+        let mut batch = Vec::new();
+        ledger.allocate_batch(4, &mut batch).unwrap();
+        let allocs: Vec<u32> = batch.iter().map(|b| b.0).collect();
+        assert_eq!(allocs, vec![3, 4, 5, 2]);
+        let q: Vec<u32> = ledger.free_queue().iter().map(|b| b.0).collect();
+        assert_eq!(q, vec![1]);
+        assert_eq!(ledger.free_count(), 1);
+        assert_eq!(ledger.cached_count(), 1);
+        assert_eq!(ledger.evictions(), 1);
+        assert_eq!(ledger.take_evicted(), vec![(2, digests[1])]);
+        ledger.check_integrity().unwrap();
+    }
+
+    #[test]
+    fn leaf_first_eviction_and_resize_integrity() {
+        let mut ledger = BlockLedger::new(8).unwrap();
+        let mut chain = Vec::new();
+        ledger.allocate_batch(4, &mut chain).unwrap();
+        for (i, &bid) in chain.iter().enumerate() {
+            let mut raw = [0u8; 16];
+            raw[0] = i as u8 + 1;
+            assert!(ledger.register(bid, Digest16(raw)).unwrap());
+        }
+        // Freeing chain puts leaf (chain[3]) before root (chain[0]) at tail.
+        ledger.free_chain(&chain).unwrap();
+        let q: Vec<u32> = ledger.free_queue().iter().map(|b| b.0).collect();
+        assert_eq!(q, vec![5, 6, 7, 4, 3, 2, 1]);
+
+        // Resize compaction preserving only blocks 1 and 2 as 1 and 2.
+        let mut remap = FxHashMap::default();
+        remap.insert(1, 1);
+        remap.insert(2, 2);
+        ledger.apply_resize(5, &remap).unwrap();
+        assert_eq!(ledger.num_blocks(), 5);
+        assert_eq!(ledger.cached_count(), 2);
+        assert_eq!(ledger.evictions(), 2);
+        ledger.check_integrity().unwrap();
+    }
     #[test]
     fn pinned_blocks_wait_for_release_before_eviction() {
         let digests = [Digest16([1; 16]), Digest16([2; 16])];

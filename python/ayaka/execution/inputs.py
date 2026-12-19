@@ -96,6 +96,7 @@ class InputBuilder:
         target = torch.device(device)
         self._target = target
         self._attention = attention
+        self._plan_with_mirrors = getattr(attention, "plan_with_mirrors", None)
         self._table = table
         self._num_groups = table.num_groups
         self._block_size = block_size
@@ -134,12 +135,13 @@ class InputBuilder:
         self._placeholder_sources = _Mirrored((requests,), torch.int64, target)
         # Host staging of a graph step's lengths and block tables, handed to the backend.
         pinned = target.type != "cpu"
-        self._graph_lengths = torch.zeros(requests, dtype=torch.int32, pin_memory=pinned)
+        # One zero-length entry for verify padding even with every real slot occupied.
+        self._graph_lengths = torch.zeros(requests + 1, dtype=torch.int32, pin_memory=pinned)
         self._graph_rows = tuple(
-            torch.zeros((requests, max_blocks), dtype=torch.int32, pin_memory=pinned)
+            torch.zeros((requests + 1, max_blocks), dtype=torch.int32, pin_memory=pinned)
             for _ in range(self._num_groups)
         )
-        self._verify_rows = torch.zeros(requests, dtype=torch.int32, pin_memory=pinned)
+        self._verify_rows = torch.zeros(requests + 1, dtype=torch.int32, pin_memory=pinned)
         # The token masks the masked graph variants read, made by `graph_mask` (it knows the width).
         self._masks: _Mirrored | None = None
 
@@ -274,6 +276,23 @@ class InputBuilder:
         for group in range(self._num_groups):
             block_rows = self._group_block_rows[group][:count]
             torch.index_select(self._mirrors[group].device, 0, batch_dev, out=block_rows)
+            if self._plan_with_mirrors is not None:
+                host_inputs = (
+                    self._rows_per_request.host[:count],
+                    self._kv_lengths.host[:count],
+                    self._mirrors[group].host[list(batch_rows)],
+                )
+                group_attentions.append(
+                    self._plan_with_mirrors(
+                        step.mode,
+                        rows_dev,
+                        lens_dev,
+                        block_rows,
+                        self._block_size,
+                        host_inputs=host_inputs,
+                    )
+                )
+                continue
             group_attentions.append(
                 self._attention.plan(
                     step.mode,
@@ -298,6 +317,7 @@ class InputBuilder:
                 cu_seqlens=self._cu_seqlens.device[: count + 1],
                 state_slots=self._state_slots.device[:count],
                 rows_per_request=rows_dev,
+                is_verify=step.mode is ForwardMode.VERIFY,
             )
 
         logit_counts = self._write_logit_rows(step)
@@ -403,12 +423,8 @@ class InputBuilder:
         rows_arr = self._verify_rows.numpy()
         rows_arr[:count] = step.rows_per_request
         pad_rows = bucket - total_rows
-        if count < self._max_requests:
-            rows_arr[count] = pad_rows
-            rows_arr[count + 1 :] = 0
-        elif pad_rows > 0:
-            # All max_requests slots are active; cannot add a separate padding request.
-            raise EngineError(f"step {step.step_id}: no padding slot left for bucket {bucket}")
+        rows_arr[count] = pad_rows
+        rows_arr[count + 1 :] = 0
 
         lengths = self._graph_lengths.numpy()
         lengths[:count] = [
@@ -421,18 +437,20 @@ class InputBuilder:
         rows[count:] = 0
 
         logit_counts = step.rows_per_request
-        greedy = self._sampling_batch(step, logit_counts).all_greedy
-        for buffer, neutral in (
-            (self._seeds, 0),
-            (self._positions, 0),
-            (self._sequences, 0),
-            (self._temperature, 1.0),
-            (self._top_k, 0),
-            (self._top_p, 1.0),
-            (self._min_p, 0.0),
-        ):
-            buffer.array[total_rows:bucket] = neutral
-            buffer.push(bucket)
+        _, greedy = self._fill_sampling_host(step, logit_counts)
+        if not greedy:
+            for buffer, neutral in (
+                (self._seeds, 0),
+                (self._positions, 0),
+                (self._sequences, 0),
+                (self._temperature, 1.0),
+                (self._top_k, 0),
+                (self._top_p, 1.0),
+                (self._min_p, 0.0),
+            ):
+                if total_rows < bucket:
+                    buffer.array[total_rows:bucket] = neutral
+                buffer.push(bucket)
 
         return StagedVerify(
             bucket=bucket,
@@ -570,24 +588,28 @@ class InputBuilder:
             self._state_slots.array[count:bucket] = 0
             self._state_slots.push(bucket)
 
-        logit_counts = (1,) * count
-        greedy = self._sampling_batch(step, logit_counts).all_greedy
-        for buffer, neutral in (
-            (self._seeds, 0),
-            (self._positions, 0),
-            (self._temperature, 0.0),
-            (self._top_k, 0),
-            (self._top_p, 1.0),
-            (self._min_p, 0.0),
-        ):
-            buffer.array[count:bucket] = neutral
-            buffer.push(bucket)
+        all_greedy = all(params.is_greedy for params in step.sampling_params)
+        if not all_greedy:
+            logit_counts = (1,) * count
+            self._fill_sampling_host(step, logit_counts)
+            for buffer, neutral in (
+                (self._seeds, 0),
+                (self._positions, 0),
+                (self._sequences, 0),
+                (self._temperature, 0.0),
+                (self._top_k, 0),
+                (self._top_p, 1.0),
+                (self._min_p, 0.0),
+            ):
+                if count < bucket:
+                    buffer.array[count:bucket] = neutral
+                buffer.push(bucket)
         return StagedDecode(
             bucket=bucket,
             count=count,
             kv_lengths=self._graph_lengths[:bucket],
             block_rows=group_rows[0],
-            all_greedy=greedy,
+            all_greedy=all_greedy,
             group_block_rows=tuple(group_rows),
             state_slots=self._state_slots.device[:bucket]
             if (step.state_slots or self._has_linear_attention)
@@ -655,8 +677,10 @@ class InputBuilder:
         indices = self._logit_rows.array
         written = 0
         offset = 0
-        for rows, wanted in zip(step.rows_per_request, step.need_logits, strict=True):
-            first = offset + (rows - 1 if step.mode is ForwardMode.PREFILL else 0)
+        for index, (rows, wanted) in enumerate(
+            zip(step.rows_per_request, step.need_logits, strict=True)
+        ):
+            first = offset + (rows - 1 if index < step.prefill_count else 0)
             last = offset + rows
             taken = last - first if wanted else 0
             if taken:
@@ -667,7 +691,9 @@ class InputBuilder:
         self._logit_rows.push(written)
         return tuple(counts)
 
-    def _sampling_batch(self, step: StepInput, logit_counts: tuple[int, ...]) -> SamplingBatch:
+    def _fill_sampling_host(
+        self, step: StepInput, logit_counts: tuple[int, ...]
+    ) -> tuple[int, bool]:
         written = 0
         greedy = True
         for index, taken in enumerate(logit_counts):
@@ -677,7 +703,7 @@ class InputBuilder:
             seed = resolve_seed(step.request_ids[index], params.seed)
             # The row's first produced token is one past the position of its input.
             first = step.start_positions[index] + 1
-            if step.mode is ForwardMode.PREFILL:
+            if index < step.prefill_count:
                 first = step.start_positions[index] + step.rows_per_request[index]
             span = slice(written, written + taken)
             self._seeds.array[span] = seed
@@ -694,16 +720,21 @@ class InputBuilder:
             self._top_p.array[span] = top_p
             self._min_p.array[span] = min_p
             written += taken
-        for buffer in (
-            self._seeds,
-            self._positions,
-            self._sequences,
-            self._temperature,
-            self._top_k,
-            self._top_p,
-            self._min_p,
-        ):
-            buffer.push(written)
+        return written, greedy
+
+    def _sampling_batch(self, step: StepInput, logit_counts: tuple[int, ...]) -> SamplingBatch:
+        written, greedy = self._fill_sampling_host(step, logit_counts)
+        if not greedy:
+            for buffer in (
+                self._seeds,
+                self._positions,
+                self._sequences,
+                self._temperature,
+                self._top_k,
+                self._top_p,
+                self._min_p,
+            ):
+                buffer.push(written)
         return SamplingBatch(
             seeds=self._seeds.device[:written],
             positions=self._positions.device[:written],

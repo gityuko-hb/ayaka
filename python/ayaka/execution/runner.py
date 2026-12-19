@@ -3,40 +3,13 @@
 :class:`ModelRunner` is the executor half of the engine loop::
 
     step = scheduler.schedule(runner.plan_lookahead())
-    output = runner.execute(step)
+    output = runner.execute(step)          # or launch_step(step) + resolve(pending)
     scheduler.update(output)
 
-It owns the :class:`~ayaka.execution.inputs.InputBuilder`, the sampler and the cache tensors, and it
-holds no request state: everything it needs is in the ``StepInput``.
-
-A request may have several rows in a step. A prefill chunk has one per chunk token and samples only
-the last row of the chunk that ends the prompt. A decode request has ``1 + k`` rows, the pending
-token and ``k`` draft tokens, and samples all of them. Row ``j`` of the window draws the token
-that follows its input, with the random number of its own position, so the token a row draws does
-not depend on the window it sits in. A draft is accepted while it equals the token the row before
-it drew; the request then emits the tokens up to and including the first draw that no draft
-matched. This is exactly what plain decoding would have emitted, so a verified step may only be
-faster, never different. The draft rows come from the speculative proposer the engine was built
-with (n-gram lookup, MTP or DFlash, all off by default): :meth:`ModelRunner.plan_lookahead` asks
-it and its cost-aware controller how many rows each request gets, and with no proposer it plans
-none.
-
-With :meth:`ModelRunner.capture_graphs`, decode and verify steps that fit a captured bucket replay
-a CUDA graph (:class:`~ayaka.execution.graph.GraphRunner`) instead of running eagerly; prefill
-steps always run eagerly. Both paths draw the same tokens.
-
-A prefill step whose requests ask for ``prompt_logprobs`` also projects the rows of their prompt
-onto the vocabulary (:mod:`ayaka.execution.prompt_logprobs`) and returns those logprobs with the
-step's answer.
-
-A request that asks for allowed ids, a logit bias, ``min_tokens``, a penalty or logprobs gets them
-from :mod:`ayaka.sampling.logits` in its step; such a step runs eagerly, never in a graph. The
-structural mask of an active output constraint is the exception: the runner computes it on the host
-before the replay and the graph applies it, so a constrained decode step replays like any other
-(unless one of its rows also asks for something above). The penalty counts and the constraint
-matchers are the per-request state of sampling: the runner keeps them in
-:attr:`ModelRunner.penalties` and :attr:`ModelRunner.constraints`, and the engine adds, feeds and
-drops them as requests are admitted, emit tokens and end.
+It owns :class:`~ayaka.execution.inputs.InputBuilder`, the sampler, per-request penalty counts and
+output constraints (:attr:`penalties`, :attr:`constraints`), and optional CUDA graphs
+(:class:`~ayaka.execution.graph.GraphRunner`) plus :class:`RingStaging` for multi-in-flight async
+overlap.
 
 With asynchronous scheduling a plain decode step is split in two: :meth:`ModelRunner.launch` queues
 it and returns, :meth:`ModelRunner.collect` waits for its tokens (:mod:`ayaka.execution.pipeline`).
@@ -49,16 +22,16 @@ This module imports torch. Import it through ``ayaka.execution``, which loads it
 from __future__ import annotations
 
 import gc
-import hashlib
 import time
 from collections import OrderedDict
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING
 
 import torch
 
 from ayaka.core.errors import BackendError, EngineError, OutOfMemoryError
 from ayaka.core.types import ForwardMode
 from ayaka.execution.answers import answer_step, answer_verify, logit_rows
+from ayaka.execution.async_overlap import PendingStep, RingStaging
 from ayaka.execution.drafts import (
     observe_decode,
     observe_step,
@@ -67,6 +40,7 @@ from ayaka.execution.drafts import (
 from ayaka.execution.graph import GraphRunner
 from ayaka.execution.inputs import InputBuilder
 from ayaka.execution.measurement import draw_for_measurement
+from ayaka.execution.multimodal import prepare_multimodal_inputs
 from ayaka.execution.pipeline import LaunchedStep, Readback
 from ayaka.execution.prefill_states import prepare_prefill_states, save_prefill_checkpoints
 from ayaka.execution.prompt_logprobs import prompt_logprobs
@@ -89,25 +63,27 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
     from ayaka.configs.speculative import SpeculativeConfig
-    from ayaka.core.multimodal import ImageInput
     from ayaka.core.outputs import TokenLogprob
     from ayaka.core.params import SamplingParams
     from ayaka.core.types import RequestId, TokenId
     from ayaka.execution.graph import CapturedBucket
     from ayaka.execution.staged import ModelInputs
+    from ayaka.kvcache.sealkv_manager import SealKVSessionManager
     from ayaka.kvcache.state_slots import StateCheckpointStore
+    from ayaka.kvcache.state_verify import LinearVerifyScratch
     from ayaka.kvcache.storage.pool import RecurrentStatePool
     from ayaka.kvcache.table import BlockTable
     from ayaka.models.base import CausalLM
-    from ayaka.ops.kvcache import KVBuffers, LatentKVBuffers
-    from ayaka.ops.linear_attention import RecurrentStateBuffers
+    from ayaka.ops.kvcache import KVBuffers, LatentKVBuffers, SealKVStepView
+    from ayaka.ops.linear_attention import (
+        LinearVerifyStepView,
+        RecurrentStateBuffers,
+    )
     from ayaka.scheduler.step import StepInput
     from ayaka.speculative.policy import DraftController
     from ayaka.speculative.proposer import Proposer
 
 __all__ = ["ModelRunner"]
-
-_MAX_VISION_CACHE: Final = 16
 
 
 class ModelRunner:
@@ -160,9 +136,14 @@ class ModelRunner:
         eos_token_ids: Collection[TokenId] = (),
         state_pool: RecurrentStatePool | None = None,
         state_checkpoints: StateCheckpointStore | None = None,
+        sealkv_manager: SealKVSessionManager | None = None,
+        sealkv_layer_ids: Sequence[int] = (),
+        verify_scratch: LinearVerifyScratch | None = None,
+        release_vision_after_prefill: bool = False,
         speculative: SpeculativeConfig | None = None,
         proposer: Proposer | None = None,
         controller: DraftController | None = None,
+        max_in_flight: int = 1,
     ) -> None:
         self._model = model
         self._sampler = Sampler(model.ops.sampling)
@@ -185,6 +166,13 @@ class ModelRunner:
                     self._buffers[layer_id] = pool.buffers(layer_id)
         self._state_pool = state_pool
         self._state_checkpoints = state_checkpoints
+        self._sealkv_manager = sealkv_manager
+        self._sealkv_layer_id_to_idx: dict[int, int] = {
+            lid: idx for idx, lid in enumerate(sealkv_layer_ids)
+        }
+        self._verify_scratch = verify_scratch
+        self._slot_by_request: dict[RequestId, int] = {}
+        self._release_vision_after_prefill = release_vision_after_prefill
         self._state_buffers: dict[int, RecurrentStateBuffers] = {}
         if state_pool is not None:
             for layer_id in state_pool.group.layer_ids:
@@ -205,6 +193,8 @@ class ModelRunner:
         )
         self._extra_graph_bytes = 0
         self._readback = Readback(max_rows, self._device)
+        self._max_in_flight = require_int(max_in_flight, "max_in_flight", minimum=1)
+        self._ring: RingStaging | None = None
 
     @property
     def extra_graph_bytes(self) -> int:
@@ -251,6 +241,63 @@ class ModelRunner:
         """The running output constraints of the requests that have one."""
         return self._constraints
 
+    @property
+    def sealkv_manager(self) -> SealKVSessionManager | None:
+        """The VRAM SealKV lifecycle manager, when SealKV compression is active."""
+        return self._sealkv_manager
+
+    @property
+    def sealkv_pool_bytes(self) -> int:
+        """Total VRAM bytes held by the active SealKVPool, or 0 when SealKV is inactive."""
+        return self._sealkv_manager.pool.nbytes if self._sealkv_manager is not None else 0
+
+    @property
+    def verify_scratch(self) -> LinearVerifyScratch | None:
+        """The GDN factor-buffer verify scratch and delayed-commit ledger, if active."""
+        return self._verify_scratch
+
+    def register_sealkv_prompt(
+        self,
+        request_id: RequestId,
+        prompt: Sequence[TokenId],
+        *,
+        salt: str | None = None,
+    ) -> None:
+        """Register prompt metadata lazily with SealKV without allocating raw VRAM blocks."""
+        if self._sealkv_manager is not None:
+            self._sealkv_manager.register_pending(request_id, prompt, salt=salt)
+
+    def admit_sealkv(
+        self,
+        request_id: RequestId,
+        prompt: Sequence[TokenId],
+        *,
+        salt: str | None = None,
+    ) -> None:
+        """Register ``request_id`` with the SealKV session manager if active."""
+        if self._sealkv_manager is not None and not self._sealkv_manager.has_request(request_id):
+            self._sealkv_manager.admit(request_id, prompt, salt=salt)
+
+    def commit_sealkv(self, request_id: RequestId, tokens: Sequence[TokenId]) -> int:
+        """Append committed tokens, trim tail blocks, and seal eligible middle blocks."""
+        mgr = self._sealkv_manager
+        if mgr is None or not mgr.has_request(request_id):
+            return 0
+        if tokens:
+            mgr.append_tokens(request_id, tokens)
+        mgr.trim_tail(request_id)
+        return mgr.seal_eligible(request_id)
+
+    def release_sealkv(self, request_id: RequestId) -> None:
+        """Release all raw and sealed blocks held by ``request_id``."""
+        if self._sealkv_manager is not None:
+            self._sealkv_manager.release(request_id)
+
+    def flush_verify_commits(self) -> None:
+        """Eagerly flush any delayed GDN verify commits into live recurrent state buffers."""
+        if self._verify_scratch is not None and self._verify_scratch.has_any_pending:
+            self._verify_scratch.flush_all(self._model.ops.linear_attention, self._state_buffers)
+
     def draw_for_measurement(self, logits: torch.Tensor) -> None:
         """Sample ``logits`` at the sampler's costliest, for the start-up run's measured peak."""
         draw_for_measurement(self._sampler, logits, device=self._device, eos_token_ids=self._eos)
@@ -283,6 +330,8 @@ class ModelRunner:
             verify_buckets=verify_buckets,
             save_hidden=self._spec.needs_hidden,
             feature_layer_ids=frozenset(self._spec.feature_order),
+            sealkv_manager=self._sealkv_manager,
+            sealkv_layer_id_to_idx=self._sealkv_layer_id_to_idx,
         )
         captured = graph.capture()
         self._graph = graph
@@ -317,7 +366,11 @@ class ModelRunner:
         self._state_buffers.clear()
         self._state_pool = None
         self._state_checkpoints = None
+        self._sealkv_manager = None
+        self._verify_scratch = None
+        self._slot_by_request.clear()
         self._vision_cache.clear()
+        self._ring = None
         self._model.release_vision()
 
     @staticmethod
@@ -377,6 +430,9 @@ class ModelRunner:
     def release_speculative(self, request_id: RequestId) -> None:
         """Drop per-request speculative state when a request finishes or is aborted."""
         self._spec.release(request_id)
+        slot = self._slot_by_request.pop(request_id, None)
+        if slot is not None and self._verify_scratch is not None:
+            self._verify_scratch.discard_slot(slot)
 
     def release_all_speculative(self) -> None:
         """Release every active request's speculative state (e.g., on shutdown)."""
@@ -386,23 +442,115 @@ class ModelRunner:
         """Ask the speculative proposer and controller for draft rows per active request."""
         return self._spec.plan()
 
+    def has_overlap_barrier(self) -> bool:
+        """Whether active constraints, penalties, SealKV, verify scratch, or speculation
+        require synchronous drain."""
+        return bool(
+            len(self._constraints)
+            or len(self._penalties)
+            or self._spec.proposer is not None
+            or self._sealkv_manager is not None
+            or self._verify_scratch is not None
+        )
+
+    def can_overlap(self, step: StepInput) -> bool:
+        """Whether ``step`` can safely execute overlapped with another in-flight step."""
+        if self.has_overlap_barrier() or step.mode is ForwardMode.VERIFY:
+            return False
+        if step.prompt_targets:
+            return False
+        if step.images and self._model.uses_multimodal_decode_offsets():
+            return False
+        return not self._needs_controls(step)
+
+    def _ensure_ring(self) -> RingStaging:
+        if self._ring is None:
+            self._ring = RingStaging(
+                max_rows=self._builder.max_rows,
+                max_requests=self._builder.max_requests,
+                device=self._device,
+                num_slots=max(2, self._max_in_flight),
+            )
+        return self._ring
+
+    def launch_step(
+        self, step: StepInput, drafts: Sequence[Sequence[TokenId]] | None = None
+    ) -> PendingStep:
+        """Enqueue ``step`` on the device without waiting for sampled token readback."""
+        return self._launch_step(step, drafts, async_readback=True)
+
+    def resolve(self, pending: PendingStep) -> StepOutput:
+        """Wait for ``pending``'s sampled tokens (if async) and build its :class:`StepOutput`."""
+        if pending.ready_output is not None:
+            return pending.ready_output
+        drawn = (
+            pending.drawn_tokens
+            if pending.drawn_tokens is not None
+            else (pending.pending_tokens.resolve() if pending.pending_tokens is not None else [])
+        )
+        step = pending.step
+        elapsed = time.perf_counter() - pending.started
+        if pending.kind == "graph_decode":
+            observe_decode(self._spec.controller, step, elapsed)
+            output = StepOutput(
+                step_id=step.step_id,
+                request_ids=step.request_ids,
+                tokens=tuple((token,) for token in drawn),
+                accepted=(0,) * step.num_requests,
+                spec_disabled=pending.disabled,
+            )
+            if self._graph is not None and (self._spec.needs_hidden or self._spec.feature_order):
+                self._notify_proposer(
+                    step, output, self._graph.hidden_view(step.num_rows), from_graph=True
+                )
+            return output
+        inputs = pending.inputs
+        if inputs is None:
+            raise EngineError(f"pending step {step.step_id} is missing staged inputs")
+        output = answer_step(
+            step,
+            inputs,
+            drawn,
+            pending.logprobs,
+            prompt_logprobs=pending.prompt_logprobs,
+            draft_valid=pending.draft_valid,
+            vocab_size=self._vocab,
+            used_proposals=pending.used_proposals,
+            disabled=pending.disabled,
+        )
+        if (
+            step.mode is ForwardMode.VERIFY
+            and self._verify_scratch is not None
+            and step.state_slots
+        ):
+            row_offset = 0
+            for idx in range(step.num_requests):
+                rows_req = step.rows_per_request[idx]
+                slot = step.state_slots[idx]
+                if slot > 0 and rows_req > 0:
+                    acc_drafts = output.accepted[idx] if idx < len(output.accepted) else 0
+                    # Row 0 is the pending input token; rows 1..acc_drafts are accepted drafts.
+                    commit_len = min(rows_req, acc_drafts + 1)
+                    accepted_rows = tuple(range(row_offset, row_offset + commit_len))
+                    self._verify_scratch.queue_commit(slot, accepted_rows, req_index_in_verify=idx)
+                row_offset += rows_req
+        self._notify_proposer(step, output, pending.hidden, from_graph=False)
+        observe_step(self._spec.controller, step, output, pending.used_proposals, elapsed)
+        return output
+
     def execute(
         self, step: StepInput, drafts: Sequence[Sequence[TokenId]] | None = None
     ) -> StepOutput:
-        """Run one step and describe what it produced.
+        """Run one step synchronously and return its :class:`StepOutput`."""
+        return self.resolve(self._launch_step(step, drafts, async_readback=False))
 
-        A backend that refuses the step (a :class:`~ayaka.core.errors.BackendError`) makes the
-        answer a step error, so the scheduler ends the step's requests with ``ERROR`` and the
-        engine goes on; the cache of the step is not committed, so nothing it wrote is read.
-        Any other exception propagates: the engine cannot know what state it left.
-
-        Args:
-            step: The step the scheduler handed out.
-            drafts: Per request, the tokens of its draft rows. ``None`` lets the runner fill them.
-
-        Returns:
-            The step's answer; every request is releasable at once, because the call is synchronous.
-        """
+    def _launch_step(
+        self,
+        step: StepInput,
+        drafts: Sequence[Sequence[TokenId]] | None,
+        *,
+        async_readback: bool,
+    ) -> PendingStep:
         started = time.perf_counter()
         self._readback.wait_staged()
         resolved_drafts, used_proposals, draft_valid, disabled = prepare_step_drafts(
@@ -412,33 +560,55 @@ class ModelRunner:
             pending_disabled=self._spec.pending_disabled,
             vocab=self._vocab,
         )
+        can_use_graph = not (
+            self._verify_scratch is not None
+            and (step.mode is ForwardMode.VERIFY or self._verify_scratch.has_any_pending)
+        )
+        ring = self._ensure_ring() if (async_readback or step.prev_token_sources) else None
         try:
             with torch.inference_mode():
                 if (
-                    drafts is None
+                    can_use_graph
+                    and drafts is None
                     and not (step.images and self._model.uses_multimodal_decode_offsets())
                     and step.mode is ForwardMode.DECODE
                     and self._graph is not None
                     and self._graph.bucket_for(step)
                     and not self._needs_controls(step)
                 ):
-                    drawn = self._graph.run(step, self._structural_masks(step))
-                    elapsed = time.perf_counter() - started
-                    observe_decode(self._spec.controller, step, elapsed)
-                    output = StepOutput(
-                        step_id=step.step_id,
-                        request_ids=step.request_ids,
-                        tokens=tuple((token,) for token in drawn),
-                        accepted=(0,) * step.num_requests,
-                        spec_disabled=disabled,
-                    )
-                    if self._spec.needs_hidden or self._spec.feature_order:
-                        self._notify_proposer(
-                            step, output, self._graph.hidden_view(step.num_rows), from_graph=True
+                    masks = self._structural_masks(step)
+                    pending_tokens = None
+                    drawn_g: list[TokenId] | None = None
+                    if not async_readback and not step.prev_token_sources:
+                        drawn_g = self._graph.run(step, masks)
+                    else:
+                        active_ring = ring if ring is not None else self._ensure_ring()
+                        active_ring.wait_builder_h2d()
+
+                        def _on_staged() -> None:
+                            if step.prev_token_sources:
+                                active_ring.chain_prev_tokens(
+                                    self._builder.buffers["tokens"], step.prev_token_sources
+                                )
+                            active_ring.record_builder_h2d()
+
+                        staged = self._graph.launch(step, masks, on_staged=_on_staged)
+                        pending_tokens = active_ring.copy_sampled_into_slot(
+                            active_ring.slot_index(step.step_id),
+                            self._builder.buffers["sampled"],
+                            staged.count,
                         )
-                    return output
+                    return PendingStep(
+                        step=step,
+                        started=started,
+                        kind="graph_decode",
+                        pending_tokens=pending_tokens,
+                        drawn_tokens=drawn_g,
+                        disabled=disabled,
+                    )
                 if (
-                    drafts is None
+                    can_use_graph
+                    and drafts is None
                     and step.mode is ForwardMode.VERIFY
                     and resolved_drafts is not None
                     and self._graph is not None
@@ -446,12 +616,12 @@ class ModelRunner:
                     and not self._needs_controls(step)
                     and not self._spec.window_masked(step, resolved_drafts)
                 ):
-                    staged, sampled = self._graph.run_verify(step, resolved_drafts)
+                    staged_v, sampled = self._graph.run_verify(step, resolved_drafts)
                     elapsed = time.perf_counter() - started
                     output = answer_verify(
                         step,
-                        staged.logit_counts,
-                        staged.draft_tokens,
+                        staged_v.logit_counts,
+                        staged_v.draft_tokens,
                         sampled,
                         draft_valid=draft_valid,
                         vocab_size=self._vocab,
@@ -462,16 +632,52 @@ class ModelRunner:
                         step, output, self._graph.hidden_view(step.num_rows), from_graph=True
                     )
                     observe_step(self._spec.controller, step, output, used_proposals, elapsed)
-                    return output
+                    return PendingStep(
+                        step=step, started=started, kind="ready", ready_output=output
+                    )
+                if ring is not None:
+                    ring.wait_builder_h2d()
                 inputs = self._builder.build(step, resolved_drafts)
-                sampled, logprobs, step_hidden = self._forward(step, inputs)
-                prompt = prompt_logprobs(self._model, step_hidden, step, vocab_size=self._vocab)
+                if ring is not None:
+                    if step.prev_token_sources:
+                        ring.chain_prev_tokens(
+                            inputs.token_ids,
+                            step.prev_token_sources,
+                            rows_per_request=step.rows_per_request,
+                        )
+                    ring.record_builder_h2d()
+                if async_readback and ring is not None:
+                    count, logprobs, step_hidden = self._forward_logits(step, inputs)
+                    pending_eager = ring.copy_sampled_into_slot(
+                        ring.slot_index(step.step_id), inputs.sampled, count
+                    )
+                    drawn_eager: list[TokenId] | None = None
+                    prompt: tuple[tuple[TokenLogprob, ...], ...] = ()
+                else:
+                    drawn_eager, logprobs, step_hidden = self._forward(step, inputs)
+                    pending_eager = None
+                    prompt = prompt_logprobs(self._model, step_hidden, step, vocab_size=self._vocab)
+                return PendingStep(
+                    step=step,
+                    started=started,
+                    kind="eager",
+                    pending_tokens=pending_eager,
+                    drawn_tokens=drawn_eager,
+                    inputs=inputs,
+                    logprobs=logprobs,
+                    prompt_logprobs=prompt,
+                    hidden=step_hidden,
+                    draft_valid=draft_valid,
+                    used_proposals=used_proposals,
+                    disabled=disabled,
+                )
         except BackendError as exc:
             if self._spec.feature_sink is not None:
                 self._spec.feature_sink.clear()
-            return StepOutput(
+            err = StepOutput(
                 step_id=step.step_id, request_ids=step.request_ids, error=exc.to_info()
             )
+            return PendingStep(step=step, started=started, kind="ready", ready_output=err)
         except (torch.OutOfMemoryError, RuntimeError) as exc:
             if not _is_oom(exc):
                 raise
@@ -480,53 +686,58 @@ class ModelRunner:
             self._builder.mark_stale()
             gc.collect()
             empty_cache()
-            return StepOutput(
+            err = StepOutput(
                 step_id=step.step_id,
                 request_ids=step.request_ids,
                 error=OutOfMemoryError(
                     f"step {step.step_id} ran out of device memory: {exc}"
                 ).to_info(),
             )
-        elapsed = time.perf_counter() - started
-        output = answer_step(
-            step,
-            inputs,
-            sampled,
-            logprobs,
-            prompt_logprobs=prompt,
-            draft_valid=draft_valid,
-            vocab_size=self._vocab,
-            used_proposals=used_proposals,
-            disabled=disabled,
-        )
-        self._notify_proposer(step, output, step_hidden, from_graph=False)
-        observe_step(self._spec.controller, step, output, used_proposals, elapsed)
-        return output
+            return PendingStep(step=step, started=started, kind="ready", ready_output=err)
 
     # -- asynchronous scheduling -------------------------------------------------------------
 
     def can_run_ahead(self, request_id: RequestId) -> bool:
         """Whether a request may run a step before its last token is on the host.
 
-        Not with a speculative proposer, a penalty (its counts need every token) or an output
-        constraint (its matcher must take the token before the next mask).
+        A drafter reading model features, a penalty (its counts need every token) or an output
+        constraint (its matcher must take the token before the next mask) requires the previous
+        step to finish. With SealKV active, allowed for the 15/16 tokens that stay inside an
+        already-allocated raw tail block.
         """
-        return (
-            self._spec.proposer is None
-            and request_id not in self._penalties
-            and request_id not in self._constraints
-        )
+        if (
+            self._spec.needs_hidden
+            or bool(self._spec.feature_order)
+            or request_id in self._penalties
+            or request_id in self._constraints
+        ):
+            return False
+        if self._sealkv_manager is not None:
+            return self._sealkv_manager.can_run_ahead_request(request_id)
+        return True
 
     def launchable(self, step: StepInput) -> bool:
         """Whether :meth:`launch` can run ``step``: a plain decode step of requests that may
         run ahead, without images or recurrent state."""
-        return (
+        if not (
             step.mode is ForwardMode.DECODE
             and step.num_rows == step.num_requests
             and not step.images
             and not step.state_slots
+            and self._verify_scratch is None
             and all(self.can_run_ahead(request_id) for request_id in step.request_ids)
-        )
+        ):
+            return False
+        if self._sealkv_manager is not None:
+            # Wave P3: Allow SealKV async overlap with captured CUDA Graphs when staying
+            # inside already-allocated raw tail blocks (15/16 decode steps).
+            return (
+                self._graph is not None
+                and self._graph.bucket_for(step) is not None
+                and not self._needs_controls(step)
+                and self._sealkv_manager.can_overlap_decode(step.request_ids, step.start_positions)
+            )
+        return True
 
     def launch(self, step: StepInput) -> LaunchedStep:
         """Queue a decode step on the device and return without waiting for its tokens.
@@ -553,7 +764,7 @@ class ModelRunner:
                 else:
                     inputs = self._builder.build(step, None)
                     readback.staged()
-                    count, drawn, _ = self._forward_queued(step, inputs)
+                    count, drawn, _ = self._forward_logits(step, inputs)
                     logprobs = tuple(drawn)
                 slot = readback.capture(self._builder, count)
         except BackendError as exc:
@@ -598,23 +809,24 @@ class ModelRunner:
     def _forward(
         self, step: StepInput, inputs: ModelInputs
     ) -> tuple[list[TokenId], list[TokenLogprob | None], torch.Tensor]:
-        """Run the model over the rows and sample the logit rows.
+        """Run the model over the rows and sample the logit rows."""
+        count, logprobs, hidden = self._forward_logits(step, inputs)
+        return (self._builder.read_sampled(count) if count else []), logprobs, hidden
 
-        Returns:
-            The drawn token ids, per logit row its logprobs, and final post-norm hidden states.
-        """
-        count, logprobs, hidden = self._forward_queued(step, inputs)
-        return self._builder.read_sampled(count), logprobs, hidden
-
-    def _forward_queued(
+    def _forward_logits(
         self, step: StepInput, inputs: ModelInputs
     ) -> tuple[int, list[TokenLogprob | None], torch.Tensor]:
-        """As :meth:`_forward`, but leave the drawn tokens in the sampled buffer.
-
-        Returns:
-            The number of logit rows drawn, per logit row its logprobs, and final post-norm
-            hidden states.
-        """
+        """Run the model over the rows and sample logit rows into ``inputs.sampled``."""
+        if step.state_slots:
+            for rid, slot in zip(step.request_ids, step.state_slots, strict=True):
+                if slot > 0:
+                    self._slot_by_request[rid] = slot
+        if (
+            step.mode is ForwardMode.PREFILL
+            and self._verify_scratch is not None
+            and self._verify_scratch.has_any_pending
+        ):
+            self.flush_verify_commits()
         prepare_prefill_states(step, self._state_pool, self._state_checkpoints)
         capture = (
             StateCheckpointCapture(boundaries=step.state_checkpoint_targets, snapshots={})
@@ -627,7 +839,22 @@ class ModelRunner:
             )
             else None
         )
-        embeds, mrope_pos, rope_offsets, bidir_spans = self._prepare_multimodal(step, inputs)
+        embeds, mrope_pos, rope_offsets, bidir_spans = prepare_multimodal_inputs(
+            self._model, self._vision_cache, step, inputs, self._device
+        )
+        # Lazy encoders already emptied their weights. Keep their tower and checkpoint
+        # attached so a second, uncached image can reload them.
+        if (
+            self._release_vision_after_prefill
+            and step.mode is ForwardMode.PREFILL
+            and step.images
+            and self._model.vision_loaded()
+        ):
+            self._model.release_vision()
+        verify_view = (
+            self._verify_scratch.make_step_view() if self._verify_scratch is not None else None
+        )
+        sealkv_view = self._build_sealkv_view(step, inputs)
         hidden = self._model(
             inputs.token_ids,
             self._context(
@@ -637,8 +864,21 @@ class ModelRunner:
                 mrope_positions=mrope_pos,
                 rope_position_offsets=rope_offsets,
                 bidirectional_spans=bidir_spans,
+                sealkv=sealkv_view,
+                linear_verify=verify_view,
             ),
         )
+        if verify_view is not None:
+            verify_view.finish_flushes()
+        # Seal completed middle blocks immediately after every prefill/mixed chunk so raw ring
+        # blocks are reclaimed before the next chunk (prevents CapacityError on 8K-256K prompts).
+        if self._sealkv_manager is not None and step.mode in (
+            ForwardMode.PREFILL,
+            ForwardMode.MIXED,
+        ):
+            for idx, rid in enumerate(step.request_ids):
+                computed = step.start_positions[idx] + step.rows_per_request[idx]
+                self._sealkv_manager.seal_eligible(rid, computed_tokens=computed)
         save_prefill_checkpoints(step, capture, self._state_pool, self._state_checkpoints)
         count = int(inputs.logit_rows.shape[0])
         if count == 0:
@@ -697,80 +937,27 @@ class ModelRunner:
                 masks[index] = mask
         return masks
 
-    def _prepare_multimodal(
-        self, step: StepInput, inputs: ModelInputs
-    ) -> tuple[
-        torch.Tensor | None,
-        torch.Tensor | None,
-        torch.Tensor | None,
-        tuple[tuple[int, int], ...],
-    ]:
-        if not step.images:
-            return None, None, None, ()
-        mrope_pos, rope_offsets = self._model.multimodal_position_ids(
-            step.prompt_lengths,
-            step.image_spans,
-            step.start_positions,
-            step.rows_per_request,
-            is_prefill=(step.mode is ForwardMode.PREFILL),
-            device=self._device,
+    def _build_sealkv_view(self, step: StepInput, inputs: ModelInputs) -> SealKVStepView | None:
+        mgr = self._sealkv_manager
+        if mgr is None or not self._sealkv_layer_id_to_idx:
+            return None
+        for idx, rid in enumerate(step.request_ids):
+            if not mgr.has_request(rid):
+                mgr.admit(rid, step.tokens[idx])
+        kv_lengths = [
+            start + rows
+            for start, rows in zip(step.start_positions, step.rows_per_request, strict=True)
+        ]
+        is_decode = step.mode is ForwardMode.DECODE and all(r == 1 for r in step.rows_per_request)
+        return mgr.make_step_view(
+            step.request_ids,
+            self._sealkv_layer_id_to_idx,
+            kv_lengths,
+            inputs.attention.request_of_row,
+            inputs.attention.positions,
+            is_decode=is_decode,
+            host_rows=step.rows_per_request,
         )
-        if step.mode is not ForwardMode.PREFILL:
-            return None, mrope_pos, rope_offsets, ()
-
-        missing: list[tuple[str, ImageInput]] = []
-        seen: set[str] = set()
-        for req_idx, (start, rows) in enumerate(
-            zip(step.start_positions, step.rows_per_request, strict=True)
-        ):
-            for span in step.image_spans[req_idx]:
-                if min(start + rows, span.token_offset + span.token_count) <= max(
-                    start, span.token_offset
-                ):
-                    continue
-                img = step.images[req_idx][span.image_index]
-                digest = hashlib.sha256(img.data).hexdigest()
-                if digest not in self._vision_cache and digest not in seen:
-                    seen.add(digest)
-                    missing.append((digest, img))
-
-        if missing:
-            encoded = self._model.encode_images([item[1] for item in missing])
-            for (digest, _), feat in zip(missing, encoded, strict=True):
-                self._vision_cache[digest] = feat
-                self._vision_cache.move_to_end(digest)
-                while len(self._vision_cache) > _MAX_VISION_CACHE:
-                    self._vision_cache.popitem(last=False)
-
-        embeds = self._model.embed_input_ids(inputs.token_ids).clone()
-        bidir_spans: list[tuple[int, int]] = []
-        use_bidir = self._model.uses_bidirectional_vision()
-        batch_offset = 0
-        for req_idx, (start, rows) in enumerate(
-            zip(step.start_positions, step.rows_per_request, strict=True)
-        ):
-            for span in step.image_spans[req_idx]:
-                lo = max(start, span.token_offset)
-                hi = min(start + rows, span.token_offset + span.token_count)
-                if hi <= lo:
-                    continue
-                img = step.images[req_idx][span.image_index]
-                digest = hashlib.sha256(img.data).hexdigest()
-                feat = self._vision_cache[digest]
-                self._vision_cache.move_to_end(digest)
-                if feat.shape[0] != span.token_count:
-                    raise EngineError(
-                        f"vision feature length {feat.shape[0]} != span {span.token_count}"
-                    )
-                row_lo = batch_offset + (lo - start)
-                row_hi = batch_offset + (hi - start)
-                feat_lo = lo - span.token_offset
-                feat_hi = hi - span.token_offset
-                embeds[row_lo:row_hi].copy_(feat[feat_lo:feat_hi].to(embeds.device, embeds.dtype))
-                if use_bidir:
-                    bidir_spans.append((row_lo, row_hi))
-            batch_offset += rows
-        return embeds, mrope_pos, rope_offsets, tuple(bidir_spans)
 
     def _context(
         self,
@@ -781,6 +968,8 @@ class ModelRunner:
         mrope_positions: torch.Tensor | None = None,
         rope_position_offsets: torch.Tensor | None = None,
         bidirectional_spans: tuple[tuple[int, int], ...] = (),
+        sealkv: SealKVStepView | None = None,
+        linear_verify: LinearVerifyStepView | None = None,
     ) -> ForwardContext:
         layer_attention = {
             layer_id: meta
@@ -800,6 +989,8 @@ class ModelRunner:
             rope_position_offsets=rope_position_offsets,
             bidirectional_spans=bidirectional_spans,
             feature_sink=self._spec.feature_sink,
+            sealkv=sealkv,
+            linear_verify=linear_verify,
         )
 
 

@@ -11,6 +11,20 @@ from typing import TYPE_CHECKING
 from ayaka.utils.lazy_exports import build_lazy_exports
 
 if TYPE_CHECKING:
+    from ayaka.scheduler.backend import (
+        NativeSchedulerAdapter,
+        SchedulerBackendInfo,
+        native_scheduler_available,
+        resolve_scheduler_backend,
+    )
+    from ayaka.scheduler.composer import (
+        ComposedStep,
+        MixedBudgetComposer,
+        StepComposer,
+        StepStrategy,
+        StrictSplitComposer,
+    )
+    from ayaka.scheduler.native import NativeScheduler
     from ayaka.scheduler.preemption import (
         DropRecomputePolicy,
         PreemptionPolicy,
@@ -32,9 +46,13 @@ if TYPE_CHECKING:
     from ayaka.scheduler.step import StepInput, StepOutput
 
 __all__ = [
+    "ComposedStep",
     "DropRecomputePolicy",
     "ExecutionPath",
     "HardwareProfile",
+    "MixedBudgetComposer",
+    "NativeScheduler",
+    "NativeSchedulerAdapter",
     "OnlineRooflineSwitcher",
     "PreemptState",
     "PreemptionPolicy",
@@ -44,17 +62,37 @@ __all__ = [
     "RequestStatus",
     "RooflineDecision",
     "Scheduler",
+    "SchedulerBackendInfo",
     "SchedulingPolicy",
     "SpilledSegment",
+    "StepComposer",
     "StepInput",
     "StepOutput",
+    "StepStrategy",
+    "StrictSplitComposer",
     "SwapHandle",
     "SwapToHostPolicy",
     "by_slo_slack",
     "crossover_batch_size",
+    "native_scheduler_available",
+    "resolve_scheduler_backend",
 ]
 
 _EXPORTS = {
+    "backend": (
+        "NativeSchedulerAdapter",
+        "SchedulerBackendInfo",
+        "native_scheduler_available",
+        "resolve_scheduler_backend",
+    ),
+    "composer": (
+        "ComposedStep",
+        "MixedBudgetComposer",
+        "StepComposer",
+        "StepStrategy",
+        "StrictSplitComposer",
+    ),
+    "native": ("NativeScheduler",),
     "preemption": (
         "DropRecomputePolicy",
         "PreemptState",

@@ -192,6 +192,7 @@ class DFlashAttention(nn.Module):
         positions: torch.Tensor,
         ctx_k: torch.Tensor,
         ctx_v: torch.Tensor,
+        mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Attend block queries ``[Q, hidden]`` over cached ``ctx_k, ctx_v`` plus block KV."""
         q_len = int(hidden_states.shape[0])
@@ -203,6 +204,20 @@ class DFlashAttention(nn.Module):
         )
         self.rotary(positions, q, k_blk)
         v_blk = self.v_proj(hidden_states).view(q_len, self.num_kv_heads, self.head_dim)
+
+        if mask is not None:
+            batch = mask.shape[0]
+            q_b = q.view(batch, -1, self.num_heads, self.head_dim).transpose(1, 2)
+            kb = k_blk.view(batch, -1, self.num_kv_heads, self.head_dim).transpose(1, 2)
+            vb = v_blk.view(batch, -1, self.num_kv_heads, self.head_dim).transpose(1, 2)
+            attended = functional.scaled_dot_product_attention(
+                q_b,
+                torch.cat((ctx_k, kb), 2),
+                torch.cat((ctx_v, vb), 2),
+                attn_mask=mask,
+                enable_gqa=True,
+            )
+            return self.o_proj(attended.transpose(1, 2).reshape(q_len, -1))
 
         q_b = q.transpose(0, 1).unsqueeze(0)
         k_all = torch.cat([ctx_k, k_blk.transpose(0, 1)], dim=1).unsqueeze(0)
@@ -250,9 +265,10 @@ class DFlashDecoderLayer(nn.Module):
         positions: torch.Tensor,
         ctx_k: torch.Tensor,
         ctx_v: torch.Tensor,
+        mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         h = hidden_states + self.self_attn(
-            self.input_layernorm(hidden_states), positions, ctx_k, ctx_v
+            self.input_layernorm(hidden_states), positions, ctx_k, ctx_v, mask
         )
         return h + self.mlp(self.post_attention_layernorm(h))
 
@@ -319,6 +335,37 @@ class DFlashDraftModel(nn.Module):
             ks.append(k)
             vs.append(v)
         return ks, vs
+
+    def forward_blocks(
+        self,
+        noise_embeds: torch.Tensor,
+        positions: torch.Tensor,
+        contexts: Sequence[tuple[Sequence[torch.Tensor], Sequence[torch.Tensor]]],
+    ) -> torch.Tensor:
+        """Project all draft rows together. Each block sees only its own context and noise."""
+        lengths = [ks[0].shape[1] for ks, _ in contexts]
+        width = max(lengths)
+        valid = (
+            torch.arange(width, device=positions.device)[None, :]
+            < torch.tensor(lengths, device=positions.device)[:, None]
+        )
+        mask = functional.pad(valid, (0, self.config.block_size), value=True)[:, None, None, :]
+        h = noise_embeds
+        for idx, layer in enumerate(self.layers):
+            keys = torch.stack(
+                [
+                    functional.pad(ks[idx], (0, 0, 0, width - size))
+                    for (ks, _), size in zip(contexts, lengths, strict=True)
+                ]
+            )
+            values = torch.stack(
+                [
+                    functional.pad(vs[idx], (0, 0, 0, width - size))
+                    for (_, vs), size in zip(contexts, lengths, strict=True)
+                ]
+            )
+            h = cast("DFlashDecoderLayer", layer)(h, positions, keys, values, mask)
+        return self.norm(h)
 
     def forward_block(
         self,

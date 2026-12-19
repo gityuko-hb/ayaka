@@ -87,6 +87,7 @@ class ServerConfig(ConfigMixin):
     host: str = "127.0.0.1"
     port: int = DEFAULT_PORT
     api_key: str | None = field(default=None, repr=False)
+    admin_api_key: str | None = field(default=None, repr=False)
     cors_origins: tuple[str, ...] = ()
     max_body_bytes: int = 32 * _MIB
     shutdown_timeout: float = 30.0
@@ -118,6 +119,10 @@ class ServerConfig(ConfigMixin):
         _int(self.port, "server.port", 0, 65535)
         if self.api_key is not None and (not isinstance(self.api_key, str) or not self.api_key):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise ConfigError("server.api_key", "INVALID", "must be a non-empty string")
+        if self.admin_api_key is not None and (
+            not isinstance(self.admin_api_key, str) or not self.admin_api_key  # pyright: ignore[reportUnnecessaryIsInstance]
+        ):
+            raise ConfigError("server.admin_api_key", "INVALID", "must be a non-empty string")
         _strings(self.cors_origins, "server.cors_origins")
         _int(self.max_body_bytes, "server.max_body_bytes", 1024, None)
         _seconds(self.shutdown_timeout, "server.shutdown_timeout", allow_zero=True)

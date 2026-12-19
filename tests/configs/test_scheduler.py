@@ -14,7 +14,7 @@ class TestSchedulerConfig:
         config = SchedulerConfig()
 
         assert config.max_running is None
-        assert config.max_tokens_per_step == 2048
+        assert config.max_tokens_per_step == 8192
         assert config.max_waiting == 1024
         assert config.policy == "fcfs"
         assert config.max_consecutive_prefills == 2
@@ -39,6 +39,12 @@ class TestSchedulerConfig:
         assert SchedulerConfig(policy="slo_slack", max_bypasses=4).max_bypasses == 4
         with pytest.raises(ValueError, match=r"scheduler\.max_bypasses must be >= 1"):
             SchedulerConfig(max_bypasses=0)
+
+    def test_max_in_flight_default_and_validation(self) -> None:
+        assert SchedulerConfig().max_in_flight == 1
+        assert SchedulerConfig(max_in_flight=3).max_in_flight == 3
+        with pytest.raises(ValueError, match=r"scheduler\.max_in_flight must be >= 1"):
+            SchedulerConfig(max_in_flight=0)
 
     @pytest.mark.parametrize("policy", ["lifo", "", "FCFS", None])
     def test_rejects_unknown_policy(self, policy: object) -> None:

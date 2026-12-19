@@ -281,11 +281,17 @@ class HostKVStore:
                 try:
                     with self._torch.cuda.stream(stream):
                         runtime = _cuda_runtime() if self._pitched else None
-                        if runtime is None:
-                            self._codec.encode_into(k_src, v_src, k_dst, v_dst)
-                        else:
+                        if runtime is not None:
                             _copy_layers(runtime, stream.cuda_stream, k_src, k_dst)
                             _copy_layers(runtime, stream.cuda_stream, v_src, v_dst)
+                        elif k_dst.is_contiguous() and v_dst.is_contiguous():
+                            self._codec.encode_into(k_src, v_src, k_dst, v_dst)
+                        else:
+                            # Keep even the fallback DMA on contiguous host slices.
+                            for layer in range(k_dst.size(0)):
+                                self._codec.encode_into(
+                                    k_src[layer], v_src[layer], k_dst[layer], v_dst[layer]
+                                )
                 except Exception:
                     # A submitted key copy may still own both buffers if the
                     # value copy fails. Drain it before making the slot reusable.
@@ -447,15 +453,19 @@ class HostKVStore:
         pipeline: bool,
     ) -> None:
         k, v = self._k_hosts[g], self._v_hosts[g]
-        if not pipeline:
+        # Torch can pack strided CPU views synchronously, before a queued CUDA
+        # wait sees the offload finish. Keep each host read contiguous on CUDA.
+        if not pipeline and (
+            stream is None or (k[slots[0]].is_contiguous() and v[slots[0]].is_contiguous())
+        ):
             self._codec.decode_into(k[slots[0]], v[slots[0]], *pool.block_tensors(ids[0]))
             return
 
-        # Merge adjacent host and device ranges, retaining the requested order
-        # across wraparound, fragmented destinations and repeated digests.
+        # A layer-major buffer can transfer adjacent slots in one DMA.
+        merge_slots = stream is None or (k[:, 0].is_contiguous() and v[:, 0].is_contiguous())
         runs: list[tuple[int, int, int]] = []
         for slot, block in zip(slots, ids, strict=True):
-            if runs:
+            if merge_slots and runs:
                 src, dst, count = runs[-1]
                 if (slot, block) == (src + count, dst + count):
                     runs[-1] = (src, dst, count + 1)
@@ -473,7 +483,8 @@ class HostKVStore:
                     dst_k[dst : dst + count],
                     dst_v[dst : dst + count],
                 )
-            events[lid] = (pool.device, stream.record_event() if stream is not None else None)
+            if pipeline:
+                events[lid] = (pool.device, stream.record_event() if stream is not None else None)
 
     def flush(self) -> None:
         """Drain all submitted reads and writes before releasing their slots."""

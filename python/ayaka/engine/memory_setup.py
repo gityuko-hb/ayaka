@@ -1,24 +1,46 @@
-"""Engine-level host-RAM KV tier initialization and storage attachment."""
+"""Engine-level host-RAM/NVMe KV tiering and weight-offload attachment."""
 
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ayaka.kvcache.codecs import resolve_host_codec
+from ayaka.kvcache.disk_store import DiskKVStore
 from ayaka.kvcache.host_store import HostKVStore
 from ayaka.memory.host_policy import plan_host_memory
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    import torch
+    from torch import nn
+
     from ayaka.configs.engine import EngineConfig
     from ayaka.kvcache.manager import KVCacheManager
     from ayaka.kvcache.storage.pool import KVPool
+    from ayaka.memory.expert_pool import PagedExpertPool
+    from ayaka.ops.backend import OpsBackend
 
-__all__ = ["configure_host_kv"]
+__all__ = [
+    "WeightOffloadHandles",
+    "configure_disk_kv",
+    "configure_host_kv",
+    "configure_weight_offload",
+]
 
 _LOG = logging.getLogger("ayaka.engine")
+
+
+@dataclass(frozen=True, slots=True)
+class WeightOffloadHandles:
+    """Live weight-offload pools attached to a loaded model during engine build."""
+
+    paged_expert_pool: PagedExpertPool | None = None
+    paged_moe_layers: int = 0
+    split_mlp_layers: int = 0
 
 
 def configure_host_kv(
@@ -59,3 +81,152 @@ def configure_host_kv(
         store.codec_name,
     )
     return store
+
+
+def configure_disk_kv(config: EngineConfig) -> DiskKVStore | None:
+    """Build an opt-in L3 NVMe Direct I/O :class:`DiskKVStore` when ``disk_kv_dir`` is set."""
+    disk_dir = config.host_memory.disk_kv_dir
+    if disk_dir is None:
+        return None
+    store = DiskKVStore(
+        Path(disk_dir),
+        max_bytes=config.host_memory.disk_kv_max_mb * 1024 * 1024,
+    )
+    _LOG.info(
+        "L3 disk KV store enabled: root=%s (max=%d MiB, backend=%s)",
+        store.root,
+        config.host_memory.disk_kv_max_mb,
+        store.backend,
+    )
+    _LOG.warning(
+        "host_memory.disk_kv_dir: the KV cache does not write to or read from the disk store yet, "
+        "so this setting has no effect on serving"
+    )
+    return store
+
+
+def configure_weight_offload(
+    model: nn.Module,
+    config: EngineConfig,
+    *,
+    ops: OpsBackend,
+    device: torch.device | str,
+) -> WeightOffloadHandles:
+    """Apply opt-in ``PagedExpertPool`` and ``SplitGatedMLP`` weight tiering to ``model``."""
+    host_cfg = config.host_memory
+    paged_pool: PagedExpertPool | None = None
+    paged_moe_layers = 0
+    split_mlp_layers = 0
+
+    if host_cfg.paged_expert_slots > 0:
+        from ayaka.layers.ffn.moe import MoEBlock
+        from ayaka.memory.expert_pool import PagedExpertPool
+
+        moe_blocks = [m for m in model.modules() if isinstance(m, MoEBlock)]
+        if moe_blocks:
+            import torch as _torch
+
+            first = moe_blocks[0]
+            is_fp8 = first.experts.gate_up_proj.dtype == _torch.float8_e4m3fn
+            compute_dtype = first.gate.weight.dtype
+            paged_pool = PagedExpertPool(
+                slots=host_cfg.paged_expert_slots,
+                num_layers=len(moe_blocks),
+                num_experts=first.experts.num_experts,
+                hidden_size=first.experts.hidden_size,
+                intermediate_size=first.experts.intermediate_size,
+                dtype=compute_dtype,
+                device=device,
+                host_compute_max_rows=0 if is_fp8 else host_cfg.expert_host_compute_max_rows,
+                fp8=is_fp8,
+            )
+            model.register_buffer("_expert_gate_up_cache", paged_pool.gate_up, persistent=False)
+            model.register_buffer("_expert_down_cache", paged_pool.down, persistent=False)
+            model.register_buffer(
+                "_expert_slot_table_cache", paged_pool.slot_table, persistent=False
+            )
+            if paged_pool.gate_up_scale is not None and paged_pool.down_scale is not None:
+                model.register_buffer(
+                    "_expert_gate_up_scale_cache", paged_pool.gate_up_scale, persistent=False
+                )
+                model.register_buffer(
+                    "_expert_down_scale_cache", paged_pool.down_scale, persistent=False
+                )
+            per_layer_warm = max(1, host_cfg.paged_expert_slots // len(moe_blocks))
+            for layer_idx, block in enumerate(moe_blocks):
+                block.attach_paged_pool(paged_pool, layer_id=layer_idx)
+                warm_ids = list(range(min(per_layer_warm, block.experts.num_experts)))
+                gu_3d, dn_3d = block.experts.stacked()
+                scales = block.expert_scales()
+                paged_pool.prefetch_layer(layer_idx, warm_ids, gu_3d, dn_3d, scales=scales)
+                paged_pool.wait_layer(layer_idx)
+            paged_moe_layers = len(moe_blocks)
+            _LOG.info(
+                "PagedExpertPool enabled: %d slots (%s) across %d MoE layer(s) "
+                "(host_compute_max_rows=%d)",
+                host_cfg.paged_expert_slots,
+                "fp8" if is_fp8 else str(compute_dtype),
+                paged_moe_layers,
+                0 if is_fp8 else host_cfg.expert_host_compute_max_rows,
+            )
+
+    if host_cfg.mlp_vram_fraction < 1.0:
+        from ayaka.layers.ffn.dense import GatedMLP, SplitGatedMLP
+        from ayaka.scheduler.roofline import (
+            ExecutionPath,
+            HardwareProfile,
+            OnlineRooflineSwitcher,
+            SpilledSegment,
+        )
+
+        # Conservative PCIe Gen4 / DDR5 profile; OnlineRooflineSwitcher refines via EMA.
+        switcher = OnlineRooflineSwitcher(
+            HardwareProfile(
+                bw_pcie_bps=24e9,
+                bw_cpu_bps=60e9,
+                bw_dram_total_bps=72e9,
+                f_cpu_flops=1.2e12,
+            ),
+            hysteresis_steps=2,
+        )
+
+        def _route_host(rows: int, host_bytes: int) -> bool:
+            seg = SpilledSegment(nbytes=max(host_bytes, 1), bits=16.0)
+            return switcher.decide(seg, b_eff=rows).path is ExecutionPath.CPU
+
+        replacements: list[tuple[nn.Module, str, GatedMLP]] = []
+        for parent in model.modules():
+            if isinstance(parent, SplitGatedMLP):
+                continue
+            for child_name, child in list(parent.named_children()):
+                if isinstance(child, GatedMLP) and child.gate_up_proj.bias is None:
+                    replacements.append((parent, child_name, child))
+
+        for parent, child_name, mlp in replacements:
+            inner = int(mlp.down_proj.weight.shape[1])
+            vram_ch = round(inner * host_cfg.mlp_vram_fraction)
+            vram_ch = max(0, min(inner, vram_ch))
+            split = SplitGatedMLP.from_gated_mlp(
+                mlp,
+                vram_channels=vram_ch,
+                ops=ops,
+                stream_chunks=host_cfg.mlp_stream_chunks,
+                route_host_compute=_route_host,
+                device=device,
+            )
+            setattr(parent, child_name, split)
+            split_mlp_layers += 1
+
+        if split_mlp_layers > 0:
+            _LOG.info(
+                "SplitGatedMLP enabled on %d dense layer(s) (vram_fraction=%.2f, chunks=%d)",
+                split_mlp_layers,
+                host_cfg.mlp_vram_fraction,
+                host_cfg.mlp_stream_chunks,
+            )
+
+    return WeightOffloadHandles(
+        paged_expert_pool=paged_pool,
+        paged_moe_layers=paged_moe_layers,
+        split_mlp_layers=split_mlp_layers,
+    )

@@ -229,6 +229,12 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         "a GPU, --no-cuda-graph runs every step eagerly",
     )
     where.add_argument(
+        "--graph-buckets",
+        default=None,
+        metavar="LIST",
+        help="decode batch sizes captured in CUDA graphs, comma separated (default: 1,2,4,8,16,32)",
+    )
+    where.add_argument(
         "--structured-backend",
         choices=("llguidance", "xgrammar"),
         default="llguidance",
@@ -250,9 +256,10 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
     )
     where.add_argument(
         "--kv-dtype",
-        choices=("auto", "fp8"),
+        choices=("auto", "fp8", "sealkv_k4v4", "sealkv_k4v2", "sealkv_k2v2"),
         default="auto",
-        help="KV cache storage dtype: auto (compute dtype) or fp8 (opt-in float8_e4m3fn)",
+        help="KV cache storage dtype: auto (compute dtype), fp8 (float8_e4m3fn), or "
+        "SealKV 4/2-bit codecs (sealkv_k4v4, sealkv_k4v2, sealkv_k2v2)",
     )
     where.add_argument(
         "--kv-fp8-scale",
@@ -311,6 +318,40 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         metavar="MB",
         help="maximum host-RAM KV cache tier size in MiB when --host-kv is set",
     )
+    where.add_argument(
+        "--host-kv-codec",
+        choices=("raw", "fp8", "wht_int4"),
+        default="raw",
+        help="host-RAM KV compression codec when --host-kv is set (raw, fp8, wht_int4) (raw)",
+    )
+    where.add_argument(
+        "--disk-kv-dir",
+        default=None,
+        metavar="DIR",
+        help="directory for the disk KV store (off by default); the KV cache does not use the "
+        "store while serving yet",
+    )
+    where.add_argument(
+        "--disk-kv-max-mb",
+        type=int,
+        default=8192,
+        metavar="MB",
+        help="maximum L3 disk KV store size in MiB when --disk-kv-dir is set (8192)",
+    )
+    where.add_argument(
+        "--paged-expert-slots",
+        type=int,
+        default=0,
+        metavar="N",
+        help="VRAM slots for In-Graph PagedExpertPool on MoE models; 0 keeps experts resident (0)",
+    )
+    where.add_argument(
+        "--mlp-vram-fraction",
+        type=float,
+        default=1.0,
+        metavar="F",
+        help="fraction of dense GatedMLP channels kept in VRAM via SplitGatedMLP, in [0, 1] (1.0)",
+    )
     _scheduling_flags(command)
     _speculative_flags(command)
 
@@ -328,9 +369,9 @@ def _scheduling_flags(command: argparse.ArgumentParser) -> None:
     order.add_argument(
         "--max-tokens-per-step",
         type=int,
-        default=2048,
+        default=8192,
         metavar="N",
-        help="most prompt tokens one prefill step computes, capped by the memory plan (2048)",
+        help="most prompt tokens one prefill step computes, capped by the memory plan (8192)",
     )
     order.add_argument(
         "--mixed-batches",
@@ -342,7 +383,7 @@ def _scheduling_flags(command: argparse.ArgumentParser) -> None:
         "--async-scheduling",
         action="store_true",
         help="plan each decode step while the one before still runs on the device, so host "
-        "work overlaps compute; not with speculative decoding (off)",
+        "work overlaps compute. Verification steps wait for results (off)",
     )
     order.add_argument(
         "--scheduling-policy",
@@ -359,6 +400,22 @@ def _scheduling_flags(command: argparse.ArgumentParser) -> None:
         default="newest",
         help="which running request gives up its KV first under memory pressure, after the "
         "lowest priority: the newest, or the one with the least progress (newest)",
+    )
+    order.add_argument(
+        "--scheduler-backend",
+        choices=("auto", "python", "rust"),
+        default="auto",
+        help="scheduler implementation: auto/python use the Python scheduler; rust opts into "
+        "ayaka_native.NativeSchedulerCore when built and supported. With Rust, an out-of-memory "
+        "error fails every request in the affected batch without retry. Pool resizing and "
+        "prefix prewarming are unavailable (auto)",
+    )
+    order.add_argument(
+        "--max-in-flight",
+        type=int,
+        default=1,
+        metavar="N",
+        help="maximum overlapped decode steps in flight with --async-scheduling (1)",
     )
 
 

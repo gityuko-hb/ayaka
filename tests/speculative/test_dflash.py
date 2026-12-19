@@ -12,6 +12,7 @@ from ayaka.configs.cache import CacheConfig
 from ayaka.configs.device import DeviceConfig
 from ayaka.configs.engine import EngineConfig
 from ayaka.configs.model_source import ModelSourceConfig
+from ayaka.configs.scheduler import SchedulerConfig
 from ayaka.configs.speculative import SpeculativeConfig
 from ayaka.configs.tokenizer import TokenizerConfig
 from ayaka.core.params import SamplingParams
@@ -123,6 +124,13 @@ def test_dflash_model_loading_and_cached_kv_parity(tmp_path: Path) -> None:
         vs = [torch.cat([a, b], dim=1) for a, b in zip(vs1, vs2, strict=True)]
         hid_actual = draft.forward_block(noise, torch.arange(6, 6 + cfg.block_size), ks, vs)
         logits_actual = hid_actual[1:] @ lm_head.T
+        first = draft.forward_block(noise, torch.arange(4, 4 + cfg.block_size), ks1, vs1)
+        combined = draft.forward_blocks(
+            torch.cat((noise, noise)),
+            torch.cat((torch.arange(4, 4 + cfg.block_size), torch.arange(6, 6 + cfg.block_size))),
+            [(ks1, vs1), (ks, vs)],
+        )
+        torch.testing.assert_close(combined, torch.cat((first, hid_actual)), atol=1e-5, rtol=1e-5)
 
         feats_full = torch.cat([feats1, feats2], dim=0)
         logits_ref, hid_ref = dflash_reference_draft(
@@ -155,6 +163,7 @@ def test_engine_dflash_matches_plain_generation(
         cache=CacheConfig(block_size=4, num_blocks=65),
     )
     dflash_cfg = EngineConfig(
+        scheduler=SchedulerConfig(mixed_batches=True, async_scheduling=True),
         source=ModelSourceConfig(str(target_dir), offline=True),
         cache=CacheConfig(block_size=4, num_blocks=65),
         speculative=SpeculativeConfig(
@@ -185,6 +194,7 @@ def test_engine_dflash_matches_plain_generation(
         outs = spec_llm.generate(prompts, SamplingParams(temperature=0.0, max_tokens=10))
         assert isinstance(outs, list)
         assert [o.outputs[0].token_ids for o in outs] == expected
+        assert spec_llm.engine.runner.proposer is not None
 
 
 def _generate_tokens(cfg: EngineConfig, prompts: list[tuple[int, ...]]) -> list[tuple[int, ...]]:

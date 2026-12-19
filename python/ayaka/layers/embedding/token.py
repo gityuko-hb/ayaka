@@ -10,6 +10,7 @@ from torch import nn
 from ayaka.layers.linear import Linear
 
 if TYPE_CHECKING:
+    from ayaka.layers.quantization.method import QuantMethod
     from ayaka.ops.backend import OpsBackend
 
 __all__ = ["LMHead", "TokenEmbedding"]
@@ -37,12 +38,16 @@ class TokenEmbedding(nn.Module):
         ops: OpsBackend,
         dtype: torch.dtype,
         device: torch.device | str | None = None,
+        host_resident: bool = False,
     ) -> None:
         super().__init__()
         self.vocab_size = vocab_size
         self.hidden_size = hidden_size
+        self.host_resident = host_resident
+        table_device = "cpu" if host_resident else device
         self.weight = nn.Parameter(
-            torch.empty(vocab_size, hidden_size, dtype=dtype, device=device), requires_grad=False
+            torch.empty(vocab_size, hidden_size, dtype=dtype, device=table_device),
+            requires_grad=False,
         )
         self._ops = ops.embedding
 
@@ -51,6 +56,10 @@ class TokenEmbedding(nn.Module):
 
         Every id must be in ``[0, vocab_size)``; the op does not check it.
         """
+        if self.host_resident:
+            from ayaka.layers.embedding.host import HostLookupTable
+
+            return HostLookupTable(self.weight).lookup(token_ids, device=token_ids.device)
         out = torch.empty(
             (*token_ids.shape, self.hidden_size), dtype=self.weight.dtype, device=token_ids.device
         )
@@ -77,8 +86,17 @@ class LMHead(Linear):
         ops: OpsBackend,
         dtype: torch.dtype,
         device: torch.device | str | None = None,
+        quant: QuantMethod | None = None,
     ) -> None:
-        super().__init__(hidden_size, vocab_size, bias=False, ops=ops, dtype=dtype, device=device)
+        super().__init__(
+            hidden_size,
+            vocab_size,
+            bias=False,
+            ops=ops,
+            dtype=dtype,
+            device=device,
+            quant=quant,
+        )
 
     def tie_weights(self, embedding: TokenEmbedding) -> None:
         """Share the table of ``embedding`` as this head's weight, as GPT-2 does.

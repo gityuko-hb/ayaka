@@ -22,7 +22,7 @@ from ayaka.kvcache.state_slots import StateCheckpointStore, StateSlotPool  # noq
 from ayaka.kvcache.storage.pool import KVPool, RecurrentStatePool  # noqa: E402
 from ayaka.kvcache.storage.spec import KVGroup, RecurrentStateGroup  # noqa: E402
 from ayaka.layers.context import ForwardContext  # noqa: E402
-from ayaka.models.qwen3_5 import Qwen3_5ForConditionalGeneration  # noqa: E402
+from ayaka.models.qwen3_5 import Qwen3_5ForConditionalGeneration, Qwen3_5MoeForConditionalGeneration  # noqa: E402
 from ayaka.ops.backend import load_backend  # noqa: E402
 from ayaka.ops.linear_attention import LinearAttentionMetadata  # noqa: E402
 from ayaka.scheduler.scheduler import Scheduler  # noqa: E402
@@ -179,17 +179,63 @@ def test_qwen3_5_specs_and_chunk_state_prefix_invariance() -> None:
     assert len(cold[0]) == 4
 
 
-@pytest.mark.integration
-def test_qwen3_5_matches_transformers_tiny_cpu() -> None:
-    transformers: Any = pytest.importorskip("transformers")
+def _moe_config() -> dict[str, Any]:
     raw = _tiny_config_dict()
+    raw["architectures"] = ["Qwen3_5MoeForConditionalGeneration"]
+    tc = raw["text_config"]
+    del tc["intermediate_size"]
+    tc.update(
+        num_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=16,
+        shared_expert_intermediate_size=24,
+    )
+    return raw
+
+
+@pytest.mark.unit
+def test_qwen35_moe_text_config() -> None:
+    from ayaka.models.registry import resolve_model
+
+    raw = _moe_config()
+    raw["vision_config"] = {"depth": 4}
+    raw["image_token_id"] = 63
+    cfg = ModelConfig.from_hf_config(raw)
+    assert cfg.is_moe
+    assert not cfg.has_vision
+    assert cfg.moe_intermediate_size == 16
+    assert cfg.shared_expert_intermediate_size == 24
+    assert resolve_model(cfg.architecture) is Qwen3_5MoeForConditionalGeneration
+    model = Qwen3_5MoeForConditionalGeneration(
+        cfg, ops=load_backend(["torch"], device="cpu", dtype=DType.FP32), dtype=DType.FP32
+    )
+    _init_random(model)
+    prompt = [[1, 2, 3, 4, 5, 6, 7]]
+    assert _collect_all_tokens(
+        model, prompt, max_tokens_per_step=4, prefix_cache=False
+    ) == _collect_all_tokens(model, prompt, max_tokens_per_step=16, prefix_cache=False)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("moe", [False, True])
+def test_qwen3_5_matches_transformers_tiny_cpu(moe: bool) -> None:
+    transformers: Any = pytest.importorskip("transformers")
+    raw = _moe_config() if moe else _tiny_config_dict()
     tc = dict(raw["text_config"])
     tc["attn_implementation"] = "eager"
-    hf_cfg = transformers.Qwen3_5Config(
+    prefix = "Qwen3_5Moe" if moe else "Qwen3_5"
+    hf_cfg = getattr(transformers, prefix + "Config")(
         tie_word_embeddings=False,
-        text_config=transformers.Qwen3_5TextConfig(**tc),
+        text_config=getattr(transformers, prefix + "TextConfig")(**tc),
+        vision_config={
+            "depth": 1,
+            "hidden_size": 32,
+            "num_heads": 4,
+            "intermediate_size": 64,
+            "out_hidden_size": 32,
+        },
     )
-    ref = transformers.Qwen3_5ForConditionalGeneration(hf_cfg).float().eval()
+    ref = getattr(transformers, prefix + "ForConditionalGeneration")(hf_cfg).float().eval()
     torch.manual_seed(17)
     with torch.no_grad():
         for name, param in ref.named_parameters():
@@ -202,8 +248,20 @@ def test_qwen3_5_matches_transformers_tiny_cpu() -> None:
 
     cfg = ModelConfig.from_hf_config(raw)
     ops = load_backend(["torch"], device="cpu", dtype=DType.FP32)
-    ours = Qwen3_5ForConditionalGeneration(cfg, ops=ops, dtype=DType.FP32)
+    cls = Qwen3_5MoeForConditionalGeneration if moe else Qwen3_5ForConditionalGeneration
+    ours = cls(cfg, ops=ops, dtype=DType.FP32)
     state = {k: v for k, v in ref.state_dict().items() if not k.startswith("model.visual.")}
+    # Transformers stacks experts in memory, the checkpoint stores each separately.
+    for name in tuple(state):
+        if name.endswith(".experts.gate_up_proj"):
+            for i, pair in enumerate(state.pop(name)):
+                gate, up = pair.chunk(2, dim=0)
+                base = name.removesuffix("gate_up_proj") + str(i)
+                state[base + ".gate_proj.weight"] = gate
+                state[base + ".up_proj.weight"] = up
+        elif name.endswith(".experts.down_proj"):
+            for i, weight in enumerate(state.pop(name)):
+                state[name.removesuffix("down_proj") + str(i) + ".down_proj.weight"] = weight
     load_hf_state(ours, state)
 
     tokens = torch.tensor([2, 14, 9, 27, 33, 41, 8], dtype=torch.int64)
@@ -242,3 +300,100 @@ def test_qwen3_5_matches_transformers_tiny_cpu() -> None:
         hidden = ours(tokens, ctx)
         actual = ours.compute_logits(hidden)
     torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("order", ["single", "weights-first", "scales-first"])
+def test_paged_fp8_qwen35_matches_resident_dequantization(tmp_path: Any, order: str) -> None:
+    """Read block scales, routed and shared experts through the safetensors loader."""
+    import json
+
+    from ayaka.configs.device import DeviceConfig
+    from ayaka.configs.model_source import ModelSourceConfig
+    from ayaka.model_loader.loader import load_model
+    from ayaka.weights.quant import read_quant_format
+
+    safetensors: Any = pytest.importorskip("safetensors.torch")
+    raw = _moe_config()
+    raw["text_config"].update(
+        hidden_size=128,
+        moe_intermediate_size=128,
+        shared_expert_intermediate_size=128,
+        num_hidden_layers=1,
+        layer_types=[_FULL],
+    )
+    raw["quantization_config"] = {
+        "quant_method": "fp8",
+        "weight_block_size": [128, 128],
+        "modules_to_not_convert": ["lm_head", "model.language_model.layers.0.mlp.gate"],
+    }
+    cfg = ModelConfig.from_hf_config(raw)
+    ops = load_backend(["torch"], device="cpu", dtype=DType.FP32)
+    model = Qwen3_5MoeForConditionalGeneration(
+        cfg, ops=ops, dtype=DType.FP32, quant=read_quant_format(raw), device="meta"
+    )
+    generator = torch.Generator().manual_seed(123)
+    state: dict[str, Any] = {}
+    for spec in model.checkpoint_specs():
+        name = spec.name.replace("weight_scale", "weight_scale_inv")
+        value = torch.randn(spec.shape, generator=generator)
+        if spec.dtype is DType.FP8_E4M3:
+            value = value.to(torch.float8_e4m3fn)
+        elif name.endswith("scale_inv"):
+            value = value.abs() * 0.03
+        else:
+            value = value * 0.05
+        state[name] = value
+    (tmp_path / "config.json").write_text(json.dumps(raw), encoding="utf-8")
+    if order == "single":
+        safetensors.save_file(state, str(tmp_path / "model.safetensors"))
+    else:
+        weight_map = {}
+        for idx in (1, 2):
+            scales_only = (idx == 1) == (order == "scales-first")
+            shard = {
+                name: value
+                for name, value in state.items()
+                if name.endswith("scale_inv") == scales_only
+            }
+            filename = f"model-{idx:05d}-of-00002.safetensors"
+            safetensors.save_file(shard, str(tmp_path / filename))
+            weight_map.update(dict.fromkeys(shard, filename))
+        (tmp_path / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": weight_map}), encoding="utf-8"
+        )
+    src = ModelSourceConfig(str(tmp_path), offline=True)
+    resident = load_model(src, DeviceConfig())
+    paged = load_model(src, DeviceConfig(), offload_experts_to_cpu=True)
+    from ayaka.configs.engine import EngineConfig
+    from ayaka.configs.host_memory import HostMemoryConfig
+    from ayaka.engine.memory_setup import configure_weight_offload
+
+    configure_weight_offload(
+        paged,
+        EngineConfig(source=src, host_memory=HostMemoryConfig(paged_expert_slots=2)),
+        ops=paged.ops,
+        device="cpu",
+    )
+    x = torch.randn((5, 128), generator=generator)
+    block = "layers.0.mlp"
+    assert paged.get_parameter(block + ".experts.gate_up_proj").dtype == torch.float8_e4m3fn
+    for batch in (x, x[:1], x.flip(0), x):
+        torch.testing.assert_close(
+            resident.get_submodule(block)(batch), paged.get_submodule(block)(batch)
+        )
+
+
+@pytest.mark.unit
+def test_fp8_text_projection_exclusion_is_explicit() -> None:
+    from ayaka.core.errors import ModelLoadError
+    from ayaka.weights.quant import read_quant_format
+
+    raw = _moe_config()
+    raw["quantization_config"] = {
+        "quant_method": "fp8",
+        "weight_block_size": [128, 128],
+        "modules_to_not_convert": ["model.language_model.layers.0.mlp.experts.1.down_proj"],
+    }
+    with pytest.raises(ModelLoadError, match="down_proj"):
+        read_quant_format(raw)

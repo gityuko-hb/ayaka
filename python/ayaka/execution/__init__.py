@@ -11,24 +11,55 @@ from typing import TYPE_CHECKING
 from ayaka.utils.lazy_exports import build_lazy_exports
 
 if TYPE_CHECKING:
+    from ayaka.execution.async_overlap import (
+        DoubleBufferedStaging,
+        PackedMetadataSlab,
+        PendingSampledTokens,
+        PendingStep,
+        RingStaging,
+        chain_sampled_tokens,
+    )
     from ayaka.execution.graph import CapturedBucket, GraphRunner
     from ayaka.execution.inputs import InputBuilder
+    from ayaka.execution.piecewise_graph import (
+        PiecewiseBucketStats,
+        PiecewiseGraphRunner,
+        PiecewiseSegment,
+    )
     from ayaka.execution.runner import ModelRunner
     from ayaka.execution.staged import ModelInputs, StagedDecode, StagedVerify
 
 __all__ = [
     "CapturedBucket",
+    "DoubleBufferedStaging",
     "GraphRunner",
     "InputBuilder",
     "ModelInputs",
     "ModelRunner",
+    "PackedMetadataSlab",
+    "PendingSampledTokens",
+    "PendingStep",
+    "PiecewiseBucketStats",
+    "PiecewiseGraphRunner",
+    "PiecewiseSegment",
+    "RingStaging",
     "StagedDecode",
     "StagedVerify",
+    "chain_sampled_tokens",
 ]
 
 _EXPORTS = {
+    "async_overlap": (
+        "DoubleBufferedStaging",
+        "PackedMetadataSlab",
+        "PendingSampledTokens",
+        "PendingStep",
+        "RingStaging",
+        "chain_sampled_tokens",
+    ),
     "graph": ("CapturedBucket", "GraphRunner"),
     "inputs": ("InputBuilder",),
+    "piecewise_graph": ("PiecewiseBucketStats", "PiecewiseGraphRunner", "PiecewiseSegment"),
     "runner": ("ModelRunner",),
     "staged": ("ModelInputs", "StagedDecode", "StagedVerify"),
 }

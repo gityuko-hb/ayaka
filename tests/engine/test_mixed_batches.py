@@ -14,7 +14,6 @@ import pytest
 torch: Any = pytest.importorskip("torch")
 
 from ayaka.configs.speculative import SpeculativeConfig  # noqa: E402
-from ayaka.core.errors import ConfigError  # noqa: E402
 from ayaka.core.params import SamplingParams  # noqa: E402
 from ayaka.core.request import GenerateRequest  # noqa: E402
 from ayaka.core.types import ForwardMode, RequestId  # noqa: E402
@@ -52,9 +51,15 @@ def _request(name: str, prompt: str, count: int) -> GenerateRequest:
     )
 
 
-def _run(checkpoint: TinyCheckpoint, *, mixed: bool) -> tuple[dict[str, list[int]], int]:
+def _run(
+    checkpoint: TinyCheckpoint, *, mixed: bool, spec: SpeculativeConfig | None = None
+) -> tuple[dict[str, list[int]], int]:
     """The tokens of each request, and how many steps carried decode and prefill rows at once."""
     config = tiny_engine_config(checkpoint.directory, mixed_batches=mixed)
+    if spec is not None:
+        from dataclasses import replace
+
+        config = replace(config, speculative=spec)
     engine = build_engine(config, tokenizer=tiny_tokenizer())
     mixed_steps = 0
     execute = engine.runner.execute
@@ -97,9 +102,9 @@ def test_without_the_option_no_step_is_mixed(checkpoint: TinyCheckpoint) -> None
     assert mixed_steps == 0
 
 
-def test_mixing_is_refused_with_speculative_decoding(checkpoint: TinyCheckpoint) -> None:
-    import dataclasses
-
-    config = tiny_engine_config(checkpoint.directory, mixed_batches=True)
-    with pytest.raises(ConfigError, match="mixed prefill and decode steps"):
-        dataclasses.replace(config, speculative=SpeculativeConfig(enabled=True, method="lookup"))
+def test_mixed_steps_with_speculation(checkpoint: TinyCheckpoint) -> None:
+    tokens, count = _run(
+        checkpoint, mixed=True, spec=SpeculativeConfig(enabled=True, method="lookup")
+    )
+    assert count >= 2
+    assert tokens == _run(checkpoint, mixed=False)[0]

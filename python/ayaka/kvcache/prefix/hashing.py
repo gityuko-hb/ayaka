@@ -8,10 +8,10 @@ size, the cache format and the salt that isolates one tenant from another::
     root = blake2b(len(model_id) || model_id || dtype || codec || block_size ||
                    CACHE_FORMAT_VERSION || lookahead || adapter_id || weights_revision ||
                    num_loops || host_codec || len(salt) || salt)
-    d_i  = blake2b(d_{i-1} || tokens of block i as little-endian uint32 || aux || block_aux[i])
+    d_i  = blake2b(d_{i-1} || tokens of block i as little-endian uint32 || aux)
 
-The original layout omits the four fields after lookahead when their values are all
-defaults. A nondefault identity uses version 2 and includes all four fields.
+Blocks with metadata use a distinct domain prefix and length-frame both auxiliary fields.
+Only the explicit legacy reader uses the version 1 identity.
 
 Every integer is little-endian and every variable-length field carries its length, so two
 different inputs never concatenate to the same bytes. Digests are 16 bytes of BLAKE2b from the
@@ -46,11 +46,12 @@ __all__ = [
     "chain_digests",
     "image_span_block_aux",
     "root_digest",
+    "root_digest_v1",
+    "sealkv_block_aux",
 ]
 
 #: Version of the cached KV format; part of every root.
-CACHE_FORMAT_VERSION: Final[int] = 1
-_EXTENDED_FORMAT_VERSION: Final[int] = 2
+CACHE_FORMAT_VERSION: Final[int] = 2
 
 #: Bytes of one digest.
 DIGEST_SIZE: Final[int] = 16
@@ -72,6 +73,8 @@ class ChainRoot:
         weights_revision: Optional checkpoint / weight revision tag.
         num_loops: Recurrent transformer loop count (1 for standard non-looped models).
         host_codec: Host-RAM KV codec name (``"raw"``, ``"fp8"``, ``"wht_int4"``).
+        sink_blocks: Number of leading Sink blocks kept uncompressed in SealKV (0 when unused).
+        sealkv_seed: Deterministic Rademacher sign seed for SealKV RHT (0 when unused).
     """
 
     model_id: str
@@ -83,15 +86,41 @@ class ChainRoot:
     weights_revision: str = ""
     num_loops: int = 1
     host_codec: str = "raw"
+    sink_blocks: int = 0
+    sealkv_seed: int = 0
 
     def __post_init__(self) -> None:
         require_int(self.block_size, "block_size", minimum=1)
         require_int(self.lookahead, "lookahead")
         require_int(self.num_loops, "num_loops", minimum=1)
+        require_int(self.sink_blocks, "sink_blocks", minimum=0)
+        require_int(self.sealkv_seed, "sealkv_seed", minimum=0)
 
 
 def _field(data: bytes) -> bytes:
     return _U32.pack(len(data)) + data
+
+
+def root_digest_v1(root: ChainRoot, salt: str | None) -> bytes:
+    """Read legacy plain-text identities without dropping nondefault identity fields."""
+    if (
+        root.adapter_id
+        or root.weights_revision
+        or root.num_loops != 1
+        or root.host_codec != "raw"
+        or root.sink_blocks
+        or root.sealkv_seed
+    ):
+        raise ValueError("extended identity requires version 2")
+    hasher = hashlib.blake2b(digest_size=DIGEST_SIZE)
+    hasher.update(_field(root.model_id.encode()))
+    hasher.update(_field(root.dtype.encode()))
+    hasher.update(_field(root.codec.encode()))
+    hasher.update(_U32.pack(root.block_size))
+    hasher.update(_U32.pack(1))
+    hasher.update(_U32.pack(root.lookahead))
+    hasher.update(_field((salt or "").encode()))
+    return hasher.digest()
 
 
 def root_digest(root: ChainRoot, salt: str | None) -> bytes:
@@ -104,18 +133,41 @@ def root_digest(root: ChainRoot, salt: str | None) -> bytes:
     hasher.update(_field(root.dtype.encode()))
     hasher.update(_field(root.codec.encode()))
     hasher.update(_U32.pack(root.block_size))
-    extended = bool(
-        root.adapter_id or root.weights_revision or root.num_loops != 1 or root.host_codec != "raw"
-    )
-    hasher.update(_U32.pack(_EXTENDED_FORMAT_VERSION if extended else CACHE_FORMAT_VERSION))
+    hasher.update(_U32.pack(CACHE_FORMAT_VERSION))
     hasher.update(_U32.pack(root.lookahead))
-    if extended:
-        hasher.update(_field(root.adapter_id.encode()))
-        hasher.update(_field(root.weights_revision.encode()))
-        hasher.update(_U32.pack(root.num_loops))
-        hasher.update(_field(root.host_codec.encode()))
+    hasher.update(_field(root.adapter_id.encode()))
+    hasher.update(_field(root.weights_revision.encode()))
+    hasher.update(_U32.pack(root.num_loops))
+    hasher.update(_field(root.host_codec.encode()))
+    if root.sink_blocks > 0 or root.sealkv_seed > 0:
+        hasher.update(_U32.pack(root.sink_blocks))
+        hasher.update(_U32.pack(root.sealkv_seed))
     hasher.update(_field((salt or "").encode()))
     return hasher.digest()
+
+
+def sealkv_block_aux(
+    num_blocks: int,
+    sink_blocks: int,
+    *,
+    sealed_codec: str,
+) -> dict[int, bytes]:
+    """Build per-block auxiliary tags distinguishing Sink (raw) vs. Sealed (BMS) blocks.
+
+    Because SealKV computes each completed 16-token block's BMS mean via a deterministic
+    pairwise FP32 reduction, every sealed middle block is a pure function of its prefix
+    block tokens. Tagging ``blk_idx < sink_blocks`` as ``tier:sink:raw`` and
+    ``blk_idx >= sink_blocks`` as ``tier:sealed:<sealed_codec>`` prevents any digest
+    collision between raw Sink blocks and compressed Sealed blocks while allowing 100%
+    cross-request reuse of both tiers in :class:`~ayaka.kvcache.prefix.HashPrefixCache`.
+    """
+    require_int(num_blocks, "num_blocks", minimum=0)
+    require_int(sink_blocks, "sink_blocks", minimum=0)
+    if not sealed_codec:
+        raise ValueError("sealed_codec must be a non-empty string")
+    sink_tag = _field(b"tier:sink:raw")
+    sealed_tag = _field(f"tier:sealed:{sealed_codec}".encode())
+    return {idx: (sink_tag if idx < sink_blocks else sealed_tag) for idx in range(num_blocks)}
 
 
 def image_span_block_aux(
@@ -140,7 +192,8 @@ def image_span_block_aux(
         for block in range(start // block_size, (end - 1) // block_size + 1):
             offset = start - block * block_size
             geometry = struct.pack("<qIIII", offset, span.token_count, *span.grid_thw)
-            parts.setdefault(block, []).append(_field(identity.encode()) + geometry)
+            tag = f"mm:{identity}:{max(0, -offset)}".encode()
+            parts.setdefault(block, []).append(_field(tag) + geometry)
     return {block: b"".join(entries) for block, entries in parts.items()}
 
 
@@ -170,8 +223,8 @@ def chain_digests(
         One digest per complete hashable block, in order.
     """
     require_int(first_block, "first_block", minimum=0)
-    if block_aux and (aux or lookahead):
-        raise ValueError("per-block metadata requires zero lookahead and no shared auxiliary data")
+    if block_aux and lookahead:
+        raise ValueError("per-block metadata requires zero lookahead")
     usable = len(token_ids) - lookahead
     full = usable // block_size if usable > 0 else 0
     if full == 0:
@@ -184,13 +237,13 @@ def chain_digests(
     previous = parent
     for index in range(full):
         metadata = block_aux.get(first_block + index) if block_aux else None
-        hasher = hashlib.blake2b(
-            digest_size=DIGEST_SIZE, person=b"ayaka.image" if metadata is not None else b""
-        )
+        hasher = hashlib.blake2b(digest_size=DIGEST_SIZE)
+        if metadata is not None:
+            hasher.update(b"ayaka.block.v2\0")
         hasher.update(previous)
         hasher.update(view[index * stride : (index + 1) * stride + tail])
         if aux:
-            hasher.update(aux)
+            hasher.update(_field(aux) if metadata is not None else aux)
         if metadata is not None:
             hasher.update(_field(metadata))
         previous = hasher.digest()

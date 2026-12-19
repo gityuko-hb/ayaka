@@ -11,7 +11,7 @@ from ayaka.scheduler.step import StepInput
 from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
     from ayaka.core.multimodal import ImageSpan
     from ayaka.core.request import TokenizedRequest
@@ -28,6 +28,7 @@ __all__ = [
     "grant_chunk",
     "grant_rows",
     "next_chunk",
+    "prompt_targets",
     "waits_for_inflight_prefix",
 ]
 
@@ -90,30 +91,42 @@ def next_chunk(
 def build_step_input(
     step_id: int,
     mode: ForwardMode,
-    entries: list[tuple[Request, int, tuple[TokenId, ...], bool]],
+    entries: Sequence[tuple[Request, int, tuple[TokenId, ...], bool]],
     kv: KVCacheManager,
+    *,
+    prefill_count: int | None = None,
+    prev_token_sources: tuple[tuple[int, int] | None, ...] = (),
 ) -> StepInput:
     """Freeze scheduled entries into a :class:`StepInput` with state and vision metadata."""
+    resolved_prefill = (
+        prefill_count
+        if prefill_count is not None
+        else (len(entries) if mode is ForwardMode.PREFILL else 0)
+    )
     has_state = kv.state_slots is not None
     state_slots: tuple[int, ...] = ()
     restore_digests: tuple[bytes | None, ...] = ()
     ckpt_targets: tuple[tuple[tuple[int, bytes], ...], ...] = ()
     if has_state:
         state_slots = tuple(kv.state_slot(r.request_id) for r, _, _, _ in entries)
-        if mode is ForwardMode.PREFILL:
+        if mode in (ForwardMode.PREFILL, ForwardMode.MIXED):
             restore_list: list[bytes | None] = []
             target_list: list[tuple[tuple[int, bytes], ...]] = []
-            for req, rows, _, _ in entries:
-                restore_list.append(req.pending_state_restore)
-                req.pending_state_restore = None
-                target_list.append(
-                    kv.preview_state_checkpoints(
-                        req.request_id,
-                        req.prefill_tokens()[: req.computed + rows],
-                        req.computed,
-                        rows,
+            for index, (req, rows, _, _) in enumerate(entries):
+                if index < resolved_prefill:
+                    restore_list.append(req.pending_state_restore)
+                    req.pending_state_restore = None
+                    target_list.append(
+                        kv.preview_state_checkpoints(
+                            req.request_id,
+                            req.prefill_tokens()[: req.computed + rows],
+                            req.computed,
+                            rows,
+                        )
                     )
-                )
+                else:
+                    restore_list.append(None)
+                    target_list.append(())
             restore_digests = tuple(restore_list)
             ckpt_targets = tuple(target_list)
     has_vision = any(r.images for r, _, _, _ in entries)
@@ -121,20 +134,20 @@ def build_step_input(
     if mode is ForwardMode.PREFILL and any(
         r.params.prompt_logprobs is not None for r, _, _, _ in entries
     ):
-        targets = tuple(_prompt_targets(r, rows) for r, rows, _, _ in entries)
+        targets = tuple(prompt_targets(r, rows) for r, rows, _, _ in entries)
     return StepInput(
         step_id=step_id,
         mode=mode,
         request_ids=tuple(r.request_id for r, _, _, _ in entries),
         batch_rows=tuple(r.row for r, _, _, _ in entries),
         rows_per_request=tuple(rows for _, rows, _, _ in entries),
-        start_positions=tuple(r.computed for r, _, _, _ in entries),
+        start_positions=tuple(r.computed + r.inflight_rows for r, _, _, _ in entries),
         tokens=tuple(known for _, _, known, _ in entries),
         need_logits=tuple(logits for _, _, _, logits in entries),
         sampling_params=tuple(r.params for r, _, _, _ in entries),
         table_updates=tuple(kv.table.take_dirty()),
         sequence_indices=tuple(r.sequence_index for r, _, _, _ in entries),
-        output_lengths=tuple(len(r.output) for r, _, _, _ in entries),
+        output_lengths=tuple(len(r.output) + r.inflight_rows for r, _, _, _ in entries),
         state_slots=state_slots,
         state_restore_digests=restore_digests,
         state_checkpoint_targets=ckpt_targets,
@@ -142,10 +155,12 @@ def build_step_input(
         image_spans=tuple(r.image_spans for r, _, _, _ in entries) if has_vision else (),
         prompt_lengths=tuple(r.prompt_length for r, _, _, _ in entries) if has_vision else (),
         prompt_targets=targets,
+        prefill_count=resolved_prefill,
+        prev_token_sources=prev_token_sources,
     )
 
 
-def _prompt_targets(request: Request, rows: int) -> tuple[TokenId, ...]:
+def prompt_targets(request: Request, rows: int) -> tuple[TokenId, ...]:
     """The prompt tokens that follow the rows of a prefill chunk, for ``prompt_logprobs``.
 
     Row ``j`` of the chunk sits at position ``computed + j`` and predicts the token after it; only
@@ -190,19 +205,26 @@ def grant_chunk(
     return 0
 
 
-def grant_rows(kv: KVCacheManager, request: Request, drafts: int, left: int) -> int:
+def grant_rows(
+    kv: KVCacheManager,
+    request: Request,
+    drafts: int,
+    left: int,
+    *,
+    inflight_rows: int = 0,
+) -> int:
     """Rows to reserve for a decode step: ``1 + k`` if they fit, else 1, else 0.
 
-    Args:
-        kv: The cache manager.
-        request: A request that finished its prefill.
-        drafts: The look-ahead ``k`` the runner asked for.
-        left: Tokens the request may still emit; ``k`` is capped so no row is wasted.
+    When ``inflight_rows > 0`` (overlap scheduling), allocates room for ``inflight_rows + 1``
+    tokens beyond ``kv.num_committed`` and caps to 1 decode row (no speculative draft rows).
     """
     k = require_int(drafts, "lookahead", minimum=0)
-    room = kv.max_tokens_per_request - request.computed
+    effective_pos = request.computed + inflight_rows
+    room = kv.max_tokens_per_request - effective_pos
     if room < 1:
         return 0
+    if inflight_rows > 0:
+        return 1 if kv.allocate(request.request_id, inflight_rows + 1) else 0
     k = min(k, room - 1, left - 1)
     if kv.allocate(request.request_id, 1 + k):
         return 1 + k

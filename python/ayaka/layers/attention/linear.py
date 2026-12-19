@@ -12,6 +12,8 @@ from ayaka.core.errors import EngineError
 from ayaka.layers.linear import Linear
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from ayaka.layers.context import ForwardContext, StateCheckpointCapture
     from ayaka.layers.quantization.method import QuantMethod
     from ayaka.ops.backend import OpsBackend
@@ -54,6 +56,7 @@ class _BaseDeltaAttention(nn.Module):
         dtype: torch.dtype,
         device: torch.device | str | None = None,
         quant: QuantMethod | None = None,
+        quant_map: Mapping[str, QuantMethod | None] | None = None,
     ) -> None:
         super().__init__()
         if num_k_heads <= 0 or num_v_heads % num_k_heads:
@@ -75,8 +78,19 @@ class _BaseDeltaAttention(nn.Module):
         self.norm_eps = norm_eps
         self.scale = key_head_dim**-0.5
 
+        def _q(proj: str) -> QuantMethod | None:
+            if quant_map is not None and proj in quant_map:
+                return quant_map[proj]
+            return quant
+
         self.in_proj_qkv = Linear(
-            hidden_size, self.conv_dim, bias=False, ops=ops, dtype=dtype, device=device, quant=quant
+            hidden_size,
+            self.conv_dim,
+            bias=False,
+            ops=ops,
+            dtype=dtype,
+            device=device,
+            quant=_q("in_proj_qkv"),
         )
         self.in_proj_z = Linear(
             hidden_size,
@@ -85,14 +99,26 @@ class _BaseDeltaAttention(nn.Module):
             ops=ops,
             dtype=dtype,
             device=device,
-            quant=quant,
+            quant=_q("in_proj_z"),
         )
         a_width = num_v_heads * key_head_dim if per_channel_decay else num_v_heads
         self.in_proj_a = Linear(
-            hidden_size, a_width, bias=False, ops=ops, dtype=dtype, device=device, quant=quant
+            hidden_size,
+            a_width,
+            bias=False,
+            ops=ops,
+            dtype=dtype,
+            device=device,
+            quant=_q("in_proj_a"),
         )
         self.in_proj_b = Linear(
-            hidden_size, num_v_heads, bias=False, ops=ops, dtype=dtype, device=device, quant=quant
+            hidden_size,
+            num_v_heads,
+            bias=False,
+            ops=ops,
+            dtype=dtype,
+            device=device,
+            quant=_q("in_proj_b"),
         )
         self.conv1d_weight = nn.Parameter(
             torch.empty((self.conv_dim, 1, conv_kernel_size), dtype=dtype, device=device),
@@ -124,7 +150,7 @@ class _BaseDeltaAttention(nn.Module):
             ops=ops,
             dtype=dtype,
             device=device,
-            quant=quant,
+            quant=_q("out_proj"),
         )
         self._linear_attn = ops.linear_attention
 
@@ -140,6 +166,14 @@ class _BaseDeltaAttention(nn.Module):
         rows = hidden.shape[0]
         if rows == 0:
             return hidden
+
+        # Prologue delayed commit: apply any accepted verify factors from the previous step
+        # into live SSM + conv state before running prefill, decode, or a fresh verify pass.
+        linear_verify = context.linear_verify
+        if linear_verify is not None:
+            linear_verify.flush_layer_commits(
+                self.layer_id, self._linear_attn, state, lin_meta.state_slots
+            )
 
         mixed_raw = self.in_proj_qkv(hidden)
         z = self.in_proj_z(hidden).reshape(rows, self.num_v_heads, self.value_head_dim)
@@ -163,6 +197,44 @@ class _BaseDeltaAttention(nn.Module):
         if has_ckpts and capture is not None:
             self._run_prefill_with_checkpoints(
                 mixed_raw, g, beta, conv_out, core_out, state, lin_meta, capture
+            )
+        elif lin_meta.is_verify and not self.per_channel_decay and linear_verify is not None:
+            # Zero-mutation speculative verify: preserve live conv_state and ssm_state,
+            # stashing only compact fp32 (u, k, G_cum, g) factors for delayed commit.
+            slot_idx = lin_meta.state_slots.long()
+            prev_conv = state.conv_state[slot_idx].clone()
+            self._linear_attn.causal_conv1d(
+                mixed_raw,
+                self.conv1d_weight,
+                state.conv_state,
+                lin_meta.state_slots,
+                lin_meta.cu_seqlens,
+                is_prefill=True,
+                out=conv_out,
+            )
+            state.conv_state[slot_idx] = prev_conv
+            linear_verify.record_conv_inputs(
+                self.layer_id, prev_conv, mixed_raw, lin_meta.cu_seqlens, lin_meta.state_slots
+            )
+            q, k, v = self._split_qkv(conv_out, rows)
+            stash_u, stash_k, stash_g_cum, stash_g = linear_verify.factor_buffers(self.layer_id)
+            self._linear_attn.gated_delta_verify_factor(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                state.ssm_state,
+                lin_meta.state_slots,
+                lin_meta.cu_seqlens,
+                lin_meta.parent_idx,
+                stash_u,
+                stash_k,
+                stash_g_cum,
+                stash_g,
+                scale=self.scale,
+                use_qk_l2norm=self.use_qk_l2norm,
+                out=core_out,
             )
         else:
             self._linear_attn.causal_conv1d(
@@ -319,6 +391,7 @@ class GatedDeltaNetAttention(_BaseDeltaAttention):
         dtype: torch.dtype,
         device: torch.device | str | None = None,
         quant: QuantMethod | None = None,
+        quant_map: Mapping[str, QuantMethod | None] | None = None,
     ) -> None:
         super().__init__(
             hidden_size,
@@ -335,6 +408,7 @@ class GatedDeltaNetAttention(_BaseDeltaAttention):
             dtype=dtype,
             device=device,
             quant=quant,
+            quant_map=quant_map,
         )
 
 

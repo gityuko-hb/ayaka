@@ -3,8 +3,14 @@ __pycache__/
 *.py[codz]
 *$py.class
 
-# C extensions
+# C / CUDA extensions
 *.so
+*.dll
+*.pyd
+*.exp
+csrc/build/
+!rust/crates/*/src/build/
+python/ayaka/ops/backends/cuda/_lib/
 
 # Distribution / packaging
 .Python
@@ -152,6 +158,7 @@ activemq-data/
 .env
 .envrc
 .venv
+.venv-*/
 env/
 venv/
 ENV/
@@ -222,6 +229,7 @@ third_party/
 research_notes/
 reports/
 src/
+!rust/crates/*/src/
 
 # Benchmark output stays on the machine that ran it: the numbers that matter go into the pull
 # request or issue, with the environment, the spread and the command (AGENTS.md, CONTRIBUTING.md).

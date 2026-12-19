@@ -220,8 +220,10 @@ def test_qwen3_5_mrope_positions_and_delta_match_hf_rules() -> None:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("release", [False, True])
 def test_qwen3_5_lazy_load_text_stays_unloaded_then_image_runs_and_caches(
     tmp_path: Path,
+    release: bool,
 ) -> None:
     raw_cfg = _tiny_qwen3_5_vision_cfg()
     _export_qwen3_5_checkpoint(tmp_path, raw_cfg)
@@ -265,6 +267,7 @@ def test_qwen3_5_lazy_load_text_stays_unloaded_then_image_runs_and_caches(
         lazy_model,
         [pool],
         kv_mgr.table,
+        release_vision_after_prefill=release,
         max_rows=128,
         device="cpu",
         state_pool=state_pool,

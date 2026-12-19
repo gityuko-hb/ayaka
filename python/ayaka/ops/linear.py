@@ -27,9 +27,11 @@ __all__ = [
     "W4A16_MIN_SM",
     "Fp8KernelRoute",
     "LinearOps",
+    "Lut3KernelRoute",
     "W4A16KernelRoute",
     "W4Packing",
     "select_fp8_route",
+    "select_lut3_route",
     "select_w4a16_route",
 ]
 
@@ -46,6 +48,9 @@ type Fp8KernelRoute = Literal["scaled_mm", "triton_block_fp8", "triton_w8a16", "
 
 type W4A16KernelRoute = Literal["triton_w4a16", "torch_dequant"]
 """Selected kernel path for a 4-bit weight / 16-bit activation linear op."""
+
+type Lut3KernelRoute = Literal["cuda_lut3", "torch_dequant"]
+"""Selected kernel path for a 3-bit LUT-3 weight / 16-bit activation linear op."""
 
 _HALF_DTYPES: Final = frozenset({DType.FP16, DType.BF16})
 
@@ -103,6 +108,25 @@ def select_w4a16_route(
         and has_triton
     ):
         return "triton_w4a16"
+    return "torch_dequant"
+
+
+def select_lut3_route(
+    compute_capability: tuple[int, int] | None,
+    *,
+    device: str,
+    dtype: DType,
+    has_cuda_kernels: bool = False,
+) -> Lut3KernelRoute:
+    """Choose the 3-bit LUT-3 linear kernel route without importing torch or CUDA."""
+    if (
+        device == "cuda"
+        and dtype in _HALF_DTYPES
+        and compute_capability is not None
+        and compute_capability >= W4A16_MIN_SM
+        and has_cuda_kernels
+    ):
+        return "cuda_lut3"
     return "torch_dequant"
 
 
@@ -177,5 +201,24 @@ class LinearOps(Protocol):
           ``[out_features, (in_features // group_size) // 8]`` or ``None``;
         * ``"marlin"``: repacked ``[in_features // 8, out_features]`` contiguous-along-N
           int32 layout with pre-unpacked or packed zero points for fast GPU decode.
+        """
+        ...
+
+    def lut3_linear(
+        self,
+        x: Tensor,
+        qweight: Tensor,
+        scales: Tensor,
+        lut: Tensor,
+        bias: Tensor | None,
+        out: Tensor,
+        *,
+        group_size: int = 128,
+    ) -> None:
+        """Write ``x @ dequant_lut3(qweight, scales, lut).T + bias`` into ``out``.
+
+        ``qweight`` is ``[out_features, (in_features // 32) * 3]`` int32 packing 32
+        3-bit indices per 3 uint32 words; ``scales`` is ``[out_features, K // group_size]``
+        in the compute dtype; ``lut`` is an 8-element float32 codebook.
         """
         ...

@@ -1,21 +1,35 @@
-"""Reference packing and group quantization for three-bit lookup-table weights."""
+"""3-bit LUT-3 (W3A16) group-quantized weight-only linear method.
+
+Packs 32 consecutive 3-bit unsigned codebook indices ``q[0..31] in [0..7]`` into
+3 ``int32`` words (96 bits = exact 3.00 bits/weight), paired with per-group scales
+and an 8-entry float32 codebook (defaulting to Gaussian-optimal Lloyd-Max 3-bit
+centroids). Works on both CPU (pure PyTorch reference) and CUDA (fused warp-tiled
+``ayaka_lut3_linear`` kernel in ``csrc/gemm/lut3_gemm.cu``).
+"""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final
 
 import torch
+from torch import nn
 
+from ayaka.core.errors import ModelLoadError
+from ayaka.utils.dtypes import DType
 from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
+
+    from ayaka.ops.linear import LinearOps, W4Packing
+    from ayaka.weights.quant import QuantFormat
 
 __all__ = [
     "LLOYD_MAX_3BIT_LUT",
     "LUT3_BLOCK_ELEMS",
     "LUT3_WORDS_PER_BLOCK",
     "UNIFORM_SYM_3BIT_LUT",
+    "Lut3Method",
     "dequantize_lut3_weights",
     "pack_lut3_weights",
     "quantize_lut3_weights",
@@ -195,3 +209,122 @@ def dequantize_lut3_weights(
     if not torch.isfinite(dense).all().item():
         raise ValueError("dequantized weights exceed the output dtype")
     return dense
+
+
+class Lut3Method:
+    """3-bit LUT-3 group-quantized linear weights (3.0 bpw payload + per-group scales)."""
+
+    def __init__(self, recipe: QuantFormat) -> None:
+        if recipe.weight_dtype is not DType.INT3 or recipe.group_size is None:
+            raise ValueError(f"Lut3Method requires an int3 group recipe, got {recipe.name}")
+        if recipe.group_size % LUT3_BLOCK_ELEMS != 0:
+            raise ValueError(
+                f"Lut3Method group_size must be a multiple of {LUT3_BLOCK_ELEMS}, "
+                f"got {recipe.group_size}"
+            )
+        self._format = recipe
+        self.group_size: int = recipe.group_size
+
+    @property
+    def format(self) -> QuantFormat:
+        """The LUT-3 checkpoint recipe."""
+        return self._format
+
+    def create(
+        self,
+        in_features: int,
+        out_features: int,
+        *,
+        dtype: torch.dtype,
+        device: torch.device | str | None,
+    ) -> tuple[nn.Parameter, nn.Parameter]:
+        if in_features % self.group_size != 0:
+            raise ModelLoadError(
+                f"lut3 linear in_features ({in_features}) is not divisible by "
+                f"group_size ({self.group_size})"
+            )
+        words_per_row = (in_features // LUT3_BLOCK_ELEMS) * LUT3_WORDS_PER_BLOCK
+        num_groups = in_features // self.group_size
+        qweight = nn.Parameter(
+            torch.empty((out_features, words_per_row), dtype=torch.int32, device=device),
+            requires_grad=False,
+        )
+        scales = nn.Parameter(
+            torch.empty((out_features, num_groups), dtype=dtype, device=device),
+            requires_grad=False,
+        )
+        return qweight, scales
+
+    def create_extra(
+        self,
+        in_features: int,
+        out_features: int,
+        *,
+        dtype: torch.dtype,
+        device: torch.device | str | None,
+    ) -> Mapping[str, nn.Parameter]:
+        del in_features, out_features, dtype
+        # Store the 8-entry float32 codebook in weight_zero_point (no extra Linear attrs).
+        lut = nn.Parameter(
+            torch.tensor(LLOYD_MAX_3BIT_LUT, dtype=torch.float32, device=device),
+            requires_grad=False,
+        )
+        return {"weight_zero_point": lut}
+
+    def stored_shape(self, parameter: str, rows: int, in_features: int) -> tuple[int, ...]:
+        if parameter == "weight":
+            return (rows, (in_features // LUT3_BLOCK_ELEMS) * LUT3_WORDS_PER_BLOCK)
+        if parameter == "weight_scale":
+            return (rows, in_features // self.group_size)
+        if parameter == "weight_zero_point":
+            return (8,)
+        return (rows,)
+
+    def part_dim(self, parameter: str) -> int:
+        del parameter
+        return 0
+
+    def part_rows(self, parameter: str, rows: Sequence[int]) -> tuple[int, ...]:
+        if parameter == "weight_zero_point":
+            raise ModelLoadError("lut3 codebook is shared across fused parts, not row-sliced")
+        return tuple(rows)
+
+    def stored_dtype(self, parameter: str, compute: DType) -> DType:
+        if parameter == "weight":
+            return DType.INT32
+        if parameter == "weight_zero_point":
+            return DType.FP32
+        return compute
+
+    def fill(self, parameter: str, target: torch.Tensor, tensor: torch.Tensor) -> None:
+        del parameter
+        target.copy_(tensor.to(dtype=target.dtype))
+
+    def apply(
+        self,
+        ops: LinearOps,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        scale: torch.Tensor | None,
+        bias: torch.Tensor | None,
+        out: torch.Tensor,
+        *,
+        zero_point: torch.Tensor | None = None,
+        input_scale: torch.Tensor | None = None,
+        packing: W4Packing | None = None,
+    ) -> None:
+        del input_scale, packing
+        if scale is None:
+            raise ModelLoadError("lut3 linear layer is missing weight_scale")
+        lut = zero_point
+        if lut is None:
+            lut = torch.tensor(LLOYD_MAX_3BIT_LUT, dtype=torch.float32, device=x.device)
+        ops.lut3_linear(
+            x,
+            weight,
+            scale,
+            lut,
+            bias,
+            out,
+            group_size=self.group_size,
+        )
