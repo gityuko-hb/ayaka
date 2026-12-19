@@ -2,10 +2,9 @@
 
 - **Goal:** Speed up memory-bandwidth-bound low-batch coding-agent decoding (copying, editing,
   structured generation) without changing a single output token.
-- **Status:** Merged (#131, #132, #133, #135) and measured on L4. Open: the PR deciding whether lookup is on by default,
-  start-up on an RTX 3050, guided speculation (exit condition 6) to verify, issues #127–#129. The step statuses below are the original plan; current ones are in [EXECUTION_GRAPH.md](EXECUTION_GRAPH.md).
+- **Status:** In progress (PRs #131, #132, #133 and #135 open; issues #127–#129)
 - **Order:** Fourth milestone. It starts after the fast quantized kernels exit audit (fast quantized kernels step 5). The open PRs keep their current code; their L4 numbers are measured again after that audit.
-- **Hardware this round:** NVIDIA A100-SXM4-80GB (sm_80) is the development GPU. Gates written for the NVIDIA L4 stay unverified until they run on an NVIDIA L4; the L4 results since then are in `docs/EXPERIMENTS.md`.
+- **Hardware this round:** NVIDIA A100-SXM4-80GB (sm_80) is the development GPU. Gates written for the NVIDIA L4 stay unverified until they run on an NVIDIA L4; no L4 result is claimed in this file.
 - **Reference models this round:** `Qwen/Qwen3-8B` (bf16), with `Qwen/Qwen3-8B-FP8` and `Qwen/Qwen3-8B-AWQ` for quantized kernels and `z-lab/Qwen3-8B-DFlash-b16` for speculative decoding; `Qwen/Qwen3-0.6B` for fast tests.
 - **Tracking:** [#127](https://github.com/gityuko-hb/ayaka/issues/127),
   [#128](https://github.com/gityuko-hb/ayaka/issues/128),

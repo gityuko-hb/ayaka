@@ -122,16 +122,13 @@ does not export it.
   were committed before stay readable through permalinks to the commit that held them (for example
   `https://github.com/gityuko-hb/ayaka/tree/2a0470dfb668802b9f965520a541ff14eb46dde9/benchmarks/results`).
 
-## Native code (in a separate project)
+## Native code (planned, not started)
 
-CUDA kernels are written in a separate project, [kernel-ops](https://github.com/Yumeio/kernel-ops), and replace the
-current ones gradually. Ayaka uses none of them yet.
+There is no C++ or CUDA code yet, so the build backend is hatchling. When the first extension lands:
 
-1. Add no C++/CUDA sources, `CMakeLists.txt` or compiled build backend here: the build backend stays hatchling.
-2. Agree in an issue how Ayaka loads the kernels (binding, CUDA architectures, minimum CUDA version) before the first
-   one lands. They are an optional extra with an exact version, like `flashinfer`, never a runtime dependency.
-3. A kernel enters through a backend in `python/ayaka/ops/backends/`, one at a time. Keep the backend it replaces as
-   the fallback, so `import ayaka` and every other install work without CUDA or the kernel library.
-4. Make a kernel the default only after it matches the `torch` backend, eagerly and inside a captured CUDA graph, and
-   a before/after measurement on the same GPU shows it is faster.
-5. Report GPU runs separately from compilation: hosted CI cannot run CUDA code.
+1. Agree the approach in an issue (bindings library, CUDA architectures, minimum CUDA version).
+2. Switch `[build-system]` to `scikit-build-core`, add a root `CMakeLists.txt` and keep C++/CUDA sources outside
+   `python/` (for example `csrc/`). The Python package layout does not change.
+3. Keep a CPU fallback or a clear import-time error, so `import ayaka` works on machines without CUDA.
+4. Build every backend a change touches before review, and report GPU runs separately from compilation.
+5. Build release wheels with cibuildwheel; hosted CI can compile CUDA code but cannot run it.

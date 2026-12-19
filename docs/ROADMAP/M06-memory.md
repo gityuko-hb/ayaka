@@ -2,7 +2,7 @@
 
 - **Goal:** Running out of VRAM never stops or corrupts the server, and evicted conversations are
   preserved in host RAM instead of lost.
-- **Status:** Merged (#141, #142, #163) and measured on A100. Open: the host KV tier on L4 and WSL2 (#140). The step statuses below are the original plan; current ones are in [EXECUTION_GRAPH.md](EXECUTION_GRAPH.md).
+- **Status:** Planned (not filed yet). It starts after the Serving Core v2 exit audit (Serving Core v2 step 12).
 - **Target Checkpoint:** `v0.2.0-a2` (internal tag on the road to `0.2.0` GA)
 - **Hardware this round:** NVIDIA A100-SXM4-80GB (sm_80) is the development GPU. Gates written for the NVIDIA L4 stay unverified until they run on an NVIDIA L4; no L4 result is claimed in this file.
 - **Structure:** Two waves — Wave 1 makes the server unkillable under OOM/pressure; Wave 2 adds

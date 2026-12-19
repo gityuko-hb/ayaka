@@ -3,7 +3,7 @@
 - **Goal:** Support hybrid linear-attention / recurrent-state architectures (GDN/KDA), Multi-Head
   Latent Attention (MLA), multimodal image inputs, and an opt-in quality-gated FP8 KV cache on
   4–24 GB GPUs.
-- **Status:** Done on A100 (#148–#150). Open: L4 runs and the full DeepSeek checkpoint. The step statuses below are the original plan; current ones are in [EXECUTION_GRAPH.md](EXECUTION_GRAPH.md).
+- **Status:** Planned (not filed yet)
 - **Target Checkpoint:** `v0.2.0-a5`
 - **Representative Architecture Targets** *(exact Hugging Face checkpoints pinned when M8 opens)*:
   - Hybrid linear-attention + dense: `Qwen3.5-9B`, `Qwen3.8-27B` class (GDN/state layers).
