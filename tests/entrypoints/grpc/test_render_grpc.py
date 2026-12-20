@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import subprocess
 import sys
@@ -33,12 +32,14 @@ from ayaka.tokenizers.service import TokenizerService
 from tokenizer_fakes import BOS, ToolTokenizer, loaded_for
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Coroutine, Mapping, Sequence
+
+    type GrpcRun = Callable[[Coroutine[Any, Any, Any]], Any]
 
 pytestmark = pytest.mark.unit
 
 
-def test_render_server_parity_fingerprint_and_parse_output() -> None:
+def test_render_server_parity_fingerprint_and_parse_output(grpc_run: GrpcRun) -> None:
     pytest.importorskip("grpc")
     pytest.importorskip("google.protobuf")
 
@@ -141,10 +142,10 @@ def test_render_server_parity_fingerprint_and_parse_output() -> None:
             await server.shutdown()
             service.close()
 
-    asyncio.run(main())
+    grpc_run(main())
 
 
-def test_render_server_multimodal_images_and_tool_choice_none() -> None:
+def test_render_server_multimodal_images_and_tool_choice_none(grpc_run: GrpcRun) -> None:
     pytest.importorskip("grpc")
     pytest.importorskip("google.protobuf")
 
@@ -303,7 +304,7 @@ def test_render_server_multimodal_images_and_tool_choice_none() -> None:
             await vision_srv.shutdown()
             service.close()
 
-    asyncio.run(main())
+    grpc_run(main())
 
 
 def test_render_server_imports_zero_torch() -> None:

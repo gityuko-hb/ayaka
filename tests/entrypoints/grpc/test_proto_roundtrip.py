@@ -164,6 +164,39 @@ def test_protobuf_roundtrip_for_requests_outputs_and_all_seven_constraints() -> 
     out_dec = decode_request_output(deserialize_proto(serialize_proto(encode_request_output(out))))
     assert out_dec == out
 
+    # Step 1 codec contract: omitting prompt_token_ids keeps wire frame constant-sized while
+    # restoring the cached reference on decode.
+    prompt_short = tuple(range(16))
+    prompt_long = tuple(range(4096))
+    out_short = RequestOutput(
+        request_id=RequestId("req-short"),
+        prompt_token_ids=prompt_short,
+        outputs=(CompletionOutput(index=0, text="x", token_ids=(99,)),),
+        finished=False,
+        usage=Usage(prompt_tokens=len(prompt_short), completion_tokens=1),
+    )
+    out_long = RequestOutput(
+        request_id=RequestId("req-short"),
+        prompt_token_ids=prompt_long,
+        outputs=(CompletionOutput(index=0, text="x", token_ids=(99,)),),
+        finished=False,
+        usage=Usage(prompt_tokens=len(prompt_short), completion_tokens=1),
+    )
+    wire_full = serialize_proto(encode_request_output(out_long, include_prompt_token_ids=True))
+    wire_short_omitted = serialize_proto(
+        encode_request_output(out_short, include_prompt_token_ids=False)
+    )
+    wire_long_omitted = serialize_proto(
+        encode_request_output(out_long, include_prompt_token_ids=False)
+    )
+    assert len(wire_long_omitted) == len(wire_short_omitted)
+    assert len(wire_long_omitted) < len(wire_full) // 20
+    restored = decode_request_output(
+        deserialize_proto(wire_long_omitted), default_prompt_token_ids=prompt_long
+    )
+    assert restored.prompt_token_ids is prompt_long
+    assert restored == out_long
+
     health = EngineHealth(state=EngineState.RUNNING, progress_at=12.5, busy=True)
     assert (
         decode_engine_health(deserialize_proto(serialize_proto(encode_engine_health(health))))

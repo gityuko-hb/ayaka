@@ -359,6 +359,14 @@ async def pump(
                 await asyncio.sleep(coalesce)
             output = stream.drain_nowait()
             if output is None:
+                if stream.closed:
+                    failure = ErrorEvent(
+                        "engine_error", "the engine stream closed before finishing"
+                    )
+                    if observe is not None:
+                        observe((failure,))
+                    await _write(watch, writer, encoder.encode(failure) + encoder.end())
+                    return failure
                 if watch.take_keepalive():
                     await _write(watch, writer, encoder.keepalive())
                 continue
@@ -394,7 +402,11 @@ async def collect_events(
             observe(batch)
         events += batch
         if _terminal(batch) is not None:
-            break
+            return events
+    failure = ErrorEvent("engine_error", "the engine stream closed before finishing")
+    if observe is not None:
+        observe((failure,))
+    events.append(failure)
     return events
 
 

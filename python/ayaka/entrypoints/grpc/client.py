@@ -4,11 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import time
 from typing import TYPE_CHECKING, Any, cast
 
-from ayaka.core.errors import CapabilityError, EngineDeadError, EngineError, UnsupportedFeatureError
-from ayaka.engine.async_llm import RequestStream
+from ayaka.core.errors import (
+    CapabilityError,
+    EngineDeadError,
+    EngineError,
+    ErrorInfo,
+    UnsupportedFeatureError,
+)
+from ayaka.core.outputs import CompletionOutput, RequestOutput
+from ayaka.core.types import FinishReason
+from ayaka.engine.async_llm import DEFAULT_MAX_PENDING, RequestStream
 from ayaka.engine.seam import EngineHealth, EngineInfo, EngineState
 from ayaka.entrypoints.grpc.errors import error_from_rpc
 from ayaka.entrypoints.grpc.inference import INFERENCE_SERVICE_NAME
@@ -29,6 +38,25 @@ if TYPE_CHECKING:
     from ayaka.core.types import RequestId
 
 __all__ = ["GrpcEngineClient"]
+
+_LOG = logging.getLogger("ayaka.grpc.client")
+
+
+def _terminal_error_output(request_id: RequestId, error: ErrorInfo) -> RequestOutput:
+    return RequestOutput(
+        request_id=request_id,
+        outputs=(CompletionOutput(index=0, finish_reason=FinishReason.ERROR),),
+        finished=True,
+        error=error,
+    )
+
+
+def _cancelled_output(request_id: RequestId) -> RequestOutput:
+    return RequestOutput(
+        request_id=request_id,
+        outputs=(CompletionOutput(index=0, finish_reason=FinishReason.CANCELLED),),
+        finished=True,
+    )
 
 
 def _grpc() -> Any:
@@ -54,10 +82,12 @@ class GrpcEngineClient:
         *,
         max_message_bytes: int = MAX_GRPC_MESSAGE_BYTES,
         watch_interval_seconds: float = 0.2,
+        max_pending: int = DEFAULT_MAX_PENDING,
     ) -> None:
         self._target = target
         self._max_bytes = max_message_bytes
         self._watch_interval = watch_interval_seconds
+        self._max_pending = max_pending
         self._channel: Any = None
         self._generate_rpc: Any = None
         self._abort_rpc: Any = None
@@ -156,8 +186,9 @@ class GrpcEngineClient:
             call.cancel()
             raise error_from_rpc(exc) from None
 
-        stream = RequestStream(request.request_id)
-        task = asyncio.create_task(self._pump(request.request_id, stream, call))
+        stream = RequestStream(request.request_id, max_pending=self._max_pending)
+        known_prompt = request.prompt if isinstance(request.prompt, tuple) else None
+        task = asyncio.create_task(self._pump(request.request_id, stream, call, known_prompt))
         self._streams[request.request_id] = (stream, task, call)
         return stream
 
@@ -193,22 +224,35 @@ class GrpcEngineClient:
         """Close active client streams, stop watching health, and close the channel."""
         self._closed = True
         if grace > 0 and self._streams:
-            self.abort_all()
             pending = [task for _, task, _ in self._streams.values()]
             if pending:
                 await asyncio.wait(pending, timeout=grace)
+        tasks_to_wait: list[asyncio.Task[None]] = []
         for request_id in list(self._streams):
             stream, task, call = self._streams.pop(request_id)
-            stream.close()
+            if not stream.finished and not stream.closed:
+                stream.put(_cancelled_output(request_id))
             call.cancel()
             task.cancel()
+            tasks_to_wait.append(task)
+        if tasks_to_wait:
+            await asyncio.gather(*tasks_to_wait, return_exceptions=True)
         if self._watch_task is not None:
             self._watch_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._watch_task
             self._watch_task = None
-        for bg in list(self._bg_tasks):
+        bg_tasks = list(self._bg_tasks)
+        for bg in bg_tasks:
             bg.cancel()
+        if bg_tasks:
+            await asyncio.gather(*bg_tasks, return_exceptions=True)
+        self._generate_rpc = None
+        self._abort_rpc = None
+        self._abort_all_rpc = None
+        self._health_rpc = None
+        self._info_rpc = None
+        self._watch_rpc = None
         if self._channel is not None:
             await self._channel.close()
             self._channel = None
@@ -216,22 +260,51 @@ class GrpcEngineClient:
             state=EngineState.STOPPED, progress_at=time.monotonic(), busy=False
         )
 
-    async def _pump(self, request_id: RequestId, stream: RequestStream, call: Any) -> None:
+    async def _pump(
+        self,
+        request_id: RequestId,
+        stream: RequestStream,
+        call: Any,
+        known_prompt: tuple[int, ...] | None = None,
+    ) -> None:
         grpc = _grpc()
+        pending_prompt = known_prompt
         try:
             async for payload in call:
-                stream.put(decode_request_output(payload))
+                output = decode_request_output(payload, default_prompt_token_ids=pending_prompt)
+                pending_prompt = None
+                stream.put(output)
         except grpc.aio.AioRpcError as exc:
-            if not stream.finished:
-                mapped = error_from_rpc(exc)
-                if isinstance(mapped, EngineDeadError):
-                    self._health = EngineHealth(
-                        state=EngineState.DEAD, progress_at=time.monotonic(), busy=False
-                    )
-                stream.close()
+            mapped = error_from_rpc(exc)
+            if isinstance(mapped, EngineDeadError):
+                self._health = EngineHealth(
+                    state=EngineState.DEAD, progress_at=time.monotonic(), busy=False
+                )
+            if not stream.finished and not stream.closed:
+                stream.put(_terminal_error_output(request_id, mapped.to_info()))
         except asyncio.CancelledError:
-            stream.close()
+            if not stream.finished and not stream.closed:
+                stream.close()
             raise
+        except Exception as exc:
+            _LOG.warning("failed to decode remote engine output for %s: %s", request_id, exc)
+            with contextlib.suppress(Exception):
+                call.cancel()
+            if not stream.finished and not stream.closed:
+                stream.put(
+                    _terminal_error_output(
+                        request_id,
+                        ErrorInfo("engine_error", f"failed to decode remote engine output: {exc}"),
+                    )
+                )
+        else:
+            if not stream.finished and not stream.closed:
+                stream.put(
+                    _terminal_error_output(
+                        request_id,
+                        ErrorInfo("engine_error", "remote engine stream ended before final output"),
+                    )
+                )
         finally:
             self._streams.pop(request_id, None)
 
@@ -246,8 +319,9 @@ class GrpcEngineClient:
     async def _watch_loop(self) -> None:
         if self._watch_rpc is None:
             return
+        call = self._watch_rpc({"poll_interval_seconds": self._watch_interval})
         try:
-            async for snap in self._watch_rpc({"poll_interval_seconds": self._watch_interval}):
+            async for snap in call:
                 h_raw = snap.get("health")
                 if isinstance(h_raw, dict):
                     self._health = decode_engine_health(cast("dict[str, object]", h_raw))
@@ -261,3 +335,6 @@ class GrpcEngineClient:
                 self._health = EngineHealth(
                     state=EngineState.DEAD, progress_at=time.monotonic(), busy=False
                 )
+        finally:
+            with contextlib.suppress(Exception):
+                call.cancel()

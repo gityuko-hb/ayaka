@@ -12,7 +12,12 @@ from ayaka.core.types import FinishReason, RequestId
 from ayaka.engine.async_llm import RequestStream
 from ayaka.entrypoints.conversation import ErrorEvent, FinishEvent
 from ayaka.entrypoints.parsers.output import OutputFormat
-from ayaka.entrypoints.server.stream import SlowClientError, StreamWatchdog, pump
+from ayaka.entrypoints.server.stream import (
+    SlowClientError,
+    StreamWatchdog,
+    collect_events,
+    pump,
+)
 
 if TYPE_CHECKING:
     from ayaka.entrypoints.conversation import OutputEvent
@@ -202,3 +207,66 @@ def test_the_ticking_task_ends_with_the_last_watched_stream() -> None:
         assert len(watchdog) == 0
 
     asyncio.run(main())
+
+
+def test_pump_ends_with_error_when_stream_closes_before_final_output() -> None:
+    async def main() -> tuple[bytes, FinishEvent | ErrorEvent]:
+        stream = RequestStream(RequestId("r"))
+        watchdog = StreamWatchdog(tick=0.02)
+        sink = Sink()
+        watch = watchdog.watch(stream, keepalive=0.05, slow_after=5.0)
+        task = asyncio.create_task(
+            pump(
+                stream,
+                _parser(),  # type: ignore[arg-type]  # an OutputParser
+                Frames(),
+                sink,
+                watch=watch,
+            )
+        )
+        try:
+            stream.put(_output("part", finished=False))
+            await asyncio.sleep(0.03)
+            stream.close()
+            terminal = await asyncio.wait_for(task, 0.5)
+        finally:
+            watch.close()
+            if not task.done():
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        return sink.data, terminal
+
+    data, terminal = asyncio.run(main())
+
+    assert isinstance(terminal, ErrorEvent)
+    assert terminal.code == "engine_error"
+    assert b"ErrorEvent;" in data
+    assert data.endswith(b"end;")
+
+
+def test_collect_events_ends_with_error_when_stream_closes_before_final_output() -> None:
+    async def main() -> list[OutputEvent]:
+        stream = RequestStream(RequestId("r"))
+        task = asyncio.create_task(
+            collect_events(
+                stream,
+                _parser(),  # type: ignore[arg-type]  # an OutputParser
+            )
+        )
+        stream.put(_output("part", finished=False))
+        await asyncio.sleep(0.03)
+        stream.close()
+        try:
+            return await asyncio.wait_for(task, 0.5)
+        finally:
+            if not task.done():
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+    events = asyncio.run(main())
+
+    assert events
+    assert isinstance(events[-1], ErrorEvent)
+    assert events[-1].code == "engine_error"

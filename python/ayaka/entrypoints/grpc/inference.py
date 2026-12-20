@@ -8,7 +8,7 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any, Final
 
-from ayaka.core.errors import AyakaError, CapabilityError, UnsupportedFeatureError
+from ayaka.core.errors import AyakaError, CapabilityError, EngineError, UnsupportedFeatureError
 from ayaka.core.types import RequestId
 from ayaka.entrypoints.grpc.errors import abort_with_error
 from ayaka.entrypoints.grpc.messages import (
@@ -133,8 +133,9 @@ class InferenceGrpcServer:
     async def shutdown(self, grace: float = 0.0) -> None:
         """Stop accepting new RPCs and drain in-flight calls up to ``grace`` seconds."""
         if self._server is not None:
-            await self._server.stop(grace=grace)
+            server = self._server
             self._server = None
+            await server.stop(grace=grace if grace > 0 else None)
 
     async def _generate(
         self, payload: dict[str, object], context: Any
@@ -150,21 +151,57 @@ class InferenceGrpcServer:
 
         aborted_by_disconnect = False
 
-        def _on_done(_: Any) -> None:
+        def _on_done(ctx: Any) -> None:
             nonlocal aborted_by_disconnect
-            if not stream.finished and context.cancelled():
+            if not stream.finished and ctx.cancelled():
                 aborted_by_disconnect = True
                 self._engine.abort(request.request_id)
 
         context.add_done_callback(_on_done)
         await context.send_initial_metadata((("x-ayaka-admitted", "1"),))
+        known_prompt: tuple[int, ...] | None = (
+            request.prompt if isinstance(request.prompt, tuple) else None
+        )
+        sent_first = False
         try:
             async for output in stream:
-                yield encode_request_output(output)
+                prompt_ids = output.prompt_token_ids
+                if not sent_first:
+                    sent_first = True
+                    if prompt_ids is known_prompt:
+                        include_prompt = False
+                    elif prompt_ids == known_prompt:
+                        known_prompt = prompt_ids
+                        include_prompt = False
+                    else:
+                        known_prompt = prompt_ids
+                        include_prompt = True
+                elif prompt_ids is None or prompt_ids is known_prompt:
+                    include_prompt = False
+                elif prompt_ids == known_prompt:
+                    known_prompt = prompt_ids
+                    include_prompt = False
+                else:
+                    known_prompt = prompt_ids
+                    include_prompt = True
+                yield encode_request_output(output, include_prompt_token_ids=include_prompt)
         except asyncio.CancelledError:
             if not stream.finished and not aborted_by_disconnect:
+                aborted_by_disconnect = True
                 self._engine.abort(request.request_id)
             raise
+        except Exception as exc:
+            if not stream.finished and not aborted_by_disconnect:
+                aborted_by_disconnect = True
+                self._engine.abort(request.request_id)
+            if not context.cancelled():
+                _LOG.exception("error streaming gRPC response for %s", request.request_id)
+                await abort_with_error(context, exc)
+        else:
+            if not stream.finished and not context.cancelled():
+                await abort_with_error(
+                    context, EngineError("engine stream closed before final output")
+                )
         finally:
             if not stream.finished and context.cancelled() and not aborted_by_disconnect:
                 self._engine.abort(request.request_id)

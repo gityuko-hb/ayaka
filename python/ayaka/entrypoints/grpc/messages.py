@@ -278,13 +278,14 @@ def _decode_prediction(raw: object) -> str | tuple[int, ...] | None:
     return raw if isinstance(raw, str) and raw else None
 
 
-def encode_request_output(output: RequestOutput) -> dict[str, object]:
+def encode_request_output(
+    output: RequestOutput,
+    *,
+    include_prompt_token_ids: bool = True,
+) -> dict[str, object]:
     """Serialize :class:`~ayaka.core.outputs.RequestOutput`."""
-    return {
+    payload: dict[str, object] = {
         "request_id": str(output.request_id),
-        "prompt_token_ids": (
-            list(output.prompt_token_ids) if output.prompt_token_ids is not None else None
-        ),
         "outputs": [
             {
                 "index": c.index,
@@ -325,11 +326,28 @@ def encode_request_output(output: RequestOutput) -> dict[str, object]:
             else None
         ),
     }
+    if include_prompt_token_ids:
+        payload["prompt_token_ids"] = (
+            list(output.prompt_token_ids) if output.prompt_token_ids is not None else None
+        )
+    return payload
 
 
-def decode_request_output(data: dict[str, object]) -> RequestOutput:
+def decode_request_output(
+    data: dict[str, object],
+    *,
+    default_prompt_token_ids: tuple[int, ...] | None = None,
+) -> RequestOutput:
     """Deserialize :class:`~ayaka.core.outputs.RequestOutput`."""
-    prompt_raw = data.get("prompt_token_ids")
+    if "prompt_token_ids" in data:
+        prompt_raw = data["prompt_token_ids"]
+        prompt_token_ids: tuple[int, ...] | None = (
+            tuple(int(t) for t in cast("list[int]", prompt_raw))
+            if isinstance(prompt_raw, list)
+            else None
+        )
+    else:
+        prompt_token_ids = default_prompt_token_ids
     outputs = tuple(
         CompletionOutput(
             index=as_int(item["index"], 0),
@@ -400,11 +418,7 @@ def decode_request_output(data: dict[str, object]) -> RequestOutput:
     )
     return RequestOutput(
         request_id=RequestId(str(data["request_id"])),
-        prompt_token_ids=(
-            tuple(int(t) for t in cast("list[int]", prompt_raw))
-            if isinstance(prompt_raw, list)
-            else None
-        ),
+        prompt_token_ids=prompt_token_ids,
         outputs=outputs,
         finished=bool(data.get("finished", False)),
         usage=usage,
