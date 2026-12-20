@@ -19,6 +19,7 @@ from .params import SamplingParams
 
 if TYPE_CHECKING:
     from .constraints import StructuredParams
+    from .reasoning import ReasoningBudget
     from .types import RequestId, TokenId
 
 __all__ = ["MAX_CACHE_SALT_LEN", "GenerateRequest", "TokenizedRequest"]
@@ -74,6 +75,7 @@ class GenerateRequest:
     cache_salt: str | None = None
     prefix_cache: bool = True
     structured: StructuredParams | None = None
+    reasoning_budget: ReasoningBudget | None = None
     images: tuple[ImageInput, ...] = ()
     image_spans: tuple[ImageSpan, ...] = ()
     prediction: str | tuple[int, ...] | None = None
@@ -150,6 +152,7 @@ class TokenizedRequest:
     sequence_index: int = 0
     structured: StructuredParams | None = None
     constraint_id: str | None = None
+    reasoning_budget: ReasoningBudget | None = None
     images: tuple[ImageInput, ...] = ()
     image_spans: tuple[ImageSpan, ...] = ()
     prediction_token_ids: tuple[TokenId, ...] = ()

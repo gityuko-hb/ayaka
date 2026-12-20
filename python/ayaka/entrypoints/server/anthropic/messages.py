@@ -286,6 +286,7 @@ async def create_message(request: web.Request) -> web.StreamResponse:
             parallel_tool_calls=message.parallel_tool_calls,
             rendered=rendered,
         ),
+        reasoning_budget=serving.reasoning_budget(message.thinking, rendered=rendered),
         images=conversation.images,
         image_spans=rendered.image_spans,
         rendered=rendered,
