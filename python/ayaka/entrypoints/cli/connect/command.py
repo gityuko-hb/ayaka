@@ -98,6 +98,7 @@ def connect_command(args: argparse.Namespace) -> int:
     from ayaka.entrypoints.cli.connect.check import check_lines, run_check
     from ayaka.entrypoints.cli.connect.tools import (
         generic_setup,
+        known_tools,
         redact,
         render_config,
         tool_record,
@@ -109,7 +110,7 @@ def connect_command(args: argparse.Namespace) -> int:
     record = tool_record(args.tool) if args.tool else None
     if record is None:
         if args.tool:
-            say(f"no record for {args.tool!r}; known: claude-code, codex, opencode")
+            say(f"no record for {args.tool!r}; known: {', '.join(known_tools())}")
         for line in generic_setup(server):
             print(line)
         return EXIT_USAGE if (args.write or args.check or args.observe) else EXIT_OK

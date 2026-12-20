@@ -274,6 +274,77 @@ def _render_opencode_2(server: ServerInfo, current: str) -> str:
     return json.dumps(config, indent=2) + "\n"
 
 
+def _render_pi(server: ServerInfo, current: str, version: str | None) -> str:
+    """``~/.pi/agent/models.json``: merge an OpenAI-compatible ``ayaka`` provider."""
+    del version
+    config = _load_json(current)
+    providers = config.get("providers")
+    table: dict[str, object] = (
+        dict(cast("dict[str, object]", providers)) if isinstance(providers, dict) else {}
+    )
+    models: list[dict[str, object]] = []
+    seen: set[str] = set()
+    for name in (server.model, server.small_model):
+        if name and name not in seen:
+            seen.add(name)
+            entry: dict[str, object] = {"id": name, "name": name}
+            if server.context_tokens:
+                entry["contextWindow"] = server.context_tokens
+                entry["maxTokens"] = min(CONTEXT_MARGIN_TOKENS, server.context_tokens)
+            models.append(entry)
+    table["ayaka"] = {
+        "name": "Ayaka",
+        "baseUrl": server.openai_base,
+        "api": "openai-completions",
+        # Pi resolves $ENV_VAR references so the real key never lands in models.json.
+        "apiKey": "$AYAKA_API_KEY" if server.api_key else _KEY_PLACEHOLDER,
+        "compat": {"supportsReasoningEffort": True},
+        "models": models,
+    }
+    config["providers"] = table
+    return json.dumps(config, indent=2) + "\n"
+
+
+def _render_cline(server: ServerInfo, current: str, version: str | None) -> str:
+    """``~/.cline/data/settings/providers.json``: merge an OpenAI-compatible ``ayaka`` provider."""
+    del version
+    config = _load_json(current)
+    providers = config.get("providers")
+    table: dict[str, object] = (
+        dict(cast("dict[str, object]", providers)) if isinstance(providers, dict) else {}
+    )
+    provider: dict[str, object] = {
+        "type": "openai-compatible",
+        "baseUrl": server.openai_base,
+        "apiKey": "$AYAKA_API_KEY" if server.api_key else _KEY_PLACEHOLDER,
+        "modelId": server.model,
+    }
+    if server.context_tokens:
+        provider["contextWindow"] = server.context_tokens
+    table["ayaka"] = provider
+    config["providers"] = table
+    config["defaultProvider"] = "ayaka"
+    return json.dumps(config, indent=2) + "\n"
+
+
+def _render_agy(server: ServerInfo, current: str, version: str | None) -> str:
+    """``~/.gemini/config/mcp_config.json``: register Ayaka's local MCP endpoint."""
+    del version
+    config = _load_json(current)
+    servers = config.get("mcpServers")
+    table: dict[str, object] = (
+        dict(cast("dict[str, object]", servers)) if isinstance(servers, dict) else {}
+    )
+    entry: dict[str, object] = {
+        "serverUrl": server.base_url.rstrip("/") + "/mcp",
+    }
+    if server.api_key:
+        entry["headers"] = {"Authorization": "Bearer ${AYAKA_API_KEY}"}
+    table["ayaka"] = entry
+    config["mcpServers"] = table
+    return json.dumps(config, indent=2) + "\n"
+
+
 #: The tools ``ayaka connect`` knows. ``min_context_tokens`` comes from ``--observe`` on a real
 #: session of the named version and changes only through a reviewed data change: the tokens of
 #: the system text and the tool definitions as the request sends them, counted with one tokenizer
@@ -329,6 +400,54 @@ TOOLS: Final[Mapping[str, ToolRecord]] = {
         usage="AYAKA_API_KEY=<key> opencode   (or: opencode run --model ayaka/<model> 'prompt')",
         agent="opencode",
         alternates=("opencode.jsonc",),
+    ),
+    "pi": ToolRecord(
+        name="pi",
+        protocol="openai-chat",
+        binary="pi",
+        config_home="~/.pi/agent",
+        config_home_env="PI_CODING_AGENT_DIR",
+        config_name="models.json",
+        config_format="json",
+        render=_render_pi,
+        min_context_tokens=None,
+        measured=None,
+        verified="pi 1.5.2 (local installation checked); "
+        "pi-coding-agent docs (~/.pi/agent/models.json)",
+        usage="AYAKA_API_KEY=<key> pi --model ayaka/<model>   (or pick ayaka/<model> via /model)",
+        agent="pi",
+    ),
+    "cline": ToolRecord(
+        name="cline",
+        protocol="openai-chat",
+        binary="cline",
+        config_home="~/.cline",
+        config_home_env="CLINE_DIR",
+        config_name="data/settings/providers.json",
+        config_format="json",
+        render=_render_cline,
+        min_context_tokens=None,
+        measured=None,
+        verified="cline.bot CLI docs (~/.cline, CLINE_DIR, openai-compatible provider); "
+        "binary not installed on author machine",
+        usage="AYAKA_API_KEY=<key> cline -P ayaka -m <model>   (or: cline auth)",
+        agent="cline",
+    ),
+    "agy": ToolRecord(
+        name="agy",
+        protocol="openai-chat",
+        binary="agy",
+        config_home="~/.gemini/config",
+        config_home_env="AGY_CONFIG_DIR",
+        config_name="mcp_config.json",
+        config_format="json",
+        render=_render_agy,
+        min_context_tokens=None,
+        measured=None,
+        verified="antigravity.google/docs (~/.gemini/config/mcp_config.json, mcpServers); "
+        "binary not installed on author machine",
+        usage="agy   (start ayaka serve with --mcp, then run /mcp in agy)",
+        agent="antigravity",
     ),
 }
 

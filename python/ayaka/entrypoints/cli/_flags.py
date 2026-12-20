@@ -158,10 +158,11 @@ def _connect_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser
         "connect",
         help="configure a coding tool for a running server, and check it",
         description="Print, write or check the configuration of a coding tool "
-        "(claude-code, codex, opencode) for a running `ayaka serve`. Exit codes of --check: "
-        "0 every step passed or could not be measured, 1 a step failed, 2 the check could not run.",
+        "(claude-code, codex, opencode, pi, cline, agy) for a running `ayaka serve`. Exit codes of "
+        "--check: 0 every step passed or could not be measured, 1 a step failed, 2 the check could "
+        "not run.",
     )
-    connect.add_argument("tool", nargs="?", help="claude-code, codex or opencode")
+    connect.add_argument("tool", nargs="?", help="claude-code, codex, opencode, pi, cline or agy")
     target = connect.add_argument_group("the server")
     target.add_argument("--url", help="the server's root URL (from the server settings)")
     target.add_argument("--model", help="the model name the tool sends (the server's first name)")
@@ -533,7 +534,7 @@ def _plan_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) 
     plan.add_argument(
         "--for",
         dest="for_tool",
-        choices=("claude-code", "codex", "opencode"),
+        choices=("claude-code", "codex", "opencode", "pi", "cline", "agy"),
         help="also say whether one request holds this coding tool's measured prompt "
         "(exit 5 when not)",
     )

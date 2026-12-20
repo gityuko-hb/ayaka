@@ -120,6 +120,75 @@ class TestRender:
         assert set(config["provider"]["ayaka"]["models"]) == {"big", "small"}
         assert config["small_model"] == "ayaka/small"
 
+    def test_pi_merges_provider_and_never_writes_raw_key(self) -> None:
+        current = json.dumps({"providers": {"other": {"baseUrl": "https://other.invalid"}}})
+
+        rendered = render_config(TOOLS["pi"], _SERVER, current)
+        config = json.loads(rendered)
+
+        assert config["providers"]["other"] == {"baseUrl": "https://other.invalid"}
+        ayaka = config["providers"]["ayaka"]
+        assert ayaka["baseUrl"] == "http://127.0.0.1:8000/v1"
+        assert ayaka["api"] == "openai-completions"
+        assert ayaka["apiKey"] == "$AYAKA_API_KEY"
+        assert ayaka["compat"] == {"supportsReasoningEffort": True}
+        assert ayaka["models"] == [
+            {"id": "tiny", "name": "tiny", "contextWindow": 1024, "maxTokens": 1024}
+        ]
+        assert "secret" not in rendered
+
+        keyless = json.loads(render_config(TOOLS["pi"], ServerInfo("http://h", None, "m")))
+        assert keyless["providers"]["ayaka"]["apiKey"] == "ayaka-local"
+
+    def test_cline_merges_provider_and_preserves_others(self) -> None:
+        current = json.dumps({"providers": {"anthropic": {"type": "anthropic"}}, "theme": "dark"})
+
+        rendered = render_config(TOOLS["cline"], _SERVER, current)
+        config = json.loads(rendered)
+
+        assert config["theme"] == "dark"
+        assert config["providers"]["anthropic"] == {"type": "anthropic"}
+        assert config["defaultProvider"] == "ayaka"
+        ayaka = config["providers"]["ayaka"]
+        assert ayaka == {
+            "type": "openai-compatible",
+            "baseUrl": "http://127.0.0.1:8000/v1",
+            "apiKey": "$AYAKA_API_KEY",
+            "modelId": "tiny",
+            "contextWindow": 1024,
+        }
+        assert "secret" not in rendered
+
+    def test_agy_merges_mcp_server_and_redacts_key(self) -> None:
+        current = json.dumps({"mcpServers": {"sqlite": {"command": "npx", "args": ["sqlite"]}}})
+
+        rendered = render_config(TOOLS["agy"], _SERVER, current)
+        config = json.loads(rendered)
+
+        assert config["mcpServers"]["sqlite"] == {"command": "npx", "args": ["sqlite"]}
+        assert config["mcpServers"]["ayaka"] == {
+            "serverUrl": "http://127.0.0.1:8000/mcp",
+            "headers": {"Authorization": "Bearer ${AYAKA_API_KEY}"},
+        }
+        assert "secret" not in rendered
+
+        keyless = json.loads(
+            render_config(TOOLS["agy"], ServerInfo("http://127.0.0.1:8000", None, "m"))
+        )
+        assert keyless["mcpServers"]["ayaka"] == {"serverUrl": "http://127.0.0.1:8000/mcp"}
+
+    def test_new_tool_env_vars_override_config_path(self, tmp_path: Path) -> None:
+        env = {
+            "PI_CODING_AGENT_DIR": str(tmp_path / "pi"),
+            "CLINE_DIR": str(tmp_path / "cline"),
+            "AGY_CONFIG_DIR": str(tmp_path / "agy"),
+        }
+        assert TOOLS["pi"].config_path(env) == tmp_path / "pi" / "models.json"
+        assert TOOLS["cline"].config_path(env) == (
+            tmp_path / "cline" / "data" / "settings" / "providers.json"
+        )
+        assert TOOLS["agy"].config_path(env) == tmp_path / "agy" / "mcp_config.json"
+
     def test_every_record_has_a_home_path(self) -> None:
         for record in TOOLS.values():
             path = record.config_path({})
@@ -451,6 +520,18 @@ class TestCheck:
         payload = report.as_json()
         assert payload["protocol"] == TOOLS[record].protocol
         assert [step["id"] for step in payload["steps"]] == [1, 2, 3, 4, 5, 6, 7]
+
+    @pytest.mark.parametrize("record", ["pi", "cline", "agy"])
+    def test_new_harnesses_pass_all_six_live_steps_with_unmeasured_floor(
+        self, long_checkpoint: Path, record: str
+    ) -> None:
+        report = _check(long_checkpoint, record)
+
+        results = {step.id: step.ok for step in report.steps}
+        details = [f"{step.id} {step.ok} {step.detail}" for step in report.steps]
+        assert results == {1: True, 2: True, 3: True, 4: True, 5: True, 6: True, 7: None}, details
+        assert report.ok
+        assert report.as_json()["protocol"] == TOOLS[record].protocol
 
     def test_a_server_that_is_down_fails_the_first_step_with_a_fix(self) -> None:
         report = run_check(
