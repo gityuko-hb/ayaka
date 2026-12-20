@@ -30,13 +30,29 @@ from ayaka.core.errors import ConfigError
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-__all__ = ["DEFAULT_PORT", "OverlongPolicy", "ServerConfig", "user_config_path"]
+__all__ = [
+    "DEFAULT_PORT",
+    "DEFAULT_REASONING_EFFORT_BUDGETS",
+    "OverlongPolicy",
+    "ServerConfig",
+    "user_config_path",
+]
 
 type OverlongPolicy = Literal["reject", "truncate"]
 _OVERLONG_POLICIES: Final = ("reject", "truncate")
 
 #: The port ``ayaka serve`` listens on unless told otherwise.
 DEFAULT_PORT: Final = 8000
+
+#: Default maximum reasoning token budgets per normalized effort level.
+DEFAULT_REASONING_EFFORT_BUDGETS: Final[tuple[tuple[str, int], ...]] = (
+    ("minimal", 128),
+    ("low", 512),
+    ("medium", 2048),
+    ("high", 8192),
+    ("max", 16384),
+)
+_VALID_EFFORT_BUDGET_KEYS: Final = frozenset(("minimal", "low", "medium", "high", "max"))
 
 _MIB: Final = 1024 * 1024
 
@@ -113,6 +129,7 @@ class ServerConfig(ConfigMixin):
     session_max_entries: int = DEFAULT_SESSION_MAX_ENTRIES
     session_max_mb: int = 128
     session_ttl_seconds: float = DEFAULT_SESSION_TTL_SECONDS
+    reasoning_effort_budgets: tuple[tuple[str, int], ...] = DEFAULT_REASONING_EFFORT_BUDGETS
 
     def __post_init__(self) -> None:
         if self.tool_strict_level not in ("auto", "function", "parameter"):  # pyright: ignore[reportUnnecessaryComparison]
@@ -184,6 +201,14 @@ class ServerConfig(ConfigMixin):
         _int(self.session_max_entries, "server.session_max_entries", 1, None)
         _int(self.session_max_mb, "server.session_max_mb", 1, None)
         _seconds(self.session_ttl_seconds, "server.session_ttl_seconds", allow_zero=False)
+        _effort_budgets(self.reasoning_effort_budgets, "server.reasoning_effort_budgets")
+
+    def reasoning_budget_for_effort(self, effort: str) -> int | None:
+        """Configured reasoning token budget for ``effort``, or ``None`` if unmapped."""
+        for level, budget in self.reasoning_effort_budgets:
+            if level == effort:
+                return budget
+        return None
 
     @property
     def session(self) -> SessionConfig:
@@ -221,9 +246,19 @@ class ServerConfig(ConfigMixin):
             raise ConfigError(path, "UNKNOWN_KEY", f"unknown keys: {', '.join(hints)}")
         converted: dict[str, object] = {}
         for key, value in values.items():
-            converted[key] = (
-                tuple(cast("list[object]", value)) if isinstance(value, list) else value
-            )
+            if key == "reasoning_effort_budgets" and isinstance(value, dict):
+                converted[key] = tuple(
+                    (k, v) for k, v in cast("dict[object, object]", value).items()
+                )
+            elif key == "reasoning_effort_budgets" and isinstance(value, list):
+                converted[key] = tuple(
+                    tuple(cast("list[object]", item)) if isinstance(item, list) else item
+                    for item in cast("list[object]", value)
+                )
+            else:
+                converted[key] = (
+                    tuple(cast("list[object]", value)) if isinstance(value, list) else value
+                )
         try:
             return cls(**converted)  # type: ignore[arg-type]  # each field is checked in __post_init__
         except TypeError as exc:
@@ -251,6 +286,28 @@ def _strings(value: object, path: str) -> None:
     for item in cast("tuple[object, ...]", value):
         if not isinstance(item, str) or not item:
             raise ConfigError(path, "INVALID", "every entry must be a non-empty string")
+
+
+def _effort_budgets(value: object, path: str) -> None:
+    if not isinstance(value, tuple):
+        raise ConfigError(path, "INVALID_TYPE", "must be a tuple of (effort, token_budget) pairs")
+    seen: set[str] = set()
+    for item in cast("tuple[object, ...]", value):
+        if not isinstance(item, tuple):
+            raise ConfigError(path, "INVALID", "every entry must be a (effort, budget) pair")
+        pair = cast("tuple[object, ...]", item)
+        if len(pair) != 2:
+            raise ConfigError(path, "INVALID", "every entry must be a (effort, budget) pair")
+        level, budget = pair
+        if not isinstance(level, str) or level not in _VALID_EFFORT_BUDGET_KEYS:
+            allowed = ", ".join(sorted(_VALID_EFFORT_BUDGET_KEYS))
+            raise ConfigError(
+                path, "INVALID_CHOICE", f"effort must be one of {allowed}, got {level!r}"
+            )
+        if level in seen:
+            raise ConfigError(path, "DUPLICATE", f"duplicate effort level {level!r}")
+        seen.add(level)
+        _int(budget, f"{path}.{level}", 0, None)
 
 
 def user_config_path() -> Path:
