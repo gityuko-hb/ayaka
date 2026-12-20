@@ -18,7 +18,7 @@ import hmac
 import ipaddress
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
 from ayaka.mcp.errors import McpPermissionError
@@ -62,13 +62,40 @@ def is_loopback_address(host: str | None) -> bool:
 
 
 def is_allowed_origin(origin: str, allowed_origins: tuple[str, ...]) -> bool:
-    """Whether ``origin`` may call the loopback HTTP MCP endpoint."""
-    if "*" in allowed_origins or origin in allowed_origins:
+    """Whether ``origin`` may call the loopback HTTP MCP endpoint.
+
+    Wildcard ``"*"`` is intentionally ignored so ``--cors-origin '*'`` never disables
+    browser DNS-rebinding / CSRF protection on ``/mcp``.
+    """
+    if origin != "*" and origin in allowed_origins:
         return True
     parts = urlsplit(origin)
     if parts.scheme not in ("http", "https") or not parts.hostname:
         return False
     return is_loopback_address(parts.hostname)
+
+
+@runtime_checkable
+class _MultiHeaders(Protocol):
+    def getall(self, key: str) -> list[str]: ...
+
+
+def _headers_all(headers: Mapping[str, str], target: str) -> list[str]:
+    if isinstance(headers, _MultiHeaders):
+        try:
+            return list(headers.getall(target))
+        except KeyError:
+            return []
+    target_lower = target.lower()
+    return [value for key, value in headers.items() if key.lower() == target_lower]
+
+
+def _host_hostname(host_header: str) -> str | None:
+    cleaned = host_header.strip()
+    if not cleaned:
+        return None
+    parts = urlsplit(f"http://{cleaned}")
+    return parts.hostname
 
 
 def _header(headers: Mapping[str, str], target: str) -> str | None:
@@ -115,29 +142,39 @@ class McpAccessPolicy:
     def authorize_http_request(
         self, headers: Mapping[str, str], *, remote_is_loopback: bool
     ) -> None:
-        """Validate origin, reachability, and transport auth on an incoming HTTP MCP request.
+        """Validate origin, host, reachability, and transport auth on an HTTP MCP request.
 
         Raises:
             McpPermissionError: With ``context["http_status"]`` set to ``401`` (missing/invalid
-                credentials) or ``403`` (untrusted origin or unauthenticated remote peer).
+                credentials) or ``403`` (untrusted origin, host, or unauthenticated remote peer).
         """
-        origin = _header(headers, "origin")
-        if origin is not None and not is_allowed_origin(origin, self.allowed_origins):
-            raise McpPermissionError(
-                f"MCP HTTP rejected untrusted Origin header: {origin!r}",
-                context={"http_status": 403, "reason": "untrusted_origin"},
-            )
+        origins = _headers_all(headers, "origin")
+        for origin in origins:
+            if not is_allowed_origin(origin, self.allowed_origins):
+                raise McpPermissionError(
+                    f"MCP HTTP rejected untrusted Origin header: {origin!r}",
+                    context={"http_status": 403, "reason": "untrusted_origin"},
+                )
+        if remote_is_loopback and self.api_key is None and self.admin_api_key is None:
+            host_header = _header(headers, "host")
+            if host_header is not None and not is_loopback_address(_host_hostname(host_header)):
+                raise McpPermissionError(
+                    f"MCP HTTP rejected non-loopback Host header: {host_header!r}",
+                    context={"http_status": 403, "reason": "untrusted_host"},
+                )
         if not remote_is_loopback and self.api_key is None and self.admin_api_key is None:
             raise McpPermissionError(
                 "non-loopback MCP HTTP access requires --api-key or --admin-api-key",
                 context={"http_status": 403, "reason": "non_loopback_unauthenticated"},
             )
-        if self.api_key is None:
+        if self.api_key is None and (remote_is_loopback or self.admin_api_key is None):
             return
         bearer = _bearer(headers)
         offered_api = _header(headers, "x-api-key") or bearer
         offered_admin = _header(headers, "x-admin-api-key") or bearer
-        if _matches(offered_api, self.api_key) or _matches(offered_admin, self.admin_api_key):
+        if (self.api_key is not None and _matches(offered_api, self.api_key)) or _matches(
+            offered_admin, self.admin_api_key
+        ):
             return
         raise McpPermissionError(
             "a valid API key is required for MCP HTTP access",
@@ -178,9 +215,4 @@ class McpAccessPolicy:
             raise McpPermissionError(
                 f"HTTP control tool {tool_name!r} requires a valid admin API key",
                 context={"http_status": 401, "reason": "invalid_admin_key"},
-            )
-        if not remote_is_loopback and self.api_key is None and offered is None:
-            raise McpPermissionError(
-                f"remote control tool {tool_name!r} refused without authentication",
-                context={"http_status": 403, "reason": "remote_control_refused"},
             )

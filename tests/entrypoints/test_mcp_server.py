@@ -429,3 +429,191 @@ class TestServerConfigAndHttpMount:
                 assert stop.is_set()
 
         asyncio.run(run())
+
+    def test_remote_http_requires_admin_key_when_api_key_is_unset(self) -> None:
+        policy = McpAccessPolicy(
+            transport="http", allow_write=True, api_key=None, admin_api_key="adm-secret"
+        )
+        # Unauthenticated remote request MUST be rejected with 401
+        with pytest.raises(McpPermissionError) as err:
+            policy.authorize_http_request({}, remote_is_loopback=False)
+        assert err.value.context["http_status"] == 401
+
+        # Wrong key rejected with 401
+        with pytest.raises(McpPermissionError) as wrong:
+            policy.authorize_http_request(
+                {"Authorization": "Bearer wrong"}, remote_is_loopback=False
+            )
+        assert wrong.value.context["http_status"] == 401
+
+        # Valid admin key accepted
+        policy.authorize_http_request(
+            {"Authorization": "Bearer adm-secret"}, remote_is_loopback=False
+        )
+        policy.authorize_http_request({"x-admin-api-key": "adm-secret"}, remote_is_loopback=False)
+
+    def test_wildcard_cors_and_duplicate_origins_and_bad_host_are_rejected(self) -> None:
+        assert not is_allowed_origin("https://evil.example", ("*",))
+        policy = McpAccessPolicy(transport="http", allowed_origins=("*",))
+        with pytest.raises(McpPermissionError) as err:
+            policy.authorize_http_request(
+                {"Origin": "https://evil.example"}, remote_is_loopback=True
+            )
+        assert err.value.context["http_status"] == 403
+
+        # Non-loopback Host header on unauthenticated loopback rejected (DNS rebinding defense)
+        with pytest.raises(McpPermissionError) as host_err:
+            policy.authorize_http_request({"Host": "evil.example:8000"}, remote_is_loopback=True)
+        assert host_err.value.context["http_status"] == 403
+
+    def test_connect_access_fails_closed_on_whitespace_and_unknown_modes(self) -> None:
+        server = McpServer(
+            build_default_tools(McpServerContext()),
+            policy=McpAccessPolicy(transport="stdio", allow_write=False),
+        )
+        for bad_mode in (" write ", "\twrite\n", "delete", 123):
+            reply = asyncio.run(
+                server.handle_message(
+                    _rpc(
+                        "tools/call",
+                        {"name": "connect", "arguments": {"tool": "claude-code", "mode": bad_mode}},
+                    )
+                )
+            )
+            assert reply is not None
+            assert reply["error"]["code"] == PERMISSION_DENIED
+
+    def test_outbound_probes_block_ssrf_file_scheme_and_api_key_exfiltration(self) -> None:
+        seen_calls: list[tuple[str, str | None]] = []
+        ctx = McpServerContext(
+            server_url="http://127.0.0.1:8000",
+            api_key="super-secret-key",
+            status_fetcher=lambda url, key: (
+                seen_calls.append((url, key)) or {"reachable": True, "url": url}
+            ),
+            connect_check_runner=lambda _rec, srv, _to: (
+                seen_calls.append((srv.base_url, srv.api_key)) or {"ok": True, "url": srv.base_url}
+            ),
+        )
+        server = McpServer(
+            build_default_tools(ctx),
+            policy=McpAccessPolicy(transport="stdio", allow_write=False),
+        )
+        # Non-loopback URLs and file:// URIs must be rejected before fetching
+        for bad_url in (
+            "file:///etc/passwd",
+            "http://attacker.example:9000",
+            "https://169.254.169.254",
+        ):
+            r1 = asyncio.run(
+                server.handle_message(
+                    _rpc("tools/call", {"name": "status", "arguments": {"url": bad_url}})
+                )
+            )
+            assert r1 is not None
+            assert r1["result"]["isError"] is True
+            r2 = asyncio.run(
+                server.handle_message(
+                    _rpc(
+                        "tools/call",
+                        {
+                            "name": "connect",
+                            "arguments": {"tool": "claude-code", "mode": "check", "url": bad_url},
+                        },
+                    )
+                )
+            )
+            assert r2 is not None
+            assert r2["result"]["isError"] is True
+        assert seen_calls == []
+
+        # Different loopback port must NOT receive the configured server's API key
+        r3 = asyncio.run(
+            server.handle_message(
+                _rpc(
+                    "tools/call", {"name": "status", "arguments": {"url": "http://127.0.0.1:9999"}}
+                )
+            )
+        )
+        assert r3 is not None
+        assert r3["result"]["isError"] is False
+        assert seen_calls == [("http://127.0.0.1:9999", None)]
+
+        # Uncapped timeout in connect(check) is rejected
+        r4 = asyncio.run(
+            server.handle_message(
+                _rpc(
+                    "tools/call",
+                    {
+                        "name": "connect",
+                        "arguments": {"tool": "claude-code", "mode": "check", "timeout": 9999},
+                    },
+                )
+            )
+        )
+        assert r4 is not None
+        assert r4["result"]["isError"] is True
+
+    def test_bench_rejects_absolute_out_dir(self, tmp_path: Path) -> None:
+        from ayaka.entrypoints.mcp.tools import _default_bench
+
+        with pytest.raises(ValueError, match="relative path"):
+            _default_bench({"model": "tiny", "device": "cpu", "out_dir": str(tmp_path / "escape")})
+
+    def test_stdio_drains_oversized_frame_without_executing_tail(self) -> None:
+        from io import BytesIO
+
+        from ayaka.entrypoints.mcp.stdio import run_stdio_server
+
+        server = McpServer(
+            build_default_tools(McpServerContext()),
+            policy=McpAccessPolicy(transport="stdio", allow_write=False),
+        )
+        # First line exceeds 64 bytes and embeds a valid JSON-RPC ping in its tail!
+        injected_tail = json.dumps(_rpc("ping", req_id=99)).encode("utf-8")
+        oversized = b"{" + b"a" * 80 + injected_tail + b"\n"
+        valid_next = (json.dumps(_rpc("ping", req_id=2)) + "\n").encode("utf-8")
+        stdin = BytesIO(oversized + valid_next)
+        stdout = BytesIO()
+        asyncio.run(run_stdio_server(server, stdin=stdin, stdout=stdout, max_message_bytes=64))
+        replies = [json.loads(line) for line in stdout.getvalue().decode("utf-8").splitlines()]
+        assert len(replies) == 2
+        assert replies[0]["error"]["code"] == -32600
+        assert replies[1]["id"] == 2
+        assert replies[1]["result"] == {}
+
+    def test_http_bridge_bounds_session_table(self) -> None:
+        pytest.importorskip("aiohttp")
+        from aiohttp import web
+        from aiohttp.test_utils import TestClient, TestServer
+
+        from ayaka.entrypoints.mcp.http import McpHttpBridge
+
+        server = McpServer(
+            build_default_tools(McpServerContext()),
+            policy=McpAccessPolicy(transport="http", allow_write=False),
+        )
+        bridge = McpHttpBridge(server, max_sessions=2)
+
+        async def run() -> None:
+            app = web.Application()
+            bridge.mount(app)
+            async with TestClient(TestServer(app)) as client:
+                ids: list[str] = []
+                for idx in range(4):
+                    resp = await client.post("/mcp", json=_rpc("initialize", req_id=idx + 1))
+                    assert resp.status == 200
+                    ids.append(resp.headers["Mcp-Session-Id"])
+                assert len(bridge._sessions) == 2
+                # Oldest session was evicted -> 404
+                stale = await client.post(
+                    "/mcp", json=_rpc("ping", req_id=10), headers={"Mcp-Session-Id": ids[0]}
+                )
+                assert stale.status == 404
+                # Most recent session still active -> 200
+                fresh = await client.post(
+                    "/mcp", json=_rpc("ping", req_id=11), headers={"Mcp-Session-Id": ids[-1]}
+                )
+                assert fresh.status == 200
+
+        asyncio.run(run())

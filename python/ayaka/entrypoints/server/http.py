@@ -289,7 +289,9 @@ def create_app(serving: Serving, *, stop_event: asyncio.Event | None = None) -> 
             allow_write=serving.config.mcp_allow_write,
             api_key=serving.config.api_key,
             admin_api_key=serving.config.admin_api_key,
-            allowed_origins=serving.config.cors_origins,
+            allowed_origins=tuple(
+                origin for origin in serving.config.cors_origins if origin != "*"
+            ),
         )
         context = McpServerContext(
             serving=serving,

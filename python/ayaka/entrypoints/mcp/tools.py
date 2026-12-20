@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, cast
+from urllib.parse import urlsplit
 
 from ayaka.configs.cache import CacheConfig
 from ayaka.configs.device import DeviceConfig
@@ -21,7 +23,7 @@ from ayaka.configs.model_source import ModelSourceConfig
 from ayaka.configs.scheduler import SchedulerConfig
 from ayaka.configs.server import DEFAULT_PORT
 from ayaka.core.errors import AyakaError, CapacityError
-from ayaka.entrypoints.mcp.policy import ToolAccessLevel
+from ayaka.entrypoints.mcp.policy import ToolAccessLevel, is_loopback_address
 from ayaka.entrypoints.mcp.protocol import McpToolDefinition, McpToolOutcome
 from ayaka.utils.dtypes import COMPUTE_DTYPES
 
@@ -88,11 +90,46 @@ def _int_arg(
     return value
 
 
-def _float_arg(args: Mapping[str, Any], key: str, default: float, *, minimum: float = 0.0) -> float:
+def _float_arg(
+    args: Mapping[str, Any],
+    key: str,
+    default: float,
+    *,
+    minimum: float = 0.0,
+    maximum: float | None = None,
+) -> float:
     value = args.get(key, default)
-    if not isinstance(value, (int, float)) or isinstance(value, bool) or value <= minimum:
-        raise ValueError(f"{key!r} must be a number > {minimum}")
-    return float(value)
+    if (
+        not isinstance(value, (int, float))
+        or isinstance(value, bool)
+        or not math.isfinite(value)
+        or value <= minimum
+    ):
+        raise ValueError(f"{key!r} must be a finite number > {minimum}")
+    result = float(value)
+    if maximum is not None and result > maximum:
+        raise ValueError(f"{key!r} must be <= {maximum}")
+    return result
+
+
+def _origin_key(url: str) -> tuple[str, str, int]:
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError(f"url must be an http:// or https:// URL, got {url!r}")
+    port = parts.port if parts.port is not None else (443 if scheme == "https" else 80)
+    return (scheme, parts.hostname.lower(), port)
+
+
+def _validate_probe_url(url: str, *, trusted_url: str | None) -> tuple[str, bool]:
+    """Validate an outbound probe URL and report whether it matches the trusted server origin."""
+    origin = _origin_key(url)
+    same_as_trusted = trusted_url is not None and origin == _origin_key(trusted_url)
+    if not same_as_trusted and not is_loopback_address(origin[1]):
+        raise ValueError(
+            f"outbound MCP probe refused non-loopback URL {url!r} outside the configured server"
+        )
+    return url, same_as_trusted
 
 
 def _bool_arg(args: Mapping[str, Any], key: str, default: bool) -> bool:
@@ -158,17 +195,21 @@ def _default_bench(args: Mapping[str, Any]) -> dict[str, Any]:
     from ayaka.entrypoints.bench._results import validate_results, write_results
     from ayaka.entrypoints.bench.command import BenchOptions, run_bench
 
-    config = _engine_config_from_args(args, offline=True)
-    quick = _bool_arg(args, "quick", True)
-    seed = _int_arg(args, "seed", 0, minimum=0)
-    assert seed is not None  # noqa: S101
     out_raw = _str_arg(args, "out_dir")
     out_path: Path | None = None
     if out_raw is not None:
         candidate = Path(out_raw)
-        if ".." in candidate.parts:
-            raise ValueError("out_dir must not contain '..' path segments")
-        out_path = candidate
+        if candidate.is_absolute() or ".." in candidate.parts:
+            raise ValueError("out_dir must be a relative path inside the working directory")
+        base_dir = Path.cwd().resolve()
+        resolved = (base_dir / candidate).resolve()
+        if not resolved.is_relative_to(base_dir):
+            raise ValueError("out_dir must stay inside the working directory")
+        out_path = resolved
+    config = _engine_config_from_args(args, offline=True)
+    quick = _bool_arg(args, "quick", True)
+    seed = _int_arg(args, "seed", 0, minimum=0)
+    assert seed is not None  # noqa: S101
     options = BenchOptions(model=config.source.model, quick=quick, seed=seed)
     results = run_bench(config, options, say=lambda _line: None)
     problems = validate_results(results)
@@ -181,6 +222,7 @@ def _default_bench(args: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _default_status_fetch(url: str, api_key: str | None) -> dict[str, Any]:
+    _origin_key(url)
     root = url.rstrip("/")
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     health_req = urllib.request.Request(f"{root}/health")  # noqa: S310
@@ -219,7 +261,9 @@ def _default_status_fetch(url: str, api_key: str | None) -> dict[str, Any]:
     }
 
 
-def _resolve_server_info(context: McpServerContext, args: Mapping[str, Any]) -> ServerInfo:
+def _resolve_server_info(
+    context: McpServerContext, args: Mapping[str, Any], *, outbound_probe: bool = False
+) -> ServerInfo:
     from ayaka.entrypoints.cli.connect.tools import ServerInfo
 
     explicit_url = _str_arg(args, "url")
@@ -228,20 +272,37 @@ def _resolve_server_info(context: McpServerContext, args: Mapping[str, Any]) -> 
     if context.serving is not None:
         cfg = context.serving.config
         host = "127.0.0.1" if cfg.host in ("0.0.0.0", "::") else cfg.host  # noqa: S104
-        url = explicit_url or f"http://{host}:{cfg.port}"
+        trusted_url = f"http://{host}:{cfg.port}"
+        url = explicit_url or trusted_url
+        trusted_key = cfg.api_key or context.api_key
+        if outbound_probe:
+            url, same_origin = _validate_probe_url(url, trusted_url=trusted_url)
+            api_key = trusted_key if same_origin else None
+        else:
+            if explicit_url is not None:
+                _origin_key(explicit_url)
+            api_key = trusted_key
         model = explicit_model or context.serving.model_name
         ctx_tokens = context.serving.max_context_tokens or context.serving.max_model_len or None
         return ServerInfo(
             base_url=url,
-            api_key=cfg.api_key or context.api_key,
+            api_key=api_key,
             model=model,
             small_model=small_model,
             context_tokens=ctx_tokens,
         )
-    url = explicit_url or context.server_url or f"http://127.0.0.1:{DEFAULT_PORT}"
+    trusted_url = context.server_url or f"http://127.0.0.1:{DEFAULT_PORT}"
+    url = explicit_url or trusted_url
+    if outbound_probe:
+        url, same_origin = _validate_probe_url(url, trusted_url=trusted_url)
+        api_key = context.api_key if same_origin else None
+    else:
+        if explicit_url is not None:
+            _origin_key(explicit_url)
+        api_key = context.api_key
     return ServerInfo(
         base_url=url,
-        api_key=context.api_key,
+        api_key=api_key,
         model=explicit_model or "<model>",
         small_model=small_model,
     )
@@ -249,9 +310,11 @@ def _resolve_server_info(context: McpServerContext, args: Mapping[str, Any]) -> 
 
 def _connect_access(args: Mapping[str, Any]) -> ToolAccessLevel:
     mode = args.get("mode", "show")
-    if mode == "write":
-        return ToolAccessLevel.WRITE_CONTROL
-    return ToolAccessLevel.READ
+    if mode is None:
+        return ToolAccessLevel.READ
+    if isinstance(mode, str) and mode.strip() in ("show", "check"):
+        return ToolAccessLevel.READ
+    return ToolAccessLevel.WRITE_CONTROL
 
 
 def build_default_tools(context: McpServerContext) -> tuple[McpToolDefinition, ...]:
@@ -308,8 +371,8 @@ def build_default_tools(context: McpServerContext) -> tuple[McpToolDefinition, .
                 raise ValueError(
                     f"unknown tool {tool_name!r}; known: {', '.join(_KNOWN_CONNECT_TOOLS)}"
                 )
-            server = _resolve_server_info(context, args)
-            version = tool_version(record)
+            server = _resolve_server_info(context, args, outbound_probe=(mode == "check"))
+            version = await asyncio.to_thread(tool_version, record)
             if mode == "show":
                 rendered = redact(render_config(record, server, "", version), server)
                 return McpToolOutcome(
@@ -322,7 +385,7 @@ def build_default_tools(context: McpServerContext) -> tuple[McpToolDefinition, .
                     }
                 )
             if mode == "check":
-                timeout = _float_arg(args, "timeout", 30.0, minimum=0.0)
+                timeout = _float_arg(args, "timeout", 30.0, minimum=0.0, maximum=60.0)
                 if context.connect_check_runner is not None:
                     report_dict = await asyncio.to_thread(
                         context.connect_check_runner, record, server, timeout
@@ -336,12 +399,17 @@ def build_default_tools(context: McpServerContext) -> tuple[McpToolDefinition, .
             # mode == "write": only writes to the tool's registered config path with backup
             create_dirs = _bool_arg(args, "create_dirs", False)
             path = record.config_path()
-            for alt in record.alternates:
-                if (path.parent / alt).exists() and not path.exists():
-                    raise ValueError(
-                        f"{path.parent / alt} holds this tool's settings; merge manually instead"
-                    )
-            current = path.read_text(encoding="utf-8") if path.exists() else ""
+
+            def _read_existing() -> str:
+                for alt in record.alternates:
+                    if (path.parent / alt).exists() and not path.exists():
+                        raise ValueError(
+                            f"{path.parent / alt} holds this tool's settings; "
+                            "merge manually instead"
+                        )
+                return path.read_text(encoding="utf-8") if path.exists() else ""
+
+            current = await asyncio.to_thread(_read_existing)
             content = render_config(record, server, current, version)
             lines: list[str] = []
             result = await asyncio.to_thread(
@@ -388,9 +456,11 @@ def build_default_tools(context: McpServerContext) -> tuple[McpToolDefinition, .
                 }
             )
         try:
-            url = _str_arg(args, "url") or context.server_url or f"http://127.0.0.1:{DEFAULT_PORT}"
+            trusted_url = context.server_url or f"http://127.0.0.1:{DEFAULT_PORT}"
+            url = _str_arg(args, "url") or trusted_url
+            url, same_origin = _validate_probe_url(url, trusted_url=trusted_url)
             fetcher = context.status_fetcher or _default_status_fetch
-            report = await asyncio.to_thread(fetcher, url, context.api_key)
+            report = await asyncio.to_thread(fetcher, url, context.api_key if same_origin else None)
         except ValueError as exc:
             return McpToolOutcome({"error": str(exc)}, is_error=True)
         return McpToolOutcome(report, is_error=not bool(report.get("reachable", True)))

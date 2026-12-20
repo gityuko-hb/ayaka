@@ -161,7 +161,8 @@ class McpServer:
             )
         try:
             outcome = await tool.handler(arguments)
-        except Exception as exc:
+            wire = outcome.as_wire()
+        except Exception:
             _LOGGER.exception("MCP tool %r failed unexpectedly", name)
-            return jsonrpc_error(request_id, INTERNAL_ERROR, f"tool {name!r} failed: {exc}")
-        return jsonrpc_result(request_id, outcome.as_wire())
+            return jsonrpc_error(request_id, INTERNAL_ERROR, f"tool {name!r} failed unexpectedly")
+        return jsonrpc_result(request_id, wire)

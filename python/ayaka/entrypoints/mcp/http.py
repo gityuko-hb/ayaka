@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import uuid
-from typing import TYPE_CHECKING, Any, cast
+from collections import OrderedDict
+from typing import TYPE_CHECKING, Any, Final, cast
 
 from aiohttp import web
 
@@ -31,13 +33,55 @@ def _extract_method(value: object) -> str | None:
     return method if isinstance(method, str) else None
 
 
+_DEFAULT_MAX_BODY_BYTES: Final = 32 * 1024 * 1024
+_DEFAULT_MAX_SESSIONS: Final = 1024
+_DEFAULT_SESSION_TTL_SECS: Final = 3600.0
+
+
 class McpHttpBridge:
     """Bridges aiohttp ``POST`` / ``GET`` / ``DELETE`` on ``/mcp`` to :class:`McpServer`."""
 
-    def __init__(self, server: McpServer, *, max_body_bytes: int = 32 * 1024 * 1024) -> None:
+    def __init__(
+        self,
+        server: McpServer,
+        *,
+        max_body_bytes: int = _DEFAULT_MAX_BODY_BYTES,
+        max_sessions: int = _DEFAULT_MAX_SESSIONS,
+        session_ttl_secs: float = _DEFAULT_SESSION_TTL_SECS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._server = server
         self._max_body_bytes = max_body_bytes
-        self._sessions: set[str] = set()
+        self._max_sessions = max(1, max_sessions)
+        self._session_ttl_secs = max(1.0, session_ttl_secs)
+        self._clock = clock
+        self._sessions: OrderedDict[str, float] = OrderedDict()
+
+    def _prune_sessions(self, now: float) -> None:
+        cutoff = now - self._session_ttl_secs
+        while self._sessions:
+            oldest_id, touched = next(iter(self._sessions.items()))
+            if touched < cutoff:
+                self._sessions.pop(oldest_id, None)
+            else:
+                break
+
+    def _remember_session(self, session_id: str) -> None:
+        now = self._clock()
+        self._prune_sessions(now)
+        self._sessions[session_id] = now
+        self._sessions.move_to_end(session_id)
+        while len(self._sessions) > self._max_sessions:
+            self._sessions.popitem(last=False)
+
+    def _has_session(self, session_id: str) -> bool:
+        now = self._clock()
+        self._prune_sessions(now)
+        if session_id not in self._sessions:
+            return False
+        self._sessions[session_id] = now
+        self._sessions.move_to_end(session_id)
+        return True
 
     def _check_access(self, request: web.Request) -> tuple[bool, web.Response | None]:
         remote_is_loopback = is_loopback_address(request.remote)
@@ -58,7 +102,13 @@ class McpHttpBridge:
         remote_is_loopback, denied = self._check_access(request)
         if denied is not None:
             return denied
-        raw = await request.read()
+        try:
+            raw = await request.read()
+        except web.HTTPRequestEntityTooLarge:
+            return web.json_response(
+                {"error": {"code": "payload_too_large", "message": "MCP request body too large"}},
+                status=413,
+            )
         if len(raw) > self._max_body_bytes:
             return web.json_response(
                 {"error": {"code": "payload_too_large", "message": "MCP request body too large"}},
@@ -73,7 +123,7 @@ class McpHttpBridge:
 
         method = _extract_method(decoded)
         session_id = request.headers.get("Mcp-Session-Id")
-        if method != "initialize" and session_id is not None and session_id not in self._sessions:
+        if method != "initialize" and session_id is not None and not self._has_session(session_id):
             return web.Response(status=404, text="unknown or expired MCP session")
 
         reply = await self._server.handle_message(
@@ -84,7 +134,7 @@ class McpHttpBridge:
         headers: dict[str, str] = {}
         if method == "initialize" and "result" in reply:
             new_id = uuid.uuid4().hex
-            self._sessions.add(new_id)
+            self._remember_session(new_id)
             headers["Mcp-Session-Id"] = new_id
             version = reply["result"].get("protocolVersion")
             if isinstance(version, str):
@@ -107,7 +157,7 @@ class McpHttpBridge:
             return denied
         session_id = request.headers.get("Mcp-Session-Id")
         if session_id is not None:
-            self._sessions.discard(session_id)
+            self._sessions.pop(session_id, None)
         return web.Response(status=204)
 
     def mount(self, app: web.Application, *, path: str = "/mcp") -> None:
@@ -127,8 +177,9 @@ async def serve_mcp_http(
 ) -> None:
     """Run a standalone Streamable HTTP MCP server until ``stop`` is set."""
     stop_event = stop if stop is not None else asyncio.Event()
-    app = web.Application()
-    McpHttpBridge(server).mount(app)
+    bridge = McpHttpBridge(server, max_body_bytes=_DEFAULT_MAX_BODY_BYTES)
+    app = web.Application(client_max_size=_DEFAULT_MAX_BODY_BYTES + 1024)
+    bridge.mount(app)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     try:
