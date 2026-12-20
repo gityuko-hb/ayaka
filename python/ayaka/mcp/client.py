@@ -26,6 +26,7 @@ import contextlib
 import dataclasses
 import json
 import logging
+import math
 import time
 from dataclasses import dataclass
 from enum import StrEnum
@@ -208,13 +209,18 @@ class McpClient:
                 already connected is closed first.
         """
         pending = [s for s in self._configs.values() if s.enabled and s.id not in self._connections]
-        results = await asyncio.gather(
-            *(self._connect(server) for server in pending), return_exceptions=True
-        )
+        try:
+            results = await asyncio.gather(
+                *(self._connect(server) for server in pending), return_exceptions=True
+            )
+        except BaseException:
+            await self.shutdown()
+            raise
         fatal: dict[str, str] = {}
         for server, outcome in zip(pending, results, strict=True):
             if isinstance(outcome, BaseException):
                 if not isinstance(outcome, Exception):
+                    await self.shutdown()
                     raise outcome
                 self._failures[server.id] = str(outcome)
                 _LOGGER.warning("MCP server %r is unavailable: %s", server.id, outcome)
@@ -301,9 +307,17 @@ class McpClient:
 
     async def remove_server(self, server_id: str) -> None:
         """Disconnect a server and forget its configuration."""
+        task = self._refreshing.pop(server_id, None)
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self._stale.discard(server_id)
         await self._drop(server_id)
         self._configs.pop(server_id, None)
         self._failures.pop(server_id, None)
+        self._server_slots.pop(server_id, None)
+        self._locks.pop(server_id, None)
+        self._backoff.pop(server_id, None)
 
     async def disconnect(self, server_id: str) -> None:
         """Disconnect a server but keep its configuration for :meth:`reconnect`."""
@@ -320,16 +334,19 @@ class McpClient:
 
     async def reconnect(self, server_id: str) -> None:
         """Close and re-establish one server's connection, then re-read its tools."""
-        config = self._configs.get(server_id)
-        if config is None:
+        if server_id not in self._configs:
             raise McpError(f"Server config not found: {server_id}")
-        self._backoff.pop(server_id, None)
-        try:
-            await self._connect(config)
-        except Exception as error:
-            self._failures[server_id] = str(error)
-            raise
-        self._rebuild()
+        async with self._locks.setdefault(server_id, asyncio.Lock()):
+            config = self._configs.get(server_id)
+            if config is None:
+                raise McpError(f"Server config not found: {server_id}")
+            self._backoff.pop(server_id, None)
+            try:
+                await self._connect(config)
+            except Exception as error:
+                self._failures[server_id] = str(error)
+                raise
+            self._rebuild()
 
     async def _ready(self, server_id: str) -> McpServerConnection:
         """The open connection; a dropped one is re-established (single-flight, with backoff)."""
@@ -373,7 +390,12 @@ class McpClient:
             return
         task = asyncio.get_running_loop().create_task(self._refresh_until_fresh(server_id))
         self._refreshing[server_id] = task
-        task.add_done_callback(lambda _t, sid=server_id: self._refreshing.pop(sid, None))
+
+        def _cleanup(done: asyncio.Task[None], sid: str = server_id) -> None:
+            if self._refreshing.get(sid) is done:
+                self._refreshing.pop(sid, None)
+
+        task.add_done_callback(_cleanup)
 
     async def _refresh_until_fresh(self, server_id: str) -> None:
         while True:
@@ -449,11 +471,14 @@ class McpClient:
             raise McpToolNotFoundError(f"Tool not found: {name}")
         server_id = tool.info.server_id
         connection = await self._ready(server_id)
-        limit = (
-            timeout_secs
-            or self._configs[server_id].tool_timeout_secs
-            or self._base.tool_timeout_secs
-        )
+        if timeout_secs is not None:
+            if not math.isfinite(timeout_secs) or timeout_secs <= 0:
+                raise InvalidRequestError(
+                    f"timeout_secs must be finite and > 0, got {timeout_secs}"
+                )
+            limit = timeout_secs
+        else:
+            limit = self._configs[server_id].tool_timeout_secs or self._base.tool_timeout_secs
         async with self._server_slot(server_id), self._global_slots:
             return await connection.call_tool(tool.info.name, arguments or {}, timeout_secs=limit)
 

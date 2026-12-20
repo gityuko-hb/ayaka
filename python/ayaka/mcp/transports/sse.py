@@ -29,15 +29,27 @@ class SseEvent:
 class SseParser:
     """Feed it lines (without their terminator); it returns an event when one completes."""
 
-    __slots__ = ("_data", "_event", "_first", "_id", "last_event_id")
+    __slots__ = (
+        "_data",
+        "_data_bytes",
+        "_event",
+        "_first",
+        "_id",
+        "_max_event_bytes",
+        "last_event_id",
+    )
 
-    def __init__(self) -> None:
+    def __init__(
+        self, *, max_event_bytes: int | None = None, last_event_id: str | None = None
+    ) -> None:
         self._data: list[str] = []
+        self._data_bytes = 0
         self._event = ""
         self._id: str | None = None
         self._first = True
-        #: The id of the last event that carried one; send it as ``Last-Event-ID`` to resume.
-        self.last_event_id: str | None = None
+        self._max_event_bytes = max_event_bytes
+        #: The id of the last dispatched event that carried one; send as ``Last-Event-ID``.
+        self.last_event_id: str | None = last_event_id
 
     def feed(self, line: str) -> SseEvent | None:
         """Process one line; return the event it completes, if any."""
@@ -53,12 +65,17 @@ class SseParser:
             value = value[1:]
         match field:
             case "data":
+                if self._max_event_bytes is not None:
+                    added = len(value.encode("utf-8")) + (1 if self._data else 0)
+                    if self._data_bytes + added > self._max_event_bytes:
+                        self._data, self._data_bytes, self._event, self._id = [], 0, "", None
+                        raise ValueError(f"SSE event exceeds {self._max_event_bytes} bytes")
+                    self._data_bytes += added
                 self._data.append(value)
             case "event":
                 self._event = value
             case "id" if "\0" not in value:
                 self._id = value
-                self.last_event_id = value
             case _:
                 pass
         return None
@@ -66,9 +83,11 @@ class SseParser:
     def flush(self) -> SseEvent | None:
         """Dispatch the event being built, if it has data; reset for the next one."""
         data, event, event_id = self._data, self._event, self._id
-        self._data, self._event, self._id = [], "", None
+        self._data, self._data_bytes, self._event, self._id = [], 0, "", None
         if not data:
             return None
+        if event_id is not None:
+            self.last_event_id = event_id
         return SseEvent("\n".join(data), event or "message", event_id)
 
 

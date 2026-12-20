@@ -38,6 +38,7 @@ __all__ = ["JSONRPC_VERSION", "JsonRpcSession"]
 
 JSONRPC_VERSION: Final = "2.0"
 _METHOD_NOT_FOUND: Final = -32601
+_BEST_EFFORT_TIMEOUT_SECS: Final = 5.0
 _LOGGER = logging.getLogger(__name__)
 
 type NotificationHandler = Callable[[str, Mapping[str, Any]], None]
@@ -88,8 +89,11 @@ class JsonRpcSession:
         """Close the transport and fail what is still pending."""
         await self._transport.close()
         self._fail_all(McpConnectionClosedError("connection closed"))
-        for task in list(self._tasks):
+        tasks = list(self._tasks)
+        for task in tasks:
             task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     # --- outgoing ---------------------------------------------------------------------------
 
@@ -163,9 +167,12 @@ class JsonRpcSession:
     @staticmethod
     async def _best_effort(coroutine: Any) -> None:
         try:
-            await coroutine
-        except McpError as error:
+            async with asyncio.timeout(_BEST_EFFORT_TIMEOUT_SECS):
+                await coroutine
+        except (McpError, TimeoutError) as error:
             _LOGGER.debug("best-effort message failed: %s", error)
+        except Exception:
+            _LOGGER.warning("unexpected error in best-effort message", exc_info=True)
 
     # --- incoming ---------------------------------------------------------------------------
 
@@ -173,11 +180,14 @@ class JsonRpcSession:
         """Route one incoming JSON value; called by the transport's reader, never blocks."""
         if isinstance(message, list):  # a JSON-RPC batch, as 2025-03-26 servers may send
             for item in cast("list[Any]", message):
-                self.deliver(item)
+                if isinstance(item, dict):
+                    self._deliver_one(cast("dict[str, Any]", item))
             return
         if not isinstance(message, dict):
             return
-        body = cast("dict[str, Any]", message)
+        self._deliver_one(cast("dict[str, Any]", message))
+
+    def _deliver_one(self, body: dict[str, Any]) -> None:
         method = body.get("method")
         message_id = body.get("id")
         if isinstance(method, str):
@@ -199,6 +209,9 @@ class JsonRpcSession:
             _LOGGER.exception("notification handler failed for %s", method)
 
     def _complete(self, message_id: object, message: Mapping[str, Any]) -> None:
+        if isinstance(message_id, bool):
+            _LOGGER.debug("dropping an answer with boolean id: id=%r", message_id)
+            return
         if isinstance(message_id, str) and message_id.isdigit():
             message_id = int(message_id)
         future = self._pending.get(message_id) if isinstance(message_id, int) else None

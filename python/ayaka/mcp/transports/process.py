@@ -57,6 +57,7 @@ class ProcessTransport(McpTransport):
         self._limit = max_message_bytes
         self._process: asyncio.subprocess.Process | None = None
         self._tasks: list[asyncio.Task[None]] = []
+        self._stderr_task: asyncio.Task[None] | None = None
         self._write_lock = asyncio.Lock()
         self._stderr_tail: deque[str] = deque(maxlen=_STDERR_TAIL_LINES)
         self._closing = False
@@ -89,9 +90,11 @@ class ProcessTransport(McpTransport):
             ) from error
         self._process = process
         self._finalizer = weakref.finalize(self, _kill_quietly, process)
+        stderr_task = asyncio.create_task(self._drain_stderr(process))
+        self._stderr_task = stderr_task
         self._tasks = [
             asyncio.create_task(self._read_stdout(process)),
-            asyncio.create_task(self._drain_stderr(process)),
+            stderr_task,
         ]
 
     async def _read_stdout(self, process: asyncio.subprocess.Process) -> None:
@@ -114,7 +117,15 @@ class ProcessTransport(McpTransport):
             reason = McpProtocolError(f"message from the server exceeds {self._limit} bytes")
             reason.__cause__ = error
         finally:
-            if reason is None and not self._closing:
+            if isinstance(reason, McpProtocolError) and not self._closing:
+                self._closing = True
+                with contextlib.suppress(OSError, RuntimeError):
+                    if process.stdin is not None:
+                        process.stdin.close()
+                await self._stop(process)
+                if self._finalizer is not None:
+                    self._finalizer.detach()
+            elif reason is None and not self._closing:
                 reason = await self._exit_reason(process)
             self._closed(reason)
 
@@ -122,6 +133,10 @@ class ProcessTransport(McpTransport):
         with contextlib.suppress(TimeoutError):
             async with asyncio.timeout(_GRACE_SECS):
                 await process.wait()
+        if self._stderr_task is not None and not self._stderr_task.done():
+            with contextlib.suppress(TimeoutError, asyncio.CancelledError):
+                async with asyncio.timeout(0.5):
+                    await asyncio.shield(self._stderr_task)
         tail = " | ".join(self._stderr_tail)
         detail = f"; stderr: {tail}" if tail else ""
         return McpConnectionClosedError(
@@ -147,10 +162,12 @@ class ProcessTransport(McpTransport):
             raise McpConnectionClosedError("MCP server process is not running")
         data = (json.dumps(message, separators=(",", ":"), ensure_ascii=False) + "\n").encode()
         async with self._write_lock:
+            if self._closing or process.stdin.is_closing():
+                raise McpConnectionClosedError("MCP server process is not running")
             try:
                 process.stdin.write(data)
                 await process.stdin.drain()
-            except (BrokenPipeError, ConnectionResetError) as error:
+            except (OSError, RuntimeError) as error:
                 raise McpConnectionClosedError("MCP server closed its stdin") from error
 
     async def close(self) -> None:
@@ -158,9 +175,10 @@ class ProcessTransport(McpTransport):
         if process is None or self._closing:
             return
         self._closing = True
-        with contextlib.suppress(OSError, RuntimeError):
-            if process.stdin is not None:
-                process.stdin.close()
+        async with self._write_lock:
+            with contextlib.suppress(OSError, RuntimeError):
+                if process.stdin is not None:
+                    process.stdin.close()
         await self._stop(process)
         for task in self._tasks:
             task.cancel()

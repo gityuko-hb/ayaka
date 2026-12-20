@@ -228,3 +228,46 @@ def test_list_changed_calls_back_and_resources_keep_every_part() -> None:
         return changed, len(parts)
 
     assert asyncio.run(main()) == (["s"], 2)
+
+
+def test_boolean_id_does_not_resolve_integer_request_and_nested_batches_are_ignored() -> None:
+    async def main() -> Any:
+        async def handler(transport: ScriptedTransport, message: Any) -> None:
+            # Deeply nested array must not recurse or crash
+            nested: Any = {"jsonrpc": "2.0", "id": message["id"], "result": {"nested": True}}
+            for _ in range(500):
+                nested = [nested]
+            transport.push(nested)
+            # Boolean True == 1 in Python, must not match integer request id 1
+            transport.push({"jsonrpc": "2.0", "id": True, "result": {"wrong": True}})
+            reply(transport, message, {"ok": True})
+
+        session = _session(ScriptedTransport(handler))
+        return await session.request("x")
+
+    assert asyncio.run(main()) == {"ok": True}
+
+
+def test_close_cancels_and_awaits_stuck_background_cancel_tasks() -> None:
+    async def main() -> bool:
+        blocked = asyncio.Event()
+        cancelled = False
+
+        async def handler(transport: ScriptedTransport, message: Any) -> None:
+            nonlocal cancelled
+            if message.get("method") == "notifications/cancelled":
+                blocked.set()
+                try:
+                    await asyncio.sleep(60)
+                except asyncio.CancelledError:
+                    cancelled = True
+                    raise
+
+        session = _session(ScriptedTransport(handler))
+        with pytest.raises(McpTimeoutError):
+            await session.request("slow", timeout_secs=0.02)
+        await asyncio.wait_for(blocked.wait(), timeout=1.0)
+        await session.close()
+        return cancelled
+
+    assert asyncio.run(main()) is True

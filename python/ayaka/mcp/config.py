@@ -13,8 +13,10 @@ Design choices for stable prompt caching and secret hygiene:
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import urlsplit
 
@@ -52,8 +54,8 @@ def slugify(text: str) -> str:
 
 def _positive(value: object, name: str) -> float:
     number = require_number(value, name)
-    if number <= 0:
-        raise ConfigError(name, "INVALID_RANGE", f"must be > 0, got {number}")
+    if not math.isfinite(number) or number <= 0:
+        raise ConfigError(name, "INVALID_RANGE", f"must be finite and > 0, got {number}")
     return number
 
 
@@ -92,6 +94,7 @@ class McpHttpSource:
         if self.timeout_secs is not None:
             _positive(self.timeout_secs, "mcp.http.timeout_secs")
         _check_headers(self.headers, "mcp.http.headers")
+        object.__setattr__(self, "headers", MappingProxyType(dict(self.headers)))
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -113,6 +116,7 @@ class McpWebSocketSource:
         if self.timeout_secs is not None:
             _positive(self.timeout_secs, "mcp.ws.timeout_secs")
         _check_headers(self.headers, "mcp.ws.headers")
+        object.__setattr__(self, "headers", MappingProxyType(dict(self.headers)))
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -140,6 +144,13 @@ class McpProcessSource:
         require_bool(self.inherit_env, "mcp.process.inherit_env")
         if any(not isinstance(arg, str) for arg in self.args):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise ConfigError("mcp.process.args", "ARG_INVALID", "every argument must be a string")
+        if self.env is not None:
+            for k, v in self.env.items():
+                if not isinstance(k, str) or not isinstance(v, str) or not k:  # pyright: ignore[reportUnnecessaryIsInstance]
+                    raise ConfigError(
+                        "mcp.process.env", "ENV_INVALID", "env keys and values must be strings"
+                    )
+            object.__setattr__(self, "env", MappingProxyType(dict(self.env)))
 
 
 type McpServerSource = McpHttpSource | McpWebSocketSource | McpProcessSource
@@ -195,6 +206,14 @@ class McpServerConfig:
             object.__setattr__(self, "tool_prefix", prefix)
         else:
             object.__setattr__(self, "tool_prefix", None)
+        if self.bearer_token is not None and (
+            "\r" in self.bearer_token or "\n" in self.bearer_token
+        ):
+            raise ConfigError(
+                "mcp.server.bearer_token",
+                "HEADER_INVALID",
+                "bearer_token must not contain line breaks",
+            )
         if self.tool_timeout_secs is not None:
             _positive(self.tool_timeout_secs, "mcp.server.tool_timeout_secs")
         if self.max_concurrent_calls is not None:

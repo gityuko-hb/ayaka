@@ -19,7 +19,7 @@ from ayaka.mcp.config import (
     McpWebSocketSource,
 )
 from ayaka.mcp.connection import open_connection
-from ayaka.mcp.errors import McpConnectionClosedError
+from ayaka.mcp.errors import McpConnectionClosedError, McpProtocolError
 
 if TYPE_CHECKING:
     from aiohttp import web
@@ -339,3 +339,85 @@ def test_websocket_overlapping_calls_and_server_close() -> None:
     assert finished == ["fast", "slow"]
     assert texts == "slowfast"
     assert auth == "Bearer tok"
+
+
+def test_http_rejects_oversized_body_incrementally() -> None:
+    pytest.importorskip("aiohttp")
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    async def main() -> None:
+        async def post(request: web.Request) -> web.StreamResponse:
+            body = await request.json()
+            rid = body.get("id")
+            if rid is None:
+                return web.Response(status=202)
+            if body.get("method") == "initialize":
+                return web.json_response(
+                    _json(
+                        rid,
+                        {
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "big", "version": "1"},
+                        },
+                    )
+                )
+            return web.json_response(
+                _json(rid, {"content": [{"type": "text", "text": "x" * 4096}]})
+            )
+
+        app = web.Application()
+        app.router.add_route("POST", "/mcp", post)
+        server = TestServer(app)
+        await server.start_server()
+        try:
+            config = McpServerConfig(
+                id="big", source=McpHttpSource(url=str(server.make_url("/mcp")))
+            )
+            conn = await open_connection(config, max_message_bytes=1024, connect_timeout=10.0)
+            try:
+                with pytest.raises(McpProtocolError, match="exceeds 1024 bytes"):
+                    await conn.call_tool("huge", {})
+            finally:
+                await conn.close()
+        finally:
+            await server.close()
+
+    asyncio.run(main())
+
+
+def test_websocket_start_cancellation_closes_client_session() -> None:
+    pytest.importorskip("aiohttp")
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    from ayaka.mcp.transports.websocket import WebSocketTransport
+
+    async def main() -> None:
+        started = asyncio.Event()
+
+        async def slow_upgrade(request: web.Request) -> web.StreamResponse:
+            started.set()
+            await asyncio.sleep(30)
+            return web.Response()
+
+        app = web.Application()
+        app.router.add_get("/ws", slow_upgrade)
+        server = TestServer(app)
+        await server.start_server()
+        try:
+            source = McpWebSocketSource(
+                url=str(server.make_url("/ws")).replace("http", "ws"), timeout_secs=10.0
+            )
+            transport = WebSocketTransport(source, headers={}, max_message_bytes=4096)
+            task = asyncio.create_task(transport.start())
+            await asyncio.wait_for(started.wait(), timeout=5.0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert transport._http is None
+        finally:
+            await server.close()
+
+    asyncio.run(main())

@@ -101,3 +101,24 @@ def test_sse_iter_handles_crlf_and_flushes_an_unterminated_event() -> None:
         return [event.data async for event in iter_sse(lines())]
 
     assert asyncio.run(collect()) == ["a", "b"]
+
+
+def test_sse_last_event_id_updates_only_on_dispatch_and_enforces_size_limit() -> None:
+    parser = SseParser(max_event_bytes=10)
+    assert parser.feed("id: 1") is None
+    assert parser.feed("data: hi") is None
+    # Not yet dispatched -> last_event_id must still be None
+    assert parser.last_event_id is None
+    event = parser.feed("")
+    assert event is not None
+    assert event.id == "1"
+    assert parser.last_event_id == "1"
+
+    # Unfinished event id does not overwrite last_event_id if dropped before blank line
+    parser.feed("id: 2")
+    parser.feed("data: ok")
+    assert parser.last_event_id == "1"
+
+    # Exceeding max_event_bytes raises ValueError
+    with pytest.raises(ValueError, match="exceeds 10 bytes"):
+        parser.feed("data: 0123456789")

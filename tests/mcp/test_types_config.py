@@ -224,3 +224,20 @@ def test_http_and_ws_transport_remedy_names_serve_extra_when_aiohttp_missing(
         build_transport(ws_cfg, max_message_bytes=1024)
     assert ws_err.value.capability == "mcp_websocket"
     assert ws_err.value.remedy == "uv sync --extra serve"
+
+
+def test_config_rejects_crlf_bearer_token_and_non_finite_timeouts() -> None:
+    from ayaka.core.errors import ConfigError
+
+    with pytest.raises(ConfigError):
+        McpServerConfig(
+            id="bad",
+            source=McpHttpSource(url="https://example.com/mcp"),
+            bearer_token="tok\r\nX-Injected: 1",
+        )
+    with pytest.raises(ConfigError):
+        McpHttpSource(url="https://example.com/mcp", timeout_secs=float("inf"))
+    raw_headers = {"X-Test": "1"}
+    src = McpHttpSource(url="https://example.com/mcp", headers=raw_headers)
+    raw_headers["X-Evil"] = "bad\r\n"
+    assert "X-Evil" not in src.headers

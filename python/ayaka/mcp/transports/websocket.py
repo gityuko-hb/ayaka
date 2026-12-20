@@ -56,9 +56,11 @@ class WebSocketTransport(McpTransport):
                     heartbeat=_HEARTBEAT_SECS,
                     max_msg_size=self._limit,
                 )
-        except (aiohttp.ClientError, TimeoutError) as error:
+        except BaseException as error:
             await http.close()
-            raise McpTransportError(f"WebSocket connection failed: {error!r}") from error
+            if isinstance(error, (aiohttp.ClientError, TimeoutError)):
+                raise McpTransportError(f"WebSocket connection failed: {error!r}") from error
+            raise
         self._http = http
         self._reader = asyncio.create_task(self._read(self._ws))
 

@@ -101,20 +101,25 @@ class HttpTransport(McpTransport):
             body = (await response.content.read(512)).decode("utf-8", errors="replace")
             raise McpTransportError(f"HTTP {status} from the MCP server: {body.strip()[:300]}")
         if "text/event-stream" in response.headers.get("Content-Type", "").lower():
-            parser = SseParser()
-            async for raw in response.content:
-                event = parser.feed(raw.decode("utf-8", errors="replace").rstrip("\r\n"))
-                if event is not None:
-                    self._deliver_data(event.data)
+            parser = SseParser(max_event_bytes=self._limit)
+            try:
+                async for raw in response.content:
+                    event = parser.feed(raw.decode("utf-8", errors="replace").rstrip("\r\n"))
+                    if event is not None:
+                        self._deliver_data(event.data)
+            except ValueError as error:
+                raise McpProtocolError(f"SSE response exceeds {self._limit} bytes") from error
             tail = parser.flush()
             if tail is not None:
                 self._deliver_data(tail.data)
             return
-        body_bytes = await response.read()
-        if len(body_bytes) > self._limit:
-            raise McpProtocolError(f"response exceeds {self._limit} bytes")
-        if body_bytes.strip():
-            self._deliver_data(body_bytes.decode("utf-8", errors="replace"))
+        body_buf = bytearray()
+        async for chunk in response.content.iter_chunked(65536):
+            body_buf.extend(chunk)
+            if len(body_buf) > self._limit:
+                raise McpProtocolError(f"response exceeds {self._limit} bytes")
+        if body_buf.strip():
+            self._deliver_data(body_buf.decode("utf-8", errors="replace"))
 
     def _deliver_data(self, data: str) -> None:
         if not data.strip():
@@ -128,25 +133,37 @@ class HttpTransport(McpTransport):
 
     async def _listen(self, http: aiohttp.ClientSession) -> None:
         """Hold the optional GET stream open; reconnect with ``Last-Event-ID`` after a drop."""
-        parser = SseParser()
+        last_event_id: str | None = None
         attempt = 0
         while not self._closing and not http.closed:
             headers = self._request_headers(accept="text/event-stream")
-            if parser.last_event_id:
-                headers["Last-Event-ID"] = parser.last_event_id
+            if last_event_id:
+                headers["Last-Event-ID"] = last_event_id
+            parser = SseParser(max_event_bytes=self._limit, last_event_id=last_event_id)
             try:
                 async with http.get(self._url, headers=headers) as response:
+                    status = response.status
                     kind = response.headers.get("Content-Type", "").lower()
-                    if response.status != 200 or "text/event-stream" not in kind:
-                        _LOGGER.debug("no server stream offered (HTTP %s)", response.status)
+                    if status == 405 or (status == 200 and "text/event-stream" not in kind):
+                        _LOGGER.debug("no server stream offered (HTTP %s)", status)
                         return
-                    attempt = 0
-                    async for raw in response.content:
-                        event = parser.feed(raw.decode("utf-8", errors="replace").rstrip("\r\n"))
-                        if event is not None:
-                            with contextlib.suppress(McpProtocolError):
-                                self._deliver_data(event.data)
-            except (aiohttp.ClientError, TimeoutError) as error:
+                    if status == 404 and self._session_id:
+                        self._session_id = None
+                        self._closed(McpConnectionClosedError("MCP session expired (HTTP 404)"))
+                        return
+                    if status != 200:
+                        _LOGGER.debug("server stream unavailable (HTTP %s); will retry", status)
+                    else:
+                        attempt = 0
+                        async for raw in response.content:
+                            event = parser.feed(
+                                raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                            )
+                            if event is not None:
+                                last_event_id = parser.last_event_id
+                                with contextlib.suppress(McpProtocolError):
+                                    self._deliver_data(event.data)
+            except (aiohttp.ClientError, TimeoutError, ValueError) as error:
                 _LOGGER.debug("server stream dropped: %r", error)
             await asyncio.sleep(_LISTEN_BACKOFF[min(attempt, len(_LISTEN_BACKOFF) - 1)])
             attempt += 1
