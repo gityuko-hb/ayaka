@@ -23,6 +23,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from ayaka.core.errors import CapacityError
 from ayaka.kvcache.blocks import BlockPool
 from ayaka.kvcache.prefix.hash_cache import HashPrefixCache
 from ayaka.kvcache.prefix.hashing import ChainRoot
@@ -156,6 +157,23 @@ class SealKVGraphBuffers:
         self.slot_mapping[:bucket].fill_(-1)
 
 
+def _allocate_blocks(pool: BlockPool, count: int, kind: str) -> list[int]:
+    """Atomically allocate ``count`` blocks from ``pool`` without evicting on shortfall."""
+    if count <= 0:
+        return []
+    if count > pool.free_count:
+        raise CapacityError(f"no free {kind} block")
+    allocated: list[int] = []
+    try:
+        for _ in range(count):
+            allocated.append(pool.allocate())
+    except BaseException:
+        for block_id in allocated:
+            pool.free(block_id)
+        raise
+    return allocated
+
+
 class SealKVSessionManager:
     """Dual-tier paged block manager for VRAM-resident SealKV + Sink/Sealed prefix caching."""
 
@@ -233,21 +251,31 @@ class SealKVSessionManager:
         v_len = int(sv[:, 0].numel())
         expected = k_len + v_len
         restored: list[int | None] = [None] * len(digests)
+        valid_entries: list[tuple[int, bytes]] = []
         for idx, raw in enumerate(payloads):
-            if raw is None or len(raw) != expected:
-                continue
-            dst_id = self._sealed_blocks.allocate()
-            k_t = torch.frombuffer(bytearray(raw[:k_len]), dtype=torch.uint8).reshape(
-                sk[:, dst_id].shape
-            )
-            v_t = torch.frombuffer(bytearray(raw[k_len:]), dtype=torch.uint8).reshape(
-                sv[:, dst_id].shape
-            )
-            sk[:, dst_id].copy_(k_t, non_blocking=True)
-            sv[:, dst_id].copy_(v_t, non_blocking=True)
-            if self._prefix is not None:
-                self._sealed_blocks.register(dst_id, digests[idx])
-            restored[idx] = dst_id
+            if raw is not None and len(raw) == expected:
+                valid_entries.append((idx, raw))
+        if not valid_entries:
+            return restored
+
+        dst_ids = _allocate_blocks(self._sealed_blocks, len(valid_entries), "sealed")
+        try:
+            for (idx, raw), dst_id in zip(valid_entries, dst_ids, strict=True):
+                k_t = torch.frombuffer(bytearray(raw[:k_len]), dtype=torch.uint8).reshape(
+                    sk[:, dst_id].shape
+                )
+                v_t = torch.frombuffer(bytearray(raw[k_len:]), dtype=torch.uint8).reshape(
+                    sv[:, dst_id].shape
+                )
+                sk[:, dst_id].copy_(k_t, non_blocking=True)
+                sv[:, dst_id].copy_(v_t, non_blocking=True)
+                if self._prefix is not None:
+                    self._sealed_blocks.register(dst_id, digests[idx])
+                restored[idx] = dst_id
+        except BaseException:
+            for dst_id in dst_ids:
+                self._sealed_blocks.free(dst_id)
+            raise
         return restored
 
     def stats(self) -> SealKVManagerStats:
@@ -284,8 +312,15 @@ class SealKVSessionManager:
             raise ValueError("token_ids must be non-empty")
         self._pending[request_id] = (tokens, salt)
 
+    def _free_signed_blocks(self, entries: Sequence[int]) -> None:
+        for entry in entries:
+            if entry > 0:
+                self._raw_blocks.free(entry)
+            elif entry < 0:
+                self._sealed_blocks.free(-entry)
+
     def _activate_pending(self, request_id: str, target_tokens: int) -> None:
-        pending = self._pending.pop(request_id, None)
+        pending = self._pending.get(request_id)
         if pending is None:
             return
         tokens, salt = pending
@@ -304,7 +339,6 @@ class SealKVSessionManager:
         When ``allocate_tokens`` is given (chunked prefill), raw blocks are allocated only up
         to ``max(matched_blocks, div_ceil(allocate_tokens, 16))`` instead of the entire prompt.
         """
-        self._pending.pop(request_id, None)
         if request_id in self._requests:
             raise ValueError(f"request {request_id!r} is already admitted")
         tokens = [int(t) for t in token_ids]
@@ -322,34 +356,19 @@ class SealKVSessionManager:
         matched_sink = 0
         matched_sealed = 0
 
-        if self._prefix is not None:
-            root = self._prefix.root(salt)
-            digests = self._prefix.digests(root, tokens)
-            # Keep at least 1 trailing token un-matched so prefill produces first logits
-            max_match = (
-                len(digests) - 1
-                if len(digests) * SEALKV_BLOCK_SIZE >= len(tokens)
-                else len(digests)
-            )
-            for idx in range(max_match):
-                digest = digests[idx]
-                if idx < self._spec.sink_blocks:
-                    hit_raw = self._raw_blocks.lookup(digest)
-                    if hit_raw is None:
-                        break
-                    self._raw_blocks.touch(hit_raw)
-                    signed_blocks.append(hit_raw)
-                    registered.add(idx)
-                    matched_sink += 1
-                else:
-                    hit_sealed = self._sealed_blocks.lookup(digest)
-                    if hit_sealed is not None:
-                        self._sealed_blocks.touch(hit_sealed)
-                        signed_blocks.append(-hit_sealed)
-                        registered.add(idx)
-                        matched_sealed += 1
-                    else:
-                        # Check if the block is still hot/raw in raw_pool (e.g. recent window)
+        try:
+            if self._prefix is not None:
+                root = self._prefix.root(salt)
+                digests = self._prefix.digests(root, tokens)
+                # Keep at least 1 trailing token un-matched so prefill produces first logits
+                max_match = (
+                    len(digests) - 1
+                    if len(digests) * SEALKV_BLOCK_SIZE >= len(tokens)
+                    else len(digests)
+                )
+                for idx in range(max_match):
+                    digest = digests[idx]
+                    if idx < self._spec.sink_blocks:
                         hit_raw = self._raw_blocks.lookup(digest)
                         if hit_raw is None:
                             break
@@ -357,14 +376,34 @@ class SealKVSessionManager:
                         signed_blocks.append(hit_raw)
                         registered.add(idx)
                         matched_sink += 1
+                    else:
+                        hit_sealed = self._sealed_blocks.lookup(digest)
+                        if hit_sealed is not None:
+                            self._sealed_blocks.touch(hit_sealed)
+                            signed_blocks.append(-hit_sealed)
+                            registered.add(idx)
+                            matched_sealed += 1
+                        else:
+                            # Check if the block is still hot/raw in raw_pool (e.g. recent window)
+                            hit_raw = self._raw_blocks.lookup(digest)
+                            if hit_raw is None:
+                                break
+                            self._raw_blocks.touch(hit_raw)
+                            signed_blocks.append(hit_raw)
+                            registered.add(idx)
+                            matched_sink += 1
 
+            matched_blocks = len(signed_blocks)
+            need_raw = max(0, target_blocks - matched_blocks)
+            allocated_raw = _allocate_blocks(self._raw_blocks, need_raw, "raw")
+            signed_blocks.extend(allocated_raw)
+        except BaseException:
+            self._free_signed_blocks(signed_blocks)
+            raise
+
+        self._pending.pop(request_id, None)
         self._prefix_sink_hits += matched_sink
         self._prefix_sealed_hits += matched_sealed
-        matched_blocks = len(signed_blocks)
-        need_raw = max(0, target_blocks - matched_blocks)
-        for _ in range(need_raw):
-            signed_blocks.append(self._raw_blocks.allocate())
-
         computed_init = (
             len(tokens) if allocate_tokens is None else matched_blocks * SEALKV_BLOCK_SIZE
         )
@@ -389,11 +428,13 @@ class SealKVSessionManager:
         if request_id in self._pending:
             self._activate_pending(request_id, len(self._pending[request_id][0]))
         req = self._requests[request_id]
-        req.token_ids.extend(int(t) for t in new_token_ids)
+        appended = [int(t) for t in new_token_ids]
+        need_total = div_ceil(len(req.token_ids) + len(appended), SEALKV_BLOCK_SIZE)
+        extra = max(0, need_total - len(req.signed_blocks))
+        new_blocks = _allocate_blocks(self._raw_blocks, extra, "raw")
+        req.token_ids.extend(appended)
         req.computed_tokens = max(req.computed_tokens, len(req.token_ids))
-        need_total = div_ceil(len(req.token_ids), SEALKV_BLOCK_SIZE)
-        while len(req.signed_blocks) < need_total:
-            req.signed_blocks.append(self._raw_blocks.allocate())
+        req.signed_blocks.extend(new_blocks)
         return tuple(req.signed_blocks)
 
     def seal_eligible(
@@ -415,11 +456,16 @@ class SealKVSessionManager:
         req = self._requests.get(request_id)
         if req is None:
             return 0
-        if computed_tokens is not None:
-            req.computed_tokens = max(req.computed_tokens, computed_tokens)
-            effective_tokens = min(len(req.token_ids), req.computed_tokens)
-        else:
-            effective_tokens = len(req.token_ids)
+        new_computed = (
+            max(req.computed_tokens, computed_tokens)
+            if computed_tokens is not None
+            else req.computed_tokens
+        )
+        effective_tokens = (
+            min(len(req.token_ids), new_computed)
+            if computed_tokens is not None
+            else len(req.token_ids)
+        )
         full_blocks = min(effective_tokens // SEALKV_BLOCK_SIZE, len(req.signed_blocks))
         digests: list[bytes] = []
         if self._prefix is not None and full_blocks > 0:
@@ -442,20 +488,34 @@ class SealKVSessionManager:
         dst_sealed_ids: list[int] = []
         reused_pairs: list[tuple[int, int, int]] = []
 
-        for idx in range(self._spec.sink_blocks, seal_end):
-            entry = req.signed_blocks[idx]
-            if entry > 0:
-                # Deduplicate against an already-sealed identical prefix block from another request
-                if self._prefix is not None and idx < len(digests):
-                    existing = self._sealed_blocks.lookup(digests[idx])
-                    if existing is not None:
-                        self._sealed_blocks.touch(existing)
-                        reused_pairs.append((idx, entry, existing))
-                        continue
-                to_seal_logical.append(idx)
-                src_raw_ids.append(entry)
-                dst_sealed_ids.append(self._sealed_blocks.allocate())
+        try:
+            for idx in range(self._spec.sink_blocks, seal_end):
+                entry = req.signed_blocks[idx]
+                if entry > 0:
+                    # Deduplicate against an already-sealed identical prefix block.
+                    if self._prefix is not None and idx < len(digests):
+                        existing = self._sealed_blocks.lookup(digests[idx])
+                        if existing is not None:
+                            self._sealed_blocks.touch(existing)
+                            reused_pairs.append((idx, entry, existing))
+                            continue
+                    to_seal_logical.append(idx)
+                    src_raw_ids.append(entry)
 
+            dst_sealed_ids = _allocate_blocks(self._sealed_blocks, len(to_seal_logical), "sealed")
+            if to_seal_logical:
+                torch = require_torch(capability="sealkv")
+                src_t = torch.tensor(src_raw_ids, dtype=torch.int32, device=self._pool.device)
+                dst_t = torch.tensor(dst_sealed_ids, dtype=torch.int32, device=self._pool.device)
+                self._pool.seal_blocks_all_layers(src_t, dst_t)
+        except BaseException:
+            for sealed_id in dst_sealed_ids:
+                self._sealed_blocks.free(sealed_id)
+            for _, _, existing_sealed in reused_pairs:
+                self._sealed_blocks.free(existing_sealed)
+            raise
+
+        req.computed_tokens = new_computed
         for idx, raw_id, existing_sealed in reused_pairs:
             req.signed_blocks[idx] = -existing_sealed
             req.registered_blocks.add(idx)
@@ -464,11 +524,6 @@ class SealKVSessionManager:
 
         if not to_seal_logical:
             return len(reused_pairs)
-
-        torch = require_torch(capability="sealkv")
-        src_t = torch.tensor(src_raw_ids, dtype=torch.int32, device=self._pool.device)
-        dst_t = torch.tensor(dst_sealed_ids, dtype=torch.int32, device=self._pool.device)
-        self._pool.seal_blocks_all_layers(src_t, dst_t)
 
         # Flip block_table entries to negative sealed IDs, register digests, and free raw blocks!
         for idx, raw_id, sealed_id in zip(
@@ -518,9 +573,14 @@ class SealKVSessionManager:
         """Allocate destination sealed blocks and scatter incoming RDMA slabs directly on GPU."""
         torch = require_torch(capability="sealkv")
         count = len(descriptor.block_ids)
-        dst_ids = [self._sealed_blocks.allocate() for _ in range(count)]
-        dst_t = torch.tensor(dst_ids, dtype=torch.int32, device=self._pool.device)
-        self._pool.unpack_rdma_slab(layer_id, k_slab, v_slab, dst_t, descriptor)
+        dst_ids = _allocate_blocks(self._sealed_blocks, count, "sealed")
+        try:
+            dst_t = torch.tensor(dst_ids, dtype=torch.int32, device=self._pool.device)
+            self._pool.unpack_rdma_slab(layer_id, k_slab, v_slab, dst_t, descriptor)
+        except BaseException:
+            for dst_id in dst_ids:
+                self._sealed_blocks.free(dst_id)
+            raise
         return tuple(dst_ids)
 
     def release(self, request_id: str) -> None:
@@ -529,11 +589,7 @@ class SealKVSessionManager:
         req = self._requests.pop(request_id, None)
         if req is None:
             return
-        for entry in req.signed_blocks:
-            if entry > 0:
-                self._raw_blocks.free(entry)
-            elif entry < 0:
-                self._sealed_blocks.free(-entry)
+        self._free_signed_blocks(req.signed_blocks)
 
     def has_request(self, request_id: str) -> bool:
         """Return True if ``request_id`` is currently tracked (active or pending)."""
@@ -545,8 +601,8 @@ class SealKVSessionManager:
             self._activate_pending(request_id, total_tokens)
         req = self._requests[request_id]
         need = div_ceil(max(1, total_tokens), SEALKV_BLOCK_SIZE)
-        while len(req.signed_blocks) < need:
-            req.signed_blocks.append(self._raw_blocks.allocate())
+        extra = max(0, need - len(req.signed_blocks))
+        req.signed_blocks.extend(_allocate_blocks(self._raw_blocks, extra, "raw"))
 
     def trim_tail(self, request_id: str) -> None:
         """Free any speculative tail blocks beyond committed ``len(token_ids)``."""
