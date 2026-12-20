@@ -6,12 +6,9 @@ import asyncio
 import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import aiohttp
 import pytest
-from aiohttp import web
-from aiohttp.test_utils import TestServer
 
 from ayaka.mcp.client import McpClient
 from ayaka.mcp.config import (
@@ -23,6 +20,10 @@ from ayaka.mcp.config import (
 )
 from ayaka.mcp.connection import open_connection
 from ayaka.mcp.errors import McpConnectionClosedError
+
+if TYPE_CHECKING:
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
 
 pytestmark = pytest.mark.integration
 
@@ -139,6 +140,8 @@ class HttpPeer:
         self.deleted = False
 
     async def post(self, request: web.Request) -> web.StreamResponse:
+        from aiohttp import web
+
         body = await request.json()
         self.requests.append(("POST", dict(request.headers), body))
         if self.expired and "Mcp-Session-Id" in request.headers:
@@ -167,6 +170,8 @@ class HttpPeer:
         return web.json_response(_json(rid, {"content": [{"type": "text", "text": "plain"}]}))
 
     async def get(self, request: web.Request) -> web.StreamResponse:
+        from aiohttp import web
+
         self.requests.append(("GET", dict(request.headers), None))
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await response.prepare(request)
@@ -176,11 +181,16 @@ class HttpPeer:
         return response
 
     async def delete(self, request: web.Request) -> web.Response:
+        from aiohttp import web
+
         self.deleted = True
         return web.Response()
 
 
 async def _http_server(peer: HttpPeer) -> TestServer:
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
     app = web.Application()
     app.router.add_route("POST", "/mcp", peer.post)
     app.router.add_route("GET", "/mcp", peer.get)
@@ -191,6 +201,8 @@ async def _http_server(peer: HttpPeer) -> TestServer:
 
 
 def test_http_session_headers_sse_answer_among_notifications_and_server_push() -> None:
+    pytest.importorskip("aiohttp")
+
     async def main() -> None:
         peer = HttpPeer()
         server = await _http_server(peer)
@@ -232,6 +244,8 @@ def test_http_session_headers_sse_answer_among_notifications_and_server_push() -
 
 
 def test_http_session_expiry_closes_the_connection_so_the_client_reconnects() -> None:
+    pytest.importorskip("aiohttp")
+
     async def main() -> str:
         peer = HttpPeer()
         server = await _http_server(peer)
@@ -255,6 +269,10 @@ def test_http_session_expiry_closes_the_connection_so_the_client_reconnects() ->
 
 
 def test_websocket_overlapping_calls_and_server_close() -> None:
+    aiohttp = pytest.importorskip("aiohttp")
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
     async def main() -> tuple[list[str], str, str]:
         seen_auth: list[str] = []
 
