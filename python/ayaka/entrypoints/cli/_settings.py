@@ -52,6 +52,8 @@ SERVER_FLAGS: Final = (
     ("stall_timeout", "stall_seconds"),
     ("normalize_prompts", "normalize_prompts"),
     ("overlong_policy", "overlong_policy"),
+    ("mcp_enabled", "mcp_enabled"),
+    ("mcp_allow_write", "mcp_allow_write"),
 )
 
 
@@ -78,6 +80,12 @@ def server_config(args: argparse.Namespace) -> ServerConfig:
         values["api_key"] = args.api_key
     elif args.api_key_file is not None:
         values["api_key"] = read_key(args.api_key_file)
+    if args.admin_api_key is not None and args.admin_api_key_file is not None:
+        raise InvalidRequestError("give --admin-api-key or --admin-api-key-file, not both")
+    if args.admin_api_key is not None:
+        values["admin_api_key"] = args.admin_api_key
+    elif args.admin_api_key_file is not None:
+        values["admin_api_key"] = read_key(args.admin_api_key_file)
     config = ServerConfig.from_mapping(values)
     # Unknown parser names fail here, before anything loads.
     if config.reasoning_parser is not None:
@@ -106,6 +114,8 @@ def flag_values(args: argparse.Namespace) -> dict[str, object]:
             values[key] = value
     if args.api_key is not None or args.api_key_file is not None:
         values["api_key"] = "set"
+    if args.admin_api_key is not None or args.admin_api_key_file is not None:
+        values["admin_api_key"] = "set"
     return values
 
 

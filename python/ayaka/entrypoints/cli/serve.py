@@ -164,7 +164,7 @@ async def serve(
     stop = stop if stop is not None else asyncio.Event()
     serving = Serving(config, model_name=model_name)
     runner = web.AppRunner(
-        create_app(serving),
+        create_app(serving, stop_event=stop),
         handler_cancellation=True,
         access_log=None,
         shutdown_timeout=_HTTP_SHUTDOWN_SECONDS,

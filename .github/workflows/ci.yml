@@ -172,7 +172,11 @@ jobs:
           prune-cache: false  # keep the prebuilt torch wheel; see the note at the top
           save-cache: ${{ github.ref == 'refs/heads/main' }}
       - run: uv sync --extra cpu --extra serve --extra structured --group sdk
-      - run: uv run pytest -m integration tests/e2e/test_serving.py tests/mcp/test_transports_integration.py
+      - run: >-
+          uv run pytest -m integration
+          tests/e2e/test_serving.py
+          tests/mcp/test_transports_integration.py
+          tests/entrypoints/test_mcp_integration.py
 
   build:
     name: build

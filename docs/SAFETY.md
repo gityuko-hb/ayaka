@@ -49,3 +49,17 @@ written anywhere unless you ask:
   the network could then use the model.
 - The key is never printed by `serve`'s start-up lines, by `ayaka connect` (its diffs and reports redact it) or in
   `--observe` recordings.
+
+## Local MCP server (`ayaka mcp` and `ayaka serve --mcp`)
+
+- The Model Context Protocol server is **opt-in**: without `--mcp` on `ayaka serve`, `/mcp` is not mounted and
+  returns 404.
+- **Read-only by default**: `plan`, `doctor`, `status`, and `connect` (`show` / `check`) are read-only. Write and
+  control operations (`stop`, `bench`, and `connect` with `mode="write"`) are refused unless `--mcp-allow-write`
+  (on `serve`) or `--allow-write` (on `ayaka mcp`) is explicitly enabled.
+- **Loopback and admin-key boundary**: enabling `--mcp-allow-write` over HTTP requires `--admin-api-key` or
+  `--admin-api-key-file` (checked in constant time via `x-admin-api-key` or `Authorization: Bearer`). Binding HTTP
+  MCP to a non-loopback address without `--api-key` or `--admin-api-key` is refused at start-up. HTTP MCP also
+  rejects requests carrying untrusted `Origin` headers with 403 to prevent local browser DNS-rebinding attacks.
+- `connect` writes only to the registered tool's configuration path with an automatic backup, and redacts API keys
+  from all tool responses. Neither `--api-key` nor `--admin-api-key` is printed by `ayaka config show` or `status`.

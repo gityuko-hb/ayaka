@@ -112,6 +112,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "config": _config_show,
             "connect": _connect,
             "bench": _bench,
+            "mcp": _mcp,
             "replay": _replay,
             "engine-server": _engine_server,
             "render-server": _render_server,
@@ -346,6 +347,76 @@ def _connect(args: argparse.Namespace) -> int:
     from ayaka.entrypoints.cli.connect.command import connect_command
 
     return connect_command(args)
+
+
+def _mcp(args: argparse.Namespace) -> int:
+    import asyncio
+
+    from ayaka.entrypoints.cli._settings import read_key
+    from ayaka.entrypoints.mcp.policy import McpAccessPolicy, is_loopback_address
+    from ayaka.entrypoints.mcp.server import McpServer
+    from ayaka.entrypoints.mcp.tools import McpServerContext, build_default_tools
+
+    api_key = read_key(args.api_key_file) if args.api_key_file is not None else None
+    admin_key = read_key(args.admin_api_key_file) if args.admin_api_key_file is not None else None
+    if args.transport == "http":
+        if args.allow_write and admin_key is None:
+            raise ConfigError(
+                "mcp.admin_api_key",
+                "REQUIRED",
+                "ayaka mcp --transport http --allow-write requires --admin-api-key-file",
+            )
+        if not is_loopback_address(args.host) and api_key is None and admin_key is None:
+            raise ConfigError(
+                "mcp.api_key",
+                "REQUIRED",
+                "non-loopback HTTP MCP requires --api-key-file or --admin-api-key-file",
+            )
+        from ayaka.utils.import_utils import require_module
+
+        require_module(
+            "aiohttp", capability="ayaka mcp --transport http", remedy="uv sync --extra serve"
+        )
+        from ayaka.entrypoints.mcp.http import serve_mcp_http
+
+        policy = McpAccessPolicy(
+            transport="http",
+            allow_write=bool(args.allow_write),
+            api_key=api_key,
+            admin_api_key=admin_key,
+        )
+        context = McpServerContext(
+            server_url=args.server_url,
+            api_key=api_key,
+            admin_api_key=admin_key,
+        )
+        server = McpServer(build_default_tools(context), policy=policy)
+        asyncio.run(
+            serve_mcp_http(
+                server,
+                host=args.host,
+                port=args.port,
+                on_ready=lambda h, p: say(f"MCP HTTP server listening on http://{h}:{p}/mcp"),
+            )
+        )
+        return EXIT_OK
+
+    from ayaka.entrypoints.mcp.stdio import run_stdio_server
+
+    policy = McpAccessPolicy(
+        transport="stdio",
+        allow_write=bool(args.allow_write),
+        api_key=api_key,
+        admin_api_key=admin_key,
+    )
+    context = McpServerContext(
+        server_url=args.server_url,
+        api_key=api_key,
+        admin_api_key=admin_key,
+    )
+    server = McpServer(build_default_tools(context), policy=policy)
+    asyncio.run(run_stdio_server(server))
+    return EXIT_OK
 
 
 def _engine_server(args: argparse.Namespace) -> int:
