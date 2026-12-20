@@ -103,7 +103,7 @@ def encode_truncated_chat(
         conversation,
         fits,
         max_prompt_tokens=max_prompt_tokens,
-        config=config,
+        config=config if config is not None else _STRICT_LIMIT_CONFIG,
         protocol=protocol,
     )
     return service.encode(trimmed.template_data(), EncodeOptions(max_output_tokens=1), vouch=vouch)
@@ -132,7 +132,8 @@ def render_truncated_chat(
         request.conversation,
         fits,
         max_prompt_tokens=max_prompt_tokens,
-        config=config,
+        config=config if config is not None else _STRICT_LIMIT_CONFIG,
         protocol=protocol,
     )
-    return renderer.render(replace(request, conversation=trimmed), vouch=vouch)
+    rendered = renderer.render(replace(request, conversation=trimmed), vouch=vouch)
+    return replace(rendered, conversation=trimmed)

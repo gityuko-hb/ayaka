@@ -326,7 +326,7 @@ class TestFuzzProtocolInvariants:
             conv, costs = _random_conversation(rng)
             assert verify_protocol_invariants(conv, protocol=protocol) == []
 
-            exchanges = group_exchanges(conv.turns, require_user_start=(protocol == "anthropic"))
+            exchanges = group_exchanges(conv.turns, require_user_start=True)
             last_cost = sum(costs[id(t)] for t in exchanges[-1].turns)
             total_cost = sum(costs[id(t)] for t in conv.turns)
             # Pick a limit that fits the final exchange while frequently forcing compaction.
@@ -428,5 +428,133 @@ class TestAnthropicHttpCompaction:
                 body = await resp.json()
                 assert body["role"] == "assistant"
                 assert body["content"][0]["text"] == "Short answer."
+
+        asyncio.run(main())
+
+    def test_transitive_interleaved_tool_calls_stay_in_one_atomic_unit(self) -> None:
+        turns = (
+            Turn(role="user", text="start"),
+            Turn(role="assistant", text="", tool_calls=(ToolCall("c1", "f1", {}),)),
+            Turn(role="user", text="u1"),
+            Turn(role="assistant", text="", tool_calls=(ToolCall("c2", "f2", {}),)),
+            Turn(role="tool", text="r1", tool_call_id="c1", name="f1"),
+            Turn(role="user", text="u2"),
+            Turn(role="tool", text="r2", tool_call_id="c2", name="f2"),
+            Turn(role="user", text="final"),
+        )
+        units = group_exchanges(turns, require_user_start=False)
+        # turns[1..6] must stay in ONE unit so c2's tool result is never orphaned
+        tool_unit = [u for u in units if "c1" in u.call_ids]
+        assert len(tool_unit) == 1
+        assert tool_unit[0].call_ids == frozenset({"c1", "c2"})
+        assert any(t.tool_call_id == "c2" for t in tool_unit[0].turns)
+
+    def test_verify_invariants_handles_duplicate_call_ids_and_anthropic_user_text_before_tool(
+        self,
+    ) -> None:
+        dup_conv = Conversation(
+            system=None,
+            turns=(
+                Turn(role="user", text="go"),
+                Turn(
+                    role="assistant",
+                    text="",
+                    tool_calls=(ToolCall("dup", "f", {}), ToolCall("dup", "f", {})),
+                ),
+                Turn(role="tool", text="r1", tool_call_id="dup", name="f"),
+                Turn(role="tool", text="r2", tool_call_id="dup", name="f"),
+            ),
+        )
+        assert verify_protocol_invariants(dup_conv, protocol="openai") == []
+
+        anthropic_interleaved = Conversation(
+            system=None,
+            turns=(
+                Turn(role="user", text="go"),
+                Turn(role="assistant", text="", tool_calls=(ToolCall("c1", "f", {}),)),
+                Turn(role="user", text="Output:"),
+                Turn(role="tool", text="ok", tool_call_id="c1", name="f"),
+            ),
+        )
+        assert verify_protocol_invariants(anthropic_interleaved, protocol="anthropic") == []
+
+    def test_openai_compaction_keeps_leading_user_turn_by_default(self) -> None:
+        conv = Conversation(
+            system="sys",
+            turns=(
+                Turn(role="user", text="u1 " + "x" * 100),
+                Turn(role="assistant", text="a1 " + "y" * 100),
+                Turn(role="user", text="u2"),
+                Turn(role="assistant", text="a2"),
+                Turn(role="user", text="u3"),
+            ),
+        )
+
+        def measure(c: Conversation) -> tuple[bool, int]:
+            tokens = sum(len(t.text) for t in c.turns)
+            return tokens <= 20, tokens
+
+        compacted, report = compact_conversation(conv, measure, max_prompt_tokens=20)
+        assert report.compacted
+        assert compacted.turns[0].role == "user"
+
+    def test_stateful_responses_persists_compacted_conversation_in_session_store(
+        self, tmp_path: Path
+    ) -> None:
+        pytest.importorskip("torch")
+        pytest.importorskip("aiohttp")
+        from serving_support import script, serve, write_long_gpt2
+
+        checkpoint_dir = write_long_gpt2(tmp_path / "long-gpt2-stateful")
+
+        async def main() -> None:
+            cfg = ServerConfig(overlong_policy="truncate")
+            async with serve(
+                checkpoint_dir,
+                scripts=[script("a1"), script("a2"), script("a3")],
+                num_blocks=None,
+                config=cfg,
+            ) as (client, serving, _):
+                r1 = await client.post(
+                    "/v1/responses",
+                    json={
+                        "model": "tiny",
+                        "instructions": "sys",
+                        "input": "turn one " + "x" * 400,
+                        "max_output_tokens": 4,
+                        "store": True,
+                        "truncation": "auto",
+                    },
+                )
+                assert r1.status == 200
+                id1 = (await r1.json())["id"]
+                r2 = await client.post(
+                    "/v1/responses",
+                    json={
+                        "model": "tiny",
+                        "previous_response_id": id1,
+                        "input": "turn two " + "y" * 400,
+                        "max_output_tokens": 4,
+                        "truncation": "auto",
+                    },
+                )
+                assert r2.status == 200
+                id2 = (await r2.json())["id"]
+                r3 = await client.post(
+                    "/v1/responses",
+                    json={
+                        "model": "tiny",
+                        "previous_response_id": id2,
+                        "input": "turn three " + "z" * 400,
+                        "max_output_tokens": 4,
+                        "truncation": "auto",
+                    },
+                )
+                assert r3.status == 200
+                id3 = (await r3.json())["id"]
+                rec3 = serving.sessions.get(id3)
+                assert rec3 is not None
+                # Uncompacted has 6 turns; persisted session must hold compacted turns
+                assert len(rec3.conversation.turns) < 6
 
         asyncio.run(main())
