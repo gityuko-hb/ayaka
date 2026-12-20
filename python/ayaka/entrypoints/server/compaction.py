@@ -14,6 +14,7 @@ Compaction drops oldest turns in atomic units so that:
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -64,13 +65,15 @@ class CompactionConfig:
     preserve_recent_exchanges: int = 1
 
     def __post_init__(self) -> None:
+        if isinstance(self.high_watermark, bool) or isinstance(self.target_watermark, bool):
+            raise ValueError("compaction watermarks must be floats, not booleans")
         if not (0.0 < self.target_watermark <= self.high_watermark <= 1.0):
             raise ValueError(
                 "compaction watermarks must satisfy "
                 "0 < target_watermark <= high_watermark <= 1.0, "
                 f"got target={self.target_watermark}, high={self.high_watermark}"
             )
-        if self.preserve_recent_exchanges < 1:
+        if isinstance(self.preserve_recent_exchanges, bool) or self.preserve_recent_exchanges < 1:
             raise ValueError(
                 f"preserve_recent_exchanges must be >= 1, got {self.preserve_recent_exchanges}"
             )
@@ -104,22 +107,28 @@ def _group_tool_units(turns: tuple[Turn, ...]) -> list[AtomicExchange]:
             end = index + 1
             while end < total and turns[end].role == "tool":
                 end += 1
-            # If any later tool turn references one of these call_ids (out-of-order / interleaved),
-            # extend the unit so a tool_call_id can never be split across a compaction boundary.
-            if call_ids:
+            # Transitive closure: if any later tool turn references an open call_id, extend
+            # the span, sweep inner assistant call_ids into ``call_ids``, and repeat until fixed.
+            while call_ids:
                 last_ref = end - 1
                 for scan in range(end, total):
                     if turns[scan].role == "tool" and turns[scan].tool_call_id in call_ids:
                         last_ref = scan
-                if last_ref >= end:
-                    end = last_ref + 1
-                    # Also include any trailing tool turns directly attached to that span.
-                    while end < total and turns[end].role == "tool":
-                        end += 1
-                    # Collect any additional assistant call_ids swept into the span.
-                    for inner in turns[index:end]:
-                        if inner.role == "assistant" and inner.tool_calls:
-                            call_ids.update(call.id for call in inner.tool_calls if call.id)
+                if last_ref < end:
+                    break
+                prev_end = end
+                end = last_ref + 1
+                while end < total and turns[end].role == "tool":
+                    end += 1
+                grew = False
+                for inner in turns[prev_end:end]:
+                    if inner.role == "assistant" and inner.tool_calls:
+                        for call in inner.tool_calls:
+                            if call.id and call.id not in call_ids:
+                                call_ids.add(call.id)
+                                grew = True
+                if not grew:
+                    break
             units.append(AtomicExchange(turns=turns[index:end], call_ids=frozenset(call_ids)))
             index = end
         elif current.role == "tool" and units:
@@ -194,7 +203,7 @@ def verify_protocol_invariants(
 
     # Check tool_call <-> tool_result pairing across the entire turn sequence.
     pending_ids: list[str] = []
-    pending_set: set[str] = set()
+    pending_counts: Counter[str] = Counter()
     pending_unnamed = 0
 
     def _flush_pending(where: str) -> None:
@@ -203,7 +212,7 @@ def verify_protocol_invariants(
             missing = ", ".join(pending_ids) if pending_ids else f"{pending_unnamed} unnamed"
             errors.append(f"unmatched tool_call(s) before {where}: {missing}")
             pending_ids.clear()
-            pending_set.clear()
+            pending_counts.clear()
             pending_unnamed = 0
 
     for idx, turn in enumerate(turns):
@@ -213,8 +222,10 @@ def verify_protocol_invariants(
                     f"turn[{idx}]: orphaned tool result (tool_call_id={turn.tool_call_id!r})"
                 )
             elif turn.tool_call_id:
-                if turn.tool_call_id in pending_set:
-                    pending_set.remove(turn.tool_call_id)
+                if pending_counts[turn.tool_call_id] > 0:
+                    pending_counts[turn.tool_call_id] -= 1
+                    if pending_counts[turn.tool_call_id] == 0:
+                        del pending_counts[turn.tool_call_id]
                     pending_ids.remove(turn.tool_call_id)
                 else:
                     errors.append(
@@ -226,7 +237,21 @@ def verify_protocol_invariants(
             elif pending_ids:
                 # Unnamed tool turn matched positionally against earliest pending call.
                 matched = pending_ids.pop(0)
-                pending_set.discard(matched)
+                pending_counts[matched] -= 1
+                if pending_counts[matched] == 0:
+                    del pending_counts[matched]
+            continue
+
+        # Anthropic user messages may place text blocks before tool_result blocks in the same
+        # wire message, parsed as [user(text), tool(result)]. Do not flush pending tool calls
+        # when an Anthropic user turn is immediately followed by matching tool turns.
+        if (
+            protocol == "anthropic"
+            and turn.role == "user"
+            and (pending_ids or pending_unnamed)
+            and idx + 1 < len(turns)
+            and turns[idx + 1].role == "tool"
+        ):
             continue
 
         _flush_pending(f"turn[{idx}] ({turn.role})")
@@ -234,7 +259,7 @@ def verify_protocol_invariants(
             for call in turn.tool_calls:
                 if call.id:
                     pending_ids.append(call.id)
-                    pending_set.add(call.id)
+                    pending_counts[call.id] += 1
                 else:
                     pending_unnamed += 1
 
@@ -282,8 +307,12 @@ def compact_conversation(
         ContextLengthError: If even preserving only ``config.preserve_recent_exchanges``
             cannot fit within ``max_prompt_tokens``.
     """
+    if isinstance(max_prompt_tokens, bool) or max_prompt_tokens < 1:
+        raise ValueError(f"max_prompt_tokens must be >= 1, got {max_prompt_tokens}")
     cfg = config if config is not None else CompactionConfig()
-    user_start = (protocol == "anthropic") if require_user_start is None else require_user_start
+    # Anchor compaction cuts on user turns by default for both Anthropic and OpenAI so strict
+    # alternating chat templates (e.g. Gemma, Mistral) never receive a leading assistant turn.
+    user_start = True if require_user_start is None else require_user_start
 
     fits, initial_tokens = measure(conversation)
     high_limit = max(1, int(max_prompt_tokens * cfg.high_watermark))
@@ -343,16 +372,13 @@ def compact_conversation(
     chosen = best_target
     if chosen is None:
         # Could not reach target_limit without dropping below preserve_recent_exchanges.
-        # Check the maximum allowed drop (closest to target_limit) against max_prompt_tokens.
-        if best_hard is not None and best_hard[1] == max_drop:
+        if best_hard is not None:
             chosen = best_hard
         else:
             last_candidate = candidate_from(max_drop)
             ok, count = measure(last_candidate)
             if ok and count <= max_prompt_tokens:
                 chosen = (last_candidate, max_drop, count)
-            elif best_hard is not None:
-                chosen = best_hard
             else:
                 raise ContextLengthError(
                     prompt_tokens=count,
