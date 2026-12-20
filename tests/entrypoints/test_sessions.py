@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import os
 import stat
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -24,9 +25,6 @@ from ayaka.entrypoints.server.sessions import (
     deserialize_conversation,
     serialize_conversation,
 )
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 pytestmark = pytest.mark.unit
 
@@ -360,3 +358,142 @@ class TestStatefulResponsesHttp:
                 assert cached_hits > 0
 
         asyncio.run(main())
+
+    def test_multimodal_images_round_trip_and_count_toward_byte_budget(
+        self, tmp_path: Path
+    ) -> None:
+        from ayaka.core.multimodal import ImageInput
+
+        raw_img = b"\x89PNG\r\n\x1a\n" + (b"x" * 2048)
+        conv = Conversation(
+            system="vision",
+            turns=(Turn(role="user", text="see", images=(ImageInput(raw_img, "image/png"),)),),
+        )
+        record = SessionRecord.build(
+            response_id="resp_img",
+            previous_response_id=None,
+            model="tiny",
+            conversation=conv,
+            response_body={"id": "resp_img"},
+            prompt_tokens=10,
+            created_at=1000.0,
+            ttl_seconds=60.0,
+        )
+        # Base64-encoded 2048+ byte image MUST be reflected in byte_size
+        assert record.byte_size > len(raw_img)
+
+        # Exceeding max_bytes returns False without storing
+        tiny_store = InMemorySessionStore(
+            SessionConfig(max_sessions=4, max_bytes=1024, ttl_seconds=60.0),
+            clock=lambda: 1000.0,
+        )
+        assert tiny_store.put(record) is False
+        assert tiny_store.count == 0
+
+        # DiskSessionStore round-trips images intact
+        disk = DiskSessionStore(
+            SessionConfig(
+                max_sessions=4, max_bytes=64 * 1024, ttl_seconds=60.0, persist_dir=tmp_path / "img"
+            ),
+            clock=lambda: 1000.0,
+        )
+        assert disk.put(record) is True
+        disk.close()
+        reloaded = DiskSessionStore(
+            SessionConfig(
+                max_sessions=4, max_bytes=64 * 1024, ttl_seconds=60.0, persist_dir=tmp_path / "img"
+            ),
+            clock=lambda: 1001.0,
+        )
+        got = reloaded.get("resp_img")
+        assert got is not None
+        assert len(got.conversation.turns[0].images) == 1
+        assert got.conversation.turns[0].images[0].data == raw_img
+        assert got.conversation.turns[0].images[0].media_type == "image/png"
+
+    def test_disk_store_rejects_mismatched_filename_and_preserves_ram_on_write_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        session_dir = tmp_path / "s"
+        store = DiskSessionStore(
+            SessionConfig(
+                max_sessions=4, max_bytes=64 * 1024, ttl_seconds=60.0, persist_dir=session_dir
+            ),
+            clock=lambda: 1000.0,
+        )
+        rec_a = _sample_record("resp_a", created_at=1000.0, ttl_seconds=60.0)
+        assert store.put(rec_a) is True
+
+        # Simulate disk write failure: existing RAM entry must remain intact
+        def boom(*_args: object, **_kwargs: object) -> None:
+            raise OSError("disk full")
+
+        monkeypatch.setattr(Path, "replace", boom)
+        rec_b = _sample_record("resp_b", created_at=1001.0, ttl_seconds=60.0)
+        with pytest.raises(OSError, match="disk full"):
+            store.put(rec_b)
+        assert store.get("resp_a") is not None
+        assert store.get("resp_b") is None
+
+        # Mismatched filename vs JSON response_id is ignored/unlinked on reload
+        bad_file = session_dir / "resp_fake.json"
+        bad_file.write_bytes(rec_a.serialized_bytes())
+        reloaded = DiskSessionStore(
+            SessionConfig(
+                max_sessions=4, max_bytes=64 * 1024, ttl_seconds=60.0, persist_dir=session_dir
+            ),
+            clock=lambda: 1002.0,
+        )
+        assert not bad_file.exists()
+        assert reloaded.get("resp_a") is not None
+
+    def test_merge_preserves_leading_developer_item_and_decouples_response_id(
+        self, tmp_path: Path
+    ) -> None:
+        from ayaka.entrypoints.server.openai.responses import (
+            _merge_prior_conversation,
+            parse_responses_request,
+        )
+        from ayaka.entrypoints.wire.reader import JsonObject
+
+        prior = Conversation(
+            system="base system",
+            turns=(Turn(role="user", text="hi"), Turn(role="assistant", text="hello")),
+        )
+        incoming = parse_responses_request(
+            JsonObject(
+                {
+                    "model": "tiny",
+                    "previous_response_id": "resp_1",
+                    "input": [
+                        {"role": "developer", "content": "Reply in JSON only"},
+                        {"role": "user", "content": "next"},
+                    ],
+                }
+            )
+        )
+        merged, _ = _merge_prior_conversation(prior, incoming)
+        assert merged.system == "base system"
+        assert any(t.role == "system" and "Reply in JSON only" in t.text for t in merged.turns)
+
+        # Verify response_id is decoupled from x-request-id on live HTTP
+        pytest.importorskip("torch")
+        pytest.importorskip("aiohttp")
+        from serving_support import serve
+        from tiny_model import write_tiny_gpt2
+
+        checkpoint = write_tiny_gpt2(tmp_path / "tiny-id")
+
+        async def check_id() -> None:
+            async with serve(checkpoint.directory) as (client, _, _):
+                resp = await client.post(
+                    "/v1/responses",
+                    json={"model": "tiny", "input": "hi", "max_output_tokens": 2, "store": True},
+                )
+                assert resp.status == 200
+                req_id = resp.headers.get("x-request-id", "")
+                body = await resp.json()
+                assert body["id"].startswith("resp_")
+                assert body["id"] != f"resp_{req_id}"
+
+        asyncio.run(check_id())

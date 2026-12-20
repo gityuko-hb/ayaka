@@ -8,6 +8,7 @@ restarts.
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
@@ -15,10 +16,11 @@ import re
 import tempfile
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
+from ayaka.core.multimodal import ImageInput
 from ayaka.entrypoints.conversation import Conversation, ToolCall, ToolSpec, Turn
 
 if TYPE_CHECKING:
@@ -45,24 +47,34 @@ def _is_safe_id(response_id: str) -> bool:
     return bool(_SAFE_RESPONSE_ID.fullmatch(response_id))
 
 
+def _serialize_turn(turn: Turn) -> dict[str, object]:
+    entry: dict[str, object] = {
+        "role": turn.role,
+        "text": turn.text,
+        "tool_calls": [
+            {"id": tc.id, "name": tc.name, "arguments": dict(tc.arguments)}
+            for tc in turn.tool_calls
+        ],
+        "tool_call_id": turn.tool_call_id,
+        "name": turn.name,
+        "reasoning": turn.reasoning,
+    }
+    if turn.images:
+        entry["images"] = [
+            {
+                "data": base64.b64encode(img.data).decode("ascii"),
+                "media_type": img.media_type,
+            }
+            for img in turn.images
+        ]
+    return entry
+
+
 def serialize_conversation(conversation: Conversation) -> dict[str, object]:
     """Convert a :class:`Conversation` into a JSON-serializable dict preserving exact ordering."""
     return {
         "system": conversation.system,
-        "turns": [
-            {
-                "role": turn.role,
-                "text": turn.text,
-                "tool_calls": [
-                    {"id": tc.id, "name": tc.name, "arguments": dict(tc.arguments)}
-                    for tc in turn.tool_calls
-                ],
-                "tool_call_id": turn.tool_call_id,
-                "name": turn.name,
-                "reasoning": turn.reasoning,
-            }
-            for turn in conversation.turns
-        ],
+        "turns": [_serialize_turn(turn) for turn in conversation.turns],
         "tools": [
             {
                 "name": tool.name,
@@ -105,6 +117,22 @@ def deserialize_conversation(raw: Mapping[str, Any]) -> Conversation:
                             else {},
                         )
                     )
+            images: list[ImageInput] = []
+            raw_images = entry.get("images")
+            if isinstance(raw_images, list):
+                for img in cast("list[Any]", raw_images):
+                    if not isinstance(img, dict):
+                        continue
+                    img_obj = cast("dict[str, Any]", img)
+                    raw_b64 = img_obj.get("data")
+                    media_type = img_obj.get("media_type")
+                    if isinstance(raw_b64, str) and isinstance(media_type, str):
+                        images.append(
+                            ImageInput(
+                                data=base64.b64decode(raw_b64.encode("ascii")),
+                                media_type=media_type,
+                            )
+                        )
             turns.append(
                 Turn(
                     role=role,
@@ -117,6 +145,7 @@ def deserialize_conversation(raw: Mapping[str, Any]) -> Conversation:
                     reasoning=entry["reasoning"]
                     if isinstance(entry.get("reasoning"), str)
                     else None,
+                    images=tuple(images),
                 )
             )
     tools: list[ToolSpec] = []
@@ -154,6 +183,7 @@ class SessionRecord:
     created_at: float
     expires_at: float
     byte_size: int
+    encoded_bytes: bytes | None = field(default=None, repr=False, compare=False)
 
     def to_json_dict(self) -> dict[str, object]:
         """Serialize for persistence or byte-size accounting."""
@@ -167,6 +197,14 @@ class SessionRecord:
             "created_at": self.created_at,
             "expires_at": self.expires_at,
         }
+
+    def serialized_bytes(self) -> bytes:
+        """Return cached UTF-8 JSON bytes for disk persistence without double-encoding."""
+        if self.encoded_bytes is not None:
+            return self.encoded_bytes
+        return json.dumps(self.to_json_dict(), separators=(",", ":"), ensure_ascii=False).encode(
+            "utf-8"
+        )
 
     @classmethod
     def build(
@@ -193,7 +231,7 @@ class SessionRecord:
             "created_at": created_at,
             "expires_at": expires_at,
         }
-        size = len(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+        encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         return cls(
             response_id=response_id,
             previous_response_id=previous_response_id,
@@ -203,7 +241,8 @@ class SessionRecord:
             prompt_tokens=prompt_tokens,
             created_at=created_at,
             expires_at=expires_at,
-            byte_size=size,
+            byte_size=len(encoded),
+            encoded_bytes=encoded,
         )
 
     @classmethod
@@ -252,8 +291,8 @@ class SessionStore(Protocol):
         """Return the active record for ``response_id``, or ``None`` if absent or expired."""
         ...
 
-    def put(self, record: SessionRecord) -> None:
-        """Store ``record``, evicting expired and oldest LRU entries to stay within limits."""
+    def put(self, record: SessionRecord) -> bool:
+        """Store ``record``, evicting expired/LRU entries; returns whether it was stored."""
         ...
 
     def delete(self, response_id: str) -> bool:
@@ -313,10 +352,12 @@ class InMemorySessionStore:
         self._entries.move_to_end(response_id)
         return record
 
-    def put(self, record: SessionRecord) -> None:
+    def put(self, record: SessionRecord) -> bool:
         if not _is_safe_id(record.response_id):
-            return
+            return False
         self._prune_expired()
+        if self._clock() >= record.expires_at:
+            return False
         if record.byte_size > self._config.max_bytes:
             _LOG.warning(
                 "skipping session %s: %d bytes exceeds session_max_bytes (%d)",
@@ -324,7 +365,7 @@ class InMemorySessionStore:
                 record.byte_size,
                 self._config.max_bytes,
             )
-            return
+            return False
         self._remove(record.response_id)
         while self._entries and (
             len(self._entries) >= self._config.max_sessions
@@ -334,6 +375,7 @@ class InMemorySessionStore:
             self._bytes -= oldest.byte_size
         self._entries[record.response_id] = record
         self._bytes += record.byte_size
+        return True
 
     def delete(self, response_id: str) -> bool:
         if not _is_safe_id(response_id):
@@ -377,6 +419,8 @@ class DiskSessionStore(InMemorySessionStore):
         loaded: list[SessionRecord] = []
         for path in sorted(self._dir.glob("resp_*.json")):
             try:
+                if path.stat().st_size > self._config.max_bytes:
+                    continue
                 raw_bytes = path.read_bytes()
                 data = json.loads(raw_bytes.decode("utf-8"))
                 if not isinstance(data, dict):
@@ -386,7 +430,11 @@ class DiskSessionStore(InMemorySessionStore):
                 )
             except (OSError, ValueError, KeyError, TypeError):
                 continue
-            if not _is_safe_id(record.response_id) or now >= record.expires_at:
+            if (
+                not _is_safe_id(record.response_id)
+                or record.response_id != path.stem
+                or now >= record.expires_at
+            ):
                 path.unlink(missing_ok=True)
                 continue
             loaded.append(record)
@@ -412,19 +460,21 @@ class DiskSessionStore(InMemorySessionStore):
             self._unlink(response_id)
         return record
 
-    def put(self, record: SessionRecord) -> None:
+    def put(self, record: SessionRecord) -> bool:
         if not _is_safe_id(record.response_id):
-            return
-        before = set(self._entries)
-        super().put(record)
-        after = set(self._entries)
-        for evicted in before - after:
-            self._unlink(evicted)
-        if record.response_id not in after:
-            return
-        encoded = json.dumps(
-            record.to_json_dict(), separators=(",", ":"), ensure_ascii=False
-        ).encode("utf-8")
+            return False
+        self._prune_expired()
+        if self._clock() >= record.expires_at:
+            return False
+        if record.byte_size > self._config.max_bytes:
+            _LOG.warning(
+                "skipping session %s: %d bytes exceeds session_max_bytes (%d)",
+                record.response_id,
+                record.byte_size,
+                self._config.max_bytes,
+            )
+            return False
+        encoded = record.serialized_bytes()
         handle, tmp_name = tempfile.mkstemp(dir=self._dir, prefix=f".{record.response_id}.")
         tmp_path = Path(tmp_name)
         try:
@@ -435,6 +485,15 @@ class DiskSessionStore(InMemorySessionStore):
         except BaseException:
             tmp_path.unlink(missing_ok=True)
             raise
+        before = set(self._entries)
+        stored = super().put(record)
+        after = set(self._entries)
+        for evicted in before - after:
+            if evicted != record.response_id:
+                self._unlink(evicted)
+        if not stored:
+            self._unlink(record.response_id)
+        return stored
 
     def delete(self, response_id: str) -> bool:
         deleted = super().delete(response_id)

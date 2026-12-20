@@ -208,7 +208,7 @@ def _cors_origin(config: ServerConfig, request: web.Request) -> str | None:
 def _preflight_headers(request: web.Request) -> dict[str, str]:
     asked = request.headers.get("Access-Control-Request-Headers", "")
     return {
-        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
         "Access-Control-Allow-Headers": asked or "Authorization, Content-Type, x-api-key",
         "Access-Control-Max-Age": "600",
     }

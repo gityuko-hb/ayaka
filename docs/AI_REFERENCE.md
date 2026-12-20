@@ -14,7 +14,7 @@ the code or ask before assuming either way.
 | `GET /v1/models` | OpenAI | each served name with `max_model_len`, `max_context_tokens` (what one request can hold on this machine), `prefix_cache` and, when detected from the chat template, `suggested_tool_call_parser` |
 | `POST /v1/chat/completions` | OpenAI Chat Completions | streaming, tools, `n`, logprobs, `response_format` |
 | `POST /v1/completions` | OpenAI Completions | streaming; `echo` and `suffix` are refused; `prompt_logprobs` (not with streaming) |
-| `POST /v1/responses` | OpenAI Responses | stateless: `previous_response_id` and `conversation` are refused; `n` must be 1 |
+| `POST /v1/responses` | OpenAI Responses | stateful via `previous_response_id` and `store` (bounded in-memory LRU/TTL by default, opt-in `--session-dir` on disk); `GET` and `DELETE /v1/responses/{response_id}` inspect or remove stored responses; `conversation` is refused; `n` must be 1 |
 | `POST /v1/messages` | Anthropic Messages | streaming, tools, `system` messages inside `messages`; `n` must be 1 |
 | `POST /v1/messages/count_tokens` | Anthropic | the prompt length of a Messages request |
 | `POST /tokenize` | vLLM's shape | `prompt` or chat `messages` to `{count, max_model_len, tokens}`; `token_strs` with `return_token_strs` |

@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import secrets
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, cast
@@ -82,7 +83,7 @@ from ayaka.entrypoints.wire.sampling import read_priority, read_sampling
 from ayaka.multimodal.png import decode_data_url_image
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from ayaka.core.multimodal import ImageInput
     from ayaka.core.outputs import TokenLogprob
@@ -535,9 +536,16 @@ class ResponsesStreamEncoder:
         public_id: The hex id used to name items.
     """
 
-    def __init__(self, snapshot: _Snapshot, public_id: str) -> None:
+    def __init__(
+        self,
+        snapshot: _Snapshot,
+        public_id: str,
+        *,
+        on_complete: Callable[[dict[str, object], Turn | None], bool] | None = None,
+    ) -> None:
         self._snapshot = snapshot
         self._public = public_id
+        self._on_complete = on_complete
         self._sequence = 0
         self._output: list[dict[str, object]] = []
         self._open: Literal["reasoning", "message"] | None = None
@@ -622,6 +630,11 @@ class ResponsesStreamEncoder:
                 self._snapshot.status, self._snapshot.incomplete = status, incomplete
                 kind = "response.completed" if status == "completed" else "response.incomplete"
                 rendered = self._response()
+                if self._on_complete is not None and not self._on_complete(
+                    rendered, self.assistant_turn()
+                ):
+                    self._snapshot.store = False
+                    rendered = self._response()
                 self.final_response = rendered
                 return frames + self._event(kind, response=rendered)
             case ErrorEvent():
@@ -736,6 +749,10 @@ def _merge_prior_conversation(
         for call in turn.tool_calls:
             call_names[call.id] = call.name
     repaired_turns: list[Turn] = []
+    if not incoming.has_instructions and incoming.conversation.system is not None:
+        # A leading system/developer item in ``input`` landed on ``incoming.conversation.system``;
+        # preserve it as a turn so continuing a session never silently drops developer messages.
+        repaired_turns.append(Turn(role="system", text=incoming.conversation.system))
     for turn in incoming.conversation.turns:
         if turn.role == "tool" and turn.name is None and turn.tool_call_id in call_names:
             repaired_turns.append(dataclasses.replace(turn, name=call_names[turn.tool_call_id]))
@@ -833,7 +850,8 @@ async def create_response(request: web.Request) -> web.StreamResponse:
     prompt = rendered.token_ids
     sampling = responses.sampling.build(serving.output_tokens(len(prompt), responses.max_tokens))
     public_id = request[REQUEST_ID]
-    response_id = f"resp_{public_id}"
+    # Stored session ids stay independent of INFO-logged request ids.
+    response_id = f"resp_{secrets.token_hex(16)}" if responses.store else f"resp_{public_id}"
     generation = await serving.start(
         prompt,
         sampling,
@@ -864,33 +882,11 @@ async def create_response(request: web.Request) -> web.StreamResponse:
         previous_response_id=responses.previous_response_id,
         store=responses.store,
     )
-    try:
-        if responses.stream:
-            encoder = ResponsesStreamEncoder(snapshot, public_id)
-            stream_response = await serving.stream(request, generation, encoder)
-            if responses.store and encoder.final_response is not None:
-                stored_conv = _append_assistant_turn(conversation, encoder.assistant_turn())
-                serving.sessions.put(
-                    SessionRecord.build(
-                        response_id=response_id,
-                        previous_response_id=responses.previous_response_id,
-                        model=serving.model_name,
-                        conversation=stored_conv,
-                        response_body=encoder.final_response,
-                        prompt_tokens=len(prompt),
-                        created_at=time.time(),
-                        ttl_seconds=serving.sessions.ttl_seconds,
-                    )
-                )
-            return stream_response
-        answer = await serving.collect(generation)
-        body = response_body(snapshot, answer, public_id)
-        if responses.store:
-            output_items = cast("list[dict[str, object]]", body["output"])
-            stored_conv = _append_assistant_turn(
-                conversation, _assistant_turn_from_items(output_items)
-            )
-            serving.sessions.put(
+
+    def _persist(body: dict[str, object], assistant_turn: Turn | None) -> bool:
+        stored_conv = _append_assistant_turn(conversation, assistant_turn)
+        try:
+            return serving.sessions.put(
                 SessionRecord.build(
                     response_id=response_id,
                     previous_response_id=responses.previous_response_id,
@@ -902,6 +898,24 @@ async def create_response(request: web.Request) -> web.StreamResponse:
                     ttl_seconds=serving.sessions.ttl_seconds,
                 )
             )
+        except OSError:
+            _LOG.warning("failed to persist session %s", response_id, exc_info=True)
+            return False
+
+    try:
+        if responses.stream:
+            encoder = ResponsesStreamEncoder(
+                snapshot,
+                public_id,
+                on_complete=_persist if responses.store else None,
+            )
+            return await serving.stream(request, generation, encoder)
+        answer = await serving.collect(generation)
+        body = response_body(snapshot, answer, public_id)
+        if responses.store:
+            output_items = cast("list[dict[str, object]]", body["output"])
+            if not _persist(body, _assistant_turn_from_items(output_items)):
+                body["store"] = False
         return web.json_response(body)
     finally:
         serving.finish(generation)
