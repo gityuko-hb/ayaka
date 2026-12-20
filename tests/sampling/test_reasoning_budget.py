@@ -120,12 +120,28 @@ class TestReasoningBudgetController:
             vocab,
         )
         assert ctrl.phase is BudgetPhase.BEFORE_OPEN
-        ctrl.accept([1, 2, 10])
+        ctrl.accept([10])
         assert ctrl.phase is BudgetPhase.IN_REASONING
         ctrl.accept([20, 21, 11])
         assert ctrl.phase is BudgetPhase.CLOSED
         assert ctrl.mask() is None
         assert ctrl.reasoning_tokens == 2
+
+    def test_before_open_expires_when_turn_starts_with_answer_text(self) -> None:
+        vocab = 64
+        ctrl = ReasoningBudgetController(
+            ReasoningBudget(
+                max_reasoning_tokens=2,
+                open_token_ids=(10,),
+                close_token_ids=(11,),
+                starts_inside=False,
+            ),
+            vocab,
+        )
+        # First token diverges from open marker -> permanently CLOSED; later <think> is literal text
+        ctrl.accept([1, 10, 20, 21, 22])
+        assert ctrl.phase is BudgetPhase.CLOSED
+        assert ctrl.mask() is None
 
     def test_multi_token_open_and_close_markers_with_partial_prefix(self) -> None:
         vocab = 128
@@ -139,8 +155,7 @@ class TestReasoningBudgetController:
             ),
             vocab,
         )
-        # Overlapping prefix (10, 10, 11) must match open marker via KMP fallback.
-        ctrl.accept([10, 10, 11])
+        ctrl.accept([10, 11])
         assert ctrl.phase is BudgetPhase.IN_REASONING
 
         # Emit 2 normal tokens + partial close prefix token 20 on token #3 ->
@@ -302,9 +317,9 @@ class TestLogitControlsAndEngineIntegration:
         tokens = outputs[0].outputs[0].token_ids
         assert len(tokens) == 6
         # Tokens 2 and 3 MUST be the forced closing marker sequence (33, 34)
-        # unless the model closed naturally earlier.
-        assert tokens[2:4] == close_seq or any(
-            tokens[i : i + 2] == close_seq for i in range(len(tokens) - 1)
+        # unless the model closed naturally earlier (index <= max_reasoning_tokens=2).
+        assert any(tokens[i : i + 2] == close_seq for i in range(3)), (
+            f"close sequence {close_seq} not emitted within budget of 2 tokens: {tokens}"
         )
 
     def test_serving_resolves_budget_from_effort_and_budget_tokens(self) -> None:
@@ -346,3 +361,74 @@ class TestLogitControlsAndEngineIntegration:
         assert serving.reasoning_budget(ThinkingRequest(effort=ReasoningEffort.NONE)) is None
         # Default (no budget, no effort) returns None
         assert serving.reasoning_budget(ThinkingRequest()) is None
+
+    def test_oov_close_id_and_empty_open_when_not_starts_inside_are_rejected(self) -> None:
+        with pytest.raises(InvalidRequestError, match="open_token_ids"):
+            ReasoningBudget(max_reasoning_tokens=4, close_token_ids=(5,), starts_inside=False)
+        budget = ReasoningBudget(max_reasoning_tokens=1, close_token_ids=(100,), starts_inside=True)
+        with pytest.raises(InvalidRequestError, match="out-of-vocabulary"):
+            ReasoningBudgetController(budget, vocab_size=64)
+
+    def test_disjoint_constraint_and_budget_masks_never_produce_empty_row(self) -> None:
+        torch = pytest.importorskip("torch")
+        import numpy as np
+
+        from ayaka.sampling.logits import LogitRow, _merge_window_masks, build_controls
+
+        vocab = 64
+        rid = RequestId("disjoint")
+        budget_rt = ReasoningBudgetRuntime()
+        budget_rt.admit(
+            rid,
+            ReasoningBudgetController(
+                ReasoningBudget(max_reasoning_tokens=0, close_token_ids=(10,), starts_inside=True),
+                vocab,
+            ),
+        )
+        # Simulate an active constraint mask allowing ONLY token 20 (disjoint from close token 10)
+        c_mask = np.zeros(2, dtype=np.uint32)
+        c_mask[0] = np.uint32(1 << 20)
+        structural: list[np.ndarray[tuple[int, ...], np.dtype[np.uint32]] | None] = [c_mask]
+        row = LogitRow(
+            request_id=rid,
+            params=SamplingParams(max_tokens=4, allowed_token_ids=frozenset({20})),
+            produced=0,
+        )
+        _merge_window_masks(structural, [row], budget_rt, None)
+        assert structural[0] is not None
+        assert bool(structural[0].any())
+        assert _allowed_ids(structural[0], vocab) == [10]
+
+        # Even when allowed_token_ids={20} contradicts close_token_ids=(10,), mask stays non-empty
+        controls = build_controls(
+            [row],
+            vocab_size=vocab,
+            eos_token_ids=(),
+            penalties=None,
+            device=torch.device("cpu"),
+            reasoning_budgets=budget_rt,
+        )
+        assert controls is not None
+        assert controls.bitmask is not None
+        assert int(controls.bitmask.any().item()) == 1
+
+    def test_grpc_generate_request_round_trips_reasoning_budget(self) -> None:
+        from ayaka.entrypoints.grpc.messages import (
+            decode_generate_request,
+            encode_generate_request,
+        )
+
+        budget = ReasoningBudget(
+            max_reasoning_tokens=512,
+            open_token_ids=(10, 11),
+            close_token_ids=(20, 21),
+            starts_inside=False,
+        )
+        req = GenerateRequest(
+            request_id=RequestId("grpc-rb"),
+            prompt=(1, 2, 3),
+            sampling=SamplingParams(max_tokens=32),
+            reasoning_budget=budget,
+        )
+        restored = decode_generate_request(encode_generate_request(req))
+        assert restored.reasoning_budget == budget
