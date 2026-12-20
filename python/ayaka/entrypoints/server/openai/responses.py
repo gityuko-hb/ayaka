@@ -846,6 +846,7 @@ async def create_response(request: web.Request) -> web.StreamResponse:
         ),
         max_tokens=responses.max_tokens,
         truncate=responses.truncation == "auto",
+        protocol="openai",
     )
     prompt = rendered.token_ids
     sampling = responses.sampling.build(serving.output_tokens(len(prompt), responses.max_tokens))

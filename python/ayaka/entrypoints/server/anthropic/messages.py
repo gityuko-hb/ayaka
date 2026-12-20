@@ -265,6 +265,7 @@ async def create_message(request: web.Request) -> web.StreamResponse:
             named_tool_choice=message.named_tool_choice,
         ),
         max_tokens=message.max_tokens,
+        protocol="anthropic",
     )
     prompt = rendered.token_ids
     sampling = message.sampling.build(serving.output_tokens(len(prompt), message.max_tokens))

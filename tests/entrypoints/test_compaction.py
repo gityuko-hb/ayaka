@@ -1,0 +1,432 @@
+"""Unit, watermark, HTTP, and 1,000-seed fuzz tests for turn-safe context compaction."""
+
+from __future__ import annotations
+
+import asyncio
+import itertools
+import random
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+from ayaka.configs.server import ServerConfig
+from ayaka.core.errors import ContextLengthError
+from ayaka.entrypoints.conversation import Conversation, ToolCall, ToolSpec, Turn
+from ayaka.entrypoints.parsers.output import OutputFormat
+from ayaka.entrypoints.server.compaction import (
+    CompactionConfig,
+    ProtocolKind,
+    compact_conversation,
+    group_exchanges,
+    verify_protocol_invariants,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+pytestmark = pytest.mark.unit
+
+
+def _cost_measure(cost_by_turn: dict[int, int], *, base_cost: int = 0) -> tuple[list[int], Any]:
+    """Build a deterministic token-counting callback that tracks call count."""
+    calls = [0]
+
+    def measure(conv: Conversation) -> tuple[bool, int]:
+        calls[0] += 1
+        total = base_cost + sum(cost_by_turn.get(id(t), 1) for t in conv.turns)
+        return True, total
+
+    return calls, measure
+
+
+def _to_anthropic_wire_messages(conversation: Conversation) -> list[dict[str, object]]:
+    """Serialize ``conversation`` into Anthropic ``messages`` payloads to check wire validity."""
+    messages: list[dict[str, object]] = []
+    for turn in conversation.turns:
+        if turn.role == "user":
+            block: dict[str, object] = {"type": "text", "text": turn.text}
+            if messages and messages[-1]["role"] == "user":
+                content = messages[-1]["content"]
+                assert isinstance(content, list)
+                content.append(block)
+            else:
+                messages.append({"role": "user", "content": [block]})
+        elif turn.role == "tool":
+            block = {
+                "type": "tool_result",
+                "tool_use_id": turn.tool_call_id or "",
+                "content": turn.text,
+            }
+            if messages and messages[-1]["role"] == "user":
+                content = messages[-1]["content"]
+                assert isinstance(content, list)
+                content.append(block)
+            else:
+                messages.append({"role": "user", "content": [block]})
+        elif turn.role == "assistant":
+            blocks: list[dict[str, object]] = []
+            if turn.reasoning:
+                blocks.append({"type": "thinking", "thinking": turn.reasoning})
+            if turn.text:
+                blocks.append({"type": "text", "text": turn.text})
+            for call in turn.tool_calls:
+                blocks.append(
+                    {
+                        "type": "tool_use",
+                        "id": call.id,
+                        "name": call.name,
+                        "input": dict(call.arguments),
+                    }
+                )
+            messages.append({"role": "assistant", "content": blocks})
+    return messages
+
+
+def _random_conversation(rng: random.Random) -> tuple[Conversation, dict[int, int]]:
+    """Generate a valid multi-turn coding-agent conversation with random tool chains."""
+    tools = tuple(
+        ToolSpec(
+            name=f"tool_{i}",
+            description=f"Tool {i}",
+            parameters={"type": "object", "properties": {"arg": {"type": "string"}}},
+        )
+        for i in range(rng.randint(1, 3))
+    )
+    turns: list[Turn] = []
+    costs: dict[int, int] = {}
+    call_seq = 0
+    num_exchanges = rng.randint(2, 10)
+
+    for ex_idx in range(num_exchanges):
+        u_turn = Turn(role="user", text=f"user-{ex_idx}-{rng.randint(0, 9999)}")
+        turns.append(u_turn)
+        costs[id(u_turn)] = rng.randint(4, 25)
+
+        if ex_idx == num_exchanges - 1 and rng.random() < 0.7:
+            # Leave the final turn as the pending user prompt.
+            break
+
+        # 0..3 hops of parallel tool calls before the assistant answers
+        hops = rng.randint(0, 3)
+        for hop in range(hops):
+            n_calls = rng.randint(1, 5)
+            calls: list[ToolCall] = []
+            for _ in range(n_calls):
+                call_seq += 1
+                tool_name = rng.choice(tools).name
+                calls.append(
+                    ToolCall(
+                        id=f"call_{call_seq}",
+                        name=tool_name,
+                        arguments={"arg": f"v{call_seq}"},
+                    )
+                )
+            a_tool = Turn(
+                role="assistant",
+                text="" if rng.random() < 0.5 else f"calling-{ex_idx}-{hop}",
+                tool_calls=tuple(calls),
+                reasoning=f"think-{ex_idx}-{hop}" if rng.random() < 0.4 else None,
+            )
+            turns.append(a_tool)
+            costs[id(a_tool)] = rng.randint(6, 30)
+
+            # Emit tool results (potentially permuted across parallel calls)
+            order = list(calls)
+            rng.shuffle(order)
+            for call in order:
+                t_res = Turn(
+                    role="tool",
+                    text=f"res-{call.id}-{rng.randint(0, 999)}",
+                    tool_call_id=call.id,
+                    name=call.name,
+                )
+                turns.append(t_res)
+                costs[id(t_res)] = rng.randint(4, 25)
+
+        a_final = Turn(
+            role="assistant",
+            text=f"answer-{ex_idx}-{rng.randint(0, 9999)}",
+            reasoning=f"reason-{ex_idx}" if rng.random() < 0.3 else None,
+        )
+        turns.append(a_final)
+        costs[id(a_final)] = rng.randint(4, 25)
+
+    return Conversation(system="sys-exact", turns=tuple(turns), tools=tools), costs
+
+
+class TestCompactionConfig:
+    def test_defaults_and_validation(self) -> None:
+        cfg = CompactionConfig()
+        assert cfg.high_watermark == 0.90
+        assert cfg.target_watermark == 0.70
+        assert cfg.preserve_recent_exchanges == 1
+
+        with pytest.raises(ValueError, match="watermarks"):
+            CompactionConfig(high_watermark=0.6, target_watermark=0.8)
+        with pytest.raises(ValueError, match="watermarks"):
+            CompactionConfig(high_watermark=1.2, target_watermark=0.7)
+        with pytest.raises(ValueError, match="watermarks"):
+            CompactionConfig(high_watermark=0.9, target_watermark=0.0)
+        with pytest.raises(ValueError, match="preserve_recent_exchanges"):
+            CompactionConfig(preserve_recent_exchanges=0)
+
+
+class TestGroupingAndInvariants:
+    def test_parallel_tool_calls_stay_atomic(self) -> None:
+        turns = (
+            Turn(role="user", text="inspect files"),
+            Turn(
+                role="assistant",
+                text="",
+                tool_calls=(
+                    ToolCall("c1", "read", {"path": "a.py"}),
+                    ToolCall("c2", "read", {"path": "b.py"}),
+                    ToolCall("c3", "read", {"path": "c.py"}),
+                ),
+            ),
+            Turn(role="tool", text="A", tool_call_id="c2", name="read"),
+            Turn(role="tool", text="B", tool_call_id="c1", name="read"),
+            Turn(role="tool", text="C", tool_call_id="c3", name="read"),
+            Turn(role="assistant", text="summary"),
+            Turn(role="user", text="next"),
+        )
+        units = group_exchanges(turns, require_user_start=False)
+        assert [len(u.turns) for u in units] == [1, 4, 1, 1]
+        assert units[1].call_ids == frozenset({"c1", "c2", "c3"})
+
+        anthropic_exchanges = group_exchanges(turns, require_user_start=True)
+        assert [len(e.turns) for e in anthropic_exchanges] == [6, 1]
+        assert anthropic_exchanges[0].turns[0].role == "user"
+        assert anthropic_exchanges[1].turns[0].role == "user"
+
+    def test_verify_protocol_invariants_detects_violations(self) -> None:
+        orphan_tool = Conversation(
+            system=None,
+            turns=(
+                Turn(role="tool", text="orphan", tool_call_id="c1", name="read"),
+                Turn(role="user", text="hi"),
+            ),
+        )
+        assert verify_protocol_invariants(orphan_tool, protocol="openai")
+        assert verify_protocol_invariants(orphan_tool, protocol="anthropic")
+
+        missing_result = Conversation(
+            system=None,
+            turns=(
+                Turn(role="user", text="hi"),
+                Turn(role="assistant", text="", tool_calls=(ToolCall("c1", "read", {}),)),
+                Turn(role="user", text="where is it"),
+            ),
+        )
+        assert any("unmatched" in err for err in verify_protocol_invariants(missing_result))
+
+        wrong_id = Conversation(
+            system=None,
+            turns=(
+                Turn(role="user", text="hi"),
+                Turn(role="assistant", text="", tool_calls=(ToolCall("c1", "read", {}),)),
+                Turn(role="tool", text="res", tool_call_id="c999", name="read"),
+            ),
+        )
+        assert any("c999" in err for err in verify_protocol_invariants(wrong_id))
+
+        assistant_first = Conversation(
+            system=None,
+            turns=(Turn(role="assistant", text="hello"), Turn(role="user", text="hi")),
+        )
+        assert verify_protocol_invariants(assistant_first, protocol="openai") == []
+        assert any(
+            "start with 'user'" in err
+            for err in verify_protocol_invariants(assistant_first, protocol="anthropic")
+        )
+
+        consecutive_assistants = Conversation(
+            system=None,
+            turns=(
+                Turn(role="user", text="hi"),
+                Turn(role="assistant", text="a1"),
+                Turn(role="assistant", text="a2"),
+            ),
+        )
+        assert any(
+            "consecutive assistant" in err
+            for err in verify_protocol_invariants(consecutive_assistants, protocol="anthropic")
+        )
+
+    def test_system_and_tools_preserved_and_oversize_raises(self) -> None:
+        tools = (ToolSpec(name="ls", description="list", parameters={"type": "object"}),)
+        t1 = Turn(role="user", text="one")
+        conv = Conversation(system="pinned-system", turns=(t1,), tools=tools)
+        _, measure = _cost_measure({id(t1): 20}, base_cost=90)
+
+        # Even 1 exchange fits hard limit (110 <= 115), though > 90% watermark -> must NOT raise.
+        kept, report = compact_conversation(conv, measure, max_prompt_tokens=115)
+        assert kept == conv
+        assert not report.compacted
+
+        # Exceeding hard limit with only 1 exchange raises ContextLengthError.
+        with pytest.raises(ContextLengthError):
+            compact_conversation(conv, measure, max_prompt_tokens=100)
+
+
+class TestWatermarkPrefixStability:
+    def test_watermark_chunking_keeps_prefix_stable_between_70_and_90_percent(self) -> None:
+        """After compacting to <=70%, subsequent turns up to 90% must not re-compact."""
+        max_prompt = 100
+        cfg = CompactionConfig(high_watermark=0.90, target_watermark=0.70)
+
+        # Build a growing session where each user+assistant exchange costs 10 tokens.
+        turns: list[Turn] = []
+        costs: dict[int, int] = {}
+        compaction_events = 0
+        previous_first_turn: Turn | None = None
+        stable_prefix_turns = 0
+
+        for step in range(1, 20):
+            u = Turn(role="user", text=f"u{step}")
+            a = Turn(role="assistant", text=f"a{step}")
+            turns.append(u)
+            costs[id(u)] = 5
+            conv = Conversation(system="sys", turns=tuple(turns))
+            _, measure = _cost_measure(costs)
+            compacted, report = compact_conversation(
+                conv,
+                measure,
+                max_prompt_tokens=max_prompt,
+                config=cfg,
+                protocol="anthropic",
+            )
+            assert verify_protocol_invariants(compacted, protocol="anthropic") == []
+            if report.compacted:
+                compaction_events += 1
+                assert report.before_tokens > 90
+                assert report.after_tokens <= 70
+                turns = list(compacted.turns)
+            elif previous_first_turn is not None and compacted.turns[0] == previous_first_turn:
+                stable_prefix_turns += 1
+            previous_first_turn = compacted.turns[0]
+
+            turns.append(a)
+            costs[id(a)] = 5
+
+        # Compaction should happen only occasionally (chunked), leaving long stretches of
+        # identical prefix for KV cache reuse.
+        assert compaction_events >= 2
+        assert stable_prefix_turns >= 10
+
+
+class TestFuzzProtocolInvariants:
+    @pytest.mark.parametrize("protocol", ["openai", "anthropic"])
+    def test_1000_seeded_histories_preserve_all_invariants(self, protocol: ProtocolKind) -> None:
+        cfg = CompactionConfig(high_watermark=0.90, target_watermark=0.70)
+        compacted_count = 0
+
+        for seed in range(1000):
+            rng = random.Random(seed)  # noqa: S311  # deterministic fuzz corpus
+            conv, costs = _random_conversation(rng)
+            assert verify_protocol_invariants(conv, protocol=protocol) == []
+
+            exchanges = group_exchanges(conv.turns, require_user_start=(protocol == "anthropic"))
+            last_cost = sum(costs[id(t)] for t in exchanges[-1].turns)
+            total_cost = sum(costs[id(t)] for t in conv.turns)
+            # Pick a limit that fits the final exchange while frequently forcing compaction.
+            limit = rng.randint(max(last_cost, 1), max(total_cost, last_cost) + 5)
+
+            _, measure = _cost_measure(costs)
+            result, report = compact_conversation(
+                conv,
+                measure,
+                max_prompt_tokens=limit,
+                config=cfg,
+                protocol=protocol,
+            )
+
+            # Byte-exact preservation of system and tools.
+            assert result.system == conv.system
+            assert result.tools == conv.tools
+            # Hard budget respected.
+            assert sum(costs[id(t)] for t in result.turns) <= limit
+            # Zero protocol invariant violations.
+            assert verify_protocol_invariants(result, protocol=protocol) == []
+            # Result is always a suffix of original turns.
+            assert conv.turns[len(conv.turns) - len(result.turns) :] == result.turns
+            if report.compacted:
+                compacted_count += 1
+                assert report.dropped_turns == len(conv.turns) - len(result.turns)
+
+            # Verify wire serialization for both OpenAI template_data and Anthropic messages.
+            template_data = result.template_data()
+            assert template_data.messages[0]["role"] == "system"
+            if protocol == "anthropic":
+                wire = _to_anthropic_wire_messages(result)
+                assert wire[0]["role"] == "user"
+                for prev, curr in itertools.pairwise(wire):
+                    assert prev["role"] != curr["role"]
+
+        assert compacted_count > 500
+
+
+class TestAnthropicHttpCompaction:
+    def test_anthropic_messages_truncates_multi_tool_history_safely(self, tmp_path: Path) -> None:
+        pytest.importorskip("torch")
+        pytest.importorskip("aiohttp")
+        from serving_support import script, serve, write_long_gpt2
+
+        checkpoint_dir = write_long_gpt2(tmp_path / "long-gpt2")
+        tool_def = {
+            "name": "read_file",
+            "description": "read a file",
+            "input_schema": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+            },
+        }
+        payload = {
+            "model": "tiny",
+            "max_tokens": 16,
+            "system": "be concise",
+            "tools": [tool_def],
+            "messages": [
+                {"role": "user", "content": "old request " + "x" * 180},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "call_old_1",
+                            "name": "read_file",
+                            "input": {"path": "a.py"},
+                        }
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "call_old_1",
+                            "content": "contents " + "y" * 180,
+                        }
+                    ],
+                },
+                {"role": "assistant", "content": "done reading"},
+                {"role": "user", "content": "latest question"},
+            ],
+        }
+
+        async def main() -> None:
+            cfg = ServerConfig(overlong_policy="truncate")
+            async with serve(
+                checkpoint_dir,
+                output_format=OutputFormat.resolve(tool_calls="hermes"),
+                scripts=[script("Short answer.")],
+                num_blocks=None,
+                config=cfg,
+            ) as (client, _, _):
+                resp = await client.post("/v1/messages", json=payload)
+                assert resp.status == 200, await resp.text()
+                body = await resp.json()
+                assert body["role"] == "assistant"
+                assert body["content"][0]["text"] == "Short answer."
+
+        asyncio.run(main())
