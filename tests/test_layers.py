@@ -29,7 +29,7 @@ PACKAGE_ROOT = ROOT / "python" / "ayaka"
 
 _LAYER_PACKAGES: tuple[tuple[str, ...], ...] = (
     ("core", "utils"),
-    ("configs", "metrics"),
+    ("configs", "metrics", "mcp"),
     ("ops", "device", "memory", "tokenizers", "multimodal", "telemetry"),
     ("weights", "sampling", "adapters"),
     ("layers", "kvcache", "moe"),
