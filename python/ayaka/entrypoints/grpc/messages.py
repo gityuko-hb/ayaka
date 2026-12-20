@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 from ayaka.core.errors import CapabilityError, UnsupportedFeatureError
 from ayaka.core.multimodal import ImageInput, ImageSpan, VisionSpec
 from ayaka.core.outputs import CompletionOutput, RequestMetrics, RequestOutput, Usage
+from ayaka.core.reasoning import ReasoningBudget
 from ayaka.core.request import GenerateRequest
 from ayaka.core.types import FinishReason, RequestId
 from ayaka.engine.seam import EngineHealth, EngineInfo, EngineState
@@ -50,6 +51,7 @@ __all__ = [
     "decode_generate_request",
     "decode_image_input",
     "decode_image_span",
+    "decode_reasoning_budget",
     "decode_request_output",
     "decode_structured_params",
     "decode_vision_spec",
@@ -60,6 +62,7 @@ __all__ = [
     "encode_generate_request",
     "encode_image_input",
     "encode_image_span",
+    "encode_reasoning_budget",
     "encode_request_output",
     "encode_structured_params",
     "encode_vision_spec",
@@ -206,6 +209,26 @@ def decode_vision_spec(data: dict[str, object]) -> VisionSpec:
     )
 
 
+def encode_reasoning_budget(budget: ReasoningBudget) -> dict[str, object]:
+    """Serialize :class:`~ayaka.core.reasoning.ReasoningBudget`."""
+    return {
+        "max_reasoning_tokens": budget.max_reasoning_tokens,
+        "close_token_ids": list(budget.close_token_ids),
+        "open_token_ids": list(budget.open_token_ids),
+        "starts_inside": budget.starts_inside,
+    }
+
+
+def decode_reasoning_budget(data: dict[str, object]) -> ReasoningBudget:
+    """Deserialize :class:`~ayaka.core.reasoning.ReasoningBudget`."""
+    return ReasoningBudget(
+        max_reasoning_tokens=as_int(data.get("max_reasoning_tokens"), 0),
+        close_token_ids=tuple(int(t) for t in cast("list[int]", data.get("close_token_ids") or [])),
+        open_token_ids=tuple(int(t) for t in cast("list[int]", data.get("open_token_ids") or [])),
+        starts_inside=bool(data.get("starts_inside", False)),
+    )
+
+
 def encode_generate_request(request: GenerateRequest) -> dict[str, object]:
     """Serialize :class:`~ayaka.core.request.GenerateRequest`."""
     prompt = request.prompt
@@ -216,6 +239,11 @@ def encode_generate_request(request: GenerateRequest) -> dict[str, object]:
         "sampling": encode_sampling_params(request.sampling),
         "structured": (
             encode_structured_params(request.structured) if request.structured is not None else None
+        ),
+        "reasoning_budget": (
+            encode_reasoning_budget(request.reasoning_budget)
+            if request.reasoning_budget is not None
+            else None
         ),
         "client_request_id": request.client_request_id,
         "priority": request.priority,
@@ -245,6 +273,12 @@ def decode_generate_request(data: dict[str, object]) -> GenerateRequest:
         if isinstance(struct_raw, dict)
         else None
     )
+    budget_raw = data.get("reasoning_budget")
+    reasoning_budget = (
+        decode_reasoning_budget(cast("dict[str, object]", budget_raw))
+        if isinstance(budget_raw, dict)
+        else None
+    )
     images = tuple(
         decode_image_input(item)
         for item in cast("list[dict[str, object]]", data.get("images") or [])
@@ -258,6 +292,7 @@ def decode_generate_request(data: dict[str, object]) -> GenerateRequest:
         prompt=prompt,
         sampling=decode_sampling_params(cast("dict[str, object]", data["sampling"])),
         structured=structured,
+        reasoning_budget=reasoning_budget,
         client_request_id=(
             str(data["client_request_id"])
             if isinstance(data.get("client_request_id"), str)

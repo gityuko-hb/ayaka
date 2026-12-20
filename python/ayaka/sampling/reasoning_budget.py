@@ -21,6 +21,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from ayaka.core.errors import InvalidRequestError
+
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
@@ -94,19 +96,32 @@ class ReasoningBudgetController:
         self._open_lps = _prefix_table(self._open)
         self._close_lps = _prefix_table(self._close)
 
+        # Validate all marker token ids lie inside [0, vocab_size) so close masks are never empty.
+        for token_id in self._close:
+            if not (0 <= token_id < vocab_size):
+                raise InvalidRequestError(
+                    f"close_token_ids contains out-of-vocabulary token id {token_id} "
+                    f"(vocab_size={vocab_size})"
+                )
+        for token_id in self._open:
+            if not (0 <= token_id < vocab_size):
+                raise InvalidRequestError(
+                    f"open_token_ids contains out-of-vocabulary token id {token_id} "
+                    f"(vocab_size={vocab_size})"
+                )
+
         # Precompute one uint32 bitmask per unique close token id (zero hot-loop allocation).
         words = (vocab_size + 31) // 32
         self._close_masks: dict[int, NDArray[np.uint32]] = {}
         for token_id in self._close:
             if token_id not in self._close_masks:
                 arr = np.zeros(words, dtype=np.uint32)
-                if 0 <= token_id < vocab_size:
-                    arr[token_id // 32] = np.uint32(1 << (token_id % 32))
+                arr[token_id // 32] = np.uint32(1 << (token_id % 32))
                 arr.setflags(write=False)
                 self._close_masks[token_id] = arr
 
         # Initial phase
-        if budget.starts_inside or not self._open:
+        if budget.starts_inside:
             initial_phase = (
                 BudgetPhase.FORCING_CLOSE
                 if budget.max_reasoning_tokens == 0
@@ -157,18 +172,23 @@ class ReasoningBudgetController:
             return
 
         if phase is BudgetPhase.BEFORE_OPEN:
-            matched = _advance_match(self._open, self._open_lps, self._open_matched, token_id)
-            if matched == len(self._open):
-                self._open_matched = 0
-                self._close_index = 0
-                self._reasoning_count = 0
-                self._phase = (
-                    BudgetPhase.FORCING_CLOSE
-                    if self._budget.max_reasoning_tokens == 0
-                    else BudgetPhase.IN_REASONING
-                )
+            # Match ReasoningParser / ConstraintMatcher semantics: reasoning may only open at
+            # the start of the assistant turn; diverging closes BEFORE_OPEN permanently so a
+            # literal <think> inside later answer prose/code never triggers forced closure.
+            if token_id == self._open[self._open_matched]:
+                self._open_matched += 1
+                if self._open_matched == len(self._open):
+                    self._open_matched = 0
+                    self._close_index = 0
+                    self._reasoning_count = 0
+                    self._phase = (
+                        BudgetPhase.FORCING_CLOSE
+                        if self._budget.max_reasoning_tokens == 0
+                        else BudgetPhase.IN_REASONING
+                    )
             else:
-                self._open_matched = matched
+                self._open_matched = 0
+                self._phase = BudgetPhase.CLOSED
             return
 
         if phase is BudgetPhase.IN_REASONING:

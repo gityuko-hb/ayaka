@@ -368,7 +368,9 @@ class EngineCore:
                 request.request_id,
                 request.prompt_token_ids,
                 sampling=request.sampling,
-                has_constraint=request.constraint_id is not None,
+                has_constraint=(
+                    request.constraint_id is not None or request.reasoning_budget is not None
+                ),
                 prediction=request.prediction_token_ids,
             )
             self.runner.register_sealkv_prompt(
@@ -441,7 +443,9 @@ class EngineCore:
                     child.request_id,
                     child.prompt_token_ids,
                     sampling=child.sampling,
-                    has_constraint=child.constraint_id is not None,
+                    has_constraint=(
+                        child.constraint_id is not None or child.reasoning_budget is not None
+                    ),
                     prediction=child.prediction_token_ids,
                 )
                 self.runner.register_sealkv_prompt(
