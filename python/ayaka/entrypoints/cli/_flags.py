@@ -29,6 +29,7 @@ def build_parser() -> argparse.ArgumentParser:
     _config_parser(commands)
     _connect_parser(commands)
     _bench_parser(commands)
+    _mcp_parser(commands)
     _engine_server_parser(commands)
     _render_server_parser(commands)
     return parser
@@ -555,6 +556,17 @@ def _server_flags(command: argparse.ArgumentParser) -> None:
         help="read the key from the first line of FILE (keeps it out of the process list)",
     )
     server.add_argument(
+        "--admin-api-key",
+        help="require this key for admin and MCP write/control operations "
+        "(x-admin-api-key or Bearer)",
+    )
+    server.add_argument(
+        "--admin-api-key-file",
+        type=Path,
+        metavar="FILE",
+        help="read the admin key from the first line of FILE (keeps it out of the process list)",
+    )
+    server.add_argument(
         "--cors-origin",
         action="append",
         metavar="ORIGIN",
@@ -626,6 +638,74 @@ def _server_flags(command: argparse.ArgumentParser) -> None:
         default=None,
         help="what to do when a conversation exceeds context or KV capacity (reject)",
     )
+    server.add_argument(
+        "--mcp",
+        dest="mcp_enabled",
+        action="store_true",
+        default=None,
+        help="mount the opt-in local MCP server on /mcp (read-only by default)",
+    )
+    server.add_argument(
+        "--mcp-allow-write",
+        dest="mcp_allow_write",
+        action="store_true",
+        default=None,
+        help="enable MCP write/control tools (stop, bench, connect write); "
+        "requires --mcp and --admin-api-key",
+    )
+
+
+def _mcp_parser(
+    commands: argparse._SubParsersAction[argparse.ArgumentParser],  # pyright: ignore[reportPrivateUsage]
+) -> None:
+    mcp = commands.add_parser(
+        "mcp",
+        help="run Ayaka's local Model Context Protocol (MCP) server",
+        description="Run the opt-in local MCP server exposing plan, doctor, status, connect, "
+        "bench, and stop over stdio (default, standard library only) or loopback Streamable HTTP "
+        "(requires the serve extra). Write/control tools stay disabled unless --allow-write "
+        "is passed.",
+    )
+    mcp.add_argument(
+        "--transport",
+        choices=("stdio", "http"),
+        default="stdio",
+        help="MCP transport: stdio (default) or http (Streamable HTTP on /mcp)",
+    )
+    mcp.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="HTTP bind address for --transport http (127.0.0.1: this machine only)",
+    )
+    mcp.add_argument(
+        "--port",
+        type=int,
+        default=8001,
+        help="HTTP TCP port for --transport http (8001; 0 picks a free port)",
+    )
+    mcp.add_argument(
+        "--allow-write",
+        action="store_true",
+        help="allow MCP write/control tools (connect write, bench, stop); over HTTP also requires "
+        "--admin-api-key-file",
+    )
+    mcp.add_argument(
+        "--server-url",
+        help="URL of a running `ayaka serve` instance inspected by status and connect",
+    )
+    mcp.add_argument(
+        "--api-key-file",
+        type=Path,
+        metavar="FILE",
+        help="read the API key from the first line of FILE (auth for HTTP MCP and server probes)",
+    )
+    mcp.add_argument(
+        "--admin-api-key-file",
+        type=Path,
+        metavar="FILE",
+        help="read the admin API key from the first line of FILE (required for HTTP --allow-write)",
+    )
+    mcp.add_argument("-v", "--verbose", action="count", default=0, help="log more")
 
 
 def _doctor_parser(

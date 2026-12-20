@@ -250,7 +250,7 @@ def config_rows(
             value, source = file_values[name], f"file {file}"
         else:
             value, source = getattr(defaults, name), "default"
-        if name == "api_key":
+        if name in ("api_key", "admin_api_key"):
             text = "set" if value else "not set"
         elif isinstance(value, (list, tuple)):
             items = cast("list[object] | tuple[object, ...]", value)

@@ -93,6 +93,7 @@ _ROUTE_LABELS: Final = (
     "/tokenize",
     "/detokenize",
     "/generate",
+    "/mcp",
 )
 
 type Handler = Callable[[web.Request], Awaitable[web.StreamResponse]]
@@ -165,7 +166,7 @@ async def _middleware(request: web.Request, handler: Handler) -> web.StreamRespo
 
 
 def _authorize(config: ServerConfig, request: web.Request) -> None:
-    if request.path == "/health":
+    if request.path in ("/health", "/mcp"):
         return
     if request.path.startswith("/admin/"):
         admin_key = config.admin_api_key
@@ -251,11 +252,12 @@ async def _models(request: web.Request) -> web.Response:
     return web.json_response({"object": "list", "data": data})
 
 
-def create_app(serving: Serving) -> web.Application:
+def create_app(serving: Serving, *, stop_event: asyncio.Event | None = None) -> web.Application:
     """The aiohttp application for ``serving``.
 
     Args:
         serving: The shared state; attach an engine to it to start answering.
+        stop_event: Optional graceful shutdown event wired into the opt-in MCP ``stop`` tool.
     """
     from ayaka.entrypoints.server.anthropic import messages as anthropic_messages
     from ayaka.entrypoints.server.generate import create_generate
@@ -276,4 +278,25 @@ def create_app(serving: Serving) -> web.Application:
     app.router.add_post("/tokenize", create_tokenize)
     app.router.add_post("/detokenize", create_detokenize)
     app.router.add_post("/generate", create_generate)
+    if serving.config.mcp_enabled:
+        from ayaka.entrypoints.mcp.http import McpHttpBridge
+        from ayaka.entrypoints.mcp.policy import McpAccessPolicy
+        from ayaka.entrypoints.mcp.server import McpServer
+        from ayaka.entrypoints.mcp.tools import McpServerContext, build_default_tools
+
+        policy = McpAccessPolicy(
+            transport="http",
+            allow_write=serving.config.mcp_allow_write,
+            api_key=serving.config.api_key,
+            admin_api_key=serving.config.admin_api_key,
+            allowed_origins=serving.config.cors_origins,
+        )
+        context = McpServerContext(
+            serving=serving,
+            stop_event=stop_event,
+            api_key=serving.config.api_key,
+            admin_api_key=serving.config.admin_api_key,
+        )
+        mcp_server = McpServer(build_default_tools(context), policy=policy)
+        McpHttpBridge(mcp_server, max_body_bytes=serving.config.max_body_bytes).mount(app)
     return app

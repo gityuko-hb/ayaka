@@ -66,6 +66,22 @@ and do not report a step as done without its check's output.
 
 6. Start the tool as the last line of step 5 says (for Codex and OpenCode, with `AYAKA_API_KEY` set to the key).
 
+## Optional: expose Ayaka over local MCP
+
+Agents that support the Model Context Protocol can inspect `plan`, `doctor`, `status`, and `connect` over stdio
+without installing extra packages:
+
+```sh
+uv run ayaka mcp --server-url http://127.0.0.1:8000 --api-key-file ~/.ayaka-key
+```
+
+Or mount Streamable HTTP MCP directly on `ayaka serve` at `/mcp` (read-only by default; add `--mcp-allow-write`
+together with `--admin-api-key-file` to allow `stop`, `bench`, and `connect` writes):
+
+```sh
+uv run ayaka serve MODEL --api-key-file ~/.ayaka-key --mcp
+```
+
 ## What not to do
 
 - Do not put the key on the command line of the server (`--api-key`) on a shared machine: use `--api-key-file`.

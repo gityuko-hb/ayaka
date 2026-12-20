@@ -102,6 +102,8 @@ class ServerConfig(ConfigMixin):
     engine_grpc: str | None = None
     normalize_prompts: bool = True
     overlong_policy: OverlongPolicy = "reject"
+    mcp_enabled: bool = False
+    mcp_allow_write: bool = False
 
     def __post_init__(self) -> None:
         if self.tool_strict_level not in ("auto", "function", "parameter"):  # pyright: ignore[reportUnnecessaryComparison]
@@ -138,6 +140,33 @@ class ServerConfig(ConfigMixin):
                 "server.overlong_policy",
                 "INVALID_CHOICE",
                 f"must be one of {_OVERLONG_POLICIES}",
+            )
+        if not isinstance(self.mcp_enabled, bool):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ConfigError("server.mcp_enabled", "INVALID_TYPE", "must be a boolean")
+        if not isinstance(self.mcp_allow_write, bool):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ConfigError("server.mcp_allow_write", "INVALID_TYPE", "must be a boolean")
+        if self.mcp_allow_write and not self.mcp_enabled:
+            raise ConfigError(
+                "server.mcp_allow_write",
+                "INVALID",
+                "mcp_allow_write requires mcp_enabled=True (--mcp)",
+            )
+        if self.mcp_enabled and self.mcp_allow_write and self.admin_api_key is None:
+            raise ConfigError(
+                "server.admin_api_key",
+                "REQUIRED",
+                "--mcp-allow-write over HTTP requires --admin-api-key or --admin-api-key-file",
+            )
+        if (
+            self.mcp_enabled
+            and not self.is_loopback
+            and self.api_key is None
+            and self.admin_api_key is None
+        ):
+            raise ConfigError(
+                "server.api_key",
+                "REQUIRED",
+                "non-loopback --mcp requires --api-key or --admin-api-key",
             )
 
     @property
