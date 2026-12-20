@@ -170,8 +170,10 @@ impl PdCoordinator {
                     "failed to acquire BlockTransferPin for ({group_idx}, {block_id})"
                 )));
             }
-            self.pin_by_lease
-                .insert(reply.lease_id, (request_id.to_string(), group_idx, block_id));
+            self.pin_by_lease.insert(
+                reply.lease_id,
+                (request_id.to_string(), group_idx, block_id),
+            );
             acquired_pins.push(PinnedBlockLease {
                 group_idx,
                 block_id,
@@ -291,11 +293,7 @@ impl PdCoordinator {
     }
 
     /// Tick `mutex` and reclaim any expired pin leases, returning `(group_idx, block_id)` to unpin.
-    pub fn reap_expired(
-        &mut self,
-        mutex: &mut PdMutexEngine,
-        now_ms: u64,
-    ) -> Vec<(usize, u32)> {
+    pub fn reap_expired(&mut self, mutex: &mut PdMutexEngine, now_ms: u64) -> Vec<(usize, u32)> {
         let expired = mutex.expire_tick(now_ms);
         let mut unpinned = Vec::new();
         for ev in expired {

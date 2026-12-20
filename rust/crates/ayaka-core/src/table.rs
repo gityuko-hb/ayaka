@@ -130,22 +130,20 @@ impl BlockTable {
     /// Number of blocks currently stored for `req` in `group`.
     pub fn num_blocks(&self, req: ReqKey, group: usize) -> Result<usize, CoreError> {
         self.check_group(group)?;
-        let row = self
-            .row_of
-            .get(&req)
-            .copied()
-            .ok_or_else(|| CoreError::InvalidArgument(format!("request {req:?} holds no row")))?;
+        let row =
+            self.row_of.get(&req).copied().ok_or_else(|| {
+                CoreError::InvalidArgument(format!("request {req:?} holds no row"))
+            })?;
         Ok(self.lengths[self.len_index(group, row as usize)] as usize)
     }
 
     /// Slice of block ids held by `req` in `group`.
     pub fn blocks_i32(&self, req: ReqKey, group: usize) -> Result<&[i32], CoreError> {
         self.check_group(group)?;
-        let row = self
-            .row_of
-            .get(&req)
-            .copied()
-            .ok_or_else(|| CoreError::InvalidArgument(format!("request {req:?} holds no row")))?;
+        let row =
+            self.row_of.get(&req).copied().ok_or_else(|| {
+                CoreError::InvalidArgument(format!("request {req:?} holds no row"))
+            })?;
         let used = self.lengths[self.len_index(group, row as usize)] as usize;
         let offset = self.row_offset(group, row as usize);
         Ok(&self.rows[offset..offset + used])
@@ -181,11 +179,10 @@ impl BlockTable {
                 "a block table cannot hold the padding block".to_string(),
             ));
         }
-        let row = self
-            .row_of
-            .get(&req)
-            .copied()
-            .ok_or_else(|| CoreError::InvalidArgument(format!("request {req:?} holds no row")))?;
+        let row =
+            self.row_of.get(&req).copied().ok_or_else(|| {
+                CoreError::InvalidArgument(format!("request {req:?} holds no row"))
+            })?;
         let len_idx = self.len_index(group, row as usize);
         let start = self.lengths[len_idx] as usize;
         let stop = start + block_ids.len();

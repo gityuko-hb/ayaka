@@ -397,7 +397,10 @@ print(json.dumps({"trace": trace, "finished": finished}))
         if ti > 0 {
             rust_json.push_str(", ");
         }
-        rust_json.push_str(&format!("[{}, \"{}\", {}, [", s.step_id, s.mode, s.prefill_count));
+        rust_json.push_str(&format!(
+            "[{}, \"{}\", {}, [",
+            s.step_id, s.mode, s.prefill_count
+        ));
         for (ei, (id, row, rows, pos, logits)) in s.entries.iter().enumerate() {
             if ei > 0 {
                 rust_json.push_str(", ");
