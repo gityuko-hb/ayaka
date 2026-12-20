@@ -3,15 +3,16 @@
 Drives a 100-turn coding-agent loop over ``POST /v1/responses`` using
 ``previous_response_id`` and ``truncation="auto"``, alternating user tasks,
 simulated ``function_call_output`` tool replies (``read_file``, ``edit_file``,
-``run_tests``), and ``reasoning.effort`` levels (``low``, ``medium``, ``high``,
-``max``).
+``run_tests``), and a configurable ``reasoning.effort`` (held constant by default so
+prompt-template effort tags do not bust the KV prefix cache, or ``rotate`` to cycle
+across ``low`` / ``medium`` / ``high`` / ``max``).
 
 Reports JSON summary metrics suitable for PR tables:
 
 - prefix cache reuse (``cached_tokens`` total, turns with cache hit, cache hit ratio),
-- tool-call JSON validity rate (%),
+- tool-call JSON validity rate (``null`` when zero tool calls were observed),
 - per-phase latency stability (p50/p95 TTFT and TPOT across early, mid, and late turns),
-- process RSS (and optional CUDA peak memory if PyTorch CUDA is available).
+- client process peak RSS (POSIX ``resource.getrusage``; ``null`` on Windows).
 
 Usage::
 
@@ -31,6 +32,7 @@ import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import cast
+from urllib.parse import urlsplit
 
 _TOOLS: list[dict[str, object]] = [
     {
@@ -133,10 +135,13 @@ def _stream_response(
     with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
         for raw_line in resp:
             line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-            if line.startswith("event: "):
-                current_event = line[7:].strip()
-            elif line.startswith("data: "):
-                raw_data = line[6:]
+            if not line:
+                current_event = ""
+                continue
+            if line.startswith("event:"):
+                current_event = line[6:].strip()
+            elif line.startswith("data:"):
+                raw_data = line[5:].lstrip(" ")
                 if raw_data == "[DONE]":
                     break
                 frame = cast("dict[str, object]", json.loads(raw_data))
@@ -182,8 +187,18 @@ def run_benchmark(
     max_output_tokens: int,
     api_key: str | None,
     timeout: float,
+    effort_mode: str = "medium",
 ) -> dict[str, object]:
     """Execute the stateful multi-turn coding-agent loop and return the summary report."""
+    parts = urlsplit(base_url)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        raise ValueError(f"--url must be an http:// or https:// URL, got {base_url!r}")
+    if turns < 1:
+        raise ValueError(f"--turns must be >= 1, got {turns}")
+    if max_output_tokens < 1:
+        raise ValueError(f"--max-output-tokens must be >= 1, got {max_output_tokens}")
+    if timeout <= 0:
+        raise ValueError(f"--timeout must be > 0, got {timeout}")
     endpoint = base_url.rstrip("/") + "/v1/responses"
     headers = {"content-type": "application/json"}
     if api_key:
@@ -194,7 +209,7 @@ def run_benchmark(
     pending_tool_outputs: list[dict[str, object]] = []
 
     for turn in range(1, turns + 1):
-        effort = _EFFORTS[(turn - 1) % len(_EFFORTS)]
+        effort = _EFFORTS[(turn - 1) % len(_EFFORTS)] if effort_mode == "rotate" else effort_mode
         if pending_tool_outputs:
             turn_input: object = pending_tool_outputs
             pending_tool_outputs = []
@@ -226,6 +241,9 @@ def run_benchmark(
         response, ttft_ms, total_ms = _stream_response(endpoint, payload, headers, timeout)
         resp_id = str(response.get("id", ""))
         status = str(response.get("status", "unknown"))
+        if status == "failed" or not resp_id:
+            err = response.get("error")
+            raise RuntimeError(f"turn {turn} failed (status={status!r}, error={err!r})")
         usage = cast("dict[str, object]", response.get("usage") or {})
         input_tokens = int(cast("int", usage.get("input_tokens") or 0))
         output_tokens = int(cast("int", usage.get("output_tokens") or 0))
@@ -303,7 +321,7 @@ def run_benchmark(
         "tool_calls": {
             "total": total_calls,
             "valid": valid_calls,
-            "validity_rate": round(valid_calls / total_calls, 4) if total_calls else 1.0,
+            "validity_rate": round(valid_calls / total_calls, 4) if total_calls else None,
         },
         "latency": {
             "early": _phase_stats(results[:third]),
@@ -321,13 +339,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--url", default="http://127.0.0.1:8000", help="Server root URL")
     parser.add_argument("--model", required=True, help="Served model name")
     parser.add_argument("--turns", type=int, default=100, help="Number of turns to execute")
-    parser.add_argument("--max-output-tokens", type=int, default=64, help="Per-turn output cap")
+    parser.add_argument("--max-output-tokens", type=int, default=1024, help="Per-turn output cap")
+    parser.add_argument(
+        "--effort",
+        choices=("minimal", "low", "medium", "high", "max", "rotate"),
+        default="medium",
+        help="Reasoning effort per turn (default: medium; 'rotate' cycles low/medium/high/max)",
+    )
     parser.add_argument("--api-key-file", type=Path, default=None, help="Optional API key file")
     parser.add_argument("--timeout", type=float, default=120.0, help="Per-request timeout (s)")
     parser.add_argument("--out", type=Path, default=None, help="Optional JSON output path")
     args = parser.parse_args(argv)
 
-    api_key = args.api_key_file.read_text(encoding="utf-8").strip() if args.api_key_file else None
+    api_key: str | None = None
+    if args.api_key_file is not None:
+        lines = args.api_key_file.read_text(encoding="utf-8").splitlines()
+        api_key = lines[0].strip() if lines else ""
+        if not api_key:
+            print(f"benchmark failed: empty API key file {args.api_key_file}", file=sys.stderr)
+            return 1
     try:
         report = run_benchmark(
             base_url=args.url,
@@ -336,8 +366,9 @@ def main(argv: list[str] | None = None) -> int:
             max_output_tokens=args.max_output_tokens,
             api_key=api_key,
             timeout=args.timeout,
+            effort_mode=args.effort,
         )
-    except (OSError, RuntimeError, urllib.error.URLError) as exc:
+    except (OSError, RuntimeError, ValueError, urllib.error.URLError) as exc:
         print(f"benchmark failed: {exc}", file=sys.stderr)
         return 1
 

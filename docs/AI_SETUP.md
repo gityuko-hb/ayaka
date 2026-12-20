@@ -30,7 +30,7 @@ and do not report a step as done without its check's output.
    uv run ayaka plan MODEL --device cuda --dtype fp16 --kv-reserve-tokens 32768 --for TOOL
    ```
 
-   **Check:** exit code 0 and a `for` line that says `FITS`. Exit code 5 prints what is short; lower
+   **Check:** exit code 0 and a `for` line that says `FITS` (tools without a recorded prompt floor, such as `pi` and `cline`, print `not measured` and exit 0; for `agy`, skip `--for` and start `ayaka serve` with `--mcp`). Exit code 5 prints what is short; lower
    `--kv-reserve-tokens`, change `--memory-ratio`, or choose a smaller model. A repo id must be in the Hub cache for
    `plan`; download it first with `ayaka run MODEL -p hi` if needed.
 

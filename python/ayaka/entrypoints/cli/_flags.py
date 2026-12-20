@@ -533,7 +533,7 @@ def _plan_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) 
     plan.add_argument(
         "--for",
         dest="for_tool",
-        choices=("claude-code", "codex", "opencode", "pi", "cline", "agy"),
+        choices=("claude-code", "codex", "opencode", "pi", "cline"),
         help="also say whether one request holds this coding tool's measured prompt "
         "(exit 5 when not)",
     )

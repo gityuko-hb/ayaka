@@ -34,7 +34,7 @@ __all__ = [
     "tool_version",
 ]
 
-Protocol = Literal["anthropic", "openai-responses", "openai-chat"]
+Protocol = Literal["anthropic", "openai-responses", "openai-chat", "mcp"]
 
 #: Tokens a tool needs beyond its fixed prompt to do any work: the user's files and the answers.
 CONTEXT_MARGIN_TOKENS: Final = 8192
@@ -298,6 +298,7 @@ def _render_pi(server: ServerInfo, current: str, version: str | None) -> str:
         "api": "openai-completions",
         # Pi resolves $ENV_VAR references so the real key never lands in models.json.
         "apiKey": "$AYAKA_API_KEY" if server.api_key else _KEY_PLACEHOLDER,
+        **({"authHeader": True} if server.api_key else {}),
         "compat": {"supportsReasoningEffort": True},
         "models": models,
     }
@@ -323,7 +324,7 @@ def _render_cline(server: ServerInfo, current: str, version: str | None) -> str:
         provider["contextWindow"] = server.context_tokens
     table["ayaka"] = provider
     config["providers"] = table
-    config["defaultProvider"] = "ayaka"
+    config.setdefault("defaultProvider", "ayaka")
     return json.dumps(config, indent=2) + "\n"
 
 
@@ -336,7 +337,7 @@ def _render_agy(server: ServerInfo, current: str, version: str | None) -> str:
         dict(cast("dict[str, object]", servers)) if isinstance(servers, dict) else {}
     )
     entry: dict[str, object] = {
-        "serverUrl": server.base_url.rstrip("/") + "/mcp",
+        "url": server.base_url.rstrip("/") + "/mcp",
     }
     if server.api_key:
         entry["headers"] = {"Authorization": "Bearer ${AYAKA_API_KEY}"}
@@ -435,7 +436,7 @@ TOOLS: Final[Mapping[str, ToolRecord]] = {
     ),
     "agy": ToolRecord(
         name="agy",
-        protocol="openai-chat",
+        protocol="mcp",
         binary="agy",
         config_home="~/.gemini/config",
         config_home_env="AGY_CONFIG_DIR",
@@ -444,8 +445,8 @@ TOOLS: Final[Mapping[str, ToolRecord]] = {
         render=_render_agy,
         min_context_tokens=None,
         measured=None,
-        verified="antigravity.google/docs (~/.gemini/config/mcp_config.json, mcpServers); "
-        "binary not installed on author machine",
+        verified="Antigravity mcp_servers.md (~/.gemini/config/mcp_config.json, mcpServers.url); "
+        "agy binary not installed on author machine",
         usage="agy   (start ayaka serve with --mcp, then run /mcp in agy)",
         agent="antigravity",
     ),
