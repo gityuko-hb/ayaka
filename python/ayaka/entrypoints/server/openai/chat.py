@@ -424,6 +424,7 @@ async def create_chat_completion(request: web.Request) -> web.StreamResponse:
         tools_in_prompt=bool(conversation.tools),
         parallel_tool_calls=chat.parallel_tool_calls,
         structured=structured,
+        reasoning_budget=serving.reasoning_budget(chat.thinking, rendered=rendered),
         images=conversation.images,
         image_spans=rendered.image_spans,
         rendered=rendered,
