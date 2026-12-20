@@ -653,6 +653,29 @@ def _server_flags(command: argparse.ArgumentParser) -> None:
         help="enable MCP write/control tools (stop, bench, connect write); "
         "requires --mcp and --admin-api-key",
     )
+    server.add_argument(
+        "--session-dir",
+        metavar="DIR",
+        help="opt-in owner-only directory for persisted /v1/responses sessions (off: RAM only)",
+    )
+    server.add_argument(
+        "--session-max-entries",
+        type=int,
+        metavar="N",
+        help="maximum stored /v1/responses sessions retained in LRU cache (256)",
+    )
+    server.add_argument(
+        "--session-max-mb",
+        type=int,
+        metavar="MB",
+        help="maximum serialized session-store size in MiB (128)",
+    )
+    server.add_argument(
+        "--session-ttl",
+        type=float,
+        metavar="S",
+        help="seconds a stored /v1/responses session remains valid before expiring (3600)",
+    )
 
 
 def _mcp_parser(

@@ -61,6 +61,7 @@ from ayaka.entrypoints.server._metrics import ServingMetrics
 from ayaka.entrypoints.server._normalize import Normalizer, identify_client
 from ayaka.entrypoints.server._prompting import PromptPreparation
 from ayaka.entrypoints.server.failures import NotReadyError
+from ayaka.entrypoints.server.sessions import SessionStore, build_session_store
 from ayaka.utils.import_utils import has_module
 
 if TYPE_CHECKING:
@@ -168,6 +169,7 @@ class Serving(PromptPreparation):
         self._preprocess = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ayaka-preprocess")
         self._delivery = ResponseDelivery(config, self.metrics)
         self.watchdog = self._delivery.watchdog
+        self.sessions: SessionStore = build_session_store(config.session)
         self.metrics.progress_age.set_function(self.progress_age)
 
     def normalized(
@@ -249,6 +251,7 @@ class Serving(PromptPreparation):
         if self.llm is not None:
             await self.llm.shutdown(grace)
         self._preprocess.shutdown(wait=False, cancel_futures=True)
+        self.sessions.close()
         return await self._delivery.cut_stuck_streams(flush)
 
     def require_ready(self) -> EngineClient:

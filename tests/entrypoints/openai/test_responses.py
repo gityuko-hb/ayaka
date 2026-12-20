@@ -107,8 +107,8 @@ class TestReading:
     @pytest.mark.parametrize(
         ("body", "error", "match"),
         [
-            ({"previous_response_id": "resp_1"}, InvalidRequestError, "whole conversation"),
-            ({"store": True}, InvalidRequestError, "store: false"),
+            ({"previous_response_id": ""}, InvalidRequestError, "non-empty response id"),
+            ({"conversation": "conv_1"}, InvalidRequestError, "previous_response_id"),
             (
                 {"input": [{"type": "item_reference", "id": "x"}]},
                 InvalidRequestError,

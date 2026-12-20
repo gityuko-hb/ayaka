@@ -196,7 +196,8 @@ ignored with a debug log line. The tables below are generated from the table the
 | `text` | read | text.format: json_object or json_schema, enforced |
 | `truncation` | read | disabled (default) or auto to drop oldest turns to fit context |
 | `n` | read | one answer per request; 1 only |
-| `store` | read | true is refused: this server stores no responses |
+| `store` | read | retain response in the session store for previous_response_id (false by default for standalone requests) |
+| `previous_response_id` | read | continue a stored response without resending prior conversation turns |
 | `metadata` | read | echoed in the response object |
 | `reasoning` | read | reasoning.effort or reasoning.enabled controls request-scoped thinking |
 | `stream_options` | ignore | accounting, caching and output-selection fields with no effect here |
@@ -208,8 +209,7 @@ ignored with a debug log line. The tables below are generated from the table the
 | `background` | refuse | not available on this server |
 | `prompt` | refuse | not available on this server |
 | `max_tool_calls` | refuse | not available on this server |
-| `previous_response_id` | invalid | this server keeps no conversation state; send the whole conversation in input |
-| `conversation` | invalid | this server keeps no conversation state; send the whole conversation in input |
+| `conversation` | invalid | named conversation objects are not supported; use previous_response_id |
 
 `POST /v1/messages`
 

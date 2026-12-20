@@ -54,6 +54,10 @@ SERVER_FLAGS: Final = (
     ("overlong_policy", "overlong_policy"),
     ("mcp_enabled", "mcp_enabled"),
     ("mcp_allow_write", "mcp_allow_write"),
+    ("session_dir", "session_dir"),
+    ("session_max_entries", "session_max_entries"),
+    ("session_max_mb", "session_max_mb"),
+    ("session_ttl", "session_ttl_seconds"),
 )
 
 

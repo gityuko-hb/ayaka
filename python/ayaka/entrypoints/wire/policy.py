@@ -249,7 +249,17 @@ _RESPONSES: Final = EndpointPolicy(
             "truncation",
         ),
         *_rules(Rule.READ, "one answer per request; 1 only", "n"),
-        *_rules(Rule.READ, "true is refused: this server stores no responses", "store"),
+        *_rules(
+            Rule.READ,
+            "retain response in the session store for previous_response_id "
+            "(false by default for standalone requests)",
+            "store",
+        ),
+        *_rules(
+            Rule.READ,
+            "continue a stored response without resending prior conversation turns",
+            "previous_response_id",
+        ),
         *_rules(Rule.READ, "echoed in the response object", "metadata"),
         *_rules(
             Rule.READ,
@@ -268,8 +278,7 @@ _RESPONSES: Final = EndpointPolicy(
         ),
         *_rules(
             Rule.INVALID,
-            "this server keeps no conversation state; send the whole conversation in input",
-            "previous_response_id",
+            "named conversation objects are not supported; use previous_response_id",
             "conversation",
         ),
         *_rules(Rule.REFUSE, _UNAVAILABLE, "background", "prompt", "max_tool_calls"),

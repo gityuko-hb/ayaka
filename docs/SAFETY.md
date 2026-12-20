@@ -27,6 +27,10 @@ written anywhere unless you ask:
 - `--record DIR` (on `serve` and `bench`) writes every request's prompt and output **as token ids** to a session file
   in `DIR`. It is off by default; the file is created owner-only on Linux and macOS. Token ids are the content: anyone
   with the model's tokenizer can read them.
+- Stateful OpenAI Responses (`store: true` / `previous_response_id`) keep session records **in memory only** by
+  default (bounded by `--session-max-entries`, `--session-max-mb`, and `--session-ttl`), so nothing is written to disk.
+  Passing `--session-dir DIR` on `ayaka serve` opts into persisting stored response records to `DIR` with owner-only
+  permissions (`0700` directory, `0600` files) on POSIX.
 - `ayaka connect --observe` keeps token **counts** only; `--record DIR` there keeps whole requests, credentials
   removed, and warns that prompts are in them.
 - `/metrics` exposes counters and timings, no content.

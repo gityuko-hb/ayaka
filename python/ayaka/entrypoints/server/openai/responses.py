@@ -1,8 +1,15 @@
 """OpenAI Responses: requests to conversations, events to response objects and stream events.
 
-The server keeps no conversation state at v1.0, so the request must carry the whole conversation
-in ``input``; ``previous_response_id``, ``conversation`` and ``store: true`` are
-refused with 400 saying so, and a request that omits ``store`` is answered as if it were false.
+Stateful multi-turn sessions are backed by :mod:`ayaka.entrypoints.server.sessions`:
+
+* Standalone requests default to ``store: false`` (zero retention). Setting ``store: true``, or
+  continuing a stored response with ``previous_response_id`` (unless ``store: false`` is passed
+  explicitly), keeps the cumulative :class:`~ayaka.entrypoints.conversation.Conversation` in the
+  server's session store (in-memory LRU/TTL by default, or opt-in owner-only disk persistence via
+  ``--session-dir``).
+* ``GET /v1/responses/{response_id}`` retrieves a stored response and
+  ``DELETE /v1/responses/{response_id}`` removes it.
+* ``conversation`` objects are refused with 400; use ``previous_response_id``.
 
 How the request maps:
 
@@ -11,8 +18,8 @@ How the request maps:
   turns are dropped, as the chat templates of reasoning models do.
 * ``tools`` of type ``function`` are offered to the model. The provider's own tools (web search,
   file search, code interpreter...) are left out with an info log line: only the provider can run
-  them. ``strict: true`` is refused: it needs structured output.
-* ``reasoning.effort`` is a hint: the model reasons as it was trained to.
+  them.
+* ``reasoning.effort`` controls request-scoped thinking.
 * Sampling reads ``temperature``, ``top_p`` and the extension fields every endpoint shares
   (:mod:`ayaka.entrypoints.wire.sampling`). ``top_logprobs``, or ``include`` naming
   ``message.output_text.logprobs``, adds token logprobs to every ``output_text`` part and delta.
@@ -43,6 +50,7 @@ from ayaka.core.errors import InvalidRequestError, UnsupportedFeatureError
 from ayaka.core.types import FinishReason
 from ayaka.entrypoints.conversation import (
     PART_SEPARATOR,
+    Conversation,
     ConversationBuilder,
     ErrorEvent,
     FinishEvent,
@@ -55,6 +63,7 @@ from ayaka.entrypoints.conversation import (
     ToolCallEnd,
     ToolCallStart,
     ToolSpec,
+    Turn,
     UsageEvent,
     parse_arguments,
 )
@@ -65,6 +74,7 @@ from ayaka.entrypoints.server.failures import responses_code
 from ayaka.entrypoints.server.http import read_body
 from ayaka.entrypoints.server.openai.protocol import chat_logprobs, response_format
 from ayaka.entrypoints.server.serving import REQUEST_ID, SERVING
+from ayaka.entrypoints.server.sessions import SessionRecord
 from ayaka.entrypoints.server.stream import KEEPALIVE_COMMENT, sse_json
 from ayaka.entrypoints.wire.policy import apply_policy
 from ayaka.entrypoints.wire.reader import JsonObject, SamplingFields
@@ -76,12 +86,14 @@ if TYPE_CHECKING:
 
     from ayaka.core.multimodal import ImageInput
     from ayaka.core.outputs import TokenLogprob
-    from ayaka.entrypoints.conversation import Collected, Conversation, OutputEvent
+    from ayaka.entrypoints.conversation import Collected, OutputEvent
 
 __all__ = [
     "ResponsesRequest",
     "ResponsesStreamEncoder",
     "create_response",
+    "delete_response",
+    "get_response",
     "parse_responses_request",
     "response_body",
     "response_output",
@@ -133,18 +145,26 @@ class ResponsesRequest:
     thinking: ThinkingRequest = dataclasses.field(default_factory=ThinkingRequest)
     named_tool_choice: bool = False
     priority: int = 0
+    previous_response_id: str | None = None
+    store: bool = False
+    has_instructions: bool = False
+    has_tools: bool = False
 
 
 def parse_responses_request(body: JsonObject) -> ResponsesRequest:
     """Read a Responses request.
 
     Raises:
-        InvalidRequestError: For a malformed field, or one that needs conversation state.
+        InvalidRequestError: For a malformed field.
         UnsupportedFeatureError: For a field that would change the answer and is not available.
     """
     apply_policy(body, "/v1/responses")
-    if body.flag("store"):
-        raise _invalid("store", "this server stores no responses; send store: false")
+    previous_response_id = body.string("previous_response_id")
+    if body.has("previous_response_id") and not previous_response_id:
+        raise _invalid("previous_response_id", "must be a non-empty response id")
+    # Standalone requests default to zero retention; chained requests store by default so the
+    # agent can advance to the next turn without passing store: true on every call.
+    store = body.flag("store") if body.has("store") else previous_response_id is not None
     if body.has("n") and body.raw("n") != 1:
         raise _unsupported("n", "the Responses API returns one answer; use Chat Completions")
     raw_truncation = body.string("truncation")
@@ -159,9 +179,11 @@ def parse_responses_request(body: JsonObject) -> ResponsesRequest:
 
     builder = ConversationBuilder()
     instructions = body.string("instructions")
+    has_instructions = instructions is not None
     if instructions:
         builder.system(instructions)
     _input(body, builder)
+    has_tools = body.has("tools")
     tools, choice, constrained, strict = _tools(body, builder)
     max_tokens = body.integer("max_output_tokens")
     echo: dict[str, object] = {
@@ -194,6 +216,10 @@ def parse_responses_request(body: JsonObject) -> ResponsesRequest:
         thinking=thinking,
         named_tool_choice=constrained not in ("auto", "required"),
         priority=read_priority(body),
+        previous_response_id=previous_response_id,
+        store=store,
+        has_instructions=has_instructions,
+        has_tools=has_tools,
     )
 
 
@@ -399,6 +425,8 @@ class _Snapshot:
     error: ErrorEvent | None = None
     incomplete: bool = False
     truncation: Literal["disabled", "auto"] = "disabled"
+    previous_response_id: str | None = None
+    store: bool = False
 
     def render(self) -> dict[str, object]:
         return {
@@ -412,8 +440,8 @@ class _Snapshot:
             if self.error is None
             else {"code": responses_code(self.error.code), "message": self.error.message},
             "incomplete_details": {"reason": "max_output_tokens"} if self.incomplete else None,
-            "previous_response_id": None,
-            "store": False,
+            "previous_response_id": self.previous_response_id,
+            "store": self.store,
             "text": {"format": {"type": "text"}},
             "truncation": self.truncation,
             "usage": _usage(self.usage),
@@ -522,6 +550,11 @@ class ResponsesStreamEncoder:
         # wait for its first delta. The done event and the part carry every one of the message's.
         self._pending_logprobs: list[object] = []
         self._message_logprobs: list[object] = []
+        self.final_response: dict[str, object] | None = None
+
+    def assistant_turn(self) -> Turn | None:
+        """Build the assistant :class:`Turn` represented by the completed output items."""
+        return _assistant_turn_from_items(self._output)
 
     def _event(self, kind: str, **fields: object) -> bytes:
         payload: dict[str, object] = {"type": kind, "sequence_number": self._sequence, **fields}
@@ -588,7 +621,9 @@ class ResponsesStreamEncoder:
                 status, incomplete = _finish_status(event)
                 self._snapshot.status, self._snapshot.incomplete = status, incomplete
                 kind = "response.completed" if status == "completed" else "response.incomplete"
-                return frames + self._event(kind, response=self._response())
+                rendered = self._response()
+                self.final_response = rendered
+                return frames + self._event(kind, response=rendered)
             case ErrorEvent():
                 self._snapshot.status, self._snapshot.error = "failed", event
                 return self._event("response.failed", response=self._response())
@@ -687,7 +722,80 @@ class ResponsesStreamEncoder:
         return frames + self._event("response.output_item.done", output_index=position, item=item)
 
 
-# -- the handler ------------------------------------------------------------------------------
+# -- stateful session helpers -----------------------------------------------------------------
+
+
+def _merge_prior_conversation(
+    prior: Conversation, incoming: ResponsesRequest
+) -> tuple[Conversation, bool]:
+    """Append ``incoming`` turns onto ``prior`` while preserving exact prefix layout."""
+    system = incoming.conversation.system if incoming.has_instructions else prior.system
+    tools = incoming.conversation.tools if incoming.has_tools else prior.tools
+    call_names: dict[str, str] = {}
+    for turn in prior.turns:
+        for call in turn.tool_calls:
+            call_names[call.id] = call.name
+    repaired_turns: list[Turn] = []
+    for turn in incoming.conversation.turns:
+        if turn.role == "tool" and turn.name is None and turn.tool_call_id in call_names:
+            repaired_turns.append(dataclasses.replace(turn, name=call_names[turn.tool_call_id]))
+        else:
+            repaired_turns.append(turn)
+    merged = Conversation(
+        system=system,
+        turns=(*prior.turns, *repaired_turns),
+        tools=tools,
+    )
+    tools_offered = incoming.tools or (
+        not incoming.has_tools and bool(tools) and incoming.echo.get("tool_choice") != "none"
+    )
+    return merged, tools_offered
+
+
+def _assistant_turn_from_items(items: Sequence[dict[str, object]]) -> Turn | None:
+    texts: list[str] = []
+    calls: list[ToolCall] = []
+    for item in items:
+        kind = item.get("type")
+        if kind == "message":
+            content = item.get("content")
+            if isinstance(content, list):
+                for part in cast("list[object]", content):
+                    if isinstance(part, dict):
+                        part_dict = cast("dict[str, object]", part)
+                        text = part_dict.get("text")
+                        if isinstance(text, str) and text:
+                            texts.append(text)
+        elif kind == "function_call":
+            call_id = item.get("call_id")
+            name = item.get("name")
+            raw_args = item.get("arguments")
+            if isinstance(call_id, str) and isinstance(name, str):
+                try:
+                    parsed = parse_arguments(
+                        raw_args if isinstance(raw_args, str) else "{}",
+                        where="function_call.arguments",
+                    )
+                except InvalidRequestError:
+                    parsed = {}
+                calls.append(ToolCall(call_id, name, parsed))
+    joined = PART_SEPARATOR.join(texts)
+    if not joined and not calls:
+        return None
+    return Turn(role="assistant", text=joined, tool_calls=tuple(calls))
+
+
+def _append_assistant_turn(conversation: Conversation, turn: Turn | None) -> Conversation:
+    if turn is None:
+        return conversation
+    return Conversation(
+        system=conversation.system,
+        turns=(*conversation.turns, turn),
+        tools=conversation.tools,
+    )
+
+
+# -- the handlers -----------------------------------------------------------------------------
 
 
 async def create_response(request: web.Request) -> web.StreamResponse:
@@ -695,8 +803,23 @@ async def create_response(request: web.Request) -> web.StreamResponse:
     serving = request.app[SERVING]
     responses = parse_responses_request(await read_body(request))
     serving.check_model(responses.model)
+    base_conversation = responses.conversation
+    tools_enabled = responses.tools
+    if responses.previous_response_id is not None:
+        prior = serving.sessions.get(responses.previous_response_id)
+        if prior is None:
+            raise _invalid(
+                "previous_response_id",
+                f"unknown or expired response {responses.previous_response_id!r}",
+            )
+        if prior.model != serving.model_name:
+            raise _invalid(
+                "previous_response_id",
+                f"response belongs to model {prior.model!r}, not {serving.model_name!r}",
+            )
+        base_conversation, tools_enabled = _merge_prior_conversation(prior.conversation, responses)
     conversation = serving.normalized(
-        responses.conversation, request.headers, request_id=request[REQUEST_ID]
+        base_conversation, request.headers, request_id=request[REQUEST_ID]
     )
     rendered = await serving.render_chat(
         RenderRequest(
@@ -710,17 +833,18 @@ async def create_response(request: web.Request) -> web.StreamResponse:
     prompt = rendered.token_ids
     sampling = responses.sampling.build(serving.output_tokens(len(prompt), responses.max_tokens))
     public_id = request[REQUEST_ID]
+    response_id = f"resp_{public_id}"
     generation = await serving.start(
         prompt,
         sampling,
         public_id=public_id,
-        tools=responses.tools,
+        tools=tools_enabled,
         tools_in_prompt=bool(conversation.tools),
         parallel_tool_calls=responses.parallel_tool_calls,
         structured=serving.constraint(
             responses.output,
             conversation,
-            tools=responses.tools,
+            tools=tools_enabled,
             parallel_tool_calls=responses.parallel_tool_calls,
             rendered=rendered,
         ),
@@ -730,18 +854,73 @@ async def create_response(request: web.Request) -> web.StreamResponse:
         tool_schemas=ToolSchemas.from_tools(conversation.tools) if conversation.tools else None,
         priority=responses.priority,
     )
+    created = int(time.time())
     snapshot = _Snapshot(
-        f"resp_{public_id}",
-        int(time.time()),
+        response_id,
+        created,
         serving.model_name,
         responses.echo,
         truncation=responses.truncation,
+        previous_response_id=responses.previous_response_id,
+        store=responses.store,
     )
     try:
         if responses.stream:
             encoder = ResponsesStreamEncoder(snapshot, public_id)
-            return await serving.stream(request, generation, encoder)
+            stream_response = await serving.stream(request, generation, encoder)
+            if responses.store and encoder.final_response is not None:
+                stored_conv = _append_assistant_turn(conversation, encoder.assistant_turn())
+                serving.sessions.put(
+                    SessionRecord.build(
+                        response_id=response_id,
+                        previous_response_id=responses.previous_response_id,
+                        model=serving.model_name,
+                        conversation=stored_conv,
+                        response_body=encoder.final_response,
+                        prompt_tokens=len(prompt),
+                        created_at=time.time(),
+                        ttl_seconds=serving.sessions.ttl_seconds,
+                    )
+                )
+            return stream_response
         answer = await serving.collect(generation)
-        return web.json_response(response_body(snapshot, answer, public_id))
+        body = response_body(snapshot, answer, public_id)
+        if responses.store:
+            output_items = cast("list[dict[str, object]]", body["output"])
+            stored_conv = _append_assistant_turn(
+                conversation, _assistant_turn_from_items(output_items)
+            )
+            serving.sessions.put(
+                SessionRecord.build(
+                    response_id=response_id,
+                    previous_response_id=responses.previous_response_id,
+                    model=serving.model_name,
+                    conversation=stored_conv,
+                    response_body=body,
+                    prompt_tokens=len(prompt),
+                    created_at=time.time(),
+                    ttl_seconds=serving.sessions.ttl_seconds,
+                )
+            )
+        return web.json_response(body)
     finally:
         serving.finish(generation)
+
+
+async def get_response(request: web.Request) -> web.Response:
+    """``GET /v1/responses/{response_id}``."""
+    serving = request.app[SERVING]
+    response_id = request.match_info["response_id"]
+    record = serving.sessions.get(response_id)
+    if record is None:
+        raise web.HTTPNotFound(text=f"response {response_id!r} not found")
+    return web.json_response(dict(record.response_body))
+
+
+async def delete_response(request: web.Request) -> web.Response:
+    """``DELETE /v1/responses/{response_id}``."""
+    serving = request.app[SERVING]
+    response_id = request.match_info["response_id"]
+    if not serving.sessions.delete(response_id):
+        raise web.HTTPNotFound(text=f"response {response_id!r} not found")
+    return web.json_response({"id": response_id, "object": "response.deleted", "deleted": True})
