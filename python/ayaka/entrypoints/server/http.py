@@ -195,6 +195,11 @@ def _cors_origin(config: ServerConfig, request: web.Request) -> str | None:
     allowed = config.cors_origins
     if origin is None or not allowed:
         return None
+    if request.path == "/mcp":
+        from ayaka.entrypoints.mcp.policy import is_allowed_origin
+
+        explicit = tuple(item for item in allowed if item != "*")
+        return origin if is_allowed_origin(origin, explicit) else None
     if "*" in allowed:
         return "*"
     return origin if origin in allowed else None

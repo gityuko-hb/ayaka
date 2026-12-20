@@ -29,6 +29,8 @@ from ayaka.utils.dtypes import COMPUTE_DTYPES
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
+    from http.client import HTTPMessage
+    from typing import IO
 
     from ayaka.entrypoints.cli.connect.tools import ServerInfo, ToolRecord
     from ayaka.entrypoints.server.serving import Serving
@@ -36,7 +38,42 @@ if TYPE_CHECKING:
 __all__ = ["McpServerContext", "build_default_tools"]
 
 _DTYPES: Final = {dtype.label: dtype for dtype in COMPUTE_DTYPES}
-_KNOWN_CONNECT_TOOLS: Final = ("claude-code", "codex", "opencode")
+
+
+def _known_connect_tools() -> tuple[str, ...]:
+    from ayaka.entrypoints.cli.connect.tools import known_tools
+
+    return tuple(known_tools())
+
+
+def _format_http_host(host: str) -> str:
+    if ":" in host and not (host.startswith("[") and host.endswith("]")):
+        return f"[{host}]"
+    return host
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so outbound MCP probes cannot bounce off loopback."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: HTTPMessage,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"redirect refused ({msg})",
+            headers,
+            fp,
+        )
+
+
+_NO_REDIRECT_OPENER: Final = urllib.request.build_opener(_NoRedirectHandler())
 
 type PlanRunner = Callable[[Mapping[str, Any]], dict[str, Any]]
 type DoctorRunner = Callable[[float], dict[str, Any]]
@@ -178,7 +215,7 @@ def _default_plan(args: Mapping[str, Any]) -> dict[str, Any]:
         record = tool_record(for_tool)
         if record is None:
             raise ValueError(
-                f"unknown for_tool {for_tool!r}; known: {', '.join(_KNOWN_CONNECT_TOOLS)}"
+                f"unknown for_tool {for_tool!r}; known: {', '.join(_known_connect_tools())}"
             )
         fit = tool_fit(plan, record)
         report["for"] = asdict(fit) | {"needed_tokens": fit.needed_tokens, "fits": fit.fits}
@@ -227,7 +264,7 @@ def _default_status_fetch(url: str, api_key: str | None) -> dict[str, Any]:
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     health_req = urllib.request.Request(f"{root}/health")  # noqa: S310
     try:
-        with urllib.request.urlopen(health_req, timeout=2.0) as resp:  # noqa: S310
+        with _NO_REDIRECT_OPENER.open(health_req, timeout=2.0) as resp:
             health = json.loads(resp.read().decode("utf-8", errors="replace"))
             health_status = resp.status
     except urllib.error.HTTPError as exc:
@@ -243,7 +280,7 @@ def _default_status_fetch(url: str, api_key: str | None) -> dict[str, Any]:
     models: list[object] = []
     models_req = urllib.request.Request(f"{root}/v1/models", headers=headers)  # noqa: S310
     try:
-        with urllib.request.urlopen(models_req, timeout=2.0) as resp:  # noqa: S310
+        with _NO_REDIRECT_OPENER.open(models_req, timeout=2.0) as resp:
             listing: object = json.loads(resp.read().decode("utf-8", errors="replace"))
             if isinstance(listing, dict):
                 raw_data = cast("dict[str, Any]", listing).get("data")
@@ -272,7 +309,7 @@ def _resolve_server_info(
     if context.serving is not None:
         cfg = context.serving.config
         host = "127.0.0.1" if cfg.host in ("0.0.0.0", "::") else cfg.host  # noqa: S104
-        trusted_url = f"http://{host}:{cfg.port}"
+        trusted_url = f"http://{_format_http_host(host)}:{cfg.port}"
         url = explicit_url or trusted_url
         trusted_key = cfg.api_key or context.api_key
         if outbound_probe:
@@ -319,6 +356,7 @@ def _connect_access(args: Mapping[str, Any]) -> ToolAccessLevel:
 
 def build_default_tools(context: McpServerContext) -> tuple[McpToolDefinition, ...]:
     """Build the six local MCP tools bound to ``context``, sorted by name."""
+    connect_tools = _known_connect_tools()
 
     async def handle_plan(args: Mapping[str, Any]) -> McpToolOutcome:
         runner = context.plan_runner or _default_plan
@@ -369,7 +407,7 @@ def build_default_tools(context: McpServerContext) -> tuple[McpToolDefinition, .
             record = tool_record(tool_name)
             if record is None:
                 raise ValueError(
-                    f"unknown tool {tool_name!r}; known: {', '.join(_KNOWN_CONNECT_TOOLS)}"
+                    f"unknown tool {tool_name!r}; known: {', '.join(_known_connect_tools())}"
                 )
             server = _resolve_server_info(context, args, outbound_probe=(mode == "check"))
             version = await asyncio.to_thread(tool_version, record)
@@ -506,12 +544,12 @@ def build_default_tools(context: McpServerContext) -> tuple[McpToolDefinition, .
             name="connect",
             description=(
                 "Show, verify (--check), or write (--write) a coding tool configuration "
-                "(claude-code, codex, opencode). API keys are always redacted."
+                f"({', '.join(connect_tools)}). API keys are always redacted."
             ),
             input_schema={
                 "type": "object",
                 "properties": {
-                    "tool": {"type": "string", "enum": list(_KNOWN_CONNECT_TOOLS)},
+                    "tool": {"type": "string", "enum": list(connect_tools)},
                     "mode": {
                         "type": "string",
                         "enum": ["show", "check", "write"],
@@ -555,7 +593,7 @@ def build_default_tools(context: McpServerContext) -> tuple[McpToolDefinition, .
                     "kv_reserve_tokens": {"type": "integer", "minimum": 1, "default": 4096},
                     "max_model_len": {"type": "integer", "minimum": 1},
                     "max_running": {"type": "integer", "minimum": 1},
-                    "for_tool": {"type": "string", "enum": list(_KNOWN_CONNECT_TOOLS)},
+                    "for_tool": {"type": "string", "enum": list(connect_tools)},
                 },
                 "required": ["model"],
             },

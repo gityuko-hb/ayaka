@@ -617,3 +617,117 @@ class TestServerConfigAndHttpMount:
                 assert fresh.status == 200
 
         asyncio.run(run())
+
+    def test_loopback_host_checked_when_admin_key_set_without_api_key(self) -> None:
+        policy = McpAccessPolicy(
+            transport="http", allow_write=True, api_key=None, admin_api_key="adm-secret"
+        )
+        with pytest.raises(McpPermissionError) as err:
+            policy.authorize_http_request({"Host": "evil.example:8000"}, remote_is_loopback=True)
+        assert err.value.context["http_status"] == 403
+        assert err.value.context["reason"] == "untrusted_host"
+        # Loopback Host headers remain accepted for unauthenticated READ access.
+        policy.authorize_http_request({"Host": "127.0.0.1:8000"}, remote_is_loopback=True)
+        policy.authorize_http_request({"Host": "[::1]:8000"}, remote_is_loopback=True)
+
+    def test_malformed_origin_and_host_headers_fail_closed(self) -> None:
+        assert not is_allowed_origin("http://[invalid", ())
+        assert not is_allowed_origin("http://127.0.0.1:notaport", ())
+        policy = McpAccessPolicy(transport="http", allow_write=False)
+        for bad_origin in ("http://[invalid", "http://127.0.0.1:99999"):
+            with pytest.raises(McpPermissionError) as err:
+                policy.authorize_http_request({"Origin": bad_origin}, remote_is_loopback=True)
+            assert err.value.context["http_status"] == 403
+        for bad_host in ("[invalid", "127.0.0.1:abc", "127.0.0.1/evil", "user@127.0.0.1:8000"):
+            with pytest.raises(McpPermissionError) as err:
+                policy.authorize_http_request({"Host": bad_host}, remote_is_loopback=True)
+            assert err.value.context["http_status"] == 403
+
+    def test_resolve_server_info_brackets_ipv6_loopback(self) -> None:
+        from ayaka.entrypoints.mcp.tools import _resolve_server_info
+        from ayaka.entrypoints.server.serving import Serving
+
+        serving = Serving(ServerConfig(host="::1", port=8000), model_name="m")
+        info = _resolve_server_info(McpServerContext(serving=serving), {}, outbound_probe=True)
+        assert info.base_url == "http://[::1]:8000"
+
+    def test_default_status_fetch_refuses_redirects(self) -> None:
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        from ayaka.entrypoints.mcp.tools import _default_status_fetch
+
+        class _RedirectingHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                pass
+
+            def do_GET(self) -> None:
+                self.send_response(302)
+                self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+                self.end_headers()
+
+        with HTTPServer(("127.0.0.1", 0), _RedirectingHandler) as httpd:
+            thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01})
+            thread.start()
+            try:
+                port = httpd.server_address[1]
+                report = _default_status_fetch(f"http://127.0.0.1:{port}", None)
+            finally:
+                httpd.shutdown()
+                thread.join()
+
+        assert report["reachable"] is True
+        assert report["http_status"] == 302
+        assert report["models"] == []
+
+    def test_connect_and_plan_schemas_follow_known_tools(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ayaka.entrypoints.cli.connect import tools as connect_tools
+
+        expected = list(connect_tools.known_tools())
+        tools_by_name = {t.name: t for t in build_default_tools(McpServerContext())}
+        assert tools_by_name["connect"].input_schema["properties"]["tool"]["enum"] == expected
+        assert tools_by_name["plan"].input_schema["properties"]["for_tool"]["enum"] == expected
+
+        extra_tools = dict(connect_tools.TOOLS)
+        extra_tools["extra-cli"] = extra_tools["claude-code"]
+        monkeypatch.setattr(connect_tools, "TOOLS", extra_tools)
+        updated = {t.name: t for t in build_default_tools(McpServerContext())}
+        assert "extra-cli" in updated["connect"].input_schema["properties"]["tool"]["enum"]
+        assert "extra-cli" in updated["plan"].input_schema["properties"]["for_tool"]["enum"]
+
+    def test_wildcard_cors_does_not_open_mcp_preflight_or_post(self) -> None:
+        pytest.importorskip("aiohttp")
+        from aiohttp.test_utils import TestClient, TestServer
+
+        from ayaka.entrypoints.server.http import create_app
+        from ayaka.entrypoints.server.serving import Serving
+
+        serving = Serving(
+            ServerConfig(host="127.0.0.1", port=0, mcp_enabled=True, cors_origins=("*",)),
+            model_name="m",
+        )
+
+        async def run() -> None:
+            app = create_app(serving)
+            async with TestClient(TestServer(app)) as client:
+                evil_opt = await client.options("/mcp", headers={"Origin": "https://evil.example"})
+                assert evil_opt.status != 204
+                assert "Access-Control-Allow-Origin" not in evil_opt.headers
+
+                evil_post = await client.post(
+                    "/mcp",
+                    json=_rpc("ping"),
+                    headers={"Origin": "https://evil.example"},
+                )
+                assert evil_post.status == 403
+                assert "Access-Control-Allow-Origin" not in evil_post.headers
+
+                local_opt = await client.options(
+                    "/mcp", headers={"Origin": "http://127.0.0.1:3000"}
+                )
+                assert local_opt.status == 204
+                assert local_opt.headers["Access-Control-Allow-Origin"] == "http://127.0.0.1:3000"
+
+        asyncio.run(run())

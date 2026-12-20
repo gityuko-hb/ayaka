@@ -69,7 +69,11 @@ def is_allowed_origin(origin: str, allowed_origins: tuple[str, ...]) -> bool:
     """
     if origin != "*" and origin in allowed_origins:
         return True
-    parts = urlsplit(origin)
+    try:
+        parts = urlsplit(origin)
+        _ = parts.port
+    except ValueError:
+        return False
     if parts.scheme not in ("http", "https") or not parts.hostname:
         return False
     return is_loopback_address(parts.hostname)
@@ -94,7 +98,13 @@ def _host_hostname(host_header: str) -> str | None:
     cleaned = host_header.strip()
     if not cleaned:
         return None
-    parts = urlsplit(f"http://{cleaned}")
+    try:
+        parts = urlsplit(f"http://{cleaned}")
+        _ = parts.port
+    except ValueError:
+        return None
+    if parts.username or parts.password or parts.path or parts.query or parts.fragment:
+        return None
     return parts.hostname
 
 
@@ -155,7 +165,7 @@ class McpAccessPolicy:
                     f"MCP HTTP rejected untrusted Origin header: {origin!r}",
                     context={"http_status": 403, "reason": "untrusted_origin"},
                 )
-        if remote_is_loopback and self.api_key is None and self.admin_api_key is None:
+        if remote_is_loopback and self.api_key is None:
             host_header = _header(headers, "host")
             if host_header is not None and not is_loopback_address(_host_hostname(host_header)):
                 raise McpPermissionError(
