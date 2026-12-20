@@ -139,15 +139,51 @@ class _Client:
             )
         )
 
-    def post(self, path: str, body: Mapping[str, object], protocol: Protocol) -> tuple[int, bytes]:
+    def post(
+        self,
+        path: str,
+        body: Mapping[str, object],
+        protocol: Protocol,
+        *,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> tuple[int, bytes]:
+        headers = self._headers(protocol)
+        if extra_headers:
+            headers.update(extra_headers)
         return self._open(
             urllib.request.Request(  # noqa: S310  # the server's own URL
                 self.server.base_url.rstrip("/") + path,
                 data=json.dumps(body).encode(),
-                headers=self._headers(protocol),
+                headers=headers,
                 method="POST",
             )
         )
+
+    def post_with_headers(
+        self,
+        path: str,
+        body: Mapping[str, object],
+        protocol: Protocol,
+        *,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> tuple[int, bytes, dict[str, str]]:
+        headers = self._headers(protocol)
+        if extra_headers:
+            headers.update(extra_headers)
+        request = urllib.request.Request(  # noqa: S310  # the server's own URL
+            self.server.base_url.rstrip("/") + path,
+            data=json.dumps(body).encode(),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:  # noqa: S310
+                resp_headers = {k.lower(): v for k, v in response.headers.items()}
+                return response.status, response.read(), resp_headers
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read(), {}
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            return 0, redact(f"{type(exc).__name__}: {exc}", self.server).encode(), {}
 
 
 def _answered(status: int, body: bytes) -> str:
@@ -428,6 +464,9 @@ def run_check(
     if not ready:
         return report
 
+    if record.protocol == "mcp":
+        return _run_mcp_check(client, report)
+
     status, body = client.get("/v1/models")
     entries = _objects((json_object(body) or {}).get("data")) if status == 200 else []
     names = {str(entry.get("id")) for entry in entries}
@@ -548,6 +587,84 @@ def run_check(
         )
 
     steps.append(_context_step(record, server, entry))
+    return report
+
+
+def _run_mcp_check(client: _Client, report: CheckReport) -> CheckReport:
+    """Verify Streamable HTTP MCP endpoints (``initialize``, ``tools/list``, ``ping``)."""
+    steps = report.steps
+    init_req: dict[str, object] = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "ayaka-connect-check", "version": __version__},
+        },
+    }
+    status, body, resp_headers = client.post_with_headers("/mcp", init_req, "mcp")
+    init_obj = json_object(body) if status == 200 else None
+    init_res = init_obj.get("result") if isinstance(init_obj, dict) else None
+    init_ok = status == 200 and isinstance(init_res, dict) and "protocolVersion" in init_res
+    steps.append(
+        CheckStep(
+            2,
+            "mcp initialize",
+            init_ok,
+            f"/mcp initialize answered {_answered(status, body)}",
+            None
+            if init_ok
+            else "start ayaka serve with --mcp (and pass --api-key-file if auth is enabled)",
+        )
+    )
+    if not init_ok:
+        return report
+
+    session_id = resp_headers.get("mcp-session-id")
+    extra = {"Mcp-Session-Id": session_id} if session_id else None
+
+    status, body = client.post(
+        "/mcp",
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        "mcp",
+        extra_headers=extra,
+    )
+    list_obj = json_object(body) if status == 200 else None
+    list_res = list_obj.get("result") if isinstance(list_obj, dict) else None
+    tools_raw = (
+        cast("dict[str, object]", list_res).get("tools") if isinstance(list_res, dict) else None
+    )
+    tools = _objects(tools_raw)
+    names = [str(t.get("name")) for t in tools if isinstance(t.get("name"), str)]
+    list_ok = status == 200 and bool(names)
+    steps.append(
+        CheckStep(
+            3,
+            "mcp tools/list",
+            list_ok,
+            f"/mcp tools/list answered {_answered(status, body)} with {len(names)} tools: {names}",
+            None if list_ok else "verify the local MCP server registered its default tools",
+        )
+    )
+
+    status, body = client.post(
+        "/mcp",
+        {"jsonrpc": "2.0", "id": 3, "method": "ping", "params": {}},
+        "mcp",
+        extra_headers=extra,
+    )
+    ping_obj = json_object(body) if status == 200 else None
+    ping_ok = status == 200 and isinstance(ping_obj, dict) and "result" in ping_obj
+    steps.append(
+        CheckStep(
+            4,
+            "mcp ping",
+            ping_ok,
+            f"/mcp ping answered {_answered(status, body)}",
+            None if ping_ok else "check the server log for /mcp errors",
+        )
+    )
     return report
 
 
