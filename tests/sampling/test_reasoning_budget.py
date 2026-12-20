@@ -15,7 +15,6 @@ from ayaka.core.request import GenerateRequest
 from ayaka.core.types import RequestId
 from ayaka.entrypoints.parsers.output import OutputFormat
 from ayaka.entrypoints.render.reasoning import ReasoningEffort, ThinkingRequest
-from ayaka.entrypoints.server.serving import Serving
 from ayaka.sampling.reasoning_budget import (
     BudgetPhase,
     ReasoningBudgetController,
@@ -310,6 +309,8 @@ class TestLogitControlsAndEngineIntegration:
 
     def test_serving_resolves_budget_from_effort_and_budget_tokens(self) -> None:
         pytest.importorskip("aiohttp")
+        from ayaka.entrypoints.server.serving import Serving
+
         serving = Serving(
             ServerConfig(reasoning_effort_budgets=(("low", 256), ("high", 4096))),
             model_name="tiny",
