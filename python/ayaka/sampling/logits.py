@@ -198,7 +198,13 @@ def _merge_window_masks(
             mask = window[offset]
             if mask is not None:
                 existing = target[index]
-                target[index] = mask if existing is None else np.bitwise_and(existing, mask)
+                if existing is None:
+                    target[index] = mask
+                else:
+                    combined = np.bitwise_and(existing, mask)
+                    # Never emit an all-zero bitmask (would crash eager batches with BackendError
+                    # or corrupt CUDA-graph decode); fall back to the active forced mask.
+                    target[index] = combined if bool(combined.any()) else mask
             offsets[rid] = offset + 1
 
 
@@ -238,7 +244,11 @@ def _bitmask(
             if token < vocab:
                 bits[token // 32] &= ~np.uint64(1 << (token % 32)) & np.uint64(_ALL_BITS)
         if grammar is not None:
-            bits &= grammar[:words].astype(np.uint64)
+            combined = bits & grammar[:words].astype(np.uint64)
+            if bool(combined.any()):
+                bits = combined
+            elif bool(grammar[:words].any()):
+                bits = grammar[:words].astype(np.uint64)
         table[index] = bits  # every word fits in 32 bits
         masked = True
     if not masked:

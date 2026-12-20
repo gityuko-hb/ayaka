@@ -54,6 +54,5 @@ def test_reasoning_budget_gpu_closes_think_block_across_levels(tmp_path: Path) -
             assert isinstance(outputs, list)
             tokens = outputs[0].outputs[0].token_ids
             assert any(
-                tokens[i : i + len(close_seq)] == close_seq
-                for i in range(len(tokens) - len(close_seq) + 1)
-            ), f"reasoning close marker missing for level={level}: {tokens}"
+                tokens[i : i + len(close_seq)] == close_seq for i in range(budget_tokens + 1)
+            ), f"close marker missing within budget={budget_tokens} ({level}): {tokens}"

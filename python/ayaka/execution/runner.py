@@ -1014,7 +1014,8 @@ class ModelRunner:
             c_mask = constraints.mask(request_id) if len(constraints) else None
             b_mask = budgets.mask(request_id) if len(budgets) else None
             if c_mask is not None and b_mask is not None:
-                masks[index] = np.bitwise_and(c_mask, b_mask)
+                combined = np.bitwise_and(c_mask, b_mask)
+                masks[index] = combined if bool(combined.any()) else b_mask
             elif c_mask is not None:
                 masks[index] = c_mask
             elif b_mask is not None:

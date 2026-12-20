@@ -43,5 +43,8 @@ class ReasoningBudget:
         close_ids = require_token_tuple(self.close_token_ids, "close_token_ids")
         if not close_ids:
             raise InvalidRequestError("close_token_ids must contain at least one token id")
-        if self.open_token_ids:
-            require_token_tuple(self.open_token_ids, "open_token_ids")
+        open_ids = require_token_tuple(self.open_token_ids, "open_token_ids")
+        if not self.starts_inside and not open_ids:
+            raise InvalidRequestError(
+                "open_token_ids must be non-empty when starts_inside is False"
+            )

@@ -426,6 +426,10 @@ class Serving(PromptPreparation):
             if rendered is not None
             else fmt.reasoning.starts_inside
         )
+        if rendered is not None and rendered.previous_content and not starts_inside:
+            return None
+        if not starts_inside and not open_ids:
+            return None
         return ReasoningBudget(
             max_reasoning_tokens=max_tokens,
             open_token_ids=open_ids,
