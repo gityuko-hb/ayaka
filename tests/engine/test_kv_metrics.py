@@ -56,6 +56,8 @@ def test_kv_collector_describe_unregister_and_rebuild(tmp_path: Path) -> None:
         host_memory=HostMemoryConfig(
             enabled=True,
             max_host_kv_mb=4,
+            pinned=False,
+            allow_pageable=True,
             disk_kv_dir=str(tmp_path / "disk"),
             disk_kv_max_mb=4,
         ),
