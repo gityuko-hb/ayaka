@@ -106,7 +106,9 @@ def startup_run(
     captured = ()
     # PagedExpertPool routes misses dynamically via host RAM + async H2D DMA;
     # replaying a monolithic CUDA graph would drop non-resident experts to slot 0.
-    if config.device.uses_cuda_graph and config.host_memory.paged_expert_slots == 0:
+    if config.device.uses_cuda_graph and config.host_memory.paged_expert_slots:
+        logger.info("CUDA Graph disabled for dynamic paged expert transfers")
+    elif config.device.uses_cuda_graph:
         windows = verify_buckets(config, runner)
         captured = tuple(runner.capture_graphs(buckets, verify_buckets=windows))
         graph_bytes = sum(item.bytes for item in captured) + runner.extra_graph_bytes

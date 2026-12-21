@@ -22,6 +22,7 @@ This module imports torch. Import it through ``ayaka.execution``, which loads it
 from __future__ import annotations
 
 import gc
+import logging
 import time
 from collections import OrderedDict
 from typing import TYPE_CHECKING
@@ -318,6 +319,38 @@ class ModelRunner:
             ConfigError: If the ops are not graph-safe, the model is not on a GPU, or no bucket
                 fits the buffers.
         """
+        if self._sealkv_manager is not None:
+            from ayaka.ops.backends.cuda import kernels
+
+            log = logging.getLogger(__name__)
+            if kernels.is_available():
+                log.info("SealKV CUDA Graph using native kernels for buckets %s", buckets)
+            else:
+                # The torch fallback expands the signed table into dense FP32 K/V and
+                # unpacking scratch. Bound this before warm-up or capture can allocate it.
+                spec = self._sealkv_manager.spec
+                per_row = (
+                    self._builder.max_blocks
+                    * spec.block_size
+                    * spec.num_kv_heads
+                    * spec.head_dim
+                    * 64
+                )
+                free, _ = torch.cuda.mem_get_info(self._device)
+                budget = min(free // 4, 256 * 1024**2)
+                requested = tuple(buckets)
+                buckets = tuple(size for size in requested if size * per_row <= budget)
+                log.info(
+                    "SealKV native kernels unavailable, torch graph buckets %s of %s "
+                    "(estimated scratch %d bytes per row, budget %d)",
+                    buckets,
+                    requested,
+                    per_row,
+                    budget,
+                )
+                if not buckets:
+                    log.warning("SealKV graph workspace exceeds budget, using eager decode")
+                    return []
         graph = GraphRunner(
             self._model,
             self._builder,
