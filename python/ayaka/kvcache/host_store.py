@@ -6,7 +6,7 @@ import importlib
 import threading
 from collections import OrderedDict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import cache
 from typing import TYPE_CHECKING, Any
@@ -16,7 +16,7 @@ from ayaka.utils.torch_utils import require_torch
 from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Generator, Sequence
 
     from torch import Tensor
 
@@ -178,6 +178,7 @@ class HostKVStore:
             OrderedDict() for _ in self._groups
         )
         self._inflight: tuple[dict[bytes, _InFlightOffload], ...] = tuple({} for _ in self._groups)
+        self._protected: dict[bytes, int] = {}
         self._offloads = 0
         self._promotions = 0
         self._host_evictions = 0
@@ -225,22 +226,46 @@ class HostKVStore:
             self._slots[group_idx][digest] = entry.slot
             self._slots[group_idx].move_to_end(digest)
 
-    def _acquire_slot_locked(self, group_idx: int) -> int:
+    @contextmanager
+    def protect(self, digests: Sequence[bytes]) -> Generator[None]:
+        """Prevent LRU eviction of ``digests`` during concurrent offload callbacks."""
+        unique = tuple(dict.fromkeys(digests))
+        if not unique:
+            yield
+            return
+        with self._lock:
+            for digest in unique:
+                self._protected[digest] = self._protected.get(digest, 0) + 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                for digest in unique:
+                    count = self._protected.get(digest, 0)
+                    if count <= 1:
+                        self._protected.pop(digest, None)
+                    else:
+                        self._protected[digest] = count - 1
+
+    def _acquire_slot_locked(self, group_idx: int) -> int | None:
         self._reap_completed_locked(group_idx)
         free = self._free_slots[group_idx]
         if free:
             return free.popleft()
         slots = self._slots[group_idx]
-        if slots:
-            _, evicted_slot = slots.popitem(last=False)
-            self._host_evictions += 1
-            return evicted_slot
-        # Every slot is currently inflight: wait on the oldest inflight entry.
-        oldest_digest, oldest = next(iter(self._inflight[group_idx].items()))
-        self._inflight[group_idx].pop(oldest_digest)
-        self._wait_entry(oldest)
-        self._host_evictions += 1
-        return oldest.slot
+        for digest in slots:
+            if digest not in self._protected:
+                evicted_slot = slots.pop(digest)
+                self._host_evictions += 1
+                return evicted_slot
+        # Every unprotected slot is currently inflight: wait on the oldest unprotected entry.
+        for oldest_digest, oldest in self._inflight[group_idx].items():
+            if oldest_digest not in self._protected:
+                self._inflight[group_idx].pop(oldest_digest)
+                self._wait_entry(oldest)
+                self._host_evictions += 1
+                return oldest.slot
+        return None
 
     @staticmethod
     def _wait_entry(entry: _InFlightOffload) -> None:
@@ -269,6 +294,8 @@ class HostKVStore:
                 self._wait_entry(next(iter(self._inflight[g].values())))
                 self._reap_completed_locked(g)
             slot = self._acquire_slot_locked(group_idx)
+            if slot is None:
+                return False
             reads = self._reads.pop((group_idx, slot), {})
             if is_cuda:
                 stream = self._cuda_stream(pool.device)

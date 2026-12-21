@@ -74,7 +74,7 @@ if TYPE_CHECKING:
     from ayaka.scheduler.native import NativeScheduler
     from ayaka.scheduler.scheduler import Scheduler
     from ayaka.scheduler.stats import SchedulerStats
-    from ayaka.scheduler.step import StepOutput
+    from ayaka.scheduler.step import StepInput, StepOutput
     from ayaka.tokenizers.contracts import ChatMessage
     from ayaka.tokenizers.service import TokenizerService
 
@@ -743,7 +743,7 @@ class EngineCore:
             if not self._pending and not runner.can_overlap(step):
                 started = self._clock()
                 answer = runner.execute(step)
-                outputs += self._apply_answer(answer, self._clock() - started)
+                outputs += self._apply_answer(answer, self._clock() - started, step=step)
                 return outputs
             started = self._clock()
             self._pending.append((runner.launch_step(step), started))
@@ -777,10 +777,20 @@ class EngineCore:
     def _resolve_oldest(self) -> list[RequestOutput]:
         pending, started = self._pending.popleft()
         answer = self.runner.resolve(pending)
-        return self._apply_answer(answer, self._clock() - started)
+        return self._apply_answer(answer, self._clock() - started, step=pending.step)
 
-    def _apply_answer(self, answer: StepOutput, seconds: float) -> list[RequestOutput]:
+    def _apply_answer(
+        self, answer: StepOutput, seconds: float, *, step: StepInput | None = None
+    ) -> list[RequestOutput]:
         scheduler = self._scheduler
+        if (
+            step is not None
+            and answer.error is None
+            and step.mode is ForwardMode.PREFILL
+            and step.num_rows >= 64
+            and self._kv.disk_prefix is not None
+        ):
+            self._kv.disk_prefix.record_prefill_rate(step.num_rows, seconds)
         if answer.error is not None and answer.error.code == "out_of_memory":
             while self._pending:
                 later, _ = self._pending.popleft()

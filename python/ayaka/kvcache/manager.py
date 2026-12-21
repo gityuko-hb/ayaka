@@ -565,6 +565,25 @@ class KVCacheManager:
             return aligned if aligned is not None else match
         return promoted
 
+    def _register_promoted_row(
+        self,
+        digest: bytes,
+        row_ids: Sequence[int],
+        matched: list[list[int]],
+    ) -> bool:
+        """Register promoted blocks across every group, rolling back ``matched`` on failure."""
+        if any(pool.lookup(digest) is not None for pool in self._pools):
+            return False
+        registered: list[int] = []
+        for g, (pool, bid) in enumerate(zip(self._pools, row_ids, strict=True)):
+            if not pool.register(bid, digest):
+                for prev_g in registered:
+                    matched[prev_g].pop()
+                return False
+            matched[g].append(bid)
+            registered.append(g)
+        return True
+
     def _promote_plain_runs(
         self,
         digests: Sequence[bytes],
@@ -602,30 +621,31 @@ class KVCacheManager:
                         break
                     ram_digests.append(d)
                     scan += 1
-            if ram_digests:
+            if ram_digests and host is not None:
                 batch_ids: list[list[int]] = []
-                for _ in ram_digests:
-                    row_ids: list[int] = []
-                    for pool in self._pools:
-                        bid = pool.allocate()
-                        held.append((pool, bid))
-                        row_ids.append(bid)
-                    batch_ids.append(row_ids)
-                if len(ram_digests) >= 2 and host is not None:
-                    handle = host.promote_batch_pipelined(ram_digests, batch_ids, storage)
-                    if handle is None:
-                        break
-                    handle.wait_all()
-                    self._ram_batch_promotes += 1
-                elif host is not None and not host.promote(ram_digests[0], batch_ids[0], storage):
-                    break
+                # Pin queued digests in host RAM so pool.allocate() evictions never drop them.
+                with host.protect(ram_digests):
+                    for _ in ram_digests:
+                        row_ids: list[int] = []
+                        for pool in self._pools:
+                            bid = pool.allocate()
+                            held.append((pool, bid))
+                            row_ids.append(bid)
+                        batch_ids.append(row_ids)
+                    if len(ram_digests) >= 2:
+                        handle = host.promote_batch_pipelined(ram_digests, batch_ids, storage)
+                        if handle is None:
+                            return
+                        handle.wait_all()
+                        self._ram_batch_promotes += 1
+                    elif not host.promote(ram_digests[0], batch_ids[0], storage):
+                        return
                 for d, row_ids in zip(ram_digests, batch_ids, strict=True):
-                    for g, (pool, bid) in enumerate(zip(self._pools, row_ids, strict=True)):
-                        pool.register(bid, d)
-                        matched[g].append(bid)
-                self._ram_promoted_blocks += len(ram_digests)
-                self._ram_promoted_bytes += len(ram_digests) * bytes_per_block
-                idx += len(ram_digests)
+                    if not self._register_promoted_row(d, row_ids, matched):
+                        return
+                    self._ram_promoted_blocks += 1
+                    self._ram_promoted_bytes += bytes_per_block
+                    idx += 1
                 continue
 
             # 2. Otherwise promote a contiguous SSD run, guarded by T_resume < T_cold.
@@ -654,14 +674,14 @@ class KVCacheManager:
                 if payload is None:
                     # Fallback to lossy host RAM if disk entry was corrupt/missing.
                     if host is not None and host.has(d):
-                        row_ids = [pool.allocate() for pool in self._pools]
-                        for pool, bid in zip(self._pools, row_ids, strict=True):
-                            held.append((pool, bid))
-                        if not host.promote(d, row_ids, storage):
+                        with host.protect((d,)):
+                            row_ids = [pool.allocate() for pool in self._pools]
+                            for pool, bid in zip(self._pools, row_ids, strict=True):
+                                held.append((pool, bid))
+                            if not host.promote(d, row_ids, storage):
+                                return
+                        if not self._register_promoted_row(d, row_ids, matched):
                             return
-                        for g, (pool, bid) in enumerate(zip(self._pools, row_ids, strict=True)):
-                            pool.register(bid, d)
-                            matched[g].append(bid)
                         self._ram_promoted_blocks += 1
                         self._ram_promoted_bytes += bytes_per_block
                         idx += 1
@@ -673,9 +693,8 @@ class KVCacheManager:
                     held.append((pool, bid))
                 if not disk.restore(payload, storage[0].block_tensors(row_ids[0])):
                     return
-                for g, (pool, bid) in enumerate(zip(self._pools, row_ids, strict=True)):
-                    pool.register(bid, d)
-                    matched[g].append(bid)
+                if not self._register_promoted_row(d, row_ids, matched):
+                    return
                 self._disk_promoted_blocks += 1
                 self._disk_promoted_bytes += len(payload)
                 idx += 1
