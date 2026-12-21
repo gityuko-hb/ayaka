@@ -31,7 +31,7 @@ from ayaka.entrypoints.cli.connect.observe import (
     save_observation,
     serve_proxy,
 )
-from ayaka.entrypoints.cli.connect.tools import TOOLS, ServerInfo, render_config
+from ayaka.entrypoints.cli.connect.tools import TOOLS, ServerInfo, redact, render_config
 from ayaka.entrypoints.cli.connect.write import write_config
 from ayaka.entrypoints.console import EXIT_OK, EXIT_USAGE
 
@@ -142,59 +142,75 @@ class TestRender:
         assert keyless["providers"]["ayaka"]["apiKey"] == "ayaka-local"
         assert "authHeader" not in keyless["providers"]["ayaka"]
 
-    def test_cline_merges_provider_and_preserves_others(self) -> None:
-        current = json.dumps({"providers": {"anthropic": {"type": "anthropic"}}, "theme": "dark"})
+    def test_cline_gets_the_layout_its_own_auth_command_writes(self) -> None:
+        other = {"settings": {"provider": "anthropic"}, "updatedAt": "x", "tokenSource": "manual"}
+        current = json.dumps(
+            {"version": 1, "lastUsedProvider": "anthropic", "providers": {"anthropic": other}}
+        )
 
         rendered = render_config(TOOLS["cline"], _SERVER, current)
         config = json.loads(rendered)
 
-        assert config["theme"] == "dark"
-        assert config["providers"]["anthropic"] == {"type": "anthropic"}
-        assert config["defaultProvider"] == "ayaka"
-        ayaka = config["providers"]["ayaka"]
-        assert ayaka == {
-            "type": "openai-compatible",
+        assert config["version"] == 1
+        assert config["modes"] == {}
+        assert config["lastUsedProvider"] == "openai-compatible"
+        assert config["providers"]["anthropic"] == other
+        entry = config["providers"]["openai-compatible"]
+        assert entry["tokenSource"] == "manual"
+        # Cline would send "$AYAKA_API_KEY" as it stands: without apiKey it reads OPENAI_API_KEY.
+        assert entry["settings"] == {
+            "provider": "openai-compatible",
+            "model": "tiny",
             "baseUrl": "http://127.0.0.1:8000/v1",
-            "apiKey": "$AYAKA_API_KEY",
-            "modelId": "tiny",
             "contextWindow": 1024,
         }
         assert "secret" not in rendered
+        assert render_config(TOOLS["cline"], _SERVER, rendered) == rendered  # no change, no diff
 
-        # Existing defaultProvider must NOT be clobbered
-        with_default = json.dumps({"defaultProvider": "anthropic", "providers": {}})
-        preserved = json.loads(render_config(TOOLS["cline"], _SERVER, with_default))
-        assert preserved["defaultProvider"] == "anthropic"
+        keyless = json.loads(render_config(TOOLS["cline"], ServerInfo("http://h", None, "m")))
+        settings = keyless["providers"]["openai-compatible"]["settings"]
+        assert settings["apiKey"] == "ayaka-local"
 
-    def test_agy_merges_mcp_server_and_redacts_key(self) -> None:
+    def test_agy_gets_the_key_itself_and_printing_hides_it(self) -> None:
         current = json.dumps({"mcpServers": {"sqlite": {"command": "npx", "args": ["sqlite"]}}})
 
         rendered = render_config(TOOLS["agy"], _SERVER, current)
         config = json.loads(rendered)
 
         assert config["mcpServers"]["sqlite"] == {"command": "npx", "args": ["sqlite"]}
+        # Agy replaces no variable in a header, so the file holds the key.
         assert config["mcpServers"]["ayaka"] == {
-            "url": "http://127.0.0.1:8000/mcp",
-            "headers": {"Authorization": "Bearer ${AYAKA_API_KEY}"},
+            "disabled": False,
+            "headers": {"Authorization": f"Bearer {_SERVER.api_key}"},
+            "serverUrl": "http://127.0.0.1:8000/mcp",
         }
-        assert "secret" not in rendered
+        assert _SERVER.api_key is not None
+        assert _SERVER.api_key not in redact(rendered, _SERVER)
 
         keyless = json.loads(
             render_config(TOOLS["agy"], ServerInfo("http://127.0.0.1:8000", None, "m"))
         )
-        assert keyless["mcpServers"]["ayaka"] == {"url": "http://127.0.0.1:8000/mcp"}
+        assert "headers" not in keyless["mcpServers"]["ayaka"]
 
     def test_new_tool_env_vars_override_config_path(self, tmp_path: Path) -> None:
         env = {
             "PI_CODING_AGENT_DIR": str(tmp_path / "pi"),
             "CLINE_DIR": str(tmp_path / "cline"),
-            "AGY_CONFIG_DIR": str(tmp_path / "agy"),
         }
         assert TOOLS["pi"].config_path(env) == tmp_path / "pi" / "models.json"
         assert TOOLS["cline"].config_path(env) == (
             tmp_path / "cline" / "data" / "settings" / "providers.json"
         )
-        assert TOOLS["agy"].config_path(env) == tmp_path / "agy" / "mcp_config.json"
+        assert TOOLS["agy"].config_home_env is None  # agy has no variable for its folder
+
+    def test_observing_a_tool_that_sends_no_prompt_is_refused(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # It used to start the proxy and wait for a model request that never comes.
+        code = main(["connect", "agy", "--observe", "--url", "http://127.0.0.1:9"])
+
+        assert code == EXIT_USAGE
+        assert "MCP server" in capsys.readouterr().err
 
     def test_every_record_has_a_home_path(self) -> None:
         for record in TOOLS.values():
@@ -488,7 +504,7 @@ def long_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return directory
 
 
-def _check(checkpoint: Path, record: str, **server: Any) -> Any:
+def _check(checkpoint: Path, record: str, *, key: str | None = None, **server: Any) -> Any:
     pytest.importorskip("aiohttp")
     pytest.importorskip("llguidance")
     from ayaka.entrypoints.parsers.output import OutputFormat
@@ -506,7 +522,7 @@ def _check(checkpoint: Path, record: str, **server: Any) -> Any:
             **server,
         ) as (client, _, _):
             base = str(client.make_url("")).rstrip("/")
-            info = ServerInfo(base, None, "tiny")
+            info = ServerInfo(base, key, "tiny")
             return await asyncio.to_thread(run_check, TOOLS[record], info, timeout=30.0)
 
     return asyncio.run(main())
@@ -556,6 +572,41 @@ class TestCheck:
         assert results == {1: True, 2: True, 3: True, 4: True}
         assert enabled.ok
         assert enabled.as_json()["protocol"] == "mcp"
+
+    def test_agy_check_sends_the_key_and_ends_its_session(
+        self, long_checkpoint: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pytest.importorskip("aiohttp")
+        from ayaka.configs.server import ServerConfig
+        from ayaka.entrypoints.mcp.http import McpHttpBridge
+
+        bridges: list[McpHttpBridge] = []
+        seen: list[tuple[str, str | None, str | None]] = []
+        mount, access = McpHttpBridge.mount, McpHttpBridge._check_access
+
+        def spy_mount(self: McpHttpBridge, *args: Any, **kwargs: Any) -> None:
+            bridges.append(self)
+            mount(self, *args, **kwargs)
+
+        def spy_access(self: McpHttpBridge, request: Any) -> Any:
+            header = request.headers.get
+            seen.append((request.method, header("accept"), header("mcp-protocol-version")))
+            return access(self, request)
+
+        monkeypatch.setattr(McpHttpBridge, "mount", spy_mount)
+        monkeypatch.setattr(McpHttpBridge, "_check_access", spy_access)
+        config = ServerConfig(mcp_enabled=True, api_key="sk-agy")
+
+        refused = _check(long_checkpoint, "agy", config=config)
+        report = _check(long_checkpoint, "agy", key="sk-agy", config=config)
+
+        assert refused.steps[1].ok is False
+        assert report.ok, [step.detail for step in report.steps]
+        assert len(report.steps) == 4
+        assert not bridges[-1]._sessions
+        assert seen[-1][0] == "DELETE"
+        assert {accept for _, accept, _ in seen} == {"application/json, text/event-stream"}
+        assert all(version for _, _, version in seen[-3:])
 
     def test_a_server_that_is_down_fails_the_first_step_with_a_fix(self) -> None:
         report = run_check(
