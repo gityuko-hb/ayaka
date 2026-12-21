@@ -532,3 +532,31 @@ def test_fp8_validation_precedes_eviction(bad: str) -> None:
     pool.stage_experts(0, [1], gu, dn, scales=scales)
     assert pool.gate_up_scale is not None
     torch.testing.assert_close(pool.gate_up_scale[1], scales[0][1])
+
+
+@pytest.mark.parametrize("slots", [2, 8])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_a_paged_prefill_multiplies_each_expert_once_like_the_resident_path(
+    slots: int, dtype: Any
+) -> None:
+    torch.manual_seed(5)
+    ops = load_backend(("torch",), device="cpu", dtype=DType.FP32)
+    h, inner, count, top_k, rows = 32, 64, 8, 2, 96
+    gu = (torch.randn(count, 2 * inner, h) * 0.1).to(dtype)
+    down = (torch.randn(count, h, inner) * 0.1).to(dtype)
+    x = torch.randn(rows, h).to(dtype)
+    ids = torch.stack([torch.randperm(count)[:top_k] for _ in range(rows)]).int()
+    weights = torch.rand(rows, top_k)
+    pool = PagedExpertPool(slots, 1, count, h, inner, dtype=dtype, device="cpu")
+
+    def gathered(*_: Any) -> Any:
+        raise AssertionError("a prefill group must not gather a weight copy per route")
+
+    if slots < count:  # several groups: each is still far above the gathering limit
+        assert rows * top_k * slots / count > 32
+    paged = pool.dispatch_exact(0, x, gu, down, weights, ids, gathered)
+
+    resident = torch.empty_like(x)
+    ops.moe.experts(x, gu, down, weights, ids, resident)
+    # The same products over the same rows, so nothing may differ, not even by rounding.
+    torch.testing.assert_close(paged, resident, atol=0, rtol=0)
