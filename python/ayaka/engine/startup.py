@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from ayaka.core.errors import ConfigError
 from ayaka.engine.profile import (
     ProfileKey,
     StartupReport,
@@ -107,10 +108,28 @@ def startup_run(
     # PagedExpertPool routes misses dynamically via host RAM + async H2D DMA;
     # replaying a monolithic CUDA graph would drop non-resident experts to slot 0.
     if config.device.uses_cuda_graph and config.host_memory.paged_expert_slots:
+        if config.device.cuda_graph is True:
+            raise ConfigError(
+                "device.cuda_graph",
+                "GRAPH_INCOMPATIBLE",
+                "CUDA graphs cannot be used with paged_expert_slots > 0; pass --no-cuda-graph",
+            )
         logger.info("CUDA Graph disabled for dynamic paged expert transfers")
     elif config.device.uses_cuda_graph:
         windows = verify_buckets(config, runner)
-        captured = tuple(runner.capture_graphs(buckets, verify_buckets=windows))
+        captured = tuple(
+            runner.capture_graphs(
+                buckets,
+                verify_buckets=windows,
+                allow_eager_fallback=(config.device.cuda_graph is None),
+            )
+        )
+        if config.device.cuda_graph is True and not captured:
+            raise ConfigError(
+                "device.cuda_graph",
+                "GRAPH_BUCKETS_INVALID",
+                "explicit cuda_graph=True requested, but no CUDA graph bucket was captured",
+            )
         graph_bytes = sum(item.bytes for item in captured) + runner.extra_graph_bytes
         budget.reserve("graph", min(graph_bytes, budget.free_bytes))
         profile = replace(profile, graph_bytes=graph_bytes)

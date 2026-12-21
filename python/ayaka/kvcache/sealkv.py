@@ -940,11 +940,12 @@ class SealKVPool:
                 if slot_mapping is None:
                     req_idx = request_of_row.long()
                     pos = row_positions.long()
-                    blk_idx = pos // SEALKV_BLOCK_SIZE
-                    tok_off = pos % SEALKV_BLOCK_SIZE
+                    safe_pos = pos.clamp_min(0)
+                    blk_idx = safe_pos // SEALKV_BLOCK_SIZE
+                    tok_off = safe_pos % SEALKV_BLOCK_SIZE
                     phys = block_table[req_idx, blk_idx].long()
                     resolved_slots = torch.where(
-                        phys > 0, phys * SEALKV_BLOCK_SIZE + tok_off, -1
+                        (pos >= 0) & (phys > 0), phys * SEALKV_BLOCK_SIZE + tok_off, -1
                     ).contiguous()
                 else:
                     resolved_slots = slot_mapping
@@ -960,16 +961,24 @@ class SealKVPool:
                     is_fp8=False,
                 )
                 return
-        req_idx = request_of_row.long()
-        pos = row_positions.long()
-        blk_idx = pos // SEALKV_BLOCK_SIZE
-        tok_off = pos % SEALKV_BLOCK_SIZE
-        phys = block_table[req_idx, blk_idx].long()
-        mask = phys > 0
         # Avoid .item() and dynamically sized boolean indexing during CUDA capture.
         # Non-writable rows target the reserved zero block and only ever write zero.
-        p = phys.clamp_min(0)
-        o = tok_off
+        if slot_mapping is not None:
+            slots = slot_mapping.long()
+            mask = slots >= 0
+            safe_slots = slots.clamp_min(0)
+            p = safe_slots // SEALKV_BLOCK_SIZE
+            o = safe_slots % SEALKV_BLOCK_SIZE
+        else:
+            req_idx = request_of_row.long()
+            pos = row_positions.long()
+            safe_pos = pos.clamp_min(0)
+            blk_idx = safe_pos // SEALKV_BLOCK_SIZE
+            tok_off = safe_pos % SEALKV_BLOCK_SIZE
+            phys = block_table[req_idx, blk_idx].long()
+            mask = (pos >= 0) & (phys > 0)
+            p = torch.where(mask, phys, 0)
+            o = torch.where(mask, tok_off, 0)
         km = k.to(buf.raw_k.dtype).masked_fill(~mask[:, None, None], 0.0)
         vm = v.to(buf.raw_v.dtype).masked_fill(~mask[:, None, None], 0.0)
         if buf.layout is KVLayoutKind.NHD:
