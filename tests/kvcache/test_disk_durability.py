@@ -197,3 +197,117 @@ def test_per_tenant_ordered_dict_eviction_and_accounting(tmp_path: Path) -> None
     assert tenant_a not in store._tenant_lrus
     assert tenant_a not in store._tenant_usage
     assert store.stats().used_bytes == 2 * DISK_KV_ALIGN_BYTES
+
+
+def test_unlocked_dir_fsync_races_with_clear_prune_trim_and_overwrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import stat as stat_mod
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    real_fsync = os.fsync
+
+    def is_dir_fd(fd: int) -> bool:
+        return stat_mod.S_ISDIR(os.fstat(fd).st_mode)
+
+    # 1. clear() during unlocked dir fsync discards the in-flight put_block.
+    store1 = DiskKVStore(tmp_path / "clear_race", max_bytes=16384, min_free_bytes=0, fsync=True)
+    entered_dir_sync = threading.Event()
+    release_dir_sync = threading.Event()
+
+    def pause_first_dir_sync(fd: int) -> None:
+        if is_dir_fd(fd) and not entered_dir_sync.is_set():
+            entered_dir_sync.set()
+            assert release_dir_sync.wait(timeout=5)
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", pause_first_dir_sync)
+    k1 = b"1" * 16
+    results: list[bool] = []
+    t1 = threading.Thread(target=lambda: results.append(store1.put_block(k1, b"v1")))
+    t1.start()
+    assert entered_dir_sync.wait(timeout=5)
+    store1.clear()
+    release_dir_sync.set()
+    t1.join(timeout=5)
+    assert results == [False]
+    assert store1.stats().num_entries == 0
+    assert store1.stats().used_bytes == 0
+    assert not store1.contains_block(k1)
+    assert store1.get_block(k1) is None
+    assert not list((tmp_path / "clear_race").glob("*.ayk"))
+
+    # 2. prune_expired() and contains_block() during unlocked dir fsync do not unlink the new file.
+    real_time_ns = time.time_ns
+    now = real_time_ns()
+    monkeypatch.setattr(time, "time_ns", lambda: now)
+    monkeypatch.setattr(os, "fsync", real_fsync)
+    store2 = DiskKVStore(
+        tmp_path / "prune_race", max_bytes=16384, min_free_bytes=0, ttl_seconds=10.0, fsync=True
+    )
+    assert store2.put_block(k1, b"stale")
+    monkeypatch.setattr(time, "time_ns", lambda: now + 20_000_000_000)
+    entered_dir_sync.clear()
+    release_dir_sync.clear()
+    monkeypatch.setattr(os, "fsync", pause_first_dir_sync)
+    results.clear()
+    t2 = threading.Thread(target=lambda: results.append(store2.put_block(k1, b"fresh")))
+    t2.start()
+    assert entered_dir_sync.wait(timeout=5)
+    assert not store2.contains_block(k1)
+    assert store2.prune_expired() == 0
+    release_dir_sync.set()
+    t2.join(timeout=5)
+    monkeypatch.setattr(time, "time_ns", real_time_ns)
+    assert results == [True]
+    assert store2.get_block(k1) == b"fresh"
+    assert store2.stats().used_bytes == DISK_KV_ALIGN_BYTES
+
+    # 3. _trim() during unlocked dir fsync skips the publishing key and evicts another entry.
+    monkeypatch.setattr(os, "fsync", real_fsync)
+    store3 = DiskKVStore(
+        tmp_path / "trim_race",
+        max_bytes=2 * DISK_KV_ALIGN_BYTES,
+        min_free_bytes=0,
+        fsync=True,
+    )
+    k2, k3 = b"2" * 16, b"3" * 16
+    assert store3.put_block(k1, b"k1-old")
+    assert store3.put_block(k2, b"k2")
+    entered_dir_sync.clear()
+    release_dir_sync.clear()
+    monkeypatch.setattr(os, "fsync", pause_first_dir_sync)
+    results.clear()
+    t3 = threading.Thread(target=lambda: results.append(store3.put_block(k1, b"k1-new")))
+    t3.start()
+    assert entered_dir_sync.wait(timeout=5)
+    # Main thread's put_block(k3) completes without pausing (entered_dir_sync already set)
+    # and triggers _trim while k1 is in _publishing.
+    assert store3.put_block(k3, b"k3")
+    release_dir_sync.set()
+    t3.join(timeout=5)
+    assert results == [True]
+    assert store3.get_block(k1) == b"k1-new"
+    assert store3.get_block(k2) is None
+    assert store3.get_block(k3) == b"k3"
+    assert store3.stats().used_bytes == 2 * DISK_KV_ALIGN_BYTES
+
+    # 4. Concurrent overwrite during unlocked dir fsync does not let stale size/stamp win.
+    monkeypatch.setattr(os, "fsync", real_fsync)
+    store4 = DiskKVStore(tmp_path / "overwrite_race", max_bytes=32768, min_free_bytes=0, fsync=True)
+    entered_dir_sync.clear()
+    release_dir_sync.clear()
+    monkeypatch.setattr(os, "fsync", pause_first_dir_sync)
+    results.clear()
+    t4 = threading.Thread(target=lambda: results.append(store4.put_block(k1, b"first")))
+    t4.start()
+    assert entered_dir_sync.wait(timeout=5)
+    bigger = b"second-" + b"x" * 5000
+    assert store4.put_block(k1, bigger)
+    release_dir_sync.set()
+    t4.join(timeout=5)
+    assert results == [False]
+    assert store4.get_block(k1) == bigger
+    assert store4.stats().used_bytes == sum(
+        p.stat().st_size for p in (tmp_path / "overwrite_race").glob("*.ayk")
+    )
