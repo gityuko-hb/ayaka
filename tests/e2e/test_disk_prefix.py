@@ -24,6 +24,7 @@ from ayaka.kvcache.host_store import HostKVStore
 from ayaka.kvcache.manager import KVCacheManager
 from ayaka.kvcache.prefix.hash_cache import HashPrefixCache
 from ayaka.kvcache.prefix.hashing import ChainRoot
+from ayaka.kvcache.sealkv_manager import SealKVSessionManager
 from ayaka.kvcache.storage.pool import KVPool
 from ayaka.kvcache.storage.spec import KVGroup, KVSpec
 from ayaka.utils.dtypes import DType
@@ -759,3 +760,163 @@ def test_the_prefill_rate_covers_the_chunks_that_do_not_wait_for_the_gpu(tmp_pat
     [(rows, seconds)] = recorded
     assert rows == 101  # the start token and 100 characters: four chunks, one rate
     assert seconds > 4  # from the start of the first chunk to the end of the last
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("whole_chunks", "expected"), [(True, 0), (False, 16)])
+def test_sealkv_partial_sink_respects_prefill_shape(whole_chunks: bool, expected: int) -> None:
+    kv, mgr = _small_sealkv_cache(chunk_tokens=32, whole_chunks=whole_chunks)
+    prompt = list(range(33))
+    rid = RequestId("seed")
+    mgr.register_pending(rid, prompt)
+    assert kv.allocate(rid, 33, kv.match_prefix(prompt, None))
+    kv.commit(rid, 33)
+    mgr.seal_eligible(rid, computed_tokens=33)
+    assert kv.cache_blocks(rid, prompt[:32]) == 2
+    kv.free(rid)
+    mgr.release(rid)
+    partial = [*prompt[:16], 99, *prompt[17:]]
+    for tokens, count in ((partial, expected), (prompt, 32)):
+        match = kv.match_and_promote_prefix(tokens, None)
+        assert match is not None
+        assert match.num_tokens == count
+        assert kv.cached_prefix_blocks(tokens) == count // 16
+        assert len(match.blocks[0]) == count // 16
+    kv.check_integrity()
+
+
+def _small_sealkv_cache(
+    *, chunk_tokens: int, whole_chunks: bool = False
+) -> tuple[KVCacheManager, SealKVSessionManager]:
+    from ayaka.core.types import KVLayoutKind
+    from ayaka.kvcache.sealkv import SealKVPool, SealKVSpec
+    from ayaka.kvcache.storage.spec import KVGroup, KVSpec
+
+    spec = SealKVSpec(
+        num_layers=1,
+        num_kv_heads=1,
+        head_dim=64,
+        dtype=DType.FP16,
+        codec="sealkv_k4v2",
+        sink_blocks=2,
+        window_blocks=2,
+    )
+    # Only 4 usable physical raw blocks (IDs 1..4), while logical pool has 16 blocks.
+    pool = SealKVPool(spec, num_raw_blocks=5, num_sealed_blocks=8, device="cpu")
+    mgr = SealKVSessionManager(
+        pool,
+        model_id="m",
+        enable_prefix_cache=True,
+        moe_chunk_tokens=chunk_tokens if whole_chunks else 0,
+    )
+    group = KVGroup(
+        layer_ids=(0,),
+        spec=KVSpec(
+            num_layers=1,
+            num_kv_heads=1,
+            head_dim=64,
+            dtype=DType.FP16,
+            block_size=16,
+            layout=KVLayoutKind.NHD,
+            codec="sealkv_k4v2",
+        ),
+    )
+    kv = KVCacheManager([group], [16], max_requests=4, max_blocks_per_request=8)
+    kv.attach_sealkv(mgr, chunk_tokens=chunk_tokens, whole_chunks=whole_chunks)
+    return kv, mgr
+
+
+@pytest.mark.unit
+def test_sealkv_multi_request_raw_exhaustion_and_pin_prefix() -> None:
+    kv, mgr = _small_sealkv_cache(chunk_tokens=64)
+
+    # 1. Populate and pin a 2-block (32-token) sink prefix.
+    p1 = list(range(1, 34))
+    mgr.register_pending("r1", p1)
+    assert kv.allocate(RequestId("r1"), 33, kv.match_prefix(p1, None))
+    kv.commit(RequestId("r1"), 33)
+    mgr.seal_eligible("r1", computed_tokens=33)
+    assert kv.cache_blocks(RequestId("r1"), p1[:32]) == 2
+    kv.free(RequestId("r1"))
+    mgr.release("r1")
+
+    assert kv.pin_prefix(p1) == 2
+    # Allocate a different request consuming the remaining 2 free raw blocks (32 tokens).
+    p2 = list(range(100, 149))
+    mgr.register_pending("r2", p2)
+    assert kv.allocate(RequestId("r2"), 32, kv.match_prefix(p2, None))
+    kv.commit(RequestId("r2"), 32)
+    # Pinned sink blocks must survive; r2 cannot grow by another block while raw pool is full.
+    assert not kv.allocate(RequestId("r2"), 16)
+    # A third request must receive False (not crash with CapacityError).
+    p3 = list(range(200, 233))
+    mgr.register_pending("r3", p3)
+    assert not kv.allocate(RequestId("r3"), 16, kv.match_prefix(p3, None))
+    assert not mgr.has_request("r3") or "r3" in mgr._pending
+    kv.check_integrity()
+
+    # After unpinning p1 and freeing r2, p1's sink blocks were still resident and r3 can now run.
+    assert kv.cached_prefix_blocks(p1) == 2
+    assert kv.unpin_prefix(p1) == 2
+    kv.free(RequestId("r2"))
+    mgr.release("r2")
+    assert kv.allocate(RequestId("r3"), 32, kv.match_prefix(p3, None))
+    kv.free(RequestId("r3"))
+    mgr.release("r3")
+    assert mgr.stats().raw_used_blocks == 0
+    kv.check_integrity()
+
+
+@pytest.mark.unit
+def test_sealkv_promotes_evicted_sink_data_from_host() -> None:
+    from ayaka.kvcache.host_store import HostKVStore
+
+    kv, mgr = _small_sealkv_cache(chunk_tokens=64)
+    from ayaka.kvcache.storage.spec import KVGroup
+
+    group = kv.groups[0]
+    assert isinstance(group, KVGroup)
+    raw = mgr.pool.raw_pool_view(group)
+    host = HostKVStore([raw.group], capacity_blocks=8, pinned=False, allow_pageable=True)
+    kv.attach_storage([raw], host)
+    try:
+        tokens = list(range(33))
+        rid = RequestId("original")
+        mgr.register_pending(rid, tokens)
+        assert kv.allocate(rid, len(tokens), kv.match_prefix(tokens, None))
+        kv.commit(rid, len(tokens))
+        for i, bid in enumerate(mgr._requests[rid].signed_blocks):
+            key, value = mgr.pool.raw_block_tensors(bid)
+            key.fill_(i + 1)
+            value.fill_(i + 11)
+        mgr.seal_eligible(rid, computed_tokens=len(tokens))
+        assert kv.cache_blocks(rid, tokens[:32]) == 2
+        kv.free(rid)
+        mgr.release(rid)
+
+        other = RequestId("evict")
+        prompt = list(range(100, 164))
+        mgr.register_pending(other, prompt)
+        assert kv.allocate(other, 64, kv.match_prefix(prompt, None))
+        host.flush()
+        for bid in mgr._requests[other].signed_blocks:
+            for tensor in mgr.pool.raw_block_tensors(bid):
+                tensor.zero_()
+        kv.free(other)
+        mgr.release(other)
+        assert kv.cached_prefix_blocks(tokens) == 0
+        match = kv.match_and_promote_prefix(tokens, None)
+        assert match is not None
+        assert match.num_blocks == 2
+        restored = RequestId("restored")
+        mgr.register_pending(restored, tokens)
+        assert kv.allocate(restored, 1, match)
+        for i, bid in enumerate(mgr._requests[restored].signed_blocks[:2]):
+            key, value = mgr.pool.raw_block_tensors(bid)
+            assert torch.all(key == i + 1)
+            assert torch.all(value == i + 11)
+        kv.free(restored)
+        mgr.release(restored)
+        kv.check_integrity()
+    finally:
+        host.close()

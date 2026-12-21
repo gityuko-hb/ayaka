@@ -42,7 +42,9 @@ if TYPE_CHECKING:
 
     from torch import Tensor
 
+    from ayaka.kvcache.host_store import HostKVStore
     from ayaka.kvcache.io_link import ArenaSealLog
+    from ayaka.kvcache.storage.pool import KVPool
 
 __all__ = [
     "SealKVAdmitResult",
@@ -86,6 +88,8 @@ class _RequestLedger:
     signed_blocks: list[int]  # >0 raw_pool id, <0 -sealed_pool id
     registered_blocks: set[int]  # logical block indices already registered in prefix pool
     computed_tokens: int = 0
+    cache_sink: bool = True
+    scheduled: bool = False
 
 
 @dataclass(slots=True)
@@ -185,6 +189,7 @@ class SealKVSessionManager:
         model_id: str,
         enable_prefix_cache: bool = True,
         arena_log: ArenaSealLog | None = None,
+        moe_chunk_tokens: int = 0,
     ) -> None:
         self._pool = pool
         self._spec: SealKVSpec = pool.spec
@@ -201,7 +206,8 @@ class SealKVSessionManager:
                     block_size=SEALKV_BLOCK_SIZE,
                     sink_blocks=self._spec.sink_blocks,
                     sealkv_seed=self._spec.seed,
-                )
+                ),
+                moe_chunk_tokens=moe_chunk_tokens,
             )
             if enable_prefix_cache
             else None
@@ -211,6 +217,7 @@ class SealKVSessionManager:
         self._sealed_transitions = 0
         self._prefix_sink_hits = 0
         self._prefix_sealed_hits = 0
+        self._host: tuple[HostKVStore, KVPool] | None = None
 
     @property
     def pool(self) -> SealKVPool:
@@ -313,6 +320,125 @@ class SealKVSessionManager:
             raise ValueError("token_ids must be non-empty")
         self._pending[request_id] = (tokens, salt)
 
+    def resident_sink(self, digests: Sequence[bytes]) -> int:
+        """Count contiguous raw blocks. The lossy middle depends on prefill boundaries."""
+        count = 0
+        for digest in digests[: self._spec.sink_blocks]:
+            if self._raw_blocks.lookup(digest) is None:
+                break
+            count += 1
+        return count
+
+    def attach_host(self, store: HostKVStore, raw: KVPool) -> None:
+        """Offload registered raw sink/window blocks and sealed middle blocks to host RAM."""
+        if store.codec_name != "raw":
+            raise ValueError("SealKV prefix reuse requires lossless raw host storage")
+        self._host = (store, raw)
+
+        def offload_raw(block: int, digest: bytes) -> None:
+            store.offload(0, block, digest, raw)
+
+        self._raw_blocks.set_eviction_hook(offload_raw)
+
+    def promote_sink(self, digests: Sequence[bytes]) -> int:
+        """Restore a contiguous raw prefix. Never alias the scheduler's logical block IDs."""
+        held: list[int] = []
+        try:
+            for digest in digests[: self._spec.sink_blocks]:
+                block = self._raw_blocks.lookup(digest)
+                if block is not None:
+                    self._raw_blocks.touch(block)
+                else:
+                    if self._raw_blocks.free_count == 0:
+                        break
+                    host = self._host
+                    if host is None or not host[0].has(digest):
+                        break
+                    block = self._raw_blocks.allocate()
+                    try:
+                        restored = host[0].promote(digest, [block], [host[1]])
+                        if not restored:
+                            break
+                        self._raw_blocks.register(block, digest)
+                    finally:
+                        if self._raw_blocks.lookup(digest) != block:
+                            self._raw_blocks.free(block)
+                held.append(block)
+            return len(held)
+        finally:
+            self._raw_blocks.free_chain(held)
+
+    def pin_sink(self, digests: Sequence[bytes]) -> int:
+        """Pin resident physical raw sink blocks in ``_raw_blocks`` against LRU eviction."""
+        pinned = 0
+        for digest in digests[: self._spec.sink_blocks]:
+            block = self._raw_blocks.lookup(digest)
+            if block is None:
+                break
+            self._raw_blocks.pin(block)
+            pinned += 1
+        return pinned
+
+    def unpin_sink(self, digests: Sequence[bytes]) -> int:
+        """Release one pin from each pinned physical raw sink block."""
+        unpinned = 0
+        for digest in digests[: self._spec.sink_blocks]:
+            block = self._raw_blocks.lookup(digest)
+            if block is None:
+                break
+            if self._raw_blocks.is_pinned(block):
+                self._raw_blocks.unpin(block)
+                unpinned += 1
+        return unpinned
+
+    def can_extend(self, request_id: str, total_tokens: int) -> bool:
+        """Return True if ``_raw_blocks`` has room to extend ``request_id`` to ``total_tokens``."""
+        req = self._requests.get(request_id)
+        if req is None:
+            return False
+        need = div_ceil(max(1, total_tokens), SEALKV_BLOCK_SIZE)
+        extra = max(0, need - len(req.signed_blocks))
+        return extra <= self._raw_blocks.free_count
+
+    def activate_scheduled(
+        self,
+        request_id: str,
+        shared: int,
+        *,
+        cache: bool,
+        target_tokens: int = 1,
+        chunk_tokens: int = 0,
+    ) -> bool:
+        """Pin precisely the prefix accepted by the scheduler before skipping any rows."""
+        pending = self._pending.get(request_id)
+        if pending is None:
+            return False
+        tokens, salt = pending
+        if shared > self._spec.sink_blocks:
+            return False
+        try:
+            result = self.admit(
+                request_id,
+                tokens,
+                salt=salt,
+                allocate_tokens=max(1, target_tokens),
+                reuse_blocks=shared,
+            )
+        except CapacityError:
+            return False
+        if result.matched_sink_blocks != shared:
+            self.suspend(request_id)
+            return False
+        self._requests[request_id].cache_sink = cache
+        return True
+
+    def suspend(self, request_id: str) -> None:
+        """Release physical refs on preemption. A terminal event also clears pending tokens."""
+        req = self._requests.pop(request_id, None)
+        if req is not None:
+            self._free_signed_blocks(req.signed_blocks)
+            self._pending[request_id] = (req.token_ids, req.salt)
+
     def _free_signed_blocks(self, entries: Sequence[int]) -> None:
         for entry in entries:
             if entry > 0:
@@ -334,6 +460,7 @@ class SealKVSessionManager:
         *,
         salt: str | None = None,
         allocate_tokens: int | None = None,
+        reuse_blocks: int | None = None,
     ) -> SealKVAdmitResult:
         """Admit a request, reusing cached raw Sink and sealed BMS Middle prefix blocks.
 
@@ -367,6 +494,8 @@ class SealKVSessionManager:
                     if len(digests) * SEALKV_BLOCK_SIZE >= len(tokens)
                     else len(digests)
                 )
+                if reuse_blocks is not None:
+                    max_match = min(max_match, reuse_blocks, self._spec.sink_blocks)
                 for idx in range(max_match):
                     digest = digests[idx]
                     if idx < self._spec.sink_blocks:
@@ -414,6 +543,7 @@ class SealKVSessionManager:
             signed_blocks=signed_blocks,
             registered_blocks=registered,
             computed_tokens=computed_init,
+            scheduled=reuse_blocks is not None,
         )
         return SealKVAdmitResult(
             request_id=request_id,
@@ -434,7 +564,9 @@ class SealKVSessionManager:
         extra = max(0, need_total - len(req.signed_blocks))
         new_blocks = _allocate_blocks(self._raw_blocks, extra, "raw")
         req.token_ids.extend(appended)
-        req.computed_tokens = max(req.computed_tokens, len(req.token_ids))
+        # The last sampled token has no K/V until the next forward.
+        computed = len(req.token_ids) - int(req.scheduled)
+        req.computed_tokens = max(req.computed_tokens, computed)
         req.signed_blocks.extend(new_blocks)
         return tuple(req.signed_blocks)
 
@@ -462,16 +594,17 @@ class SealKVSessionManager:
             if computed_tokens is not None
             else req.computed_tokens
         )
-        effective_tokens = (
-            min(len(req.token_ids), new_computed)
-            if computed_tokens is not None
-            else len(req.token_ids)
-        )
+        effective_tokens = min(len(req.token_ids), new_computed)
         full_blocks = min(effective_tokens // SEALKV_BLOCK_SIZE, len(req.signed_blocks))
         digests: list[bytes] = []
-        if self._prefix is not None and full_blocks > 0:
+        if self._prefix is not None and req.cache_sink and full_blocks > 0:
             root = self._prefix.root(req.salt)
-            digests = self._prefix.digests(root, req.token_ids[: full_blocks * SEALKV_BLOCK_SIZE])
+            reusable = min(full_blocks, self._spec.sink_blocks) if req.scheduled else full_blocks
+            key_tokens = reusable * SEALKV_BLOCK_SIZE
+            chunk = self._prefix.moe_chunk_tokens
+            if chunk:
+                key_tokens = div_ceil(key_tokens, chunk) * chunk
+            digests = self._prefix.digests(root, req.token_ids[:key_tokens])[:reusable]
 
         # 1. Register completed Sink blocks in raw_pool (tier:sink:raw)
         sink_limit = min(full_blocks, self._spec.sink_blocks)

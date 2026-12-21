@@ -40,7 +40,14 @@ class HashPrefixCache:
         identity: What the KV values depend on besides the tokens.
     """
 
-    def __init__(self, identity: ChainRoot) -> None:
+    def __init__(self, identity: ChainRoot, *, moe_chunk_tokens: int = 0) -> None:
+        if moe_chunk_tokens and (
+            moe_chunk_tokens < 0
+            or moe_chunk_tokens % identity.block_size
+            or not identity.codec.startswith("sealkv_")
+        ):
+            raise ValueError("MoE chunk keys require block-aligned SealKV chunks")
+        self.moe_chunk_tokens = moe_chunk_tokens
         self._identity = identity
         self._roots: dict[str, bytes] = {}
 
@@ -82,6 +89,15 @@ class HashPrefixCache:
                     self._identity.sink_blocks,
                     sealed_codec=self._identity.codec,
                 )
+                # A grouped MoE GEMM can round the same token differently if
+                # later tokens in its chunk select different experts. Bind even
+                # the first sink block to the *whole* chunk, so restoring a
+                # snapshot cannot splice in blocks from another continuation.
+                if self.moe_chunk_tokens:
+                    stride = self.moe_chunk_tokens // self.block_size
+                    chunks = chain_digests(parent, token_ids, self.moe_chunk_tokens)
+                    for index, key in enumerate(chunks):
+                        block_aux[index * stride] += b"moe-chunk-v2" + key
         return chain_digests(
             parent,
             token_ids,

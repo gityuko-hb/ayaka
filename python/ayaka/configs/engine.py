@@ -168,12 +168,19 @@ class EngineConfig(ConfigMixin):
                 "SealKV KV compression does not combine with MTP speculative decoding yet; "
                 "use --kv-dtype auto or another speculative method",
             )
-        if self.cache.kv_dtype.startswith("sealkv_") and self.host_memory.enabled:
+        if (
+            self.cache.kv_dtype.startswith("sealkv_")
+            and self.host_memory.enabled
+            and (
+                self.device.device_type != "cuda"
+                or self.host_memory.host_codec != "raw"
+                or not self.cache.prefix_cache
+            )
+        ):
             raise ConfigError(
                 "engine.host_memory",
                 "SEALKV_WITH_HOST_KV",
-                "the host KV tier copies the plain KV pool, which a SealKV engine does not use; "
-                "use --kv-dtype auto or drop --host-kv",
+                "SealKV host tiering requires CUDA, prefix caching and --host-kv-codec raw",
             )
 
     @property
