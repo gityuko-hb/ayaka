@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 import pytest
 
+import ayaka.kvcache.disk_store as disk_store_module
 from ayaka.kvcache.disk_store import DISK_KV_ALIGN_BYTES, DiskKVStore
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 pytestmark = pytest.mark.unit
 
@@ -153,3 +151,149 @@ def test_exclusive_lock_ttl_fsync_and_prune(tmp_path: Path) -> None:
         assert reopened.get_block(b"3" * 16) is None
     finally:
         reopened.close()
+
+
+def test_tiny_ttl_seconds_clamps_to_at_least_one_ns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    now = 1_000_000_000_000
+    monkeypatch.setattr(time, "time_ns", lambda: now)
+    store = DiskKVStore(tmp_path, max_bytes=8192, min_free_bytes=0, ttl_seconds=1e-12)
+    key = b"t" * 16
+    assert store.put_block(key, b"tiny-ttl")
+    [published] = list(tmp_path.glob("*.ayk"))
+    # Pin entry stamp to `now` so age == 0 ns; ttl_ns == 1 keeps it valid until now + 1.
+    store._lru[store._entry_key(1, key)] = (published, DISK_KV_ALIGN_BYTES, now)
+    assert store.contains_block(key)
+    assert store.get_block(key) == b"tiny-ttl"
+    monkeypatch.setattr(time, "time_ns", lambda: now + 1)
+    assert not store.contains_block(key)
+    assert store.stats().used_bytes == 0
+
+
+def test_startup_skips_entries_raising_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keep = b"k" * 16
+    broken_stat = b"s" * 16
+    broken_read = b"r" * 16
+    initial = DiskKVStore(tmp_path, max_bytes=16384, min_free_bytes=0)
+    assert initial.put_block(keep, b"good")
+    assert initial.put_block(broken_stat, b"stat-fails")
+    assert initial.put_block(broken_read, b"read-fails")
+    initial.close()
+
+    real_stat = Path.stat
+    real_record_owner = disk_store_module._record_owner
+
+    def flaky_stat(self: Path, *args: object, **kwargs: object) -> object:
+        if self.name == f"kv_{broken_stat.hex()}.ayk":
+            raise OSError("transient stat error")
+        return real_stat(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    def flaky_record_owner(path: Path, size: int, expected_kind: int) -> bytes | None:
+        if path.name == f"kv_{broken_read.hex()}.ayk":
+            raise PermissionError("locked on startup")
+        return real_record_owner(path, size, expected_kind)
+
+    monkeypatch.setattr(Path, "stat", flaky_stat)
+    monkeypatch.setattr(disk_store_module, "_record_owner", flaky_record_owner)
+    reopened = DiskKVStore(tmp_path, max_bytes=16384, min_free_bytes=0)
+    assert reopened.stats().num_entries == 1
+    assert reopened.stats().used_bytes == DISK_KV_ALIGN_BYTES
+    assert reopened.get_block(keep) == b"good"
+
+
+def test_get_raw_catches_oserror_and_preserves_accounting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    digest = b"e" * 16
+    store = DiskKVStore(tmp_path, max_bytes=8192, min_free_bytes=0)
+    assert store.put_block(digest, b"payload")
+
+    # Case 1: OSError with unlink allowed removes entry and drops used_bytes to 0.
+    def fail_read(self: Path) -> bytes:
+        raise OSError("io read failure")
+
+    monkeypatch.setattr(Path, "read_bytes", fail_read)
+    assert store.get_block(digest) is None
+    assert store.stats().misses == 1
+    assert store.stats().used_bytes == 0
+    assert not list(tmp_path.glob("*.ayk"))
+
+    # Case 2: PermissionError on both read and unlink keeps used_bytes matching disk.
+    monkeypatch.undo()
+    assert store.put_block(digest, b"payload2")
+    real_unlink = Path.unlink
+
+    def deny_read(self: Path) -> bytes:
+        raise PermissionError("locked by reader")
+
+    def deny_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self.suffix == ".ayk":
+            raise PermissionError("still open")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "read_bytes", deny_read)
+    monkeypatch.setattr(Path, "unlink", deny_unlink)
+    assert store.get_block(digest) is None
+    assert store.stats().used_bytes == DISK_KV_ALIGN_BYTES
+    assert len(list(tmp_path.glob("*.ayk"))) == 1
+
+
+def test_permission_error_on_replace_and_eviction_keeps_used_bytes_exact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    k1, k2, k3 = b"1" * 16, b"2" * 16, b"3" * 16
+    store = DiskKVStore(tmp_path, max_bytes=2 * DISK_KV_ALIGN_BYTES, min_free_bytes=0)
+    assert store.put_block(k1, b"alpha")
+    assert store.put_block(k2, b"beta")
+
+    real_replace = Path.replace
+    real_unlink = Path.unlink
+
+    def deny_replace(self: Path, target: Path) -> Path:
+        if target.name == f"kv_{k1.hex()}.ayk":
+            raise PermissionError("reader holds file open")
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", deny_replace)
+    # Identical payload avoids os.replace altogether and succeeds.
+    assert store.put_block(k1, b"alpha")
+    # Different payload hits PermissionError on replace, returns False, and keeps original.
+    assert not store.put_block(k1, b"alpha-new")
+    assert store.get_block(k1) == b"alpha"
+    assert store.stats().used_bytes == 2 * DISK_KV_ALIGN_BYTES
+    assert not list(tmp_path.glob("*.part"))
+    monkeypatch.undo()
+
+    # Now lock k2 against unlink while evicting: store evicts k1 instead and keeps used_bytes exact.
+    def deny_k2_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self.name == f"kv_{k2.hex()}.ayk":
+            raise PermissionError("reader holds k2 open")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", deny_k2_unlink)
+    assert not store.delete(k2)
+    assert store.stats().used_bytes == 2 * DISK_KV_ALIGN_BYTES
+    assert store.put_block(k3, b"gamma")
+    assert store.get_block(k1) is None
+    assert store.get_block(k2) == b"beta"
+    assert store.get_block(k3) == b"gamma"
+    assert store.stats().used_bytes == sum(p.stat().st_size for p in tmp_path.glob("*.ayk"))
+
+    # Even if every victim is locked on unlink, used_bytes stays equal to disk occupancy.
+    def deny_all_ayk_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self.suffix == ".ayk":
+            raise PermissionError("all entries locked")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", deny_all_ayk_unlink)
+    k4 = b"4" * 16
+    assert store.put_block(k4, b"delta")
+    assert store.stats().used_bytes == sum(p.stat().st_size for p in tmp_path.glob("*.ayk"))
+    monkeypatch.undo()
+    assert store.delete(k2)
+    assert store.stats().used_bytes == sum(p.stat().st_size for p in tmp_path.glob("*.ayk"))
