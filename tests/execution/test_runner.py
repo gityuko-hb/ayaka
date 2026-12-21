@@ -12,13 +12,14 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from ayaka.core.errors import BackendError, EngineError
+from ayaka.core.errors import BackendError, ConfigError, EngineError
 from ayaka.core.params import SamplingParams
 from ayaka.core.request import TokenizedRequest
 from ayaka.core.types import FinishReason, ForwardMode, RequestId
 from ayaka.kvcache.sealkv import SEALKV_K4V2_CODEC, SealKVPool, SealKVSpec
 from ayaka.kvcache.sealkv_manager import SealKVSessionManager
 from ayaka.kvcache.storage.spec import KVGroup
+from ayaka.utils.dtypes import DType
 
 torch: Any = pytest.importorskip("torch")
 
@@ -583,10 +584,16 @@ def test_sealkv_graph_fallback_respects_workspace(
     from ayaka.ops.backends.cuda import kernels
 
     runner = build_tiny_stack().runner
-    spec = SimpleNamespace(block_size=16, num_kv_heads=1, head_dim=64)
-    row_bytes = runner.builder.max_blocks * 16 * 64 * 64
+    spec = SealKVSpec(num_layers=1, num_kv_heads=1, head_dim=64, dtype=DType.BF16)
+    tokens = runner.builder.max_blocks * spec.block_size
+    kv_elements = tokens * spec.num_kv_heads * spec.head_dim
+    row_bytes = (
+        44 + spec.dtype.nbytes(1)
+    ) * kv_elements + 8 * tokens * runner.model.config.num_attention_heads
+    monkeypatch.setattr(runner, "_device", torch.device("cuda", 0))
     monkeypatch.setattr(runner, "_sealkv_manager", SimpleNamespace(spec=spec))
     monkeypatch.setattr(kernels, "is_available", lambda: False)
+    # free_bytes = free * row_bytes // 2 -> budget = free // 4 = free * row_bytes // 8.
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free * row_bytes // 2, 2**30))
     if not expected:
         assert runner.capture_graphs((1, 2, 4)) == []
@@ -602,3 +609,81 @@ def test_sealkv_graph_fallback_respects_workspace(
     monkeypatch.setattr(runner_module, "GraphRunner", capture)
     with pytest.raises(CapturedError):
         runner.capture_graphs((1, 2, 4))
+
+
+def test_sealkv_graph_allows_8b_8k_workspace_without_256mib_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from ayaka.execution import runner as runner_module
+    from ayaka.ops.backends.cuda import kernels
+
+    runner = build_tiny_stack().runner
+    spec = SealKVSpec(num_layers=32, num_kv_heads=8, head_dim=128, dtype=DType.BF16)
+    monkeypatch.setattr(runner, "_device", torch.device("cuda", 0))
+    monkeypatch.setattr(
+        runner.model,
+        "config",
+        replace(runner.model.config, num_attention_heads=32, num_kv_heads=8, head_dim=128),
+    )
+    monkeypatch.setattr(runner.builder, "_graph_rows", (torch.zeros((1, 512), dtype=torch.int32),))
+    monkeypatch.setattr(runner, "_sealkv_manager", SimpleNamespace(spec=spec))
+    monkeypatch.setattr(kernels, "is_available", lambda: False)
+    # 16 GiB free VRAM on a 24 GiB L4 -> budget = 4 GiB; 8B 8K per_row is ~370 MiB (> 256 MiB).
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (16 * 1024**3, 24 * 1024**3))
+
+    captured_buckets: list[tuple[int, ...]] = []
+
+    class CapturedError(Exception):
+        pass
+
+    def capture(*args: Any, **kwargs: Any) -> None:
+        captured_buckets.append(tuple(kwargs["buckets"]))
+        raise CapturedError
+
+    monkeypatch.setattr(runner_module, "GraphRunner", capture)
+    with pytest.raises(CapturedError):
+        runner.capture_graphs((1, 2, 4, 8, 16))
+    assert captured_buckets == [(1, 2, 4, 8)]
+
+
+def test_sealkv_graph_non_cuda_device_skips_mem_get_info(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from ayaka.ops.backends.cuda import kernels
+
+    runner = build_tiny_stack().runner
+    spec = SealKVSpec(num_layers=1, num_kv_heads=1, head_dim=64, dtype=DType.BF16)
+    monkeypatch.setattr(runner, "_sealkv_manager", SimpleNamespace(spec=spec))
+    monkeypatch.setattr(kernels, "is_available", lambda: False)
+
+    def fail_mem_get_info(device: object) -> tuple[int, int]:
+        raise AssertionError(f"mem_get_info should not be called on non-CUDA device {device}")
+
+    monkeypatch.setattr(torch.cuda, "mem_get_info", fail_mem_get_info)
+    with pytest.raises(ConfigError) as exc_info:
+        runner.capture_graphs((1, 2))
+    assert exc_info.value.code in ("GRAPH_NEEDS_CUDA", "GRAPH_NEEDS_GRAPH_SAFE_OPS")
+
+
+def test_sealkv_graph_explicit_cuda_graph_raises_when_workspace_exceeds_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from ayaka.ops.backends.cuda import kernels
+
+    runner = build_tiny_stack().runner
+    spec = SealKVSpec(num_layers=1, num_kv_heads=1, head_dim=64, dtype=DType.BF16)
+    monkeypatch.setattr(runner, "_device", torch.device("cuda", 0))
+    monkeypatch.setattr(runner, "_sealkv_manager", SimpleNamespace(spec=spec))
+    monkeypatch.setattr(kernels, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (0, 2**30))
+
+    assert runner.capture_graphs((1, 2, 4), allow_eager_fallback=True) == []
+    with pytest.raises(ConfigError) as exc_info:
+        runner.capture_graphs((1, 2, 4), allow_eager_fallback=False)
+    assert exc_info.value.code == "GRAPH_BUCKETS_INVALID"
