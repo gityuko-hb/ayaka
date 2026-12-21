@@ -324,6 +324,7 @@ class PagedExpertPool:
         )
         self._compute_event: Any = torch.cuda.Event() if dev.type == "cuda" else None
         self._layer_events: dict[int, Any] = {}
+        self._slot_dma_events: dict[int, Any] = {}
         self._pure_cache: PureCache | None = (
             PureCache(self.capacity, device=dev)
             if (use_pure_cache and self.capacity >= 2)
@@ -405,7 +406,14 @@ class PagedExpertPool:
         self._last_touch.clear()
         self._evict_heap.clear()
         self._slot_table_dirty = False
+        if self._device.type == "cuda" and (self._layer_events or self._slot_dma_events):
+            cur_stream = torch.cuda.current_stream(self._device)
+            for ev in self._layer_events.values():
+                cur_stream.wait_event(ev)
+            for ev in self._slot_dma_events.values():
+                cur_stream.wait_event(ev)
         self._layer_events.clear()
+        self._slot_dma_events.clear()
         self.slot_table.zero_()
         self.gate_up[0].zero_()
         self.down[0].zero_()
@@ -504,16 +512,21 @@ class PagedExpertPool:
             ):
                 self.gate_up_scale[slot].copy_(scales[0][expert_id], non_blocking=True)
                 self.down_scale[slot].copy_(scales[1][expert_id], non_blocking=True)
-            if update_slot_table:
-                self.slot_table[layer_idx, expert_id] = slot
-            else:
-                self._slot_table_dirty = True
 
         if on_dma_stream and self._dma_stream is not None:
+            self._slot_dma_events.pop(slot, None)
             with torch.cuda.stream(self._dma_stream):
                 _do_copy()
         else:
+            if self._device.type == "cuda":
+                pending = self._slot_dma_events.pop(slot, None)
+                if pending is not None:
+                    torch.cuda.current_stream(self._device).wait_event(pending)
             _do_copy()
+        if update_slot_table:
+            self.slot_table[layer_idx, expert_id] = slot
+        else:
+            self._slot_table_dirty = True
 
     def _validate_host(
         self,
@@ -567,15 +580,33 @@ class PagedExpertPool:
         protect = {(layer_idx, e) for e in unique_ids}
         if len(protect | self._pinned) > self.capacity:
             raise RuntimeError("insufficient unpinned expert slots")
+        if not async_dma and self._device.type == "cuda":
+            self.wait_layer(layer_idx)
         uploaded = 0
+        copied_slots: list[int] = []
+        waited_compute = False
         for expert_id in unique_ids:
             key = (layer_idx, expert_id)
             if key in self._key_to_slot:
+                if not async_dma and self._device.type == "cuda":
+                    pending = self._slot_dma_events.pop(self._key_to_slot[key], None)
+                    if pending is not None:
+                        torch.cuda.current_stream(self._device).wait_event(pending)
                 self._touch(key)
                 if pin:
                     self._pinned.add(key)
                 continue
+            evictions_before = self.evictions
             slot = self._select_victim_slot(protect=protect)
+            if (
+                async_dma
+                and self._dma_stream is not None
+                and self.evictions > evictions_before
+                and not waited_compute
+            ):
+                self._compute_event.record(torch.cuda.current_stream(self._device))
+                self._dma_stream.wait_event(self._compute_event)
+                waited_compute = True
             self._copy_into_slot(
                 slot,
                 layer_idx,
@@ -590,11 +621,19 @@ class PagedExpertPool:
             self._touch(key)
             if pin:
                 self._pinned.add(key)
+            copied_slots.append(slot)
             uploaded += 1
         if uploaded > 0 and async_dma and self._dma_stream is not None:
             ev = torch.cuda.Event()
             ev.record(self._dma_stream)
+            prev_ev = self._layer_events.get(layer_idx)
             self._layer_events[layer_idx] = ev
+            if prev_ev is not None:
+                for s, sev in list(self._slot_dma_events.items()):
+                    if sev is prev_ev:
+                        self._slot_dma_events[s] = ev
+            for s in copied_slots:
+                self._slot_dma_events[s] = ev
             self.prefetches += uploaded
         elif uploaded > 0 and async_dma:
             self.prefetches += uploaded
@@ -625,6 +664,8 @@ class PagedExpertPool:
         ev = self._layer_events.pop(layer_idx, None)
         if ev is not None and self._device.type == "cuda":
             torch.cuda.current_stream(self._device).wait_event(ev)
+            for s in [slot for slot, sev in self._slot_dma_events.items() if sev is ev]:
+                del self._slot_dma_events[s]
 
     def unpin_layer(self, layer_idx: int) -> None:
         """Unpin all pinned experts belonging to ``layer_idx``."""
@@ -736,6 +777,13 @@ class PagedExpertPool:
             )
 
         def _run_gpu_group(experts_group: Sequence[int]) -> None:
+            if rows.is_cuda and self._slot_dma_events:
+                cur_stream = torch.cuda.current_stream(rows.device)
+                for eid in experts_group:
+                    slot = self._key_to_slot[layer_idx, eid]
+                    ev = self._slot_dma_events.pop(slot, None)
+                    if ev is not None:
+                        cur_stream.wait_event(ev)
             flat_indices: list[int] = []
             slot_ids: list[int] = []
             for eid in experts_group:
@@ -825,36 +873,40 @@ class PagedExpertPool:
                 return ev
             return None
 
+        unpinned_cap = self.capacity - len(self._pinned)
         use_async_dma = (
             self._dma_stream is not None
             and rows.is_cuda
             and bool(gpu_misses)
             and self.capacity >= 4
+            and unpinned_cap >= 2
             and gate_up_host.is_pinned()
             and down_host.is_pinned()
         )
         # Keep a single token's routes in one batch whenever they fit. Splitting
         # hits from misses changes a top-2 BMM into two GEMVs with different
         # FP16 rounding. Stage on the compute stream before reading any slot.
+        route_protect = {(layer_idx, e) for e in positions}
         if (
             rows.is_cuda
             and num_rows == 1
             and not self.fp8
             and not cold_host
-            and top_k <= min(self.capacity, 32)
+            and top_k <= 32
+            and len(route_protect | self._pinned) <= self.capacity
         ):
-            _stage_miss_chunk(gpu_misses, protect={(layer_idx, e) for e in positions}, on_dma=False)
+            _stage_miss_chunk(gpu_misses, protect=route_protect, on_dma=False)
             _run_gpu_group(list(positions))
         elif use_async_dma and self._dma_stream is not None:
             compute_stream = torch.cuda.current_stream(rows.device)
             dma_stream = self._dma_stream
-            chunk_size = min(16, max(1, self.capacity // 2))
+            chunk_size = min(16, max(1, unpinned_cap // 2))
             miss_chunks = [list(c) for c in batched(gpu_misses, chunk_size, strict=False)]
-            # Protect all resident hit slots if they fit alongside chunk 0.
+            # Protect all resident hit slots if they fit alongside chunk 0 and pinned slots.
+            hit_keys = {(layer_idx, e) for e in hits}
+            miss0_keys = {(layer_idx, e) for e in miss_chunks[0]}
             hit_protect: set[tuple[int, int]] = (
-                {(layer_idx, e) for e in hits}
-                if len(hits) + len(miss_chunks[0]) <= self.capacity
-                else set()
+                hit_keys if len(hit_keys | miss0_keys | self._pinned) <= self.capacity else set()
             )
             if hits and not hit_protect:
                 _run_gpu_group(hits)
@@ -905,7 +957,8 @@ class PagedExpertPool:
                 each.index_copy_(0, idx_t, vals)
 
             if gpu_misses:
-                for group in batched(gpu_misses, self.capacity, strict=False):
+                batch_cap = max(1, unpinned_cap)
+                for group in batched(gpu_misses, batch_cap, strict=False):
                     protect = {(layer_idx, e) for e in group}
                     _stage_miss_chunk(group, protect=protect, on_dma=False)
                     _run_gpu_group(group)
