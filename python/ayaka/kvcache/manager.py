@@ -54,6 +54,8 @@ class PrefixTierStats:
     cost_gate_skips: int
     promote_calls: int
     promote_ms_total: float
+    sealkv_snapshot_hits: int
+    sealkv_snapshot_blocks: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,6 +178,8 @@ class KVCacheManager:
         self._cost_gate_skips = 0
         self._promote_calls = 0
         self._promote_ms_total = 0.0
+        self._sealkv_snapshot_hits = 0
+        self._sealkv_snapshot_blocks = 0
         self._wire_eviction_hooks()
 
     def _wire_eviction_hooks(self) -> None:
@@ -202,6 +206,8 @@ class KVCacheManager:
         self,
         pools: Sequence[KVPool],
         host_store: HostKVStore | None = None,
+        *,
+        sealed_budget_bytes: int | None = None,
     ) -> None:
         """Bind storage pools (and optional host-RAM tier) to this manager."""
         if len(pools) != len(self._groups):
@@ -212,13 +218,22 @@ class KVCacheManager:
         if self._sealkv is not None:
             # Generic swap works on logical IDs and must never index the physical raw ring.
             if host_store is not None:
-                self._sealkv.attach_host(host_store, pools[0])
+                self._sealkv.attach_host(
+                    host_store, pools[0], sealed_budget_bytes=sealed_budget_bytes
+                )
             self._host_store = host_store
             return
         self._storage_pools = tuple(pools)
         if host_store is not None:
             self._host_store = host_store
         self._wire_eviction_hooks()
+
+    @property
+    def sealkv_sealed_block_bytes(self) -> int | None:
+        """Byte size of one SealKV sealed middle block across layers, or ``None``."""
+        if self._sealkv is None:
+            return None
+        return self._sealkv.sealed_block_bytes
 
     def attach_sealkv(
         self, manager: SealKVSessionManager, *, chunk_tokens: int, whole_chunks: bool = False
@@ -278,15 +293,20 @@ class KVCacheManager:
             cost_gate_skips=self._cost_gate_skips,
             promote_calls=self._promote_calls,
             promote_ms_total=self._promote_ms_total,
+            sealkv_snapshot_hits=self._sealkv_snapshot_hits,
+            sealkv_snapshot_blocks=self._sealkv_snapshot_blocks,
         )
 
     def detach_storage(self) -> None:
         """Drop the storage pools, so a shut-down engine holds no KV memory while referenced."""
+        if self._sealkv is not None:
+            self._sealkv.detach_host()
         self._storage_pools = None
         self._sealkv = None
         self._seal_chunk = 0
         self._seal_whole_chunks = False
         self._disk = None
+        self._host_store = None
         self._wire_eviction_hooks()
 
     @property
@@ -536,9 +556,10 @@ class KVCacheManager:
             return None
         match = self._prefix.match(self._pools, token_ids, salt)
         if self._sealkv is not None:
-            count = self._reusable_seal_blocks(
-                self._sealkv.resident_sink(match.digests[: match.num_blocks])
+            count = self._sealkv.resident_prefix(
+                match.digests[: match.num_blocks], chunk_tokens=self._seal_chunk
             )
+            count = self._reusable_seal_blocks(count)
             if count < match.num_blocks:
                 match = PrefixMatch(
                     num_tokens=count * self._block_size,
@@ -592,9 +613,24 @@ class KVCacheManager:
 
         t_start = time.perf_counter()
         self._promote_calls += 1
-
+        sealkv_snap = False
+        sealkv_ram_p = 0
+        sealkv_disk_p = 0
+        sealkv_ram_bytes = 0
+        sealkv_disk_bytes = 0
+        sealkv_cost_skip = False
         if self._sealkv is not None:
-            limit = self._reusable_seal_blocks(self._sealkv.promote_sink(digests[:limit]))
+            promo = self._sealkv.promote_prefix(
+                self._disk, digests[:limit], chunk_tokens=self._seal_chunk
+            )
+            limit = self._reusable_seal_blocks(promo.num_blocks)
+            sealkv_ram_p = promo.ram_promoted
+            sealkv_disk_p = promo.disk_promoted
+            sealkv_ram_bytes = promo.ram_bytes
+            sealkv_disk_bytes = promo.disk_bytes
+            sealkv_cost_skip = promo.cost_gate_skipped
+            if promo.snapshot_hit and limit == promo.num_blocks:
+                sealkv_snap = True
         matched = [list(ids) for ids in match.blocks]
         # Pin the whole chain, including newly promoted blocks, until the lookup completes.
         held = [(p, b) for p, ids in zip(self._pools, matched, strict=True) for b in ids]
@@ -620,8 +656,14 @@ class KVCacheManager:
                         break
                     bid = self._pools[0].allocate()
                     held.append((self._pools[0], bid))
-                    self._pools[0].register(bid, digest)
+                    if not self._pools[0].register(bid, digest):
+                        break
                     matched[0].append(bid)
+                # Full snapshots are atomic: if the logical pool ran short, fall back to sink.
+                if sealkv_snap and len(matched[0]) != limit:
+                    sink_cap = min(len(matched[0]), self._sealkv.spec.sink_blocks)
+                    matched[0] = matched[0][:sink_cap]
+                    sealkv_snap = False
             else:
                 self._promote_plain_runs(digests, match.num_blocks, limit, matched, held)
         finally:
@@ -630,7 +672,29 @@ class KVCacheManager:
             self._promote_ms_total += (time.perf_counter() - t_start) * 1000.0
         count = self._reusable_seal_blocks(len(matched[0])) if matched else 0
         if self._sealkv is not None:
-            self._ram_promoted_blocks += max(0, count - match.num_blocks)
+            if sealkv_cost_skip:
+                self._cost_gate_skips += 1
+            if sealkv_snap and count == limit:
+                self._sealkv_snapshot_hits += 1
+                self._sealkv_snapshot_blocks += count
+                self._ram_promoted_blocks += sealkv_ram_p
+                self._disk_promoted_blocks += sealkv_disk_p
+                self._ram_promoted_bytes += sealkv_ram_bytes
+                self._disk_promoted_bytes += sealkv_disk_bytes
+            elif not sealkv_snap and sealkv_ram_p + sealkv_disk_p > 0:
+                if sealkv_disk_p == 0:
+                    self._ram_promoted_blocks += min(sealkv_ram_p, max(0, count - match.num_blocks))
+                    self._ram_promoted_bytes += sealkv_ram_bytes
+                elif sealkv_ram_p == 0:
+                    self._disk_promoted_blocks += min(
+                        sealkv_disk_p, max(0, count - match.num_blocks)
+                    )
+                    self._disk_promoted_bytes += sealkv_disk_bytes
+                else:
+                    self._ram_promoted_blocks += sealkv_ram_p
+                    self._disk_promoted_blocks += sealkv_disk_p
+                    self._ram_promoted_bytes += sealkv_ram_bytes
+                    self._disk_promoted_bytes += sealkv_disk_bytes
         if count <= match.num_blocks:
             return match
         promoted = PrefixMatch(
@@ -789,7 +853,7 @@ class KVCacheManager:
             return []
         digests = self._prefix.digests(self._prefix.root(salt), token_ids)
         if self._sealkv is not None:
-            keep = self._sealkv.resident_sink(digests)
+            keep = self._sealkv.resident_prefix(digests, chunk_tokens=self._seal_chunk)
             digests = digests[:keep]
         matched: list[list[int]] = []
         for digest in digests:
@@ -1003,6 +1067,8 @@ class KVCacheManager:
         self,
         request_id: RequestId,
         token_ids: Sequence[TokenId],
+        *,
+        snapshot: bool = False,
     ) -> int:
         """Register the request's newly full blocks so later requests can attach them."""
         chain = self._chains.get(request_id)
@@ -1030,10 +1096,11 @@ class KVCacheManager:
         end = start + count
         if self._sealkv is not None:
             sink_stop = min(end, self._sealkv.spec.sink_blocks)
-            if known < sink_stop:
+            target_digests = end if snapshot and end > sink_stop else sink_stop
+            if known < target_digests:
                 sealkv_digests = self._sealkv.block_digests(
                     request_id,
-                    sink_stop,
+                    target_digests,
                     extra_tokens=token_ids,
                     extra_start=start * self._block_size,
                 )
@@ -1045,7 +1112,25 @@ class KVCacheManager:
                     continue
                 for pool, ids in full_groups:
                     pool.register(ids[index], digest)
+                if self._disk is not None:
+                    self._sealkv.persist_sink(self._disk, digest, tenant=chain.parent)
                 added += 1
+            if snapshot and end > self._sealkv.spec.sink_blocks and len(chain.digests) >= end:
+                captured = self._sealkv.capture_snapshot(
+                    request_id,
+                    chain.digests[:end],
+                    chunk_tokens=self._seal_chunk,
+                    disk=self._disk,
+                    tenant=chain.parent,
+                )
+                if captured:
+                    for index in range(self._sealkv.spec.sink_blocks, end):
+                        digest = chain.digests[index]
+                        if any(pool.lookup(digest) is not None for pool, _ in full_groups):
+                            continue
+                        for pool, ids in full_groups:
+                            pool.register(ids[index], digest)
+                        added += 1
             chain.registered = end
             return added
 

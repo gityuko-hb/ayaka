@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from ayaka.configs.device import DeviceConfig
 from ayaka.configs.host_memory import HostMemoryConfig
 from ayaka.configs.model import ModelConfig
 from ayaka.configs.scheduler import SchedulerConfig
@@ -33,7 +34,13 @@ from ayaka.utils.dtypes import DType
 
 torch: Any = pytest.importorskip("torch")
 
-from tiny_model import tiny_engine_config, tiny_tokenizer, write_tiny_gpt2  # noqa: E402
+from gpt2_support import tiny_config, write_checkpoint  # noqa: E402
+from tiny_model import (  # noqa: E402
+    tiny_engine_config,
+    tiny_gpt2_state,
+    tiny_tokenizer,
+    write_tiny_gpt2,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -814,6 +821,211 @@ def test_sealkv_multi_request_raw_exhaustion_and_pin_prefix() -> None:
     kv.check_integrity()
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("length", [192, 512])
+def test_sealkv_graph_prefix_restart(
+    tmp_path: Path, length: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    cfg = tiny_config(
+        vocab_size=300,
+        max_position_embeddings=1024,
+        hidden_size=128,
+        intermediate_size=512,
+        num_attention_heads=2,
+        num_kv_heads=2,
+        head_dim=64,
+    )
+    src = write_checkpoint(tmp_path / "model", tiny_gpt2_state(cfg, seed=7), cfg)
+    base = tiny_engine_config(
+        src, num_blocks=65, block_size=16, max_running=1, max_tokens_per_step=128
+    )
+    config = replace(
+        base,
+        device=DeviceConfig(device="cuda", dtype=DType.FP16, cuda_graph=True),
+        cache=replace(base.cache, kv_dtype="sealkv_k4v2", prefix_cache=True),
+        host_memory=HostMemoryConfig(
+            enabled=length == 192,
+            max_host_kv_mb=4,
+            host_codec="raw",
+            disk_kv_dir=str(tmp_path / "disk"),
+            disk_kv_max_mb=16,
+            disk_kv_tenant_max_mb=12,
+            disk_kv_fsync=True,
+        ),
+    )
+    rng = torch.Generator().manual_seed(1987)
+    prompt = "".join(chr(t) for t in torch.randint(32, 126, (length,), generator=rng).tolist())
+    engine = build_engine(config, tokenizer=tiny_tokenizer())
+    try:
+        mgr = engine.runner.sealkv_manager
+        assert mgr is not None
+        events: list[str] = []
+        seal = mgr.seal_eligible
+        readback = engine.runner._readback
+        staged = readback.staged
+
+        def trace_seal(request_id: str, *, computed_tokens: int | None = None) -> int:
+            count = seal(request_id, computed_tokens=computed_tokens)
+            events.append("seal")
+            return count
+
+        def trace_staged() -> None:
+            staged()
+            events.append("fence")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(mgr, "seal_eligible", trace_seal)
+            patch.setattr(readback, "staged", trace_staged)
+            cold, ids = _generate(engine, prompt)
+        assert events[:2] == ["seal", "fence"]
+        assert cold == 0
+        # Full append-only SealKV snapshot restores the entire committed prefix (192 or 512).
+        assert _generate(engine, prompt) == (length, ids)
+        assert _generate(engine, prompt, cache=False) == (0, ids)
+        assert mgr.stats().prefix_sink_hits == 8
+        assert mgr.stats().prefix_sealed_hits == (8 if length == 512 else 0)
+        graph = engine.runner.graph
+        assert graph is not None
+        assert graph.replays > 0
+        if length == 512:
+            # Partial edit inside the sink/middle must fall back cleanly to aligned sink (64).
+            suffix = "!" if prompt[63] != "!" else "?"
+            changed = prompt[:63] + suffix + prompt[64:]
+            _, reference = _generate(engine, changed, cache=False)
+            assert _generate(engine, changed) == (64, reference)
+    finally:
+        engine.shutdown()
+
+    engine = build_engine(config, tokenizer=tiny_tokenizer())
+    try:
+        assert _generate(engine, prompt) == (length, ids)
+        disk = engine.kv.disk_prefix
+        assert disk is not None
+        assert disk.store.stats().hits >= (length // 16)
+        assert _generate(engine, prompt, salt="different") == (0, ids)
+        if length == 192:
+            host = engine.kv.host_store
+            assert host is not None
+            # Evict all 12 physical raw blocks (8 sink + 4 window) into Host RAM.
+            for letter in "abcd":
+                _generate(engine, letter * length)
+            host.flush()
+            assert host.stats().offloads >= 12
+            hits = disk.store.stats().hits
+            assert _generate(engine, prompt) == (192, ids)
+            assert host.stats().promotions >= 12
+            assert disk.store.stats().hits == hits
+        engine.add_request(
+            GenerateRequest(
+                request_id=RequestId("abort"),
+                prompt=prompt,
+                cache_salt="tenant",
+                sampling=SamplingParams(temperature=0.0, max_tokens=6),
+            ),
+            stream=True,
+        )
+        engine.step()
+        assert engine.abort(RequestId("abort"))
+        while engine.has_unfinished:
+            engine.step()
+        mgr = engine.runner.sealkv_manager
+        assert mgr is not None
+        assert not mgr.has_request("abort")
+        assert mgr.stats().raw_used_blocks == mgr.stats().sealed_used_blocks == 0
+        engine.kv.check_integrity()
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.gpu
+def test_sealkv_snapshot_mid_block_and_manifest_corruption_fallback(tmp_path: Path) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    cfg = tiny_config(
+        vocab_size=300,
+        max_position_embeddings=1024,
+        hidden_size=128,
+        intermediate_size=512,
+        num_attention_heads=2,
+        num_kv_heads=2,
+        head_dim=64,
+    )
+    src = write_checkpoint(tmp_path / "model", tiny_gpt2_state(cfg, seed=11), cfg)
+    disk_dir = tmp_path / "disk"
+    base = tiny_engine_config(
+        src, num_blocks=65, block_size=16, max_running=1, max_tokens_per_step=128
+    )
+    config = replace(
+        base,
+        device=DeviceConfig(device="cuda", dtype=DType.FP16, cuda_graph=True),
+        cache=replace(base.cache, kv_dtype="sealkv_k4v2", prefix_cache=True),
+        host_memory=HostMemoryConfig(
+            enabled=False,
+            disk_kv_dir=str(disk_dir),
+            disk_kv_max_mb=16,
+        ),
+    )
+    rng = torch.Generator().manual_seed(2026)
+    prompt = "".join(chr(t) for t in torch.randint(32, 126, (512,), generator=rng).tolist())
+
+    engine = build_engine(config, tokenizer=tiny_tokenizer())
+    try:
+        cold, ids = _generate(engine, prompt)
+        assert cold == 0
+        assert _generate(engine, prompt) == (512, ids)
+    finally:
+        engine.shutdown()
+
+    # Locate the AYSNAP01 manifest and one sealed middle block on SSD.
+    import struct
+
+    manifest_path: Path | None = None
+    non_manifest: list[tuple[int, Path]] = []
+    for path in sorted(disk_dir.glob("kv_*.ayk")):
+        raw = path.read_bytes()
+        if b"AYSNAP01" in raw[:64]:
+            manifest_path = path
+        else:
+            payload_len = struct.unpack_from("<Q", raw, 16)[0]
+            non_manifest.append((payload_len, path))
+    assert manifest_path is not None
+    assert non_manifest
+    # Sealed K4V2 blocks have strictly smaller payloads than raw FP16 sink/window blocks.
+    non_manifest.sort(key=lambda item: item[0])
+    smallest_len, sealed_path = non_manifest[0]
+    largest_len = non_manifest[-1][0]
+    assert smallest_len < largest_len
+
+    # 1. Corrupt one sealed middle block -> atomically reject snapshot & fall back to Sink (128).
+    corrupted = bytearray(sealed_path.read_bytes())
+    corrupted[24] ^= 0xFF
+    sealed_path.write_bytes(corrupted)
+
+    engine = build_engine(config, tokenizer=tiny_tokenizer())
+    try:
+        cached, got = _generate(engine, prompt)
+        assert cached == 128
+        assert got == ids
+    finally:
+        engine.shutdown()
+
+    # 2. Corrupt the manifest itself -> still fall back cleanly to Sink (128) with exact output.
+    assert manifest_path.exists()
+    bad_manifest = bytearray(manifest_path.read_bytes())
+    bad_manifest[24] ^= 0xFF
+    manifest_path.write_bytes(bad_manifest)
+
+    engine = build_engine(config, tokenizer=tiny_tokenizer())
+    try:
+        cached, got = _generate(engine, prompt)
+        assert cached == 128
+        assert got == ids
+    finally:
+        engine.shutdown()
+
+
 @pytest.mark.unit
 def test_sealkv_promotes_evicted_sink_data_from_host() -> None:
     from ayaka.kvcache.host_store import HostKVStore
@@ -983,7 +1195,7 @@ def test_sealkv_promote_sink_touches_resident_blocks_before_allocating() -> None
         assert mgr._raw_blocks.free_queue()[0] == b1
 
         # Zero b1's non-resident sibling to be certain d0 comes from Host RAM and b1 stays.
-        assert mgr.promote_sink(digests) == 2
+        assert mgr.promote_sink(None, digests)[0] == 2
         restored_b0 = mgr._raw_blocks.lookup(d0)
         assert restored_b0 is not None
         assert mgr._raw_blocks.lookup(d1) == b1
@@ -1004,7 +1216,7 @@ def test_sealkv_promote_sink_touches_resident_blocks_before_allocating() -> None
         assert kv.allocate(evict_again, 48, kv.match_prefix(p_evict, None))
         mgr._raw_blocks.free(b1)
         assert mgr._raw_blocks.free_queue() == [b1]
-        assert mgr.promote_sink(digests) == 0
+        assert mgr.promote_sink(None, digests)[0] == 0
         assert mgr._raw_blocks.lookup(d1) == b1
         kv.free(evict_again)
         mgr.release(evict_again)
@@ -1086,3 +1298,254 @@ def test_moe_grant_chunk_shrink_aligns_chunk_keys() -> None:
     assert match3.num_blocks == 2
     assert match3.num_tokens == 32
     kv.check_integrity()
+
+
+def _evict_block(pool: Any, target_id: int) -> None:
+    """Evict ``target_id`` via ``allocate()`` (firing its eviction hook) only."""
+    held = [bid for bid in pool.free_queue() if bid != target_id]
+    for bid in held:
+        pool.touch(bid)
+    try:
+        popped = pool.allocate()
+        assert popped == target_id
+        pool.free(popped)
+    finally:
+        pool.free_chain(held)
+
+
+@pytest.mark.unit
+def test_sealkv_snapshot_3pass_no_self_eviction_and_overlapping_window(tmp_path: Path) -> None:
+    from ayaka.kvcache.sealkv import SealKVPool, SealKVSpec
+    from ayaka.kvcache.sealkv_manager import _mid_key, _win_key
+
+    src = write_tiny_gpt2(tmp_path / "model").directory
+    spec = SealKVSpec(
+        num_layers=1,
+        num_kv_heads=1,
+        head_dim=64,
+        dtype=DType.FP16,
+        codec="sealkv_k4v2",
+        sink_blocks=2,
+        window_blocks=2,
+    )
+    # Raw pool: 6 usable slots (1..6) so a 6-block chunk can run before sealing frees slots.
+    pool = SealKVPool(spec, num_raw_blocks=7, num_sealed_blocks=8, device="cpu")
+    mgr = SealKVSessionManager(pool, model_id="m", enable_prefix_cache=True)
+    group = KVGroup(
+        layer_ids=(0,),
+        spec=KVSpec(
+            num_layers=1,
+            num_kv_heads=1,
+            head_dim=64,
+            dtype=DType.FP16,
+            block_size=16,
+            layout=KVLayoutKind.NHD,
+            codec="sealkv_k4v2",
+        ),
+    )
+    kv = KVCacheManager([group], [16], max_requests=4, max_blocks_per_request=12)
+    kv.attach_sealkv(mgr, chunk_tokens=64, whole_chunks=False)
+    disk = DiskPrefix(DiskKVStore(tmp_path / "disk", max_bytes=4 * 1024 * 1024), src, "sealkv-s")
+    kv.attach_disk(disk)
+    try:
+        tokens = list(range(1, 113))  # 7 full blocks (112 tokens) -> S1 at 6 blocks, S2 at 7 blocks
+        rid = RequestId("snap-overlap")
+        mgr.register_pending(rid, tokens)
+        assert kv.allocate(rid, 96, kv.match_prefix(tokens[:96], None))
+        kv.commit(rid, 96)
+        mgr.seal_eligible(rid, computed_tokens=96)
+        assert kv.cache_blocks(rid, tokens[:96], snapshot=True) >= 1
+
+        # Extend by 1 block (< window_blocks=2) so S2's window overlaps S1's window block 5.
+        assert kv.allocate(rid, 16)
+        kv.commit(rid, 16)
+        mgr.seal_eligible(rid, computed_tokens=112)
+        assert kv.cache_blocks(rid, tokens[96:112], snapshot=True) >= 1
+        disk.flush()
+        kv.free(rid)
+        mgr.release(rid)
+
+        assert mgr.prefix_cache is not None
+        d_all = mgr.prefix_cache.digests(mgr.prefix_cache.root(None), tokens)
+        s1_d = d_all[:6]
+        s2_d = d_all[:7]
+
+        # Both S1 and S2 must stay resident/restorable despite overlapping window block 5.
+        assert mgr.resident_prefix(s1_d, chunk_tokens=64) == 6
+        assert mgr.resident_prefix(s2_d, chunk_tokens=64) == 7
+
+        # Drop S1's sink block 0 and sealed block 2 from VRAM while keeping the rest resident.
+        b0 = mgr._raw_blocks.lookup(s1_d[0])
+        m2 = mgr._sealed_blocks.lookup(_mid_key(s1_d[2]))
+        assert b0 is not None
+        assert m2 is not None
+        _evict_block(mgr._raw_blocks, b0)
+        _evict_block(mgr._sealed_blocks, m2)
+        promo = mgr.promote_prefix(disk, s1_d, chunk_tokens=64)
+        assert promo.snapshot_hit is True
+        assert promo.num_blocks == 6
+        assert promo.disk_promoted == 2
+        assert promo.disk_bytes > 0
+        # Window key for S2 must also exist on disk independently.
+        assert disk.has(_win_key(s2_d[-1], 5))
+        assert disk.has(_win_key(s2_d[-1], 6))
+        kv.check_integrity()
+    finally:
+        disk.close()
+
+
+@pytest.mark.unit
+def test_sealkv_promote_sink_propagates_counts_and_host_sealed_budget(tmp_path: Path) -> None:
+    from ayaka.kvcache.sealkv import SealKVPool, SealKVSpec
+    from ayaka.kvcache.sealkv_manager import _mid_key
+
+    src = write_tiny_gpt2(tmp_path / "model").directory
+    spec = SealKVSpec(
+        num_layers=1,
+        num_kv_heads=1,
+        head_dim=64,
+        dtype=DType.FP16,
+        codec="sealkv_k4v2",
+        sink_blocks=2,
+        window_blocks=2,
+    )
+    pool = SealKVPool(spec, num_raw_blocks=8, num_sealed_blocks=6, device="cpu")
+    mgr = SealKVSessionManager(pool, model_id="m", enable_prefix_cache=True)
+    group = KVGroup(
+        layer_ids=(0,),
+        spec=KVSpec(
+            num_layers=1,
+            num_kv_heads=1,
+            head_dim=64,
+            dtype=DType.FP16,
+            block_size=16,
+            layout=KVLayoutKind.NHD,
+            codec="sealkv_k4v2",
+        ),
+    )
+    kv = KVCacheManager([group], [16], max_requests=4, max_blocks_per_request=12)
+    kv.attach_sealkv(mgr, chunk_tokens=64, whole_chunks=False)
+    raw = pool.raw_pool_view(group)
+    host = HostKVStore([raw.group], capacity_blocks=4, pinned=False, allow_pageable=True)
+    sealed_cap = mgr.sealed_block_bytes * 2
+    kv.attach_storage([raw], host, sealed_budget_bytes=sealed_cap)
+    disk = DiskPrefix(DiskKVStore(tmp_path / "disk", max_bytes=4 * 1024 * 1024), src, "sealkv-b")
+    kv.attach_disk(disk)
+    try:
+        tokens = list(range(1, 97))  # 6 blocks: sink 0..1, middle 2..3, window 4..5
+        rid = RequestId("seed-b")
+        mgr.register_pending(rid, tokens)
+        assert kv.allocate(rid, 96, kv.match_prefix(tokens, None))
+        kv.commit(rid, 96)
+        mgr.seal_eligible(rid, computed_tokens=96)
+        assert kv.cache_blocks(rid, tokens, snapshot=True) >= 1
+        disk.flush()
+        kv.free(rid)
+        mgr.release(rid)
+
+        assert mgr.prefix_cache is not None
+        digests = mgr.prefix_cache.digests(mgr.prefix_cache.root(None), tokens)
+        # Evict sink block 0 -> promote_prefix falls back to sink (since mid not on snapshot match
+        # when we pass only sink digests) and must propagate disk_promoted / ram_promoted!
+        b0 = mgr._raw_blocks.lookup(digests[0])
+        assert b0 is not None
+        _evict_block(mgr._raw_blocks, b0)
+        sink_promo = mgr.promote_prefix(disk, digests[:2], chunk_tokens=64)
+        assert sink_promo.snapshot_hit is False
+        assert sink_promo.num_blocks == 2
+        assert sink_promo.ram_promoted + sink_promo.disk_promoted == 1
+
+        # Evict 3 sealed blocks into _host_sealed -> strictly bounded to sealed_cap (2 blocks).
+        for i in range(3):
+            sid = mgr._sealed_blocks.allocate()
+            mgr._sealed_blocks.register(sid, _mid_key(b"extra" + bytes([i])))
+            mgr._sealed_blocks.free(sid)
+            _evict_block(mgr._sealed_blocks, sid)
+        assert mgr._host_sealed_bytes <= sealed_cap
+
+        # detach_storage() clears _host_sealed and resets byte counter to 0.
+        kv.detach_storage()
+        assert mgr._host_sealed_bytes == 0
+        assert not mgr._host_sealed
+    finally:
+        disk.close()
+        host.close()
+
+
+@pytest.mark.unit
+def test_sealkv_snapshot_metrics_gated_on_logical_pool_and_cost_gate(tmp_path: Path) -> None:
+    from ayaka.kvcache.sealkv import SealKVPool, SealKVSpec
+    from ayaka.kvcache.sealkv_manager import _mid_key
+
+    src = write_tiny_gpt2(tmp_path / "model").directory
+    spec = SealKVSpec(
+        num_layers=1,
+        num_kv_heads=1,
+        head_dim=64,
+        dtype=DType.FP16,
+        codec="sealkv_k4v2",
+        sink_blocks=2,
+        window_blocks=2,
+    )
+    pool = SealKVPool(spec, num_raw_blocks=8, num_sealed_blocks=8, device="cpu")
+    mgr = SealKVSessionManager(pool, model_id="m", enable_prefix_cache=True)
+    group = KVGroup(
+        layer_ids=(0,),
+        spec=KVSpec(
+            num_layers=1,
+            num_kv_heads=1,
+            head_dim=64,
+            dtype=DType.FP16,
+            block_size=16,
+            layout=KVLayoutKind.NHD,
+            codec="sealkv_k4v2",
+        ),
+    )
+    kv = KVCacheManager([group], [8], max_requests=4, max_blocks_per_request=8)
+    kv.attach_sealkv(mgr, chunk_tokens=64, whole_chunks=False)
+    disk = DiskPrefix(
+        DiskKVStore(tmp_path / "disk", max_bytes=4 * 1024 * 1024), src, "sealkv-m", cost_ratio=0.01
+    )
+    kv.attach_disk(disk)
+    try:
+        tokens = list(range(1, 97))
+        rid = RequestId("seed-m")
+        mgr.register_pending(rid, tokens)
+        assert kv.allocate(rid, 96, kv.match_prefix(tokens, None))
+        kv.commit(rid, 96)
+        mgr.seal_eligible(rid, computed_tokens=96)
+        assert kv.cache_blocks(rid, tokens, snapshot=True) >= 1
+        disk.flush()
+        kv.free(rid)
+        mgr.release(rid)
+
+        assert mgr.prefix_cache is not None
+        digests = mgr.prefix_cache.digests(mgr.prefix_cache.root(None), tokens)
+
+        # 1. Force cost-gate skip on missing sealed block -> cost_gate_skips increments, no hit.
+        m2 = mgr._sealed_blocks.lookup(_mid_key(digests[2]))
+        assert m2 is not None
+        _evict_block(mgr._sealed_blocks, m2)
+        disk.record_prefill_rate(1_000_000_000, 1.0)
+        query = [*tokens, 999]  # keep 1 tail token uncached so limit reaches full snapshot
+        res = kv.match_and_promote_prefix(query, None)
+        assert res is not None
+        assert res.num_blocks <= 2
+        st = kv.tier_stats()
+        assert st.cost_gate_skips == 1
+        assert st.sealkv_snapshot_hits == 0
+
+        # 2. Allow restore again, but exhaust logical pool so snapshot falls back to sink.
+        disk._ewma_prefill_tps = None
+        filler_ids = [kv._pools[0].allocate() for _ in range(kv._pools[0].free_count - 1)]
+        try:
+            res2 = kv.match_and_promote_prefix(query, None)
+            assert res2 is not None
+            assert res2.num_blocks <= 2
+            st2 = kv.tier_stats()
+            assert st2.sealkv_snapshot_hits == 0
+            assert st2.sealkv_snapshot_blocks == 0
+        finally:
+            kv._pools[0].free_chain(filler_ids)
+    finally:
+        disk.close()

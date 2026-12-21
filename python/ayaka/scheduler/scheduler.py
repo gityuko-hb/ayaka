@@ -1110,11 +1110,13 @@ class Scheduler:
             return
         size = self._kv.block_size
         lookahead = self._kv.prefix_lookahead
-        prompt_end = min(max(len(request.prompt) - lookahead, 0) // size, full)
+        prompt_full = max(len(request.prompt) - lookahead, 0) // size
+        prompt_end = min(prompt_full, full)
         if prompt_end > registered:
             added = self._kv.cache_blocks(
                 request.request_id,
                 request.tokens_between(registered * size, prompt_end * size + lookahead),
+                snapshot=(prompt_end == prompt_full),
             )
             cap = max(0, len(request.prompt) - request.cached_tokens)
             request.cache_written_tokens = min(request.cache_written_tokens + added * size, cap)
