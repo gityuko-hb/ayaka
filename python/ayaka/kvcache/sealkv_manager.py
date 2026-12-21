@@ -20,8 +20,12 @@ Importing this module does not import torch.
 
 from __future__ import annotations
 
+import hashlib
+import struct
+from collections import OrderedDict
+from contextlib import nullcontext
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Final
 
 from ayaka.core.errors import CapacityError
 from ayaka.kvcache.blocks import BlockPool
@@ -42,6 +46,7 @@ if TYPE_CHECKING:
 
     from torch import Tensor
 
+    from ayaka.kvcache.disk_prefix import DiskPrefix
     from ayaka.kvcache.host_store import HostKVStore
     from ayaka.kvcache.io_link import ArenaSealLog
     from ayaka.kvcache.storage.pool import KVPool
@@ -50,9 +55,109 @@ __all__ = [
     "SealKVAdmitResult",
     "SealKVGraphBuffers",
     "SealKVManagerStats",
+    "SealKVPromoteResult",
     "SealKVSessionManager",
     "SealKVStepAdapter",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class SealKVPromoteResult:
+    """Outcome of promoting a SealKV prefix snapshot or raw sink."""
+
+    num_blocks: int
+    ram_promoted: int
+    disk_promoted: int
+    snapshot_hit: bool
+    ram_bytes: int = 0
+    disk_bytes: int = 0
+    cost_gate_skipped: bool = False
+
+
+@dataclass(slots=True)
+class _HostSealedEntry:
+    """Buffered sealed middle block in host RAM, with optional CUDA D2H completion event."""
+
+    data: bytes | Tensor
+    event: Any
+    size: int
+
+    def wait(self) -> None:
+        if self.event is not None:
+            self.event.synchronize()
+            self.event = None
+
+    def release(self) -> None:
+        self.wait()
+
+
+_SEAL_SNAP_MAGIC: Final[bytes] = b"AYSNAP01"
+_SEAL_SNAP_HDR: Final = struct.Struct("<8sIIII")
+_MAX_INMEM_SNAPSHOTS: Final[int] = 64
+
+
+def _mid_key(digest: bytes) -> bytes:
+    return hashlib.blake2b(b"sv-mid:" + digest, digest_size=16).digest()
+
+
+def _win_key(tail_digest: bytes, block_idx: int) -> bytes:
+    return hashlib.blake2b(
+        b"sv-win:" + tail_digest + struct.pack("<I", block_idx), digest_size=16
+    ).digest()
+
+
+def _snap_key(tail_digest: bytes, chunk_tokens: int, num_blocks: int) -> bytes:
+    return hashlib.blake2b(
+        b"sv-snap-v1:" + tail_digest + struct.pack("<II", chunk_tokens, num_blocks),
+        digest_size=16,
+    ).digest()
+
+
+@dataclass(frozen=True, slots=True)
+class _SealKVSnapshot:
+    """Complete append-only SealKV boundary: raw sink + sealed middle + raw window."""
+
+    num_blocks: int
+    sink_count: int
+    middle_end: int
+    chunk_tokens: int
+    digests: tuple[bytes, ...]
+
+    @property
+    def tail_digest(self) -> bytes:
+        return self.digests[-1]
+
+    def pack(self) -> bytes:
+        hdr = _SEAL_SNAP_HDR.pack(
+            _SEAL_SNAP_MAGIC,
+            self.num_blocks,
+            self.sink_count,
+            self.middle_end,
+            self.chunk_tokens,
+        )
+        return hdr + b"".join(self.digests)
+
+    @classmethod
+    def unpack(cls, raw: bytes) -> _SealKVSnapshot | None:
+        if len(raw) < _SEAL_SNAP_HDR.size:
+            return None
+        magic, num_blocks, sink_count, middle_end, chunk_tokens = _SEAL_SNAP_HDR.unpack_from(raw)
+        if magic != _SEAL_SNAP_MAGIC or num_blocks <= 0:
+            return None
+        if sink_count > middle_end or middle_end > num_blocks:
+            return None
+        expected_len = _SEAL_SNAP_HDR.size + num_blocks * 16
+        if len(raw) != expected_len:
+            return None
+        off = _SEAL_SNAP_HDR.size
+        digests = tuple(raw[off + i * 16 : off + (i + 1) * 16] for i in range(num_blocks))
+        return cls(
+            num_blocks=num_blocks,
+            sink_count=sink_count,
+            middle_end=middle_end,
+            chunk_tokens=chunk_tokens,
+            digests=digests,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,7 +342,16 @@ class SealKVSessionManager:
         self._sealed_transitions = 0
         self._prefix_sink_hits = 0
         self._prefix_sealed_hits = 0
+        self._snapshot_hits = 0
         self._host: tuple[HostKVStore, KVPool] | None = None
+        # Bounded host-RAM LRU for evicted sealed middle blocks when host tier is active.
+        self._host_sealed: OrderedDict[bytes, _HostSealedEntry] = OrderedDict()
+        self._host_sealed_bytes = 0
+        self._host_sealed_cap_bytes = 0
+        self._snapshots: OrderedDict[bytes, _SealKVSnapshot] = OrderedDict()
+        self._window_aliases: OrderedDict[bytes, bytes] = OrderedDict()
+        self._raw_block_bytes_cache: int | None = None
+        self._sealed_block_bytes_cache: int | None = None
 
     @property
     def pool(self) -> SealKVPool:
@@ -349,54 +463,524 @@ class SealKVSessionManager:
             count += 1
         return count
 
-    def attach_host(self, store: HostKVStore, raw: KVPool) -> None:
+    def persist_sink(self, disk: DiskPrefix, digest: bytes, *, tenant: bytes = b"") -> None:
+        block = self._raw_blocks.lookup(digest)
+        if block is not None:
+            disk.write(digest, self._pool.raw_block_tensors(block), tenant=tenant)
+
+    @property
+    def raw_block_bytes(self) -> int:
+        if self._raw_block_bytes_cache is None:
+            rk0, rv0 = self._pool.raw_block_tensors(0)
+            self._raw_block_bytes_cache = int(rk0.numel()) * int(rk0.element_size()) + int(
+                rv0.numel()
+            ) * int(rv0.element_size())
+        return self._raw_block_bytes_cache
+
+    @property
+    def sealed_block_bytes(self) -> int:
+        if self._sealed_block_bytes_cache is None:
+            sk0, sv0 = self._pool.sealed_block_tensors(0)
+            self._sealed_block_bytes_cache = int(sk0.numel()) * int(sk0.element_size()) + int(
+                sv0.numel()
+            ) * int(sv0.element_size())
+        return self._sealed_block_bytes_cache
+
+    def _lookup_raw_block(self, key: bytes) -> int | None:
+        bid = self._raw_blocks.lookup(key)
+        if bid is not None:
+            return bid
+        canon = self._window_aliases.get(key)
+        if canon is not None:
+            return self._raw_blocks.lookup(canon)
+        return None
+
+    def _record_window_alias(self, alias_key: bytes, canonical_key: bytes) -> None:
+        if alias_key == canonical_key:
+            return
+        max_aliases = _MAX_INMEM_SNAPSHOTS * max(1, self._spec.window_blocks)
+        self._window_aliases.pop(alias_key, None)
+        while len(self._window_aliases) >= max_aliases:
+            self._window_aliases.popitem(last=False)
+        self._window_aliases[alias_key] = canonical_key
+
+    def attach_host(
+        self,
+        store: HostKVStore,
+        raw: KVPool,
+        *,
+        sealed_budget_bytes: int | None = None,
+    ) -> None:
         """Offload registered raw sink/window blocks and sealed middle blocks to host RAM."""
         if store.codec_name != "raw":
             raise ValueError("SealKV prefix reuse requires lossless raw host storage")
+        self.detach_host()
         self._host = (store, raw)
+        if sealed_budget_bytes is not None:
+            self._host_sealed_cap_bytes = max(0, int(sealed_budget_bytes))
+        else:
+            raw_budget = store.capacity_blocks * self.raw_block_bytes
+            self._host_sealed_cap_bytes = max(0, raw_budget // 4)
 
         def offload_raw(block: int, digest: bytes) -> None:
             store.offload(0, block, digest, raw)
 
-        self._raw_blocks.set_eviction_hook(offload_raw)
+        def offload_sealed(block: int, digest: bytes) -> None:
+            if self._host_sealed_cap_bytes <= 0:
+                return
+            sk, sv = self._pool.sealed_block_tensors(block)
+            k_bytes = int(sk.numel()) * int(sk.element_size())
+            v_bytes = int(sv.numel()) * int(sv.element_size())
+            size = k_bytes + v_bytes
+            if size > self._host_sealed_cap_bytes:
+                return
+            torch = require_torch(capability="sealkv")
+            k_u8 = sk.detach().contiguous().view(torch.uint8).reshape(-1)
+            v_u8 = sv.detach().contiguous().view(torch.uint8).reshape(-1)
+            if sk.is_cuda:
+                # Non-blocking D2H into host staging avoids stalling the compute stream.
+                staged = torch.empty(size, dtype=torch.uint8, pin_memory=store.pinned_memory)
+                cur = torch.cuda.current_stream(sk.device)
+                staged[:k_bytes].copy_(k_u8, non_blocking=True)
+                staged[k_bytes:].copy_(v_u8, non_blocking=True)
+                event = cur.record_event()
+                entry = _HostSealedEntry(data=staged, event=event, size=size)
+            else:
+                buf = bytearray(size)
+                dest = torch.frombuffer(buf, dtype=torch.uint8)
+                dest[:k_bytes].copy_(k_u8)
+                dest[k_bytes:].copy_(v_u8)
+                entry = _HostSealedEntry(data=bytes(buf), event=None, size=size)
+            old = self._host_sealed.pop(digest, None)
+            if old is not None:
+                self._host_sealed_bytes -= old.size
+                old.release()
+            while (
+                self._host_sealed and self._host_sealed_bytes + size > self._host_sealed_cap_bytes
+            ):
+                _, dropped = self._host_sealed.popitem(last=False)
+                self._host_sealed_bytes -= dropped.size
+                dropped.release()
+            self._host_sealed[digest] = entry
+            self._host_sealed_bytes += size
 
-    def promote_sink(self, digests: Sequence[bytes]) -> int:
-        """Restore a contiguous raw prefix. Never alias the scheduler's logical block IDs."""
+        self._raw_blocks.set_eviction_hook(offload_raw)
+        self._sealed_blocks.set_eviction_hook(offload_sealed)
+
+    def detach_host(self) -> None:
+        """Detach host tier, clear buffered sealed entries, and synchronize pending DMAs."""
+        self._raw_blocks.set_eviction_hook(None)
+        self._sealed_blocks.set_eviction_hook(None)
+        for entry in self._host_sealed.values():
+            entry.release()
+        self._host_sealed.clear()
+        self._host_sealed_bytes = 0
+        self._host_sealed_cap_bytes = 0
+        self._window_aliases.clear()
+        self._host = None
+
+    def _put_snapshot(self, snap: _SealKVSnapshot) -> None:
+        key = snap.tail_digest
+        self._snapshots.pop(key, None)
+        while len(self._snapshots) >= _MAX_INMEM_SNAPSHOTS:
+            self._snapshots.popitem(last=False)
+        self._snapshots[key] = snap
+
+    def capture_snapshot(
+        self,
+        request_id: str,
+        digests: Sequence[bytes],
+        *,
+        chunk_tokens: int,
+        disk: DiskPrefix | None = None,
+        tenant: bytes = b"",
+    ) -> bool:
+        """Capture an exact append-only boundary snapshot (sink + sealed middle + raw window)."""
+        req = self._requests.get(request_id)
+        if req is None or not req.cache_sink or self._prefix is None:
+            return False
+        num_blocks = len(digests)
+        if num_blocks <= self._spec.sink_blocks or num_blocks > len(req.signed_blocks):
+            return False
+        sink_count = self._spec.sink_blocks
+        middle_end = max(sink_count, num_blocks - self._spec.window_blocks)
+        signed = req.signed_blocks[:num_blocks]
+        # Verify the exact cold-prefill partition before publishing the snapshot.
+        if any(signed[i] <= 0 for i in range(sink_count)):
+            return False
+        if any(signed[i] >= 0 for i in range(sink_count, middle_end)):
+            return False
+        if any(signed[i] <= 0 for i in range(middle_end, num_blocks)):
+            return False
+
+        tail_digest = digests[-1]
+        for idx in range(sink_count):
+            raw_id = signed[idx]
+            if self._raw_blocks.digest_of(raw_id) is None:
+                self._raw_blocks.register(raw_id, digests[idx])
+                req.registered_blocks.add(idx)
+            if disk is not None:
+                disk.write(digests[idx], self._pool.raw_block_tensors(raw_id), tenant=tenant)
+        for idx in range(sink_count, middle_end):
+            sealed_id = -signed[idx]
+            mkey = _mid_key(digests[idx])
+            if self._sealed_blocks.digest_of(sealed_id) is None:
+                self._sealed_blocks.register(sealed_id, mkey)
+                req.registered_blocks.add(idx)
+            if disk is not None:
+                disk.write(mkey, self._pool.sealed_block_tensors(sealed_id), tenant=tenant)
+        for idx in range(middle_end, num_blocks):
+            raw_id = signed[idx]
+            wkey = _win_key(tail_digest, idx)
+            existing_digest = self._raw_blocks.digest_of(raw_id)
+            if existing_digest is None:
+                self._raw_blocks.register(raw_id, wkey)
+                req.registered_blocks.add(idx)
+            elif existing_digest != wkey:
+                # Overlapping window block shared with an earlier snapshot: alias both keys
+                # in VRAM/RAM and still persist wkey independently on disk.
+                self._record_window_alias(wkey, existing_digest)
+            if disk is not None:
+                disk.write(wkey, self._pool.raw_block_tensors(raw_id), tenant=tenant)
+
+        snap = _SealKVSnapshot(
+            num_blocks=num_blocks,
+            sink_count=sink_count,
+            middle_end=middle_end,
+            chunk_tokens=chunk_tokens,
+            digests=tuple(digests),
+        )
+        self._put_snapshot(snap)
+        if disk is not None:
+            disk.write_raw(
+                _snap_key(tail_digest, chunk_tokens, num_blocks), snap.pack(), tenant=tenant
+            )
+        return True
+
+    def _snapshot_is_resident(self, snap: _SealKVSnapshot) -> bool:
+        tail = snap.tail_digest
+        for idx in range(snap.sink_count):
+            if self._raw_blocks.lookup(snap.digests[idx]) is None:
+                return False
+        for idx in range(snap.sink_count, snap.middle_end):
+            if self._sealed_blocks.lookup(_mid_key(snap.digests[idx])) is None:
+                return False
+        for idx in range(snap.middle_end, snap.num_blocks):
+            if self._lookup_raw_block(_win_key(tail, idx)) is None:
+                return False
+        return True
+
+    def resident_prefix(self, digests: Sequence[bytes], *, chunk_tokens: int) -> int:
+        """Return exact resident snapshot length if complete in VRAM, else resident sink count."""
+        for k in range(len(digests) - 1, self._spec.sink_blocks - 1, -1):
+            snap = self._snapshots.get(digests[k])
+            if (
+                snap is not None
+                and snap.num_blocks == k + 1
+                and snap.chunk_tokens == chunk_tokens
+                and snap.digests == tuple(digests[: k + 1])
+                and self._snapshot_is_resident(snap)
+            ):
+                self._snapshots.move_to_end(digests[k])
+                return snap.num_blocks
+        return self.resident_sink(digests)
+
+    def _restore_sealed_payload(self, block_id: int, payload: bytes | _HostSealedEntry) -> bool:
+        torch = require_torch(capability="sealkv")
+        sk, sv = self._pool.sealed_block_tensors(block_id)
+        k_len = int(sk.numel()) * int(sk.element_size())
+        v_len = int(sv.numel()) * int(sv.element_size())
+        if isinstance(payload, _HostSealedEntry):
+            payload.wait()
+            if payload.size != k_len + v_len:
+                return False
+            data = payload.data
+            if isinstance(data, bytes):
+                buf = torch.frombuffer(bytearray(data), dtype=torch.uint8)
+                sk.copy_(buf[:k_len].reshape(sk.shape), non_blocking=False)
+                sv.copy_(buf[k_len:].reshape(sv.shape), non_blocking=False)
+            else:
+                nb = bool(sk.is_cuda and data.is_pinned())
+                sk.copy_(data[:k_len].reshape(sk.shape), non_blocking=nb)
+                sv.copy_(data[k_len:].reshape(sv.shape), non_blocking=nb)
+            return True
+        if len(payload) != k_len + v_len:
+            return False
+        buf = torch.frombuffer(bytearray(payload), dtype=torch.uint8)
+        sk.copy_(buf[:k_len].reshape(sk.shape), non_blocking=False)
+        sv.copy_(buf[k_len:].reshape(sv.shape), non_blocking=False)
+        return True
+
+    def _raw_lookup_host_key(self, key: bytes) -> bytes | None:
+        host = self._host
+        if host is None:
+            return None
+        if host[0].has(key):
+            return key
+        canon = self._window_aliases.get(key)
+        if canon is not None and host[0].has(canon):
+            return canon
+        return None
+
+    def _try_promote_snapshot(
+        self,
+        snap: _SealKVSnapshot,
+        disk: DiskPrefix | None,
+    ) -> tuple[bool, int, int, int, int, bool]:
+        """Atomically restore all raw + sealed blocks of ``snap`` in 3 passes.
+
+        Pass 1 pins already-resident raw and sealed blocks so later allocations
+        cannot evict them. Pass 2 checks remaining free capacity and the disk
+        cost gate before touching any slots. Pass 3 allocates and restores
+        missing blocks with rollback on any error.
+        """
+        tail = snap.tail_digest
+        raw_keys = [snap.digests[i] for i in range(snap.sink_count)] + [
+            _win_key(tail, i) for i in range(snap.middle_end, snap.num_blocks)
+        ]
+        mid_keys = [_mid_key(snap.digests[i]) for i in range(snap.sink_count, snap.middle_end)]
+
+        held_raw: list[int] = []
+        held_sealed: list[int] = []
+        ram_promoted = 0
+        disk_promoted = 0
+        ram_bytes = 0
+        disk_bytes = 0
+        try:
+            # Pass 1: Touch all already-resident raw and sealed blocks first.
+            missing_raw: list[bytes] = []
+            seen_held_raw: set[int] = set()
+            for rkey in raw_keys:
+                bid = self._lookup_raw_block(rkey)
+                if bid is not None:
+                    if bid not in seen_held_raw:
+                        self._raw_blocks.touch(bid)
+                        held_raw.append(bid)
+                        seen_held_raw.add(bid)
+                else:
+                    missing_raw.append(rkey)
+
+            missing_mid: list[bytes] = []
+            seen_held_sealed: set[int] = set()
+            for mkey in mid_keys:
+                sid = self._sealed_blocks.lookup(mkey)
+                if sid is not None:
+                    if sid not in seen_held_sealed:
+                        self._sealed_blocks.touch(sid)
+                        held_sealed.append(sid)
+                        seen_held_sealed.add(sid)
+                else:
+                    missing_mid.append(mkey)
+
+            # Pass 2: Verify remaining free slots and disk cost gate.
+            if len(missing_raw) > self._raw_blocks.free_count:
+                return False, 0, 0, 0, 0, False
+            if len(missing_mid) > self._sealed_blocks.free_count:
+                return False, 0, 0, 0, 0, False
+
+            host = self._host
+            host_raw_map: dict[bytes, bytes] = {}
+            ssd_raw: list[bytes] = []
+            for rkey in missing_raw:
+                hkey = self._raw_lookup_host_key(rkey)
+                if hkey is not None:
+                    host_raw_map[rkey] = hkey
+                else:
+                    ssd_raw.append(rkey)
+            ssd_mid = [mkey for mkey in missing_mid if mkey not in self._host_sealed]
+            raw_blk_bytes = self.raw_block_bytes
+            sealed_blk_bytes = self.sealed_block_bytes
+            if disk is not None and (ssd_raw or ssd_mid):
+                est_blocks = len(ssd_raw) + len(ssd_mid)
+                total_ssd_bytes = len(ssd_raw) * raw_blk_bytes + len(ssd_mid) * sealed_blk_bytes
+                avg_blk_bytes = max(1, total_ssd_bytes // est_blocks)
+                if not disk.should_restore(est_blocks, avg_blk_bytes, SEALKV_BLOCK_SIZE):
+                    return False, 0, 0, 0, 0, True
+
+            # Pass 3: Allocate and restore missing raw and sealed blocks.
+            protect_ctx = (
+                host[0].protect(list(host_raw_map.values()))
+                if host is not None and host_raw_map
+                else nullcontext()
+            )
+            with protect_ctx:
+                for rkey in missing_raw:
+                    hkey = host_raw_map.get(rkey)
+                    if hkey is not None and host is not None:
+                        bid = self._raw_blocks.allocate()
+                        held_raw.append(bid)
+                        if not host[0].promote(hkey, [bid], [host[1]]):
+                            return False, 0, 0, 0, 0, False
+                        if not self._raw_blocks.register(bid, rkey):
+                            return False, 0, 0, 0, 0, False
+                        ram_promoted += 1
+                        ram_bytes += raw_blk_bytes
+                    else:
+                        payload = disk.read(rkey) if disk is not None else None
+                        if disk is None or payload is None:
+                            return False, 0, 0, 0, 0, False
+                        bid = self._raw_blocks.allocate()
+                        held_raw.append(bid)
+                        if not disk.restore(payload, self._pool.raw_block_tensors(bid)):
+                            return False, 0, 0, 0, 0, False
+                        if not self._raw_blocks.register(bid, rkey):
+                            return False, 0, 0, 0, 0, False
+                        disk_promoted += 1
+                        disk_bytes += raw_blk_bytes
+
+            for mkey in missing_mid:
+                host_entry = self._host_sealed.get(mkey)
+                if host_entry is not None:
+                    self._host_sealed.move_to_end(mkey)
+                    sid = self._sealed_blocks.allocate()
+                    held_sealed.append(sid)
+                    if not self._restore_sealed_payload(sid, host_entry):
+                        return False, 0, 0, 0, 0, False
+                    if not self._sealed_blocks.register(sid, mkey):
+                        return False, 0, 0, 0, 0, False
+                    ram_promoted += 1
+                    ram_bytes += sealed_blk_bytes
+                else:
+                    disk_payload = disk.read(mkey) if disk is not None else None
+                    if disk_payload is None:
+                        return False, 0, 0, 0, 0, False
+                    sid = self._sealed_blocks.allocate()
+                    held_sealed.append(sid)
+                    if not self._restore_sealed_payload(sid, disk_payload):
+                        return False, 0, 0, 0, 0, False
+                    if not self._sealed_blocks.register(sid, mkey):
+                        return False, 0, 0, 0, 0, False
+                    disk_promoted += 1
+                    disk_bytes += sealed_blk_bytes
+
+            self._put_snapshot(snap)
+            self._snapshot_hits += 1
+            return True, ram_promoted, disk_promoted, ram_bytes, disk_bytes, False
+        finally:
+            self._raw_blocks.free_chain(held_raw)
+            self._sealed_blocks.free_chain(held_sealed)
+
+    def promote_prefix(
+        self,
+        disk: DiskPrefix | None,
+        digests: Sequence[bytes],
+        *,
+        chunk_tokens: int,
+    ) -> SealKVPromoteResult:
+        """Restore a full SealKV snapshot if available, else fall back to raw sink promotion."""
+        cost_gate_skipped = False
+        for k in range(len(digests) - 1, self._spec.sink_blocks - 1, -1):
+            tail = digests[k]
+            snap = self._snapshots.get(tail)
+            if snap is None and disk is not None:
+                manifest_key = _snap_key(tail, chunk_tokens, k + 1)
+                if not disk.has(manifest_key):
+                    continue
+                raw_manifest = disk.read_raw(manifest_key)
+                if raw_manifest is not None:
+                    unpacked = _SealKVSnapshot.unpack(raw_manifest)
+                    if (
+                        unpacked is not None
+                        and unpacked.num_blocks == k + 1
+                        and unpacked.sink_count == self._spec.sink_blocks
+                        and unpacked.middle_end
+                        == max(self._spec.sink_blocks, k + 1 - self._spec.window_blocks)
+                        and unpacked.chunk_tokens == chunk_tokens
+                        and unpacked.digests == tuple(digests[: k + 1])
+                    ):
+                        snap = unpacked
+            if (
+                snap is not None
+                and snap.num_blocks == k + 1
+                and snap.chunk_tokens == chunk_tokens
+                and snap.digests == tuple(digests[: k + 1])
+            ):
+                ok, ram_p, disk_p, ram_b, disk_b, skipped = self._try_promote_snapshot(snap, disk)
+                if skipped:
+                    cost_gate_skipped = True
+                if ok:
+                    return SealKVPromoteResult(
+                        num_blocks=snap.num_blocks,
+                        ram_promoted=ram_p,
+                        disk_promoted=disk_p,
+                        snapshot_hit=True,
+                        ram_bytes=ram_b,
+                        disk_bytes=disk_b,
+                        cost_gate_skipped=cost_gate_skipped,
+                    )
+        sink_count, ram_p, disk_p = self.promote_sink(disk, digests)
+        raw_blk_bytes = self.raw_block_bytes
+        return SealKVPromoteResult(
+            num_blocks=sink_count,
+            ram_promoted=ram_p,
+            disk_promoted=disk_p,
+            snapshot_hit=False,
+            ram_bytes=ram_p * raw_blk_bytes,
+            disk_bytes=disk_p * raw_blk_bytes,
+            cost_gate_skipped=cost_gate_skipped,
+        )
+
+    def promote_sink(
+        self, disk: DiskPrefix | None, digests: Sequence[bytes]
+    ) -> tuple[int, int, int]:
+        """Restore a contiguous raw prefix. Returns ``(count, ram_promoted, disk_promoted)``."""
         host = self._host
         candidate: list[bytes] = []
         resident: dict[int, int] = {}
-        missing: list[bytes] = []
+        host_missing: list[bytes] = []
+        disk_missing: set[bytes] = set()
         for idx, digest in enumerate(digests[: self._spec.sink_blocks]):
             block = self._raw_blocks.lookup(digest)
             if block is not None:
                 resident[idx] = block
                 candidate.append(digest)
             elif host is not None and host[0].has(digest):
-                missing.append(digest)
+                host_missing.append(digest)
+                candidate.append(digest)
+            elif disk is not None and disk.has(digest):
+                disk_missing.add(digest)
                 candidate.append(digest)
             else:
                 break
         if not candidate:
-            return 0
+            return 0, 0, 0
         held: list[int] = []
+        ram_promoted = 0
+        disk_promoted = 0
         try:
             # Touch already-resident sink blocks first so allocating missing ones cannot evict them.
             for block in resident.values():
                 self._raw_blocks.touch(block)
                 held.append(block)
-            if not missing or host is None:
-                return len(candidate)
+            if not host_missing and not disk_missing:
+                return len(candidate), 0, 0
             contiguous = 0
-            with host[0].protect(missing):
+            protect_ctx = (
+                host[0].protect(host_missing)
+                if host is not None and host_missing
+                else nullcontext()
+            )
+            with protect_ctx:
                 for idx, digest in enumerate(candidate):
                     if idx in resident:
                         contiguous += 1
                         continue
                     if self._raw_blocks.free_count == 0:
                         break
+                    from_host = host is not None and host[0].has(digest)
+                    payload = disk.read(digest) if disk is not None and not from_host else None
+                    if not from_host and payload is None:
+                        break
                     block = self._raw_blocks.allocate()
                     try:
-                        restored = host[0].promote(digest, [block], [host[1]])
+                        if from_host and host is not None:
+                            restored = host[0].promote(digest, [block], [host[1]])
+                        else:
+                            restored = (
+                                disk is not None
+                                and payload is not None
+                                and disk.restore(payload, self._pool.raw_block_tensors(block))
+                            )
                         if not restored or not self._raw_blocks.register(block, digest):
                             break
                     finally:
@@ -404,7 +988,11 @@ class SealKVSessionManager:
                             self._raw_blocks.free(block)
                     held.append(block)
                     contiguous += 1
-            return contiguous
+                    if from_host:
+                        ram_promoted += 1
+                    else:
+                        disk_promoted += 1
+            return contiguous, ram_promoted, disk_promoted
         finally:
             self._raw_blocks.free_chain(held)
 
@@ -505,6 +1093,93 @@ class SealKVSessionManager:
         for _ in range(min(span_count, len(req.chunk_spans))):
             req.chunk_spans.pop()
 
+    def _activate_snapshot(
+        self,
+        request_id: str,
+        tokens: list[int],
+        salt: str | None,
+        shared: int,
+        *,
+        cache: bool,
+        target_tokens: int,
+        chunk_tokens: int,
+    ) -> bool:
+        if self._prefix is None:
+            return False
+        root = self._prefix.root(salt)
+        digests = self._prefix.digests(root, tokens[: shared * SEALKV_BLOCK_SIZE])
+        if len(digests) != shared:
+            return False
+        tail = digests[-1]
+        snap = self._snapshots.get(tail)
+        if (
+            snap is None
+            or snap.num_blocks != shared
+            or snap.chunk_tokens != chunk_tokens
+            or snap.digests != tuple(digests)
+        ):
+            return False
+        total_blocks = div_ceil(len(tokens), SEALKV_BLOCK_SIZE)
+        target_blocks = min(total_blocks, div_ceil(max(1, target_tokens), SEALKV_BLOCK_SIZE))
+        need_raw_tail = max(0, target_blocks - shared)
+        signed_blocks: list[int] = []
+        registered: set[int] = set()
+        try:
+            for idx in range(snap.sink_count):
+                bid = self._raw_blocks.lookup(digests[idx])
+                if bid is None:
+                    self._free_signed_blocks(signed_blocks)
+                    return False
+                self._raw_blocks.touch(bid)
+                signed_blocks.append(bid)
+                registered.add(idx)
+            for idx in range(snap.sink_count, snap.middle_end):
+                sid = self._sealed_blocks.lookup(_mid_key(digests[idx]))
+                if sid is None:
+                    self._free_signed_blocks(signed_blocks)
+                    return False
+                self._sealed_blocks.touch(sid)
+                signed_blocks.append(-sid)
+                registered.add(idx)
+            for idx in range(snap.middle_end, snap.num_blocks):
+                bid = self._lookup_raw_block(_win_key(tail, idx))
+                if bid is None:
+                    self._free_signed_blocks(signed_blocks)
+                    return False
+                self._raw_blocks.touch(bid)
+                signed_blocks.append(bid)
+                registered.add(idx)
+            tail_raw = _allocate_blocks(self._raw_blocks, need_raw_tail, "raw")
+            signed_blocks.extend(tail_raw)
+        except CapacityError:
+            self._free_signed_blocks(signed_blocks)
+            return False
+        except BaseException:
+            self._free_signed_blocks(signed_blocks)
+            raise
+        self._pending.pop(request_id, None)
+        self._prefix_sink_hits += snap.sink_count
+        self._prefix_sealed_hits += snap.middle_end - snap.sink_count
+        chunk_spans: list[tuple[int, int]] = []
+        if self._prefix.moe_chunk_tokens > 0:
+            moe_chunk = self._prefix.moe_chunk_tokens
+            matched_end = shared * SEALKV_BLOCK_SIZE
+            for pos in range(0, matched_end, moe_chunk):
+                chunk_spans.append((pos, min(matched_end, pos + moe_chunk)))
+            target_end = min(len(tokens), max(matched_end, target_tokens))
+            chunk_spans.extend(_split_moe_chunk(matched_end, target_end, moe_chunk))
+        self._requests[request_id] = _RequestLedger(
+            token_ids=tokens,
+            salt=salt,
+            signed_blocks=signed_blocks,
+            registered_blocks=registered,
+            computed_tokens=shared * SEALKV_BLOCK_SIZE,
+            cache_sink=cache,
+            scheduled=True,
+            chunk_spans=chunk_spans,
+        )
+        return True
+
     def activate_scheduled(
         self,
         request_id: str,
@@ -520,7 +1195,15 @@ class SealKVSessionManager:
             return False
         tokens, salt = pending
         if shared > self._spec.sink_blocks:
-            return False
+            return self._activate_snapshot(
+                request_id,
+                tokens,
+                salt,
+                shared,
+                cache=cache,
+                target_tokens=target_tokens,
+                chunk_tokens=chunk_tokens,
+            )
         try:
             result = self.admit(
                 request_id,

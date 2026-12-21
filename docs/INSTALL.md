@@ -73,7 +73,7 @@ other operations. To use SealKV, choose `--kv-dtype sealkv_k4v4`, `sealkv_k4v2` 
 `sealkv_k2v2`. SealKV supports `--host-kv` on CUDA with prefix caching and
 `--host-kv-codec raw`. MTP speculation is unsupported with SealKV.
 
-Use `--disk-kv-dir DIR` to persist completed non-SealKV text prefix blocks across restarts. Choose a
+Use `--disk-kv-dir DIR` to persist completed text prefix blocks across restarts. Choose a
 private directory on trusted local storage. The cache contains sensitive model activations
 and is unencrypted. Set `--disk-kv-max-mb` to bound its size. Disk caching requires prefix
 caching, safetensors and one full-attention KV group without vision, recurrent state or
@@ -95,6 +95,11 @@ At startup, Ayaka identifies each weight shard using file metadata, its safetens
 and samples of the tensor data. Use a separate cache directory when replacing weights in
 place. Writes run in the background and may be dropped when the queue is full. Once Ayaka
 has measured prefill speed, it can skip a disk read when recomputing the prefix is cheaper.
+
+SealKV can restore a complete snapshot when the prompt matches the saved prefix at its
+block boundary. The snapshot includes the initial raw blocks (the sink), the compressed
+middle and the recent raw window. If the snapshot is incomplete or the prefix diverges,
+Ayaka reuses only matching sink blocks and recomputes the rest.
 
 For the optional Rust scheduler, install a Rust toolchain and build the Python extension
 from the workspace in this checkout:

@@ -678,7 +678,7 @@ def _kv_storage(config: EngineConfig, plan: EnginePlan, *, mtp_active: bool) -> 
             context={"features": ("host_kv",)},
         )
     try:
-        if config.host_memory.disk_kv_dir is not None and not is_sealkv:
+        if config.host_memory.disk_kv_dir is not None:
             from ayaka.kvcache.disk_prefix import DiskPrefix
 
             if (
@@ -883,14 +883,6 @@ def build_engine(
                 num_sealed_blocks=max(2, blocks),
                 device=device.device,
             )
-            arena_log = None
-            if config.host_memory.disk_kv_dir is not None:
-                from ayaka.kvcache.io_link import ArenaSealLog
-
-                arena_log = ArenaSealLog(
-                    config.host_memory.disk_kv_dir,
-                    max_bytes=config.host_memory.disk_kv_max_mb * 1024 * 1024,
-                )
             moe_chunk = (
                 max(kv.block_size, scheduler.token_budget // kv.block_size * kv.block_size)
                 if model_config.is_moe
@@ -903,7 +895,6 @@ def build_engine(
                     + (f"/moe-chunk-v2/{moe_chunk}" if moe_chunk else "")
                 ),
                 moe_chunk_tokens=moe_chunk,
-                arena_log=arena_log,
                 enable_prefix_cache=config.cache.prefix_cache,
             )
             kv.attach_sealkv(
