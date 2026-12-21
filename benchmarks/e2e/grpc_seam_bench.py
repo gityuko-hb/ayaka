@@ -216,8 +216,13 @@ async def _stream(
     except (aiohttp.ClientError, TimeoutError, OSError, json.JSONDecodeError) as exc:
         error = f"{type(exc).__name__}: {exc}"
 
-    if error is None and not saw_done and finish_reason is None:
-        error = "stream ended before [DONE] or finish_reason"
+    if error is None and not saw_done:
+        if finish_reason is None:
+            error = "truncated SSE stream: ended before [DONE] or finish_reason"
+        else:
+            error = (
+                f"truncated SSE stream: ended after finish_reason={finish_reason!r} without [DONE]"
+            )
 
     gaps = [(b - a) * 1000.0 for a, b in itertools.pairwise(stamps)]
     return _StreamResult(
@@ -645,19 +650,20 @@ async def _round(
             )
         )
         wall = time.perf_counter() - start
+        ok_results = [r for r in results if r.ok]
+        usage_verified = bool(results) and all(
+            r.ok and r.completion_tokens is not None for r in results
+        )
+        completion_tokens = (
+            sum(r.completion_tokens for r in results if r.completion_tokens is not None)
+            if usage_verified
+            else None
+        )
+        proc_stats = await proc_mon.stop(wall, completion_tokens)
         gpu_stats = await gpu_mon.stop()
 
-    ok_results = [r for r in results if r.ok]
     errors = [r.error for r in results if r.error is not None]
     chunks = sum(r.chunks for r in ok_results)
-    usage_verified = bool(results) and all(
-        r.ok and r.completion_tokens is not None for r in results
-    )
-    completion_tokens = (
-        sum(r.completion_tokens for r in results if r.completion_tokens is not None)
-        if usage_verified
-        else None
-    )
     prompt_verified = bool(results) and all(r.ok and r.prompt_tokens is not None for r in results)
     prompt_tokens = (
         sum(r.prompt_tokens for r in results if r.prompt_tokens is not None)
@@ -679,8 +685,6 @@ async def _round(
     chunk_s = (chunks / wall) if (ok_results and wall > 0) else None
     ttfts = [r.ttft_ms for r in ok_results if r.ttft_ms is not None]
     chunk_gaps = [gap for r in ok_results for gap in r.chunk_gaps_ms]
-
-    proc_stats = await proc_mon.stop(wall, completion_tokens)
 
     gap_p50 = _percentile(chunk_gaps, 0.50)
     gap_p90 = _percentile(chunk_gaps, 0.90)
@@ -1039,10 +1043,12 @@ async def _measure_arm(args: argparse.Namespace, base: str, *, salt_offset: int)
 
 
 async def _main(args: argparse.Namespace) -> dict[str, Any]:
+    if getattr(args, "pid", None):
+        raise ValueError("--pid requires --arm (use --in-process-pid / --grpc-pid in two-arm mode)")
     arms = {"in-process": args.in_process, "grpc": args.grpc}
     arm_pids = {
-        "in-process": _parse_pid_spec(args.in_process_pid or args.pid),
-        "grpc": _parse_pid_spec(args.grpc_pid or args.pid),
+        "in-process": _parse_pid_spec(args.in_process_pid),
+        "grpc": _parse_pid_spec(args.grpc_pid),
     }
     gpu_index = -1 if args.no_gpu_metrics else args.gpu_index
     out: dict[str, Any] = {
@@ -1156,6 +1162,8 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if args.pid and args.arm is None:
+        parser.error("--pid requires --arm (use --in-process-pid / --grpc-pid in two-arm mode)")
     if args.compare is not None:
         result = _compare(args.compare[0], args.compare[1])
     elif args.arm is not None:

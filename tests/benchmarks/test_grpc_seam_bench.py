@@ -1,4 +1,4 @@
-"""Unit tests for ``benchmarks/e2e/grpc_seam_bench.py`` (IPC_ZMQ.md §6.4 & §6.5)."""
+"""Unit tests for ``benchmarks/e2e/grpc_seam_bench.py``."""
 
 from __future__ import annotations
 
@@ -10,7 +10,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from aiohttp import web
+
+pytest.importorskip("aiohttp")
+
+from aiohttp import web  # needs the importorskip above
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Coroutine
@@ -232,7 +235,10 @@ class TestStreamAndRound:
         assert s["itl_ms_p50"] is None
         assert s["chunk_gap_ms_p50"] is not None
 
-    @pytest.mark.parametrize("mode", ["http_500", "sse_error", "truncated"])
+    @pytest.mark.parametrize(
+        "mode",
+        ["http_500", "sse_error", "truncated", "truncated_after_finish"],
+    )
     def test_stream_errors_are_recorded_without_crashing(self, mode: str) -> None:
         async def handler(request: web.Request) -> web.StreamResponse:
             await request.read()
@@ -243,6 +249,9 @@ class TestStreamAndRound:
             await resp.write(_content_chunk("hi"))
             if mode == "sse_error":
                 await resp.write(_sse_frame({"error": {"message": "engine died"}}))
+            elif mode == "truncated_after_finish":
+                await resp.write(_finish_chunk("length"))
+                await resp.write(_usage_chunk(6, 1))
             await resp.write_eof()
             return resp
 
@@ -252,6 +261,7 @@ class TestStreamAndRound:
         )
         s = outcome.summary
         assert s["ok_streams"] == 0
+        assert s["total_streams"] == 2
         assert s["error_count"] == 2
         assert len(s["errors"]) == 2
         assert s["usage_verified"] is False
@@ -262,7 +272,7 @@ class TestStreamAndRound:
         elif mode == "sse_error":
             assert all("engine died" in err for err in s["errors"])
         else:
-            assert all("[DONE]" in err for err in s["errors"])
+            assert all("[DONE]" in err and "truncated" in err.lower() for err in s["errors"])
 
     def test_build_prompt_preserves_default_and_pads_long_prompts(self) -> None:
         short = bench._build_prompt(1001, 0)
@@ -614,3 +624,40 @@ class TestCompareAndCli:
         assert compared["transport"] == "uds"
         assert "1" in compared["concurrency"]
         assert "gate" in compared["concurrency"]["1"]
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            [
+                "--in-process",
+                "http://127.0.0.1:8200",
+                "--grpc",
+                "http://127.0.0.1:8201",
+                "--pid",
+                "server=123",
+            ],
+            ["--compare", "a.json", "b.json", "--pid", "123"],
+        ],
+    )
+    def test_pid_without_arm_errors_cleanly(
+        self, argv: list[str], capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        with pytest.raises(SystemExit) as exc_info:
+            bench.main(argv)
+        assert exc_info.value.code == 2
+        err = capsys.readouterr().err
+        assert "--pid requires --arm" in err
+
+    def test_main_coro_rejects_pid_without_arm(self) -> None:
+        args = bench._build_parser().parse_args(
+            [
+                "--in-process",
+                "http://127.0.0.1:8200",
+                "--grpc",
+                "http://127.0.0.1:8201",
+                "--pid",
+                "123",
+            ]
+        )
+        with pytest.raises(ValueError, match="--pid requires --arm"):
+            asyncio.run(bench._main(args))
