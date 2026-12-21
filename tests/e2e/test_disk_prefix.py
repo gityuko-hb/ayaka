@@ -879,7 +879,9 @@ def test_sealkv_graph_prefix_restart(
             patch.setattr(mgr, "seal_eligible", trace_seal)
             patch.setattr(readback, "staged", trace_staged)
             cold, ids = _generate(engine, prompt)
-        assert events[:2] == ["seal", "fence"]
+        # The first chunk samples nothing, so no readback protects its pinned inputs: the step
+        # fences them itself, right after the copies and before its compute (and seal) is queued.
+        assert events[:2] == ["fence", "seal"]
         assert cold == 0
         # Full append-only SealKV snapshot restores the entire committed prefix (192 or 512).
         assert _generate(engine, prompt) == (length, ids)
