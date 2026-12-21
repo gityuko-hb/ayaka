@@ -46,15 +46,22 @@ def is_loopback_address(host: str | None) -> bool:
     if not host:
         return False
     cleaned = host.strip().lower()
-    if cleaned.startswith("[") and cleaned.endswith("]"):
+    bracketed = cleaned.startswith("[") and cleaned.endswith("]")
+    if bracketed:
         cleaned = cleaned[1:-1]
-    if "%" in cleaned:
-        cleaned = cleaned.split("%", 1)[0]
-    if cleaned == "localhost":
+    elif cleaned == "localhost":
         return True
+    if "%" in cleaned:
+        base, zone = cleaned.split("%", 1)
+        # RFC 4007 zone IDs apply only to IPv6 literals, never hostnames or IPv4 addresses.
+        if ":" not in base or not zone or any(ch in zone for ch in ("%", "/", "\\", "?")):
+            return False
+        cleaned = base
     try:
         addr = ipaddress.ip_address(cleaned)
     except ValueError:
+        return False
+    if bracketed and not isinstance(addr, ipaddress.IPv6Address):
         return False
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         return addr.ipv4_mapped.is_loopback
@@ -69,12 +76,25 @@ def is_allowed_origin(origin: str, allowed_origins: tuple[str, ...]) -> bool:
     """
     if origin != "*" and origin in allowed_origins:
         return True
+    if not origin or origin != origin.strip() or any(ch.isspace() for ch in origin):
+        return False
     try:
         parts = urlsplit(origin)
         _ = parts.port
     except ValueError:
         return False
-    if parts.scheme not in ("http", "https") or not parts.hostname:
+    if parts.scheme not in ("http", "https") or not parts.hostname or not parts.netloc:
+        return False
+    if (
+        parts.username is not None
+        or parts.password is not None
+        or parts.path
+        or parts.query
+        or parts.fragment
+    ):
+        return False
+    _, _, rest = origin.partition("://")
+    if any(ch in rest for ch in ("@", "/", "?", "#", "\\")):
         return False
     return is_loopback_address(parts.hostname)
 
@@ -96,14 +116,24 @@ def _headers_all(headers: Mapping[str, str], target: str) -> list[str]:
 
 def _host_hostname(host_header: str) -> str | None:
     cleaned = host_header.strip()
-    if not cleaned:
+    if (
+        not cleaned
+        or any(ch in cleaned for ch in ("@", "/", "?", "#", "\\"))
+        or any(ch.isspace() for ch in cleaned)
+    ):
         return None
     try:
         parts = urlsplit(f"http://{cleaned}")
         _ = parts.port
     except ValueError:
         return None
-    if parts.username or parts.password or parts.path or parts.query or parts.fragment:
+    if (
+        parts.username is not None
+        or parts.password is not None
+        or parts.path
+        or parts.query
+        or parts.fragment
+    ):
         return None
     return parts.hostname
 
@@ -159,6 +189,11 @@ class McpAccessPolicy:
                 credentials) or ``403`` (untrusted origin, host, or unauthenticated remote peer).
         """
         origins = _headers_all(headers, "origin")
+        if len(origins) > 1:
+            raise McpPermissionError(
+                "MCP HTTP rejected duplicate Origin headers",
+                context={"http_status": 403, "reason": "untrusted_origin"},
+            )
         for origin in origins:
             if not is_allowed_origin(origin, self.allowed_origins):
                 raise McpPermissionError(
@@ -166,10 +201,10 @@ class McpAccessPolicy:
                     context={"http_status": 403, "reason": "untrusted_origin"},
                 )
         if remote_is_loopback and self.api_key is None:
-            host_header = _header(headers, "host")
-            if host_header is not None and not is_loopback_address(_host_hostname(host_header)):
+            hosts = _headers_all(headers, "host")
+            if len(hosts) != 1 or not is_loopback_address(_host_hostname(hosts[0])):
                 raise McpPermissionError(
-                    f"MCP HTTP rejected non-loopback Host header: {host_header!r}",
+                    f"MCP HTTP rejected missing, duplicate, or non-loopback Host header: {hosts!r}",
                     context={"http_status": 403, "reason": "untrusted_host"},
                 )
         if not remote_is_loopback and self.api_key is None and self.admin_api_key is None:

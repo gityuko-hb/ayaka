@@ -23,14 +23,13 @@ from ayaka.configs.model_source import ModelSourceConfig
 from ayaka.configs.scheduler import SchedulerConfig
 from ayaka.configs.server import DEFAULT_PORT
 from ayaka.core.errors import AyakaError, CapacityError
+from ayaka.entrypoints.cli.connect.check import NoRedirectHandler
 from ayaka.entrypoints.mcp.policy import ToolAccessLevel, is_loopback_address
 from ayaka.entrypoints.mcp.protocol import McpToolDefinition, McpToolOutcome
 from ayaka.utils.dtypes import COMPUTE_DTYPES
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
-    from http.client import HTTPMessage
-    from typing import IO
 
     from ayaka.entrypoints.cli.connect.tools import ServerInfo, ToolRecord
     from ayaka.entrypoints.server.serving import Serving
@@ -52,28 +51,7 @@ def _format_http_host(host: str) -> str:
     return host
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Refuse HTTP redirects so outbound MCP probes cannot bounce off loopback."""
-
-    def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: IO[bytes],
-        code: int,
-        msg: str,
-        headers: HTTPMessage,
-        newurl: str,
-    ) -> urllib.request.Request | None:
-        raise urllib.error.HTTPError(
-            req.full_url,
-            code,
-            f"redirect refused ({msg})",
-            headers,
-            fp,
-        )
-
-
-_NO_REDIRECT_OPENER: Final = urllib.request.build_opener(_NoRedirectHandler())
+_NO_REDIRECT_OPENER: Final = urllib.request.build_opener(NoRedirectHandler())
 
 type PlanRunner = Callable[[Mapping[str, Any]], dict[str, Any]]
 type DoctorRunner = Callable[[float], dict[str, Any]]
@@ -268,7 +246,8 @@ def _default_status_fetch(url: str, api_key: str | None) -> dict[str, Any]:
             health = json.loads(resp.read().decode("utf-8", errors="replace"))
             health_status = resp.status
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
+        with exc:
+            body = exc.read().decode("utf-8", errors="replace")
         try:
             health = json.loads(body)
         except ValueError:
@@ -286,6 +265,9 @@ def _default_status_fetch(url: str, api_key: str | None) -> dict[str, Any]:
                 raw_data = cast("dict[str, Any]", listing).get("data")
                 if isinstance(raw_data, list):
                     models = cast("list[object]", raw_data)
+    except urllib.error.HTTPError as exc:
+        with exc:
+            pass
     except (OSError, ValueError):
         pass
 

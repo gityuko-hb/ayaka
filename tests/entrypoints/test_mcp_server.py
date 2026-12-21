@@ -71,7 +71,7 @@ class TestMcpAccessPolicy:
 
     def test_http_policy_rejects_untrusted_origin_and_unauthenticated_remote(self) -> None:
         policy = McpAccessPolicy(transport="http", allow_write=False)
-        policy.authorize_http_request({}, remote_is_loopback=True)
+        policy.authorize_http_request({"Host": "127.0.0.1:8000"}, remote_is_loopback=True)
 
         with pytest.raises(McpPermissionError) as origin_err:
             policy.authorize_http_request(
@@ -457,14 +457,35 @@ class TestServerConfigAndHttpMount:
         policy = McpAccessPolicy(transport="http", allowed_origins=("*",))
         with pytest.raises(McpPermissionError) as err:
             policy.authorize_http_request(
-                {"Origin": "https://evil.example"}, remote_is_loopback=True
+                {"Origin": "https://evil.example", "Host": "127.0.0.1:8000"},
+                remote_is_loopback=True,
             )
         assert err.value.context["http_status"] == 403
 
-        # Non-loopback Host header on unauthenticated loopback rejected (DNS rebinding defense)
-        with pytest.raises(McpPermissionError) as host_err:
-            policy.authorize_http_request({"Host": "evil.example:8000"}, remote_is_loopback=True)
-        assert host_err.value.context["http_status"] == 403
+        # Duplicate Origin headers (even if one or both look loopback) are rejected
+        for dup_origin in (
+            {"Origin": "http://127.0.0.1:3000", "origin": "https://evil.example"},
+            {"Origin": "http://127.0.0.1:3000", "origin": "http://localhost:3000"},
+        ):
+            with pytest.raises(McpPermissionError) as dup_origin_err:
+                policy.authorize_http_request(
+                    {**dup_origin, "Host": "127.0.0.1:8000"},
+                    remote_is_loopback=True,
+                )
+            assert dup_origin_err.value.context["http_status"] == 403
+            assert dup_origin_err.value.context["reason"] == "untrusted_origin"
+
+        # Missing, duplicate, or non-loopback Host headers on unauthenticated loopback rejected
+        for bad_hosts in (
+            {},
+            {"Host": "evil.example:8000"},
+            {"Host": "127.0.0.1:8000", "host": "evil.example:8000"},
+            {"Host": "127.0.0.1:8000", "host": "localhost:8000"},
+        ):
+            with pytest.raises(McpPermissionError) as host_err:
+                policy.authorize_http_request(bad_hosts, remote_is_loopback=True)
+            assert host_err.value.context["http_status"] == 403
+            assert host_err.value.context["reason"] == "untrusted_host"
 
     def test_connect_access_fails_closed_on_whitespace_and_unknown_modes(self) -> None:
         server = McpServer(
@@ -633,12 +654,63 @@ class TestServerConfigAndHttpMount:
     def test_malformed_origin_and_host_headers_fail_closed(self) -> None:
         assert not is_allowed_origin("http://[invalid", ())
         assert not is_allowed_origin("http://127.0.0.1:notaport", ())
+        for sneaky_origin in (
+            "http://@127.0.0.1:8000",
+            "http://user@127.0.0.1:8000",
+            "http://:pass@127.0.0.1:8000",
+            "http://127.0.0.1:8000/evil",
+            "http://127.0.0.1:8000?a=1",
+            "http://127.0.0.1:8000?",
+            "http://127.0.0.1:8000#frag",
+            "http://127.0.0.1:8000#",
+            "http://127.0.0.1\\@evil.example:8000",
+            " http://127.0.0.1:8000",
+            "http://localhost%evil.example:8000",
+            "http://localhost%25evil.example:8000",
+        ):
+            assert not is_allowed_origin(sneaky_origin, ()), sneaky_origin
+
+        for non_loopback in (
+            "localhost%evil.example",
+            "localhost%25evil.example",
+            "[localhost]",
+            "[localhost%evil]",
+            "127.0.0.1%eth0",
+            "[127.0.0.1]",
+            "::1%",
+            "::1%a/b",
+        ):
+            assert not is_loopback_address(non_loopback), non_loopback
+        assert is_loopback_address("::1%lo0")
+        assert is_loopback_address("[::1%lo0]")
+
         policy = McpAccessPolicy(transport="http", allow_write=False)
-        for bad_origin in ("http://[invalid", "http://127.0.0.1:99999"):
+        for bad_origin in (
+            "http://[invalid",
+            "http://127.0.0.1:99999",
+            "http://@127.0.0.1:8000",
+            "http://127.0.0.1:8000/path",
+            "http://127.0.0.1:8000?",
+            "http://127.0.0.1:8000#",
+            "http://localhost%25evil.example:8000",
+        ):
             with pytest.raises(McpPermissionError) as err:
-                policy.authorize_http_request({"Origin": bad_origin}, remote_is_loopback=True)
+                policy.authorize_http_request(
+                    {"Origin": bad_origin, "Host": "127.0.0.1:8000"}, remote_is_loopback=True
+                )
             assert err.value.context["http_status"] == 403
-        for bad_host in ("[invalid", "127.0.0.1:abc", "127.0.0.1/evil", "user@127.0.0.1:8000"):
+        for bad_host in (
+            "[invalid",
+            "127.0.0.1:abc",
+            "127.0.0.1/evil",
+            "user@127.0.0.1:8000",
+            "@127.0.0.1:8000",
+            ":pass@127.0.0.1:8000",
+            "127.0.0.1?",
+            "127.0.0.1#",
+            "127.0.0.1\\evil",
+            "localhost%evil.example:8000",
+        ):
             with pytest.raises(McpPermissionError) as err:
                 policy.authorize_http_request({"Host": bad_host}, remote_is_loopback=True)
             assert err.value.context["http_status"] == 403
@@ -651,34 +723,156 @@ class TestServerConfigAndHttpMount:
         info = _resolve_server_info(McpServerContext(serving=serving), {}, outbound_probe=True)
         assert info.base_url == "http://[::1]:8000"
 
-    def test_default_status_fetch_refuses_redirects(self) -> None:
+    @pytest.mark.parametrize("redirect_code", [301, 302, 303, 307, 308])
+    def test_default_status_fetch_refuses_redirects(self, redirect_code: int) -> None:
         import threading
         from http.server import BaseHTTPRequestHandler, HTTPServer
 
         from ayaka.entrypoints.mcp.tools import _default_status_fetch
 
-        class _RedirectingHandler(BaseHTTPRequestHandler):
+        hits = 0
+
+        class _TargetHandler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: object) -> None:  # noqa: A002
                 pass
 
             def do_GET(self) -> None:
-                self.send_response(302)
-                self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+                nonlocal hits
+                hits += 1
+                self.send_response(200)
                 self.end_headers()
 
-        with HTTPServer(("127.0.0.1", 0), _RedirectingHandler) as httpd:
-            thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01})
-            thread.start()
+        with HTTPServer(("127.0.0.1", 0), _TargetHandler) as target_httpd:
+            target_port = target_httpd.server_address[1]
+            target_thread = threading.Thread(
+                target=target_httpd.serve_forever, kwargs={"poll_interval": 0.01}
+            )
+            target_thread.start()
+
+            class _RedirectingHandler(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                    pass
+
+                def do_GET(self) -> None:
+                    self.send_response(redirect_code)
+                    self.send_header("Location", f"http://127.0.0.1:{target_port}/secret")
+                    self.end_headers()
+
             try:
-                port = httpd.server_address[1]
-                report = _default_status_fetch(f"http://127.0.0.1:{port}", None)
+                with HTTPServer(("127.0.0.1", 0), _RedirectingHandler) as httpd:
+                    thread = threading.Thread(
+                        target=httpd.serve_forever, kwargs={"poll_interval": 0.01}
+                    )
+                    thread.start()
+                    try:
+                        port = httpd.server_address[1]
+                        report = _default_status_fetch(f"http://127.0.0.1:{port}", None)
+                    finally:
+                        httpd.shutdown()
+                        thread.join()
             finally:
-                httpd.shutdown()
-                thread.join()
+                target_httpd.shutdown()
+                target_thread.join()
 
         assert report["reachable"] is True
-        assert report["http_status"] == 302
+        assert report["http_status"] == redirect_code
         assert report["models"] == []
+        assert hits == 0
+
+    @pytest.mark.parametrize("redirect_code", [301, 302, 303, 307, 308])
+    def test_connect_check_refuses_redirects(self, redirect_code: int) -> None:
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        hits = 0
+
+        class _TargetHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                pass
+
+            def do_GET(self) -> None:
+                nonlocal hits
+                hits += 1
+                self.send_response(200)
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                nonlocal hits
+                hits += 1
+                self.send_response(200)
+                self.end_headers()
+
+        with HTTPServer(("127.0.0.1", 0), _TargetHandler) as target_httpd:
+            target_port = target_httpd.server_address[1]
+            target_thread = threading.Thread(
+                target=target_httpd.serve_forever, kwargs={"poll_interval": 0.01}
+            )
+            target_thread.start()
+
+            class _RedirectingHandler(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                    pass
+
+                def do_GET(self) -> None:
+                    if self.path == "/health":
+                        body = json.dumps({"status": "ready"}).encode()
+                        self.send_response(200)
+                        self.send_header("content-type", "application/json")
+                        self.send_header("content-length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    self.send_response(redirect_code)
+                    self.send_header("Location", f"http://127.0.0.1:{target_port}/v1/models")
+                    self.end_headers()
+
+                def do_POST(self) -> None:
+                    content_length = int(self.headers.get("content-length", "0"))
+                    if content_length:
+                        self.rfile.read(content_length)
+                    self.send_response(redirect_code)
+                    self.send_header("Location", f"http://127.0.0.1:{target_port}/v1/chat")
+                    self.end_headers()
+
+            server = McpServer(
+                build_default_tools(McpServerContext()),
+                policy=McpAccessPolicy(transport="stdio", allow_write=False),
+            )
+            try:
+                with HTTPServer(("127.0.0.1", 0), _RedirectingHandler) as httpd:
+                    thread = threading.Thread(
+                        target=httpd.serve_forever, kwargs={"poll_interval": 0.01}
+                    )
+                    thread.start()
+                    try:
+                        port = httpd.server_address[1]
+                        reply = asyncio.run(
+                            server.handle_message(
+                                _rpc(
+                                    "tools/call",
+                                    {
+                                        "name": "connect",
+                                        "arguments": {
+                                            "tool": "claude-code",
+                                            "mode": "check",
+                                            "url": f"http://127.0.0.1:{port}",
+                                            "timeout": 1.0,
+                                        },
+                                    },
+                                )
+                            )
+                        )
+                    finally:
+                        httpd.shutdown()
+                        thread.join()
+            finally:
+                target_httpd.shutdown()
+                target_thread.join()
+
+        assert reply is not None
+        assert reply["result"]["isError"] is True
+        assert reply["result"]["structuredContent"]["ok"] is False
+        assert hits == 0
 
     def test_connect_and_plan_schemas_follow_known_tools(
         self, monkeypatch: pytest.MonkeyPatch
@@ -700,6 +894,7 @@ class TestServerConfigAndHttpMount:
     def test_wildcard_cors_does_not_open_mcp_preflight_or_post(self) -> None:
         pytest.importorskip("aiohttp")
         from aiohttp.test_utils import TestClient, TestServer
+        from multidict import CIMultiDict
 
         from ayaka.entrypoints.server.http import create_app
         from ayaka.entrypoints.server.serving import Serving
@@ -723,6 +918,17 @@ class TestServerConfigAndHttpMount:
                 )
                 assert evil_post.status == 403
                 assert "Access-Control-Allow-Origin" not in evil_post.headers
+
+                dup_headers = CIMultiDict(
+                    [("Origin", "http://127.0.0.1:3000"), ("Origin", "https://evil.example")]
+                )
+                dup_opt = await client.options("/mcp", headers=dup_headers)
+                assert dup_opt.status != 204
+                assert "Access-Control-Allow-Origin" not in dup_opt.headers
+
+                dup_post = await client.post("/mcp", json=_rpc("ping"), headers=dup_headers)
+                assert dup_post.status == 403
+                assert "Access-Control-Allow-Origin" not in dup_post.headers
 
                 local_opt = await client.options(
                     "/mcp", headers={"Origin": "http://127.0.0.1:3000"}
