@@ -106,3 +106,50 @@ def test_payload_corruption_in_session_and_partial_write_recovery(tmp_path: Path
     DiskKVStore(tmp_path)
     assert not orphan.exists()
     assert other.read_bytes() == b"unrelated"
+
+
+def test_exclusive_lock_ttl_fsync_and_prune(tmp_path: Path) -> None:
+    import time
+
+    first = DiskKVStore(tmp_path, max_bytes=16384, min_free_bytes=0, exclusive=True, fsync=True)
+    try:
+        assert first.put_block(b"1" * 16, b"durable")
+        with pytest.raises((PermissionError, BlockingIOError)):
+            DiskKVStore(tmp_path, max_bytes=16384, min_free_bytes=0, exclusive=True)
+    finally:
+        first.close()
+
+    # Re-opening with exclusive=True succeeds once the previous owner released the lock.
+    second = DiskKVStore(
+        tmp_path,
+        max_bytes=16384,
+        min_free_bytes=0,
+        exclusive=True,
+        ttl_seconds=0.05,
+        fsync=True,
+    )
+    try:
+        assert second.get_block(b"1" * 16) == b"durable"
+        assert second.put_block(b"2" * 16, b"ephemeral")
+        time.sleep(0.08)
+        assert second.get_block(b"2" * 16) is None
+        assert second.prune_expired() >= 1
+        assert second.stats().num_entries == 0
+    finally:
+        second.close()
+
+    # Expired records left on disk are cleaned automatically on restart recovery.
+    third = DiskKVStore(tmp_path, max_bytes=16384, min_free_bytes=0, exclusive=True)
+    try:
+        assert third.put_block(b"3" * 16, b"stale")
+    finally:
+        third.close()
+    time.sleep(0.08)
+    reopened = DiskKVStore(
+        tmp_path, max_bytes=16384, min_free_bytes=0, exclusive=True, ttl_seconds=0.05
+    )
+    try:
+        assert reopened.stats().num_entries == 0
+        assert reopened.get_block(b"3" * 16) is None
+    finally:
+        reopened.close()
