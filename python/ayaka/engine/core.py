@@ -48,7 +48,7 @@ from typing import TYPE_CHECKING, Final
 from ayaka.core.errors import EngineDeadError, EngineError, InvalidRequestError
 from ayaka.core.params import SamplingParams
 from ayaka.core.request import TokenizedRequest
-from ayaka.core.types import FinishReason, RequestId
+from ayaka.core.types import FinishReason, ForwardMode, RequestId
 from ayaka.engine.output_thread import OutputThread
 from ayaka.engine.seam import EngineInfo
 from ayaka.metrics.stats import IterationStats
@@ -622,6 +622,13 @@ class EngineCore:
             return self._overlap(runner.launch(step), started, schedule_seconds, outputs)
         answer = runner.execute(step)
         seconds = self._clock() - started
+        if (
+            answer.error is None
+            and step.mode is ForwardMode.PREFILL
+            and step.num_rows >= 64
+            and self._kv.disk_prefix is not None
+        ):
+            self._kv.disk_prefix.record_prefill_rate(step.num_rows, seconds)
         if answer.error is not None and answer.error.code == "out_of_memory":
             scheduler.recover_from_oom(answer.error)
             self._record_iteration(scheduler.take_stats(), seconds)
@@ -892,6 +899,9 @@ class EngineCore:
         host_store = self._kv.host_store
         if host_store is not None:
             host_store.close()
+        disk_prefix = self._kv.disk_prefix
+        if disk_prefix is not None:
+            disk_prefix.close()
         self._kv.detach_storage()
         self._input.compiler.close()
         self._tokenizer.close()
