@@ -27,6 +27,8 @@ from ayaka.kvcache.prefix.hashing import ChainRoot
 from ayaka.kvcache.sealkv_manager import SealKVSessionManager
 from ayaka.kvcache.storage.pool import KVPool
 from ayaka.kvcache.storage.spec import KVGroup, KVSpec
+from ayaka.scheduler.planning import grant_chunk
+from ayaka.scheduler.request import Request
 from ayaka.utils.dtypes import DType
 
 torch: Any = pytest.importorskip("torch")
@@ -920,3 +922,222 @@ def test_sealkv_promotes_evicted_sink_data_from_host() -> None:
         kv.check_integrity()
     finally:
         host.close()
+
+
+@pytest.mark.unit
+def test_sealkv_concurrent_known_requests_reserve_raw_and_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kv, mgr = _small_sealkv_cache(chunk_tokens=64)
+    p1 = list(range(1, 65))
+    p2 = list(range(100, 165))
+    r1 = RequestId("r1")
+    r2 = RequestId("r2")
+
+    mgr.register_pending(r1, p1)
+    assert kv.allocate(r1, 32, kv.match_prefix(p1, None))
+    kv.commit(r1, 32)
+
+    mgr.register_pending(r2, p2)
+    assert kv.allocate(r2, 16, kv.match_prefix(p2, None))
+    kv.commit(r2, 16)
+
+    # 3 of 4 usable physical raw blocks are held; only 1 free physical block remains.
+    assert mgr.stats().raw_free_blocks == 1
+
+    # Both requests are now known=True. r1's extension MUST reserve the 1 remaining
+    # physical raw block immediately so r2 cannot overcommit or collide on it.
+    assert kv.allocate(r1, 16)
+    assert mgr.stats().raw_free_blocks == 0
+    assert len(mgr._requests[r1].signed_blocks) == 3
+    assert not kv.allocate(r2, 16)
+    assert len(mgr._requests[r2].signed_blocks) == 1
+    assert set(mgr._requests[r1].signed_blocks).isdisjoint(mgr._requests[r2].signed_blocks)
+
+    # Free r2 -> 1 physical raw block returns. Extending r1 by 2 blocks fails cleanly.
+    kv.free(r2)
+    mgr.release(r2)
+    kv.commit(r1, 16)
+    assert mgr.stats().raw_free_blocks == 1
+    assert not kv.allocate(r1, 32)
+    assert mgr.stats().raw_free_blocks == 1
+    assert len(mgr._requests[r1].signed_blocks) == 3
+
+    # If logical allocation fails after reserve_raw(), raw blocks must roll back cleanly.
+    def _boom() -> int:
+        raise RuntimeError("injected logical pool failure")
+
+    monkeypatch.setattr(kv._pools[0], "allocate", _boom)
+    with pytest.raises(RuntimeError, match="injected logical pool failure"):
+        kv.allocate(r1, 16)
+    assert mgr.stats().raw_free_blocks == 1
+    assert len(mgr._requests[r1].signed_blocks) == 3
+    kv.free(r1)
+    mgr.release(r1)
+    assert mgr.stats().raw_used_blocks == 0
+    kv.check_integrity()
+
+
+@pytest.mark.unit
+def test_sealkv_promote_sink_touches_resident_blocks_before_allocating() -> None:
+    kv, mgr = _small_sealkv_cache(chunk_tokens=64)
+    group = kv.groups[0]
+    assert isinstance(group, KVGroup)
+    raw = mgr.pool.raw_pool_view(group)
+    host = HostKVStore([raw.group], capacity_blocks=8, pinned=False, allow_pageable=True)
+    kv.attach_storage([raw], host)
+    try:
+        tokens = list(range(33))
+        rid = RequestId("seed")
+        mgr.register_pending(rid, tokens)
+        assert kv.allocate(rid, len(tokens), kv.match_prefix(tokens, None))
+        kv.commit(rid, len(tokens))
+        for i, bid in enumerate(mgr._requests[rid].signed_blocks[:2]):
+            key, value = mgr.pool.raw_block_tensors(bid)
+            key.fill_(i + 10)
+            value.fill_(i + 20)
+        mgr.seal_eligible(rid, computed_tokens=len(tokens))
+        assert kv.cache_blocks(rid, tokens[:32]) == 2
+        kv.free(rid)
+        mgr.release(rid)
+
+        assert mgr.prefix_cache is not None
+        digests = mgr.prefix_cache.digests(mgr.prefix_cache.root(None), tokens)
+        d0, d1 = digests[0], digests[1]
+        b1 = mgr._raw_blocks.lookup(d1)
+        assert b1 is not None
+
+        # Pin/touch d1 in _raw_blocks while evicting d0 to Host RAM.
+        mgr._raw_blocks.touch(b1)
+        other = RequestId("evict-d0")
+        p_evict = list(range(100, 148))
+        mgr.register_pending(other, p_evict)
+        assert kv.allocate(other, 48, kv.match_prefix(p_evict, None))
+        host.flush()
+        kv.free(other)
+        mgr.release(other)
+        mgr._raw_blocks.free(b1)
+        assert mgr._raw_blocks.lookup(d0) is None
+        assert mgr._raw_blocks.lookup(d1) == b1
+
+        # Put another cached block behind b1 in the free queue, then consume the leading
+        # uncached blocks so b1 sits at the exact head of _raw_blocks.free_queue().
+        tail_req = RequestId("tail")
+        p_tail = list(range(500, 517))
+        mgr.register_pending(tail_req, p_tail)
+        assert kv.allocate(tail_req, len(p_tail), kv.match_prefix(p_tail, None))
+        kv.commit(tail_req, len(p_tail))
+        mgr.seal_eligible(tail_req, computed_tokens=len(p_tail))
+        kv.free(tail_req)
+        mgr.release(tail_req)
+
+        holder = RequestId("holder")
+        p_hold = list(range(600, 632))
+        mgr.register_pending(holder, p_hold)
+        assert kv.allocate(holder, 32, kv.match_prefix(p_hold, None))
+        assert mgr._raw_blocks.free_queue()[0] == b1
+
+        # Zero b1's non-resident sibling to be certain d0 comes from Host RAM and b1 stays.
+        assert mgr.promote_sink(digests) == 2
+        restored_b0 = mgr._raw_blocks.lookup(d0)
+        assert restored_b0 is not None
+        assert mgr._raw_blocks.lookup(d1) == b1
+        k0, v0 = mgr.pool.raw_block_tensors(restored_b0)
+        k1, v1 = mgr.pool.raw_block_tensors(b1)
+        assert torch.all(k0 == 10)
+        assert torch.all(v0 == 20)
+        assert torch.all(k1 == 11)
+        assert torch.all(v1 == 21)
+
+        kv.free(holder)
+        mgr.release(holder)
+
+        # Also verify when b1 is the ONLY free block: promote_sink must NOT evict b1.
+        mgr._raw_blocks.touch(b1)
+        evict_again = RequestId("evict-again")
+        mgr.register_pending(evict_again, p_evict)
+        assert kv.allocate(evict_again, 48, kv.match_prefix(p_evict, None))
+        mgr._raw_blocks.free(b1)
+        assert mgr._raw_blocks.free_queue() == [b1]
+        assert mgr.promote_sink(digests) == 0
+        assert mgr._raw_blocks.lookup(d1) == b1
+        kv.free(evict_again)
+        mgr.release(evict_again)
+        kv.check_integrity()
+    finally:
+        host.close()
+
+
+@pytest.mark.unit
+def test_moe_grant_chunk_shrink_aligns_chunk_keys() -> None:
+    kv, mgr = _small_sealkv_cache(chunk_tokens=32, whole_chunks=True)
+    assert mgr.prefix_cache is not None
+
+    # Occupy 3 of 4 raw blocks so a 32-token MoE chunk must shrink to 16 tokens.
+    filler_tokens = list(range(500, 548))
+    filler = RequestId("filler")
+    mgr.register_pending(filler, filler_tokens)
+    assert kv.allocate(filler, 48, kv.match_prefix(filler_tokens, None))
+
+    prompt = list(range(64))
+    req1 = Request(
+        request_id=RequestId("r1"), prompt=tuple(prompt), params=SamplingParams(), arrival=0.0
+    )
+    mgr.register_pending(req1.request_id, prompt)
+    match1 = kv.match_and_promote_prefix(prompt, None)
+    assert match1 is not None
+    assert match1.num_blocks == 0
+
+    granted1 = grant_chunk(kv, req1, 32, match1)
+    assert granted1 == 16
+    kv.commit(req1.request_id, 16)
+    req1.computed = 16
+    mgr.seal_eligible(req1.request_id, computed_tokens=16)
+    assert kv.cache_blocks(req1.request_id, prompt[:16]) == 1
+
+    # Free filler so r1 can finish its second chunk [16:48].
+    kv.free(filler)
+    mgr.release(filler)
+    granted2 = grant_chunk(kv, req1, 32)
+    assert granted2 == 32
+    kv.commit(req1.request_id, 32)
+    req1.computed = 48
+    mgr.seal_eligible(req1.request_id, computed_tokens=48)
+    assert kv.cache_blocks(req1.request_id, prompt[16:48]) == 1
+
+    # Both logical pool and SealKV raw pool must agree on the shrunk-chunk digests,
+    # and they must NOT match the unshrunk 32-token MoE chunk digests.
+    unshrunk_digests = mgr.prefix_cache.digests(mgr.prefix_cache.root(None), prompt)
+    r1_chain = kv.chain_digests(req1.request_id)
+    assert len(r1_chain) >= 2
+    assert r1_chain[0] != unshrunk_digests[0]
+    assert r1_chain[1] != unshrunk_digests[1]
+    assert kv._pools[0].lookup(r1_chain[0]) is not None
+    assert mgr._raw_blocks.lookup(r1_chain[0]) is not None
+    assert kv._pools[0].lookup(r1_chain[1]) is not None
+    assert mgr._raw_blocks.lookup(r1_chain[1]) is not None
+
+    kv.free(req1.request_id)
+    mgr.release(req1.request_id)
+
+    # A fresh request executing unshrunk 32-token chunks must NOT falsely hit r1's
+    # shrunk-chunk KV, and once it executes [0:32] cleanly, a third request DOES hit.
+    req2 = Request(
+        request_id=RequestId("r2"), prompt=tuple(prompt), params=SamplingParams(), arrival=0.0
+    )
+    mgr.register_pending(req2.request_id, prompt)
+    match2 = kv.match_and_promote_prefix(prompt, None)
+    assert match2 is not None
+    assert match2.num_blocks == 0
+    assert grant_chunk(kv, req2, 32, match2) == 32
+    kv.commit(req2.request_id, 32)
+    mgr.seal_eligible(req2.request_id, computed_tokens=32)
+    assert kv.cache_blocks(req2.request_id, prompt[:32]) == 2
+    kv.free(req2.request_id)
+    mgr.release(req2.request_id)
+
+    match3 = kv.match_and_promote_prefix(prompt, None)
+    assert match3 is not None
+    assert match3.num_blocks == 2
+    assert match3.num_tokens == 32
+    kv.check_integrity()
