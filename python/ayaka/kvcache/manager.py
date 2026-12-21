@@ -595,7 +595,6 @@ class KVCacheManager:
 
         if self._sealkv is not None:
             limit = self._reusable_seal_blocks(self._sealkv.promote_sink(digests[:limit]))
-            self._ram_promoted_blocks += max(0, limit - match.num_blocks)
         matched = [list(ids) for ids in match.blocks]
         # Pin the whole chain, including newly promoted blocks, until the lookup completes.
         held = [(p, b) for p, ids in zip(self._pools, matched, strict=True) for b in ids]
@@ -603,12 +602,18 @@ class KVCacheManager:
             pool.touch(block_id)
         try:
             if self._sealkv is not None:
-                for digest in digests[match.num_blocks : limit]:
-                    # The physical ring and logical ledger have independent eviction orders.
+                # Touch already-resident logical blocks first so allocating missing ones
+                # cannot evict them from the free queue.
+                resident_logical: dict[int, int] = {}
+                for offset, digest in enumerate(digests[match.num_blocks : limit]):
                     existing = self._pools[0].lookup(digest)
                     if existing is not None:
                         self._pools[0].touch(existing)
                         held.append((self._pools[0], existing))
+                        resident_logical[offset] = existing
+                for offset, digest in enumerate(digests[match.num_blocks : limit]):
+                    existing = resident_logical.get(offset)
+                    if existing is not None:
                         matched[0].append(existing)
                         continue
                     if self._pools[0].free_count < 1:
@@ -624,6 +629,8 @@ class KVCacheManager:
                 pool.free(block_id)
             self._promote_ms_total += (time.perf_counter() - t_start) * 1000.0
         count = self._reusable_seal_blocks(len(matched[0])) if matched else 0
+        if self._sealkv is not None:
+            self._ram_promoted_blocks += max(0, count - match.num_blocks)
         if count <= match.num_blocks:
             return match
         promoted = PrefixMatch(
@@ -827,6 +834,35 @@ class KVCacheManager:
 
     # -- changing --------------------------------------------------------------------------
 
+    def available_chunk_tokens(
+        self,
+        request_id: RequestId,
+        computed: int,
+        prefix: PrefixMatch | None = None,
+    ) -> int:
+        """Maximum tokens a chunk starting at ``computed`` can allocate right now."""
+        if self.has(request_id):
+            held = self._table.num_blocks(request_id, 0) * self._block_size - computed
+            room = max(0, held + self.free_blocks * self._block_size)
+        elif prefix is not None and prefix.num_blocks > 0:
+            free_room = min(
+                pool.free_count
+                - sum(1 for bid in (ids[:c] if c is not None else ids) if pool.is_free(bid))
+                for pool, ids, c in zip(
+                    self._pools, prefix.blocks, self._group_block_caps, strict=True
+                )
+            )
+            room = max(0, free_room * self._block_size)
+        else:
+            room = max(0, self.free_blocks * self._block_size)
+        if self._sealkv is not None:
+            shared_digests = prefix.digests[: prefix.num_blocks] if prefix is not None else ()
+            raw_room = self._sealkv.available_raw_tokens(
+                request_id, computed, shared_digests=shared_digests
+            )
+            room = min(room, raw_room)
+        return room
+
     def allocate(
         self, request_id: RequestId, num_tokens: int, prefix: PrefixMatch | None = None
     ) -> bool:
@@ -852,50 +888,87 @@ class KVCacheManager:
         )
         if need is None:
             return False
-        if (
-            known
-            and self._sealkv is not None
-            and not self._sealkv.can_extend(request_id, base_tokens + num_tokens)
-        ):
-            return False
-        if (
-            not known
-            and self._sealkv is not None
-            and not self._sealkv.activate_scheduled(
+        reserved_sealkv: tuple[int, int] | None = None
+        activated_sealkv = False
+        if known and self._sealkv is not None:
+            reserved_sealkv = self._sealkv.reserve_raw(
+                request_id, base_tokens + num_tokens, chunk_start=base_tokens
+            )
+            if reserved_sealkv is None:
+                return False
+        if not known and self._sealkv is not None:
+            if not self._sealkv.activate_scheduled(
                 request_id,
                 shared,
                 cache=prefix is not None,
                 target_tokens=base_tokens + num_tokens,
                 chunk_tokens=self._seal_chunk,
-            )
-        ):
-            return False
-        if not known:
-            self._table.acquire(request_id)
-            if self._state_slots is not None and self._state_slots.allocate(request_id) is None:
-                self._table.release(request_id)
-                if self._sealkv is not None:
-                    self._sealkv.suspend(request_id)
+            ):
                 return False
+            activated_sealkv = True
+        new_rows: list[list[int]] = []
+        touched_prefix: list[tuple[BlockPool, int]] = []
+        acquired_table = False
+        allocated_slot = False
+        try:
+            if not known:
+                self._table.acquire(request_id)
+                acquired_table = True
+                if self._state_slots is not None:
+                    if self._state_slots.allocate(request_id) is None:
+                        self._table.release(request_id)
+                        if activated_sealkv and self._sealkv is not None:
+                            self._sealkv.suspend(request_id)
+                        return False
+                    allocated_slot = True
+            if prefix is not None and shared:
+                for pool, ids, c in zip(
+                    self._pools, prefix.blocks, self._group_block_caps, strict=True
+                ):
+                    attach = ids[:c] if c is not None else ids
+                    for bid in attach:
+                        pool.touch(bid)
+                        touched_prefix.append((pool, bid))
+            for pool, n in zip(self._pools, need, strict=True):
+                row: list[int] = []
+                new_rows.append(row)
+                for _ in range(n):
+                    row.append(pool.allocate())
+        except BaseException:
+            for pool, row in zip(self._pools, new_rows, strict=True):
+                pool.free_chain(row)
+            for pool, bid in reversed(touched_prefix):
+                pool.free(bid)
+            if allocated_slot and self._state_slots is not None:
+                self._state_slots.release(request_id)
+            if acquired_table:
+                self._table.release(request_id)
+            if reserved_sealkv is not None and self._sealkv is not None:
+                self._sealkv.rollback_raw(request_id, *reserved_sealkv)
+            if activated_sealkv and self._sealkv is not None:
+                self._sealkv.suspend(request_id)
+            raise
+        if not known:
             self._committed[request_id] = 0
             if prefix is not None and self._prefix is not None:
                 self._lookups += 1
                 self._hit_tokens += prefix.num_tokens
+                initial_digests = (
+                    list(prefix.digests[:shared])
+                    if self._sealkv is not None and self._seal_whole_chunks
+                    else list(prefix.digests)
+                )
                 self._chains[request_id] = _Chain(
-                    parent=prefix.root, digests=list(prefix.digests), registered=shared
+                    parent=prefix.root, digests=initial_digests, registered=shared
                 )
         if prefix is not None and shared:
-            for g, (pool, ids, c) in enumerate(
-                zip(self._pools, prefix.blocks, self._group_block_caps, strict=True)
-            ):
+            for g, (ids, c) in enumerate(zip(prefix.blocks, self._group_block_caps, strict=True)):
                 attach = ids[:c] if c is not None else ids
-                for bid in attach:
-                    pool.touch(bid)
                 self._table.append(request_id, g, attach)
             self._committed[request_id] = prefix.num_tokens
-        for g, (pool, n) in enumerate(zip(self._pools, need, strict=True)):
-            if n:
-                self._table.append(request_id, g, [pool.allocate() for _ in range(n)])
+        for g, row in enumerate(new_rows):
+            if row:
+                self._table.append(request_id, g, row)
         return True
 
     def commit(self, request_id: RequestId, num_tokens: int) -> None:
@@ -947,14 +1020,6 @@ class KVCacheManager:
         if count == 0:
             return 0
         known = len(chain.digests)
-        if known < start + count:
-            parent = chain.digests[known - 1] if known else chain.parent
-            offset = (known - start) * self._block_size
-            chain.digests.extend(
-                self._prefix.digests(
-                    parent, token_ids[offset : count * self._block_size + lookahead]
-                )
-            )
         rows = self.blocks(request_id)
         full_groups = [
             (pool, ids)
@@ -965,7 +1030,16 @@ class KVCacheManager:
         end = start + count
         if self._sealkv is not None:
             sink_stop = min(end, self._sealkv.spec.sink_blocks)
-            for index in range(start, sink_stop):
+            if known < sink_stop:
+                sealkv_digests = self._sealkv.block_digests(
+                    request_id,
+                    sink_stop,
+                    extra_tokens=token_ids,
+                    extra_start=start * self._block_size,
+                )
+                if len(sealkv_digests) > known:
+                    chain.digests.extend(sealkv_digests[known:])
+            for index in range(start, min(sink_stop, len(chain.digests))):
                 digest = chain.digests[index]
                 if any(pool.lookup(digest) is not None for pool, _ in full_groups):
                     continue
@@ -975,6 +1049,14 @@ class KVCacheManager:
             chain.registered = end
             return added
 
+        if known < start + count:
+            parent = chain.digests[known - 1] if known else chain.parent
+            offset = (known - start) * self._block_size
+            chain.digests.extend(
+                self._prefix.digests(
+                    parent, token_ids[offset : count * self._block_size + lookahead]
+                )
+            )
         for index in range(start, end):
             digest = chain.digests[index]
             if any(pool.lookup(digest) is not None for pool, _ in full_groups):

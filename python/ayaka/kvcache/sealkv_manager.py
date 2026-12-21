@@ -20,7 +20,7 @@ Importing this module does not import torch.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from ayaka.core.errors import CapacityError
@@ -89,6 +89,26 @@ class _RequestLedger:
     computed_tokens: int = 0
     cache_sink: bool = True
     scheduled: bool = False
+    chunk_spans: list[tuple[int, int]] = field(default_factory=list[tuple[int, int]])
+
+
+def _split_moe_chunk(start: int, end: int, chunk_size: int) -> list[tuple[int, int]]:
+    """Split ``[start, end)`` into ``chunk_size`` pieces only when exceeding ``chunk_size``."""
+    if end <= start:
+        return []
+    if chunk_size <= 0 or (end - start) <= chunk_size:
+        return [(start, end)]
+    spans: list[tuple[int, int]] = []
+    cur = start
+    if cur % chunk_size != 0:
+        first_end = min(end, ((cur // chunk_size) + 1) * chunk_size)
+        spans.append((cur, first_end))
+        cur = first_end
+    while cur < end:
+        nxt = min(end, cur + chunk_size)
+        spans.append((cur, nxt))
+        cur = nxt
+    return spans
 
 
 @dataclass(slots=True)
@@ -341,29 +361,49 @@ class SealKVSessionManager:
 
     def promote_sink(self, digests: Sequence[bytes]) -> int:
         """Restore a contiguous raw prefix. Never alias the scheduler's logical block IDs."""
+        host = self._host
+        candidate: list[bytes] = []
+        resident: dict[int, int] = {}
+        missing: list[bytes] = []
+        for idx, digest in enumerate(digests[: self._spec.sink_blocks]):
+            block = self._raw_blocks.lookup(digest)
+            if block is not None:
+                resident[idx] = block
+                candidate.append(digest)
+            elif host is not None and host[0].has(digest):
+                missing.append(digest)
+                candidate.append(digest)
+            else:
+                break
+        if not candidate:
+            return 0
         held: list[int] = []
         try:
-            for digest in digests[: self._spec.sink_blocks]:
-                block = self._raw_blocks.lookup(digest)
-                if block is not None:
-                    self._raw_blocks.touch(block)
-                else:
+            # Touch already-resident sink blocks first so allocating missing ones cannot evict them.
+            for block in resident.values():
+                self._raw_blocks.touch(block)
+                held.append(block)
+            if not missing or host is None:
+                return len(candidate)
+            contiguous = 0
+            with host[0].protect(missing):
+                for idx, digest in enumerate(candidate):
+                    if idx in resident:
+                        contiguous += 1
+                        continue
                     if self._raw_blocks.free_count == 0:
-                        break
-                    host = self._host
-                    if host is None or not host[0].has(digest):
                         break
                     block = self._raw_blocks.allocate()
                     try:
                         restored = host[0].promote(digest, [block], [host[1]])
-                        if not restored:
+                        if not restored or not self._raw_blocks.register(block, digest):
                             break
-                        self._raw_blocks.register(block, digest)
                     finally:
                         if self._raw_blocks.lookup(digest) != block:
                             self._raw_blocks.free(block)
-                held.append(block)
-            return len(held)
+                    held.append(block)
+                    contiguous += 1
+            return contiguous
         finally:
             self._raw_blocks.free_chain(held)
 
@@ -398,6 +438,71 @@ class SealKVSessionManager:
         need = div_ceil(max(1, total_tokens), SEALKV_BLOCK_SIZE)
         extra = max(0, need - len(req.signed_blocks))
         return extra <= self._raw_blocks.free_count
+
+    def available_raw_tokens(
+        self,
+        request_id: str,
+        computed: int,
+        *,
+        shared_digests: Sequence[bytes] = (),
+    ) -> int:
+        """Return maximum tokens ``request_id`` can hold in ``_raw_blocks`` right now."""
+        req = self._requests.get(request_id)
+        if req is not None:
+            held = max(0, len(req.signed_blocks) * SEALKV_BLOCK_SIZE - computed)
+            return held + self._raw_blocks.free_count * SEALKV_BLOCK_SIZE
+        free_shared = 0
+        for digest in shared_digests[: self._spec.sink_blocks]:
+            block = self._raw_blocks.lookup(digest)
+            if block is not None and self._raw_blocks.is_free(block):
+                free_shared += 1
+        usable = max(0, self._raw_blocks.free_count - free_shared)
+        return usable * SEALKV_BLOCK_SIZE
+
+    def reserve_raw(
+        self,
+        request_id: str,
+        total_tokens: int,
+        *,
+        chunk_start: int | None = None,
+    ) -> tuple[int, int] | None:
+        """Allocate raw blocks so ``request_id`` holds room for ``total_tokens``."""
+        req = self._requests.get(request_id)
+        if req is None:
+            return None
+        need = div_ceil(max(1, total_tokens), SEALKV_BLOCK_SIZE)
+        extra = max(0, need - len(req.signed_blocks))
+        if extra > 0:
+            try:
+                new_blocks = _allocate_blocks(self._raw_blocks, extra, "raw")
+            except CapacityError:
+                return None
+            req.signed_blocks.extend(new_blocks)
+        added_spans = 0
+        if (
+            chunk_start is not None
+            and total_tokens > chunk_start
+            and self._prefix is not None
+            and self._prefix.moe_chunk_tokens > 0
+        ):
+            spans = _split_moe_chunk(chunk_start, total_tokens, self._prefix.moe_chunk_tokens)
+            req.chunk_spans.extend(spans)
+            added_spans = len(spans)
+        return extra, added_spans
+
+    def rollback_raw(self, request_id: str, block_count: int, span_count: int = 0) -> None:
+        """Free ``block_count`` tail blocks and drop ``span_count`` chunk spans on rollback."""
+        req = self._requests.get(request_id)
+        if req is None:
+            return
+        for _ in range(min(block_count, len(req.signed_blocks))):
+            entry = req.signed_blocks.pop()
+            if entry > 0:
+                self._raw_blocks.free(entry)
+            elif entry < 0:
+                self._sealed_blocks.free(-entry)
+        for _ in range(min(span_count, len(req.chunk_spans))):
+            req.chunk_spans.pop()
 
     def activate_scheduled(
         self,
@@ -536,6 +641,18 @@ class SealKVSessionManager:
         computed_init = (
             len(tokens) if allocate_tokens is None else matched_blocks * SEALKV_BLOCK_SIZE
         )
+        chunk_spans: list[tuple[int, int]] = []
+        if (
+            reuse_blocks is not None
+            and self._prefix is not None
+            and self._prefix.moe_chunk_tokens > 0
+        ):
+            moe_chunk = self._prefix.moe_chunk_tokens
+            matched_end = matched_blocks * SEALKV_BLOCK_SIZE
+            for pos in range(0, matched_end, moe_chunk):
+                chunk_spans.append((pos, min(matched_end, pos + moe_chunk)))
+            target_end = min(len(tokens), max(matched_end, allocate_tokens or len(tokens)))
+            chunk_spans.extend(_split_moe_chunk(matched_end, target_end, moe_chunk))
         self._requests[request_id] = _RequestLedger(
             token_ids=tokens,
             salt=salt,
@@ -543,6 +660,7 @@ class SealKVSessionManager:
             registered_blocks=registered,
             computed_tokens=computed_init,
             scheduled=reuse_blocks is not None,
+            chunk_spans=chunk_spans,
         )
         return SealKVAdmitResult(
             request_id=request_id,
@@ -568,6 +686,54 @@ class SealKVSessionManager:
         req.computed_tokens = max(req.computed_tokens, computed)
         req.signed_blocks.extend(new_blocks)
         return tuple(req.signed_blocks)
+
+    def _digests_for_request(
+        self, req: _RequestLedger, tokens: Sequence[int], num_blocks: int
+    ) -> list[bytes]:
+        if self._prefix is None or num_blocks <= 0:
+            return []
+        root = self._prefix.root(req.salt)
+        if self._prefix.moe_chunk_tokens and req.chunk_spans:
+            limit_tokens = min(len(tokens), num_blocks * SEALKV_BLOCK_SIZE)
+            active_spans = [
+                (s, e) for s, e in req.chunk_spans if s < limit_tokens and e <= len(tokens)
+            ]
+            span_end = max((e for _, e in active_spans), default=limit_tokens)
+            return self._prefix.digests(
+                root,
+                tokens[: max(limit_tokens, span_end)],
+                chunk_spans=active_spans,
+            )[:num_blocks]
+        key_tokens = min(len(tokens), num_blocks * SEALKV_BLOCK_SIZE)
+        chunk = self._prefix.moe_chunk_tokens
+        if chunk:
+            key_tokens = min(len(tokens), div_ceil(key_tokens, chunk) * chunk)
+        return self._prefix.digests(root, tokens[:key_tokens])[:num_blocks]
+
+    def block_digests(
+        self,
+        request_id: str,
+        num_blocks: int,
+        *,
+        extra_tokens: Sequence[int] = (),
+        extra_start: int = 0,
+    ) -> list[bytes]:
+        """Compute prefix digests for ``request_id`` matching its executed chunks."""
+        if self._prefix is None or num_blocks <= 0:
+            return []
+        req = self._requests.get(request_id)
+        if req is None:
+            return []
+        tokens = req.token_ids
+        need_tokens = num_blocks * SEALKV_BLOCK_SIZE
+        if len(tokens) < need_tokens and extra_tokens:
+            merged = list(tokens)
+            if extra_start <= len(merged):
+                end_pos = extra_start + len(extra_tokens)
+                if end_pos > len(merged):
+                    merged.extend(int(t) for t in extra_tokens[len(merged) - extra_start :])
+            tokens = merged
+        return self._digests_for_request(req, tokens, num_blocks)
 
     def seal_eligible(
         self,
@@ -597,13 +763,8 @@ class SealKVSessionManager:
         full_blocks = min(effective_tokens // SEALKV_BLOCK_SIZE, len(req.signed_blocks))
         digests: list[bytes] = []
         if self._prefix is not None and req.cache_sink and full_blocks > 0:
-            root = self._prefix.root(req.salt)
             reusable = min(full_blocks, self._spec.sink_blocks) if req.scheduled else full_blocks
-            key_tokens = reusable * SEALKV_BLOCK_SIZE
-            chunk = self._prefix.moe_chunk_tokens
-            if chunk:
-                key_tokens = div_ceil(key_tokens, chunk) * chunk
-            digests = self._prefix.digests(root, req.token_ids[:key_tokens])[:reusable]
+            digests = self._digests_for_request(req, req.token_ids[:effective_tokens], reusable)
 
         # 1. Register completed Sink blocks in raw_pool (tier:sink:raw)
         sink_limit = min(full_blocks, self._spec.sink_blocks)
