@@ -169,8 +169,11 @@ def error_from_rpc(exc: Any) -> AyakaError:
     if trailing:
         for key, value in trailing:
             if key == METADATA_ERROR_KEY:
-                raw_text = value.decode("utf-8") if isinstance(value, bytes) else str(value)
-                parsed = json.loads(raw_text)
+                try:
+                    raw_text = value.decode("utf-8") if isinstance(value, bytes) else str(value)
+                    parsed = json.loads(raw_text)
+                except ValueError:
+                    continue
                 if isinstance(parsed, dict):
                     return error_from_wire(cast("dict[str, object]", parsed))
     code = exc.code()

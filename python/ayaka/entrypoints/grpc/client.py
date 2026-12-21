@@ -179,11 +179,19 @@ class GrpcEngineClient:
         call = self._generate_rpc(encode_generate_request(request))
         try:
             md = dict(await call.initial_metadata())
+            if self._closed:
+                call.cancel()
+                raise EngineError("remote engine client is shut down")
             if md.get("x-ayaka-admitted") != "1":
                 await call.read()
+                call.cancel()
+                if self._closed:
+                    raise EngineError("remote engine client is shut down")
                 raise EngineError("remote engine ended Generate call before admission")
         except grpc.aio.AioRpcError as exc:
             call.cancel()
+            if self._closed:
+                raise EngineError("remote engine client is shut down") from None
             raise error_from_rpc(exc) from None
 
         stream = RequestStream(request.request_id, max_pending=self._max_pending)
@@ -306,7 +314,9 @@ class GrpcEngineClient:
                     )
                 )
         finally:
-            self._streams.pop(request_id, None)
+            current = self._streams.get(request_id)
+            if current is not None and current[0] is stream:
+                self._streams.pop(request_id, None)
 
     async def _send_abort(self, request_id: RequestId) -> None:
         with contextlib.suppress(Exception):

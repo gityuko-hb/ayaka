@@ -150,10 +150,11 @@ class InferenceGrpcServer:
             return
 
         aborted_by_disconnect = False
+        delivered_final = False
 
         def _on_done(ctx: Any) -> None:
             nonlocal aborted_by_disconnect
-            if not stream.finished and ctx.cancelled():
+            if not delivered_final and ctx.cancelled():
                 aborted_by_disconnect = True
                 self._engine.abort(request.request_id)
 
@@ -185,25 +186,27 @@ class InferenceGrpcServer:
                     known_prompt = prompt_ids
                     include_prompt = True
                 yield encode_request_output(output, include_prompt_token_ids=include_prompt)
+                if output.finished:
+                    delivered_final = True
         except asyncio.CancelledError:
-            if not stream.finished and not aborted_by_disconnect:
+            if not delivered_final and not aborted_by_disconnect:
                 aborted_by_disconnect = True
                 self._engine.abort(request.request_id)
             raise
         except Exception as exc:
-            if not stream.finished and not aborted_by_disconnect:
+            if not delivered_final and not aborted_by_disconnect:
                 aborted_by_disconnect = True
                 self._engine.abort(request.request_id)
             if not context.cancelled():
                 _LOG.exception("error streaming gRPC response for %s", request.request_id)
                 await abort_with_error(context, exc)
         else:
-            if not stream.finished and not context.cancelled():
+            if not delivered_final and not context.cancelled():
                 await abort_with_error(
                     context, EngineError("engine stream closed before final output")
                 )
         finally:
-            if not stream.finished and context.cancelled() and not aborted_by_disconnect:
+            if not delivered_final and context.cancelled() and not aborted_by_disconnect:
                 self._engine.abort(request.request_id)
 
     async def _abort(self, payload: dict[str, object], context: Any) -> dict[str, object]:

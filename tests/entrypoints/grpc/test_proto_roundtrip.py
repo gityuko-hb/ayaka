@@ -39,7 +39,12 @@ from ayaka.entrypoints.conversation import (
     ToolCallStart,
     UsageEvent,
 )
-from ayaka.entrypoints.grpc.errors import error_from_wire, error_to_wire
+from ayaka.entrypoints.grpc.errors import (
+    METADATA_ERROR_KEY,
+    error_from_rpc,
+    error_from_wire,
+    error_to_wire,
+)
 from ayaka.entrypoints.grpc.messages import (
     MAX_GRPC_MESSAGE_BYTES,
     decode_chat_event,
@@ -258,6 +263,31 @@ def test_error_wire_mapping_and_chat_events_roundtrip() -> None:
     ]
     for ev in events:
         assert decode_chat_event(encode_chat_event(ev)) == ev
+
+
+def test_error_from_rpc_ignores_malformed_metadata_json() -> None:
+    grpc = pytest.importorskip("grpc")
+
+    class FakeRpcError:
+        def __init__(self, metadata: tuple[tuple[str, str | bytes], ...]) -> None:
+            self._metadata = metadata
+
+        def trailing_metadata(self) -> tuple[tuple[str, str | bytes], ...]:
+            return self._metadata
+
+        def code(self) -> object:
+            return grpc.StatusCode.INVALID_ARGUMENT
+
+        def details(self) -> str:
+            return "bad field"
+
+    err_bad_json = error_from_rpc(FakeRpcError(((METADATA_ERROR_KEY, "{not-valid-json"),)))
+    assert isinstance(err_bad_json, InvalidRequestError)
+    assert err_bad_json.message == "bad field"
+
+    err_bad_utf8 = error_from_rpc(FakeRpcError(((METADATA_ERROR_KEY, b"\xff\xfe"),)))
+    assert isinstance(err_bad_utf8, InvalidRequestError)
+    assert err_bad_utf8.message == "bad field"
 
 
 def test_import_ayaka_loads_no_heavy_or_grpc_modules() -> None:

@@ -14,17 +14,27 @@ from ayaka.configs.device import DeviceConfig
 from ayaka.configs.engine import EngineConfig
 from ayaka.configs.model_source import ModelSourceConfig
 from ayaka.configs.server import ServerConfig
-from ayaka.core.errors import InvalidRequestError, OverloadedError, UnsupportedFeatureError
+from ayaka.core.errors import (
+    EngineError,
+    InvalidRequestError,
+    OverloadedError,
+    UnsupportedFeatureError,
+)
 from ayaka.core.outputs import CompletionOutput, RequestOutput, TokenLogprob, Usage
 from ayaka.core.params import SamplingParams
 from ayaka.core.request import GenerateRequest
 from ayaka.core.types import FinishReason, RequestId
 from ayaka.engine.async_llm import RequestStream
-from ayaka.engine.seam import EngineClient, EngineInfo
+from ayaka.engine.seam import EngineClient, EngineHealth, EngineInfo, EngineState
 from ayaka.entrypoints.cli._flags import build_parser
 from ayaka.entrypoints.cli._settings import describe_remote_engine, describe_server
 from ayaka.entrypoints.grpc.client import GrpcEngineClient
-from ayaka.entrypoints.grpc.inference import InferenceGrpcServer
+from ayaka.entrypoints.grpc.inference import INFERENCE_SERVICE_NAME, InferenceGrpcServer
+from ayaka.entrypoints.grpc.messages import (
+    deserialize_proto,
+    encode_generate_request,
+    serialize_proto,
+)
 from ayaka.entrypoints.parsers.output import OutputFormat
 from ayaka.tokenizers.factory import DefaultTokenizerFactory
 from ayaka.utils.dtypes import DType
@@ -783,5 +793,163 @@ def test_grpc_slow_reader_merges_chunks_and_preserves_metadata_and_abort(
         finally:
             await remote.shutdown()
             await server.shutdown()
+
+    grpc_run(main())
+
+
+def test_grpc_server_aborts_if_stream_closes_before_final_output_is_delivered(
+    grpc_run: GrpcRun,
+) -> None:
+    grpc = pytest.importorskip("grpc")
+    pytest.importorskip("google.protobuf")
+
+    class PrematureCloseAfterFinishedEngine(FakeEngine):
+        async def add(self, request: GenerateRequest) -> RequestStream:
+            self.requests.append(request)
+            stream = RequestStream(request.request_id)
+            stream.put(
+                RequestOutput(
+                    request_id=request.request_id,
+                    outputs=(CompletionOutput(index=0, text="part", token_ids=(1,)),),
+                    finished=False,
+                )
+            )
+            stream.put(
+                RequestOutput(
+                    request_id=request.request_id,
+                    outputs=(
+                        CompletionOutput(
+                            index=0,
+                            text="done",
+                            token_ids=(2,),
+                            finish_reason=FinishReason.STOP,
+                        ),
+                    ),
+                    finished=True,
+                )
+            )
+            # stream.finished is True, but close() drops buffered outputs before _generate yields.
+            stream.close()
+            return stream
+
+    async def main() -> None:
+        info = EngineInfo(max_model_len=1024, max_context_tokens=1024, prefix_caching=True)
+        server = InferenceGrpcServer(PrematureCloseAfterFinishedEngine(info), target="127.0.0.1:0")
+        bound = await server.start()
+        channel = grpc.aio.insecure_channel(bound)
+        try:
+            rpc = channel.unary_stream(
+                f"/{INFERENCE_SERVICE_NAME}/Generate",
+                request_serializer=serialize_proto,
+                response_deserializer=deserialize_proto,
+            )
+            req = GenerateRequest(
+                request_id=RequestId("r-closed-after-finished"),
+                prompt=(1, 2),
+                sampling=SamplingParams(max_tokens=8),
+            )
+            call = rpc(encode_generate_request(req))
+            with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+                _ = [item async for item in call]
+            assert exc_info.value.code() == grpc.StatusCode.INTERNAL
+            assert "closed before final output" in (exc_info.value.details() or "")
+        finally:
+            await channel.close()
+            await server.shutdown()
+
+    grpc_run(main())
+
+
+def test_grpc_client_add_rejects_after_shutdown_during_initial_metadata(
+    grpc_run: GrpcRun,
+) -> None:
+    pytest.importorskip("grpc")
+    pytest.importorskip("google.protobuf")
+
+    async def main() -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        class DelayedMetadataCall:
+            def __init__(self) -> None:
+                self.cancelled = False
+
+            async def initial_metadata(self) -> tuple[tuple[str, str], ...]:
+                started.set()
+                await release.wait()
+                return (("x-ayaka-admitted", "1"),)
+
+            async def read(self) -> None:
+                return None
+
+            def cancel(self) -> None:
+                self.cancelled = True
+
+        fake_call = DelayedMetadataCall()
+        client = GrpcEngineClient("127.0.0.1:1")
+        client._health = EngineHealth(state=EngineState.RUNNING, progress_at=0.0, busy=False)  # pyright: ignore[reportPrivateUsage]
+        client._generate_rpc = lambda _payload: fake_call  # pyright: ignore[reportPrivateUsage]
+
+        req = GenerateRequest(
+            request_id=RequestId("r-add-race"),
+            prompt=(1, 2),
+            sampling=SamplingParams(max_tokens=4),
+        )
+        add_task = asyncio.create_task(client.add(req))
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        await client.shutdown()
+        release.set()
+
+        with pytest.raises(EngineError, match="shut down"):
+            await asyncio.wait_for(add_task, timeout=2.0)
+        assert fake_call.cancelled is True
+        assert client._streams == {}  # pyright: ignore[reportPrivateUsage]
+
+    grpc_run(main())
+
+
+def test_grpc_client_pump_finally_checks_stream_identity_before_popping(
+    grpc_run: GrpcRun,
+) -> None:
+    pytest.importorskip("grpc")
+    pytest.importorskip("google.protobuf")
+
+    async def main() -> None:
+        started = asyncio.Event()
+
+        class BlockingCall:
+            def cancel(self) -> None:
+                return None
+
+            def __aiter__(self) -> BlockingCall:
+                return self
+
+            async def __anext__(self) -> dict[str, object]:
+                started.set()
+                await asyncio.Event().wait()
+                raise StopAsyncIteration
+
+        client = GrpcEngineClient("127.0.0.1:1")
+        req_id = RequestId("r-reused")
+        old_stream = RequestStream(req_id)
+        old_call = BlockingCall()
+        old_task = asyncio.create_task(client._pump(req_id, old_stream, old_call))  # pyright: ignore[reportPrivateUsage]
+        client._streams[req_id] = (old_stream, old_task, old_call)  # pyright: ignore[reportPrivateUsage]
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+
+        # Simulate abort(req_id) followed by reusing req_id before old_task's finally runs.
+        old_task.cancel()
+        new_stream = RequestStream(req_id)
+        new_task = asyncio.create_task(asyncio.sleep(0))
+        new_call = BlockingCall()
+        client._streams[req_id] = (new_stream, new_task, new_call)  # pyright: ignore[reportPrivateUsage]
+
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait_for(old_task, timeout=2.0)
+        await new_task
+
+        entry = client._streams.get(req_id)  # pyright: ignore[reportPrivateUsage]
+        assert entry is not None
+        assert entry[0] is new_stream
 
     grpc_run(main())

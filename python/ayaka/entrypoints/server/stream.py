@@ -355,7 +355,7 @@ async def pump(
         while True:
             await stream.wait()
             watch.raise_if_slow()
-            if coalesce > 0 and not stream.finished:
+            if coalesce > 0 and not stream.finished and not stream.closed:
                 await asyncio.sleep(coalesce)
             output = stream.drain_nowait()
             if output is None:
