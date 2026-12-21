@@ -329,8 +329,7 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         "--disk-kv-dir",
         default=None,
         metavar="DIR",
-        help="directory for the disk KV store (off by default); the KV cache does not use the "
-        "store while serving yet",
+        help="trusted local directory for persistent non-SealKV text KV prefixes (off by default)",
     )
     where.add_argument(
         "--disk-kv-max-mb",
@@ -338,6 +337,23 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         default=8192,
         metavar="MB",
         help="maximum L3 disk KV store size in MiB when --disk-kv-dir is set (8192)",
+    )
+    where.add_argument(
+        "--disk-kv-tenant-max-mb",
+        type=int,
+        metavar="MB",
+        help="optional SSD limit per model and cache salt in MiB, within the global budget",
+    )
+    where.add_argument(
+        "--disk-kv-ttl-seconds",
+        type=float,
+        metavar="SECONDS",
+        help="expire cached records this many seconds after writing them",
+    )
+    where.add_argument(
+        "--disk-kv-fsync",
+        action="store_true",
+        help="flush each SSD record to storage before atomic replacement",
     )
     where.add_argument(
         "--paged-expert-slots",

@@ -663,7 +663,36 @@ def _kv_storage(config: EngineConfig, plan: EnginePlan, *, mtp_active: bool) -> 
             "host KV tiering is not supported for MLA latent KV caches yet",
             context={"features": ("host_kv",)},
         )
-    configure_disk_kv(config)
+    if config.host_memory.disk_kv_dir is not None and not is_sealkv:
+        from ayaka.kvcache.disk_prefix import DiskPrefix
+
+        if (
+            len(groups) != 1
+            or not isinstance(group, KVGroup)
+            or state_group is not None
+            or plan.model_config.has_vision
+            or config.speculative.enabled
+            or kv.group_block_cap(0) is not None
+            or not config.cache.prefix_cache
+        ):
+            raise UnsupportedFeatureError(
+                "disk KV requires prefix caching and a single full-attention text KV group "
+                "without recurrent state or speculation",
+                context={"features": ("disk_kv",)},
+            )
+        disk = configure_disk_kv(config)
+        if disk is not None:
+            identity = repr(
+                (
+                    plan.model_config.fingerprint,
+                    group,
+                    device.dtype.label,
+                    plan.quantization,
+                    plan.chunk_tokens,
+                    config.cache.kv_dtype,
+                )
+            )
+            kv.attach_disk(DiskPrefix(disk, plan.directory, identity))
     return _KVStorage(kv, pools, state_pool, state_checkpoints)
 
 
@@ -780,6 +809,7 @@ def build_engine(
         and state_group is None
         and not sealkv_active
         and kv.host_store is None
+        and kv.disk_prefix is None
         and config.scheduler.max_in_flight == 1
         and not any(
             kv.loop_share_source(i) is not None or kv.coupled_group(i) is not None

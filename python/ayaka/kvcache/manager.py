@@ -9,6 +9,7 @@ linear-attention models. It is pure bookkeeping: it never touches a tensor.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
@@ -31,11 +32,27 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from ayaka.core.types import RequestId, TokenId
+    from ayaka.kvcache.disk_prefix import DiskPrefix
     from ayaka.kvcache.host_store import HostKVStore
     from ayaka.kvcache.prefix.base import PrefixCache
     from ayaka.kvcache.storage.pool import KVPool
 
-__all__ = ["KVCacheManager", "KVCacheStats"]
+__all__ = ["KVCacheManager", "KVCacheStats", "PrefixTierStats"]
+
+
+@dataclass(frozen=True, slots=True)
+class PrefixTierStats:
+    """Per-tier prefix restoration telemetry across VRAM, Host RAM, and local SSD."""
+
+    vram_hit_blocks: int
+    ram_promoted_blocks: int
+    disk_promoted_blocks: int
+    ram_promoted_bytes: int
+    disk_promoted_bytes: int
+    ram_batch_promotes: int
+    cost_gate_skips: int
+    promote_calls: int
+    promote_ms_total: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +153,7 @@ class KVCacheManager:
         self._pools = tuple(BlockPool(count) for count in num_blocks)
         self._storage_pools: tuple[KVPool, ...] | None = tuple(pools) if pools is not None else None
         self._host_store: HostKVStore | None = host_store
+        self._disk: DiskPrefix | None = None
         self._external: _ExternalLedger | None = None
         self._table = BlockTable(len(self._groups), max_requests, max_blocks_per_request)
         self._committed: dict[RequestId, int] = {}
@@ -145,6 +163,15 @@ class KVCacheManager:
         self._chains: dict[RequestId, _Chain] = {}
         self._lookups = 0
         self._hit_tokens = 0
+        self._vram_hit_blocks = 0
+        self._ram_promoted_blocks = 0
+        self._disk_promoted_blocks = 0
+        self._ram_promoted_bytes = 0
+        self._disk_promoted_bytes = 0
+        self._ram_batch_promotes = 0
+        self._cost_gate_skips = 0
+        self._promote_calls = 0
+        self._promote_ms_total = 0.0
         self._wire_eviction_hooks()
 
     def _wire_eviction_hooks(self) -> None:
@@ -183,9 +210,34 @@ class KVCacheManager:
             self._host_store = host_store
         self._wire_eviction_hooks()
 
+    def attach_disk(self, disk: DiskPrefix) -> None:
+        """Attach a single-group, write-through text prefix store."""
+        if len(self._pools) != 1 or not self.prefix_caching or self._state_slots is not None:
+            raise EngineError("disk KV requires one text prefix group")
+        self._disk = disk
+
+    @property
+    def disk_prefix(self) -> DiskPrefix | None:
+        return self._disk
+
+    def tier_stats(self) -> PrefixTierStats:
+        """Return cumulative prefix restoration telemetry across VRAM, RAM, and SSD."""
+        return PrefixTierStats(
+            vram_hit_blocks=self._vram_hit_blocks,
+            ram_promoted_blocks=self._ram_promoted_blocks,
+            disk_promoted_blocks=self._disk_promoted_blocks,
+            ram_promoted_bytes=self._ram_promoted_bytes,
+            disk_promoted_bytes=self._disk_promoted_bytes,
+            ram_batch_promotes=self._ram_batch_promotes,
+            cost_gate_skips=self._cost_gate_skips,
+            promote_calls=self._promote_calls,
+            promote_ms_total=self._promote_ms_total,
+        )
+
     def detach_storage(self) -> None:
         """Drop the storage pools, so a shut-down engine holds no KV memory while referenced."""
         self._storage_pools = None
+        self._disk = None
         self._wire_eviction_hooks()
 
     @property
@@ -448,14 +500,21 @@ class KVCacheManager:
     def match_and_promote_prefix(
         self, token_ids: Sequence[TokenId], salt: str | None
     ) -> PrefixMatch | None:
-        """Match prefix blocks in VRAM and promote contiguous suffix blocks from host RAM."""
+        """Promote a contiguous prefix across VRAM, batched Host RAM, and cost-gated SSD."""
         match = self.match_prefix(token_ids, salt)
-        if match is None or self._host_store is None or self._storage_pools is None:
+        if match is None:
+            return None
+        self._vram_hit_blocks += match.num_blocks
+        if self._host_store is None and self._disk is None:
+            return match
+        if self._storage_pools is None:
             return match
         if self._state_slots is not None and self._state_checkpoints is None:
             return match
         digests = match.digests
         limit = len(digests) - int(len(digests) * self._block_size >= len(token_ids))
+        if limit <= match.num_blocks:
+            return match
         if self._state_slots is not None and self._state_checkpoints is not None:
             ckpts = self._state_checkpoints
             last = next(
@@ -469,32 +528,20 @@ class KVCacheManager:
             if last < 0:
                 return match
             limit = last + 1
+
+        t_start = time.perf_counter()
+        self._promote_calls += 1
         matched = [list(ids) for ids in match.blocks]
-        # Hold VRAM-matched blocks so allocate() cannot reuse one during promotion.
-        to_release = [(p, b) for p, ids in zip(self._pools, matched, strict=True) for b in ids]
-        for pool, block_id in to_release:
+        # Pin the whole chain, including newly promoted blocks, until the lookup completes.
+        held = [(p, b) for p, ids in zip(self._pools, matched, strict=True) for b in ids]
+        for pool, block_id in held:
             pool.touch(block_id)
-        for idx in range(match.num_blocks, limit):
-            digest = digests[idx]
-            if not self._host_store.has(digest) or any(p.free_count < 1 for p in self._pools):
-                break
-            new_ids = [pool.allocate() for pool in self._pools]
-            if not self._host_store.promote(digest, new_ids, self._storage_pools):
-                for pool, block_id in zip(self._pools, new_ids, strict=True):
-                    pool.free(block_id)
-                break
-            for group, (pool, block_id) in enumerate(zip(self._pools, new_ids, strict=True)):
-                if not pool.register(block_id, digest):
-                    for undo_pool, undo_id in zip(self._pools, new_ids, strict=True):
-                        undo_pool.free(undo_id)
-                    break
-                matched[group].append(block_id)
-                to_release.append((pool, block_id))
-            else:
-                continue
-            break
-        for pool, block_id in to_release:
-            pool.free(block_id)
+        try:
+            self._promote_plain_runs(digests, match.num_blocks, limit, matched, held)
+        finally:
+            for pool, block_id in held:
+                pool.free(block_id)
+            self._promote_ms_total += (time.perf_counter() - t_start) * 1000.0
         count = len(matched[0]) if matched else 0
         if count <= match.num_blocks:
             return match
@@ -503,12 +550,130 @@ class KVCacheManager:
             num_blocks=count,
             root=match.root,
             digests=match.digests,
-            blocks=tuple(tuple(ids) for ids in matched),
+            blocks=tuple(tuple(ids[:count]) for ids in matched),
         )
         if self._state_slots is not None:
             aligned = self._align_to_checkpoint(promoted, count, min_blocks=match.num_blocks)
             return aligned if aligned is not None else match
         return promoted
+
+    def _promote_plain_runs(
+        self,
+        digests: Sequence[bytes],
+        start_idx: int,
+        limit: int,
+        matched: list[list[int]],
+        held: list[tuple[BlockPool, int]],
+    ) -> None:
+        """Promote contiguous Host RAM runs in pipelined batches, then cost-gated SSD runs."""
+        storage = self._storage_pools
+        if storage is None:
+            return
+        host = self._host_store
+        disk = self._disk
+        prefer_disk_over_lossy_host = (
+            disk is not None and host is not None and host.codec_name != "raw"
+        )
+        bytes_per_block = sum(int(pool.group.spec.bytes_per_block()) for pool in storage)
+        idx = start_idx
+        while idx < limit:
+            if any(p.free_count < 1 or p.lookup(digests[idx]) is not None for p in self._pools):
+                break
+            # 1. Collect contiguous Host RAM run when host is lossless (or disk misses).
+            ram_digests: list[bytes] = []
+            if host is not None:
+                max_free = min(p.free_count for p in self._pools)
+                scan = idx
+                while scan < limit and len(ram_digests) < max_free:
+                    d = digests[scan]
+                    if any(p.lookup(d) is not None for p in self._pools):
+                        break
+                    if not host.has(d):
+                        break
+                    if prefer_disk_over_lossy_host and disk is not None and disk.has(d):
+                        break
+                    ram_digests.append(d)
+                    scan += 1
+            if ram_digests:
+                batch_ids: list[list[int]] = []
+                for _ in ram_digests:
+                    row_ids: list[int] = []
+                    for pool in self._pools:
+                        bid = pool.allocate()
+                        held.append((pool, bid))
+                        row_ids.append(bid)
+                    batch_ids.append(row_ids)
+                if len(ram_digests) >= 2 and host is not None:
+                    handle = host.promote_batch_pipelined(ram_digests, batch_ids, storage)
+                    if handle is None:
+                        break
+                    handle.wait_all()
+                    self._ram_batch_promotes += 1
+                elif host is not None and not host.promote(ram_digests[0], batch_ids[0], storage):
+                    break
+                for d, row_ids in zip(ram_digests, batch_ids, strict=True):
+                    for g, (pool, bid) in enumerate(zip(self._pools, row_ids, strict=True)):
+                        pool.register(bid, d)
+                        matched[g].append(bid)
+                self._ram_promoted_blocks += len(ram_digests)
+                self._ram_promoted_bytes += len(ram_digests) * bytes_per_block
+                idx += len(ram_digests)
+                continue
+
+            # 2. Otherwise promote a contiguous SSD run, guarded by T_resume < T_cold.
+            if disk is None or not disk.has(digests[idx]):
+                break
+            max_free = min(p.free_count for p in self._pools)
+            ssd_end = idx
+            while ssd_end < limit and (ssd_end - idx) < max_free:
+                d = digests[ssd_end]
+                if any(p.lookup(d) is not None for p in self._pools):
+                    break
+                if host is not None and not prefer_disk_over_lossy_host and host.has(d):
+                    break
+                if not disk.has(d):
+                    break
+                ssd_end += 1
+            ssd_run = ssd_end - idx
+            if ssd_run <= 0:
+                break
+            if not disk.should_restore(ssd_run, bytes_per_block, self._block_size):
+                self._cost_gate_skips += 1
+                break
+            progressed = False
+            for d in digests[idx:ssd_end]:
+                payload = disk.read(d)
+                if payload is None:
+                    # Fallback to lossy host RAM if disk entry was corrupt/missing.
+                    if host is not None and host.has(d):
+                        row_ids = [pool.allocate() for pool in self._pools]
+                        for pool, bid in zip(self._pools, row_ids, strict=True):
+                            held.append((pool, bid))
+                        if not host.promote(d, row_ids, storage):
+                            return
+                        for g, (pool, bid) in enumerate(zip(self._pools, row_ids, strict=True)):
+                            pool.register(bid, d)
+                            matched[g].append(bid)
+                        self._ram_promoted_blocks += 1
+                        self._ram_promoted_bytes += bytes_per_block
+                        idx += 1
+                        progressed = True
+                        continue
+                    return
+                row_ids = [pool.allocate() for pool in self._pools]
+                for pool, bid in zip(self._pools, row_ids, strict=True):
+                    held.append((pool, bid))
+                if not disk.restore(payload, storage[0].block_tensors(row_ids[0])):
+                    return
+                for g, (pool, bid) in enumerate(zip(self._pools, row_ids, strict=True)):
+                    pool.register(bid, d)
+                    matched[g].append(bid)
+                self._disk_promoted_blocks += 1
+                self._disk_promoted_bytes += len(payload)
+                idx += 1
+                progressed = True
+            if not progressed:
+                break
 
     def _prefix_block_ids(
         self, token_ids: Sequence[TokenId], salt: str | None = None
@@ -578,7 +743,6 @@ class KVCacheManager:
         )
         if need is None:
             return False
-        # Every check is done: from here on the call cannot fail.
         if not known:
             self._table.acquire(request_id)
             if self._state_slots is not None and self._state_slots.allocate(request_id) is None:
@@ -633,7 +797,11 @@ class KVCacheManager:
         usable = max(committed - self.prefix_lookahead, 0)
         return chain.registered, usable // self._block_size
 
-    def cache_blocks(self, request_id: RequestId, token_ids: Sequence[TokenId]) -> int:
+    def cache_blocks(
+        self,
+        request_id: RequestId,
+        token_ids: Sequence[TokenId],
+    ) -> int:
         """Register the request's newly full blocks so later requests can attach them."""
         chain = self._chains.get(request_id)
         if chain is None or self._prefix is None:
@@ -665,14 +833,21 @@ class KVCacheManager:
             if cap is None
         ]
         added = 0
-        for index in range(start, start + count):
+        end = start + count
+        for index in range(start, end):
             digest = chain.digests[index]
             if any(pool.lookup(digest) is not None for pool, _ in full_groups):
                 continue
             for pool, ids in full_groups:
                 pool.register(ids[index], digest)
+            if self._disk is not None and self._storage_pools is not None:
+                self._disk.write(
+                    digest,
+                    self._storage_pools[0].block_tensors(rows[0][index]),
+                    tenant=chain.parent,
+                )
             added += 1
-        chain.registered = start + count
+        chain.registered = end
         return added
 
     def free(self, request_id: RequestId) -> None:

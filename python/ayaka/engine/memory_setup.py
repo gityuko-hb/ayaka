@@ -88,19 +88,20 @@ def configure_disk_kv(config: EngineConfig) -> DiskKVStore | None:
     disk_dir = config.host_memory.disk_kv_dir
     if disk_dir is None:
         return None
+    tenant_mb = config.host_memory.disk_kv_tenant_max_mb
     store = DiskKVStore(
         Path(disk_dir),
         max_bytes=config.host_memory.disk_kv_max_mb * 1024 * 1024,
+        max_tenant_bytes=None if tenant_mb is None else tenant_mb * 1024 * 1024,
+        exclusive=True,
+        ttl_seconds=config.host_memory.disk_kv_ttl_seconds,
+        fsync=config.host_memory.disk_kv_fsync,
     )
     _LOG.info(
         "L3 disk KV store enabled: root=%s (max=%d MiB, backend=%s)",
         store.root,
         config.host_memory.disk_kv_max_mb,
         store.backend,
-    )
-    _LOG.warning(
-        "host_memory.disk_kv_dir: the KV cache does not write to or read from the disk store yet, "
-        "so this setting has no effect on serving"
     )
     return store
 
