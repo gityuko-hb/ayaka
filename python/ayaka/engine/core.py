@@ -393,13 +393,25 @@ class EngineCore:
     def _admit_constraint(self, request: TokenizedRequest) -> None:
         """Start the request's output constraint and reasoning budget, if present."""
         if request.constraint_id is not None and request.structured is not None:
-            matcher = self._input.compiler.matcher(request.constraint_id, request.structured)
+            budget = request.reasoning_budget
+            start_marker = None
+            if budget is not None and budget.starts_inside:
+                # A closing marker of several tokens has no ``start_after`` id: without this the
+                # grammar would run inside the reasoning block and refuse the forced marker.
+                from ayaka.sampling.spelled import SpelledMarker
+
+                start_marker = SpelledMarker.of(budget.close_token_ids, self._input.token_text)
+            matcher = self._input.compiler.matcher(
+                request.constraint_id, request.structured, start_marker=start_marker
+            )
             self.runner.constraints.admit(request.request_id, matcher)
         if request.reasoning_budget is not None:
             from ayaka.sampling.reasoning_budget import ReasoningBudgetController
 
             controller = ReasoningBudgetController(
-                request.reasoning_budget, self.runner.model.config.vocab_size
+                request.reasoning_budget,
+                self.runner.model.config.vocab_size,
+                token_text=self._input.token_text,
             )
             self.runner.reasoning_budgets.admit(request.request_id, controller)
 

@@ -8,12 +8,15 @@ outside the grammar would break the JSON.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from ayaka.configs.speculative import SpeculativeConfig
 from ayaka.core.constraints import ConstraintKind, StructuredParams, ToolCallSyntax, ToolSchema
 from ayaka.core.params import SamplingParams
+from ayaka.core.reasoning import ReasoningBudget
 from ayaka.core.request import GenerateRequest
 from ayaka.core.types import FinishReason, RequestId
 from tokenizer_fakes import CLOSE_CALL, OPEN_CALL, ToolTokenizer, loaded_for
@@ -174,3 +177,33 @@ def test_the_same_constraint_compiles_once_and_free_requests_pay_nothing(llm: LL
 
     assert compiler.compiles == 1
     assert len(llm.engine.runner.constraints) == 0
+
+
+@pytest.mark.parametrize("drafts", [False, True])
+def test_a_spelled_reasoning_end_starts_the_grammar(
+    checkpoint: TinyCheckpoint, drafts: bool
+) -> None:
+    # ``</think>`` is eight byte tokens here, so there is no ``start_after`` id: the grammar has to
+    # wait for the whole marker, which the budget forces after four tokens of reasoning.
+    config = tiny_engine_config(checkpoint.directory, max_tokens_per_step=64)
+    if drafts:
+        spec = SpeculativeConfig(enabled=True, method="lookup", controller="fixed", fixed_k=3)
+        config = replace(config, speculative=spec)
+    close = tuple(b"</think>")
+    request = GenerateRequest(
+        request_id=RequestId("budget"),
+        prompt="abcabcabc<think>",
+        sampling=SamplingParams(temperature=0.0, max_tokens=80),
+        structured=StructuredParams(kind=ConstraintKind.JSON_SCHEMA, schema=_SCHEMA),
+        reasoning_budget=ReasoningBudget(
+            max_reasoning_tokens=4, close_token_ids=close, starts_inside=True
+        ),
+    )
+    with LLM.from_config(config, tokenizer=loaded_for(ToolTokenizer(), stream=False)) as llm:
+        out = _one(llm.generate(request)).outputs[0]
+        assert len(llm.engine.runner.reasoning_budgets) == 0
+        assert_cache_released(llm.engine)
+
+    assert out.token_ids[4:12] == close
+    assert set(json.loads(bytes(t for t in out.token_ids[12:] if t < 256))) == {"answer", "score"}
+    assert out.finish_reason is FinishReason.STOP

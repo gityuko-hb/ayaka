@@ -114,7 +114,7 @@ ignored with a debug log line. The tables below are generated from the table the
 | `guided_grammar` | read | structured output constraints (regex, choice, grammar, structural tag) |
 | `structural_tag` | read | structured output constraints (regex, choice, grammar, structural tag) |
 | `modalities` | read | only text output is available |
-| `reasoning_effort` | read | request-scoped thinking: none disables it, minimal..max sets effort |
+| `reasoning_effort` | read | request-scoped thinking: none disables it, minimal..max sets effort and, with --reasoning-parser, a reasoning token budget |
 | `chat_template_kwargs` | read | extra keyword arguments passed to the model's chat template |
 | `continue_final_message` | read | continue the trailing assistant message instead of opening a new turn |
 | `prediction` | read | predicted output hint for speculative decoding |
@@ -204,7 +204,7 @@ ignored with a debug log line. The tables below are generated from the table the
 | `store` | read | retain response in the session store for previous_response_id (false by default for standalone requests) |
 | `previous_response_id` | read | continue a stored response without resending prior conversation turns |
 | `metadata` | read | echoed in the response object |
-| `reasoning` | read | reasoning.effort or reasoning.enabled controls request-scoped thinking |
+| `reasoning` | read | reasoning.effort or reasoning.enabled controls request-scoped thinking; effort sets a reasoning token budget with --reasoning-parser |
 | `stream_options` | ignore | accounting, caching and output-selection fields with no effect here |
 | `user` | ignore | accounting, caching and output-selection fields with no effect here |
 | `prompt_cache_key` | ignore | accounting, caching and output-selection fields with no effect here |
@@ -225,7 +225,7 @@ ignored with a debug log line. The tables below are generated from the table the
 | `system` | read | the conversation and the system prompt |
 | `tools` | read | client tools; a call needs --tool-call-parser |
 | `tool_choice` | read | client tools; a call needs --tool-call-parser |
-| `thinking` | read | type disabled, enabled, or adaptive controls request-scoped thinking; budget_tokens is checked |
+| `thinking` | read | type disabled, enabled, or adaptive controls request-scoped thinking; budget_tokens caps the reasoning when --reasoning-parser is set |
 | `n` | read | one answer per request; 1 only |
 | `max_tokens` | read | required; capped by the room the prompt leaves |
 | `stop_sequences` | read | sampling |
@@ -263,7 +263,7 @@ ignored with a debug log line. The tables below are generated from the table the
 | `system` | read | the conversation and the system prompt |
 | `tools` | read | client tools; a call needs --tool-call-parser |
 | `tool_choice` | read | client tools; a call needs --tool-call-parser |
-| `thinking` | read | type disabled, enabled, or adaptive controls request-scoped thinking; budget_tokens is checked |
+| `thinking` | read | type disabled, enabled, or adaptive controls request-scoped thinking; budget_tokens caps the reasoning when --reasoning-parser is set |
 | `n` | read | one answer per request; 1 only |
 | `max_tokens` | ignore | counting reads only the prompt |
 | `stop_sequences` | ignore | counting reads only the prompt |

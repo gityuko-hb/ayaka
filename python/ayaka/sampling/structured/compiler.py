@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from collections.abc import Collection
 
     from ayaka.core.constraints import StructuredParams
+    from ayaka.sampling.spelled import SpelledMarker
     from ayaka.tokenizers.ports import TokenizerLike
 
 __all__ = ["COMPILE_SECONDS", "MAX_COMPILED", "GrammarCompiler"]
@@ -131,7 +132,13 @@ class GrammarCompiler:
                 self._cache.popitem(last=False)
         return key
 
-    def matcher(self, constraint_id: str, params: StructuredParams) -> ConstraintMatcher:
+    def matcher(
+        self,
+        constraint_id: str,
+        params: StructuredParams,
+        *,
+        start_marker: SpelledMarker | None = None,
+    ) -> ConstraintMatcher:
         """A running constraint for one request, from a compiled template.
 
         ``params`` are the request's own. The cache key covers only what changes the grammar, so
@@ -139,6 +146,9 @@ class GrammarCompiler:
         ``start_after`` and ``reasoning_open`` follow each request's thinking. Taken from the
         cached entry, they would start every request the way the first one to compile that
         grammar started.
+
+        ``start_marker`` delays the constraint like ``params.start_after`` when the end of the
+        reasoning block is spelled with several tokens; ``params.start_after`` wins over it.
 
         Raises:
             KeyError: If the constraint was never compiled or has been evicted.
@@ -165,6 +175,7 @@ class GrammarCompiler:
             parallel=params.parallel,
             brace=brace,
             skip=skip,
+            start_marker=start_marker,
         )
 
     def close(self) -> None:

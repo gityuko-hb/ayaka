@@ -36,6 +36,108 @@ def _allowed_ids(mask: np.ndarray, vocab_size: int) -> list[int]:
     return out
 
 
+def _forcing(request_id: RequestId, *, close: int) -> ReasoningBudgetRuntime:
+    """A runtime whose request must write ``close`` next."""
+    runtime = ReasoningBudgetRuntime()
+    budget = ReasoningBudget(max_reasoning_tokens=0, close_token_ids=(close,), starts_inside=True)
+    runtime.admit(request_id, ReasoningBudgetController(budget, 64))
+    return runtime
+
+
+def _text(token: int) -> bytes:
+    """A vocabulary of bytes plus a few merged tokens."""
+    return {200: b"<tool_call>", 201: b">\n\n", 202: b"\n\n", 203: b"<think>"}.get(
+        token, bytes((token,))
+    )
+
+
+def _spelled(budget: int = 50, **extra: object) -> ReasoningBudgetController:
+    fields: dict[str, object] = {"open_token_ids": tuple(b"<think>"), **extra}
+    return ReasoningBudgetController(
+        ReasoningBudget(
+            max_reasoning_tokens=budget,
+            close_token_ids=tuple(b"</think>"),
+            **fields,  # type: ignore[arg-type]  # a mix of field types
+        ),
+        256,
+        token_text=_text,
+    )
+
+
+class TestFollowsTheParser:
+    @pytest.mark.parametrize(
+        ("tokens", "phase"),
+        [
+            (b"\n<think>", BudgetPhase.IN_REASONING),
+            ((202, 203), BudgetPhase.IN_REASONING),  # the marker as one token, not as encoded
+            (b" \n", BudgetPhase.BEFORE_OPEN),
+            (b"a<think>", BudgetPhase.CLOSED),
+            (b"<thanks", BudgetPhase.CLOSED),
+        ],
+    )
+    def test_whitespace_may_come_before_the_block(self, tokens: bytes, phase: BudgetPhase) -> None:
+        controller = _spelled()
+        controller.accept(tokens)
+        assert controller.phase is phase
+
+    def test_a_single_opening_token_after_whitespace(self) -> None:
+        budget = ReasoningBudget(
+            max_reasoning_tokens=5, open_token_ids=(203,), close_token_ids=(9,)
+        )
+        controller = ReasoningBudgetController(budget, 256, token_text=_text)
+        controller.accept([10, 203])
+        assert controller.phase is BudgetPhase.IN_REASONING
+
+    def test_a_marker_merged_with_the_text_after_it_closes_the_block(self) -> None:
+        controller = _spelled(starts_inside=True)
+        controller.accept([*b"ok</think", 201])
+        assert controller.phase is BudgetPhase.CLOSED
+
+    def test_a_tool_call_ends_the_block(self) -> None:
+        controller = _spelled(budget=8, starts_inside=True, tool_start=("<tool_call>",))
+        controller.accept([*b"plan", 200, *b'{"name": "f"}'])
+        assert controller.phase is BudgetPhase.CLOSED
+        assert controller.mask() is None
+
+    @pytest.mark.parametrize(
+        ("text", "closed"),
+        [
+            (b"use <tool_call> here", False),
+            (b"plan\n  <tool_call>", True),
+            (b"a long line of reasoning before it <tool_call>", False),
+            (b"use <tool_call> or\n<tool_call>", True),
+        ],
+    )
+    def test_a_line_anchored_tool_call(self, text: bytes, closed: bool) -> None:
+        controller = _spelled(
+            starts_inside=True, tool_start=("<tool_call>",), tool_start_at_line_start=True
+        )
+        controller.accept(text)
+        assert (controller.phase is BudgetPhase.CLOSED) is closed
+
+    def test_rollback_restores_the_text_state(self) -> None:
+        controller = _spelled(starts_inside=True, tool_start=("<tool_call>",))
+        controller.accept(b"x<tool_ca")
+        controller.accept(b"ll>")
+        assert controller.phase is BudgetPhase.CLOSED
+        controller.rollback(3)
+        assert controller.phase is BudgetPhase.IN_REASONING
+        controller.accept(b"ll>")
+        assert controller.phase is BudgetPhase.CLOSED
+
+    def test_a_closed_request_is_no_longer_tracked_and_commits_keep_no_history(self) -> None:
+        runtime = ReasoningBudgetRuntime()
+        rid = RequestId("r")
+        controller = _spelled(budget=1000, starts_inside=True)
+        runtime.admit(rid, controller)
+        for _ in range(100):
+            runtime.accept(rid, b"x")
+        assert len(controller._history) == 0
+        runtime.accept(rid, b"</think>")
+        assert rid not in runtime
+        assert len(runtime) == 0
+
+
 class TestReasoningBudgetContract:
     def test_validation(self) -> None:
         budget = ReasoningBudget(
@@ -369,48 +471,68 @@ class TestLogitControlsAndEngineIntegration:
         with pytest.raises(InvalidRequestError, match="out-of-vocabulary"):
             ReasoningBudgetController(budget, vocab_size=64)
 
-    def test_disjoint_constraint_and_budget_masks_never_produce_empty_row(self) -> None:
+    def test_an_active_grammar_wins_over_the_forced_marker(self) -> None:
         torch = pytest.importorskip("torch")
-        import numpy as np
+        from ayaka.sampling.logits import LogitRow, build_controls
 
-        from ayaka.sampling.logits import LogitRow, _merge_window_masks, build_controls
+        class _Grammar:
+            """Allows token 20 only."""
 
-        vocab = 64
-        rid = RequestId("disjoint")
-        budget_rt = ReasoningBudgetRuntime()
-        budget_rt.admit(
-            rid,
-            ReasoningBudgetController(
-                ReasoningBudget(max_reasoning_tokens=0, close_token_ids=(10,), starts_inside=True),
-                vocab,
-            ),
-        )
-        # Simulate an active constraint mask allowing ONLY token 20 (disjoint from close token 10)
-        c_mask = np.zeros(2, dtype=np.uint32)
-        c_mask[0] = np.uint32(1 << 20)
-        structural: list[np.ndarray[tuple[int, ...], np.dtype[np.uint32]] | None] = [c_mask]
-        row = LogitRow(
-            request_id=rid,
-            params=SamplingParams(max_tokens=4, allowed_token_ids=frozenset({20})),
-            produced=0,
-        )
-        _merge_window_masks(structural, [row], budget_rt, None)
-        assert structural[0] is not None
-        assert bool(structural[0].any())
-        assert _allowed_ids(structural[0], vocab) == [10]
+            def __len__(self) -> int:
+                return 1
 
-        # Even when allowed_token_ids={20} contradicts close_token_ids=(10,), mask stays non-empty
+            def window_masks(self, request_id: RequestId, drafts: object) -> list[np.ndarray]:
+                del request_id, drafts
+                return [np.array([1 << 20, 0], dtype=np.uint32)]
+
+        rid = RequestId("both")
+        budgets = _forcing(rid, close=10)
         controls = build_controls(
-            [row],
-            vocab_size=vocab,
+            [LogitRow(rid, SamplingParams(), produced=0)],
+            vocab_size=64,
             eos_token_ids=(),
             penalties=None,
             device=torch.device("cpu"),
-            reasoning_budgets=budget_rt,
+            constraints=_Grammar(),  # type: ignore[arg-type]  # only the methods build_controls uses
+            reasoning_budgets=budgets,
         )
+
         assert controls is not None
         assert controls.bitmask is not None
-        assert int(controls.bitmask.any().item()) == 1
+        assert _allowed_ids(controls.bitmask[0].numpy().view(np.uint32), 64) == [20]
+
+    def test_only_the_forced_marker_overrides_allowed_token_ids(self) -> None:
+        torch = pytest.importorskip("torch")
+        from ayaka.sampling.logits import LogitRow, build_controls
+
+        class _Grammar:
+            def __len__(self) -> int:
+                return 1
+
+            def window_masks(
+                self, request_id: RequestId, drafts: object
+            ) -> list[np.ndarray] | None:
+                del drafts
+                return [np.array([1 << 21, 0], dtype=np.uint32)] if request_id == "g" else None
+
+        params = SamplingParams(max_tokens=4, allowed_token_ids=frozenset({20}))
+        rows = [LogitRow(RequestId(rid), params, produced=0) for rid in ("b", "g")]
+        controls = build_controls(
+            rows,
+            vocab_size=64,
+            eos_token_ids=(),
+            penalties=None,
+            device=torch.device("cpu"),
+            constraints=_Grammar(),  # type: ignore[arg-type]  # only the methods build_controls uses
+            reasoning_budgets=_forcing(RequestId("b"), close=10),
+        )
+
+        assert controls is not None
+        assert controls.bitmask is not None
+        table = controls.bitmask.numpy().view(np.uint32)
+        assert _allowed_ids(table[0], 64) == [10]
+        # A grammar never widens what the request allowed: token 21 stays forbidden.
+        assert _allowed_ids(table[1], 64) == []
 
     def test_grpc_generate_request_round_trips_reasoning_budget(self) -> None:
         from ayaka.entrypoints.grpc.messages import (
@@ -423,6 +545,8 @@ class TestLogitControlsAndEngineIntegration:
             open_token_ids=(10, 11),
             close_token_ids=(20, 21),
             starts_inside=False,
+            tool_start=("<tool_call>",),
+            tool_start_at_line_start=True,
         )
         req = GenerateRequest(
             request_id=RequestId("grpc-rb"),
@@ -432,3 +556,13 @@ class TestLogitControlsAndEngineIntegration:
         )
         restored = decode_generate_request(encode_generate_request(req))
         assert restored.reasoning_budget == budget
+
+    @pytest.mark.parametrize(
+        "field", [{"max_reasoning_tokens": True}, {"close_token_ids": [True]}, {"starts_inside": 1}]
+    )
+    def test_grpc_refuses_values_of_the_wrong_type(self, field: dict[str, object]) -> None:
+        from ayaka.entrypoints.grpc.messages import decode_reasoning_budget
+
+        data = {"max_reasoning_tokens": 5, "close_token_ids": [3], "starts_inside": True, **field}
+        with pytest.raises((TypeError, ValueError)):
+            decode_reasoning_budget(data)
