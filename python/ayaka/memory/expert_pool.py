@@ -833,7 +833,19 @@ class PagedExpertPool:
             and gate_up_host.is_pinned()
             and down_host.is_pinned()
         )
-        if use_async_dma and self._dma_stream is not None:
+        # Keep a single token's routes in one batch whenever they fit. Splitting
+        # hits from misses changes a top-2 BMM into two GEMVs with different
+        # FP16 rounding. Stage on the compute stream before reading any slot.
+        if (
+            rows.is_cuda
+            and num_rows == 1
+            and not self.fp8
+            and not cold_host
+            and top_k <= min(self.capacity, 32)
+        ):
+            _stage_miss_chunk(gpu_misses, protect={(layer_idx, e) for e in positions}, on_dma=False)
+            _run_gpu_group(list(positions))
+        elif use_async_dma and self._dma_stream is not None:
             compute_stream = torch.cuda.current_stream(rows.device)
             dma_stream = self._dma_stream
             chunk_size = min(16, max(1, self.capacity // 2))

@@ -160,6 +160,34 @@ def test_split_gated_mlp_roofline_switcher_and_edge_splits() -> None:
 
 
 @pytest.mark.gpu
+def test_single_token_expert_batch_independent_of_slot_hits() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    torch.manual_seed(7)
+    ops = load_backend(("torch",), device="cuda", dtype=DType.FP16, cuda_graph=False)
+    pool = PagedExpertPool(
+        4, 1, 4, 1024, 3072, dtype=torch.float16, device="cuda", host_compute_max_rows=0
+    )
+    gu = torch.randn((4, 6144, 1024), dtype=torch.float16).mul_(0.03).pin_memory()
+    down = torch.randn((4, 1024, 3072), dtype=torch.float16).mul_(0.02).pin_memory()
+    x = torch.randn(1, 1024, dtype=torch.float16, device="cuda")
+    ids = torch.tensor([[0, 1]], dtype=torch.int32, device="cuda")
+    weights = torch.tensor([[0.625, 0.375]], device="cuda")
+    pool.prefetch_layer(0, [0], gu, down)
+    calls: list[int] = []
+
+    def run(rows: Any, gate: Any, proj: Any, slots: Any) -> Any:
+        calls.append(len(slots))
+        return ops.moe.expert_rows(rows, gate, proj, slots)
+
+    mixed = pool.dispatch_exact(0, x, gu, down, weights, ids, run)
+    hot = pool.dispatch_exact(0, x, gu, down, weights, ids, run)
+    assert calls == [2, 2]
+    assert pool.stats().hits == 3
+    torch.testing.assert_close(mixed, hot, atol=0, rtol=0)
+
+
+@pytest.mark.gpu
 def test_paged_experts_in_graph_cuda_and_async_prefetch() -> None:
     if not torch.cuda.is_available():
         pytest.skip("CUDA unavailable")
