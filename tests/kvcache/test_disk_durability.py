@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
+import threading
 import time
 from typing import TYPE_CHECKING
 
@@ -115,3 +117,83 @@ def test_expired_key_can_be_written_again(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.undo()
     assert store.put_block(key, b"new")
     assert store.get_block(key) == b"new"
+
+
+def test_dir_fsync_runs_outside_lock_before_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = DiskKVStore(tmp_path, max_bytes=16384, min_free_bytes=0, fsync=True)
+    monkeypatch.setattr(sys, "platform", "linux")
+    real_fsync = os.fsync
+    observed: list[tuple[bool, int]] = []
+
+    def spy_fsync(fd: int) -> None:
+        # Directory fsync (second fsync in put_block) must run unlocked and before _index().
+        acquired_by_peer = False
+
+        def probe() -> None:
+            nonlocal acquired_by_peer
+            if store._lock.acquire(blocking=False):
+                acquired_by_peer = True
+                store._lock.release()
+
+        thread = threading.Thread(target=probe)
+        thread.start()
+        thread.join(timeout=2)
+        observed.append((acquired_by_peer, store.stats().num_entries))
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", spy_fsync)
+    assert store.put_block(b"f" * 16, b"durable")
+    # Two fsync calls: file fd (before lock) and dir fd (after replace, unlocked, before _index).
+    assert len(observed) == 2
+    assert all(lock_free and num_entries == 0 for lock_free, num_entries in observed)
+    assert store.stats().num_entries == 1
+    assert store.get_block(b"f" * 16) == b"durable"
+
+
+def test_per_tenant_ordered_dict_eviction_and_accounting(tmp_path: Path) -> None:
+    tenant_a = b"a" * 16
+    tenant_b = b"b" * 16
+    cap = 2 * DISK_KV_ALIGN_BYTES
+    store = DiskKVStore(
+        tmp_path,
+        max_bytes=10 * DISK_KV_ALIGN_BYTES,
+        min_free_bytes=0,
+        max_tenant_bytes=cap,
+    )
+    a_keys = [bytes([i]) * 16 for i in range(1, 5)]
+    b_keys = [bytes([10 + i]) * 16 for i in range(1, 5)]
+
+    # Fill tenant A up to cap, then tenant B up to cap.
+    assert store.put_block(a_keys[0], b"a0", tenant=tenant_a)
+    assert store.put_block(a_keys[1], b"a1", tenant=tenant_a)
+    assert store.put_block(b_keys[0], b"b0", tenant=tenant_b)
+    assert store.put_block(b_keys[1], b"b1", tenant=tenant_b)
+
+    # Touch b_keys[0] so b_keys[1] becomes tenant B's LRU victim.
+    assert store.get_block(b_keys[0]) == b"b0"
+    assert store.put_block(b_keys[2], b"b2", tenant=tenant_b)
+    assert store.get_block(b_keys[1]) is None
+    assert store.get_block(b_keys[0]) == b"b0"
+    assert store.get_block(b_keys[2]) == b"b2"
+    # Tenant A's entries must be untouched.
+    assert store.get_block(a_keys[0]) == b"a0"
+    assert store.get_block(a_keys[1]) == b"a1"
+
+    # Overwriting an existing key under a new tenant updates both tenant buckets accurately.
+    assert store.put_block(a_keys[0], b"moved-to-b", tenant=tenant_b)
+    assert store.get_block(b_keys[0]) is None
+    assert store.get_block(a_keys[0]) == b"moved-to-b"
+    assert store._tenant_usage == {
+        tenant_a: DISK_KV_ALIGN_BYTES,
+        tenant_b: 2 * DISK_KV_ALIGN_BYTES,
+    }
+    assert store.stats().used_bytes == 3 * DISK_KV_ALIGN_BYTES
+    assert store.stats().used_bytes == sum(p.stat().st_size for p in tmp_path.glob("*.ayk"))
+
+    # Deleting all entries for a tenant cleans up its per-tenant OrderedDict cleanly.
+    assert store.delete(a_keys[1])
+    assert tenant_a not in store._tenant_lrus
+    assert tenant_a not in store._tenant_usage
+    assert store.stats().used_bytes == 2 * DISK_KV_ALIGN_BYTES

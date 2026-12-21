@@ -227,11 +227,17 @@ class DiskKVStore:
         )
         self._owners: dict[str, bytes] = {}
         self._tenant_usage: dict[bytes, int] = {}
+        self._tenant_lrus: dict[bytes, OrderedDict[str, None]] = {}
+        self._publishing: dict[str, int] = {}
+        self._next_publish_token = 0
+        self._clear_epoch = 0
         self._closed = False
         self._lock = threading.RLock()
-        if ttl_seconds is not None and ttl_seconds <= 0:
+        if ttl_seconds is not None and not (ttl_seconds > 0):
             raise ValueError("ttl_seconds must be positive when set")
-        self._ttl_ns: int | None = int(ttl_seconds * 1e9) if ttl_seconds is not None else None
+        self._ttl_ns: int | None = (
+            max(1, int(ttl_seconds * 1e9)) if ttl_seconds is not None else None
+        )
         self._fsync = bool(fsync)
         self._owner_file: IO[bytes] | None = None
         if exclusive:
@@ -269,28 +275,36 @@ class DiskKVStore:
         for path in self._root.iterdir():
             # Only this store owns the directory. Leave unrelated and linked files alone.
             if re.fullmatch(r"\.(kv|gdn)_[0-9a-f]{32}\.[0-9a-f]{32}\.part", path.name):
-                if not path.is_symlink() and path.is_file():
-                    path.unlink(missing_ok=True)
+                with contextlib.suppress(OSError):
+                    if not path.is_symlink() and path.is_file():
+                        path.unlink(missing_ok=True)
                 continue
             if not re.fullmatch(r"(kv|gdn)_[0-9a-f]{32}\.ayk", path.name):
                 continue
-            if path.is_symlink() or not path.is_file():
-                continue
-            info = path.stat()
-            if self._ttl_ns is not None and (now_ns - info.st_mtime_ns) >= self._ttl_ns:
-                path.unlink(missing_ok=True)
-                continue
-            kind = (
-                DiskEntryKind.KV_BLOCK if path.name.startswith("kv_") else DiskEntryKind.GDN_STATE
-            )
-            # Check even the newest records before trimming good entries on restart.
-            owner_id = (
-                None if info.st_size > self._max_bytes else _record_owner(path, info.st_size, kind)
-            )
-            if owner_id is None or (
-                self._tenant_cap is not None and info.st_size > self._tenant_cap
-            ):
-                path.unlink(missing_ok=True)
+            try:
+                if path.is_symlink() or not path.is_file():
+                    continue
+                info = path.stat()
+                if self._ttl_ns is not None and (now_ns - info.st_mtime_ns) >= self._ttl_ns:
+                    path.unlink(missing_ok=True)
+                    continue
+                kind = (
+                    DiskEntryKind.KV_BLOCK
+                    if path.name.startswith("kv_")
+                    else DiskEntryKind.GDN_STATE
+                )
+                # Check even the newest records before trimming good entries on restart.
+                owner_id = (
+                    None
+                    if info.st_size > self._max_bytes
+                    else _record_owner(path, info.st_size, kind)
+                )
+                if owner_id is None or (
+                    self._tenant_cap is not None and info.st_size > self._tenant_cap
+                ):
+                    path.unlink(missing_ok=True)
+                    continue
+            except OSError:
                 continue
             entries.append((info.st_mtime_ns, path, info.st_size, owner_id))
         for mtime_ns, path, size, owner_id in sorted(entries):
@@ -339,9 +353,14 @@ class DiskKVStore:
     def _entry_path(self, key: str) -> Path:
         return self._root / f"{key}.ayk"
 
-    def _remove(self, key: str) -> None:
-        self._lru[key][0].unlink(missing_ok=True)
+    def _remove(self, key: str) -> bool:
+        self._publishing.pop(key, None)
+        try:
+            self._lru[key][0].unlink(missing_ok=True)
+        except PermissionError:
+            return False
         self._forget(key)
+        return True
 
     def _forget(self, key: str) -> None:
         _, size, _ = self._lru.pop(key)
@@ -349,8 +368,11 @@ class DiskKVStore:
         if self._tenant_cap is not None:
             owner = self._owners.pop(key)
             self._tenant_usage[owner] -= size
+            tenant_lru = self._tenant_lrus[owner]
+            tenant_lru.pop(key)
             if not self._tenant_usage[owner]:
                 del self._tenant_usage[owner]
+                del self._tenant_lrus[owner]
 
     def _index(self, key: str, path: Path, size: int, stamp: int, owner: bytes) -> None:
         if key in self._lru:
@@ -360,11 +382,25 @@ class DiskKVStore:
         if self._tenant_cap is not None:
             self._owners[key] = owner
             self._tenant_usage[owner] = self._tenant_usage.get(owner, 0) + size
+            tenant_lru = self._tenant_lrus.setdefault(owner, OrderedDict())
+            tenant_lru[key] = None
             # Evict this tenant first, before enforcing the global LRU budget.
             while self._tenant_usage.get(owner, 0) > self._tenant_cap:
-                self._remove(next(k for k in self._lru if self._owners[k] == owner))
-                self._evictions += 1
-        self._trim()
+                victim = next(iter(tenant_lru))
+                if victim == key:
+                    break
+                if self._remove(victim):
+                    self._evictions += 1
+                    continue
+                for cand in list(tenant_lru):
+                    if self._tenant_usage.get(owner, 0) <= self._tenant_cap:
+                        break
+                    if cand in (victim, key):
+                        continue
+                    if self._remove(cand):
+                        self._evictions += 1
+                break
+        self._trim(protect_key=key)
 
     def prune_expired(self) -> int:
         """Remove all entries whose age exceeds ``ttl_seconds`` and return count removed."""
@@ -377,14 +413,15 @@ class DiskKVStore:
                 return 0
             expired = [k for k, (_, _, ts) in self._lru.items() if (now_ns - ts) >= self._ttl_ns]
             for key in expired:
-                self._remove(key)
-                removed += 1
+                if self._remove(key):
+                    removed += 1
         return removed
 
     def close(self) -> None:
         """Release the exclusive directory lock if held."""
         with self._lock:
             self._closed = True
+            self._publishing.clear()
             owner = self._owner_file
             self._owner_file = None
         if owner is not None:
@@ -395,10 +432,22 @@ class DiskKVStore:
         with contextlib.suppress(Exception):
             self.close()
 
-    def _trim(self) -> None:
+    def _trim(self, protect_key: str | None = None) -> None:
         while self._used_bytes > self._max_bytes:
-            self._remove(next(iter(self._lru)))
-            self._evictions += 1
+            victim = next(iter(self._lru))
+            if victim == protect_key:
+                break
+            if self._remove(victim):
+                self._evictions += 1
+                continue
+            for cand in list(self._lru):
+                if self._used_bytes <= self._max_bytes:
+                    break
+                if cand in (victim, protect_key):
+                    continue
+                if self._remove(cand):
+                    self._evictions += 1
+            break
 
     def _put_raw(self, kind: int, digest: bytes, payload: bytes, tenant: bytes = b"") -> bool:
         key = self._entry_key(kind, digest)
@@ -415,9 +464,37 @@ class DiskKVStore:
                 or shutil.disk_usage(self._root).free < self._min_free_bytes + size
             ):
                 return False
+            existing = None if key in self._publishing else self._lru.get(key)
+            existing_owner = self._owners.get(key, b"") if self._tenant_cap is not None else b""
+        frame_buf, off, addr, aligned = _encode_frame(kind, tenant + payload, 3 if tenant else 2)
+        frame_bytes = memoryview(frame_buf)[off : off + aligned]
+        if (
+            self._ttl_ns is None
+            and existing is not None
+            and existing[1] == size
+            and existing_owner == tenant
+        ):
+            try:
+                identical = (
+                    not existing[0].is_symlink()
+                    and memoryview(existing[0].read_bytes()) == frame_bytes
+                )
+            except OSError:
+                identical = False
+            if identical:
+                with self._lock:
+                    if (
+                        not self._closed
+                        and key not in self._publishing
+                        and self._lru.get(key) is existing
+                    ):
+                        self._lru.move_to_end(key)
+                        if self._tenant_cap is not None:
+                            self._tenant_lrus[tenant].move_to_end(key)
+                        self._writes += 1
+                        return True
         target = self._entry_path(key)
         temporary = self._root / f".{key}.{uuid.uuid4().hex}.part"
-        buf, off, addr, aligned = _encode_frame(kind, tenant + payload, 3 if tenant else 2)
         try:
             if (
                 self._native is None
@@ -427,35 +504,63 @@ class DiskKVStore:
                 != 0
             ):
                 with temporary.open("wb") as stream:
-                    stream.write(memoryview(buf)[off : off + aligned])
+                    stream.write(frame_bytes)
                     if self._fsync:
                         stream.flush()
                         os.fsync(stream.fileno())
             elif self._fsync:
                 with temporary.open("r+b") as stream:
                     os.fsync(stream.fileno())
+            needs_dir_fsync = self._fsync and sys.platform != "win32"
             with self._lock:
                 if self._closed:
                     return False
                 stamp = temporary.stat().st_mtime_ns
-                temporary.replace(target)
+                try:
+                    temporary.replace(target)
+                except PermissionError:
+                    return False
+                if not needs_dir_fsync:
+                    self._index(key, target, size, stamp, tenant)
+                    self._writes += 1
+                    return True
+                self._next_publish_token += 1
+                publish_token = self._next_publish_token
+                clear_epoch = self._clear_epoch
+                self._publishing[key] = publish_token
+            try:
+                fd = os.open(self._root, os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            except BaseException:
+                with self._lock:
+                    if self._publishing.get(key) == publish_token:
+                        self._publishing.pop(key, None)
+                raise
+            with self._lock:
+                if self._publishing.get(key) != publish_token:
+                    return not self._closed
+                self._publishing.pop(key, None)
+                if self._closed:
+                    return False
+                if self._clear_epoch != clear_epoch:
+                    with contextlib.suppress(OSError):
+                        target.unlink(missing_ok=True)
+                    return False
                 self._index(key, target, size, stamp, tenant)
-                if self._fsync and sys.platform != "win32":
-                    fd = os.open(self._root, os.O_RDONLY)
-                    try:
-                        os.fsync(fd)
-                    finally:
-                        os.close(fd)
                 self._writes += 1
                 return True
         finally:
-            temporary.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                temporary.unlink(missing_ok=True)
 
     def _get_raw(self, kind: int, digest: bytes) -> bytes | None:
         key = self._entry_key(kind, digest)
         with self._lock:
             entry = self._lru.get(key)
-            if self._closed or entry is None:
+            if self._closed or entry is None or key in self._publishing:
                 self._misses += 1
                 return None
             path, size, mtime_ns = entry
@@ -480,17 +585,21 @@ class DiskKVStore:
             else:
                 raw = memoryview(path.read_bytes())
             data = _decode_frame(raw, kind)
-        except (FileNotFoundError, ValueError):
+        except (OSError, ValueError):
             with self._lock:
-                if not self._closed and self._lru.get(key) is entry:
+                if not self._closed and self._lru.get(key) is entry and key not in self._publishing:
                     self._remove(key)
                 self._misses += 1
             return None
         with self._lock:
-            if self._closed or self._lru.get(key) is not entry:
+            if self._closed or self._lru.get(key) is not entry or key in self._publishing:
                 self._misses += 1
                 return None
             self._lru.move_to_end(key)
+            if self._tenant_cap is not None:
+                owner = self._owners.get(key)
+                if owner is not None:
+                    self._tenant_lrus[owner].move_to_end(key)
             self._hits += 1
         return data
 
@@ -516,12 +625,16 @@ class DiskKVStore:
         with self._lock:
             if self._closed or key not in self._lru:
                 return False
-            self._remove(key)
-            return True
+            return self._remove(key)
 
     def clear(self) -> None:
         """Delete every entry tracked by this store."""
         with self._lock:
             if not self._closed:
-                while self._lru:
-                    self._remove(next(iter(self._lru)))
+                for key in list(self._publishing):
+                    with contextlib.suppress(OSError):
+                        self._entry_path(key).unlink(missing_ok=True)
+                self._publishing.clear()
+                self._clear_epoch += 1
+                for key in list(self._lru):
+                    self._remove(key)
