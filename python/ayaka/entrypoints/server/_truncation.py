@@ -1,25 +1,30 @@
 """Turn-preserving conversation truncation for opt-in over-long handling.
 
-Drops the oldest non-system turns in atomic groups (keeping assistant tool
-calls paired with their tool results) while always preserving the system prompt,
-the tool definitions and the final turn group.
+Delegates atomic turn grouping and compaction to
+:mod:`ayaka.entrypoints.server.compaction` while preserving the existing
+:func:`group_turns`, :func:`truncate_conversation`, :func:`encode_truncated_chat`,
+and :func:`render_truncated_chat` call sites.
 """
 
 from __future__ import annotations
 
-import logging
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from ayaka.core.errors import ContextLengthError
-from ayaka.entrypoints.conversation import Conversation
+from ayaka.entrypoints.server.compaction import (
+    CompactionConfig,
+    ProtocolKind,
+    compact_conversation,
+    group_exchanges,
+)
 from ayaka.tokenizers.contracts import EncodeOptions
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from ayaka.configs.tokenizer import EncodeResult
-    from ayaka.entrypoints.conversation import Turn
+    from ayaka.entrypoints.conversation import Conversation, Turn
     from ayaka.entrypoints.render.selection import PromptRenderer, RenderedChat, RenderRequest
     from ayaka.tokenizers.service import TokenizerService
 
@@ -30,31 +35,20 @@ __all__ = [
     "truncate_conversation",
 ]
 
-_LOG = logging.getLogger("ayaka.serve")
+_STRICT_LIMIT_CONFIG = CompactionConfig(
+    high_watermark=1.0,
+    target_watermark=1.0,
+    preserve_recent_exchanges=1,
+)
 
 
 def group_turns(turns: tuple[Turn, ...]) -> list[tuple[Turn, ...]]:
     """Group turns into atomic truncation units.
 
-    An assistant turn that made tool calls is grouped with all immediately
-    following ``tool`` result turns so a tool call is never separated from its
-    results.
+    An assistant turn that made tool calls is grouped with all matching
+    ``tool`` result turns so a tool call is never separated from its results.
     """
-    groups: list[tuple[Turn, ...]] = []
-    index = 0
-    total = len(turns)
-    while index < total:
-        current = turns[index]
-        if current.role == "assistant" and current.tool_calls:
-            end = index + 1
-            while end < total and turns[end].role == "tool":
-                end += 1
-            groups.append(turns[index:end])
-            index = end
-        else:
-            groups.append((current,))
-            index += 1
-    return groups
+    return [exchange.turns for exchange in group_exchanges(turns, require_user_start=False)]
 
 
 def truncate_conversation(
@@ -73,45 +67,15 @@ def truncate_conversation(
         ContextLengthError: If even the system prompt, tools and final turn group
             exceed ``max_prompt_tokens``.
     """
-    fits, initial_tokens = fits_within(conversation)
-    if fits and initial_tokens <= max_prompt_tokens:
-        return conversation, 0
-
-    groups = group_turns(conversation.turns)
-    if len(groups) <= 1:
-        raise ContextLengthError(
-            prompt_tokens=initial_tokens,
-            output_tokens=1,
-            max_context_tokens=max_prompt_tokens + 1,
-        )
-
-    # Dropping more groups never lengthens the prompt, so the fewest groups to drop is found by
-    # bisection: O(log n) renders of a long agent session instead of one per dropped group.
-    def candidate_from(start: int) -> Conversation:
-        kept = tuple(turn for group in groups[start:] for turn in group)
-        return Conversation(system=conversation.system, turns=kept, tools=conversation.tools)
-
-    low, high = 1, len(groups) - 1  # groups[0:start] dropped; the last group is always kept
-    best: tuple[Conversation, int] | None = None
-    while low <= high:
-        start = (low + high) // 2
-        candidate = candidate_from(start)
-        ok, count = fits_within(candidate)
-        if ok and count <= max_prompt_tokens:
-            best = (candidate, start)
-            high = start - 1
-        else:
-            low = start + 1
-    if best is not None:
-        candidate, start = best
-        return candidate, sum(len(group) for group in groups[:start])
-
-    _, count = fits_within(candidate_from(len(groups) - 1))
-    raise ContextLengthError(
-        prompt_tokens=count,
-        output_tokens=1,
-        max_context_tokens=max_prompt_tokens + 1,
+    compacted, report = compact_conversation(
+        conversation,
+        fits_within,
+        max_prompt_tokens=max_prompt_tokens,
+        config=_STRICT_LIMIT_CONFIG,
+        protocol="openai",
+        require_user_start=False,
     )
+    return compacted, report.dropped_turns
 
 
 def encode_truncated_chat(
@@ -120,8 +84,10 @@ def encode_truncated_chat(
     *,
     max_prompt_tokens: int,
     vouch: bool,
+    protocol: ProtocolKind = "openai",
+    config: CompactionConfig | None = None,
 ) -> EncodeResult:
-    """Truncate oldest turn groups if needed and encode ``conversation`` synchronously."""
+    """Compact oldest exchanges if needed and encode ``conversation`` synchronously."""
 
     def fits(candidate: Conversation) -> tuple[bool, int]:
         try:
@@ -133,11 +99,13 @@ def encode_truncated_chat(
         n_tokens = len(res.token_ids)
         return n_tokens <= max_prompt_tokens, n_tokens
 
-    trimmed, dropped = truncate_conversation(
-        conversation, fits, max_prompt_tokens=max_prompt_tokens
+    trimmed, _ = compact_conversation(
+        conversation,
+        fits,
+        max_prompt_tokens=max_prompt_tokens,
+        config=config if config is not None else _STRICT_LIMIT_CONFIG,
+        protocol=protocol,
     )
-    if dropped:
-        _LOG.info("truncated %d oldest turn(s) to fit %d prompt tokens", dropped, max_prompt_tokens)
     return service.encode(trimmed.template_data(), EncodeOptions(max_output_tokens=1), vouch=vouch)
 
 
@@ -147,20 +115,34 @@ def render_truncated_chat(
     *,
     max_prompt_tokens: int,
     vouch: bool,
+    protocol: ProtocolKind = "openai",
+    config: CompactionConfig | None = None,
 ) -> RenderedChat:
-    """Drop the oldest turn groups if needed, then render ``request`` with its own thinking."""
+    """Compact oldest exchanges if needed, then render ``request`` with its own thinking."""
+    cached: dict[int, tuple[Conversation, RenderedChat]] = {}
 
     def fits(candidate: Conversation) -> tuple[bool, int]:
+        use_vouch = vouch if (not vouch or candidate is request.conversation) else False
         try:
-            rendered = renderer.render(replace(request, conversation=candidate), vouch=False)
+            rendered = renderer.render(replace(request, conversation=candidate), vouch=use_vouch)
         except ContextLengthError as exc:
             return False, exc.prompt_tokens
         count = len(rendered.token_ids)
+        if use_vouch == vouch and count <= max_prompt_tokens:
+            cached[id(candidate)] = (candidate, rendered)
         return count <= max_prompt_tokens, count
 
-    trimmed, dropped = truncate_conversation(
-        request.conversation, fits, max_prompt_tokens=max_prompt_tokens
+    trimmed, _ = compact_conversation(
+        request.conversation,
+        fits,
+        max_prompt_tokens=max_prompt_tokens,
+        config=config if config is not None else _STRICT_LIMIT_CONFIG,
+        protocol=protocol,
     )
-    if dropped:
-        _LOG.info("truncated %d oldest turn(s) to fit %d prompt tokens", dropped, max_prompt_tokens)
-    return renderer.render(replace(request, conversation=trimmed), vouch=vouch)
+    entry = cached.get(id(trimmed))
+    rendered = (
+        entry[1]
+        if entry is not None and entry[0] is trimmed
+        else renderer.render(replace(request, conversation=trimmed), vouch=vouch)
+    )
+    return replace(rendered, conversation=trimmed)

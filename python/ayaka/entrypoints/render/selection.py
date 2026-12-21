@@ -51,6 +51,7 @@ class RenderedChat:
     stream_reasoning: bool
     render_fingerprint: str
     image_spans: tuple[ImageSpan, ...] = ()
+    conversation: Conversation | None = None
 
 
 def _apply_explicit_kwargs_override(

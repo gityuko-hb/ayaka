@@ -560,16 +560,22 @@ class TestStatefulResponsesHttp:
         # Verify response_id is decoupled from x-request-id on live HTTP
         pytest.importorskip("torch")
         pytest.importorskip("aiohttp")
-        from serving_support import serve
+        from serving_support import script, serve
         from tiny_model import write_tiny_gpt2
 
         checkpoint = write_tiny_gpt2(tmp_path / "tiny-id")
 
         async def check_id() -> None:
-            async with serve(checkpoint.directory) as (client, _, _):
+            async with serve(checkpoint.directory, scripts=[script("ok")]) as (client, _, _):
                 resp = await client.post(
                     "/v1/responses",
-                    json={"model": "tiny", "input": "hi", "max_output_tokens": 2, "store": True},
+                    json={
+                        "model": "tiny",
+                        "input": "hi",
+                        "max_output_tokens": 2,
+                        "temperature": 0.0,
+                        "store": True,
+                    },
                 )
                 assert resp.status == 200
                 req_id = resp.headers.get("x-request-id", "")

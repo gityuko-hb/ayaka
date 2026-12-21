@@ -71,6 +71,7 @@ from ayaka.entrypoints.conversation import (
 from ayaka.entrypoints.parsers.parameters import ToolSchemas
 from ayaka.entrypoints.render.reasoning import ThinkingRequest, parse_reasoning_effort
 from ayaka.entrypoints.render.selection import RenderRequest
+from ayaka.entrypoints.server.compaction import CompactionConfig
 from ayaka.entrypoints.server.failures import responses_code
 from ayaka.entrypoints.server.http import read_body
 from ayaka.entrypoints.server.openai.protocol import chat_logprobs, response_format
@@ -901,6 +902,7 @@ async def create_response(request: web.Request) -> web.StreamResponse:
     conversation = serving.normalized(
         base_conversation, request.headers, request_id=request[REQUEST_ID]
     )
+    is_stateful = responses.store or responses.previous_response_id is not None
     rendered = await serving.render_chat(
         RenderRequest(
             conversation=conversation,
@@ -909,7 +911,11 @@ async def create_response(request: web.Request) -> web.StreamResponse:
         ),
         max_tokens=responses.max_tokens,
         truncate=responses.truncation == "auto",
+        protocol="openai",
+        compaction=CompactionConfig() if is_stateful else None,
     )
+    if rendered.conversation is not None:
+        conversation = rendered.conversation
     prompt = rendered.token_ids
     sampling = responses.sampling.build(serving.output_tokens(len(prompt), responses.max_tokens))
     public_id = request[REQUEST_ID]

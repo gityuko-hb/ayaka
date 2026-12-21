@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from ayaka.engine.seam import EngineClient
     from ayaka.entrypoints.conversation import Conversation
     from ayaka.entrypoints.render.selection import PromptRenderer, RenderedChat, RenderRequest
+    from ayaka.entrypoints.server.compaction import CompactionConfig, ProtocolKind
     from ayaka.tokenizers.contracts import EncodeInput
     from ayaka.tokenizers.service import TokenizerService
 
@@ -95,6 +96,8 @@ class PromptPreparation:
         max_tokens: int | None = None,
         vouch: bool = True,
         truncate: bool = False,
+        protocol: ProtocolKind = "openai",
+        compaction: CompactionConfig | None = None,
     ) -> tuple[int, ...]:
         """Render a conversation with the model's chat template and tokenize it.
 
@@ -116,7 +119,13 @@ class PromptPreparation:
         """
         should_truncate = vouch and (truncate or self.config.overlong_policy == "truncate")
         if should_truncate:
-            return await self._encode_truncated(conversation, max_tokens, vouch=vouch)
+            return await self._encode_truncated(
+                conversation,
+                max_tokens,
+                vouch=vouch,
+                protocol=protocol,
+                compaction=compaction,
+            )
         token_ids, _ = await self.prepare_chat(conversation, max_tokens=max_tokens, vouch=vouch)
         if vouch and self.max_context_tokens > 0 and len(token_ids) > self.max_context_tokens:
             raise CapacityError(
@@ -126,7 +135,13 @@ class PromptPreparation:
         return token_ids
 
     async def _encode_truncated(
-        self, conversation: Conversation, max_tokens: int | None, *, vouch: bool
+        self,
+        conversation: Conversation,
+        max_tokens: int | None,
+        *,
+        vouch: bool,
+        protocol: ProtocolKind = "openai",
+        compaction: CompactionConfig | None = None,
     ) -> tuple[int, ...]:
         self.require_ready()
         service = self.tokenizer
@@ -136,7 +151,12 @@ class PromptPreparation:
             result = await asyncio.get_running_loop().run_in_executor(
                 self._preprocess,
                 lambda: encode_truncated_chat(
-                    service, conversation, max_prompt_tokens=max_prompt_tokens, vouch=vouch
+                    service,
+                    conversation,
+                    max_prompt_tokens=max_prompt_tokens,
+                    vouch=vouch,
+                    protocol=protocol,
+                    config=compaction,
                 ),
             )
         except ContextLengthError as exc:
@@ -158,6 +178,8 @@ class PromptPreparation:
         max_tokens: int | None = None,
         vouch: bool = True,
         truncate: bool = False,
+        protocol: ProtocolKind = "openai",
+        compaction: CompactionConfig | None = None,
     ) -> RenderedChat:
         """Render and tokenize a chat request with request-scoped thinking metadata.
 
@@ -179,7 +201,12 @@ class PromptPreparation:
         def run() -> RenderedChat:
             if should_truncate:
                 return render_truncated_chat(
-                    renderer, request, max_prompt_tokens=limit, vouch=vouch
+                    renderer,
+                    request,
+                    max_prompt_tokens=limit,
+                    vouch=vouch,
+                    protocol=protocol,
+                    config=compaction,
                 )
             return renderer.render(request, max_tokens=max_tokens, vouch=vouch)
 
