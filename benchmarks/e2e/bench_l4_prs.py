@@ -1,4 +1,4 @@
-"""Run the Ayaka L4 comparison from a single file. See docs/L4_VALIDATION.md."""
+"""Run the Ayaka L4 comparison from a single file."""
 
 from __future__ import annotations
 

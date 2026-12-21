@@ -93,7 +93,11 @@ engine. The following settings are optional.
 
 When serving with Prometheus, inspect `ayaka_kv_ssd_writes_dropped_total`,
 `ayaka_kv_ssd_write_errors_total` and `ayaka_kv_ssd_pending_bytes` to distinguish
-queue pressure from failed writes. Promotion counters use blocks as the unit.
+queue pressure from failed writes. Promotion counters use blocks as the unit:
+`ayaka_kv_host_promotions_total` counts raw `HostKVStore` transfers back to device
+(including non-SealKV and SealKV raw sink/window blocks), while
+`ayaka_kv_ram_promoted_blocks_total` counts committed prefix blocks restored from
+host RAM (including SealKV compressed middle blocks).
 
 At startup, Ayaka identifies each weight shard using file metadata, its safetensors header
 and samples of the tensor data. Use a separate cache directory when replacing weights in
@@ -104,9 +108,6 @@ SealKV can restore a complete snapshot when the prompt matches the saved prefix 
 block boundary. The snapshot includes the initial raw blocks (the sink), the compressed
 middle and the recent raw window. If the snapshot is incomplete or the prefix diverges,
 Ayaka reuses only matching sink blocks and recomputes the rest.
-
-See the [NVIDIA L4 validation guide](L4_VALIDATION.md) for MoE parity checks, SealKV
-restart tests and a five-format KV benchmark.
 
 For the optional Rust scheduler, install a Rust toolchain and build the Python extension
 from the workspace in this checkout:

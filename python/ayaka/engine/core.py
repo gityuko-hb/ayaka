@@ -38,12 +38,13 @@ call that found out and from every call after it, rather than keep running on st
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import threading
 import time
 from collections import deque
 from dataclasses import replace
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from ayaka.core.errors import EngineDeadError, EngineError, InvalidRequestError
 from ayaka.core.params import SamplingParams
@@ -125,6 +126,7 @@ class EngineCore:
         dtype: str = "",
         backends: tuple[str, ...] = (),
         cuda_graph: bool = False,
+        metric_collectors: tuple[tuple[Any, Any], ...] = (),
     ) -> None:
         self._scheduler = scheduler
         self._runner: ModelRunner | None = runner
@@ -141,6 +143,7 @@ class EngineCore:
         self._dtype = dtype
         self._backends = backends
         self._cuda_graph = cuda_graph
+        self._metric_collectors = metric_collectors
         self._families: dict[RequestId, tuple[RequestId, ...]] = {}
         self._families_lock = threading.Lock()
         self._recorder = recorder
@@ -883,6 +886,10 @@ class EngineCore:
         if disk_prefix is not None:
             disk_prefix.close()
         self._kv.detach_storage()
+        for registry, collector in self._metric_collectors:
+            with contextlib.suppress(KeyError):
+                registry.unregister(collector)
+        self._metric_collectors = ()
         self._input.compiler.close()
         self._tokenizer.close()
         if runner is not None:
