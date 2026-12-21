@@ -235,3 +235,6 @@ src/
 # request or issue, with the environment, the spread and the command (AGENTS.md, CONTRIBUTING.md).
 benchmarks/results/
 benchmarks/history/
+
+# Public NVIDIA L4 validation guide
+!docs/L4_VALIDATION.md

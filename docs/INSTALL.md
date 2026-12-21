@@ -105,6 +105,9 @@ block boundary. The snapshot includes the initial raw blocks (the sink), the com
 middle and the recent raw window. If the snapshot is incomplete or the prefix diverges,
 Ayaka reuses only matching sink blocks and recomputes the rest.
 
+See the [NVIDIA L4 validation guide](L4_VALIDATION.md) for MoE parity checks, SealKV
+restart tests and a five-format KV benchmark.
+
 For the optional Rust scheduler, install a Rust toolchain and build the Python extension
 from the workspace in this checkout:
 
