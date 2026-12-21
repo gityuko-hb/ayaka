@@ -571,3 +571,34 @@ def test_full_queue_rejects_launch_before_input_staging(monkeypatch: pytest.Monk
     scheduler.update(runner.collect(runner.launch(next_step)))
     stack.kv.check_integrity()
     assert _run(stack)["a"] == greedy_reference(stack.state, stack.config, prompt, 5)
+
+
+@pytest.mark.parametrize(("free", "expected"), [(0, ()), (8, (1,)), (32, (1, 2, 4))])
+def test_sealkv_graph_fallback_respects_workspace(
+    monkeypatch: pytest.MonkeyPatch, free: int, expected: tuple[int, ...]
+) -> None:
+    from types import SimpleNamespace
+
+    from ayaka.execution import runner as runner_module
+    from ayaka.ops.backends.cuda import kernels
+
+    runner = build_tiny_stack().runner
+    spec = SimpleNamespace(block_size=16, num_kv_heads=1, head_dim=64)
+    row_bytes = runner.builder.max_blocks * 16 * 64 * 64
+    monkeypatch.setattr(runner, "_sealkv_manager", SimpleNamespace(spec=spec))
+    monkeypatch.setattr(kernels, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free * row_bytes // 2, 2**30))
+    if not expected:
+        assert runner.capture_graphs((1, 2, 4)) == []
+        return
+
+    class CapturedError(Exception):
+        pass
+
+    def capture(*args: Any, **kwargs: Any) -> None:
+        assert tuple(kwargs["buckets"]) == expected
+        raise CapturedError
+
+    monkeypatch.setattr(runner_module, "GraphRunner", capture)
+    with pytest.raises(CapturedError):
+        runner.capture_graphs((1, 2, 4))

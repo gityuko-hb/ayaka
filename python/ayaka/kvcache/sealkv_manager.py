@@ -633,6 +633,7 @@ class SealKVSessionManager:
             row_positions=graph_bufs.row_positions[:bucket],
             is_decode=True,
             slot_mapping=graph_bufs.slot_mapping[:bucket],
+            graph_mode=True,
         )
 
     def can_run_ahead_request(self, request_id: str) -> bool:
@@ -772,6 +773,7 @@ class SealKVStepAdapter:
     has_sealed: bool = True
     host_rows: tuple[int, ...] | None = None
     host_lengths: tuple[int, ...] | None = None
+    graph_mode: bool = False
 
     def has_layer(self, layer_id: int) -> bool:
         return layer_id in self.layer_id_to_idx
@@ -816,6 +818,7 @@ class SealKVStepAdapter:
                 scale=scale,
                 window=window,
                 sinks=sinks,
+                graph_mode=self.graph_mode,
             )
         else:
             self.pool.ragged_attend(
