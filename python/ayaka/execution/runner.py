@@ -638,6 +638,10 @@ class ModelRunner:
                 if ring is not None:
                     ring.wait_builder_h2d()
                 inputs = self._builder.build(step, resolved_drafts)
+                if self._sealkv_manager is None and not any(inputs.logit_counts):
+                    # A non-final prefill chunk has no sampled-token readback. Its pinned
+                    # input buffers may still be in flight when the next step reuses them.
+                    self._readback.staged()
                 if ring is not None:
                     if step.prev_token_sources:
                         ring.chain_prev_tokens(
@@ -882,6 +886,11 @@ class ModelRunner:
         save_prefill_checkpoints(step, capture, self._state_pool, self._state_checkpoints)
         count = int(inputs.logit_rows.shape[0])
         if count == 0:
+            if self._sealkv_manager is not None:
+                # A chunk without readback can release raw slots while sealing is
+                # still queued. Fence the last consumer before the next build
+                # reuses the ring. Decode and graph replay have their own fences.
+                self._readback.staged()
             return 0, [], hidden
         logits = self._model.compute_logits(hidden.index_select(0, inputs.logit_rows))
         draft_by_req = {

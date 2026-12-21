@@ -80,6 +80,18 @@ class TestRequiredRows:
 
 
 class TestAgainstTheReference:
+    def test_chunk_without_logits_fences_pinned_inputs(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        stack = build_tiny_stack(max_tokens_per_step=8)
+        stack.scheduler.add_request(_request("a", _prompt(5, 17), max_tokens=1))
+        events: list[str] = []
+        readback = stack.runner._readback
+        monkeypatch.setattr(readback, "staged", lambda: events.append("record"))
+        monkeypatch.setattr(readback, "wait_staged", lambda: events.append("wait"))
+        _run(stack)
+        assert events[:5] == ["wait", "record", "wait", "record", "wait"]
+
     def test_one_request_with_one_chunk(self) -> None:
         stack = build_tiny_stack(max_tokens_per_step=64)
         prompt = _prompt(1, 9)
