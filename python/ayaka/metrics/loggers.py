@@ -152,7 +152,7 @@ class PrometheusStatLogger:
         )
         self._host_promotions = Counter(
             "ayaka_kv_host_promotions_total",
-            "KV blocks promoted from host RAM back to device",
+            "Raw HostKVStore blocks promoted back to device (excludes SealKV sealed middle)",
             registry=self.registry,
         )
         self._step = Histogram(

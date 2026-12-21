@@ -30,9 +30,10 @@ package stays cheap and a command line that only prints help never loads it.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from ayaka.core.errors import CapacityError, ConfigError, ModelLoadError
 from ayaka.device.capabilities import device_capabilities
@@ -988,10 +989,8 @@ def build_engine(
             )
         except BaseException:
             for registry, collector in registered_collectors:
-                try:
+                with contextlib.suppress(KeyError):
                     registry.unregister(collector)
-                except KeyError:
-                    pass
             raise
     except BaseException:
         if kv.disk_prefix is not None:
