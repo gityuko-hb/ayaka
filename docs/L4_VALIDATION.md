@@ -1,11 +1,86 @@
 # Validate MoE and KV caching on an NVIDIA L4
 
-Use two checkouts. [A](https://github.com/gityuko-hb/ayaka/pull/244) changes MoE dispatch
+[A](https://github.com/gityuko-hb/ayaka/pull/244) changes MoE dispatch
 independently. [H](https://github.com/gityuko-hb/ayaka/pull/251) includes B through H.
 Running H alone leaves A untested. These instructions describe a validation procedure.
 Record L4 results in the relevant pull request.
 
-## Prepare a clean Linux host
+## Run all eight PRs automatically
+
+On a clean Linux machine with Git, uv and a CUDA 13.0 compatible driver, select one
+idle L4 and set `SSD` to an existing private, writable directory on local SSD storage.
+Use a fresh directory for the commands below. Review the PR heads before running their
+code. Use an isolated GPU instance without production credentials. The runner fetches
+the current heads from GitHub and checks out each revision in a detached worktree.
+It never pushes or merges branches.
+
+```bash
+set -euo pipefail
+: "${SSD:?Set SSD to a private SSD directory}"
+export CUDA_VISIBLE_DEVICES=0
+git clone --depth=1 --branch feat/metrics-kv-tier-counters https://github.com/gityuko-hb/ayaka.git ayaka-l4-runner
+cd ayaka-l4-runner
+runner=benchmarks/e2e/bench_l4_prs.py
+uv run --no-project --python 3.13 "$runner" --plan
+uv run --no-project --python 3.13 "$runner" --out "$SSD/ayaka-run-01"
+```
+
+The first run installs one locked environment after verifying identical dependencies
+across all nine revisions. By default the runner downloads pinned snapshots of
+[Llama 3.2 1B Instruct](https://huggingface.co/unsloth/Llama-3.2-1B-Instruct/tree/5a8abab4a5d6f164389b1079fb721cfab8d7126c)
+and [Writing Thunder](https://huggingface.co/DavidAU/Qwen3-MOE-4x0.6B-2.4B-Writing-Thunder/tree/eefad94adc46e7d2b001761f08d737f3a45861f9).
+Review the model licenses and access requirements. To use existing local snapshots,
+append `--dense /path/to/llama --moe /path/to/writing-thunder` to the run command.
+Both directories need config.json, tokenizer.json and safetensors weights.
+Allow room for PyTorch, the uv and Hugging Face caches, checkpoints and SSD records.
+
+### What runs
+
+| Jobs | Workload |
+| --- | --- |
+| 90 | Live main and each of #244–#251, each with two models and five codecs. Every process uses FP16 compute, Torch ops, one active request and no prefix reuse. Dense enables decode graphs. Paged MoE uses eager execution, 48 expert slots and no host-computed routes. |
+| 2 | Main and A each compare 200 single-token partial-hit and warm-hit pairs after warm-up. A mismatch on A is a failure. Main records the baseline. |
+| 8 | One focused pytest group per PR including GPU tests on A, G and H. Inspect skip counts and the test logs. |
+| 24 | Dense first request and restart in separate processes, with 513 prompt tokens, a private 128 MiB store and fsync enabled. E and F exercise auto. G and H exercise all five codecs. |
+
+The main matrix uses 513 input tokens, 16 output tokens, two warm-ups and six timed
+requests alternating between two prompts. Adjust `--length`, `--tokens`, `--repeats`
+and `--slots` before a fresh run. Use an even repeat count. The SSD probes always use
+512 reusable tokens plus one token to compute logits. The graph replay count shows whether capture
+was actually used. The Torch path does not test a native CUDA build.
+
+### Read or resume a run
+
+Start with `report.md` in the output directory. `summary.csv` contains per-case medians,
+IQR widths and nearest-rank p95. `summary.json` includes the job list and outstanding
+checks. `manifest.json` records the SHA of every head, runtime and model fingerprints.
+See `logs/nvidia-smi.log` for driver details. Keep `logs/`, `raw/` and `ssd/` private.
+They can contain local paths, generated IDs and unencrypted model activations.
+
+- Compare each revision with main using the same model and codec. Deltas use
+  `100 × (candidate / main − 1)`. Lower TTFT and higher decode tokens/s are better.
+  An ID difference against auto measures divergence on the same revision.
+  Check the corresponding parent before attributing a change to one stacked PR.
+- `DIFF` flags token changes against main. `MISMATCH` flags an A dispatch or SSD
+  parity failure. `NO_REUSE` means restart lacked a disk hit or did not reuse all 512 tokens.
+  `NO_BASE` means a matching reference is unavailable. `ERROR` points to a failed
+  worker or test group. `PENDING` means the job has not finished.
+- A nonzero exit can indicate a completed report with findings. Setup failures stop
+  before the matrix. Review the setup log. Individual job failures leave the rest
+  of the matrix running. Reports refresh after each job. To continue an interrupted
+  run on the same host, use the original script and directory.
+
+```bash
+uv run --no-project --python 3.13 "$runner" --out "$SSD/ayaka-run-01" --resume
+```
+
+Resume checks the saved script, worktrees, runtime and model fingerprints. It uses
+the original workload and retries unfinished jobs and execution errors. Start a new
+directory to remeasure completed cases or evaluate new commits. Greedy parity on
+two prompts cannot establish overall model quality. Restart probes cover process
+boundaries, with no simulation of power loss or SSD wear.
+
+## Manual checks for individual changes
 
 Use Bash, Git, uv, Python 3.13 and a driver compatible with the CUDA 13.0 PyTorch build.
 Select one idle L4. Set `SSD` to an absolute path on a trusted local SSD before starting.
