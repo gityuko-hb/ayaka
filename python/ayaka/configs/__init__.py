@@ -30,6 +30,12 @@ if TYPE_CHECKING:
         SchedulingPolicyName,
     )
     from ayaka.configs.server import DEFAULT_PORT, OverlongPolicy, ServerConfig
+    from ayaka.configs.session import (
+        DEFAULT_SESSION_MAX_BYTES,
+        DEFAULT_SESSION_MAX_ENTRIES,
+        DEFAULT_SESSION_TTL_SECONDS,
+        SessionConfig,
+    )
     from ayaka.configs.speculative import (
         SPECULATIVE_CONTROLLERS,
         SPECULATIVE_METHODS,
@@ -51,6 +57,9 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DEFAULT_PORT",
+    "DEFAULT_SESSION_MAX_BYTES",
+    "DEFAULT_SESSION_MAX_ENTRIES",
+    "DEFAULT_SESSION_TTL_SECONDS",
     "REMOVED_FLAGS",
     "SPECULATIVE_CONTROLLERS",
     "SPECULATIVE_METHODS",
@@ -78,6 +87,7 @@ __all__ = [
     "SchedulerConfig",
     "SchedulingPolicyName",
     "ServerConfig",
+    "SessionConfig",
     "SpecialTokenPolicyName",
     "SpeculativeConfig",
     "SpeculativeController",
@@ -111,6 +121,12 @@ _EXPORTS = {
         "SchedulingPolicyName",
     ),
     "server": ("DEFAULT_PORT", "OverlongPolicy", "ServerConfig"),
+    "session": (
+        "DEFAULT_SESSION_MAX_BYTES",
+        "DEFAULT_SESSION_MAX_ENTRIES",
+        "DEFAULT_SESSION_TTL_SECONDS",
+        "SessionConfig",
+    ),
     "speculative": (
         "SPECULATIVE_CONTROLLERS",
         "SPECULATIVE_METHODS",

@@ -20,6 +20,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal, cast
 
 from ayaka.configs.base import ConfigMixin
+from ayaka.configs.session import (
+    DEFAULT_SESSION_MAX_ENTRIES,
+    DEFAULT_SESSION_TTL_SECONDS,
+    SessionConfig,
+)
 from ayaka.core.errors import ConfigError
 
 if TYPE_CHECKING:
@@ -104,6 +109,10 @@ class ServerConfig(ConfigMixin):
     overlong_policy: OverlongPolicy = "reject"
     mcp_enabled: bool = False
     mcp_allow_write: bool = False
+    session_dir: str | None = None
+    session_max_entries: int = DEFAULT_SESSION_MAX_ENTRIES
+    session_max_mb: int = 128
+    session_ttl_seconds: float = DEFAULT_SESSION_TTL_SECONDS
 
     def __post_init__(self) -> None:
         if self.tool_strict_level not in ("auto", "function", "parameter"):  # pyright: ignore[reportUnnecessaryComparison]
@@ -168,6 +177,23 @@ class ServerConfig(ConfigMixin):
                 "REQUIRED",
                 "non-loopback --mcp requires --api-key or --admin-api-key",
             )
+        if self.session_dir is not None and (
+            not isinstance(self.session_dir, str) or not self.session_dir.strip()  # pyright: ignore[reportUnnecessaryIsInstance]
+        ):
+            raise ConfigError("server.session_dir", "INVALID", "must be a non-empty directory path")
+        _int(self.session_max_entries, "server.session_max_entries", 1, None)
+        _int(self.session_max_mb, "server.session_max_mb", 1, None)
+        _seconds(self.session_ttl_seconds, "server.session_ttl_seconds", allow_zero=False)
+
+    @property
+    def session(self) -> SessionConfig:
+        """Session-store settings derived from the server configuration."""
+        return SessionConfig(
+            max_sessions=self.session_max_entries,
+            max_bytes=self.session_max_mb * _MIB,
+            ttl_seconds=self.session_ttl_seconds,
+            persist_dir=Path(self.session_dir) if self.session_dir is not None else None,
+        )
 
     @property
     def is_loopback(self) -> bool:

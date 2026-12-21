@@ -14,7 +14,7 @@ the code or ask before assuming either way.
 | `GET /v1/models` | OpenAI | each served name with `max_model_len`, `max_context_tokens` (what one request can hold on this machine), `prefix_cache` and, when detected from the chat template, `suggested_tool_call_parser` |
 | `POST /v1/chat/completions` | OpenAI Chat Completions | streaming, tools, `n`, logprobs, `response_format` |
 | `POST /v1/completions` | OpenAI Completions | streaming; `echo` and `suffix` are refused; `prompt_logprobs` (not with streaming) |
-| `POST /v1/responses` | OpenAI Responses | stateless: `previous_response_id` and `conversation` are refused; `n` must be 1 |
+| `POST /v1/responses` | OpenAI Responses | stateful via `previous_response_id` and `store` (bounded in-memory LRU/TTL by default, opt-in `--session-dir` on disk); `GET` and `DELETE /v1/responses/{response_id}` inspect or remove stored responses; `conversation` is refused; `n` must be 1 |
 | `POST /v1/messages` | Anthropic Messages | streaming, tools, `system` messages inside `messages`; `n` must be 1 |
 | `POST /v1/messages/count_tokens` | Anthropic | the prompt length of a Messages request |
 | `POST /tokenize` | vLLM's shape | `prompt` or chat `messages` to `{count, max_model_len, tokens}`; `token_strs` with `return_token_strs` |
@@ -196,7 +196,8 @@ ignored with a debug log line. The tables below are generated from the table the
 | `text` | read | text.format: json_object or json_schema, enforced |
 | `truncation` | read | disabled (default) or auto to drop oldest turns to fit context |
 | `n` | read | one answer per request; 1 only |
-| `store` | read | true is refused: this server stores no responses |
+| `store` | read | retain response in the session store for previous_response_id (false by default for standalone requests) |
+| `previous_response_id` | read | continue a stored response without resending prior conversation turns |
 | `metadata` | read | echoed in the response object |
 | `reasoning` | read | reasoning.effort or reasoning.enabled controls request-scoped thinking |
 | `stream_options` | ignore | accounting, caching and output-selection fields with no effect here |
@@ -208,8 +209,7 @@ ignored with a debug log line. The tables below are generated from the table the
 | `background` | refuse | not available on this server |
 | `prompt` | refuse | not available on this server |
 | `max_tool_calls` | refuse | not available on this server |
-| `previous_response_id` | invalid | this server keeps no conversation state; send the whole conversation in input |
-| `conversation` | invalid | this server keeps no conversation state; send the whole conversation in input |
+| `conversation` | invalid | named conversation objects are not supported; use previous_response_id |
 
 `POST /v1/messages`
 

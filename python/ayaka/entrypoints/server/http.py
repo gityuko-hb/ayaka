@@ -90,6 +90,7 @@ _ROUTE_LABELS: Final = (
     "/v1/messages",
     "/v1/messages/count_tokens",
     "/v1/responses",
+    "/v1/responses/{id}",
     "/tokenize",
     "/detokenize",
     "/generate",
@@ -115,7 +116,11 @@ def _renderer(path: str) -> ErrorRenderer:
 
 
 def _route_label(request: web.Request) -> str:
-    return request.path if request.path in _ROUTE_LABELS else "other"
+    if request.path in _ROUTE_LABELS:
+        return request.path
+    if request.path.startswith("/v1/responses/"):
+        return "/v1/responses/{id}"
+    return "other"
 
 
 @web.middleware
@@ -214,7 +219,7 @@ def _cors_origin(config: ServerConfig, request: web.Request) -> str | None:
 def _preflight_headers(request: web.Request) -> dict[str, str]:
     asked = request.headers.get("Access-Control-Request-Headers", "")
     return {
-        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
         "Access-Control-Allow-Headers": asked or "Authorization, Content-Type, x-api-key",
         "Access-Control-Max-Age": "600",
     }
@@ -284,6 +289,8 @@ def create_app(serving: Serving, *, stop_event: asyncio.Event | None = None) -> 
     app.router.add_post("/v1/chat/completions", openai_chat.create_chat_completion)
     app.router.add_post("/v1/completions", openai_chat.create_completion)
     app.router.add_post("/v1/responses", openai_responses.create_response)
+    app.router.add_get("/v1/responses/{response_id}", openai_responses.get_response)
+    app.router.add_delete("/v1/responses/{response_id}", openai_responses.delete_response)
     app.router.add_post("/v1/messages", anthropic_messages.create_message)
     app.router.add_post("/v1/messages/count_tokens", anthropic_messages.count_tokens)
     app.router.add_post("/tokenize", create_tokenize)
