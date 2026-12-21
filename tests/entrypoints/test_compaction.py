@@ -3,16 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import contextlib
 import itertools
 import random
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from ayaka.configs.server import ServerConfig
+from ayaka.configs.tokenizer import TokenizerConfig
 from ayaka.core.errors import ContextLengthError
+from ayaka.core.multimodal import VisionSpec
 from ayaka.entrypoints.conversation import Conversation, ToolCall, ToolSpec, Turn
 from ayaka.entrypoints.parsers.output import OutputFormat
+from ayaka.entrypoints.render.selection import PromptRenderer, RenderRequest
+from ayaka.entrypoints.server._truncation import render_truncated_chat
 from ayaka.entrypoints.server.compaction import (
     CompactionConfig,
     ProtocolKind,
@@ -20,9 +27,17 @@ from ayaka.entrypoints.server.compaction import (
     group_exchanges,
     verify_protocol_invariants,
 )
+from ayaka.multimodal.png import make_ide_screenshot_png
+from ayaka.multimodal.preprocess import image_token_count
+from ayaka.tokenizers.contracts import EncodeOptions
+from ayaka.tokenizers.service import TokenizerService
+from tokenizer_fakes import BOS, MODEL_VOCAB, SPECIALS, FakeTokenizer, loaded_for
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, Mapping, Sequence
     from pathlib import Path
+
+    from ayaka.tokenizers.ports import DecodeStreamLike
 
 pytestmark = pytest.mark.unit
 
@@ -314,6 +329,90 @@ class TestWatermarkPrefixStability:
         assert compaction_events >= 2
         assert stable_prefix_turns >= 10
 
+    def test_watermark_fallback_finds_minimal_hard_cut(self) -> None:
+        """When target_watermark cannot be reached, fallback finds minimal cut for max_prompt."""
+        turns = (
+            Turn(role="user", text="u0"),
+            Turn(role="user", text="u1"),
+            Turn(role="user", text="u2"),
+            Turn(role="user", text="u3"),
+        )
+        costs = {id(turns[0]): 30, id(turns[1]): 10, id(turns[2]): 10, id(turns[3]): 80}
+        conv = Conversation(system=None, turns=turns)
+        _, measure = _cost_measure(costs)
+        cfg = CompactionConfig(
+            high_watermark=0.90,
+            target_watermark=0.70,
+            preserve_recent_exchanges=1,
+        )
+
+        compacted, report = compact_conversation(
+            conv, measure, max_prompt_tokens=100, config=cfg, protocol="openai"
+        )
+        assert report.dropped_exchanges == 1
+        assert report.after_tokens == 100
+        assert compacted.turns == turns[1:]
+
+    def test_render_truncated_chat_avoids_double_render_on_fast_path(self) -> None:
+        service = TokenizerService(
+            TokenizerConfig("fake", mode="hf"),
+            max_model_len=256,
+            model_vocab_size=MODEL_VOCAB,
+            loaded=loaded_for(FakeTokenizer()),
+        )
+        renderer = PromptRenderer(service)
+        orig_render = renderer.render
+        calls: list[bool] = []
+
+        def spy_render(
+            req: RenderRequest, *, max_tokens: int | None = None, vouch: bool = True
+        ) -> Any:
+            calls.append(vouch)
+            return orig_render(req, max_tokens=max_tokens, vouch=vouch)
+
+        renderer.render = spy_render  # type: ignore[method-assign]
+
+        conv = Conversation(system="sys", turns=(Turn(role="user", text="short question"),))
+        rendered = render_truncated_chat(
+            renderer,
+            RenderRequest(conversation=conv),
+            max_prompt_tokens=200,
+            vouch=True,
+            config=CompactionConfig(),
+        )
+        assert calls == [True]
+        assert rendered.conversation == conv
+        assert service.take_vouched(rendered.token_ids, EncodeOptions(max_output_tokens=1)) == (
+            rendered.token_ids
+        )
+
+        # When compaction occurs, probes use vouch=False and only the final render vouches.
+        calls.clear()
+        long_conv = Conversation(
+            system="sys",
+            turns=(
+                Turn(role="user", text="old " + "x" * 180),
+                Turn(role="assistant", text="reply " + "y" * 180),
+                Turn(role="user", text="final"),
+            ),
+        )
+        compacted_rendered = render_truncated_chat(
+            renderer,
+            RenderRequest(conversation=long_conv),
+            max_prompt_tokens=200,
+            vouch=True,
+            config=CompactionConfig(),
+        )
+        assert compacted_rendered.conversation is not None
+        assert len(compacted_rendered.conversation.turns) == 1
+        assert calls[0] is True
+        assert calls[-1] is True
+        assert False in calls
+        assert (
+            service.take_vouched(compacted_rendered.token_ids, EncodeOptions(max_output_tokens=1))
+            == compacted_rendered.token_ids
+        )
+
 
 class TestFuzzProtocolInvariants:
     @pytest.mark.parametrize("protocol", ["openai", "anthropic"])
@@ -372,8 +471,8 @@ class TestAnthropicHttpCompaction:
         pytest.importorskip("aiohttp")
         from serving_support import script, serve, write_long_gpt2
 
-        checkpoint_dir = write_long_gpt2(tmp_path / "long-gpt2")
-        tool_def = {
+        checkpoint_dir = write_long_gpt2(tmp_path / "long-gpt2", positions=512)
+        read_tool = {
             "name": "read_file",
             "description": "read a file",
             "input_schema": {
@@ -381,13 +480,21 @@ class TestAnthropicHttpCompaction:
                 "properties": {"path": {"type": "string"}},
             },
         }
+        grep_tool = {
+            "name": "grep_code",
+            "description": "search code",
+            "input_schema": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+            },
+        }
         payload = {
             "model": "tiny",
             "max_tokens": 16,
             "system": "be concise",
-            "tools": [tool_def],
+            "tools": [read_tool, grep_tool],
             "messages": [
-                {"role": "user", "content": "old request " + "x" * 180},
+                {"role": "user", "content": "old request " + "x" * 260},
                 {
                     "role": "assistant",
                     "content": [
@@ -396,7 +503,13 @@ class TestAnthropicHttpCompaction:
                             "id": "call_old_1",
                             "name": "read_file",
                             "input": {"path": "a.py"},
-                        }
+                        },
+                        {
+                            "type": "tool_use",
+                            "id": "call_old_2",
+                            "name": "grep_code",
+                            "input": {"query": "old_sym"},
+                        },
                     ],
                 },
                 {
@@ -405,16 +518,68 @@ class TestAnthropicHttpCompaction:
                         {
                             "type": "tool_result",
                             "tool_use_id": "call_old_1",
-                            "content": "contents " + "y" * 180,
-                        }
+                            "content": "old_res_1 " + "y" * 260,
+                        },
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "call_old_2",
+                            "content": "old_res_2",
+                        },
+                        {"type": "text", "text": "summarize old"},
                     ],
                 },
-                {"role": "assistant", "content": "done reading"},
+                {"role": "assistant", "content": "old summary"},
+                {"role": "user", "content": "recent request"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "call_keep_1",
+                            "name": "read_file",
+                            "input": {"path": "b.py"},
+                        },
+                        {
+                            "type": "tool_use",
+                            "id": "call_keep_2",
+                            "name": "grep_code",
+                            "input": {"query": "keep_sym"},
+                        },
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "call_keep_1",
+                            "content": "keep_res_1",
+                        },
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "call_keep_2",
+                            "content": "keep_res_2",
+                        },
+                    ],
+                },
+                {"role": "assistant", "content": "recent summary"},
                 {"role": "user", "content": "latest question"},
             ],
         }
 
         async def main() -> None:
+            # Verify the uncompacted payload genuinely exceeds max_model_len=512.
+            async with serve(
+                checkpoint_dir,
+                output_format=OutputFormat.resolve(tool_calls="hermes"),
+                scripts=[script("unused")],
+                num_blocks=None,
+                config=ServerConfig(overlong_policy="reject"),
+            ) as (client, _, engine):
+                rejected = await client.post("/v1/messages", json=payload)
+                assert rejected.status == 400
+                assert engine.requests == []
+
             cfg = ServerConfig(overlong_policy="truncate")
             async with serve(
                 checkpoint_dir,
@@ -422,12 +587,295 @@ class TestAnthropicHttpCompaction:
                 scripts=[script("Short answer.")],
                 num_blocks=None,
                 config=cfg,
-            ) as (client, _, _):
+            ) as (client, _, engine):
                 resp = await client.post("/v1/messages", json=payload)
                 assert resp.status == 200, await resp.text()
                 body = await resp.json()
                 assert body["role"] == "assistant"
                 assert body["content"][0]["text"] == "Short answer."
+                assert len(engine.requests) == 1
+                prompt_ids = engine.requests[0].prompt
+                assert isinstance(prompt_ids, tuple)
+                assert len(prompt_ids) < 512
+
+                decoded = FakeTokenizer().decode(prompt_ids)
+                assert "<|im_start|>tools\nread_file,grep_code<|im_end|>" in decoded
+                assert "<|im_start|>system\nbe concise<|im_end|>" in decoded
+                for dropped_text in (
+                    "old request",
+                    "old_res_1",
+                    "old_res_2",
+                    "summarize old",
+                    "old summary",
+                    "a.py",
+                    "old_sym",
+                ):
+                    assert dropped_text not in decoded
+                for kept_text in (
+                    "recent request",
+                    "b.py",
+                    "keep_sym",
+                    "keep_res_1",
+                    "keep_res_2",
+                    "recent summary",
+                    "latest question",
+                ):
+                    assert kept_text in decoded
+                assert (
+                    "<|im_start|>system\nbe concise<|im_end|>\n<|im_start|>user\nrecent request"
+                    in decoded
+                )
+
+        asyncio.run(main())
+
+    @pytest.mark.parametrize("route", ["/v1/chat/completions", "/v1/messages", "/v1/responses"])
+    def test_multimodal_compaction_drops_stale_images(self, tmp_path: Path, route: str) -> None:
+        pytest.importorskip("torch")
+        pytest.importorskip("aiohttp")
+        from aiohttp.test_utils import TestClient, TestServer
+
+        from ayaka.engine.build import build_engine
+        from ayaka.entrypoints.server.http import create_app
+        from ayaka.entrypoints.server.serving import Serving
+        from fake_engine import FakeEngine, script
+        from serving_support import write_long_gpt2
+        from tiny_model import tiny_engine_config
+
+        image_token = 260
+        image_marker = "<image>"
+        vision_table: tuple[bytes, ...] = (
+            *(bytes([i]) for i in range(256)),
+            *(s.encode() for s in SPECIALS),
+            image_marker.encode(),
+        )
+        vision_spec = VisionSpec(
+            family="qwen3_5",
+            image_token_id=image_token,
+            patch_size=16,
+            spatial_merge_size=2,
+            min_pixels=4096,
+            max_pixels=65536,
+        )
+
+        class _VisionTokenizer(FakeTokenizer):
+            @property
+            def vocab_size(self) -> int:
+                return 261
+
+            @property
+            def max_token_id(self) -> int:
+                return 260
+
+            @property
+            def valid_token_ids(self) -> frozenset[int]:
+                return frozenset(range(261))
+
+            def apply_chat_template(
+                self,
+                messages: Sequence[Mapping[str, Any]],
+                *,
+                tools: Sequence[Mapping[str, Any]] | None = None,
+                add_generation_prompt: bool = True,
+                chat_template: str | None = None,
+                **kwargs: Any,
+            ) -> str:
+                del tools, chat_template, kwargs
+                parts: list[str] = []
+                for message in messages:
+                    content = message["content"]
+                    if isinstance(content, list):
+                        rendered = "".join(
+                            image_marker
+                            if part.get("type") == "image"
+                            else str(part.get("text", ""))
+                            for part in content
+                        )
+                    else:
+                        rendered = str(content)
+                    parts.append(f"<|im_start|>{message['role']}\n{rendered}<|im_end|>\n")
+                if add_generation_prompt:
+                    parts.append("<|im_start|>assistant\n")
+                return "".join(parts)
+
+            def encode(self, text: str, *, add_special_tokens: bool = True) -> list[int]:
+                self.encode_calls += 1
+                ids: list[int] = []
+                i = 0
+                while i < len(text):
+                    if text.startswith(image_marker, i):
+                        ids.append(image_token)
+                        i += len(image_marker)
+                    else:
+                        ids.extend(text[i].encode())
+                        i += 1
+                return [BOS, *ids] if add_special_tokens else ids
+
+            def decode(
+                self,
+                ids: Sequence[int] | int,
+                *,
+                skip_special_tokens: bool = False,
+                spaces_between_special_tokens: bool = True,
+            ) -> str:
+                del spaces_between_special_tokens
+                seq = [ids] if isinstance(ids, int) else list(ids)
+                special = set(SPECIALS.values())
+                return b"".join(
+                    vision_table[i] for i in seq if not (skip_special_tokens and i in special)
+                ).decode("utf-8", errors="replace")
+
+            def new_decode_stream(
+                self, *, skip_special_tokens: bool = False
+            ) -> DecodeStreamLike | None:
+                del skip_special_tokens
+                return None
+
+            def get_vocab(self) -> dict[str, int]:
+                return {**{str(i): i for i in range(260)}, image_marker: image_token}
+
+            def get_decoded_vocab(self) -> tuple[bytes, ...]:
+                return vision_table
+
+            def token_bytes_table(self) -> tuple[bytes, ...]:
+                return vision_table
+
+        checkpoint_dir = write_long_gpt2(tmp_path / "vision-compact-gpt2", positions=512)
+        old_png = make_ide_screenshot_png(64, 64)
+        new_png = make_ide_screenshot_png(32, 32)
+        assert old_png != new_png
+        old_b64 = base64.b64encode(old_png).decode("ascii")
+        new_b64 = base64.b64encode(new_png).decode("ascii")
+        expected_tokens, expected_grid = image_token_count(32, 32, vision_spec)
+
+        if route == "/v1/chat/completions":
+            payload: dict[str, Any] = {
+                "model": "tiny",
+                "max_tokens": 8,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": f"data:image/png;base64,{old_b64}"},
+                            },
+                            {"type": "text", "text": "old image " + "x" * 450},
+                        ],
+                    },
+                    {"role": "assistant", "content": "noted"},
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": f"data:image/png;base64,{new_b64}"},
+                            },
+                            {"type": "text", "text": "describe new"},
+                        ],
+                    },
+                ],
+            }
+        elif route == "/v1/messages":
+            payload = {
+                "model": "tiny",
+                "max_tokens": 8,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": "image/png",
+                                    "data": old_b64,
+                                },
+                            },
+                            {"type": "text", "text": "old image " + "x" * 450},
+                        ],
+                    },
+                    {"role": "assistant", "content": "noted"},
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": "image/png",
+                                    "data": new_b64,
+                                },
+                            },
+                            {"type": "text", "text": "describe new"},
+                        ],
+                    },
+                ],
+            }
+        else:
+            payload = {
+                "model": "tiny",
+                "max_output_tokens": 8,
+                "truncation": "auto",
+                "input": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "input_image",
+                                "image_url": f"data:image/png;base64,{old_b64}",
+                            },
+                            {"type": "input_text", "text": "old image " + "x" * 450},
+                        ],
+                    },
+                    {"role": "assistant", "content": "noted"},
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "input_image",
+                                "image_url": f"data:image/png;base64,{new_b64}",
+                            },
+                            {"type": "input_text", "text": "describe new"},
+                        ],
+                    },
+                ],
+            }
+
+        @contextlib.asynccontextmanager
+        async def serve_vision() -> AsyncGenerator[tuple[TestClient[Any, Any], FakeEngine]]:
+            core = build_engine(
+                tiny_engine_config(checkpoint_dir, num_blocks=600),
+                tokenizer=loaded_for(_VisionTokenizer(), stream=False),
+            )
+            info = replace(core.info, vision=vision_spec)
+            llm = FakeEngine(info, [script("ok")])
+            serving = Serving(ServerConfig(overlong_policy="truncate"), model_name="tiny")
+            serving.attach(llm, core.tokenizer)
+            server = TestServer(create_app(serving), handler_cancellation=True)
+            try:
+                async with TestClient(server) as client:
+                    yield client, llm
+            finally:
+                await llm.shutdown()
+                core.shutdown()
+
+        async def main() -> None:
+            async with serve_vision() as (client, engine):
+                resp = await client.post(route, json=payload)
+                assert resp.status == 200, await resp.text()
+                assert len(engine.requests) == 1
+                req = engine.requests[0]
+                assert [img.data for img in req.images] == [new_png]
+                assert len(req.image_spans) == 1
+                span = req.image_spans[0]
+                assert span.image_index == 0
+                assert span.token_count == expected_tokens
+                assert span.grid_thw == expected_grid
+                assert isinstance(req.prompt, tuple)
+                assert req.prompt[span.token_offset : span.token_offset + span.token_count] == (
+                    (image_token,) * expected_tokens
+                )
+                assert req.prompt.count(image_token) == expected_tokens
 
         asyncio.run(main())
 

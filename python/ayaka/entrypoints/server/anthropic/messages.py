@@ -267,6 +267,8 @@ async def create_message(request: web.Request) -> web.StreamResponse:
         max_tokens=message.max_tokens,
         protocol="anthropic",
     )
+    if rendered.conversation is not None:
+        conversation = rendered.conversation
     prompt = rendered.token_ids
     sampling = message.sampling.build(serving.output_tokens(len(prompt), message.max_tokens))
     public_id = request[REQUEST_ID]

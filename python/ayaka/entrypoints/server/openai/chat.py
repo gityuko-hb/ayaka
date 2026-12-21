@@ -340,6 +340,8 @@ async def create_chat_completion(request: web.Request) -> web.StreamResponse:
         max_tokens=chat.max_tokens,
         protocol="openai",
     )
+    if rendered.conversation is not None:
+        conversation = rendered.conversation
     prompt = rendered.token_ids
     sampling = chat.sampling.build(serving.output_tokens(len(prompt), chat.max_tokens))
     public_id = request[REQUEST_ID]
