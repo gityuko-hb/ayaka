@@ -6,7 +6,7 @@ import heapq
 from collections import OrderedDict
 from dataclasses import dataclass
 from itertools import batched
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
 import torch
 from torch.nn import functional
@@ -19,6 +19,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
 __all__ = ["ExpertPool", "PagedExpertPool", "PagedExpertStats"]
+
+#: Routes up to which the experts' weights are gathered into one batched product.
+_GATHER_MAX_ROUTES: Final = 32
 
 
 class _IndexedRows(Protocol):
@@ -829,9 +832,24 @@ class PagedExpertPool:
                     act = functional.silu(hidden[..., :inner]) * hidden[..., inner:]
                     each.index_copy_(0, sub_idx, functional.linear(act, dn_w))
                 return
+            if num_group_routes > _GATHER_MAX_ROUTES:
+                # Prefill: gathering would copy an expert's weights once per route. Multiply each
+                # expert's rows in place instead, as the backend does with resident experts.
+                inner = self.intermediate_size
+                order = torch.tensor(flat_indices, dtype=torch.long, device=rows.device)
+                taken = rows[order // top_k]
+                start = 0
+                for eid in experts_group:
+                    slot = self._key_to_slot[layer_idx, eid]
+                    stop = start + len(positions[eid])
+                    hidden = functional.linear(taken[start:stop], self.gate_up[slot])
+                    act = functional.silu(hidden[..., :inner]) * hidden[..., inner:]
+                    each.index_copy_(0, order[start:stop], functional.linear(act, self.down[slot]))
+                    start = stop
+                return
             idx_t = torch.tensor(flat_indices, dtype=torch.long, device=rows.device)
             slot_t = torch.tensor(slot_ids, dtype=torch.int32, device=rows.device)
-            chunk = min(self.capacity, 32)
+            chunk = min(self.capacity, _GATHER_MAX_ROUTES)
             for start in range(0, slot_t.numel(), chunk):
                 sub_idx = idx_t[start : start + chunk]
                 vals = expert_rows_fn(
