@@ -185,7 +185,11 @@ def parse_responses_request(body: JsonObject) -> ResponsesRequest:
         builder.system(instructions)
     _input(body, builder)
     has_tools = body.has("tools")
-    tools, choice, constrained, strict = _tools(body, builder)
+    tools, choice, constrained, strict = _tools(
+        body,
+        builder,
+        allow_deferred=previous_response_id is not None and not has_tools,
+    )
     max_tokens = body.integer("max_output_tokens")
     echo: dict[str, object] = {
         "instructions": instructions,
@@ -351,7 +355,9 @@ def _parts(value: object, where: str) -> str:
     return text
 
 
-def _tools(body: JsonObject, builder: ConversationBuilder) -> tuple[bool, object, str, bool]:
+def _tools(
+    body: JsonObject, builder: ConversationBuilder, *, allow_deferred: bool = False
+) -> tuple[bool, object, str, bool]:
     """Add the function tools; return ``(offered, echoed choice, constrained choice, strict)``.
 
     The constrained choice is ``"auto"``, ``"required"`` or the one function's name. Only an
@@ -373,18 +379,24 @@ def _tools(body: JsonObject, builder: ConversationBuilder) -> tuple[bool, object
     elif choice not in ("auto", "none"):
         raise _invalid("tool_choice", "must be auto, none, required or a tool")
     tools = body.objects("tools")
-    if not tools and constrained != "auto":
-        raise _invalid("tool_choice", "forces a call but the request has no function tools")
     offered = False
     strict = False
+    tool_names: set[str] = set()
     for tool in tools:
         if tool.string("type") != "function":
             _LOG.info("leaving out tool of type %r: only its provider can run it", tool.raw("type"))
             continue
         strict = strict or tool.flag("strict")
+        name = tool.text("name")
         parameters = tool.child("parameters") or JsonObject({})
-        builder.tool(ToolSpec(tool.text("name"), tool.string("description"), parameters.data))
+        builder.tool(ToolSpec(name, tool.string("description"), parameters.data))
+        tool_names.add(name)
         offered = True
+    if not offered and constrained != "auto":
+        if not allow_deferred:
+            raise _invalid("tool_choice", "forces a call but the request has no function tools")
+    elif offered and constrained not in ("auto", "required") and constrained not in tool_names:
+        raise _invalid("tool_choice", f"names {constrained!r}, which is not among the tools")
     if choice == "none":
         return False, echoed, "auto", False
     return offered, echoed, constrained, strict
@@ -802,6 +814,26 @@ def _assistant_turn_from_items(items: Sequence[dict[str, object]]) -> Turn | Non
     return Turn(role="assistant", text=joined, tool_calls=tuple(calls))
 
 
+def _inherited_strict(prior_tools: list[object]) -> bool:
+    return any(
+        isinstance(item, dict)
+        and cast("dict[str, object]", item).get("type") == "function"
+        and bool(cast("dict[str, object]", item).get("strict"))
+        for item in prior_tools
+    )
+
+
+def _echo_tools_from_specs(tools: Sequence[ToolSpec]) -> list[dict[str, object]]:
+    result: list[dict[str, object]] = []
+    for tool in tools:
+        entry: dict[str, object] = {"type": "function", "name": tool.name}
+        if tool.description is not None:
+            entry["description"] = tool.description
+        entry["parameters"] = dict(tool.parameters)
+        result.append(entry)
+    return result
+
+
 def _append_assistant_turn(conversation: Conversation, turn: Turn | None) -> Conversation:
     if turn is None:
         return conversation
@@ -822,6 +854,8 @@ async def create_response(request: web.Request) -> web.StreamResponse:
     serving.check_model(responses.model)
     base_conversation = responses.conversation
     tools_enabled = responses.tools
+    output = responses.output
+    echo = dict(responses.echo)
     if responses.previous_response_id is not None:
         prior = serving.sessions.get(responses.previous_response_id)
         if prior is None:
@@ -835,6 +869,35 @@ async def create_response(request: web.Request) -> web.StreamResponse:
                 f"response belongs to model {prior.model!r}, not {serving.model_name!r}",
             )
         base_conversation, tools_enabled = _merge_prior_conversation(prior.conversation, responses)
+        if output.tool_choice != "auto":
+            if not base_conversation.tools:
+                raise _invalid("tool_choice", "forces a call but the request has no function tools")
+            if responses.named_tool_choice and not any(
+                tool.name == output.tool_choice for tool in base_conversation.tools
+            ):
+                raise _invalid(
+                    "tool_choice",
+                    f"names {output.tool_choice!r}, which is not among the tools",
+                )
+        # Keep echoed instructions/tools aligned with inherited session state when omitted.
+        if not responses.has_instructions:
+            if "instructions" in prior.response_body:
+                echo["instructions"] = prior.response_body["instructions"]
+            elif prior.conversation.system is not None:
+                echo["instructions"] = prior.conversation.system
+        if not responses.has_tools:
+            raw_prior_tools = prior.response_body.get("tools")
+            prior_tools = (
+                list(cast("list[object]", raw_prior_tools))
+                if isinstance(raw_prior_tools, list)
+                else None
+            )
+            if prior_tools is not None:
+                echo["tools"] = prior_tools
+            elif base_conversation.tools:
+                echo["tools"] = _echo_tools_from_specs(base_conversation.tools)
+            if tools_enabled and prior_tools is not None:
+                output = dataclasses.replace(output, strict=_inherited_strict(prior_tools))
     conversation = serving.normalized(
         base_conversation, request.headers, request_id=request[REQUEST_ID]
     )
@@ -860,7 +923,7 @@ async def create_response(request: web.Request) -> web.StreamResponse:
         tools_in_prompt=bool(conversation.tools),
         parallel_tool_calls=responses.parallel_tool_calls,
         structured=serving.constraint(
-            responses.output,
+            output,
             conversation,
             tools=tools_enabled,
             parallel_tool_calls=responses.parallel_tool_calls,
@@ -877,7 +940,7 @@ async def create_response(request: web.Request) -> web.StreamResponse:
         response_id,
         created,
         serving.model_name,
-        responses.echo,
+        echo,
         truncation=responses.truncation,
         previous_response_id=responses.previous_response_id,
         store=responses.store,
