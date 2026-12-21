@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import math
 import os
 import re
 import shutil
@@ -233,8 +234,8 @@ class DiskKVStore:
         self._clear_epoch = 0
         self._closed = False
         self._lock = threading.RLock()
-        if ttl_seconds is not None and not (ttl_seconds > 0):
-            raise ValueError("ttl_seconds must be positive when set")
+        if ttl_seconds is not None and not (math.isfinite(ttl_seconds) and ttl_seconds > 0):
+            raise ValueError("ttl_seconds must be positive and finite when set")
         self._ttl_ns: int | None = (
             max(1, int(ttl_seconds * 1e9)) if ttl_seconds is not None else None
         )
@@ -335,7 +336,7 @@ class DiskKVStore:
         """Return True if a KV block for ``digest`` is currently indexed in this store."""
         key = self._entry_key(DiskEntryKind.KV_BLOCK, digest)
         with self._lock:
-            if self._closed or key not in self._lru:
+            if self._closed or key not in self._lru or key in self._publishing:
                 return False
             if self._ttl_ns is not None and time.time_ns() - self._lru[key][2] >= self._ttl_ns:
                 self._remove(key)
@@ -354,7 +355,6 @@ class DiskKVStore:
         return self._root / f"{key}.ayk"
 
     def _remove(self, key: str) -> bool:
-        self._publishing.pop(key, None)
         try:
             self._lru[key][0].unlink(missing_ok=True)
         except PermissionError:
@@ -363,6 +363,7 @@ class DiskKVStore:
         return True
 
     def _forget(self, key: str) -> None:
+        self._publishing.pop(key, None)
         _, size, _ = self._lru.pop(key)
         self._used_bytes -= size
         if self._tenant_cap is not None:
@@ -387,15 +388,13 @@ class DiskKVStore:
             # Evict this tenant first, before enforcing the global LRU budget.
             while self._tenant_usage.get(owner, 0) > self._tenant_cap:
                 victim = next(iter(tenant_lru))
-                if victim == key:
-                    break
-                if self._remove(victim):
+                if victim != key and victim not in self._publishing and self._remove(victim):
                     self._evictions += 1
                     continue
                 for cand in list(tenant_lru):
                     if self._tenant_usage.get(owner, 0) <= self._tenant_cap:
                         break
-                    if cand in (victim, key):
+                    if cand == key or cand in self._publishing:
                         continue
                     if self._remove(cand):
                         self._evictions += 1
@@ -411,7 +410,11 @@ class DiskKVStore:
         with self._lock:
             if self._closed:
                 return 0
-            expired = [k for k, (_, _, ts) in self._lru.items() if (now_ns - ts) >= self._ttl_ns]
+            expired = [
+                k
+                for k, (_, _, ts) in self._lru.items()
+                if k not in self._publishing and (now_ns - ts) >= self._ttl_ns
+            ]
             for key in expired:
                 if self._remove(key):
                     removed += 1
@@ -435,15 +438,13 @@ class DiskKVStore:
     def _trim(self, protect_key: str | None = None) -> None:
         while self._used_bytes > self._max_bytes:
             victim = next(iter(self._lru))
-            if victim == protect_key:
-                break
-            if self._remove(victim):
+            if victim != protect_key and victim not in self._publishing and self._remove(victim):
                 self._evictions += 1
                 continue
             for cand in list(self._lru):
                 if self._used_bytes <= self._max_bytes:
                     break
-                if cand in (victim, protect_key):
+                if cand == protect_key or cand in self._publishing:
                     continue
                 if self._remove(cand):
                     self._evictions += 1
@@ -540,14 +541,12 @@ class DiskKVStore:
                         self._publishing.pop(key, None)
                 raise
             with self._lock:
-                if self._publishing.get(key) != publish_token:
-                    return not self._closed
-                self._publishing.pop(key, None)
-                if self._closed:
+                is_current = self._publishing.get(key) == publish_token
+                if is_current:
+                    self._publishing.pop(key, None)
+                if self._closed or self._clear_epoch != clear_epoch:
                     return False
-                if self._clear_epoch != clear_epoch:
-                    with contextlib.suppress(OSError):
-                        target.unlink(missing_ok=True)
+                if not is_current:
                     return False
                 self._index(key, target, size, stamp, tenant)
                 self._writes += 1

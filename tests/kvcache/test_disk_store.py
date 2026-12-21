@@ -297,3 +297,81 @@ def test_permission_error_on_replace_and_eviction_keeps_used_bytes_exact(
     monkeypatch.undo()
     assert store.delete(k2)
     assert store.stats().used_bytes == sum(p.stat().st_size for p in tmp_path.glob("*.ayk"))
+
+
+@pytest.mark.parametrize(
+    "bad_ttl",
+    [0, 0.0, -1, -0.5, float("nan"), float("inf"), float("-inf")],
+)
+def test_invalid_ttl_seconds_raises_value_error(tmp_path: Path, bad_ttl: float) -> None:
+    with pytest.raises(ValueError, match="ttl_seconds"):
+        DiskKVStore(tmp_path, ttl_seconds=bad_ttl)
+
+
+def test_permission_error_in_tenant_eviction_prune_and_clear(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    now = time.time_ns()
+    monkeypatch.setattr(time, "time_ns", lambda: now)
+
+    tenant_a = b"a" * 16
+    tenant_b = b"b" * 16
+    k1, k2, k3, k4 = b"1" * 16, b"2" * 16, b"3" * 16, b"4" * 16
+    store = DiskKVStore(
+        tmp_path,
+        max_bytes=10 * DISK_KV_ALIGN_BYTES,
+        min_free_bytes=0,
+        max_tenant_bytes=2 * DISK_KV_ALIGN_BYTES,
+        ttl_seconds=10.0,
+    )
+    assert store.put_block(k1, b"a1", tenant=tenant_a)
+    assert store.put_block(k2, b"a2", tenant=tenant_a)
+    assert store.put_block(k3, b"b3", tenant=tenant_b)
+
+    real_unlink = Path.unlink
+    locked: set[str] = {f"kv_{k1.hex()}.ayk"}
+
+    def guarded_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self.name in locked:
+            raise PermissionError(f"locked: {self.name}")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", guarded_unlink)
+
+    # Tenant A eviction skips locked k1 and evicts k2 instead; accounting stays exact.
+    assert store.put_block(k4, b"a4", tenant=tenant_a)
+    assert store.get_block(k1) == b"a1"
+    assert store.get_block(k2) is None
+    assert store.get_block(k3) == b"b3"
+    assert store.get_block(k4) == b"a4"
+    assert store._tenant_usage == {
+        tenant_a: 2 * DISK_KV_ALIGN_BYTES,
+        tenant_b: DISK_KV_ALIGN_BYTES,
+    }
+    assert store.stats().used_bytes == sum(p.stat().st_size for p in tmp_path.glob("*.ayk"))
+
+    # Expire all entries; prune_expired removes unlocked k3 & k4, leaves locked k1 intact.
+    monkeypatch.setattr(time, "time_ns", lambda: now + 20_000_000_000)
+    assert store.prune_expired() == 2
+    assert store.stats().num_entries == 1
+    assert store._tenant_usage == {tenant_a: DISK_KV_ALIGN_BYTES}
+    assert store.stats().used_bytes == sum(p.stat().st_size for p in tmp_path.glob("*.ayk"))
+
+    # Reset TTL and add k3 again, then clear while k1 is still locked.
+    monkeypatch.setattr(time, "time_ns", lambda: now + 21_000_000_000)
+    assert store.put_block(k3, b"b3-new", tenant=tenant_b)
+    store.clear()
+    assert store.stats().num_entries == 1
+    assert store._tenant_usage == {tenant_a: DISK_KV_ALIGN_BYTES}
+    assert store.stats().used_bytes == sum(p.stat().st_size for p in tmp_path.glob("*.ayk"))
+
+    # Once k1 is unlocked, clear() removes it cleanly.
+    locked.clear()
+    store.clear()
+    assert store.stats().num_entries == 0
+    assert store.stats().used_bytes == 0
+    assert store._tenant_usage == {}
+    assert store._tenant_lrus == {}
+    assert not list(tmp_path.glob("*.ayk"))
