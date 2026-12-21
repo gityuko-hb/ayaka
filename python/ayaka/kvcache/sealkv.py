@@ -34,7 +34,8 @@ from ayaka.utils.validation import require_int
 if TYPE_CHECKING:
     from torch import Tensor
 
-    from ayaka.kvcache.storage.spec import KVSpec
+    from ayaka.kvcache.storage.pool import KVPool
+    from ayaka.kvcache.storage.spec import KVGroup, KVSpec
 
 __all__ = [
     "SEALKV_BLOCK_SIZE",
@@ -902,6 +903,26 @@ class SealKVPool:
         if not cuda_kernels.is_available():
             return False
         return cuda_kernels.set_l2_persist_window(self._raw_k, hit_ratio=hit_ratio)
+
+    def raw_pool_view(self, group: KVGroup) -> KVPool:
+        """Share the physical ring with host transfers without allocating another KV pool."""
+        from dataclasses import replace
+
+        from ayaka.kvcache.storage.pool import KVPool
+        from ayaka.ops.kvcache import RAW_CODEC
+
+        raw = replace(group, spec=replace(group.spec, codec=RAW_CODEC))
+        return KVPool(
+            raw, self.num_raw_blocks, device=self._raw_k.device, backing=(self._raw_k, self._raw_v)
+        )
+
+    def raw_block_tensors(self, block_id: int) -> tuple[Tensor, Tensor]:
+        """K and V across all layers of a physical raw block."""
+        return self._raw_k[:, block_id], self._raw_v[:, block_id]
+
+    def sealed_block_tensors(self, block_id: int) -> tuple[Tensor, Tensor]:
+        """Packed uint8 K and V across all layers of a physical sealed block."""
+        return self._sealed_k[:, block_id], self._sealed_v[:, block_id]
 
     def buffers(self, layer_id: int) -> SealKVBuffers:
         """Return per-layer raw + sealed VRAM buffer views."""

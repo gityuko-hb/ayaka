@@ -192,6 +192,8 @@ def grant_chunk(
         The tokens the request now has room for, 0 if none.
     """
     request_id = request.request_id
+    if prefix is not None and prefix.num_tokens:
+        size = kv.prefix_chunk_size(prefix, size)
     if kv.allocate(request_id, size, prefix):
         return size
     held = (
