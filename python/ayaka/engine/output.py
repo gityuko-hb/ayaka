@@ -80,6 +80,8 @@ class _Family:
     cache_written_tokens: int = 0
     accepted_prediction_tokens: int = 0
     rejected_prediction_tokens: int = 0
+    # Sent once on the first output emitted for this family (then ``prompt_sent``).
+    prompt_sent: bool = False
     # With prompt_logprobs: the first sequence's, until an output carries them (then ``sent``).
     prompt_logprobs: tuple[TokenLogprob, ...] | None = None
     prompt_logprobs_sent: bool = False
@@ -390,12 +392,15 @@ class OutputProcessor:
         finished: bool,
         error: ErrorInfo | None = None,
     ) -> RequestOutput:
+        prompt_token_ids: tuple[TokenId, ...] | None = None
+        if not family.prompt_sent:
+            prompt_token_ids, family.prompt_sent = family.prompt, True
         prompt_logprobs: tuple[TokenLogprob, ...] | None = None
         if family.prompt_logprobs is not None and not family.prompt_logprobs_sent:
             prompt_logprobs, family.prompt_logprobs_sent = family.prompt_logprobs, True
         return RequestOutput(
             request_id=family.parent,
-            prompt_token_ids=family.prompt,
+            prompt_token_ids=prompt_token_ids,
             outputs=outputs,
             finished=finished,
             usage=family.usage(),
