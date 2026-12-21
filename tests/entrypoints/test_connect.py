@@ -516,10 +516,12 @@ def _check(checkpoint: Path, record: str, *, key: str | None = None, **server: A
         async with serve(
             checkpoint,
             tokenizer=loaded_for(tokenizer, stream=False),
-            output_format=OutputFormat.resolve(tool_calls="hermes", tokenizer=tokenizer),
             max_tokens_per_step=128,
             num_blocks=600,
-            **server,
+            **{
+                "output_format": OutputFormat.resolve(tool_calls="hermes", tokenizer=tokenizer),
+                **server,
+            },
         ) as (client, _, _):
             base = str(client.make_url("")).rstrip("/")
             info = ServerInfo(base, key, "tiny")
@@ -555,6 +557,25 @@ class TestCheck:
         assert results == {1: True, 2: True, 3: True, 4: True, 5: True, 6: True, 7: None}, details
         assert report.ok
         assert report.as_json()["protocol"] == TOOLS[record].protocol
+
+    @pytest.mark.parametrize("record", ["claude-code", "codex", "opencode"])
+    def test_an_answer_that_is_still_reasoning_is_not_a_failure(
+        self, long_checkpoint: Path, record: str
+    ) -> None:
+        # The text step asks for 16 tokens: a model that thinks first spends them all on that.
+        from ayaka.entrypoints.parsers.output import OutputFormat
+        from tokenizer_fakes import ToolTokenizer
+
+        fmt = OutputFormat.resolve(
+            reasoning="deepseek_r1", tool_calls="hermes", tokenizer=ToolTokenizer()
+        )
+        report = _check(long_checkpoint, record, output_format=fmt)
+
+        text = report.steps[2]
+        assert text.name == "text"
+        assert text.ok, text.detail
+        assert "0 characters" in text.detail
+        assert "still reasoning" in text.detail
 
     def test_agy_check_probes_real_mcp_endpoint(self, long_checkpoint: Path) -> None:
         from ayaka.configs.server import ServerConfig

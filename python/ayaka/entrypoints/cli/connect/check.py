@@ -308,6 +308,22 @@ def _text_of(protocol: Protocol, answer: Mapping[str, object]) -> str:
     return content if isinstance(content, str) else ""
 
 
+def _reasoning_tokens(protocol: Protocol, answer: Mapping[str, object]) -> int:
+    """Reasoning the answer holds: a thinking model may spend a short answer on it alone.
+
+    Counted in tokens where the protocol reports them, in characters for Anthropic's blocks.
+    """
+    if protocol == "anthropic":
+        blocks = _objects(answer.get("content"))
+        return sum(len(str(b.get("thinking") or "")) for b in blocks if b.get("type") == "thinking")
+    key = "output_tokens_details" if protocol == "openai-responses" else "completion_tokens_details"
+    usage = answer.get("usage")
+    details = cast("dict[str, object]", usage).get(key) if isinstance(usage, dict) else None
+    if not isinstance(details, dict):
+        return 0
+    return _number(cast("dict[str, object]", details).get("reasoning_tokens"))
+
+
 def _call_of(protocol: Protocol, answer: Mapping[str, object]) -> tuple[str, object] | None:
     """``(name, arguments)`` of the first call, arguments decoded from JSON when they are text."""
     if protocol == "anthropic":
@@ -468,14 +484,17 @@ def run_check(
     status, body = client.post(
         path, _text_request(record.protocol, server.model, stream=False), record.protocol
     )
-    text = _text_of(record.protocol, json_object(body) or {}) if status == 200 else ""
+    said = (json_object(body) or {}) if status == 200 else {}
+    text = _text_of(record.protocol, said)
+    wrote = bool(text.strip()) or _reasoning_tokens(record.protocol, said) > 0
     steps.append(
         CheckStep(
             3,
             "text",
-            bool(text.strip()),
-            f"{path} answered {_answered(status, body)} with {len(text)} characters of text",
-            None if text.strip() else "the server log names this request's error",
+            wrote,
+            f"{path} answered {_answered(status, body)} with {len(text)} characters of text"
+            + ("" if text.strip() or not wrote else "; the model was still reasoning"),
+            None if wrote else "the server log names this request's error",
         )
     )
 
