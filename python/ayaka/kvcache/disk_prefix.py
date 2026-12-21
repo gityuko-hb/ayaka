@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import queue
 import struct
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
+from ayaka.core.errors import UnsupportedFeatureError
 from ayaka.utils.torch_utils import require_torch
 
 if TYPE_CHECKING:
@@ -27,6 +30,16 @@ _MAX_SAFETENSORS_HEADER = 64 * 1024 * 1024
 _SAMPLE_WINDOW = 64 * 1024
 _DEFAULT_SSD_READ_BPS = 1.2e9
 _DEFAULT_H2D_BPS = 8.0e9
+_MAX_STAGING_BUFFERS = 64
+
+
+@dataclass(slots=True)
+class _StagedBuffer:
+    """Pinned host staging buffer shared between async worker and concurrent readers."""
+
+    tensor: Tensor
+    event: Any
+    refs: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +62,21 @@ class DiskPrefixStats:
     ewma_prefill_tok_per_sec: float | None
 
 
+def _read_exact(stream: Any, n: int, name: str) -> bytes:
+    """Read exactly ``n`` bytes, handling short reads and raising on premature EOF."""
+    if n <= 0:
+        return b""
+    chunks: list[bytes] = []
+    remaining = n
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            raise ValueError(f"truncated safetensors checkpoint in {name}")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+
+
 def _hash_safetensors_fast(path: Path, hasher: Any) -> None:
     """Fingerprint a safetensors shard in <1 ms via JSON header + 3 data boundary samples."""
     st = path.stat()
@@ -56,18 +84,16 @@ def _hash_safetensors_fast(path: Path, hasher: Any) -> None:
     hasher.update(path.name.encode())
     hasher.update(struct.pack("<QQ", size, st.st_mtime_ns))
     with path.open("rb") as stream:
-        raw_len = stream.read(8)
-        if len(raw_len) != 8:
-            raise ValueError(f"truncated safetensors header in {path.name}")
+        raw_len = _read_exact(stream, 8, path.name)
         (hdr_len,) = struct.unpack("<Q", raw_len)
         if hdr_len == 0 or hdr_len > min(size - 8, _MAX_SAFETENSORS_HEADER):
             raise ValueError(f"invalid safetensors header length {hdr_len} in {path.name}")
         hasher.update(raw_len)
-        hasher.update(stream.read(hdr_len))
+        hasher.update(_read_exact(stream, hdr_len, path.name))
         data_start = 8 + hdr_len
         data_len = size - data_start
         if data_len <= 3 * _SAMPLE_WINDOW:
-            hasher.update(stream.read(data_len))
+            hasher.update(_read_exact(stream, data_len, path.name))
         else:
             # Sample start, middle, and tail of tensor payload to catch in-place rewrites.
             for offset in (
@@ -76,7 +102,7 @@ def _hash_safetensors_fast(path: Path, hasher: Any) -> None:
                 size - _SAMPLE_WINDOW,
             ):
                 stream.seek(offset)
-                hasher.update(stream.read(_SAMPLE_WINDOW))
+                hasher.update(_read_exact(stream, _SAMPLE_WINDOW, path.name))
 
 
 class DiskPrefix:
@@ -103,8 +129,18 @@ class DiskPrefix:
         namespace = hashlib.sha256(b"ayaka-prefix-v2")
         namespace.update(identity.encode())
         # Paths and model config alone are insufficient when a checkpoint is replaced in place.
+        if directory.suffix.lower() == ".gguf":
+            raise UnsupportedFeatureError(
+                "disk KV does not support GGUF checkpoints yet",
+                context={"features": ("disk_kv", "gguf")},
+            )
         weights = sorted(directory.glob("*.safetensors"))
         if not weights:
+            if directory.is_dir() and any(directory.glob("*.gguf")):
+                raise UnsupportedFeatureError(
+                    "disk KV does not support GGUF checkpoints yet",
+                    context={"features": ("disk_kv", "gguf")},
+                )
             raise ValueError("disk KV requires a local safetensors checkpoint")
         for path in weights:
             if verify_weights == "full":
@@ -116,9 +152,14 @@ class DiskPrefix:
         self._namespace = namespace.digest()
 
         self._lock = threading.Lock()
-        # key -> (bytes | Tensor, cuda_event | None, nbytes) for read-your-writes consistency.
+        # key -> (bytes | _StagedBuffer, cuda_event | None, nbytes) for read-your-writes.
         self._pending: dict[bytes, tuple[Any, Any, int]] = {}
         self._pending_bytes = 0
+        self._reserved: set[bytes] = set()
+        self._reserved_bytes = 0
+        self._staging_pool: dict[int, deque[tuple[Tensor, Any]]] = {}
+        self._staging_pool_bytes = 0
+        self._staging_pool_count = 0
         self._d2h_streams: dict[int, Any] = {}
         self._queue: queue.Queue[tuple[bytes, Any, Any, int, bytes] | None] = queue.Queue()
         self._closed = False
@@ -158,9 +199,65 @@ class DiskPrefix:
         return stream
 
     @staticmethod
+    def _validate_tenant(tenant: bytes) -> None:
+        if tenant and len(tenant) != 16:
+            raise ValueError("a quota identity must contain 16 bytes")
+
+    def _acquire_staging_buffer(self, total_bytes: int) -> Tensor:
+        torch = require_torch(capability="disk_kv")
+        ready: Tensor | None = None
+        pending_pair: tuple[Tensor, Any] | None = None
+        with self._lock:
+            bucket = self._staging_pool.get(total_bytes)
+            if bucket:
+                for idx, (buf, ev) in enumerate(bucket):
+                    if ev is None or ev.query():
+                        del bucket[idx]
+                        self._staging_pool_count -= 1
+                        self._staging_pool_bytes -= total_bytes
+                        if not bucket:
+                            del self._staging_pool[total_bytes]
+                        ready = buf
+                        break
+                else:
+                    pending_pair = bucket.popleft()
+                    self._staging_pool_count -= 1
+                    self._staging_pool_bytes -= total_bytes
+                    if not bucket:
+                        del self._staging_pool[total_bytes]
+        if ready is not None:
+            return ready
+        if pending_pair is not None:
+            buf, ev = pending_pair
+            if ev is not None:
+                ev.synchronize()
+            return buf
+        return torch.empty(total_bytes, dtype=torch.uint8, pin_memory=True)
+
+    def _return_staging_buffer_locked(self, buf: Tensor, event: Any) -> None:
+        nbytes = int(buf.numel()) * int(buf.element_size())
+        if (
+            self._closed
+            or self._staging_pool_count >= _MAX_STAGING_BUFFERS
+            or self._staging_pool_bytes + nbytes > self._max_pending_bytes
+        ):
+            return
+        self._staging_pool.setdefault(nbytes, deque()).append((buf, event))
+        self._staging_pool_count += 1
+        self._staging_pool_bytes += nbytes
+
+    def _release_staged_ref(self, buf: _StagedBuffer, event: Any) -> None:
+        with self._lock:
+            buf.refs -= 1
+            if buf.refs == 0:
+                self._return_staging_buffer_locked(buf.tensor, event)
+
+    @staticmethod
     def _materialize_bytes(data: Any, event: Any) -> bytes:
         if event is not None:
             event.synchronize()
+        if isinstance(data, _StagedBuffer):
+            return bytes(data.tensor.numpy().tobytes())
         if isinstance(data, (bytes, bytearray)):
             return bytes(data)
         return bytes(data.numpy().tobytes())
@@ -187,36 +284,47 @@ class DiskPrefix:
                     if key in self._pending:
                         del self._pending[key]
                         self._pending_bytes = max(0, self._pending_bytes - nbytes)
+                if isinstance(data, _StagedBuffer):
+                    if event is not None:
+                        with contextlib.suppress(RuntimeError):
+                            if not event.query():
+                                event.synchronize()
+                    self._release_staged_ref(data, event)
                 self._queue.task_done()
 
     def _enqueue_or_write(
         self, key: bytes, data: Any, event: Any, nbytes: int, tenant: bytes
     ) -> bool:
-        if tenant and len(tenant) != 16:
-            raise ValueError("a quota identity must contain 16 bytes")
+        self._validate_tenant(tenant)
         if not self._async_writes:
+            with self._lock:
+                if self._closed:
+                    return False
             try:
                 raw = self._materialize_bytes(data, event)
                 wrote = self.store.put_block(key, key + raw, tenant=tenant)
                 with self._lock:
+                    if self._closed:
+                        return False
                     self._writes_queued += 1
                     self._writes_completed += int(wrote)
                     self._writes_dropped += int(not wrote)
                 return wrote
             except OSError as exc:
                 with self._lock:
-                    self._write_errors += 1
+                    if not self._closed:
+                        self._write_errors += 1
                 _LOG.warning("disk KV write failed (%s)", exc)
                 return False
 
         with self._lock:
             if self._closed:
                 return False
-            if key in self._pending or self.store.contains_block(key):
+            if key in self._pending or key in self._reserved or self.store.contains_block(key):
                 return False
             if (
-                len(self._pending) >= self._max_pending_writes
-                or self._pending_bytes + nbytes > self._max_pending_bytes
+                len(self._pending) + len(self._reserved) >= self._max_pending_writes
+                or self._pending_bytes + self._reserved_bytes + nbytes > self._max_pending_bytes
             ):
                 self._writes_dropped += 1
                 return False
@@ -228,10 +336,16 @@ class DiskPrefix:
 
     def write(self, digest: bytes, blocks: tuple[Tensor, Tensor], *, tenant: bytes = b"") -> None:
         """Snapshot ``blocks`` to SSD asynchronously (or synchronously if disabled)."""
+        self._validate_tenant(tenant)
         torch = require_torch(capability="disk_kv")
         key = self._key(digest)
         with self._lock:
-            if self._closed or key in self._pending or self.store.contains_block(key):
+            if (
+                self._closed
+                or key in self._pending
+                or key in self._reserved
+                or self.store.contains_block(key)
+            ):
                 return
         total_bytes = sum(int(t.numel()) * int(t.element_size()) for t in blocks)
         if total_bytes <= 0:
@@ -239,29 +353,83 @@ class DiskPrefix:
         if self._async_writes and blocks[0].device.type == "cuda":
             with self._lock:
                 if (
-                    len(self._pending) >= self._max_pending_writes
-                    or self._pending_bytes + total_bytes > self._max_pending_bytes
+                    self._closed
+                    or key in self._pending
+                    or key in self._reserved
+                    or self.store.contains_block(key)
+                ):
+                    return
+                if (
+                    len(self._pending) + len(self._reserved) >= self._max_pending_writes
+                    or self._pending_bytes + self._reserved_bytes + total_bytes
+                    > self._max_pending_bytes
                 ):
                     self._writes_dropped += 1
                     return
-            device = blocks[0].device
-            stream = self._d2h_stream(device)
-            current = torch.cuda.current_stream(device)
-            stream.wait_stream(current)
-            staged = torch.empty(total_bytes, dtype=torch.uint8, pin_memory=True)
-            offset = 0
-            with torch.cuda.stream(stream):
-                for tensor in blocks:
-                    flat = tensor.detach().contiguous().view(torch.uint8).reshape(-1)
-                    flat.record_stream(stream)
-                    size = int(flat.numel())
-                    staged[offset : offset + size].copy_(flat, non_blocking=True)
-                    offset += size
-            event = stream.record_event()
-            # Source blocks belong to a reusable pool. record_stream alone cannot
-            # prevent the producer from overwriting them before D2H has completed.
-            current.wait_event(event)
-            self._enqueue_or_write(key, staged, event, total_bytes, tenant)
+                self._reserved.add(key)
+                self._reserved_bytes += total_bytes
+
+            staged: Tensor | None = None
+            stream: Any = None
+            event: Any = None
+            d2h_started = False
+            committed = False
+            try:
+                device = blocks[0].device
+                stream = self._d2h_stream(device)
+                current = torch.cuda.current_stream(device)
+                staged = self._acquire_staging_buffer(total_bytes)
+                stream.wait_stream(current)
+                with torch.cuda.stream(stream):
+                    flats: list[Tensor] = []
+                    for tensor in blocks:
+                        flat = tensor.detach().contiguous()
+                        if flat.data_ptr() == tensor.data_ptr():
+                            flat = flat.clone()
+                        flat.record_stream(stream)
+                        flats.append(flat)
+                    # Only order the main stream after reading source KV tensors, not D2H.
+                    d2d_event = stream.record_event()
+                    current.wait_event(d2d_event)
+                    d2h_started = True
+                    offset = 0
+                    for flat in flats:
+                        u8 = flat.view(torch.uint8).reshape(-1)
+                        u8.record_stream(stream)
+                        size = int(u8.numel())
+                        staged[offset : offset + size].copy_(u8, non_blocking=True)
+                        offset += size
+                    event = stream.record_event()
+
+                buf = _StagedBuffer(tensor=staged, event=event, refs=1)
+                with self._lock:
+                    self._reserved.discard(key)
+                    self._reserved_bytes = max(0, self._reserved_bytes - total_bytes)
+                    if not self._closed:
+                        self._pending[key] = (buf, event, total_bytes)
+                        self._pending_bytes += total_bytes
+                        self._writes_queued += 1
+                        self._queue.put((key, buf, event, total_bytes, tenant))
+                        committed = True
+            finally:
+                if not committed:
+                    with self._lock:
+                        self._reserved.discard(key)
+                        self._reserved_bytes = max(0, self._reserved_bytes - total_bytes)
+                    synced = True
+                    if event is not None:
+                        try:
+                            event.synchronize()
+                        except RuntimeError:
+                            synced = False
+                    elif d2h_started and stream is not None:
+                        try:
+                            stream.synchronize()
+                        except RuntimeError:
+                            synced = False
+                    if staged is not None and synced:
+                        with self._lock:
+                            self._return_staging_buffer_locked(staged, None)
             return
 
         parts = [t.detach().contiguous().view(torch.uint8).cpu().numpy().tobytes() for t in blocks]
@@ -270,6 +438,10 @@ class DiskPrefix:
 
     def write_raw(self, digest: bytes, payload: bytes, *, tenant: bytes = b"") -> None:
         """Persist an already-serialized byte payload (e.g. manifest or sealed slab)."""
+        self._validate_tenant(tenant)
+        with self._lock:
+            if self._closed:
+                return
         key = self._key(digest)
         self._enqueue_or_write(key, bytes(payload), None, len(payload), tenant)
 
@@ -278,9 +450,15 @@ class DiskPrefix:
         key = self._key(digest)
         with self._lock:
             pending = self._pending.get(key)
+            if pending is not None and isinstance(pending[0], _StagedBuffer):
+                pending[0].refs += 1
         if pending is not None:
             data, event, _ = pending
-            raw = self._materialize_bytes(data, event)
+            try:
+                raw = self._materialize_bytes(data, event)
+            finally:
+                if isinstance(data, _StagedBuffer):
+                    self._release_staged_ref(data, event)
             with self._lock:
                 self._read_hits_pending += 1
                 self._bytes_read += len(raw)
@@ -372,6 +550,10 @@ class DiskPrefix:
             self._queue.put(None)
             self._worker.join()
             self._worker = None
+        with self._lock:
+            self._staging_pool.clear()
+            self._staging_pool_bytes = 0
+            self._staging_pool_count = 0
         self.store.close()
 
     def stats(self) -> DiskPrefixStats:
@@ -382,8 +564,8 @@ class DiskPrefix:
                 writes_completed=self._writes_completed,
                 writes_dropped=self._writes_dropped,
                 write_errors=self._write_errors,
-                pending_writes=len(self._pending),
-                pending_bytes=self._pending_bytes,
+                pending_writes=len(self._pending) + len(self._reserved),
+                pending_bytes=self._pending_bytes + self._reserved_bytes,
                 read_hits_pending=self._read_hits_pending,
                 read_hits_disk=self._read_hits_disk,
                 read_misses=self._read_misses,
