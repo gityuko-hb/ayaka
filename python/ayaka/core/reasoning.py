@@ -30,12 +30,18 @@ class ReasoningBudget:
             both single-token special markers and multi-token spelled markers).
         starts_inside: Whether the rendered prompt already opened the reasoning block
             (e.g. ends with ``<think>``).
+        tool_start: Tool-call markers that end the block without ``close_token_ids``, as the
+            reasoning parser reads them. Matched by text, so they need the engine's tokenizer.
+        tool_start_at_line_start: Whether a ``tool_start`` marker counts only at the start of a
+            line.
     """
 
     max_reasoning_tokens: int
     close_token_ids: tuple[int, ...]
     open_token_ids: tuple[int, ...] = ()
     starts_inside: bool = False
+    tool_start: tuple[str, ...] = ()
+    tool_start_at_line_start: bool = False
 
     def __post_init__(self) -> None:
         require_int(self.max_reasoning_tokens, "max_reasoning_tokens", minimum=0)
@@ -48,3 +54,6 @@ class ReasoningBudget:
             raise InvalidRequestError(
                 "open_token_ids must be non-empty when starts_inside is False"
             )
+        require_bool(self.tool_start_at_line_start, "tool_start_at_line_start")
+        if not all(self.tool_start):
+            raise InvalidRequestError("tool_start markers must be non-empty")

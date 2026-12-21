@@ -26,7 +26,6 @@ import time
 from collections import OrderedDict
 from typing import TYPE_CHECKING
 
-import numpy as np
 import torch
 
 from ayaka.core.errors import BackendError, EngineError, OutOfMemoryError
@@ -61,6 +60,7 @@ from ayaka.utils.validation import require_int
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
 
+    import numpy as np
     from numpy.typing import NDArray
 
     from ayaka.configs.speculative import SpeculativeConfig
@@ -947,15 +947,13 @@ class ModelRunner:
         if not len(constraints) and not len(budgets):
             return masks
         for index, request_id in enumerate(step.request_ids):
-            c_mask = constraints.mask(request_id) if len(constraints) else None
-            b_mask = budgets.mask(request_id) if len(budgets) else None
-            if c_mask is not None and b_mask is not None:
-                combined = np.bitwise_and(c_mask, b_mask)
-                masks[index] = combined if bool(combined.any()) else b_mask
-            elif c_mask is not None:
-                masks[index] = c_mask
-            elif b_mask is not None:
-                masks[index] = b_mask
+            # An active grammar wins: a close marker forced into it would be refused, and the
+            # matcher would end the output there.
+            mask = constraints.mask(request_id) if len(constraints) else None
+            if mask is None and len(budgets):
+                mask = budgets.mask(request_id)
+            if mask is not None:
+                masks[index] = mask
         return masks
 
     def _build_sealkv_view(self, step: StepInput, inputs: ModelInputs) -> SealKVStepView | None:

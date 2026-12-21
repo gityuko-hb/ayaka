@@ -123,3 +123,10 @@ def test_minimax_m3_requires_line_start_for_tool_recovery() -> None:
 
     reason_chars, answer_chars = _collect_pieces("minimax_m3", list(mid_line))
     assert (reason_chars, answer_chars) == (reason_full, answer_full)
+
+
+@pytest.mark.parametrize(
+    "chunks", [["\n<think>plan</think>ok"], ["\n", "<think>", "plan", "</think>", "ok"]]
+)
+def test_whitespace_before_the_block_does_not_depend_on_the_chunks(chunks: list[str]) -> None:
+    assert _collect_pieces("think", chunks) == ("plan", "\nok")
