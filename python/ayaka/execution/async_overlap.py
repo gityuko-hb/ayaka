@@ -274,6 +274,7 @@ class RingStaging:
         """Wait until the prior step's H2D copies from shared builder buffers have completed."""
         if self._is_cuda and self._builder_h2d_event is not None:
             self._builder_h2d_event.synchronize()
+            self._builder_h2d_event = None
 
     def record_builder_h2d(self) -> None:
         """Record that shared builder H2D copies have been enqueued on the compute stream."""
