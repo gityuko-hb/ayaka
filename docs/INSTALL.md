@@ -91,6 +91,14 @@ engine. The following settings are optional.
   it also syncs the directory after replacement. This can slow writes. A crash can
   still lose queued writes. Treat this cache as disposable even with syncing enabled.
 
+When serving with Prometheus, inspect `ayaka_kv_ssd_writes_dropped_total`,
+`ayaka_kv_ssd_write_errors_total` and `ayaka_kv_ssd_pending_bytes` to distinguish
+queue pressure from failed writes. Promotion counters use blocks as the unit:
+`ayaka_kv_host_promotions_total` counts raw `HostKVStore` transfers back to device
+(including non-SealKV and SealKV raw sink/window blocks), while
+`ayaka_kv_ram_promoted_blocks_total` counts committed prefix blocks restored from
+host RAM (including SealKV compressed middle blocks).
+
 At startup, Ayaka identifies each weight shard using file metadata, its safetensors header
 and samples of the tensor data. Use a separate cache directory when replacing weights in
 place. Writes run in the background and may be dropped when the queue is full. Once Ayaka

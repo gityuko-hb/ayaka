@@ -30,9 +30,10 @@ package stays cheap and a command line that only prints help never loads it.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from ayaka.core.errors import CapacityError, ConfigError, ModelLoadError
 from ayaka.device.capabilities import device_capabilities
@@ -57,7 +58,7 @@ from ayaka.kvcache.prefix.hashing import ChainRoot
 from ayaka.kvcache.state_slots import StateCheckpointStore, StateSlotPool
 from ayaka.kvcache.storage.spec import KVGroup, KVSpec, LatentKVGroup, RecurrentStateGroup
 from ayaka.memory.budget import DraftCost
-from ayaka.metrics.loggers import LoggingStatLogger
+from ayaka.metrics.loggers import LoggingStatLogger, PrometheusStatLogger
 from ayaka.metrics.manager import StatLoggerManager
 from ayaka.ops.kvcache import RAW_CODEC
 from ayaka.scheduler.scheduler import Scheduler
@@ -950,32 +951,47 @@ def build_engine(
                 running=scheduler.max_running,
                 draft_bytes=speculation.draft_bytes,
             )
-        return EngineCore(
-            scheduler=scheduler,
-            runner=runner,
-            kv=kv,
-            input_processor=InputProcessor(
-                service,
-                max_model_len=context,
-                vocab_size=model_config.vocab_size,
-                structured_backend=config.structured_backend,
-                vision=model_config.vision_spec,
-            ),
-            output_processor=OutputProcessor(service, abort=scheduler.abort),
-            tokenizer=service,
-            model_config=model_config,
-            plan=plan,
-            startup=startup,
-            stats=StatLoggerManager(
-                loggers=(LoggingStatLogger(), *stat_loggers), log_interval=STATS_LOG_INTERVAL
-            ),
-            recorder=recorder,
-            async_scheduling=config.scheduler.async_scheduling,
-            device=device.device,
-            dtype=device.dtype.label,
-            backends=device.backends,
-            cuda_graph=bool(startup and startup.graphs),
-        )
+        registered_collectors: list[tuple[Any, Any]] = []
+        for stat_logger in stat_loggers:
+            if isinstance(stat_logger, PrometheusStatLogger):
+                from ayaka.engine.kv_metrics import KVCacheCollector
+
+                collector = KVCacheCollector(kv)
+                stat_logger.registry.register(collector)
+                registered_collectors.append((stat_logger.registry, collector))
+        try:
+            return EngineCore(
+                scheduler=scheduler,
+                runner=runner,
+                kv=kv,
+                input_processor=InputProcessor(
+                    service,
+                    max_model_len=context,
+                    vocab_size=model_config.vocab_size,
+                    structured_backend=config.structured_backend,
+                    vision=model_config.vision_spec,
+                ),
+                output_processor=OutputProcessor(service, abort=scheduler.abort),
+                tokenizer=service,
+                model_config=model_config,
+                plan=plan,
+                startup=startup,
+                stats=StatLoggerManager(
+                    loggers=(LoggingStatLogger(), *stat_loggers), log_interval=STATS_LOG_INTERVAL
+                ),
+                recorder=recorder,
+                async_scheduling=config.scheduler.async_scheduling,
+                device=device.device,
+                dtype=device.dtype.label,
+                backends=device.backends,
+                cuda_graph=bool(startup and startup.graphs),
+                metric_collectors=tuple(registered_collectors),
+            )
+        except BaseException:
+            for registry, collector in registered_collectors:
+                with contextlib.suppress(KeyError):
+                    registry.unregister(collector)
+            raise
     except BaseException:
         if kv.disk_prefix is not None:
             kv.disk_prefix.close()
