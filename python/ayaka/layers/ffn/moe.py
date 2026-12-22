@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from ayaka.memory.expert_pool import ExpertPool, PagedExpertPool
     from ayaka.ops.backend import OpsBackend
 
-__all__ = ["MoEBlock", "StackedExperts"]
+__all__ = ["MoEBlock", "StackedExperts", "paged_experts", "paged_graph_rows"]
 
 
 class StackedExperts(nn.Module):
@@ -142,6 +142,11 @@ class MoEBlock(nn.Module):
         )
         self._moe = ops.moe
 
+    @property
+    def paged_pool(self) -> ExpertPool | PagedExpertPool | None:
+        """The pool the experts are read from, or ``None`` when they stay on the device."""
+        return self._pool
+
     def _invalidate(self, module: nn.Module, incompatible_keys: object) -> None:
         if self._pool is not None:
             self._pool.clear()
@@ -198,6 +203,26 @@ class MoEBlock(nn.Module):
         weights: torch.Tensor,
         ids: torch.Tensor,
     ) -> torch.Tensor:
+        gate_up, down = self.experts.stacked()
+        indexed_rows = grouped_rows = None
+        if rows.is_cuda:
+            from ayaka.ops.backends.triton.moe_grouped import grouped_fp8_moe_rows
+            from ayaka.ops.backends.triton.moe_offload import triton_indexed_moe_rows
+
+            indexed_rows, grouped_rows = triton_indexed_moe_rows, grouped_fp8_moe_rows
+        if pool.graph_split is not None:
+            return pool.dispatch_split(
+                self.layer_id,
+                rows,
+                gate_up,
+                down,
+                weights,
+                ids,
+                self._moe.expert_rows,
+                split=pool.graph_split,
+                scales=self.expert_scales(),
+                indexed_rows=indexed_rows,
+            )
         # Inside CUDA Graph capture, execute 100% on-device through fixed-address slot_table!
         if rows.is_cuda and torch.cuda.is_current_stream_capturing() and not pool.fp8:
             slots = pool.lookup_slots_in_graph(self.layer_id, ids)
@@ -210,12 +235,6 @@ class MoEBlock(nn.Module):
             )
             ordered = each.float().view(num_rows, top_k, rows.shape[1])
             return (ordered * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
-        gate_up, down = self.experts.stacked()
-        indexed_rows = None
-        if rows.is_cuda:
-            from ayaka.ops.backends.triton.moe_offload import triton_indexed_moe_rows
-
-            indexed_rows = triton_indexed_moe_rows
         return pool.dispatch_exact(
             self.layer_id,
             rows,
@@ -226,6 +245,7 @@ class MoEBlock(nn.Module):
             self._moe.expert_rows,
             scales=self.expert_scales(),
             indexed_rows=indexed_rows,
+            grouped_rows=grouped_rows,
         )
 
     def _offload(
@@ -265,3 +285,31 @@ class MoEBlock(nn.Module):
         out = torch.empty_like(rows)
         self._moe.experts(rows, gate_up, down, weights, ids, out)
         return out.view(x.shape)
+
+
+def paged_experts(model: nn.Module) -> PagedExpertPool | None:
+    """The pool that pages the experts of ``model``, or ``None`` when they stay on the device."""
+    from ayaka.memory.expert_pool import PagedExpertPool
+
+    for module in model.modules():
+        if isinstance(module, MoEBlock) and isinstance(module.paged_pool, PagedExpertPool):
+            return module.paged_pool
+    return None
+
+
+def paged_graph_rows(model: nn.Module) -> int | None:
+    """The most rows a captured decode step of ``model`` may have, or ``None`` for no limit.
+
+    With paged experts, the experts of every row of a layer must fit the pool together. ``0``
+    means that no step can be captured: a cold expert may run on the CPU, or the kernel that
+    reads FP8 experts in place is missing.
+    """
+    from ayaka.ops.backends.triton.moe_offload import indexed_moe_available
+
+    pool = paged_experts(model)
+    if pool is None:
+        return None
+    if pool.host_compute_max_rows > 0 or (pool.fp8 and not indexed_moe_available(pool.device)):
+        return 0
+    top_k = max(m.top_k for m in model.modules() if isinstance(m, MoEBlock))
+    return pool.capacity // top_k

@@ -160,6 +160,213 @@ def test_split_gated_mlp_roofline_switcher_and_edge_splits() -> None:
 
 
 @pytest.mark.gpu
+def test_single_token_expert_batch_independent_of_slot_hits() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    torch.manual_seed(7)
+    ops = load_backend(("torch",), device="cuda", dtype=DType.FP16, cuda_graph=False)
+    pool = PagedExpertPool(
+        4, 1, 4, 1024, 3072, dtype=torch.float16, device="cuda", host_compute_max_rows=0
+    )
+    gu = torch.randn((4, 6144, 1024), dtype=torch.float16).mul_(0.03).pin_memory()
+    down = torch.randn((4, 1024, 3072), dtype=torch.float16).mul_(0.02).pin_memory()
+    x = torch.randn(1, 1024, dtype=torch.float16, device="cuda")
+    ids = torch.tensor([[0, 1]], dtype=torch.int32, device="cuda")
+    weights = torch.tensor([[0.625, 0.375]], device="cuda")
+    pool.prefetch_layer(0, [0], gu, down)
+    calls: list[int] = []
+
+    def run(rows: Any, gate: Any, proj: Any, slots: Any) -> Any:
+        calls.append(len(slots))
+        return ops.moe.expert_rows(rows, gate, proj, slots)
+
+    mixed = pool.dispatch_exact(0, x, gu, down, weights, ids, run)
+    hot = pool.dispatch_exact(0, x, gu, down, weights, ids, run)
+    assert calls == [2, 2]
+    assert pool.stats().hits == 3
+    torch.testing.assert_close(mixed, hot, atol=0, rtol=0)
+
+
+def test_paged_pool_pinned_slots_limit_batch_size() -> None:
+    torch.manual_seed(11)
+    ops = load_backend(("torch",), device="cpu", dtype=DType.FP32)
+    pool = PagedExpertPool(
+        4, 2, 4, 16, 32, dtype=torch.float32, device="cpu", host_compute_max_rows=0
+    )
+    gu0 = torch.randn((4, 64, 16), dtype=torch.float32) * 0.1
+    dn0 = torch.randn((4, 16, 32), dtype=torch.float32) * 0.1
+    gu1 = torch.randn((4, 64, 16), dtype=torch.float32) * 0.1
+    dn1 = torch.randn((4, 16, 32), dtype=torch.float32) * 0.1
+    pool.stage_experts(0, [0, 1, 2], gu0, dn0, pin=True)
+
+    x = torch.randn(1, 16, dtype=torch.float32)
+    ids = torch.tensor([[0, 1]], dtype=torch.int32)
+    weights = torch.tensor([[0.6, 0.4]], dtype=torch.float32)
+    calls: list[int] = []
+
+    def run(rows: Any, gate: Any, proj: Any, slots: Any) -> Any:
+        calls.append(len(slots))
+        return ops.moe.expert_rows(rows, gate, proj, slots)
+
+    out = pool.dispatch_exact(1, x, gu1, dn1, weights, ids, run)
+    ref_each = ops.moe.expert_rows(
+        x.repeat(2, 1), gu1, dn1, torch.tensor([0, 1], dtype=torch.int32)
+    )
+    ref = (ref_each.view(1, 2, 16) * weights.unsqueeze(-1)).sum(dim=1)
+    assert calls == [1, 1]
+    torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.gpu
+def test_single_token_dispatch_respects_pinned_slots() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    torch.manual_seed(17)
+    ops = load_backend(("torch",), device="cuda", dtype=DType.FP16, cuda_graph=False)
+    pool = PagedExpertPool(
+        4, 2, 4, 64, 128, dtype=torch.float16, device="cuda", host_compute_max_rows=0
+    )
+    gu0 = torch.randn((4, 256, 64), dtype=torch.float16).mul_(0.05).pin_memory()
+    dn0 = torch.randn((4, 64, 128), dtype=torch.float16).mul_(0.05).pin_memory()
+    gu1 = torch.randn((4, 256, 64), dtype=torch.float16).mul_(0.05).pin_memory()
+    dn1 = torch.randn((4, 64, 128), dtype=torch.float16).mul_(0.05).pin_memory()
+    pool.stage_experts(0, [0, 1, 2], gu0, dn0, pin=True)
+
+    x = torch.randn(1, 64, dtype=torch.float16, device="cuda")
+    weights = torch.tensor([[0.625, 0.375]], device="cuda")
+    calls: list[int] = []
+
+    def run(rows: Any, gate: Any, proj: Any, slots: Any) -> Any:
+        calls.append(len(slots))
+        return ops.moe.expert_rows(rows, gate, proj, slots)
+
+    # Disjoint misses: 3 pinned + 2 misses > capacity(4), so must stage 1 miss at a time.
+    out1 = pool.dispatch_exact(
+        1, x, gu1, dn1, weights, torch.tensor([[0, 1]], dtype=torch.int32, device="cuda"), run
+    )
+    ref1_each = ops.moe.expert_rows(
+        x.repeat(2, 1),
+        gu1.cuda(),
+        dn1.cuda(),
+        torch.tensor([0, 1], dtype=torch.int32, device="cuda"),
+    )
+    ref1 = (ref1_each.float().view(1, 2, 64) * weights.unsqueeze(-1)).sum(dim=1).half()
+    assert calls == [1, 1]
+    torch.testing.assert_close(out1, ref1, atol=1e-2, rtol=1e-2)
+
+    # Overlapping pinned hit (0, 0) + miss (0, 3): {(0,0),(0,3)} | _pinned has size 4 == capacity.
+    calls.clear()
+    out0 = pool.dispatch_exact(
+        0, x, gu0, dn0, weights, torch.tensor([[0, 3]], dtype=torch.int32, device="cuda"), run
+    )
+    ref0_each = ops.moe.expert_rows(
+        x.repeat(2, 1),
+        gu0.cuda(),
+        dn0.cuda(),
+        torch.tensor([0, 3], dtype=torch.int32, device="cuda"),
+    )
+    ref0 = (ref0_each.float().view(1, 2, 64) * weights.unsqueeze(-1)).sum(dim=1).half()
+    assert calls == [2]
+    torch.testing.assert_close(out0, ref0, atol=0, rtol=0)
+
+    # Multi-row async DMA path with pinned slots (capacity=4, 3 pinned -> unpinned_cap=1).
+    x2 = x.repeat(2, 1)
+    w2 = weights.repeat(2, 1)
+    out2 = pool.dispatch_exact(
+        1,
+        x2,
+        gu1,
+        dn1,
+        w2,
+        torch.tensor([[0, 1], [1, 0]], dtype=torch.int32, device="cuda"),
+        ops.moe.expert_rows,
+    )
+    assert out2.shape == (2, 64)
+
+
+@pytest.mark.gpu
+def test_pending_prefetch_cross_stream_dma_synchronization() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    torch.manual_seed(23)
+    ops = load_backend(("torch",), device="cuda", dtype=DType.FP16, cuda_graph=False)
+    h, inner = 1024, 4096
+    pool = PagedExpertPool(
+        2, 2, 2, h, inner, dtype=torch.float16, device="cuda", host_compute_max_rows=0
+    )
+    gu0 = torch.randn((2, 2 * inner, h), dtype=torch.float16).mul_(0.02).pin_memory()
+    dn0 = torch.randn((2, h, inner), dtype=torch.float16).mul_(0.02).pin_memory()
+    gu1 = torch.randn((2, 2 * inner, h), dtype=torch.float16).mul_(0.02).pin_memory()
+    dn1 = torch.randn((2, h, inner), dtype=torch.float16).mul_(0.02).pin_memory()
+
+    x = torch.randn(1, h, dtype=torch.float16, device="cuda")
+    ids = torch.tensor([[0, 1]], dtype=torch.int32, device="cuda")
+    weights = torch.tensor([[0.6, 0.4]], device="cuda")
+
+    gu0_dev, dn0_dev = gu0.cuda(), dn0.cuda()
+    gu1_dev, dn1_dev = gu1.cuda(), dn1.cuda()
+    ref0 = (
+        (
+            (
+                ops.moe.expert_rows(x.repeat(2, 1), gu0_dev, dn0_dev, ids.reshape(-1))
+                .float()
+                .view(1, 2, h)
+            )
+            * weights.unsqueeze(-1)
+        )
+        .sum(dim=1)
+        .half()
+    )
+    ref1 = (
+        (
+            (
+                ops.moe.expert_rows(x.repeat(2, 1), gu1_dev, dn1_dev, ids.reshape(-1))
+                .float()
+                .view(1, 2, h)
+            )
+            * weights.unsqueeze(-1)
+        )
+        .sum(dim=1)
+        .half()
+    )
+
+    # 1) Pending prefetch_layer(1) on _dma_stream while dispatch_exact(0) evicts those slots
+    #    and writes on compute_stream (single-token path).
+    for _ in range(4):
+        pool.clear()
+        pool.prefetch_layer(1, [0, 1], gu1, dn1)
+        out0 = pool.dispatch_exact(0, x, gu0, dn0, weights, ids, ops.moe.expert_rows)
+        torch.testing.assert_close(out0, ref0, atol=0, rtol=0)
+
+    # 2) In-flight compute_stream reads of layer 0 slots while prefetch_layer(1) evicts
+    #    those slots onto _dma_stream.
+    x_batch = x.repeat(16, 1)
+    w_batch = weights.repeat(16, 1)
+    ids_batch = ids.repeat(16, 1)
+    ref0_batch = ref0.repeat(16, 1)
+    pool.clear()
+    pool.stage_experts(0, [0, 1], gu0, dn0)
+    queued_outputs = [
+        pool.dispatch_exact(0, x_batch, gu0, dn0, w_batch, ids_batch, ops.moe.expert_rows)
+        for _ in range(6)
+    ]
+    pool.prefetch_layer(1, [0, 1], gu1, dn1)
+    out1 = pool.dispatch_exact(1, x, gu1, dn1, weights, ids, ops.moe.expert_rows)
+    torch.cuda.synchronize()
+    for out0_b in queued_outputs:
+        torch.testing.assert_close(out0_b, ref0_batch, atol=0, rtol=0)
+    torch.testing.assert_close(out1, ref1, atol=0, rtol=0)
+
+    # 3) prefetch_layer(0) followed by synchronous stage_experts(0, hit, pin=True) must wait
+    #    for the pending DMA before compute_stream reads the slot.
+    pool.clear()
+    pool.prefetch_layer(0, [0], gu0, dn0)
+    pool.stage_experts(0, [0], gu0, dn0, pin=True, async_dma=False)
+    slot = pool.slot_of(0, 0)
+    torch.testing.assert_close(pool.gate_up[slot], gu0_dev[0], atol=0, rtol=0)
+
+
+@pytest.mark.gpu
 def test_paged_experts_in_graph_cuda_and_async_prefetch() -> None:
     if not torch.cuda.is_available():
         pytest.skip("CUDA unavailable")
@@ -325,3 +532,31 @@ def test_fp8_validation_precedes_eviction(bad: str) -> None:
     pool.stage_experts(0, [1], gu, dn, scales=scales)
     assert pool.gate_up_scale is not None
     torch.testing.assert_close(pool.gate_up_scale[1], scales[0][1])
+
+
+@pytest.mark.parametrize("slots", [2, 8])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_a_paged_prefill_multiplies_each_expert_once_like_the_resident_path(
+    slots: int, dtype: Any
+) -> None:
+    torch.manual_seed(5)
+    ops = load_backend(("torch",), device="cpu", dtype=DType.FP32)
+    h, inner, count, top_k, rows = 32, 64, 8, 2, 96
+    gu = (torch.randn(count, 2 * inner, h) * 0.1).to(dtype)
+    down = (torch.randn(count, h, inner) * 0.1).to(dtype)
+    x = torch.randn(rows, h).to(dtype)
+    ids = torch.stack([torch.randperm(count)[:top_k] for _ in range(rows)]).int()
+    weights = torch.rand(rows, top_k)
+    pool = PagedExpertPool(slots, 1, count, h, inner, dtype=dtype, device="cpu")
+
+    def gathered(*_: Any) -> Any:
+        raise AssertionError("a prefill group must not gather a weight copy per route")
+
+    if slots < count:  # several groups: each is still far above the gathering limit
+        assert rows * top_k * slots / count > 32
+    paged = pool.dispatch_exact(0, x, gu, down, weights, ids, gathered)
+
+    resident = torch.empty_like(x)
+    ops.moe.experts(x, gu, down, weights, ids, resident)
+    # The same products over the same rows, so nothing may differ, not even by rounding.
+    torch.testing.assert_close(paged, resident, atol=0, rtol=0)
