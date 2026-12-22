@@ -32,6 +32,7 @@ from ayaka.kvcache.sealkv import (
     RdmaSlabDescriptor,
     SealKVPool,
     SealKVSpec,
+    SealKVUnsealPlan,
 )
 from ayaka.utils.math_utils import div_ceil
 from ayaka.utils.torch_utils import require_torch
@@ -755,6 +756,11 @@ class SealKVSessionManager:
             has_sealed=has_sealed,
             host_rows=host_rows,
             host_lengths=tuple(int(v) for v in kv_lengths),
+            unseal=(
+                SealKVUnsealPlan.of(rows, self._pool.device)
+                if has_sealed and not is_decode and max(host_rows or (0,)) >= 512
+                else None
+            ),
         )
 
 
@@ -774,6 +780,7 @@ class SealKVStepAdapter:
     host_rows: tuple[int, ...] | None = None
     host_lengths: tuple[int, ...] | None = None
     graph_mode: bool = False
+    unseal: SealKVUnsealPlan | None = None
 
     def has_layer(self, layer_id: int) -> bool:
         return layer_id in self.layer_id_to_idx
@@ -835,4 +842,5 @@ class SealKVStepAdapter:
                 has_sealed=self.has_sealed,
                 host_rows=self.host_rows,
                 host_lengths=self.host_lengths,
+                unseal=self.unseal,
             )

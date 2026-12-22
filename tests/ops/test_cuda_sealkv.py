@@ -14,6 +14,7 @@ from ayaka.kvcache.sealkv import (
     SEALKV_RDMA_PAGE_ALIGN,
     SealKVPool,
     SealKVSpec,
+    SealKVUnsealPlan,
     sealkv_decode_reference,
     sealkv_ragged_reference,
     sealkv_record_bytes,
@@ -387,3 +388,74 @@ def test_cuda_sealkv_session_manager_end_to_end() -> None:
     pool.decode_attend(0, q, bt, kv_len, out, scale=128**-0.5, num_splits=4)
     ref = sealkv_decode_reference(q, buf, bt, kv_len, scale=128**-0.5)
     assert (out.float() - ref.float()).abs().max().item() < 2.5e-2
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("codec", [SEALKV_K4V4_CODEC, SEALKV_K2V2_CODEC])
+@pytest.mark.parametrize("layout", [KVLayoutKind.NHD, KVLayoutKind.HND])
+@pytest.mark.parametrize("dtype", [DType.BF16, DType.FP16])
+def test_cuda_sealkv_long_chunk_decodes_each_sealed_block_once(
+    codec: str, layout: KVLayoutKind, dtype: DType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    torch, kernels = _require_cuda_sealkv()
+    torch.manual_seed(11)
+    kv_heads, heads, dim = 2, 4, 64
+    spec = SealKVSpec(
+        num_layers=1,
+        num_kv_heads=kv_heads,
+        head_dim=dim,
+        dtype=dtype,
+        layout=layout,
+        codec=codec,
+        sink_blocks=2,
+        window_blocks=2,
+    )
+    pool = SealKVPool(spec, num_raw_blocks=90, num_sealed_blocks=24, device="cuda")
+    buf = pool.buffers(0)
+    for raw in (buf.raw_k, buf.raw_v):
+        raw.copy_(torch.randn_like(raw) * 0.5 + 0.3)
+    sources = torch.arange(1, 17, dtype=torch.int32, device="cuda")
+    pool.seal_blocks(0, sources, sources)
+
+    # Two requests: a 520-row chunk after 256 cached tokens, and a short fresh one.
+    first = [1, 2, *(-i for i in range(3, 17)), *range(20, 53)]
+    second = [60, 61]
+    lengths, counts = (len(first) * 16 - 8, 20), (520, 20)
+    width = len(first)
+    table = [first, second + [0] * (width - 2)]
+    i32 = {"dtype": torch.int32, "device": "cuda"}
+    rows = sum(counts)
+    q = torch.randn((rows, heads, dim), device="cuda", dtype=buf.raw_k.dtype)
+    args = (
+        torch.tensor(table, **i32),
+        torch.tensor(lengths, **i32),
+        torch.tensor([0] * counts[0] + [1] * counts[1], **i32),
+        torch.tensor([*range(lengths[0] - counts[0], lengths[0]), *range(counts[1])], **i32),
+    )
+    decoded: list[int] = []
+    unseal = kernels.sealkv_unseal_blocks
+
+    def spy(*positional: Any, **named: Any) -> None:
+        decoded.append(int(positional[2].numel()))
+        unseal(*positional, **named)
+
+    def fused(*_: Any, **__: Any) -> None:
+        raise AssertionError("a long chunk must not decode the blocks for every row")
+
+    monkeypatch.setattr(kernels, "sealkv_unseal_blocks", spy)
+    monkeypatch.setattr(kernels, "sealkv_paged_ragged_attention", fused)
+    out = torch.empty_like(q)
+    pool.ragged_attend(
+        0,
+        q,
+        *args,
+        out,
+        scale=dim**-0.5,
+        host_rows=counts,
+        host_lengths=lengths,
+        unseal=SealKVUnsealPlan.of([first, second], "cuda"),
+    )
+
+    assert decoded == [14, 14]  # keys and values, each sealed block once
+    reference = sealkv_ragged_reference(q, buf, *args, scale=dim**-0.5)
+    torch.testing.assert_close(out.float(), reference.float(), rtol=1e-2, atol=1e-2)
