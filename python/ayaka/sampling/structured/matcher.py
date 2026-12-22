@@ -14,6 +14,8 @@ if TYPE_CHECKING:
 
     from numpy.typing import NDArray
 
+    from ayaka.sampling.spelled import SpelledMarker
+
 __all__ = ["ConstraintMatcher", "GrammarState"]
 
 _LOG = logging.getLogger(__name__)
@@ -71,11 +73,14 @@ class ConstraintMatcher:
         parallel: bool = True,
         brace: Collection[int] | None = None,
         skip: Collection[int] = (),
+        start_marker: SpelledMarker | None = None,
     ) -> None:
         self._template = template
         self._words = (vocab_size + 31) // 32
         self._eos = tuple(token for token in eos_token_ids if token < vocab_size)
         self._start_after = start_after
+        # A marker of several tokens to wait for, when no single ``start_after`` id exists.
+        self._start_marker = start_marker if start_after is None else None
         self._opening = opening
         self._seen: list[int] = []
         self._forced = forced
@@ -86,7 +91,8 @@ class ConstraintMatcher:
         self._state = _State.WAIT_START
         self._reasoning_open = reasoning_open if start_after is not None else None
         self._history: list[_Step] = []
-        if start_after is None or self._reasoning_open is not None:
+        waits = start_after is not None or self._start_marker is not None
+        if not waits or self._reasoning_open is not None:
             self._begin()
 
     @property
@@ -197,7 +203,14 @@ class ConstraintMatcher:
 
         state = self._state
         if state is _State.WAIT_START:
-            if token == self._start_after:
+            marker = self._start_marker
+            if marker is not None:
+                self._seen.append(token)
+                del self._seen[: -marker.window]
+                if marker.ends(self._seen):
+                    self._seen.clear()
+                    self._begin()
+            elif token == self._start_after:
                 self._begin()
         elif state is _State.FORCE:
             expected = self._opening[len(self._seen)]

@@ -30,13 +30,14 @@ from ayaka.core.params import LogprobMode
 from ayaka.sampling.penalties import uses_penalties
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping, Sequence
+    from collections.abc import Collection, Iterator, Mapping, Sequence
 
     from numpy.typing import NDArray
 
     from ayaka.core.params import SamplingParams
     from ayaka.core.types import RequestId, TokenId
     from ayaka.sampling.penalties import PenaltyStates
+    from ayaka.sampling.reasoning_budget import ReasoningBudgetRuntime
     from ayaka.sampling.structured.runtime import ConstraintRuntime
 
 __all__ = ["LogitControls", "LogitRow", "LogprobRequest", "build_controls", "needs_controls"]
@@ -136,6 +137,7 @@ def build_controls(
     penalties: PenaltyStates | None,
     device: torch.device | str,
     constraints: ConstraintRuntime | None = None,
+    reasoning_budgets: ReasoningBudgetRuntime | None = None,
     draft_tokens: Mapping[RequestId, Sequence[TokenId]] | None = None,
 ) -> LogitControls | None:
     """The transforms of a step, or ``None`` when no row asks for one.
@@ -155,34 +157,44 @@ def build_controls(
     has_eos = bool(eos_token_ids)
     structural: list[NDArray[np.uint32] | None] = [None] * len(rows)
     if constraints is not None and len(constraints):
-        windows: dict[RequestId, list[NDArray[np.uint32] | None]] = {}
-        offsets: dict[RequestId, int] = {}
-        for index, row in enumerate(rows):
-            rid = row.request_id
-            window = windows.get(rid)
-            if window is None:
-                drafts = draft_tokens.get(rid, ()) if draft_tokens is not None else ()
-                window = constraints.window_masks(rid, drafts)
-                if window is None:
-                    windows[rid] = []
-                    offsets[rid] = 0
-                    continue
-                windows[rid] = window
-                offsets[rid] = 0
-            offset = offsets[rid]
-            if offset < len(window):
-                structural[index] = window[offset]
-                offsets[rid] = offset + 1
-    if all(mask is None for mask in structural) and not any(
+        structural = _window_masks(rows, constraints, draft_tokens)
+    forced: list[NDArray[np.uint32] | None] = [None] * len(rows)
+    if reasoning_budgets is not None and len(reasoning_budgets):
+        # An active grammar wins over the budget: a close marker forced into it would be refused,
+        # and the matcher would end the output there.
+        forced = [
+            mask if grammar is None else None
+            for mask, grammar in zip(
+                _window_masks(rows, reasoning_budgets, draft_tokens), structural, strict=True
+            )
+        ]
+    if all(mask is None for mask in (*structural, *forced)) and not any(
         needs_controls(row.params, row.produced, has_eos=has_eos) for row in rows
     ):
         return None
     return LogitControls(
-        bitmask=_bitmask(rows, vocab_size, eos_token_ids, device, structural),
+        bitmask=_bitmask(rows, vocab_size, eos_token_ids, device, structural, forced),
         bias=_bias(rows, device),
         penalties=_penalties(rows, penalties, device),
         logprobs=tuple(_logprob_request(row.params) for row in rows),
     )
+
+
+def _window_masks(
+    rows: Sequence[LogitRow],
+    runtime: ConstraintRuntime | ReasoningBudgetRuntime,
+    draft_tokens: Mapping[RequestId, Sequence[TokenId]] | None,
+) -> list[NDArray[np.uint32] | None]:
+    """The mask ``runtime`` puts on each row; a request's rows follow its draft tokens."""
+    masks: list[NDArray[np.uint32] | None] = []
+    windows: dict[RequestId, Iterator[NDArray[np.uint32] | None]] = {}
+    for row in rows:
+        rid = row.request_id
+        if rid not in windows:
+            drafts = draft_tokens.get(rid, ()) if draft_tokens is not None else ()
+            windows[rid] = iter(runtime.window_masks(rid, drafts) or ())
+        masks.append(next(windows[rid], None))
+    return masks
 
 
 def _bitmask(
@@ -191,6 +203,7 @@ def _bitmask(
     eos: Collection[TokenId],
     device: torch.device | str,
     structural: Sequence[NDArray[np.uint32] | None],
+    forced: Sequence[NDArray[np.uint32] | None],
 ) -> torch.Tensor | None:
     words = (vocab + 31) // 32
     # One uint32 table, a row per logit row; a row that masks nothing stays all ones. It goes to
@@ -198,7 +211,7 @@ def _bitmask(
     # 128k vocabulary and a batch of 32 rows.
     table = np.full((len(rows), words), _ALL_BITS, dtype=np.uint32)
     masked = False
-    for index, (row, grammar) in enumerate(zip(rows, structural, strict=True)):
+    for index, (row, grammar, close) in enumerate(zip(rows, structural, forced, strict=True)):
         params = row.params
         banned: set[int] = set()
         if row.produced < params.min_tokens:
@@ -206,8 +219,9 @@ def _bitmask(
             if not params.ignore_eos:
                 banned |= set(eos)
         if params.allowed_token_ids is None and not banned:
-            if grammar is not None:
-                table[index] = grammar[:words]
+            mask = grammar if grammar is not None else close
+            if mask is not None:
+                table[index] = mask[:words]
                 masked = True
             continue
         if params.allowed_token_ids is None:
@@ -222,6 +236,11 @@ def _bitmask(
                 bits[token // 32] &= ~np.uint64(1 << (token % 32)) & np.uint64(_ALL_BITS)
         if grammar is not None:
             bits &= grammar[:words].astype(np.uint64)
+        elif close is not None:
+            # The marker the budget forces is not a choice of the request: when its own
+            # ``allowed_token_ids`` leave the marker out, the row is the marker, not empty.
+            both = bits & close[:words].astype(np.uint64)
+            bits = both if bool(both.any()) else close[:words].astype(np.uint64)
         table[index] = bits  # every word fits in 32 bits
         masked = True
     if not masked:

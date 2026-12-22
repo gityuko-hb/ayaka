@@ -50,6 +50,7 @@ from ayaka.kvcache.storage.pool import KVPool, LatentKVPool
 from ayaka.layers.context import ForwardContext, StateCheckpointCapture
 from ayaka.sampling.logits import build_controls, needs_controls
 from ayaka.sampling.penalties import PenaltyStates
+from ayaka.sampling.reasoning_budget import ReasoningBudgetRuntime
 from ayaka.sampling.sampler import Sampler
 from ayaka.sampling.structured.runtime import ConstraintRuntime
 from ayaka.scheduler.step import StepOutput
@@ -153,6 +154,7 @@ class ModelRunner:
         self._vocab = model.config.vocab_size
         self._penalties = PenaltyStates(self._vocab, self._device)
         self._constraints = ConstraintRuntime()
+        self._reasoning_budgets = ReasoningBudgetRuntime()
         self._buffers: dict[int, KVBuffers] = {}
         self._latent_buffers: dict[int, LatentKVBuffers] = {}
         self._group_layers: tuple[tuple[int, ...], ...] = tuple(
@@ -190,7 +192,11 @@ class ModelRunner:
         self._graph: GraphRunner | None = None
         self._vision_cache: OrderedDict[str, torch.Tensor] = OrderedDict()
         self._spec = SpeculationState(
-            self._constraints, speculative=speculative, proposer=proposer, controller=controller
+            self._constraints,
+            reasoning_budgets=self._reasoning_budgets,
+            speculative=speculative,
+            proposer=proposer,
+            controller=controller,
         )
         self._extra_graph_bytes = 0
         self._readback = Readback(max_rows, self._device)
@@ -241,6 +247,11 @@ class ModelRunner:
     def constraints(self) -> ConstraintRuntime:
         """The running output constraints of the requests that have one."""
         return self._constraints
+
+    @property
+    def reasoning_budgets(self) -> ReasoningBudgetRuntime:
+        """The active reasoning token budget controllers of requests that set one."""
+        return self._reasoning_budgets
 
     @property
     def sealkv_manager(self) -> SealKVSessionManager | None:
@@ -490,10 +501,11 @@ class ModelRunner:
         return self._spec.plan()
 
     def has_overlap_barrier(self) -> bool:
-        """Whether active constraints, penalties, SealKV, verify scratch, or speculation
-        require synchronous drain."""
+        """Whether active constraints, reasoning budgets, penalties, SealKV, verify scratch,
+        or speculation require synchronous drain."""
         return bool(
             len(self._constraints)
+            or len(self._reasoning_budgets)
             or len(self._penalties)
             or self._spec.proposer is not None
             or self._sealkv_manager is not None
@@ -804,6 +816,7 @@ class ModelRunner:
             or bool(self._spec.feature_order)
             or request_id in self._penalties
             or request_id in self._constraints
+            or request_id in self._reasoning_budgets
         ):
             return False
         if self._sealkv_manager is not None:
@@ -1007,6 +1020,7 @@ class ModelRunner:
             penalties=self._penalties,
             device=self._device,
             constraints=self._constraints,
+            reasoning_budgets=self._reasoning_budgets,
             draft_tokens=draft_by_req,
         )
         logprobs = self._sampler.sample(logits, inputs.sampling, inputs.sampled, controls)
@@ -1034,16 +1048,21 @@ class ModelRunner:
         )
 
     def _structural_masks(self, step: StepInput) -> dict[int, NDArray[np.uint32]]:
-        """The allowed tokens of the requests of a decode step whose constraint is active.
+        """The allowed tokens of decode-step requests with an active constraint or budget mask.
 
         By index in the step, which is also the row: a decode step has one row per request.
         """
         constraints = self._constraints
+        budgets = self._reasoning_budgets
         masks: dict[int, NDArray[np.uint32]] = {}
-        if not len(constraints):
+        if not len(constraints) and not len(budgets):
             return masks
         for index, request_id in enumerate(step.request_ids):
-            mask = constraints.mask(request_id)
+            # An active grammar wins: a close marker forced into it would be refused, and the
+            # matcher would end the output there.
+            mask = constraints.mask(request_id) if len(constraints) else None
+            if mask is None and len(budgets):
+                mask = budgets.mask(request_id)
             if mask is not None:
                 masks[index] = mask
         return masks

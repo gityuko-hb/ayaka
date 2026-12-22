@@ -21,6 +21,7 @@ prepares requests away from the thread that runs its steps.
 from __future__ import annotations
 
 from dataclasses import replace
+from functools import cached_property
 from typing import TYPE_CHECKING, Final
 
 from ayaka.core.errors import (
@@ -32,6 +33,7 @@ from ayaka.core.errors import (
 from ayaka.core.params import SamplingParams
 from ayaka.core.request import TokenizedRequest
 from ayaka.multimodal.tokens import expand_image_placeholders
+from ayaka.sampling.structured.backend import byte_table, decode_token_bytes
 from ayaka.sampling.structured.compiler import GrammarCompiler
 from ayaka.tokenizers.contracts import (
     ChatInput,
@@ -115,6 +117,20 @@ class InputProcessor:
             backend="xgrammar" if structured_backend == "xgrammar" else "llguidance",
         )
 
+    @cached_property
+    def token_text(self) -> Callable[[int], bytes] | None:
+        """The bytes of a token id, or ``None`` for an engine without a tokenizer."""
+        tokenizer = self._service.tokenizer
+        if tokenizer is None:
+            return None
+        table = byte_table(tokenizer)
+
+        def text(token: int) -> bytes:
+            known = table[token] if token < len(table) else b""
+            return known or decode_token_bytes(tokenizer, token)
+
+        return text
+
     @property
     def compiler(self) -> GrammarCompiler:
         """The constraint compiler; the engine asks it for each request's matcher."""
@@ -150,6 +166,8 @@ class InputProcessor:
         prediction_ids = self._tokenize_prediction(request.prediction)
         if prediction_ids:
             tokenized = replace(tokenized, prediction_token_ids=prediction_ids)
+        if request.reasoning_budget is not None:
+            tokenized = replace(tokenized, reasoning_budget=request.reasoning_budget)
         if request.structured is None:
             return tokenized
         # Compiled after tokenizing, so a prompt that does not fit is refused without compiling.

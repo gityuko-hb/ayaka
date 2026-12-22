@@ -65,6 +65,7 @@ if TYPE_CHECKING:
         LogprobMode,
         SamplingParams,
     )
+    from .reasoning import ReasoningBudget
     from .request import MAX_CACHE_SALT_LEN, GenerateRequest, TokenizedRequest
     from .types import (
         FinishReason,
@@ -112,6 +113,7 @@ __all__ = [
     "OutOfMemoryError",
     "OverloadedError",
     "PreemptedTimeoutError",
+    "ReasoningBudget",
     "RequestAborted",
     "RequestId",
     "RequestMetrics",
@@ -180,6 +182,7 @@ _EXPORTS = {
         "LogprobMode",
         "SamplingParams",
     ),
+    "reasoning": ("ReasoningBudget",),
     "request": ("MAX_CACHE_SALT_LEN", "GenerateRequest", "TokenizedRequest"),
     "types": (
         "FinishReason",

@@ -13,6 +13,11 @@ from ayaka.utils.lazy_exports import build_lazy_exports
 
 if TYPE_CHECKING:
     from ayaka.sampling.batch import SamplingBatch, SamplingRow
+    from ayaka.sampling.reasoning_budget import (
+        BudgetPhase,
+        ReasoningBudgetController,
+        ReasoningBudgetRuntime,
+    )
     from ayaka.sampling.rng import (
         MAX_SEED,
         MAX_SEQUENCE,
@@ -25,6 +30,9 @@ if TYPE_CHECKING:
 __all__ = [
     "MAX_SEED",
     "MAX_SEQUENCE",
+    "BudgetPhase",
+    "ReasoningBudgetController",
+    "ReasoningBudgetRuntime",
     "Sampler",
     "SamplingBatch",
     "SamplingRow",
@@ -35,6 +43,11 @@ __all__ = [
 
 _EXPORTS = {
     "batch": ("SamplingBatch", "SamplingRow"),
+    "reasoning_budget": (
+        "BudgetPhase",
+        "ReasoningBudgetController",
+        "ReasoningBudgetRuntime",
+    ),
     "rng": ("MAX_SEED", "MAX_SEQUENCE", "draw_uniform", "philox4x32_10", "resolve_seed"),
     "sampler": ("Sampler",),
 }

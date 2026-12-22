@@ -37,6 +37,7 @@ from ayaka.core.errors import (
     InvalidRequestError,
     UnsupportedFeatureError,
 )
+from ayaka.core.reasoning import ReasoningBudget
 from ayaka.core.request import GenerateRequest
 from ayaka.core.types import RequestId
 from ayaka.engine.seam import EngineState
@@ -74,6 +75,7 @@ if TYPE_CHECKING:
     from ayaka.engine.seam import EngineClient
     from ayaka.entrypoints.conversation import Collected, OutputEvent, OutputRequest
     from ayaka.entrypoints.parsers.output import EventParser
+    from ayaka.entrypoints.render.reasoning import ThinkingRequest
     from ayaka.entrypoints.render.selection import RenderedChat
     from ayaka.entrypoints.server.stream import StreamEncoder
     from ayaka.tokenizers.service import TokenizerService
@@ -367,6 +369,73 @@ class Serving(PromptPreparation):
                 return None
             raise
 
+    def reasoning_budget(
+        self,
+        thinking: ThinkingRequest,
+        *,
+        rendered: RenderedChat | None = None,
+    ) -> ReasoningBudget | None:
+        """Resolve a per-request :class:`ReasoningBudget` from ``thinking``, or ``None``.
+
+        ``thinking.budget_tokens`` (Anthropic) takes precedence over ``thinking.effort``
+        (looked up in :attr:`ServerConfig.reasoning_effort_budgets`). Returns ``None`` when
+        thinking is disabled, no budget was requested, or the model has no reasoning markers.
+        """
+        if thinking.explicitly_disabled:
+            return None
+        if rendered is not None and rendered.thinking_enabled is False:
+            return None
+        max_tokens: int | None
+        if thinking.budget_tokens is not None:
+            max_tokens = thinking.budget_tokens
+        elif thinking.effort is not None:
+            max_tokens = self.config.reasoning_budget_for_effort(thinking.effort.value)
+        else:
+            return None
+        if max_tokens is None:
+            return None
+
+        fmt = self.output_format
+        markers = fmt.reasoning_markers
+        if fmt.reasoning is None or markers is None:
+            return None
+        opening, closing = markers
+        tokenizer = self.tokenizer.tokenizer if self.tokenizer is not None else None
+
+        if closing.token_id is not None:
+            close_ids: tuple[int, ...] = (closing.token_id,)
+        elif closing.text and tokenizer is not None:
+            close_ids = tuple(tokenizer.encode(closing.text, add_special_tokens=False))
+        else:
+            return None
+        if not close_ids:
+            return None
+
+        if opening.token_id is not None:
+            open_ids: tuple[int, ...] = (opening.token_id,)
+        elif opening.text and tokenizer is not None:
+            open_ids = tuple(tokenizer.encode(opening.text, add_special_tokens=False))
+        else:
+            open_ids = ()
+
+        starts_inside = (
+            rendered.starts_inside_reasoning
+            if rendered is not None
+            else fmt.reasoning.starts_inside
+        )
+        if rendered is not None and rendered.previous_content and not starts_inside:
+            return None
+        if not starts_inside and not open_ids:
+            return None
+        return ReasoningBudget(
+            max_reasoning_tokens=max_tokens,
+            open_token_ids=open_ids,
+            close_token_ids=close_ids,
+            starts_inside=starts_inside,
+            tool_start=fmt.reasoning.tool_start,
+            tool_start_at_line_start=fmt.reasoning.tool_start_at_line_start,
+        )
+
     async def start(
         self,
         prompt: tuple[int, ...],
@@ -377,6 +446,7 @@ class Serving(PromptPreparation):
         tools_in_prompt: bool = False,
         parallel_tool_calls: bool = True,
         structured: StructuredParams | None = None,
+        reasoning_budget: ReasoningBudget | None = None,
         images: tuple[ImageInput, ...] = (),
         image_spans: tuple[ImageSpan, ...] = (),
         rendered: RenderedChat | None = None,
@@ -413,6 +483,7 @@ class Serving(PromptPreparation):
             prompt=prompt,
             sampling=sampling,
             structured=structured,
+            reasoning_budget=reasoning_budget,
             images=images,
             image_spans=image_spans,
             prediction=prediction,
