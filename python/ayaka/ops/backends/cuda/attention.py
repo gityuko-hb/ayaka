@@ -314,6 +314,7 @@ def attend(
             meta.plan.host_rows,
             meta.plan.host_lengths,
             q_c.shape[1],
+            buffers.num_kv_heads,
             q_c.shape[2],
             buffers.block_size,
         )
