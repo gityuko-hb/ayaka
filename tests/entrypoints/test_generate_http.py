@@ -10,11 +10,13 @@ import pytest
 pytest.importorskip("torch")
 pytest.importorskip("aiohttp")
 
+from gpt2_support import hf_state, tiny_config, write_checkpoint
 from serving_support import read_sse, serve
 from tiny_model import TinyCheckpoint, write_tiny_gpt2
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
+    from pathlib import Path
 
     from aiohttp.test_utils import TestClient
 
@@ -145,3 +147,30 @@ class TestGenerate:
             assert (await response.json())["error"]["param"] == "prompt_token_ids"
 
         _run(checkpoint, body)
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/generate", {"prompt": "hi"}),
+        ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}),
+        ("/v1/responses", {"input": "hi"}),
+    ],
+)
+def test_an_answer_without_a_limit_fills_the_context(
+    tmp_path: Path, path: str, body: dict[str, Any]
+) -> None:
+    # It used to stop after the 128 tokens SamplingParams defaults to; Codex sends no limit.
+    config = tiny_config(vocab_size=260, max_position_embeddings=256)  # the tokenizer's ids
+    write_checkpoint(tmp_path, hf_state(config), config)
+
+    async def main() -> None:
+        async with serve(tmp_path, max_tokens_per_step=64, num_blocks=80) as (client, _, _):
+            response = await client.post(path, json={**body, "temperature": 0, "ignore_eos": True})
+            usage = (await response.json())["usage"]
+
+        prompt = usage.get("prompt_tokens") or usage["input_tokens"]
+        answer = usage.get("completion_tokens") or usage["output_tokens"]
+        assert prompt + answer == 256
+
+    asyncio.run(main())

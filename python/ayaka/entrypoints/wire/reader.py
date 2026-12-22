@@ -140,6 +140,8 @@ class SamplingFields:
     def build(self, max_tokens: int | None) -> SamplingParams:
         """The ``SamplingParams`` of these fields with ``max_tokens``.
 
+        ``None`` is no limit of its own: the answer may fill what the context leaves.
+
         Raises:
             InvalidRequestError: If a value is out of range.
         """
@@ -149,9 +151,12 @@ class SamplingFields:
 def sampling_params(**fields: object) -> SamplingParams:
     """``SamplingParams`` from request fields; a bad value is an invalid request.
 
-    Fields that are ``None`` keep the defaults.
+    Fields that are ``None`` keep the defaults, except ``max_tokens``: there ``None`` is a value,
+    and the default of ``SamplingParams`` would cut every answer that sets no limit short.
     """
-    values = {key: value for key, value in fields.items() if value is not None}
+    values = {
+        key: value for key, value in fields.items() if value is not None or key == "max_tokens"
+    }
     try:
         return SamplingParams(**values)  # type: ignore[arg-type]  # SamplingParams checks each field
     except (TypeError, ValueError) as exc:
