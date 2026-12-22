@@ -11,6 +11,7 @@ torch: Any = pytest.importorskip("torch")
 from ayaka.memory import expert_pool  # noqa: E402
 from ayaka.memory.expert_pool import PagedExpertPool  # noqa: E402
 from ayaka.ops.backends.triton.moe_grouped import TILE_ROWS, grouped_fp8_moe_rows  # noqa: E402
+from ayaka.ops.backends.triton.moe_offload import triton_indexed_moe_rows  # noqa: E402
 
 _HIDDEN, _INNER, _EXPERTS, _TOP_K = 256, 128, 6, 2
 
@@ -84,3 +85,68 @@ def test_a_paged_fp8_prefill_is_the_exact_weighted_sum(slots: int) -> None:
     torch.testing.assert_close(
         actual.float(), expected, rtol=2e-2, atol=float(expected.std()) * 2e-2
     )
+
+
+@pytest.mark.gpu
+@pytest.mark.filterwarnings("ignore:.*AnnAssign.*:DeprecationWarning")
+def test_a_paged_fp8_prefill_is_invariant_to_cache_residency_and_async_dma() -> None:
+    """Rare hit experts must not switch kernels mid-layer across cold/primed/async states."""
+    pytest.importorskip("triton")
+    num_experts = 16
+    generator = torch.Generator().manual_seed(11)
+    gu = (
+        (torch.randn(num_experts, 2 * _INNER, _HIDDEN, generator=generator) * 30)
+        .to(torch.float8_e4m3fn)
+        .pin_memory()
+    )
+    dn = (
+        (torch.randn(num_experts, _HIDDEN, _INNER, generator=generator) * 30)
+        .to(torch.float8_e4m3fn)
+        .pin_memory()
+    )
+    scales = (
+        (torch.rand(num_experts, 2, 2, generator=generator) * 3e-3).pin_memory(),
+        (torch.rand(num_experts, 2, 1, generator=generator) * 3e-3).pin_memory(),
+    )
+
+    rows = 64
+    ids = torch.empty(rows, _TOP_K, dtype=torch.int32)
+    # Frequent experts (0..3) alongside 4 rare experts (12..15) with 1 route each (avg=1.0 <= 2.0).
+    ids[:, 0] = torch.arange(rows) % 4
+    ids[:, 1] = (torch.arange(rows) + 1) % 4
+    ids[:4, 1] = torch.tensor([12, 13, 14, 15], dtype=torch.int32)
+    x = torch.randn(rows, _HIDDEN, device="cuda", dtype=torch.bfloat16)
+    weights = torch.rand(rows, _TOP_K, device="cuda")
+
+    def unused(*_: Any) -> Any:
+        raise AssertionError("FP8 experts do not gather weight copies")
+
+    def run_dispatch(*, slots: int, prestage: list[int], async_dma: bool) -> Any:
+        pool = PagedExpertPool(
+            slots, 1, num_experts, _HIDDEN, _INNER, dtype=torch.bfloat16, device="cuda", fp8=True
+        )
+        if not async_dma:
+            pool._dma_stream = None
+        if prestage:
+            pool.stage_experts(0, prestage, gu, dn, scales=scales)
+        return pool.dispatch_exact(
+            0,
+            x,
+            gu,
+            dn,
+            weights,
+            ids.cuda(),
+            unused,
+            scales=scales,
+            indexed_rows=triton_indexed_moe_rows,
+            grouped_rows=grouped_fp8_moe_rows,
+        )
+
+    cold_sync = run_dispatch(slots=4, prestage=[], async_dma=False)
+    cold_async = run_dispatch(slots=4, prestage=[], async_dma=True)
+    rare_hits_async = run_dispatch(slots=8, prestage=[12, 13, 14, 15], async_dma=True)
+    warm_async = run_dispatch(slots=num_experts, prestage=list(range(num_experts)), async_dma=True)
+
+    assert torch.equal(cold_async, cold_sync)
+    assert torch.equal(rare_hits_async, cold_sync)
+    assert torch.equal(warm_async, cold_sync)
