@@ -88,7 +88,9 @@ __device__ __forceinline__ float block_reduce_sum(float val, float* smem_red) {
         }
     }
     __syncthreads();
-    return smem_red[0];
+    const float result = smem_red[0];
+    __syncthreads();
+    return result;
 }
 
 /* Vectorized 128-bit in-register Add+RMSNorm:
@@ -572,7 +574,9 @@ __device__ __forceinline__ float block_reduce_max(float val, float* smem_red) {
         }
     }
     __syncthreads();
-    return smem_red[0];
+    const float result = smem_red[0];
+    __syncthreads();
+    return result;
 }
 
 template <int MAX_ITEMS>

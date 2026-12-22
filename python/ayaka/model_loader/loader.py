@@ -87,15 +87,16 @@ def _materialize_model(
     *,
     offload_experts_to_cpu: bool,
     offload_dense_mlp_to_cpu: bool,
+    offload_embed_to_cpu: bool = False,
 ) -> None:
-    """Materialise parameters on ``target``, keeping offloaded MoE/MLP submodules on CPU.
+    """Materialise parameters on ``target``, keeping offloaded MoE/MLP/embed submodules on CPU.
 
     Prevents large MoE (30B-100B+) or split-MLP models from allocating their full
     weight footprint on VRAM before ``configure_weight_offload`` attaches host pools.
     """
-    if (not offload_experts_to_cpu and not offload_dense_mlp_to_cpu) or (
-        target.type == "cpu" and not (offload_experts_to_cpu and model.quant_format is not None)
-    ):
+    if (
+        not offload_experts_to_cpu and not offload_dense_mlp_to_cpu and not offload_embed_to_cpu
+    ) or (target.type == "cpu" and not (offload_experts_to_cpu and model.quant_format is not None)):
         model.to_empty(device=target)
         return
 
@@ -110,6 +111,8 @@ def _materialize_model(
         raise ModelLoadError("FP8 paging requires Qwen3.5 MoE with 128-aligned projections")
 
     host_params: set[int] = set()
+    expert_host_params: set[int] = set()
+    embed_host_params: set[int] = set()
     fp8_experts_mods: list[torch.nn.Module] = []
     if offload_experts_to_cpu:
         from ayaka.layers.ffn.moe import MoEBlock
@@ -119,7 +122,7 @@ def _materialize_model(
                 if fp8_experts:
                     fp8_experts_mods.append(module.experts)
                 for param in module.experts.parameters():
-                    host_params.add(id(param))
+                    expert_host_params.add(id(param))
     if offload_dense_mlp_to_cpu and target.type != "cpu":
         from ayaka.layers.ffn.dense import GatedMLP
 
@@ -127,15 +130,22 @@ def _materialize_model(
             if isinstance(module, GatedMLP) and module.gate_up_proj.bias is None:
                 for param in module.parameters():
                     host_params.add(id(param))
+    if offload_embed_to_cpu and target.type != "cpu" and not model.config.tie_word_embeddings:
+        from ayaka.layers.embedding.token import TokenEmbedding
 
-    if not host_params:
+        embed = getattr(model, "embed_tokens", None)
+        if isinstance(embed, TokenEmbedding):
+            embed.host_resident = True
+            embed_host_params.add(id(embed.weight))
+
+    if not host_params and not expert_host_params and not embed_host_params:
         model.to_empty(device=target)
         return
 
     pin_host = target.type == "cuda"
     for module in model.modules():
         for name, param in list(module.named_parameters(recurse=False)):
-            if id(param) in host_params:
+            if id(param) in host_params or id(param) in expert_host_params:
                 p_dtype = (
                     torch.float8_e4m3fn
                     if fp8_experts and name in ("gate_up_proj", "down_proj")
@@ -144,10 +154,18 @@ def _materialize_model(
                 tensor, _ = empty_host_tensor(
                     tuple(param.shape),
                     p_dtype,
-                    pinned=pin_host,
+                    pinned=pin_host and id(param) in host_params,
                     allow_pageable=True,
                 )
                 module.register_parameter(name, torch.nn.Parameter(tensor, requires_grad=False))
+            elif id(param) in embed_host_params:
+                module.register_parameter(
+                    name,
+                    torch.nn.Parameter(
+                        torch.empty(tuple(param.shape), dtype=param.dtype, device="cpu"),
+                        requires_grad=False,
+                    ),
+                )
             else:
                 module.register_parameter(
                     name,
@@ -161,7 +179,7 @@ def _materialize_model(
             scale_t, _ = empty_host_tensor(
                 (weight.shape[0] // 128, weight.shape[1] // 128),
                 torch.float32,
-                pinned=pin_host,
+                pinned=False,
                 allow_pageable=True,
             )
             exp_mod.register_buffer(sname, scale_t)
@@ -174,6 +192,7 @@ def load_model(
     ops: OpsBackend | None = None,
     offload_experts_to_cpu: bool = False,
     offload_dense_mlp_to_cpu: bool = False,
+    offload_embed_to_cpu: bool = False,
 ) -> CausalLM:
     """Build the model a source describes and load its weights.
 
@@ -227,6 +246,7 @@ def load_model(
         target,
         offload_experts_to_cpu=offload_experts_to_cpu,
         offload_dense_mlp_to_cpu=offload_dense_mlp_to_cpu,
+        offload_embed_to_cpu=offload_embed_to_cpu,
     )
     model.tie_weights()
     model.initialize_buffers()

@@ -200,3 +200,36 @@ def test_fused_moe_weighted_sum_parity(dtype: Any, hidden: int) -> None:
     out = torch.empty(rows, hidden, dtype=dtype, device="cuda")
     assert cuda_kernels.fused_moe_weighted_sum(values, weights, out, top_k=top_k)
     torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.gpu
+def test_fused_moe_route_large_batch_deterministic() -> None:
+    from ayaka.ops.backends.cuda import kernels as cuda_kernels
+    from ayaka.ops.backends.torch import moe as moe_ops
+
+    if not torch.cuda.is_available() or not cuda_kernels.is_available():
+        pytest.skip("requires CUDA GPU and built ayaka_cuda_kernels")
+
+    torch.manual_seed(71)
+    rows, num_experts, top_k = 2048, 256, 8
+    logits = torch.randn(rows, num_experts, dtype=torch.bfloat16, device="cuda")
+    # Stress multi-warp block_reduce_max -> block_reduce_sum barrier ordering across waves.
+    probs = torch.softmax(logits.float(), dim=-1)
+    ref_w, ref_i = torch.sort(probs, dim=-1, descending=True, stable=True)
+    ref_w = ref_w[:, :top_k] / ref_w[:, :top_k].sum(dim=-1, keepdim=True)
+    ref_i = ref_i[:, :top_k].int()
+
+    cu_w = torch.empty((rows, top_k), dtype=torch.float32, device="cuda")
+    cu_i = torch.empty((rows, top_k), dtype=torch.int32, device="cuda")
+    first_w: Any = None
+    first_i: Any = None
+    for step in range(30):
+        moe_ops.route(logits, cu_w, cu_i, renormalize=True)
+        if step == 0:
+            assert torch.equal(cu_i, ref_i)
+            torch.testing.assert_close(cu_w, ref_w, rtol=1e-5, atol=1e-5)
+            first_w = cu_w.clone()
+            first_i = cu_i.clone()
+        else:
+            assert torch.equal(cu_i, first_i)
+            assert torch.equal(cu_w, first_w)

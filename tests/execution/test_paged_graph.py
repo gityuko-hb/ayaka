@@ -19,12 +19,14 @@ from ayaka.configs.scheduler import SchedulerConfig  # noqa: E402
 from ayaka.core.params import SamplingParams  # noqa: E402
 from ayaka.core.request import GenerateRequest  # noqa: E402
 from ayaka.core.types import RequestId  # noqa: E402
-from ayaka.engine.build import build_engine  # noqa: E402
+from ayaka.engine.build import build_engine, plan_engine  # noqa: E402
+from ayaka.layers.embedding.token import TokenEmbedding  # noqa: E402
 from ayaka.layers.ffn.moe import MoEBlock, paged_experts, paged_graph_rows  # noqa: E402
 from ayaka.memory.expert_pool import PagedExpertPool  # noqa: E402
 from ayaka.models.qwen3_5 import Qwen3_5MoeForConditionalGeneration  # noqa: E402
 from ayaka.ops.backend import load_backend  # noqa: E402
 from ayaka.utils.dtypes import DType  # noqa: E402
+from ayaka.utils.split_graph import SplitGraph  # noqa: E402
 from ayaka.weights.quant import read_quant_format  # noqa: E402
 from tiny_model import tiny_tokenizer  # noqa: E402
 
@@ -232,3 +234,158 @@ def test_staging_gives_every_route_the_slot_that_holds_its_expert() -> None:
     assert (pool.hits, pool.misses, pool.evictions) == (2, 5, 3)
     with pytest.raises(RuntimeError, match="insufficient"):
         pool._assign_slots(0, [0, 1, 2], gate_up, down, None)
+
+
+@pytest.mark.gpu
+def test_paged_slab_cpp_controller_matches_python_fallback() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    torch.manual_seed(17)
+    num_layers, num_experts, hidden, inner, cap = 2, 6, 32, 16, 4
+    gu_hosts = [
+        torch.randn((num_experts, 2 * inner, hidden), dtype=torch.bfloat16)
+        for _ in range(num_layers)
+    ]
+    dn_hosts = [
+        torch.randn((num_experts, hidden, inner), dtype=torch.bfloat16) for _ in range(num_layers)
+    ]
+    ops = load_backend(["torch"], device="cuda", dtype=DType.BF16, cuda_graph=True)
+
+    py_pool = PagedExpertPool(
+        cap, num_layers, num_experts, hidden, inner, dtype=torch.bfloat16, device="cuda"
+    )
+    cpp_pool = PagedExpertPool(
+        cap, num_layers, num_experts, hidden, inner, dtype=torch.bfloat16, device="cuda"
+    )
+    slabs = [cpp_pool.pack_host_slab(g, d) for g, d in zip(gu_hosts, dn_hosts, strict=True)]
+    assert slabs[0][0].is_pinned()
+    assert slabs[0][1][0].is_pinned()
+
+    # Seed identical warm state via stage_experts (batch slab copy vs per-tensor copy).
+    py_pool.stage_experts(0, [0, 2], gu_hosts[0], dn_hosts[0])
+    cpp_pool.stage_experts(0, [0, 2], slabs[0][1][0], slabs[0][1][1], host_slab=slabs[0][0])
+
+    steps = SplitGraph(None)
+    route_seq = [
+        (0, torch.tensor([[0, 1], [2, 3]], dtype=torch.int32, device="cuda")),
+        (1, torch.tensor([[1, 4], [5, 0]], dtype=torch.int32, device="cuda")),
+        (0, torch.tensor([[2, 5], [1, 3]], dtype=torch.int32, device="cuda")),
+    ]
+    x = torch.randn((2, hidden), dtype=torch.bfloat16, device="cuda")
+    weights = torch.full((2, 2), 0.5, dtype=torch.bfloat16, device="cuda")
+
+    py_outs: list[Any] = []
+    cpp_outs: list[Any] = []
+    for layer_idx, ids in route_seq:
+        py_pool.graph_rows = 2
+        cpp_pool.graph_rows = 2
+        py_outs.append(
+            py_pool.dispatch_split(
+                layer_idx,
+                x,
+                gu_hosts[layer_idx],
+                dn_hosts[layer_idx],
+                weights,
+                ids,
+                ops.moe.expert_rows,
+                split=steps.split,
+            )
+        )
+        cpp_outs.append(
+            cpp_pool.dispatch_split(
+                layer_idx,
+                x,
+                slabs[layer_idx][1][0],
+                slabs[layer_idx][1][1],
+                weights,
+                ids,
+                ops.moe.expert_rows,
+                split=steps.split,
+                host_slab=slabs[layer_idx][0],
+            )
+        )
+        assert cpp_pool.hits == py_pool.hits
+        assert cpp_pool.misses == py_pool.misses
+        assert cpp_pool.evictions == py_pool.evictions
+        assert cpp_pool.stats() == py_pool.stats()
+
+    for y_cpp, y_py in zip(cpp_outs, py_outs, strict=True):
+        torch.testing.assert_close(y_cpp, y_py, atol=0, rtol=0)
+
+    # Transition back from C++ controller to Python dispatch_exact and verify slot/state sync.
+    torch.testing.assert_close(
+        cpp_pool.dispatch_exact(
+            0,
+            x,
+            slabs[0][1][0],
+            slabs[0][1][1],
+            weights,
+            route_seq[0][1],
+            ops.moe.expert_rows,
+            host_slab=slabs[0][0],
+        ),
+        py_pool.dispatch_exact(
+            0,
+            x,
+            gu_hosts[0],
+            dn_hosts[0],
+            weights,
+            route_seq[0][1],
+            ops.moe.expert_rows,
+        ),
+        atol=0,
+        rtol=0,
+    )
+    assert cpp_pool.stats() == py_pool.stats()
+    for l_idx in range(num_layers):
+        for eid in range(num_experts):
+            assert cpp_pool.slot_of(l_idx, eid) == py_pool.slot_of(l_idx, eid)
+
+
+@pytest.mark.gpu
+@pytest.mark.filterwarnings("ignore:.*AnnAssign.*:DeprecationWarning")
+def test_host_embed_offload_matches_gpu_embed_in_paged_graphs(tmp_path: Path) -> None:
+    pytest.importorskip("triton")
+    _write_checkpoint(tmp_path, fp8=True)
+
+    def _cfg(offload_embed: bool | None) -> EngineConfig:
+        return EngineConfig(
+            source=ModelSourceConfig(str(tmp_path), offline=True),
+            device=DeviceConfig(
+                device="cuda", dtype=DType.BF16, backends=("torch",), cuda_graph=True
+            ),
+            cache=CacheConfig(block_size=16, num_blocks=32, prefix_cache=False),
+            scheduler=SchedulerConfig(max_running=4, max_tokens_per_step=64),
+            host_memory=HostMemoryConfig(
+                paged_expert_slots=_EXPERTS,
+                expert_host_compute_max_rows=0,
+                offload_embed_to_host=offload_embed,
+            ),
+        )
+
+    plan_auto = plan_engine(_cfg(None))
+    plan_gpu = plan_engine(_cfg(False))
+    assert plan_auto.weights_bytes < plan_gpu.weights_bytes
+
+    def _run_tokens(offload_embed: bool | None) -> list[int]:
+        eng = build_engine(_cfg(offload_embed), tokenizer=tiny_tokenizer())
+        try:
+            embed = eng.runner.model.embed_tokens
+            assert isinstance(embed, TokenEmbedding)
+            if offload_embed is False:
+                assert embed.host_resident is False
+                assert embed.weight.device.type == "cuda"
+            else:
+                assert embed.host_resident is True
+                assert embed.weight.device.type == "cpu"
+            eng.add_request(_request("h", 1, 10))
+            while eng.has_unfinished:
+                for out in eng.step():
+                    assert out.error is None
+                    if out.finished:
+                        return list(out.outputs[0].token_ids)
+            raise AssertionError("request did not finish")
+        finally:
+            eng.shutdown()
+
+    assert _run_tokens(None) == _run_tokens(False)

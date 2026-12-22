@@ -841,6 +841,75 @@ AYAKA_API int32_t ayaka_cpu_bf16_gemv(
     int32_t num_threads
 );
 
+/* Wave 2A: Single-slab batch H2D copy and native PagedExpertPool controller. */
+AYAKA_API void* ayaka_alloc_pinned_host(uint64_t nbytes);
+AYAKA_API void ayaka_free_pinned_host(void* ptr);
+
+AYAKA_API int32_t ayaka_batch_copy_slabs(
+    void* dst_slab_base,
+    const void* src_slab_base,
+    const int32_t* dst_slots,
+    const int32_t* src_eids,
+    int32_t count,
+    int64_t slab_bytes,
+    void* stream
+);
+
+AYAKA_API void* ayaka_paged_pool_create(
+    int32_t capacity,
+    int32_t num_layers,
+    int32_t num_experts,
+    float ema_decay
+);
+
+AYAKA_API void ayaka_paged_pool_destroy(void* handle);
+
+AYAKA_API void ayaka_paged_pool_clear(void* handle);
+
+AYAKA_API int32_t ayaka_paged_pool_push_state(
+    void* handle,
+    const int32_t* key_to_slot,
+    const double* ema_scores,
+    const int64_t* last_touch,
+    const uint8_t* pinned,
+    int64_t step_clock,
+    int64_t hits,
+    int64_t misses,
+    int64_t evictions
+);
+
+AYAKA_API int32_t ayaka_paged_pool_pull_state(
+    void* handle,
+    int32_t* key_to_slot,
+    double* ema_scores,
+    int64_t* last_touch,
+    int64_t* step_clock_out,
+    int64_t* hits_out,
+    int64_t* misses_out,
+    int64_t* evictions_out
+);
+
+AYAKA_API int32_t ayaka_paged_pool_get_counters(
+    void* handle,
+    int32_t* occupied_out,
+    int32_t* pinned_out,
+    int64_t* hits_out,
+    int64_t* misses_out,
+    int64_t* evictions_out
+);
+
+AYAKA_API int32_t ayaka_paged_pool_assign_and_copy(
+    void* handle,
+    int32_t layer_idx,
+    const int32_t* routed_ids,
+    int32_t active,
+    int32_t* chosen_slots_out,
+    void* dst_slab_base,
+    const void* src_slab_base,
+    int64_t slab_bytes,
+    void* stream
+);
+
 AYAKA_API int32_t ayaka_cpu_lut3_linear(
     const float* x,
     const int32_t* qweight,
