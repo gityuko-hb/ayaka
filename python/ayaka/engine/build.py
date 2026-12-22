@@ -597,6 +597,20 @@ class _KVStorage:
     state_checkpoints: StateCheckpointStore | None
 
 
+def _disk_prefix_identity(config: EngineConfig, plan: EnginePlan, group: KVGroup) -> str:
+    """Build checkpoint/KV identity for L3 disk records (chunk size matters only for MoE)."""
+    parts: list[object] = [
+        plan.model_config.fingerprint,
+        group,
+        config.device.dtype.label,
+        plan.quantization,
+        config.cache.kv_dtype,
+    ]
+    if plan.model_config.is_moe:
+        parts.append(plan.chunk_tokens)
+    return repr(tuple(parts))
+
+
 def _kv_storage(config: EngineConfig, plan: EnginePlan, *, mtp_active: bool) -> _KVStorage:
     """Allocate the KV cache the plan sized: the prefix cache, the block bookkeeping, the pools
     of every group, the recurrent state of a hybrid model and the host tier.
@@ -663,7 +677,40 @@ def _kv_storage(config: EngineConfig, plan: EnginePlan, *, mtp_active: bool) -> 
             "host KV tiering is not supported for MLA latent KV caches yet",
             context={"features": ("host_kv",)},
         )
-    configure_disk_kv(config)
+    try:
+        if config.host_memory.disk_kv_dir is not None:
+            from ayaka.kvcache.disk_prefix import DiskPrefix
+
+            if (
+                len(groups) != 1
+                or not isinstance(group, KVGroup)
+                or state_group is not None
+                or plan.model_config.has_vision
+                or config.speculative.enabled
+                or kv.group_block_cap(0) is not None
+                or not config.cache.prefix_cache
+            ):
+                raise UnsupportedFeatureError(
+                    "disk KV requires prefix caching and a single full-attention text KV group "
+                    "without recurrent state or speculation",
+                    context={"features": ("disk_kv",)},
+                )
+            disk = configure_disk_kv(config)
+            if disk is not None:
+                try:
+                    identity = _disk_prefix_identity(config, plan, group)
+                    kv.attach_disk(DiskPrefix(disk, plan.directory, identity))
+                except BaseException:
+                    if kv.disk_prefix is None:
+                        disk.close()
+                    raise
+    except BaseException:
+        if kv.disk_prefix is not None:
+            kv.disk_prefix.close()
+        if kv.host_store is not None:
+            kv.host_store.close()
+        kv.detach_storage()
+        raise
     return _KVStorage(kv, pools, state_pool, state_checkpoints)
 
 
@@ -748,174 +795,191 @@ def build_engine(
     storage = _kv_storage(config, engine_plan, mtp_active=mtp_active)
     kv, pools, state_pool = storage.kv, storage.pools, storage.state_pool
     state_checkpoints = storage.state_checkpoints
-
-    service = tokenizer_service(config, model_config.vocab_size, context, tokenizer)
-    speculation = build_speculation(
-        spec_cfg,
-        device=device,
-        model=model,
-        ops=ops,
-        engine_plan=engine_plan,
-        pool=pools[0],
-        group=group,
-        mtp_active=mtp_active,
-        source=config.source,
-        has_recurrent_state=state_group is not None,
-        recurrent_verify_supported=bool(
-            state_group is not None and state_group.spec.supports_verify
-        ),
-    )
-    proposer, controller, lookahead = (
-        speculation.proposer,
-        speculation.controller,
-        speculation.lookahead,
-    )
-    from ayaka.scheduler.backend import resolve_scheduler_backend
-
-    sealkv_active = isinstance(group, KVGroup) and group.spec.is_sealkv
-    backend_info = resolve_scheduler_backend(config.scheduler.backend)
-    native_supported = (
-        proposer is None
-        and not model_config.has_vision
-        and state_group is None
-        and not sealkv_active
-        and kv.host_store is None
-        and config.scheduler.max_in_flight == 1
-        and not any(
-            kv.loop_share_source(i) is not None or kv.coupled_group(i) is not None
-            for i in range(len(kv.groups))
+    try:
+        service = tokenizer_service(config, model_config.vocab_size, context, tokenizer)
+        speculation = build_speculation(
+            spec_cfg,
+            device=device,
+            model=model,
+            ops=ops,
+            engine_plan=engine_plan,
+            pool=pools[0],
+            group=group,
+            mtp_active=mtp_active,
+            source=config.source,
+            has_recurrent_state=state_group is not None,
+            recurrent_verify_supported=bool(
+                state_group is not None and state_group.spec.supports_verify
+            ),
         )
-    )
-    scheduler: Scheduler | NativeScheduler
-    if backend_info.requested == "rust" and backend_info.active == "rust" and native_supported:
-        from ayaka.scheduler.native import NativeScheduler
-
-        scheduler = NativeScheduler(
-            config.scheduler,
-            kv,
-            max_model_len=context,
-            max_chunk_tokens=plan.max_chunk_tokens,
-            eos_token_ids=service.eos_token_ids,
+        proposer, controller, lookahead = (
+            speculation.proposer,
+            speculation.controller,
+            speculation.lookahead,
         )
-        logger.info("scheduler backend: rust (ayaka_native.NativeSchedulerCore)")
-    else:
-        if (
-            backend_info.requested == "rust"
-            and backend_info.active == "rust"
-            and not native_supported
-        ):
-            logger.info(
-                "scheduler backend 'rust' requested, falling back to python "
-                "(requires text-only standard KV without speculative/recurrent/sealkv/host_kv/"
-                "multi-in-flight)"
+        from ayaka.scheduler.backend import resolve_scheduler_backend
+
+        sealkv_active = isinstance(group, KVGroup) and group.spec.is_sealkv
+        backend_info = resolve_scheduler_backend(config.scheduler.backend)
+        native_supported = (
+            proposer is None
+            and not model_config.has_vision
+            and state_group is None
+            and not sealkv_active
+            and kv.host_store is None
+            and kv.disk_prefix is None
+            and config.scheduler.max_in_flight == 1
+            and not any(
+                kv.loop_share_source(i) is not None or kv.coupled_group(i) is not None
+                for i in range(len(kv.groups))
             )
-        scheduler = Scheduler(
-            config.scheduler,
-            kv,
-            max_model_len=context,
-            max_chunk_tokens=plan.max_chunk_tokens,
-            eos_token_ids=service.eos_token_ids,
         )
-    max_rows = ModelRunner.required_rows(
-        token_budget=scheduler.token_budget,
-        max_running=scheduler.max_running,
-        lookahead=lookahead,
-    )
-    sealkv_manager = None
-    sealkv_layer_ids: tuple[int, ...] = ()
-    if isinstance(group, KVGroup) and group.spec.is_sealkv:
-        from ayaka.kvcache.sealkv import SealKVPool, SealKVSpec, sealkv_raw_ring_blocks
-        from ayaka.kvcache.sealkv_manager import SealKVSessionManager
+        scheduler: Scheduler | NativeScheduler
+        if backend_info.requested == "rust" and backend_info.active == "rust" and native_supported:
+            from ayaka.scheduler.native import NativeScheduler
 
-        sealkv_spec = SealKVSpec.from_kv_spec(group.spec)
-        raw_cap = sealkv_raw_ring_blocks(sealkv_spec, running, scheduler.token_budget)
-        sealkv_pool = SealKVPool(
-            sealkv_spec,
-            num_raw_blocks=raw_cap,
-            num_sealed_blocks=max(2, blocks),
-            device=device.device,
-        )
-        arena_log = None
-        if config.host_memory.disk_kv_dir is not None:
-            from ayaka.kvcache.io_link import ArenaSealLog
-
-            arena_log = ArenaSealLog(
-                config.host_memory.disk_kv_dir,
-                max_bytes=config.host_memory.disk_kv_max_mb * 1024 * 1024,
+            scheduler = NativeScheduler(
+                config.scheduler,
+                kv,
+                max_model_len=context,
+                max_chunk_tokens=plan.max_chunk_tokens,
+                eos_token_ids=service.eos_token_ids,
             )
-        sealkv_manager = SealKVSessionManager(
-            sealkv_pool,
-            model_id=f"{config.source.fingerprint}/{model_config.fingerprint}",
-            enable_prefix_cache=config.cache.prefix_cache,
-            arena_log=arena_log,
+            logger.info("scheduler backend: rust (ayaka_native.NativeSchedulerCore)")
+        else:
+            if (
+                backend_info.requested == "rust"
+                and backend_info.active == "rust"
+                and not native_supported
+            ):
+                logger.info(
+                    "scheduler backend 'rust' requested, falling back to python "
+                    "(requires text-only standard KV without speculative/recurrent/sealkv/host_kv/"
+                    "multi-in-flight)"
+                )
+            scheduler = Scheduler(
+                config.scheduler,
+                kv,
+                max_model_len=context,
+                max_chunk_tokens=plan.max_chunk_tokens,
+                eos_token_ids=service.eos_token_ids,
+            )
+        max_rows = ModelRunner.required_rows(
+            token_budget=scheduler.token_budget,
+            max_running=scheduler.max_running,
+            lookahead=lookahead,
         )
-        sealkv_layer_ids = group.layer_ids
-    verify_scratch = None
-    if state_group is not None and state_group.spec.supports_verify and proposer is not None:
-        from ayaka.kvcache.state_verify import LinearVerifyScratch
+        sealkv_manager = None
+        sealkv_layer_ids: tuple[int, ...] = ()
+        if isinstance(group, KVGroup) and group.spec.is_sealkv:
+            from ayaka.kvcache.sealkv import SealKVPool, SealKVSpec, sealkv_raw_ring_blocks
+            from ayaka.kvcache.sealkv_manager import SealKVSessionManager
 
-        verify_scratch = LinearVerifyScratch(
-            state_group.spec,
-            max_verify_rows=max_rows,
-            device=device.device,
-            layer_ids=state_group.layer_ids,
-        )
-    runner = ModelRunner(
-        model,
-        pools,
-        kv.table,
-        max_rows=max_rows,
-        device=device.device,
-        eos_token_ids=service.eos_token_ids,
-        state_pool=state_pool,
-        state_checkpoints=state_checkpoints,
-        sealkv_manager=sealkv_manager,
-        sealkv_layer_ids=sealkv_layer_ids,
-        verify_scratch=verify_scratch,
-        release_vision_after_prefill=(device.vision_load == "lazy"),
-        speculative=spec_cfg,
-        proposer=proposer,
-        controller=controller,
-        max_in_flight=config.scheduler.max_in_flight,
-    )
-    startup = None
-    if device.device_type == "cuda":
-        startup = startup_run(
-            config,
-            runner,
+            sealkv_spec = SealKVSpec.from_kv_spec(group.spec)
+            raw_cap = sealkv_raw_ring_blocks(sealkv_spec, running, scheduler.token_budget)
+            sealkv_pool = SealKVPool(
+                sealkv_spec,
+                num_raw_blocks=raw_cap,
+                num_sealed_blocks=max(2, blocks),
+                device=device.device,
+            )
+            moe_chunk = (
+                max(kv.block_size, scheduler.token_budget // kv.block_size * kv.block_size)
+                if model_config.is_moe
+                else 0
+            )
+            sealkv_manager = SealKVSessionManager(
+                sealkv_pool,
+                model_id=(
+                    f"{config.source.fingerprint}/{model_config.fingerprint}"
+                    + (f"/moe-chunk-v2/{moe_chunk}" if moe_chunk else "")
+                ),
+                moe_chunk_tokens=moe_chunk,
+                enable_prefix_cache=config.cache.prefix_cache,
+            )
+            kv.attach_sealkv(
+                sealkv_manager,
+                chunk_tokens=scheduler.token_budget,
+                whole_chunks=model_config.is_moe,
+            )
+            if config.host_memory.enabled:
+                from ayaka.engine.memory_setup import configure_host_kv
+
+                configure_host_kv(kv, [sealkv_pool.raw_pool_view(group)], config)
+            sealkv_layer_ids = group.layer_ids
+        verify_scratch = None
+        if state_group is not None and state_group.spec.supports_verify and proposer is not None:
+            from ayaka.kvcache.state_verify import LinearVerifyScratch
+
+            verify_scratch = LinearVerifyScratch(
+                state_group.spec,
+                max_verify_rows=max_rows,
+                device=device.device,
+                layer_ids=state_group.layer_ids,
+            )
+        runner = ModelRunner(
+            model,
             pools,
+            kv.table,
+            max_rows=max_rows,
+            device=device.device,
+            eos_token_ids=service.eos_token_ids,
             state_pool=state_pool,
-            key=key,
-            plan=plan,
-            baseline=baseline,
-            baseline_reserved=baseline_reserved,
-            chunk_tokens=scheduler.token_budget,
-            running=scheduler.max_running,
-            draft_bytes=speculation.draft_bytes,
+            state_checkpoints=state_checkpoints,
+            sealkv_manager=sealkv_manager,
+            sealkv_layer_ids=sealkv_layer_ids,
+            verify_scratch=verify_scratch,
+            release_vision_after_prefill=(device.vision_load == "lazy"),
+            speculative=spec_cfg,
+            proposer=proposer,
+            controller=controller,
+            max_in_flight=config.scheduler.max_in_flight,
         )
-    return EngineCore(
-        scheduler=scheduler,
-        runner=runner,
-        kv=kv,
-        input_processor=InputProcessor(
-            service,
-            max_model_len=context,
-            vocab_size=model_config.vocab_size,
-            structured_backend=config.structured_backend,
-            vision=model_config.vision_spec,
-        ),
-        output_processor=OutputProcessor(service, abort=scheduler.abort),
-        tokenizer=service,
-        model_config=model_config,
-        plan=plan,
-        startup=startup,
-        stats=StatLoggerManager(
-            loggers=(LoggingStatLogger(), *stat_loggers), log_interval=STATS_LOG_INTERVAL
-        ),
-        recorder=recorder,
-        async_scheduling=config.scheduler.async_scheduling,
-        device=device.device,
-        dtype=device.dtype.label,
-        backends=device.backends,
-        cuda_graph=device.uses_cuda_graph,
-    )
+        startup = None
+        if device.device_type == "cuda":
+            startup = startup_run(
+                config,
+                runner,
+                pools,
+                state_pool=state_pool,
+                key=key,
+                plan=plan,
+                baseline=baseline,
+                baseline_reserved=baseline_reserved,
+                chunk_tokens=scheduler.token_budget,
+                running=scheduler.max_running,
+                draft_bytes=speculation.draft_bytes,
+            )
+        return EngineCore(
+            scheduler=scheduler,
+            runner=runner,
+            kv=kv,
+            input_processor=InputProcessor(
+                service,
+                max_model_len=context,
+                vocab_size=model_config.vocab_size,
+                structured_backend=config.structured_backend,
+                vision=model_config.vision_spec,
+            ),
+            output_processor=OutputProcessor(service, abort=scheduler.abort),
+            tokenizer=service,
+            model_config=model_config,
+            plan=plan,
+            startup=startup,
+            stats=StatLoggerManager(
+                loggers=(LoggingStatLogger(), *stat_loggers), log_interval=STATS_LOG_INTERVAL
+            ),
+            recorder=recorder,
+            async_scheduling=config.scheduler.async_scheduling,
+            device=device.device,
+            dtype=device.dtype.label,
+            backends=device.backends,
+            cuda_graph=bool(startup and startup.graphs),
+        )
+    except BaseException:
+        if kv.disk_prefix is not None:
+            kv.disk_prefix.close()
+        if kv.host_store is not None:
+            kv.host_store.close()
+        kv.detach_storage()
+        raise

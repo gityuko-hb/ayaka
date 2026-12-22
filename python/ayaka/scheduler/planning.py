@@ -192,14 +192,11 @@ def grant_chunk(
         The tokens the request now has room for, 0 if none.
     """
     request_id = request.request_id
+    if prefix is not None and prefix.num_tokens:
+        size = kv.prefix_chunk_size(prefix, size)
     if kv.allocate(request_id, size, prefix):
         return size
-    held = (
-        kv.table.num_blocks(request_id, 0) * kv.block_size - request.computed
-        if kv.has(request_id)
-        else 0
-    )
-    shrunk = min(size, held + kv.free_blocks * kv.block_size)
+    shrunk = min(size, kv.available_chunk_tokens(request_id, request.computed, prefix))
     if 1 <= shrunk < size and kv.allocate(request_id, shrunk, prefix):
         return shrunk
     return 0

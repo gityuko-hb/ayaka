@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from ayaka.core.errors import ConfigError
 from ayaka.engine.profile import (
     ProfileKey,
     StartupReport,
@@ -109,12 +110,38 @@ def startup_run(
     limit = paged_graph_rows(runner.model) if paged else None
     if limit is not None:
         buckets = tuple(bucket for bucket in buckets if bucket <= limit)
-    if config.device.uses_cuda_graph and buckets:
+    if config.device.uses_cuda_graph and limit == 0:
+        if config.device.cuda_graph is True:
+            raise ConfigError(
+                "device.cuda_graph",
+                "GRAPH_INCOMPATIBLE",
+                "CUDA graphs cannot be used with this paged expert configuration; pass --no-cuda-graph",
+            )
+        logger.info("CUDA Graph disabled for dynamic paged expert transfers")
+    elif config.device.uses_cuda_graph and buckets:
         windows = verify_buckets(config, runner) if limit is None else ()
-        captured = tuple(runner.capture_graphs(buckets, verify_buckets=windows))
+        captured = tuple(
+            runner.capture_graphs(
+                buckets,
+                verify_buckets=windows,
+                allow_eager_fallback=(config.device.cuda_graph is None),
+            )
+        )
+        if config.device.cuda_graph is True and not captured:
+            raise ConfigError(
+                "device.cuda_graph",
+                "GRAPH_BUCKETS_INVALID",
+                "explicit cuda_graph=True requested, but no CUDA graph bucket was captured",
+            )
         graph_bytes = sum(item.bytes for item in captured) + runner.extra_graph_bytes
         budget.reserve("graph", min(graph_bytes, budget.free_bytes))
         profile = replace(profile, graph_bytes=graph_bytes)
+    elif config.device.uses_cuda_graph and config.device.cuda_graph is True:
+        raise ConfigError(
+            "device.cuda_graph",
+            "GRAPH_BUCKETS_INVALID",
+            "explicit cuda_graph=True requested, but no CUDA graph bucket fits",
+        )
     target.synchronize()
     reading = target.memory()
     reconciliation = reconcile(

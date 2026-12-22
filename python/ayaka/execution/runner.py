@@ -22,13 +22,14 @@ This module imports torch. Import it through ``ayaka.execution``, which loads it
 from __future__ import annotations
 
 import gc
+import logging
 import time
 from collections import OrderedDict
 from typing import TYPE_CHECKING
 
 import torch
 
-from ayaka.core.errors import BackendError, EngineError, OutOfMemoryError
+from ayaka.core.errors import BackendError, ConfigError, EngineError, OutOfMemoryError
 from ayaka.core.types import ForwardMode
 from ayaka.execution.answers import answer_step, answer_verify, logit_rows
 from ayaka.execution.async_overlap import PendingStep, RingStaging
@@ -308,7 +309,11 @@ class ModelRunner:
         return self._graph
 
     def capture_graphs(
-        self, buckets: Sequence[int], *, verify_buckets: Sequence[int] = ()
+        self,
+        buckets: Sequence[int],
+        *,
+        verify_buckets: Sequence[int] = (),
+        allow_eager_fallback: bool = True,
     ) -> list[CapturedBucket]:
         """Capture decode steps (and verify row buckets when given) for graph replay.
 
@@ -316,8 +321,50 @@ class ModelRunner:
 
         Raises:
             ConfigError: If the ops are not graph-safe, the model is not on a GPU, or no bucket
-                fits the buffers.
+                fits the buffers (or workspace budget when ``allow_eager_fallback=False``).
         """
+        if self._sealkv_manager is not None:
+            from ayaka.ops.backends.cuda import kernels
+
+            log = logging.getLogger(__name__)
+            if kernels.is_available():
+                log.info("SealKV CUDA Graph using native kernels for buckets %s", buckets)
+            elif self._device.type == "cuda":
+                # The torch fallback expands the signed table into dense FP32 K/V and
+                # unpacking scratch. Bound this before warm-up or capture can allocate it.
+                spec = self._sealkv_manager.spec
+                tokens = self._builder.max_blocks * spec.block_size
+                kv_elements = tokens * spec.num_kv_heads * spec.head_dim
+                raw_bytes = spec.dtype.nbytes(1)
+                num_heads = self._model.config.num_attention_heads
+                # Peak simultaneously-live bytes per row in _tensor_attention:
+                # live FP32 K+V (8 * kv_elements), gather scratch for V while K is live
+                # (raw_bytes + 36 bytes per element across plain/merged/indices/residuals/WHT),
+                # plus FP32 attention scores and probabilities.
+                per_row = (44 + raw_bytes) * kv_elements + 8 * tokens * num_heads
+                free, _ = torch.cuda.mem_get_info(self._device)
+                budget = free // 4
+                requested = tuple(buckets)
+                buckets = tuple(size for size in requested if size * per_row <= budget)
+                log.info(
+                    "SealKV native kernels unavailable, torch graph buckets %s of %s "
+                    "(estimated scratch %d bytes per row, budget %d)",
+                    buckets,
+                    requested,
+                    per_row,
+                    budget,
+                )
+                if not buckets:
+                    if not allow_eager_fallback:
+                        raise ConfigError(
+                            "device.cuda_graph",
+                            "GRAPH_BUCKETS_INVALID",
+                            f"SealKV torch graph workspace ({per_row} bytes/row) exceeds "
+                            f"available CUDA budget ({budget} bytes) for requested buckets "
+                            f"{requested}; build native CUDA kernels or pass --no-cuda-graph",
+                        )
+                    log.warning("SealKV graph workspace exceeds budget, using eager decode")
+                    return []
         graph = GraphRunner(
             self._model,
             self._builder,
@@ -580,19 +627,34 @@ class ModelRunner:
                     pending_tokens = None
                     drawn_g: list[TokenId] | None = None
                     if not async_readback and not step.prev_token_sources:
-                        drawn_g = self._graph.run(step, masks)
+                        if self._ring is not None:
+                            self._ring.wait_builder_h2d()
+                        h2d_fenced = False
+                        try:
+                            drawn_g = self._graph.run(step, masks)
+                            h2d_fenced = True
+                        finally:
+                            if not h2d_fenced:
+                                self._readback.staged()
                     else:
                         active_ring = ring if ring is not None else self._ensure_ring()
                         active_ring.wait_builder_h2d()
+                        h2d_fenced = False
 
                         def _on_staged() -> None:
+                            nonlocal h2d_fenced
                             if step.prev_token_sources:
                                 active_ring.chain_prev_tokens(
                                     self._builder.buffers["tokens"], step.prev_token_sources
                                 )
                             active_ring.record_builder_h2d()
+                            h2d_fenced = True
 
-                        staged = self._graph.launch(step, masks, on_staged=_on_staged)
+                        try:
+                            staged = self._graph.launch(step, masks, on_staged=_on_staged)
+                        finally:
+                            if not h2d_fenced:
+                                active_ring.record_builder_h2d()
                         pending_tokens = active_ring.copy_sampled_into_slot(
                             active_ring.slot_index(step.step_id),
                             self._builder.buffers["sampled"],
@@ -616,7 +678,20 @@ class ModelRunner:
                     and not self._needs_controls(step)
                     and not self._spec.window_masked(step, resolved_drafts)
                 ):
-                    staged_v, sampled = self._graph.run_verify(step, resolved_drafts)
+                    if ring is not None:
+                        ring.wait_builder_h2d()
+                    elif self._ring is not None:
+                        self._ring.wait_builder_h2d()
+                    h2d_fenced = False
+                    try:
+                        staged_v, sampled = self._graph.run_verify(step, resolved_drafts)
+                        h2d_fenced = True
+                    finally:
+                        if not h2d_fenced:
+                            if ring is not None:
+                                ring.record_builder_h2d()
+                            else:
+                                self._readback.staged()
                     elapsed = time.perf_counter() - started
                     output = answer_verify(
                         step,
@@ -637,26 +712,45 @@ class ModelRunner:
                     )
                 if ring is not None:
                     ring.wait_builder_h2d()
-                inputs = self._builder.build(step, resolved_drafts)
-                if ring is not None:
-                    if step.prev_token_sources:
-                        ring.chain_prev_tokens(
-                            inputs.token_ids,
-                            step.prev_token_sources,
-                            rows_per_request=step.rows_per_request,
+                elif self._ring is not None:
+                    self._ring.wait_builder_h2d()
+                h2d_fenced = False
+                try:
+                    inputs = self._builder.build(step, resolved_drafts)
+                    if ring is not None:
+                        if step.prev_token_sources:
+                            ring.chain_prev_tokens(
+                                inputs.token_ids,
+                                step.prev_token_sources,
+                                rows_per_request=step.rows_per_request,
+                            )
+                        ring.record_builder_h2d()
+                        h2d_fenced = True
+                    elif not any(inputs.logit_counts):
+                        # A non-final prefill chunk has no sampled-token readback. Its pinned
+                        # input buffers may still be in flight when the next step reuses them.
+                        self._readback.staged()
+                        h2d_fenced = True
+                    if async_readback and ring is not None:
+                        count, logprobs, step_hidden = self._forward_logits(step, inputs)
+                        pending_eager = ring.copy_sampled_into_slot(
+                            ring.slot_index(step.step_id), inputs.sampled, count
                         )
-                    ring.record_builder_h2d()
-                if async_readback and ring is not None:
-                    count, logprobs, step_hidden = self._forward_logits(step, inputs)
-                    pending_eager = ring.copy_sampled_into_slot(
-                        ring.slot_index(step.step_id), inputs.sampled, count
-                    )
-                    drawn_eager: list[TokenId] | None = None
-                    prompt: tuple[tuple[TokenLogprob, ...], ...] = ()
-                else:
-                    drawn_eager, logprobs, step_hidden = self._forward(step, inputs)
-                    pending_eager = None
-                    prompt = prompt_logprobs(self._model, step_hidden, step, vocab_size=self._vocab)
+                        drawn_eager: list[TokenId] | None = None
+                        prompt: tuple[tuple[TokenLogprob, ...], ...] = ()
+                    else:
+                        drawn_eager, logprobs, step_hidden = self._forward(step, inputs)
+                        h2d_fenced = True
+                        pending_eager = None
+                        prompt = prompt_logprobs(
+                            self._model, step_hidden, step, vocab_size=self._vocab
+                        )
+                finally:
+                    if not h2d_fenced:
+                        if ring is not None:
+                            ring.record_builder_h2d()
+                        else:
+                            self._readback.staged()
                 return PendingStep(
                     step=step,
                     started=started,
@@ -754,18 +848,35 @@ class ModelRunner:
         readback = self._readback
         readback.check_capacity()
         readback.wait_staged()
+        if self._ring is not None:
+            self._ring.wait_builder_h2d()
         logprobs: tuple[TokenLogprob | None, ...] = ()
+        staged_fenced = False
+
+        def _mark_staged() -> None:
+            nonlocal staged_fenced
+            readback.staged()
+            staged_fenced = True
+
         try:
             with torch.inference_mode():
-                graph = self._graph
-                if graph is not None and graph.bucket_for(step) and not self._needs_controls(step):
-                    staged = graph.launch(step, staged_hook=readback.staged)
-                    count = staged.count
-                else:
-                    inputs = self._builder.build(step, None)
-                    readback.staged()
-                    count, drawn, _ = self._forward_logits(step, inputs)
-                    logprobs = tuple(drawn)
+                try:
+                    graph = self._graph
+                    if (
+                        graph is not None
+                        and graph.bucket_for(step)
+                        and not self._needs_controls(step)
+                    ):
+                        staged = graph.launch(step, staged_hook=_mark_staged)
+                        count = staged.count
+                    else:
+                        inputs = self._builder.build(step, None)
+                        _mark_staged()
+                        count, drawn, _ = self._forward_logits(step, inputs)
+                        logprobs = tuple(drawn)
+                finally:
+                    if not staged_fenced:
+                        readback.staged()
                 slot = readback.capture(self._builder, count)
         except BackendError as exc:
             readback.wait_staged()

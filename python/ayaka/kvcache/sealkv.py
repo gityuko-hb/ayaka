@@ -34,7 +34,8 @@ from ayaka.utils.validation import require_int
 if TYPE_CHECKING:
     from torch import Tensor
 
-    from ayaka.kvcache.storage.spec import KVSpec
+    from ayaka.kvcache.storage.pool import KVPool
+    from ayaka.kvcache.storage.spec import KVGroup, KVSpec
 
 __all__ = [
     "SEALKV_BLOCK_SIZE",
@@ -510,13 +511,23 @@ def sealkv_unseal_reference(
     """
     torch = require_torch(capability="sealkv")
 
-    num_blocks, num_kv_heads, record_bytes = sealed_blocks.shape
+    record_bytes = sealed_blocks.shape[2]
     if record_bytes != sealkv_record_bytes(head_dim, bits) or sealed_blocks.dtype != torch.uint8:
         raise ValueError("expected a packed uint8 record of the configured width")
     _validate_signs(signs, sealed_blocks, head_dim)
     if dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise ValueError("output must use a floating-point compute dtype")
-    device = sealed_blocks.device
+    table = _LM4_CENTROIDS if bits == 4 else _LM2_CENTROIDS
+    centroids = torch.tensor(table, dtype=torch.float32, device=sealed_blocks.device)
+    return _unpack_records(sealed_blocks, signs, head_dim, bits, centroids).to(dtype)
+
+
+def _unpack_records(
+    sealed_blocks: Tensor, signs: Tensor, head_dim: int, bits: int, centroids: Tensor
+) -> Tensor:
+    """Unpack trusted pool records using constants already resident on the device."""
+    torch = require_torch(capability="sealkv")
+    num_blocks, num_kv_heads, _ = sealed_blocks.shape
     row_bytes = (head_dim * bits) // 8
     codes_len = SEALKV_BLOCK_SIZE * row_bytes
     scales_off = codes_len
@@ -549,13 +560,11 @@ def sealkv_unseal_reference(
     )  # [N, H, D]
 
     if bits == 4:
-        centroids = torch.tensor(_LM4_CENTROIDS, dtype=torch.float32, device=device)
         lo = (raw_codes & 0x0F).long()
         hi = ((raw_codes >> 4) & 0x0F).long()
         indices = torch.stack((lo, hi), dim=-1).flatten(-2)
         residuals = centroids[indices]
     else:
-        centroids = torch.tensor(_LM2_CENTROIDS, dtype=torch.float32, device=device)
         first_code = (raw_codes & 0x03).long()
         second_code = ((raw_codes >> 2) & 0x03).long()
         third_code = ((raw_codes >> 4) & 0x03).long()
@@ -567,7 +576,7 @@ def sealkv_unseal_reference(
 
     rotated = residual_scale * residuals + restored_mean.unsqueeze(2)  # [N, H, 16, D]
     restored = walsh_hadamard_transform(rotated) * signs.float()
-    return restored.permute(0, 2, 1, 3).contiguous().to(dtype)
+    return restored.permute(0, 2, 1, 3).contiguous()
 
 
 def sealkv_decode_reference(
@@ -729,6 +738,61 @@ def sealkv_ragged_reference(
     return out
 
 
+def _tensor_attention(
+    q: Tensor,
+    buf: SealKVBuffers,
+    block_table: Tensor,
+    lengths: Tensor,
+    tables: dict[int, Tensor],
+    scale: float,
+    window: int | None,
+    sinks: Tensor | None,
+    *,
+    row_positions: Tensor | None = None,
+    has_sealed: bool = True,
+) -> Tensor:
+    """Fixed-shape decode or one contiguous ragged segment. Gather each KV block once."""
+    torch = require_torch(capability="sealkv")
+    batch = block_table.shape[0]
+    heads, dim = q.shape[-2:]
+    kv_heads = buf.sealed_k.shape[1]
+    ids = block_table.flatten().long()
+    positions = torch.arange(block_table.shape[1] * SEALKV_BLOCK_SIZE, device=q.device)
+    valid = (block_table != 0).repeat_interleave(SEALKV_BLOCK_SIZE, dim=1)
+    valid &= positions < lengths[:, None]
+    mask = valid[:, None, :]
+    ends = lengths[:, None]
+    if row_positions is not None:
+        ends = torch.minimum(ends, row_positions.reshape(batch, -1) + 1)
+        mask = mask & (positions < ends[..., None])
+    if window is not None and window > 0:
+        mask = mask & (positions >= ends[..., None] - window)
+
+    def gather(raw: Tensor, sealed: Tensor, bits: int) -> Tensor:
+        plain = raw.index_select(0, ids.clamp_min(0))
+        if buf.layout is KVLayoutKind.HND:
+            plain = plain.transpose(1, 2)
+        merged = plain.float()
+        if has_sealed:
+            packed = sealed.index_select(0, (-ids).clamp_min(0))
+            restored = _unpack_records(packed, buf.signs, dim, bits, tables[bits])
+            merged = torch.where((ids < 0)[:, None, None, None], restored, merged)
+        rows = merged.reshape(batch, -1, kv_heads, dim)
+        return rows.masked_fill_(~valid[:, :, None, None], 0.0)
+
+    keys = gather(buf.raw_k, buf.sealed_k, buf.k_bits)
+    values = gather(buf.raw_v, buf.sealed_v, buf.v_bits)
+    queries = q.float().reshape(batch, -1, kv_heads, heads // kv_heads, dim) * scale
+    scores = torch.einsum("brhgd,bthd->brhgt", queries, keys).flatten(2, 3)
+    scores.masked_fill_(~mask[:, :, None, :], -torch.inf)
+    if sinks is not None:
+        extra = sinks.float().reshape(1, 1, heads, 1).expand(batch, queries.shape[1], -1, -1)
+        scores = torch.cat((scores, extra), -1)
+    probs = scores.softmax(-1)[..., : positions.numel()].masked_fill(~mask[:, :, None, :], 0.0)
+    grouped = probs.reshape(batch, -1, kv_heads, heads // kv_heads, positions.numel())
+    return torch.einsum("brhgt,bthd->brhgd", grouped, values).reshape_as(q).to(q.dtype)
+
+
 class SealKVPool:
     """Dual-tier VRAM pool holding hot Raw (Sink/Window) and cold Sealed (BMS+RHT) blocks.
 
@@ -785,6 +849,14 @@ class SealKVPool:
             device=resolved,
         )
         self._signs: Tensor = _rademacher_signs(spec.head_dim, spec.seed, resolved).contiguous()
+        self._tables: dict[int, Tensor] = {
+            bits: torch.tensor(
+                _LM4_CENTROIDS if bits == 4 else _LM2_CENTROIDS,
+                device=resolved,
+                dtype=torch.float32,
+            )
+            for bits in {spec.k_bits, spec.v_bits}
+        }
 
     @property
     def spec(self) -> SealKVSpec:
@@ -832,6 +904,26 @@ class SealKVPool:
             return False
         return cuda_kernels.set_l2_persist_window(self._raw_k, hit_ratio=hit_ratio)
 
+    def raw_pool_view(self, group: KVGroup) -> KVPool:
+        """Share the physical ring with host transfers without allocating another KV pool."""
+        from dataclasses import replace
+
+        from ayaka.kvcache.storage.pool import KVPool
+        from ayaka.ops.kvcache import RAW_CODEC
+
+        raw = replace(group, spec=replace(group.spec, codec=RAW_CODEC))
+        return KVPool(
+            raw, self.num_raw_blocks, device=self._raw_k.device, backing=(self._raw_k, self._raw_v)
+        )
+
+    def raw_block_tensors(self, block_id: int) -> tuple[Tensor, Tensor]:
+        """K and V across all layers of a physical raw block."""
+        return self._raw_k[:, block_id], self._raw_v[:, block_id]
+
+    def sealed_block_tensors(self, block_id: int) -> tuple[Tensor, Tensor]:
+        """Packed uint8 K and V across all layers of a physical sealed block."""
+        return self._sealed_k[:, block_id], self._sealed_v[:, block_id]
+
     def buffers(self, layer_id: int) -> SealKVBuffers:
         """Return per-layer raw + sealed VRAM buffer views."""
         return SealKVBuffers(
@@ -869,11 +961,12 @@ class SealKVPool:
                 if slot_mapping is None:
                     req_idx = request_of_row.long()
                     pos = row_positions.long()
-                    blk_idx = pos // SEALKV_BLOCK_SIZE
-                    tok_off = pos % SEALKV_BLOCK_SIZE
+                    safe_pos = pos.clamp_min(0)
+                    blk_idx = safe_pos // SEALKV_BLOCK_SIZE
+                    tok_off = safe_pos % SEALKV_BLOCK_SIZE
                     phys = block_table[req_idx, blk_idx].long()
                     resolved_slots = torch.where(
-                        phys > 0, phys * SEALKV_BLOCK_SIZE + tok_off, -1
+                        (pos >= 0) & (phys > 0), phys * SEALKV_BLOCK_SIZE + tok_off, -1
                     ).contiguous()
                 else:
                     resolved_slots = slot_mapping
@@ -889,18 +982,26 @@ class SealKVPool:
                     is_fp8=False,
                 )
                 return
-        req_idx = request_of_row.long()
-        pos = row_positions.long()
-        blk_idx = pos // SEALKV_BLOCK_SIZE
-        tok_off = pos % SEALKV_BLOCK_SIZE
-        phys = block_table[req_idx, blk_idx].long()
-        mask = phys > 0
-        if not bool(mask.any().item()):
-            return
-        p = phys[mask]
-        o = tok_off[mask]
-        km = k[mask].to(buf.raw_k.dtype)
-        vm = v[mask].to(buf.raw_v.dtype)
+        # Avoid .item() and dynamically sized boolean indexing during CUDA capture.
+        # Non-writable rows target the reserved zero block and only ever write zero.
+        if slot_mapping is not None:
+            slots = slot_mapping.long()
+            mask = slots >= 0
+            safe_slots = slots.clamp_min(0)
+            p = safe_slots // SEALKV_BLOCK_SIZE
+            o = safe_slots % SEALKV_BLOCK_SIZE
+        else:
+            req_idx = request_of_row.long()
+            pos = row_positions.long()
+            safe_pos = pos.clamp_min(0)
+            blk_idx = safe_pos // SEALKV_BLOCK_SIZE
+            tok_off = safe_pos % SEALKV_BLOCK_SIZE
+            phys = block_table[req_idx, blk_idx].long()
+            mask = (pos >= 0) & (phys > 0)
+            p = torch.where(mask, phys, 0)
+            o = torch.where(mask, tok_off, 0)
+        km = k.to(buf.raw_k.dtype).masked_fill(~mask[:, None, None], 0.0)
+        vm = v.to(buf.raw_v.dtype).masked_fill(~mask[:, None, None], 0.0)
         if buf.layout is KVLayoutKind.NHD:
             buf.raw_k[p, o] = km
             buf.raw_v[p, o] = vm
@@ -1074,6 +1175,7 @@ class SealKVPool:
         partial_o: Tensor | None = None,
         partial_m: Tensor | None = None,
         partial_l: Tensor | None = None,
+        graph_mode: bool = False,
     ) -> None:
         """Run fused decode attention reading compressed sealed blocks directly on VRAM."""
         buf = self.buffers(layer_id)
@@ -1124,6 +1226,14 @@ class SealKVPool:
                     partial_l=pl,
                 )
                 return
+
+        if graph_mode:
+            out.copy_(
+                _tensor_attention(
+                    q, buf, block_table, kv_lengths, self._tables, scale, window, sinks
+                )
+            )
+            return
 
         ref = sealkv_decode_reference(
             q, buf, block_table, kv_lengths, scale=scale, window=window, sinks=sinks

@@ -9,6 +9,7 @@ linear-attention models. It is pure bookkeeping: it never touches a tensor.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
@@ -31,11 +32,30 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from ayaka.core.types import RequestId, TokenId
+    from ayaka.kvcache.disk_prefix import DiskPrefix
     from ayaka.kvcache.host_store import HostKVStore
     from ayaka.kvcache.prefix.base import PrefixCache
+    from ayaka.kvcache.sealkv_manager import SealKVSessionManager
     from ayaka.kvcache.storage.pool import KVPool
 
-__all__ = ["KVCacheManager", "KVCacheStats"]
+__all__ = ["KVCacheManager", "KVCacheStats", "PrefixTierStats"]
+
+
+@dataclass(frozen=True, slots=True)
+class PrefixTierStats:
+    """Per-tier prefix restoration telemetry across VRAM, Host RAM, and local SSD."""
+
+    vram_hit_blocks: int
+    ram_promoted_blocks: int
+    disk_promoted_blocks: int
+    ram_promoted_bytes: int
+    disk_promoted_bytes: int
+    ram_batch_promotes: int
+    cost_gate_skips: int
+    promote_calls: int
+    promote_ms_total: float
+    sealkv_snapshot_hits: int
+    sealkv_snapshot_blocks: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +156,10 @@ class KVCacheManager:
         self._pools = tuple(BlockPool(count) for count in num_blocks)
         self._storage_pools: tuple[KVPool, ...] | None = tuple(pools) if pools is not None else None
         self._host_store: HostKVStore | None = host_store
+        self._disk: DiskPrefix | None = None
+        self._sealkv: SealKVSessionManager | None = None
+        self._seal_chunk = 0
+        self._seal_whole_chunks = False
         self._external: _ExternalLedger | None = None
         self._table = BlockTable(len(self._groups), max_requests, max_blocks_per_request)
         self._committed: dict[RequestId, int] = {}
@@ -145,6 +169,17 @@ class KVCacheManager:
         self._chains: dict[RequestId, _Chain] = {}
         self._lookups = 0
         self._hit_tokens = 0
+        self._vram_hit_blocks = 0
+        self._ram_promoted_blocks = 0
+        self._disk_promoted_blocks = 0
+        self._ram_promoted_bytes = 0
+        self._disk_promoted_bytes = 0
+        self._ram_batch_promotes = 0
+        self._cost_gate_skips = 0
+        self._promote_calls = 0
+        self._promote_ms_total = 0.0
+        self._sealkv_snapshot_hits = 0
+        self._sealkv_snapshot_blocks = 0
         self._wire_eviction_hooks()
 
     def _wire_eviction_hooks(self) -> None:
@@ -171,6 +206,8 @@ class KVCacheManager:
         self,
         pools: Sequence[KVPool],
         host_store: HostKVStore | None = None,
+        *,
+        sealed_budget_bytes: int | None = None,
     ) -> None:
         """Bind storage pools (and optional host-RAM tier) to this manager."""
         if len(pools) != len(self._groups):
@@ -178,14 +215,98 @@ class KVCacheManager:
                 f"{len(self._groups)} groups need {len(self._groups)} storage pools, "
                 f"got {len(pools)}"
             )
+        if self._sealkv is not None:
+            # Generic swap works on logical IDs and must never index the physical raw ring.
+            if host_store is not None:
+                self._sealkv.attach_host(
+                    host_store, pools[0], sealed_budget_bytes=sealed_budget_bytes
+                )
+            self._host_store = host_store
+            return
         self._storage_pools = tuple(pools)
         if host_store is not None:
             self._host_store = host_store
         self._wire_eviction_hooks()
 
+    @property
+    def sealkv_sealed_block_bytes(self) -> int | None:
+        """Byte size of one SealKV sealed middle block across layers, or ``None``."""
+        if self._sealkv is None:
+            return None
+        return self._sealkv.sealed_block_bytes
+
+    def attach_sealkv(
+        self, manager: SealKVSessionManager, *, chunk_tokens: int, whole_chunks: bool = False
+    ) -> None:
+        """Use the physical pool's digest namespace for all scheduler prefix decisions."""
+        if self._chains or self._committed or self.prefix_lookahead:
+            raise EngineError("SealKV requires a fresh cache without prefix lookahead")
+        self._sealkv = manager
+        self._prefix = manager.prefix_cache
+        self._seal_whole_chunks = whole_chunks
+        self._seal_chunk = max(
+            self._block_size, (chunk_tokens // self._block_size) * self._block_size
+        )
+
+    def _reusable_seal_blocks(self, count: int) -> int:
+        """Avoid changing MoE GEMM shapes by resuming inside a prefill chunk.
+
+        A sealed snapshot cannot be shortened in the middle. Only its raw sink
+        can be reused independently if the snapshot ends off the chunk boundary.
+        """
+        if not self._seal_whole_chunks or self._sealkv is None:
+            return count
+        blocks = self._seal_chunk // self._block_size
+        if count % blocks == 0:
+            return count
+        sink = min(count, self._sealkv.spec.sink_blocks)
+        return sink - sink % blocks
+
+    def prefix_chunk_size(self, prefix: PrefixMatch, proposed: int) -> int:
+        """Keep cold prefill boundaries when a sink hit ends inside a chunk.
+
+        A later boundary would expose raw rather than sealed K/V to later queries.
+        """
+        if not self._seal_chunk:
+            return proposed
+        return min(proposed, self._seal_chunk - prefix.num_tokens % self._seal_chunk)
+
+    def attach_disk(self, disk: DiskPrefix) -> None:
+        """Attach a single-group, write-through text prefix store."""
+        if len(self._pools) != 1 or not self.prefix_caching or self._state_slots is not None:
+            raise EngineError("disk KV requires one text prefix group")
+        self._disk = disk
+
+    @property
+    def disk_prefix(self) -> DiskPrefix | None:
+        return self._disk
+
+    def tier_stats(self) -> PrefixTierStats:
+        """Return cumulative prefix restoration telemetry across VRAM, RAM, and SSD."""
+        return PrefixTierStats(
+            vram_hit_blocks=self._vram_hit_blocks,
+            ram_promoted_blocks=self._ram_promoted_blocks,
+            disk_promoted_blocks=self._disk_promoted_blocks,
+            ram_promoted_bytes=self._ram_promoted_bytes,
+            disk_promoted_bytes=self._disk_promoted_bytes,
+            ram_batch_promotes=self._ram_batch_promotes,
+            cost_gate_skips=self._cost_gate_skips,
+            promote_calls=self._promote_calls,
+            promote_ms_total=self._promote_ms_total,
+            sealkv_snapshot_hits=self._sealkv_snapshot_hits,
+            sealkv_snapshot_blocks=self._sealkv_snapshot_blocks,
+        )
+
     def detach_storage(self) -> None:
         """Drop the storage pools, so a shut-down engine holds no KV memory while referenced."""
+        if self._sealkv is not None:
+            self._sealkv.detach_host()
         self._storage_pools = None
+        self._sealkv = None
+        self._seal_chunk = 0
+        self._seal_whole_chunks = False
+        self._disk = None
+        self._host_store = None
         self._wire_eviction_hooks()
 
     @property
@@ -434,6 +555,19 @@ class KVCacheManager:
         if self._prefix is None:
             return None
         match = self._prefix.match(self._pools, token_ids, salt)
+        if self._sealkv is not None:
+            count = self._sealkv.resident_prefix(
+                match.digests[: match.num_blocks], chunk_tokens=self._seal_chunk
+            )
+            count = self._reusable_seal_blocks(count)
+            if count < match.num_blocks:
+                match = PrefixMatch(
+                    num_tokens=count * self._block_size,
+                    num_blocks=count,
+                    root=match.root,
+                    digests=match.digests,
+                    blocks=tuple(ids[:count] for ids in match.blocks),
+                )
         if self._state_slots is None:
             return match
         if self._state_checkpoints is None or match.num_blocks == 0:
@@ -448,14 +582,21 @@ class KVCacheManager:
     def match_and_promote_prefix(
         self, token_ids: Sequence[TokenId], salt: str | None
     ) -> PrefixMatch | None:
-        """Match prefix blocks in VRAM and promote contiguous suffix blocks from host RAM."""
+        """Promote a contiguous prefix across VRAM, batched Host RAM, and cost-gated SSD."""
         match = self.match_prefix(token_ids, salt)
-        if match is None or self._host_store is None or self._storage_pools is None:
+        if match is None:
+            return None
+        self._vram_hit_blocks += match.num_blocks
+        if self._host_store is None and self._disk is None:
+            return match
+        if self._storage_pools is None and self._sealkv is None:
             return match
         if self._state_slots is not None and self._state_checkpoints is None:
             return match
         digests = match.digests
         limit = len(digests) - int(len(digests) * self._block_size >= len(token_ids))
+        if limit <= match.num_blocks:
+            return match
         if self._state_slots is not None and self._state_checkpoints is not None:
             ckpts = self._state_checkpoints
             last = next(
@@ -469,33 +610,91 @@ class KVCacheManager:
             if last < 0:
                 return match
             limit = last + 1
+
+        t_start = time.perf_counter()
+        self._promote_calls += 1
+        sealkv_snap = False
+        sealkv_ram_p = 0
+        sealkv_disk_p = 0
+        sealkv_ram_bytes = 0
+        sealkv_disk_bytes = 0
+        sealkv_cost_skip = False
+        if self._sealkv is not None:
+            promo = self._sealkv.promote_prefix(
+                self._disk, digests[:limit], chunk_tokens=self._seal_chunk
+            )
+            limit = self._reusable_seal_blocks(promo.num_blocks)
+            sealkv_ram_p = promo.ram_promoted
+            sealkv_disk_p = promo.disk_promoted
+            sealkv_ram_bytes = promo.ram_bytes
+            sealkv_disk_bytes = promo.disk_bytes
+            sealkv_cost_skip = promo.cost_gate_skipped
+            if promo.snapshot_hit and limit == promo.num_blocks:
+                sealkv_snap = True
         matched = [list(ids) for ids in match.blocks]
-        # Hold VRAM-matched blocks so allocate() cannot reuse one during promotion.
-        to_release = [(p, b) for p, ids in zip(self._pools, matched, strict=True) for b in ids]
-        for pool, block_id in to_release:
+        # Pin the whole chain, including newly promoted blocks, until the lookup completes.
+        held = [(p, b) for p, ids in zip(self._pools, matched, strict=True) for b in ids]
+        for pool, block_id in held:
             pool.touch(block_id)
-        for idx in range(match.num_blocks, limit):
-            digest = digests[idx]
-            if not self._host_store.has(digest) or any(p.free_count < 1 for p in self._pools):
-                break
-            new_ids = [pool.allocate() for pool in self._pools]
-            if not self._host_store.promote(digest, new_ids, self._storage_pools):
-                for pool, block_id in zip(self._pools, new_ids, strict=True):
-                    pool.free(block_id)
-                break
-            for group, (pool, block_id) in enumerate(zip(self._pools, new_ids, strict=True)):
-                if not pool.register(block_id, digest):
-                    for undo_pool, undo_id in zip(self._pools, new_ids, strict=True):
-                        undo_pool.free(undo_id)
-                    break
-                matched[group].append(block_id)
-                to_release.append((pool, block_id))
+        try:
+            if self._sealkv is not None:
+                # Touch already-resident logical blocks first so allocating missing ones
+                # cannot evict them from the free queue.
+                resident_logical: dict[int, int] = {}
+                for offset, digest in enumerate(digests[match.num_blocks : limit]):
+                    existing = self._pools[0].lookup(digest)
+                    if existing is not None:
+                        self._pools[0].touch(existing)
+                        held.append((self._pools[0], existing))
+                        resident_logical[offset] = existing
+                for offset, digest in enumerate(digests[match.num_blocks : limit]):
+                    existing = resident_logical.get(offset)
+                    if existing is not None:
+                        matched[0].append(existing)
+                        continue
+                    if self._pools[0].free_count < 1:
+                        break
+                    bid = self._pools[0].allocate()
+                    held.append((self._pools[0], bid))
+                    if not self._pools[0].register(bid, digest):
+                        break
+                    matched[0].append(bid)
+                # Full snapshots are atomic: if the logical pool ran short, fall back to sink.
+                if sealkv_snap and len(matched[0]) != limit:
+                    sink_cap = min(len(matched[0]), self._sealkv.spec.sink_blocks)
+                    matched[0] = matched[0][:sink_cap]
+                    sealkv_snap = False
             else:
-                continue
-            break
-        for pool, block_id in to_release:
-            pool.free(block_id)
-        count = len(matched[0]) if matched else 0
+                self._promote_plain_runs(digests, match.num_blocks, limit, matched, held)
+        finally:
+            for pool, block_id in held:
+                pool.free(block_id)
+            self._promote_ms_total += (time.perf_counter() - t_start) * 1000.0
+        count = self._reusable_seal_blocks(len(matched[0])) if matched else 0
+        if self._sealkv is not None:
+            if sealkv_cost_skip:
+                self._cost_gate_skips += 1
+            if sealkv_snap and count == limit:
+                self._sealkv_snapshot_hits += 1
+                self._sealkv_snapshot_blocks += count
+                self._ram_promoted_blocks += sealkv_ram_p
+                self._disk_promoted_blocks += sealkv_disk_p
+                self._ram_promoted_bytes += sealkv_ram_bytes
+                self._disk_promoted_bytes += sealkv_disk_bytes
+            elif not sealkv_snap and sealkv_ram_p + sealkv_disk_p > 0:
+                if sealkv_disk_p == 0:
+                    self._ram_promoted_blocks += min(sealkv_ram_p, max(0, count - match.num_blocks))
+                    self._ram_promoted_bytes += sealkv_ram_bytes
+                elif sealkv_ram_p == 0:
+                    self._disk_promoted_blocks += min(
+                        sealkv_disk_p, max(0, count - match.num_blocks)
+                    )
+                    self._disk_promoted_bytes += sealkv_disk_bytes
+                else:
+                    self._ram_promoted_blocks += sealkv_ram_p
+                    self._disk_promoted_blocks += sealkv_disk_p
+                    self._ram_promoted_bytes += sealkv_ram_bytes
+                    self._disk_promoted_bytes += sealkv_disk_bytes
         if count <= match.num_blocks:
             return match
         promoted = PrefixMatch(
@@ -503,12 +702,149 @@ class KVCacheManager:
             num_blocks=count,
             root=match.root,
             digests=match.digests,
-            blocks=tuple(tuple(ids) for ids in matched),
+            blocks=tuple(tuple(ids[:count]) for ids in matched),
         )
         if self._state_slots is not None:
             aligned = self._align_to_checkpoint(promoted, count, min_blocks=match.num_blocks)
             return aligned if aligned is not None else match
         return promoted
+
+    def _register_promoted_row(
+        self,
+        digest: bytes,
+        row_ids: Sequence[int],
+        matched: list[list[int]],
+    ) -> bool:
+        """Register promoted blocks across every group, rolling back ``matched`` on failure."""
+        if any(pool.lookup(digest) is not None for pool in self._pools):
+            return False
+        registered: list[int] = []
+        for g, (pool, bid) in enumerate(zip(self._pools, row_ids, strict=True)):
+            if not pool.register(bid, digest):
+                for prev_g in registered:
+                    matched[prev_g].pop()
+                return False
+            matched[g].append(bid)
+            registered.append(g)
+        return True
+
+    def _promote_plain_runs(
+        self,
+        digests: Sequence[bytes],
+        start_idx: int,
+        limit: int,
+        matched: list[list[int]],
+        held: list[tuple[BlockPool, int]],
+    ) -> None:
+        """Promote contiguous Host RAM runs in pipelined batches, then cost-gated SSD runs."""
+        storage = self._storage_pools
+        if storage is None:
+            return
+        host = self._host_store
+        disk = self._disk
+        prefer_disk_over_lossy_host = (
+            disk is not None and host is not None and host.codec_name != "raw"
+        )
+        bytes_per_block = sum(int(pool.group.spec.bytes_per_block()) for pool in storage)
+        idx = start_idx
+        while idx < limit:
+            if any(p.free_count < 1 or p.lookup(digests[idx]) is not None for p in self._pools):
+                break
+            # 1. Collect contiguous Host RAM run when host is lossless (or disk misses).
+            ram_digests: list[bytes] = []
+            if host is not None:
+                max_free = min(p.free_count for p in self._pools)
+                scan = idx
+                while scan < limit and len(ram_digests) < max_free:
+                    d = digests[scan]
+                    if any(p.lookup(d) is not None for p in self._pools):
+                        break
+                    if not host.has(d):
+                        break
+                    if prefer_disk_over_lossy_host and disk is not None and disk.has(d):
+                        break
+                    ram_digests.append(d)
+                    scan += 1
+            if ram_digests and host is not None:
+                batch_ids: list[list[int]] = []
+                # Pin queued digests in host RAM so pool.allocate() evictions never drop them.
+                with host.protect(ram_digests):
+                    for _ in ram_digests:
+                        row_ids: list[int] = []
+                        for pool in self._pools:
+                            bid = pool.allocate()
+                            held.append((pool, bid))
+                            row_ids.append(bid)
+                        batch_ids.append(row_ids)
+                    if len(ram_digests) >= 2:
+                        handle = host.promote_batch_pipelined(ram_digests, batch_ids, storage)
+                        if handle is None:
+                            return
+                        handle.wait_all()
+                        self._ram_batch_promotes += 1
+                    elif not host.promote(ram_digests[0], batch_ids[0], storage):
+                        return
+                for d, row_ids in zip(ram_digests, batch_ids, strict=True):
+                    if not self._register_promoted_row(d, row_ids, matched):
+                        return
+                    self._ram_promoted_blocks += 1
+                    self._ram_promoted_bytes += bytes_per_block
+                    idx += 1
+                continue
+
+            # 2. Otherwise promote a contiguous SSD run, guarded by T_resume < T_cold.
+            if disk is None or not disk.has(digests[idx]):
+                break
+            max_free = min(p.free_count for p in self._pools)
+            ssd_end = idx
+            while ssd_end < limit and (ssd_end - idx) < max_free:
+                d = digests[ssd_end]
+                if any(p.lookup(d) is not None for p in self._pools):
+                    break
+                if host is not None and not prefer_disk_over_lossy_host and host.has(d):
+                    break
+                if not disk.has(d):
+                    break
+                ssd_end += 1
+            ssd_run = ssd_end - idx
+            if ssd_run <= 0:
+                break
+            if not disk.should_restore(ssd_run, bytes_per_block, self._block_size):
+                self._cost_gate_skips += 1
+                break
+            progressed = False
+            for d in digests[idx:ssd_end]:
+                payload = disk.read(d)
+                if payload is None:
+                    # Fallback to lossy host RAM if disk entry was corrupt/missing.
+                    if host is not None and host.has(d):
+                        with host.protect((d,)):
+                            row_ids = [pool.allocate() for pool in self._pools]
+                            for pool, bid in zip(self._pools, row_ids, strict=True):
+                                held.append((pool, bid))
+                            if not host.promote(d, row_ids, storage):
+                                return
+                        if not self._register_promoted_row(d, row_ids, matched):
+                            return
+                        self._ram_promoted_blocks += 1
+                        self._ram_promoted_bytes += bytes_per_block
+                        idx += 1
+                        progressed = True
+                        continue
+                    return
+                row_ids = [pool.allocate() for pool in self._pools]
+                for pool, bid in zip(self._pools, row_ids, strict=True):
+                    held.append((pool, bid))
+                if not disk.restore(payload, storage[0].block_tensors(row_ids[0])):
+                    return
+                if not self._register_promoted_row(d, row_ids, matched):
+                    return
+                self._disk_promoted_blocks += 1
+                self._disk_promoted_bytes += len(payload)
+                idx += 1
+                progressed = True
+            if not progressed:
+                break
 
     def _prefix_block_ids(
         self, token_ids: Sequence[TokenId], salt: str | None = None
@@ -516,6 +852,9 @@ class KVCacheManager:
         if self._prefix is None:
             return []
         digests = self._prefix.digests(self._prefix.root(salt), token_ids)
+        if self._sealkv is not None:
+            keep = self._sealkv.resident_prefix(digests, chunk_tokens=self._seal_chunk)
+            digests = digests[:keep]
         matched: list[list[int]] = []
         for digest in digests:
             ids = [
@@ -524,7 +863,7 @@ class KVCacheManager:
             if len(ids) != len(self._pools):
                 break
             matched.append(ids)
-        return matched
+        return matched[: self._reusable_seal_blocks(len(matched))]
 
     def cached_prefix_blocks(self, token_ids: Sequence[TokenId], salt: str | None = None) -> int:
         """Number of full blocks of ``token_ids`` currently cached across every VRAM pool."""
@@ -539,6 +878,9 @@ class KVCacheManager:
         for ids in matched:
             for pool, block_id in zip(self._pools, ids, strict=True):
                 pool.pin(block_id)
+        if self._sealkv is not None and self._prefix is not None and matched:
+            digests = self._prefix.digests(self._prefix.root(salt), token_ids)
+            self._sealkv.pin_sink(digests[: len(matched)])
         return len(matched)
 
     def unpin_prefix(self, token_ids: Sequence[TokenId], salt: str | None = None) -> int:
@@ -549,9 +891,41 @@ class KVCacheManager:
             for pool, block_id in zip(self._pools, ids, strict=True):
                 if pool.is_pinned(block_id):
                     pool.unpin(block_id)
+        if self._sealkv is not None and self._prefix is not None and matched:
+            digests = self._prefix.digests(self._prefix.root(salt), token_ids)
+            self._sealkv.unpin_sink(digests[: len(matched)])
         return len(matched)
 
     # -- changing --------------------------------------------------------------------------
+
+    def available_chunk_tokens(
+        self,
+        request_id: RequestId,
+        computed: int,
+        prefix: PrefixMatch | None = None,
+    ) -> int:
+        """Maximum tokens a chunk starting at ``computed`` can allocate right now."""
+        if self.has(request_id):
+            held = self._table.num_blocks(request_id, 0) * self._block_size - computed
+            room = max(0, held + self.free_blocks * self._block_size)
+        elif prefix is not None and prefix.num_blocks > 0:
+            free_room = min(
+                pool.free_count
+                - sum(1 for bid in (ids[:c] if c is not None else ids) if pool.is_free(bid))
+                for pool, ids, c in zip(
+                    self._pools, prefix.blocks, self._group_block_caps, strict=True
+                )
+            )
+            room = max(0, free_room * self._block_size)
+        else:
+            room = max(0, self.free_blocks * self._block_size)
+        if self._sealkv is not None:
+            shared_digests = prefix.digests[: prefix.num_blocks] if prefix is not None else ()
+            raw_room = self._sealkv.available_raw_tokens(
+                request_id, computed, shared_digests=shared_digests
+            )
+            room = min(room, raw_room)
+        return room
 
     def allocate(
         self, request_id: RequestId, num_tokens: int, prefix: PrefixMatch | None = None
@@ -578,31 +952,87 @@ class KVCacheManager:
         )
         if need is None:
             return False
-        # Every check is done: from here on the call cannot fail.
-        if not known:
-            self._table.acquire(request_id)
-            if self._state_slots is not None and self._state_slots.allocate(request_id) is None:
-                self._table.release(request_id)
+        reserved_sealkv: tuple[int, int] | None = None
+        activated_sealkv = False
+        if known and self._sealkv is not None:
+            reserved_sealkv = self._sealkv.reserve_raw(
+                request_id, base_tokens + num_tokens, chunk_start=base_tokens
+            )
+            if reserved_sealkv is None:
                 return False
+        if not known and self._sealkv is not None:
+            if not self._sealkv.activate_scheduled(
+                request_id,
+                shared,
+                cache=prefix is not None,
+                target_tokens=base_tokens + num_tokens,
+                chunk_tokens=self._seal_chunk,
+            ):
+                return False
+            activated_sealkv = True
+        new_rows: list[list[int]] = []
+        touched_prefix: list[tuple[BlockPool, int]] = []
+        acquired_table = False
+        allocated_slot = False
+        try:
+            if not known:
+                self._table.acquire(request_id)
+                acquired_table = True
+                if self._state_slots is not None:
+                    if self._state_slots.allocate(request_id) is None:
+                        self._table.release(request_id)
+                        if activated_sealkv and self._sealkv is not None:
+                            self._sealkv.suspend(request_id)
+                        return False
+                    allocated_slot = True
+            if prefix is not None and shared:
+                for pool, ids, c in zip(
+                    self._pools, prefix.blocks, self._group_block_caps, strict=True
+                ):
+                    attach = ids[:c] if c is not None else ids
+                    for bid in attach:
+                        pool.touch(bid)
+                        touched_prefix.append((pool, bid))
+            for pool, n in zip(self._pools, need, strict=True):
+                row: list[int] = []
+                new_rows.append(row)
+                for _ in range(n):
+                    row.append(pool.allocate())
+        except BaseException:
+            for pool, row in zip(self._pools, new_rows, strict=True):
+                pool.free_chain(row)
+            for pool, bid in reversed(touched_prefix):
+                pool.free(bid)
+            if allocated_slot and self._state_slots is not None:
+                self._state_slots.release(request_id)
+            if acquired_table:
+                self._table.release(request_id)
+            if reserved_sealkv is not None and self._sealkv is not None:
+                self._sealkv.rollback_raw(request_id, *reserved_sealkv)
+            if activated_sealkv and self._sealkv is not None:
+                self._sealkv.suspend(request_id)
+            raise
+        if not known:
             self._committed[request_id] = 0
             if prefix is not None and self._prefix is not None:
                 self._lookups += 1
                 self._hit_tokens += prefix.num_tokens
+                initial_digests = (
+                    list(prefix.digests[:shared])
+                    if self._sealkv is not None and self._seal_whole_chunks
+                    else list(prefix.digests)
+                )
                 self._chains[request_id] = _Chain(
-                    parent=prefix.root, digests=list(prefix.digests), registered=shared
+                    parent=prefix.root, digests=initial_digests, registered=shared
                 )
         if prefix is not None and shared:
-            for g, (pool, ids, c) in enumerate(
-                zip(self._pools, prefix.blocks, self._group_block_caps, strict=True)
-            ):
+            for g, (ids, c) in enumerate(zip(prefix.blocks, self._group_block_caps, strict=True)):
                 attach = ids[:c] if c is not None else ids
-                for bid in attach:
-                    pool.touch(bid)
                 self._table.append(request_id, g, attach)
             self._committed[request_id] = prefix.num_tokens
-        for g, (pool, n) in enumerate(zip(self._pools, need, strict=True)):
-            if n:
-                self._table.append(request_id, g, [pool.allocate() for _ in range(n)])
+        for g, row in enumerate(new_rows):
+            if row:
+                self._table.append(request_id, g, row)
         return True
 
     def commit(self, request_id: RequestId, num_tokens: int) -> None:
@@ -633,7 +1063,13 @@ class KVCacheManager:
         usable = max(committed - self.prefix_lookahead, 0)
         return chain.registered, usable // self._block_size
 
-    def cache_blocks(self, request_id: RequestId, token_ids: Sequence[TokenId]) -> int:
+    def cache_blocks(
+        self,
+        request_id: RequestId,
+        token_ids: Sequence[TokenId],
+        *,
+        snapshot: bool = False,
+    ) -> int:
         """Register the request's newly full blocks so later requests can attach them."""
         chain = self._chains.get(request_id)
         if chain is None or self._prefix is None:
@@ -650,6 +1086,54 @@ class KVCacheManager:
         if count == 0:
             return 0
         known = len(chain.digests)
+        rows = self.blocks(request_id)
+        full_groups = [
+            (pool, ids)
+            for pool, ids, cap in zip(self._pools, rows, self._group_block_caps, strict=True)
+            if cap is None
+        ]
+        added = 0
+        end = start + count
+        if self._sealkv is not None:
+            sink_stop = min(end, self._sealkv.spec.sink_blocks)
+            target_digests = end if snapshot and end > sink_stop else sink_stop
+            if known < target_digests:
+                sealkv_digests = self._sealkv.block_digests(
+                    request_id,
+                    target_digests,
+                    extra_tokens=token_ids,
+                    extra_start=start * self._block_size,
+                )
+                if len(sealkv_digests) > known:
+                    chain.digests.extend(sealkv_digests[known:])
+            for index in range(start, min(sink_stop, len(chain.digests))):
+                digest = chain.digests[index]
+                if any(pool.lookup(digest) is not None for pool, _ in full_groups):
+                    continue
+                for pool, ids in full_groups:
+                    pool.register(ids[index], digest)
+                if self._disk is not None:
+                    self._sealkv.persist_sink(self._disk, digest, tenant=chain.parent)
+                added += 1
+            if snapshot and end > self._sealkv.spec.sink_blocks and len(chain.digests) >= end:
+                captured = self._sealkv.capture_snapshot(
+                    request_id,
+                    chain.digests[:end],
+                    chunk_tokens=self._seal_chunk,
+                    disk=self._disk,
+                    tenant=chain.parent,
+                )
+                if captured:
+                    for index in range(self._sealkv.spec.sink_blocks, end):
+                        digest = chain.digests[index]
+                        if any(pool.lookup(digest) is not None for pool, _ in full_groups):
+                            continue
+                        for pool, ids in full_groups:
+                            pool.register(ids[index], digest)
+                        added += 1
+            chain.registered = end
+            return added
+
         if known < start + count:
             parent = chain.digests[known - 1] if known else chain.parent
             offset = (known - start) * self._block_size
@@ -658,27 +1142,28 @@ class KVCacheManager:
                     parent, token_ids[offset : count * self._block_size + lookahead]
                 )
             )
-        rows = self.blocks(request_id)
-        full_groups = [
-            (pool, ids)
-            for pool, ids, cap in zip(self._pools, rows, self._group_block_caps, strict=True)
-            if cap is None
-        ]
-        added = 0
-        for index in range(start, start + count):
+        for index in range(start, end):
             digest = chain.digests[index]
             if any(pool.lookup(digest) is not None for pool, _ in full_groups):
                 continue
             for pool, ids in full_groups:
                 pool.register(ids[index], digest)
+            if self._disk is not None and self._storage_pools is not None:
+                self._disk.write(
+                    digest,
+                    self._storage_pools[0].block_tensors(rows[0][index]),
+                    tenant=chain.parent,
+                )
             added += 1
-        chain.registered = start + count
+        chain.registered = end
         return added
 
     def free(self, request_id: RequestId) -> None:
         """Give back every block and state slot of a request, and its table row."""
         if request_id not in self._committed:
             return
+        if self._sealkv is not None:
+            self._sealkv.suspend(request_id)
         for group, pool in enumerate(self._pools):
             pool.free_chain(self._table.blocks(request_id, group))
         self._table.release(request_id)

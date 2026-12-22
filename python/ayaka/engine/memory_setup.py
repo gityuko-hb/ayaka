@@ -56,7 +56,23 @@ def configure_host_kv(
     codec = resolve_host_codec(host_cfg.host_codec)
     bytes_per_block = sum(codec.encoded_block_bytes(pool.group.spec) for pool in pools)
     plan = plan_host_memory(host_cfg, bytes_per_block=bytes_per_block)
-    if plan.max_blocks < 1:
+    sealed_budget_bytes: int | None = None
+    max_blocks = plan.max_blocks
+    if kv.sealkv_sealed_block_bytes is not None:
+        sealed_blk_bytes = kv.sealkv_sealed_block_bytes
+        raw_budget = max(0, plan.budget_bytes)
+        reserve_sealed = raw_budget // 4
+        if (
+            sealed_blk_bytes > 0
+            and reserve_sealed >= sealed_blk_bytes
+            and (raw_budget - reserve_sealed) >= bytes_per_block
+        ):
+            max_blocks = (raw_budget - reserve_sealed) // bytes_per_block
+            sealed_budget_bytes = max(0, raw_budget - max_blocks * bytes_per_block)
+        else:
+            max_blocks = plan.max_blocks
+            sealed_budget_bytes = max(0, raw_budget - max_blocks * bytes_per_block)
+    if max_blocks < 1:
         _LOG.warning(
             "host KV tier requested but computed budget (%d bytes) fits 0 blocks; "
             "keeping host tier off",
@@ -66,16 +82,16 @@ def configure_host_kv(
         return None
     store = HostKVStore(
         [pool.group for pool in pools],
-        plan.max_blocks,
+        max_blocks,
         pinned=plan.pinned,
         allow_pageable=plan.allow_pageable,
         max_inflight_offloads=host_cfg.max_inflight_offloads,
         codec=codec,
     )
-    kv.attach_storage(pools, host_store=store)
+    kv.attach_storage(pools, host_store=store, sealed_budget_bytes=sealed_budget_bytes)
     _LOG.info(
         "host KV tier enabled: %d blocks (%d MiB, pinned=%s, codec=%s)",
-        plan.max_blocks,
+        max_blocks,
         plan.budget_bytes // (1024 * 1024),
         store.pinned_memory,
         store.codec_name,
@@ -88,19 +104,20 @@ def configure_disk_kv(config: EngineConfig) -> DiskKVStore | None:
     disk_dir = config.host_memory.disk_kv_dir
     if disk_dir is None:
         return None
+    tenant_mb = config.host_memory.disk_kv_tenant_max_mb
     store = DiskKVStore(
         Path(disk_dir),
         max_bytes=config.host_memory.disk_kv_max_mb * 1024 * 1024,
+        max_tenant_bytes=None if tenant_mb is None else tenant_mb * 1024 * 1024,
+        exclusive=True,
+        ttl_seconds=config.host_memory.disk_kv_ttl_seconds,
+        fsync=config.host_memory.disk_kv_fsync,
     )
     _LOG.info(
         "L3 disk KV store enabled: root=%s (max=%d MiB, backend=%s)",
         store.root,
         config.host_memory.disk_kv_max_mb,
         store.backend,
-    )
-    _LOG.warning(
-        "host_memory.disk_kv_dir: the KV cache does not write to or read from the disk store yet, "
-        "so this setting has no effect on serving"
     )
     return store
 

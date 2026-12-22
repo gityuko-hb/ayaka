@@ -32,6 +32,7 @@ if TYPE_CHECKING:
         WhtInt4HostCodec,
         resolve_host_codec,
     )
+    from ayaka.kvcache.disk_prefix import DiskPrefix, DiskPrefixStats
     from ayaka.kvcache.disk_store import (
         DISK_KV_ALIGN_BYTES,
         DiskEntryKind,
@@ -42,7 +43,7 @@ if TYPE_CHECKING:
     )
     from ayaka.kvcache.host_store import HostKVStats, HostKVStore, LayerPromoteHandle
     from ayaka.kvcache.inflight import InFlightPrefixTracker
-    from ayaka.kvcache.manager import KVCacheManager, KVCacheStats
+    from ayaka.kvcache.manager import KVCacheManager, KVCacheStats, PrefixTierStats
     from ayaka.kvcache.prefix.base import PrefixCache, PrefixMatch
     from ayaka.kvcache.prefix.hash_cache import HashPrefixCache
     from ayaka.kvcache.pressure import PressureLevel, PressureThresholds, evaluate_pressure
@@ -134,6 +135,8 @@ __all__ = [
     "DiskEntryKind",
     "DiskKVStats",
     "DiskKVStore",
+    "DiskPrefix",
+    "DiskPrefixStats",
     "Fp8HostCodec",
     "HashPrefixCache",
     "HostCodec",
@@ -160,6 +163,7 @@ __all__ = [
     "PrefixBackend",
     "PrefixCache",
     "PrefixMatch",
+    "PrefixTierStats",
     "PressureLevel",
     "PressureThresholds",
     "PythonBlockLedgerBackend",
@@ -232,6 +236,7 @@ _EXPORTS = {
         "WhtInt4HostCodec",
         "resolve_host_codec",
     ),
+    "disk_prefix": ("DiskPrefix", "DiskPrefixStats"),
     "disk_store": (
         "DISK_KV_ALIGN_BYTES",
         "DiskEntryKind",
@@ -242,7 +247,7 @@ _EXPORTS = {
     ),
     "host_store": ("HostKVStats", "HostKVStore", "LayerPromoteHandle"),
     "inflight": ("InFlightPrefixTracker",),
-    "manager": ("KVCacheManager", "KVCacheStats"),
+    "manager": ("KVCacheManager", "KVCacheStats", "PrefixTierStats"),
     "prefix.base": ("PrefixCache", "PrefixMatch"),
     "prefix.hash_cache": ("HashPrefixCache",),
     "pressure": ("PressureLevel", "PressureThresholds", "evaluate_pressure"),

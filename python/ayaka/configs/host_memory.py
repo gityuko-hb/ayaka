@@ -48,6 +48,9 @@ class HostMemoryConfig(ConfigMixin):
     host_codec: HostCodecName = "raw"
     disk_kv_dir: str | None = None
     disk_kv_max_mb: int = 8192
+    disk_kv_tenant_max_mb: int | None = None
+    disk_kv_ttl_seconds: float | None = None
+    disk_kv_fsync: bool = False
     paged_expert_slots: int = 0
     expert_host_compute_max_rows: int = 1
     mlp_vram_fraction: float = 1.0
@@ -89,6 +92,19 @@ class HostMemoryConfig(ConfigMixin):
                     "disk_kv_dir must not be empty when set",
                 )
         require_int(self.disk_kv_max_mb, "host_memory.disk_kv_max_mb", minimum=1)
+        if self.disk_kv_tenant_max_mb is not None:
+            require_int(self.disk_kv_tenant_max_mb, "host_memory.disk_kv_tenant_max_mb", minimum=1)
+        if self.disk_kv_ttl_seconds is not None:
+            ttl = require_number(self.disk_kv_ttl_seconds, "host_memory.disk_kv_ttl_seconds")
+            if ttl <= 0.0:
+                raise ConfigError(
+                    "host_memory.disk_kv_ttl_seconds",
+                    "INVALID_RANGE",
+                    f"disk_kv_ttl_seconds must be positive when set, got {ttl}",
+                )
+            object.__setattr__(self, "disk_kv_ttl_seconds", ttl)
+        if not isinstance(cast("object", self.disk_kv_fsync), bool):
+            raise TypeError("host_memory.disk_kv_fsync must be a bool")
         require_int(self.paged_expert_slots, "host_memory.paged_expert_slots", minimum=0)
         require_int(
             self.expert_host_compute_max_rows,

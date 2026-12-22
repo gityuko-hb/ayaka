@@ -12,10 +12,14 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from ayaka.core.errors import EngineError
+from ayaka.core.errors import BackendError, ConfigError, EngineError
 from ayaka.core.params import SamplingParams
 from ayaka.core.request import TokenizedRequest
 from ayaka.core.types import FinishReason, ForwardMode, RequestId
+from ayaka.kvcache.sealkv import SEALKV_K4V2_CODEC, SealKVPool, SealKVSpec
+from ayaka.kvcache.sealkv_manager import SealKVSessionManager
+from ayaka.kvcache.storage.spec import KVGroup
+from ayaka.utils.dtypes import DType
 
 torch: Any = pytest.importorskip("torch")
 
@@ -25,6 +29,7 @@ from tiny_model import (  # noqa: E402  # needs the importorskip above
     TinyStack,
     build_tiny_stack,
     greedy_reference,
+    tiny_gpt2_config,
 )
 
 if TYPE_CHECKING:
@@ -67,6 +72,55 @@ def _run(stack: TinyStack, *, max_steps: int = 500) -> dict[str, list[TokenId]]:
     raise AssertionError("the loop did not finish")
 
 
+def _build_sealkv_stack(
+    *,
+    max_tokens_per_step: int = 16,
+    max_in_flight: int = 1,
+) -> tuple[TinyStack, SealKVSessionManager]:
+    cfg = tiny_gpt2_config(
+        hidden_size=256,
+        head_dim=64,
+        num_attention_heads=4,
+        num_kv_heads=4,
+    )
+    base = build_tiny_stack(
+        num_blocks=32,
+        max_running=2,
+        max_tokens_per_step=max_tokens_per_step,
+        block_size=16,
+        config=cfg,
+    )
+    group = base.pool.group
+    assert isinstance(group, KVGroup)
+    sealkv_spec = SealKVSpec(
+        num_layers=group.spec.num_layers,
+        num_kv_heads=group.spec.num_kv_heads,
+        head_dim=group.spec.head_dim,
+        dtype=group.spec.dtype,
+        layout=group.spec.layout,
+        codec=SEALKV_K4V2_CODEC,
+        sink_blocks=1,
+        window_blocks=1,
+    )
+    sealkv_pool = SealKVPool(sealkv_spec, num_raw_blocks=16, num_sealed_blocks=16, device="cpu")
+    sealkv_mgr = SealKVSessionManager(sealkv_pool, model_id="tiny-gpt2")
+    runner = ModelRunner(
+        base.model,
+        [base.pool],
+        base.kv.table,
+        max_rows=ModelRunner.required_rows(
+            token_budget=base.scheduler.token_budget,
+            max_running=2,
+            lookahead=3,
+        ),
+        device="cpu",
+        sealkv_manager=sealkv_mgr,
+        sealkv_layer_ids=group.layer_ids,
+        max_in_flight=max_in_flight,
+    )
+    return replace(base, runner=runner), sealkv_mgr
+
+
 class TestRequiredRows:
     def test_a_prefill_budget_larger_than_the_decode_window_wins(self) -> None:
         assert ModelRunner.required_rows(token_budget=64, max_running=4, lookahead=0) == 64
@@ -80,6 +134,117 @@ class TestRequiredRows:
 
 
 class TestAgainstTheReference:
+    def test_chunk_without_logits_fences_pinned_inputs(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        stack = build_tiny_stack(max_tokens_per_step=8)
+        stack.scheduler.add_request(_request("a", _prompt(5, 17), max_tokens=1))
+        events: list[str] = []
+        readback = stack.runner._readback
+        monkeypatch.setattr(readback, "staged", lambda: events.append("record"))
+        monkeypatch.setattr(readback, "wait_staged", lambda: events.append("wait"))
+        _run(stack)
+        assert events[:5] == ["wait", "record", "wait", "record", "wait"]
+
+    def test_sealkv_chunk_without_logits_fences_before_model_and_seal(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        stack, sealkv_mgr = _build_sealkv_stack(max_tokens_per_step=16)
+        prompt = _prompt(15, 48)
+        rid = RequestId("a")
+        stack.scheduler.add_request(_request("a", prompt, max_tokens=1))
+        stack.runner.admit_sealkv(rid, prompt)
+
+        events: list[str] = []
+        readback = stack.runner._readback
+        orig_build = stack.runner.builder.build
+        orig_forward = stack.runner._model.forward
+        orig_seal = sealkv_mgr.seal_eligible
+
+        def trace_build(*args: Any, **kwargs: Any) -> Any:
+            events.append("build")
+            return orig_build(*args, **kwargs)
+
+        def trace_forward(*args: Any, **kwargs: Any) -> Any:
+            events.append("model")
+            return orig_forward(*args, **kwargs)
+
+        def trace_seal(*args: Any, **kwargs: Any) -> int:
+            events.append("seal")
+            return orig_seal(*args, **kwargs)
+
+        monkeypatch.setattr(readback, "wait_staged", lambda: events.append("wait"))
+        monkeypatch.setattr(readback, "staged", lambda: events.append("record"))
+        monkeypatch.setattr(stack.runner.builder, "build", trace_build)
+        monkeypatch.setattr(stack.runner._model, "forward", trace_forward)
+        monkeypatch.setattr(sealkv_mgr, "seal_eligible", trace_seal)
+
+        _run(stack)
+
+        assert events == [
+            "wait",
+            "build",
+            "record",
+            "model",
+            "seal",
+            "wait",
+            "build",
+            "record",
+            "model",
+            "seal",
+            "wait",
+            "build",
+            "model",
+            "seal",
+        ]
+        assert sealkv_mgr.stats().total_sealed_transitions >= 1
+
+    def test_sealkv_chunk_without_logits_with_ring_skips_readback_staged(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        stack, sealkv_mgr = _build_sealkv_stack(max_tokens_per_step=16, max_in_flight=2)
+        prompt = _prompt(16, 48)
+        rid = RequestId("a")
+        stack.scheduler.add_request(_request("a", prompt, max_tokens=1))
+        stack.runner.admit_sealkv(rid, prompt)
+
+        ring = stack.runner._ensure_ring()
+        events: list[str] = []
+        readback = stack.runner._readback
+        orig_build = stack.runner.builder.build
+        orig_forward = stack.runner._model.forward
+        orig_seal = sealkv_mgr.seal_eligible
+
+        def trace_build(*args: Any, **kwargs: Any) -> Any:
+            events.append("build")
+            return orig_build(*args, **kwargs)
+
+        def trace_forward(*args: Any, **kwargs: Any) -> Any:
+            events.append("model")
+            return orig_forward(*args, **kwargs)
+
+        def trace_seal(*args: Any, **kwargs: Any) -> int:
+            events.append("seal")
+            return orig_seal(*args, **kwargs)
+
+        monkeypatch.setattr(readback, "staged", lambda: events.append("readback_record"))
+        monkeypatch.setattr(ring, "wait_builder_h2d", lambda: events.append("ring_wait"))
+        monkeypatch.setattr(ring, "record_builder_h2d", lambda: events.append("ring_record"))
+        monkeypatch.setattr(stack.runner.builder, "build", trace_build)
+        monkeypatch.setattr(stack.runner._model, "forward", trace_forward)
+        monkeypatch.setattr(sealkv_mgr, "seal_eligible", trace_seal)
+
+        step = stack.scheduler.schedule()
+        assert step is not None
+        assert not any(step.need_logits)
+        pending = stack.runner.launch_step(step)
+        output = stack.runner.resolve(pending)
+        stack.scheduler.update(output)
+
+        assert output.error is None
+        assert events == ["ring_wait", "build", "ring_record", "model", "seal"]
+        assert "readback_record" not in events
+
     def test_one_request_with_one_chunk(self) -> None:
         stack = build_tiny_stack(max_tokens_per_step=64)
         prompt = _prompt(1, 9)
@@ -308,6 +473,62 @@ class TestStepErrors:
         assert event.finish_reason is FinishReason.ERROR
         stack.kv.check_integrity()
 
+    @pytest.mark.parametrize("fail_in", ["build", "model"])
+    def test_backend_error_fences_readback_when_ring_is_none(
+        self, monkeypatch: pytest.MonkeyPatch, fail_in: str
+    ) -> None:
+        stack = build_tiny_stack(max_tokens_per_step=64)
+        stack.scheduler.add_request(_request("a", _prompt(51, 6), max_tokens=2))
+        step = stack.scheduler.schedule()
+        assert step is not None
+        assert any(step.need_logits)
+
+        events: list[str] = []
+        monkeypatch.setattr(stack.runner._readback, "staged", lambda: events.append("record"))
+
+        def raise_backend(*args: Any, **kwargs: Any) -> Any:
+            raise BackendError("boom")
+
+        if fail_in == "build":
+            monkeypatch.setattr(stack.runner.builder, "build", raise_backend)
+        else:
+            monkeypatch.setattr(stack.runner._model, "forward", raise_backend)
+
+        output = stack.runner.execute(step)
+
+        assert output.error is not None
+        assert output.error.code == "backend_error"
+        assert events == ["record"]
+
+    @pytest.mark.parametrize("fail_in", ["build", "model"])
+    def test_backend_error_fences_ring_when_ring_is_active(
+        self, monkeypatch: pytest.MonkeyPatch, fail_in: str
+    ) -> None:
+        stack = build_tiny_stack(max_tokens_per_step=64)
+        stack.scheduler.add_request(_request("a", _prompt(52, 6), max_tokens=2))
+        step = stack.scheduler.schedule()
+        assert step is not None
+
+        ring = stack.runner._ensure_ring()
+        events: list[str] = []
+        monkeypatch.setattr(stack.runner._readback, "staged", lambda: events.append("readback"))
+        monkeypatch.setattr(ring, "record_builder_h2d", lambda: events.append("ring_record"))
+
+        def raise_backend(*args: Any, **kwargs: Any) -> Any:
+            raise BackendError("boom")
+
+        if fail_in == "build":
+            monkeypatch.setattr(stack.runner.builder, "build", raise_backend)
+        else:
+            monkeypatch.setattr(stack.runner._model, "forward", raise_backend)
+
+        pending = stack.runner.launch_step(step)
+        output = stack.runner.resolve(pending)
+
+        assert output.error is not None
+        assert output.error.code == "backend_error"
+        assert events == ["ring_record"]
+
 
 def test_full_queue_rejects_launch_before_input_staging(monkeypatch: pytest.MonkeyPatch) -> None:
     stack = build_tiny_stack(max_tokens_per_step=64)
@@ -351,3 +572,118 @@ def test_full_queue_rejects_launch_before_input_staging(monkeypatch: pytest.Monk
     scheduler.update(runner.collect(runner.launch(next_step)))
     stack.kv.check_integrity()
     assert _run(stack)["a"] == greedy_reference(stack.state, stack.config, prompt, 5)
+
+
+@pytest.mark.parametrize(("free", "expected"), [(0, ()), (8, (1,)), (32, (1, 2, 4))])
+def test_sealkv_graph_fallback_respects_workspace(
+    monkeypatch: pytest.MonkeyPatch, free: int, expected: tuple[int, ...]
+) -> None:
+    from types import SimpleNamespace
+
+    from ayaka.execution import runner as runner_module
+    from ayaka.ops.backends.cuda import kernels
+
+    runner = build_tiny_stack().runner
+    spec = SealKVSpec(num_layers=1, num_kv_heads=1, head_dim=64, dtype=DType.BF16)
+    tokens = runner.builder.max_blocks * spec.block_size
+    kv_elements = tokens * spec.num_kv_heads * spec.head_dim
+    row_bytes = (
+        44 + spec.dtype.nbytes(1)
+    ) * kv_elements + 8 * tokens * runner.model.config.num_attention_heads
+    monkeypatch.setattr(runner, "_device", torch.device("cuda", 0))
+    monkeypatch.setattr(runner, "_sealkv_manager", SimpleNamespace(spec=spec))
+    monkeypatch.setattr(kernels, "is_available", lambda: False)
+    # free_bytes = free * row_bytes // 2 -> budget = free // 4 = free * row_bytes // 8.
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free * row_bytes // 2, 2**30))
+    if not expected:
+        assert runner.capture_graphs((1, 2, 4)) == []
+        return
+
+    class CapturedError(Exception):
+        pass
+
+    def capture(*args: Any, **kwargs: Any) -> None:
+        assert tuple(kwargs["buckets"]) == expected
+        raise CapturedError
+
+    monkeypatch.setattr(runner_module, "GraphRunner", capture)
+    with pytest.raises(CapturedError):
+        runner.capture_graphs((1, 2, 4))
+
+
+def test_sealkv_graph_allows_8b_8k_workspace_without_256mib_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from ayaka.execution import runner as runner_module
+    from ayaka.ops.backends.cuda import kernels
+
+    runner = build_tiny_stack().runner
+    spec = SealKVSpec(num_layers=32, num_kv_heads=8, head_dim=128, dtype=DType.BF16)
+    monkeypatch.setattr(runner, "_device", torch.device("cuda", 0))
+    monkeypatch.setattr(
+        runner.model,
+        "config",
+        replace(runner.model.config, num_attention_heads=32, num_kv_heads=8, head_dim=128),
+    )
+    monkeypatch.setattr(runner.builder, "_graph_rows", (torch.zeros((1, 512), dtype=torch.int32),))
+    monkeypatch.setattr(runner, "_sealkv_manager", SimpleNamespace(spec=spec))
+    monkeypatch.setattr(kernels, "is_available", lambda: False)
+    # 16 GiB free VRAM on a 24 GiB L4 -> budget = 4 GiB; 8B 8K per_row is ~370 MiB (> 256 MiB).
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (16 * 1024**3, 24 * 1024**3))
+
+    captured_buckets: list[tuple[int, ...]] = []
+
+    class CapturedError(Exception):
+        pass
+
+    def capture(*args: Any, **kwargs: Any) -> None:
+        captured_buckets.append(tuple(kwargs["buckets"]))
+        raise CapturedError
+
+    monkeypatch.setattr(runner_module, "GraphRunner", capture)
+    with pytest.raises(CapturedError):
+        runner.capture_graphs((1, 2, 4, 8, 16))
+    assert captured_buckets == [(1, 2, 4, 8)]
+
+
+def test_sealkv_graph_non_cuda_device_skips_mem_get_info(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from ayaka.ops.backends.cuda import kernels
+
+    runner = build_tiny_stack().runner
+    spec = SealKVSpec(num_layers=1, num_kv_heads=1, head_dim=64, dtype=DType.BF16)
+    monkeypatch.setattr(runner, "_sealkv_manager", SimpleNamespace(spec=spec))
+    monkeypatch.setattr(kernels, "is_available", lambda: False)
+
+    def fail_mem_get_info(device: object) -> tuple[int, int]:
+        raise AssertionError(f"mem_get_info should not be called on non-CUDA device {device}")
+
+    monkeypatch.setattr(torch.cuda, "mem_get_info", fail_mem_get_info)
+    with pytest.raises(ConfigError) as exc_info:
+        runner.capture_graphs((1, 2))
+    assert exc_info.value.code in ("GRAPH_NEEDS_CUDA", "GRAPH_NEEDS_GRAPH_SAFE_OPS")
+
+
+def test_sealkv_graph_explicit_cuda_graph_raises_when_workspace_exceeds_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from ayaka.ops.backends.cuda import kernels
+
+    runner = build_tiny_stack().runner
+    spec = SealKVSpec(num_layers=1, num_kv_heads=1, head_dim=64, dtype=DType.BF16)
+    monkeypatch.setattr(runner, "_device", torch.device("cuda", 0))
+    monkeypatch.setattr(runner, "_sealkv_manager", SimpleNamespace(spec=spec))
+    monkeypatch.setattr(kernels, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (0, 2**30))
+
+    assert runner.capture_graphs((1, 2, 4), allow_eager_fallback=True) == []
+    with pytest.raises(ConfigError) as exc_info:
+        runner.capture_graphs((1, 2, 4), allow_eager_fallback=False)
+    assert exc_info.value.code == "GRAPH_BUCKETS_INVALID"
