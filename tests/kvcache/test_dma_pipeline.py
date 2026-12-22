@@ -188,3 +188,49 @@ def test_pitched_write_preserves_adjacent_slots_and_orders_source_reuse() -> Non
                     assert (tensor[1] == block + 10 * i + 100).all()
     finally:
         host.close()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("layer_major", [False, True])
+@pytest.mark.parametrize("scratch_blocks", [1, 3, 64])
+def test_a_restore_moves_neighbouring_slots_in_one_transfer(
+    layer_major: bool, scratch_blocks: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    from ayaka.kvcache import host_store
+
+    group = _group()
+    pool = KVPool(group, num_blocks=20, device="cuda")
+    store = HostKVStore([group], 12, layer_major=layer_major)
+    keys, values = pool.block_tensors(0)
+    per_block = keys.numel() * keys.element_size() + values.numel() * values.element_size()
+    monkeypatch.setattr(host_store, "_RESTORE_SCRATCH_BYTES", scratch_blocks * per_block)
+    digests = [bytes([i]) * 16 for i in range(8)]
+    expected = []
+    for block, digest in enumerate(digests, start=1):
+        pair = pool.block_tensors(block)
+        for tensor in pair:
+            tensor.copy_(torch.randn_like(tensor))
+        expected.append(tuple(tensor.clone() for tensor in pair))
+        assert store.offload(0, block, digest, pool)
+    store.flush()
+    for block in range(1, 20):
+        for tensor in pool.block_tensors(block):
+            tensor.zero_()
+
+    # Neither the order of the digests nor the places they go to follow the slots.
+    order = [0, 1, 2, 6, 7, 3, 5, 4]
+    places = [11, 4, 9, 2, 17, 6, 19, 13]
+    handle = store.promote_batch_pipelined(
+        [digests[i] for i in order], [[place] for place in places], [pool]
+    )
+    assert handle is not None
+    handle.wait_all()
+
+    for index, place in zip(order, places, strict=True):
+        for restored, wanted in zip(pool.block_tensors(place), expected[index], strict=True):
+            torch.testing.assert_close(restored, wanted, atol=0, rtol=0)
+    untouched = set(range(1, 20)) - set(places)
+    assert all(not tensor.any() for block in untouched for tensor in pool.block_tensors(block))
+    store.close()
