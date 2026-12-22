@@ -196,13 +196,24 @@ def _authorize(config: ServerConfig, request: web.Request) -> None:
 
 
 def _cors_origin(config: ServerConfig, request: web.Request) -> str | None:
-    origin = request.headers.get("Origin")
     allowed = config.cors_origins
-    if origin is None or not allowed:
+    if not allowed:
         return None
+    origins = request.headers.getall("Origin", [])
+    if not origins:
+        return None
+    if request.path == "/mcp":
+        if len(origins) != 1:
+            return None
+        from ayaka.entrypoints.mcp.policy import is_allowed_origin
+
+        explicit = tuple(item for item in allowed if item != "*")
+        return origins[0] if is_allowed_origin(origins[0], explicit) else None
     if "*" in allowed:
         return "*"
-    return origin if origin in allowed else None
+    if len(origins) != 1:
+        return None
+    return origins[0] if origins[0] in allowed else None
 
 
 def _preflight_headers(request: web.Request) -> dict[str, str]:

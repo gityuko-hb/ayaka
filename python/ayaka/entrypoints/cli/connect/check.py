@@ -26,6 +26,8 @@ from ayaka.entrypoints.cli.connect.tools import (
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from http.client import HTTPMessage
+    from typing import IO
 
 
 __all__ = ["CachedShareThreshold", "CheckReport", "CheckStep", "check_lines", "run_check"]
@@ -73,6 +75,30 @@ class CheckReport:
         }
 
 
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so outbound probes cannot bounce off loopback."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: HTTPMessage,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"redirect refused ({msg})",
+            headers,
+            fp,
+        )
+
+
+_NO_REDIRECT_OPENER: Final = urllib.request.build_opener(NoRedirectHandler())
+
+
 class _Client:
     """A minimal HTTP client for the checks: standard library, no SDK, and it never raises.
 
@@ -94,10 +120,11 @@ class _Client:
 
     def _open(self, request: urllib.request.Request) -> tuple[int, bytes]:
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:  # noqa: S310
+            with _NO_REDIRECT_OPENER.open(request, timeout=self.timeout) as response:
                 return response.status, response.read()
         except urllib.error.HTTPError as exc:
-            return exc.code, exc.read()
+            with exc:
+                return exc.code, exc.read()
         except (
             OSError,
             ValueError,

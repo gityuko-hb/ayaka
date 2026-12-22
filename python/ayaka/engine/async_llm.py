@@ -92,6 +92,14 @@ def merge_outputs(first: RequestOutput, *more: RequestOutput) -> RequestOutput:
     """
     if not more:
         return first
+    prompt_token_ids = next(
+        (
+            output.prompt_token_ids
+            for output in (first, *more)
+            if output.prompt_token_ids is not None
+        ),
+        None,
+    )
     prompt_logprobs = next(
         (output.prompt_logprobs for output in (first, *more) if output.prompt_logprobs is not None),
         None,
@@ -110,10 +118,14 @@ def merge_outputs(first: RequestOutput, *more: RequestOutput) -> RequestOutput:
                 logprobs.setdefault(index, []).extend(piece.logprobs)
     if not newest:
         return replace(
-            more[-1], outputs=(CompletionOutput(index=0),), prompt_logprobs=prompt_logprobs
+            more[-1],
+            prompt_token_ids=prompt_token_ids,
+            outputs=(CompletionOutput(index=0),),
+            prompt_logprobs=prompt_logprobs,
         )
     return replace(
         more[-1],
+        prompt_token_ids=prompt_token_ids,
         prompt_logprobs=prompt_logprobs,
         outputs=tuple(
             replace(
@@ -160,6 +172,11 @@ class RequestStream:
         return self._finished
 
     @property
+    def closed(self) -> bool:
+        """Whether :meth:`close` ended the stream without a final output."""
+        return self._closed
+
+    @property
     def pending(self) -> int:
         """Outputs waiting to be read (what overflowed counts as the one it will be merged into)."""
         return len(self._pending) + (1 if self._overflow else 0)
@@ -188,7 +205,7 @@ class RequestStream:
         self._closed = True
         self._pending.clear()
         self._overflow.clear()
-        self._ready.clear()
+        self._ready.set()
 
     def wake(self) -> None:
         """Make :meth:`wait` return without an output, so the reader can check on something else.
@@ -225,9 +242,11 @@ class RequestStream:
         return output
 
     async def wait(self) -> None:
-        """Return once an output is waiting, or after :meth:`wake`."""
+        """Return once an output is waiting, after :meth:`wake`, or once :meth:`close` ran."""
+        if self._closed:
+            return
         await self._ready.wait()
-        if not self._pending and not self._overflow:
+        if not self._closed and not self._pending and not self._overflow:
             self._ready.clear()  # a wake is used up; it is not an output
 
     def __aiter__(self) -> Self:

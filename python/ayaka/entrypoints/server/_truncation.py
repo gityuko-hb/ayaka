@@ -119,13 +119,17 @@ def render_truncated_chat(
     config: CompactionConfig | None = None,
 ) -> RenderedChat:
     """Compact oldest exchanges if needed, then render ``request`` with its own thinking."""
+    cached: dict[int, tuple[Conversation, RenderedChat]] = {}
 
     def fits(candidate: Conversation) -> tuple[bool, int]:
+        use_vouch = vouch if (not vouch or candidate is request.conversation) else False
         try:
-            rendered = renderer.render(replace(request, conversation=candidate), vouch=False)
+            rendered = renderer.render(replace(request, conversation=candidate), vouch=use_vouch)
         except ContextLengthError as exc:
             return False, exc.prompt_tokens
         count = len(rendered.token_ids)
+        if use_vouch == vouch and count <= max_prompt_tokens:
+            cached[id(candidate)] = (candidate, rendered)
         return count <= max_prompt_tokens, count
 
     trimmed, _ = compact_conversation(
@@ -135,5 +139,10 @@ def render_truncated_chat(
         config=config if config is not None else _STRICT_LIMIT_CONFIG,
         protocol=protocol,
     )
-    rendered = renderer.render(replace(request, conversation=trimmed), vouch=vouch)
+    entry = cached.get(id(trimmed))
+    rendered = (
+        entry[1]
+        if entry is not None and entry[0] is trimmed
+        else renderer.render(replace(request, conversation=trimmed), vouch=vouch)
+    )
     return replace(rendered, conversation=trimmed)

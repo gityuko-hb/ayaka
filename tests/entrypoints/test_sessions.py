@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import stat
+import time
 from pathlib import Path
 from typing import Any
 
@@ -171,6 +172,86 @@ class TestInMemoryAndDiskSessionStores:
         # Explicit delete removes file
         assert second.delete("resp_c") is True
         assert not (session_dir / "resp_c.json").exists()
+
+    def test_put_clears_encoded_bytes_in_memory_and_disk_stores(self, tmp_path: Path) -> None:
+        cfg_mem = SessionConfig(max_sessions=4, max_bytes=64 * 1024, ttl_seconds=60.0)
+        mem = InMemorySessionStore(cfg_mem, clock=lambda: 1000.0)
+        rec = _sample_record("resp_mem", created_at=1000.0, ttl_seconds=60.0)
+        assert rec.encoded_bytes is not None
+        assert mem.put(rec) is True
+        stored_mem = mem.get("resp_mem")
+        assert stored_mem is not None
+        assert stored_mem.encoded_bytes is None
+
+        disk_dir = tmp_path / "disk"
+        cfg_disk = SessionConfig(
+            max_sessions=4, max_bytes=64 * 1024, ttl_seconds=60.0, persist_dir=disk_dir
+        )
+        disk = DiskSessionStore(cfg_disk, clock=lambda: 1000.0)
+        rec_disk = _sample_record("resp_disk", created_at=1000.0, ttl_seconds=60.0)
+        assert rec_disk.encoded_bytes is not None
+        assert disk.put(rec_disk) is True
+        stored_disk = disk.get("resp_disk")
+        assert stored_disk is not None
+        assert stored_disk.encoded_bytes is None
+        assert (disk_dir / "resp_disk.json").is_file()
+
+    def test_delete_expired_returns_false_and_cleans_disk(self, tmp_path: Path) -> None:
+        now = [1000.0]
+        mem = InMemorySessionStore(
+            SessionConfig(max_sessions=4, max_bytes=64 * 1024, ttl_seconds=10.0),
+            clock=lambda: now[0],
+        )
+        assert mem.put(_sample_record("resp_exp_m", created_at=1000.0, ttl_seconds=10.0)) is True
+
+        disk_dir = tmp_path / "exp_disk"
+        disk = DiskSessionStore(
+            SessionConfig(
+                max_sessions=4, max_bytes=64 * 1024, ttl_seconds=10.0, persist_dir=disk_dir
+            ),
+            clock=lambda: now[0],
+        )
+        assert disk.put(_sample_record("resp_exp_d", created_at=1000.0, ttl_seconds=10.0)) is True
+        assert (disk_dir / "resp_exp_d.json").is_file()
+
+        now[0] = 1015.0
+        assert mem.delete("resp_exp_m") is False
+        assert mem.count == 0
+        assert mem.total_bytes == 0
+
+        assert disk.delete("resp_exp_d") is False
+        assert not (disk_dir / "resp_exp_d.json").exists()
+        assert disk.count == 0
+        assert disk.total_bytes == 0
+
+    def test_disk_store_skips_symlinks_and_cleans_stale_tmp_files(self, tmp_path: Path) -> None:
+        session_dir = tmp_path / "sessions"
+        session_dir.mkdir()
+        outside = tmp_path / "secret.json"
+        rec = _sample_record("resp_sym", created_at=1000.0, ttl_seconds=60.0)
+        outside.write_bytes(rec.serialized_bytes())
+        symlink_path = session_dir / "resp_sym.json"
+        try:
+            symlink_path.symlink_to(outside)
+        except OSError:
+            pytest.skip("symlinks not supported in this environment")
+
+        stale_tmp = session_dir / ".resp_stale.abc123.tmp"
+        stale_tmp.write_text("partial")
+        valid_rec = _sample_record("resp_ok", created_at=1000.0, ttl_seconds=60.0)
+        (session_dir / "resp_ok.json").write_bytes(valid_rec.serialized_bytes())
+
+        store = DiskSessionStore(
+            SessionConfig(
+                max_sessions=4, max_bytes=64 * 1024, ttl_seconds=60.0, persist_dir=session_dir
+            ),
+            clock=lambda: 1001.0,
+        )
+        assert store.get("resp_sym") is None
+        assert store.get("resp_ok") is not None
+        assert outside.exists()
+        assert symlink_path.is_symlink()
+        assert not stale_tmp.exists()
 
 
 class TestStatefulResponsesHttp:
@@ -479,16 +560,22 @@ class TestStatefulResponsesHttp:
         # Verify response_id is decoupled from x-request-id on live HTTP
         pytest.importorskip("torch")
         pytest.importorskip("aiohttp")
-        from serving_support import serve
+        from serving_support import script, serve
         from tiny_model import write_tiny_gpt2
 
         checkpoint = write_tiny_gpt2(tmp_path / "tiny-id")
 
         async def check_id() -> None:
-            async with serve(checkpoint.directory) as (client, _, _):
+            async with serve(checkpoint.directory, scripts=[script("ok")]) as (client, _, _):
                 resp = await client.post(
                     "/v1/responses",
-                    json={"model": "tiny", "input": "hi", "max_output_tokens": 2, "store": True},
+                    json={
+                        "model": "tiny",
+                        "input": "hi",
+                        "max_output_tokens": 2,
+                        "temperature": 0.0,
+                        "store": True,
+                    },
                 )
                 assert resp.status == 200
                 req_id = resp.headers.get("x-request-id", "")
@@ -497,3 +584,152 @@ class TestStatefulResponsesHttp:
                 assert body["id"] != f"resp_{req_id}"
 
         asyncio.run(check_id())
+
+    def test_http_delete_expired_store_false_oversized_and_model_mismatch(
+        self, tmp_path: Path
+    ) -> None:
+        pytest.importorskip("torch")
+        pytest.importorskip("aiohttp")
+        from serving_support import read_sse, script, serve, write_long_gpt2
+
+        checkpoint_dir = write_long_gpt2(tmp_path / "long-gpt2-edge")
+
+        async def main() -> None:
+            now = [time.time()]
+            scripts = [
+                script("first"),
+                script("ephemeral"),
+                script("streamed ephemeral"),
+                script("should not persist"),
+                script("streamed oversized"),
+                script("expired"),
+            ]
+            async with serve(checkpoint_dir, scripts=scripts, num_blocks=None) as (
+                client,
+                serving,
+                _,
+            ):
+                # 1. Turn 1 stored, then store: false with previous_response_id
+                t1_http = await client.post(
+                    "/v1/responses",
+                    json={
+                        "model": "tiny",
+                        "instructions": "be brief",
+                        "input": "hello",
+                        "store": True,
+                        "max_output_tokens": 8,
+                    },
+                )
+                assert t1_http.status == 200
+                t1 = await t1_http.json()
+
+                t2_http = await client.post(
+                    "/v1/responses",
+                    json={
+                        "model": "tiny",
+                        "previous_response_id": t1["id"],
+                        "input": "ephemeral turn",
+                        "store": False,
+                        "max_output_tokens": 8,
+                    },
+                )
+                assert t2_http.status == 200
+                t2 = await t2_http.json()
+                assert t2["store"] is False
+                assert t2["previous_response_id"] == t1["id"]
+                assert (await client.get(f"/v1/responses/{t2['id']}")).status == 404
+                assert (
+                    await client.post(
+                        "/v1/responses",
+                        json={"model": "tiny", "previous_response_id": t2["id"], "input": "next"},
+                    )
+                ).status == 400
+
+                # Streamed store: false with previous_response_id
+                t2s_http = await client.post(
+                    "/v1/responses",
+                    json={
+                        "model": "tiny",
+                        "previous_response_id": t1["id"],
+                        "input": "ephemeral stream",
+                        "store": False,
+                        "stream": True,
+                        "max_output_tokens": 8,
+                    },
+                )
+                assert t2s_http.status == 200
+                t2s_frames = await read_sse(t2s_http)
+                t2s_done = t2s_frames[-1][1]["response"]
+                assert t2s_done["store"] is False
+                assert (await client.get(f"/v1/responses/{t2s_done['id']}")).status == 404
+
+                # 2. Model mismatch on previous_response_id -> 400
+                foreign = _sample_record(
+                    "resp_other_model", model="other-model", created_at=now[0], ttl_seconds=60.0
+                )
+                assert serving.sessions.put(foreign) is True
+                mismatch = await client.post(
+                    "/v1/responses",
+                    json={
+                        "model": "tiny",
+                        "previous_response_id": "resp_other_model",
+                        "input": "hi",
+                    },
+                )
+                assert mismatch.status == 400
+                err = (await mismatch.json())["error"]
+                assert err["param"] == "previous_response_id"
+                assert "other-model" in err["message"]
+                assert "tiny" in err["message"]
+
+                # 3. Oversized response with store: true -> returns store: false (sync + stream)
+                serving.sessions = InMemorySessionStore(
+                    SessionConfig(max_sessions=8, max_bytes=1024, ttl_seconds=60.0),
+                    clock=lambda: now[0],
+                )
+                oversized_http = await client.post(
+                    "/v1/responses",
+                    json={
+                        "model": "tiny",
+                        "input": "x" * 900,
+                        "store": True,
+                        "max_output_tokens": 8,
+                    },
+                )
+                assert oversized_http.status == 200
+                oversized = await oversized_http.json()
+                assert oversized["store"] is False
+                assert (await client.get(f"/v1/responses/{oversized['id']}")).status == 404
+
+                oversized_stream_http = await client.post(
+                    "/v1/responses",
+                    json={
+                        "model": "tiny",
+                        "input": "y" * 900,
+                        "store": True,
+                        "stream": True,
+                        "max_output_tokens": 8,
+                    },
+                )
+                assert oversized_stream_http.status == 200
+                ov_frames = await read_sse(oversized_stream_http)
+                ov_done = ov_frames[-1][1]["response"]
+                assert ov_done["store"] is False
+                assert (await client.get(f"/v1/responses/{ov_done['id']}")).status == 404
+
+                # 4. DELETE on expired session -> 404
+                serving.sessions = InMemorySessionStore(
+                    SessionConfig(max_sessions=8, max_bytes=64 * 1024, ttl_seconds=10.0),
+                    clock=lambda: now[0],
+                )
+                exp_http = await client.post(
+                    "/v1/responses",
+                    json={"model": "tiny", "input": "soon expired", "store": True},
+                )
+                assert exp_http.status == 200
+                exp_id = (await exp_http.json())["id"]
+                now[0] += 20.0
+                del_expired = await client.delete(f"/v1/responses/{exp_id}")
+                assert del_expired.status == 404
+
+        asyncio.run(main())
