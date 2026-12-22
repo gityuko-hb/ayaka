@@ -390,8 +390,10 @@ def _read_checkpoint_config(directory: Path) -> tuple[ModelConfig, QuantFormat |
 def _bind(model: CausalLM, directory: Path) -> Mapping[str, TensorRef]:
     """Match the checkpoint to the model from headers alone; raise one error for every problem."""
     manifest = WeightManifest.from_directory(directory)
+    mapping = _mapping(model)
+    model.adapt_checkpoint_specs(manifest.keys(), mapping)
     specs = {spec.name: spec for spec in model.checkpoint_specs()}
-    bound = _mapping(model).bind(manifest, specs.values())
+    bound = mapping.bind(manifest, specs.values())
     unsupported = {
         name: ref.dtype.label
         for name, ref in bound.items()

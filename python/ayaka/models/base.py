@@ -61,7 +61,7 @@ from ayaka.utils.dtypes import DType
 from ayaka.weights.spec import TensorSpec
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Collection, Sequence
     from pathlib import Path
 
     from ayaka.configs.model import ModelConfig
@@ -337,6 +337,12 @@ class CausalLM(nn.Module, ABC):
         """Compute optional 3D multimodal RoPE positions and 1D decode position offsets."""
         del prompt_lengths, spans, starts, rows, is_prefill, device
         return None, None
+
+    def adapt_checkpoint_specs(
+        self, checkpoint_names: Collection[str], mapping: WeightMapping
+    ) -> None:
+        """Optional hook called before :meth:`checkpoint_specs` to select a stored layout."""
+        del checkpoint_names, mapping
 
     def checkpoint_specs(self) -> list[TensorSpec]:
         """List every parameter as the checkpoint stores it.
