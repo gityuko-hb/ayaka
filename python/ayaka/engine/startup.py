@@ -107,7 +107,7 @@ def startup_run(
     # PagedExpertPool routes misses dynamically via host RAM + async H2D DMA;
     # replaying a monolithic CUDA graph would drop non-resident experts to slot 0.
     if config.device.uses_cuda_graph and config.host_memory.paged_expert_slots == 0:
-        windows = verify_buckets(config, runner)
+        windows = verify_buckets(config, runner, running)
         captured = tuple(runner.capture_graphs(buckets, verify_buckets=windows))
         graph_bytes = sum(item.bytes for item in captured) + runner.extra_graph_bytes
         budget.reserve("graph", min(graph_bytes, budget.free_bytes))
@@ -155,8 +155,13 @@ def sampled_rows(config: EngineConfig, runner: ModelRunner, running: int) -> int
     return min(runner.builder.max_rows, running * (1 + config.speculative.max_draft_tokens))
 
 
-def verify_buckets(config: EngineConfig, runner: ModelRunner) -> tuple[int, ...]:
+def verify_buckets(config: EngineConfig, runner: ModelRunner, running: int) -> tuple[int, ...]:
     """Total-row CUDA graph buckets to capture when speculative decoding is active.
+
+    No bucket is captured beyond the first one that holds a full window of every running request
+    (:func:`sampled_rows`), because no step could use it. Such a bucket is not free: the driver
+    keeps memory for every kernel of a graph, also after the graph is destroyed, and the ``torch``
+    backend's verify attention runs more kernels the more rows it has.
 
     A step wider than every bucket runs eagerly; the scratch of its draw is measured at start-up
     (:func:`sampled_rows`). Capturing the widest window instead would hold that scratch a second
@@ -164,11 +169,13 @@ def verify_buckets(config: EngineConfig, runner: ModelRunner) -> tuple[int, ...]
     """
     if not config.speculative.enabled or runner.proposer is None:
         return ()
-    max_rows = runner.builder.max_rows
     k = config.speculative.max_draft_tokens
     candidates = {2, 3, 4, 5, 6, 8, 9, 10, 12, 16, 24, 32, 48, 64, 1 + k}
     # Include common full windows without increasing the peak graph scratch budget.
     if config.speculative.controller == "fixed":
         width = 1 + min(k, config.speculative.fixed_k)
         candidates.update(n * width for n in config.device.graph_buckets if n * width <= 64)
-    return tuple(sorted(b for b in candidates if 2 <= b <= max_rows))
+    usable = sorted(b for b in candidates if 2 <= b <= runner.builder.max_rows)
+    widest = sampled_rows(config, runner, running)
+    needed = [b for b in usable if b < widest]
+    return tuple(needed + [b for b in usable if b >= widest][:1])
