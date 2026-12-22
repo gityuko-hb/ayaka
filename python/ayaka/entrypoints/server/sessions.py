@@ -16,7 +16,7 @@ import re
 import tempfile
 import time
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
@@ -373,14 +373,20 @@ class InMemorySessionStore:
         ):
             _, oldest = self._entries.popitem(last=False)
             self._bytes -= oldest.byte_size
-        self._entries[record.response_id] = record
-        self._bytes += record.byte_size
+        stored_record = (
+            replace(record, encoded_bytes=None) if record.encoded_bytes is not None else record
+        )
+        self._entries[record.response_id] = stored_record
+        self._bytes += stored_record.byte_size
         return True
 
     def delete(self, response_id: str) -> bool:
         if not _is_safe_id(response_id):
             return False
-        return self._remove(response_id) is not None
+        existing = self._remove(response_id)
+        if existing is None:
+            return False
+        return self._clock() < existing.expires_at
 
     def close(self) -> None:
         self._entries.clear()
@@ -416,9 +422,20 @@ class DiskSessionStore(InMemorySessionStore):
 
     def _load_existing(self) -> None:
         now = self._clock()
+        for tmp_path in self._dir.glob(".resp_*.tmp"):
+            if tmp_path.is_symlink() or tmp_path.is_dir():
+                continue
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                continue
         loaded: list[SessionRecord] = []
         for path in sorted(self._dir.glob("resp_*.json")):
+            if path.is_symlink():
+                continue
             try:
+                if not path.is_file():
+                    continue
                 if path.stat().st_size > self._config.max_bytes:
                     continue
                 raw_bytes = path.read_bytes()
@@ -475,7 +492,9 @@ class DiskSessionStore(InMemorySessionStore):
             )
             return False
         encoded = record.serialized_bytes()
-        handle, tmp_name = tempfile.mkstemp(dir=self._dir, prefix=f".{record.response_id}.")
+        handle, tmp_name = tempfile.mkstemp(
+            dir=self._dir, prefix=f".{record.response_id}.", suffix=".tmp"
+        )
         tmp_path = Path(tmp_name)
         try:
             with os.fdopen(handle, "wb") as stream:
@@ -485,8 +504,11 @@ class DiskSessionStore(InMemorySessionStore):
         except BaseException:
             tmp_path.unlink(missing_ok=True)
             raise
+        trimmed = (
+            replace(record, encoded_bytes=None) if record.encoded_bytes is not None else record
+        )
         before = set(self._entries)
-        stored = super().put(record)
+        stored = super().put(trimmed)
         after = set(self._entries)
         for evicted in before - after:
             if evicted != record.response_id:
