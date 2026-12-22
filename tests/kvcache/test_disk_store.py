@@ -217,6 +217,7 @@ def test_get_raw_catches_oserror_and_preserves_accounting(
     def fail_read(self: Path) -> bytes:
         raise OSError("io read failure")
 
+    monkeypatch.setattr(store, "_native", None)
     monkeypatch.setattr(Path, "read_bytes", fail_read)
     assert store.get_block(digest) is None
     assert store.stats().misses == 1
@@ -236,6 +237,7 @@ def test_get_raw_catches_oserror_and_preserves_accounting(
             raise PermissionError("still open")
         real_unlink(self, missing_ok=missing_ok)
 
+    monkeypatch.setattr(store, "_native", None)
     monkeypatch.setattr(Path, "read_bytes", deny_read)
     monkeypatch.setattr(Path, "unlink", deny_unlink)
     assert store.get_block(digest) is None
