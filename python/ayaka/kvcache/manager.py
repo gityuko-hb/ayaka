@@ -460,6 +460,8 @@ class KVCacheManager:
         prefix_tokens: Sequence[TokenId],
         start_position: int,
         chunk_len: int,
+        *,
+        prompt_len: int | None = None,
     ) -> tuple[tuple[int, bytes], ...]:
         """Return ``(chunk_offset, digest)`` pairs where recurrent state should snapshot.
 
@@ -467,6 +469,11 @@ class KVCacheManager:
         ``(start_position + chunk_len) // block_size`` so every checkpoint boundary
         aligned to ``state_checkpoints.stride_blocks`` can be captured during the
         prefill forward pass.
+
+        With ``prompt_len``, the length of the whole prompt, one more boundary near its end
+        is included whatever the stride: the last one with at least a block of tokens after
+        it. The next turn of a conversation resumes there, also when its chat template
+        writes the last few tokens of this prompt differently.
         """
         if (
             self._state_slots is None
@@ -492,11 +499,12 @@ class KVCacheManager:
                     parent, prefix_tokens[known * block_size : last_full * block_size]
                 )
             )
+        tail = -1 if prompt_len is None else (prompt_len - block_size) // block_size - 1
         targets: list[tuple[int, bytes]] = []
         for block_idx in range(first_block, last_full):
             end_pos = (block_idx + 1) * block_size
-            if start_position < end_pos <= stop_pos and self._state_checkpoints.should_checkpoint(
-                block_idx
+            if start_position < end_pos <= stop_pos and (
+                block_idx == tail or self._state_checkpoints.should_checkpoint(block_idx)
             ):
                 targets.append((end_pos - start_position, chain.digests[block_idx]))
         return tuple(targets)

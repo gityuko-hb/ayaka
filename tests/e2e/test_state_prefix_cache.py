@@ -259,14 +259,46 @@ def test_hybrid_state_checkpoint_prefix_reuse_matches_cold(stride: int) -> None:
     # stride=1 -> blocks 0..3 (16 tokens); stride=2 -> idx 3 (16); stride=4 -> idx 3 (16).
     assert warm_cached == 16
 
-    # Matching 12 tokens (3 blocks) with stride=2 aligns back to block 1 (8 tokens).
+    # Matching 12 tokens (3 blocks): the first prompt also left a checkpoint one block before
+    # its last full one, which is there, so every stride resumes from it.
     prefix13 = (*shared[:13], 41)
     warm13, warm13_cached = _drive(sched, runner, RequestId("w13"), prefix13, gen=5)
     _, sched_nc2, runner_nc2, _ = _run_stack(block_size=4, prefix_cache=False)
     exp13, _ = _drive(sched_nc2, runner_nc2, RequestId("r13"), prefix13, gen=5)
     assert warm13 == exp13
-    expected_hit = {1: 12, 2: 8, 4: 0}[stride]
-    assert warm13_cached == expected_hit
+    assert warm13_cached == 12
+
+    # Matching 11 tokens (2 blocks) is before it: only the stride decides.
+    prefix11 = (*shared[:11], 42, 43)
+    warm11, warm11_cached = _drive(sched, runner, RequestId("w11"), prefix11, gen=5)
+    _, sched_nc3, runner_nc3, _ = _run_stack(block_size=4, prefix_cache=False)
+    exp11, _ = _drive(sched_nc3, runner_nc3, RequestId("r11"), prefix11, gen=5)
+    assert warm11 == exp11
+    assert warm11_cached == {1: 8, 2: 8, 4: 0}[stride]
+    mgr.check_integrity()
+
+
+@pytest.mark.parametrize("budget", [6, 64])
+def test_the_next_turn_resumes_near_the_end_of_the_last_prompt(budget: int) -> None:
+    """With a stride longer than the conversation, whole prompts and prompts in chunks."""
+    _, sched, runner, mgr = _run_stack(block_size=4, stride=64, max_tokens_per_step=budget)
+    first = tuple(range(1, 20))
+    answer, _ = _drive(sched, runner, RequestId("first"), first, gen=5)
+    assert mgr.state_checkpoints is not None
+    assert mgr.state_checkpoints.count == 1
+
+    # The template drops the last two tokens of the first prompt from the history.
+    second = (*first[:17], *answer, 31, 32, 33)
+    tokens, cached = _drive(sched, runner, RequestId("second"), second, gen=5)
+    _, sched_nc, runner_nc, _ = _run_stack(block_size=4, prefix_cache=False)
+    expected, _ = _drive(sched_nc, runner_nc, RequestId("ref"), second, gen=5)
+    assert tokens == expected
+    assert cached == 12
+
+    # The same prompt again has to compute at least one token, and still resumes.
+    again, cached = _drive(sched, runner, RequestId("again"), first, gen=5)
+    assert again == answer
+    assert cached == 12
     mgr.check_integrity()
 
 

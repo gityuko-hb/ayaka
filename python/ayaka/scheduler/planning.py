@@ -116,12 +116,14 @@ def build_step_input(
                 if index < resolved_prefill:
                     restore_list.append(req.pending_state_restore)
                     req.pending_state_restore = None
+                    prompt = req.prefill_tokens()
                     target_list.append(
                         kv.preview_state_checkpoints(
                             req.request_id,
-                            req.prefill_tokens()[: req.computed + rows],
+                            prompt[: req.computed + rows],
                             req.computed,
                             rows,
+                            prompt_len=len(prompt),
                         )
                     )
                 else:

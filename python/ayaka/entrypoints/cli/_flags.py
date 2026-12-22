@@ -272,9 +272,10 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
     where.add_argument(
         "--state-checkpoint-stride",
         type=int,
-        default=1,
+        default=64,
         metavar="N",
-        help="checkpoint recurrent states every N KV blocks for hybrid prefix reuse (1)",
+        help="checkpoint recurrent states every N KV blocks, and near the end of every prompt, "
+        "for hybrid prefix reuse; a small N slows long prompts down (64)",
     )
     where.add_argument(
         "--state-checkpoint-max-mb",
