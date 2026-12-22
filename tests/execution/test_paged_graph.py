@@ -1,0 +1,234 @@
+"""Decode graphs of a model whose experts are paged: cut at every routing, exact on every miss."""
+
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+torch: Any = pytest.importorskip("torch")
+
+from ayaka.configs.cache import CacheConfig  # noqa: E402
+from ayaka.configs.device import DeviceConfig  # noqa: E402
+from ayaka.configs.engine import EngineConfig  # noqa: E402
+from ayaka.configs.host_memory import HostMemoryConfig  # noqa: E402
+from ayaka.configs.model import ModelConfig  # noqa: E402
+from ayaka.configs.model_source import ModelSourceConfig  # noqa: E402
+from ayaka.configs.scheduler import SchedulerConfig  # noqa: E402
+from ayaka.core.params import SamplingParams  # noqa: E402
+from ayaka.core.request import GenerateRequest  # noqa: E402
+from ayaka.core.types import RequestId  # noqa: E402
+from ayaka.engine.build import build_engine  # noqa: E402
+from ayaka.layers.ffn.moe import MoEBlock, paged_experts, paged_graph_rows  # noqa: E402
+from ayaka.memory.expert_pool import PagedExpertPool  # noqa: E402
+from ayaka.models.qwen3_5 import Qwen3_5MoeForConditionalGeneration  # noqa: E402
+from ayaka.ops.backend import load_backend  # noqa: E402
+from ayaka.utils.dtypes import DType  # noqa: E402
+from ayaka.weights.quant import read_quant_format  # noqa: E402
+from tiny_model import tiny_tokenizer  # noqa: E402
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+_EXPERTS = 8
+_TOP_K = 2
+
+
+def _write_checkpoint(directory: Path, *, fp8: bool) -> None:
+    """A random Qwen3.5 mixture-of-experts checkpoint, with block FP8 weights or none."""
+    safetensors: Any = pytest.importorskip("safetensors.torch")
+    raw: dict[str, Any] = {
+        "architectures": ["Qwen3_5MoeForConditionalGeneration"],
+        "tie_word_embeddings": False,
+        "text_config": {
+            "vocab_size": 260,
+            "hidden_size": 128,
+            "num_hidden_layers": 4,
+            "layer_types": ["linear_attention"] * 3 + ["full_attention"],
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "attn_output_gate": True,
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "linear_key_head_dim": 32,
+            "linear_value_head_dim": 32,
+            "linear_conv_kernel_dim": 4,
+            "hidden_act": "silu",
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 128,
+            "num_experts": _EXPERTS,
+            "num_experts_per_tok": _TOP_K,
+            "moe_intermediate_size": 128,
+            "shared_expert_intermediate_size": 128,
+            "rope_parameters": {
+                "rope_type": "default",
+                "rope_theta": 10000.0,
+                "partial_rotary_factor": 0.5,
+            },
+        },
+    }
+    if fp8:
+        gates = [f"model.language_model.layers.{i}.mlp.gate" for i in range(4)]
+        raw["quantization_config"] = {
+            "quant_method": "fp8",
+            "weight_block_size": [128, 128],
+            "modules_to_not_convert": ["lm_head", *gates],
+        }
+    model = Qwen3_5MoeForConditionalGeneration(
+        ModelConfig.from_hf_config(raw),
+        ops=load_backend(["torch"], device="cpu", dtype=DType.FP32),
+        dtype=DType.FP32,
+        quant=read_quant_format(raw) if fp8 else None,
+        device="meta",
+    )
+    generator = torch.Generator().manual_seed(11)
+    state: dict[str, Any] = {}
+    for spec in model.checkpoint_specs():
+        name = spec.name.replace("weight_scale", "weight_scale_inv")
+        value = torch.randn(spec.shape, generator=generator)
+        if spec.dtype is DType.FP8_E4M3:
+            value = value.to(torch.float8_e4m3fn)
+        elif name.endswith("scale_inv"):
+            value = value.abs() * 0.2
+        else:
+            value = value * 0.2
+        state[name] = value
+    (directory / "config.json").write_text(json.dumps(raw), encoding="utf-8")
+    safetensors.save_file(state, str(directory / "model.safetensors"))
+
+
+def _request(name: str, prompt_seed: int, max_tokens: int, **sampling: Any) -> GenerateRequest:
+    generator = torch.Generator().manual_seed(prompt_seed)
+    prompt = tuple(int(t) for t in torch.randint(32, 127, (5 + prompt_seed,), generator=generator))
+    options = {"temperature": 0.0, **sampling}
+    return GenerateRequest(
+        request_id=RequestId(name),
+        prompt=prompt,
+        sampling=SamplingParams(max_tokens=max_tokens, ignore_eos=True, **options),
+    )
+
+
+def _generate(
+    checkpoint: Path, *, graphs: bool, slots: int, earlier: int = 0
+) -> tuple[dict[str, list[int]], int]:
+    """The tokens of three requests that end at different steps, and the graph replays."""
+    engine = build_engine(
+        EngineConfig(
+            source=ModelSourceConfig(str(checkpoint), offline=True),
+            device=DeviceConfig(
+                device="cuda",
+                dtype=DType.BF16,
+                backends=("torch",),
+                cuda_graph=graphs,
+                graph_buckets=(1, 2, 4, 8),
+            ),
+            cache=CacheConfig(block_size=16, num_blocks=65, prefix_cache=False),
+            scheduler=SchedulerConfig(max_running=8, max_tokens_per_step=64),
+            host_memory=HostMemoryConfig(paged_expert_slots=slots, expert_host_compute_max_rows=0),
+        ),
+        tokenizer=tiny_tokenizer(),
+    )
+
+    def run(requests: list[GenerateRequest]) -> dict[str, list[int]]:
+        for request in requests:
+            engine.add_request(request)
+        tokens: dict[str, list[int]] = {}
+        while engine.has_unfinished:
+            for output in engine.step():
+                assert output.error is None
+                if output.finished:
+                    tokens[str(output.request_id)] = list(output.outputs[0].token_ids)
+        return tokens
+
+    try:
+        pool = paged_experts(engine.runner.model)
+        assert pool is not None
+        graph = engine.runner.graph
+        assert (graph is not None) == graphs
+        if graph is not None:
+            # The experts of all the rows of a layer have to fit the pool together.
+            assert graph.buckets == tuple(b for b in (1, 2, 4, 8) if b * _TOP_K <= slots)
+        for seed in range(earlier):  # leaves other experts in the pool
+            run([_request(f"earlier-{seed}", 5 + seed, 6)])
+        before, replays = pool.stats(), graph.replays if graph is not None else 0
+        tokens = run(
+            [
+                _request("a", 1, 14),
+                _request("b", 2, 9),
+                _request("s", 3, 12, temperature=0.8, seed=7),
+            ]
+        )
+        after = pool.stats()
+        if slots < 4 * _EXPERTS:
+            assert after.misses > before.misses
+            assert after.evictions > before.evictions
+        return tokens, (graph.replays - replays) if graph is not None else 0
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.gpu
+@pytest.mark.filterwarnings("ignore:.*AnnAssign.*:DeprecationWarning")
+@pytest.mark.parametrize("fp8", [False, True])
+def test_split_graphs_draw_the_tokens_of_eager_decode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fp8: bool
+) -> None:
+    """With room for a quarter of the experts, for all of them, and after other requests.
+
+    An eager step picks its kernel by how the routes fall on resident and missing experts, so its
+    rounding depends on what the pool holds. Here every eager step uses the kernel of the graphs.
+    """
+    pytest.importorskip("triton")
+    monkeypatch.setattr("ayaka.memory.expert_pool._INDEXED_MAX_ROUTES_PER_EXPERT", float("inf"))
+    _write_checkpoint(tmp_path, fp8=fp8)
+    eager, _ = _generate(tmp_path, graphs=False, slots=_EXPERTS)
+    assert {name: len(ids) for name, ids in eager.items()} == {"a": 14, "b": 9, "s": 12}
+    for slots, earlier in ((_EXPERTS, 0), (_EXPERTS, 2), (4 * _EXPERTS, 0)):
+        tokens, replays = _generate(tmp_path, graphs=True, slots=slots, earlier=earlier)
+        assert tokens == eager
+        assert replays == 13  # every decode step of the longest request
+
+
+def _paged_block(slots: int, *, host_rows: int = 0) -> MoEBlock:
+    pool = PagedExpertPool(
+        slots, 1, 4, 32, 16, dtype=torch.float32, device="cpu", host_compute_max_rows=host_rows
+    )
+    return MoEBlock(
+        32,
+        16,
+        4,
+        2,
+        renormalize=True,
+        ops=load_backend(["torch"], device="cpu", dtype=DType.FP32),
+        dtype=torch.float32,
+        expert_pool=pool,
+    )
+
+
+@pytest.mark.unit
+def test_the_pool_limits_the_rows_of_a_captured_step() -> None:
+    assert paged_graph_rows(torch.nn.Linear(2, 2)) is None
+    assert paged_graph_rows(_paged_block(5)) == 2
+    # A cold expert that runs on the CPU cannot be part of a graph.
+    assert paged_graph_rows(_paged_block(5, host_rows=1)) == 0
+
+
+@pytest.mark.unit
+def test_staging_gives_every_route_the_slot_that_holds_its_expert() -> None:
+    block = _paged_block(2)
+    pool = paged_experts(block)
+    assert pool is not None
+    with torch.no_grad():
+        for parameter in block.parameters():
+            parameter.normal_()
+    gate_up, down = block.experts.stacked()
+    for routed in ([0, 1, 1, 0], [1, 2], [3, 0], [3, 3]):
+        slots = pool._assign_slots(0, routed, gate_up, down, None)
+        for expert, slot in zip(routed, slots, strict=True):
+            torch.testing.assert_close(pool.gate_up[slot], gate_up[expert], atol=0, rtol=0)
+            torch.testing.assert_close(pool.down[slot], down[expert], atol=0, rtol=0)
+    assert (pool.hits, pool.misses, pool.evictions) == (2, 5, 3)
+    with pytest.raises(RuntimeError, match="insufficient"):
+        pool._assign_slots(0, [0, 1, 2], gate_up, down, None)

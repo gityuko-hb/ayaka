@@ -55,6 +55,7 @@ def startup_run(
     """
     from ayaka.device.context import Device
     from ayaka.kvcache.sealkv import SEALKV_CODECS
+    from ayaka.layers.ffn.moe import paged_graph_rows
     from ayaka.ops.kvcache import RAW_CODEC
 
     target = Device(config.device.device)
@@ -104,10 +105,12 @@ def startup_run(
     budget.reserve("workspace", min(retained, budget.free_bytes))
     budget.reserve("reserve", min(reserve, budget.free_bytes))
     captured = ()
-    # PagedExpertPool routes misses dynamically via host RAM + async H2D DMA;
-    # replaying a monolithic CUDA graph would drop non-resident experts to slot 0.
-    if config.device.uses_cuda_graph and config.host_memory.paged_expert_slots == 0:
-        windows = verify_buckets(config, runner, running)
+    paged = config.host_memory.paged_expert_slots > 0
+    limit = paged_graph_rows(runner.model) if paged else None
+    if limit is not None:
+        buckets = tuple(bucket for bucket in buckets if bucket <= limit)
+    if config.device.uses_cuda_graph and buckets:
+        windows = verify_buckets(config, runner, running) if limit is None else ()
         captured = tuple(runner.capture_graphs(buckets, verify_buckets=windows))
         graph_bytes = sum(item.bytes for item in captured) + runner.extra_graph_bytes
         budget.reserve("graph", min(graph_bytes, budget.free_bytes))
