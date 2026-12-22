@@ -115,7 +115,8 @@ def startup_run(
             raise ConfigError(
                 "device.cuda_graph",
                 "GRAPH_INCOMPATIBLE",
-                "CUDA graphs cannot be used with this paged expert configuration; pass --no-cuda-graph",
+                "CUDA graphs cannot be used with this paged expert configuration; "
+                "pass --no-cuda-graph",
             )
         logger.info("CUDA Graph disabled for dynamic paged expert transfers")
     elif config.device.uses_cuda_graph and buckets:
