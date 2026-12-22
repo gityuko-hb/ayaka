@@ -31,6 +31,35 @@ def _clear_cuda() -> None:
     torch.cuda.synchronize()
 
 
+def _run_layers_from_host(hf_model: Any) -> None:
+    """Keep the decoder layers of ``hf_model`` in host memory and copy each to the GPU to run it.
+
+    The reference still computes on the GPU in bf16. Only where its weights wait changes, so a
+    reference larger than the card (gpt-oss-20b takes about 40 GB once dequantized) can run.
+    """
+    layers: Any = hf_model.model.layers
+    host = {id(layer): {n: p.data for n, p in layer.named_parameters()} for layer in layers}
+
+    def to_gpu(layer: Any, _args: Any) -> None:
+        for parameter in layer.parameters():
+            parameter.data = parameter.data.to("cuda")
+
+    def to_host(layer: Any, _args: Any, _output: Any) -> None:
+        kept = host[id(layer)]
+        for name, parameter in layer.named_parameters():
+            parameter.data = kept[name]
+
+    hf_model.model.layers = torch.nn.ModuleList()
+    hf_model.to("cuda")
+    hf_model.model.layers = layers
+    for layer in layers:
+        for name, buffer in layer.named_buffers():
+            owner, _, leaf = name.rpartition(".")
+            setattr(layer.get_submodule(owner), leaf, buffer.to("cuda"))
+        layer.register_forward_pre_hook(to_gpu)
+        layer.register_forward_hook(to_host)
+
+
 def _hf_tokens(model_id: str, prompt: str, max_new: int = 12) -> tuple[list[int], list[int]]:
     tok: Any = transformers.AutoTokenizer.from_pretrained(model_id, local_files_only=True)
     prompt_ids = [int(t) for t in tok.encode(prompt, add_special_tokens=True)]
@@ -45,7 +74,12 @@ def _hf_tokens(model_id: str, prompt: str, max_new: int = 12) -> tuple[list[int]
         extra["quantization_config"] = quant_cfg.Mxfp4Config(dequantize=True)
     hf_model: Any = cls.from_pretrained(
         model_id, local_files_only=True, dtype=torch.bfloat16, **extra
-    ).to("cuda")
+    )
+    weights = sum(p.numel() * p.element_size() for p in hf_model.parameters())
+    if weights > 0.9 * torch.cuda.mem_get_info()[0]:
+        _run_layers_from_host(hf_model)
+    else:
+        hf_model.to("cuda")
     hf_model.eval()
     ids = torch.tensor([prompt_ids], dtype=torch.int64, device="cuda")
     with torch.inference_mode():
