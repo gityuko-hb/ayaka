@@ -473,6 +473,52 @@ class TestMerge:
         assert stream.pending == 1
         assert stream.finished
 
+    def test_close_wakes_waiting_readers_and_marks_stream_closed(self) -> None:
+        async def main() -> None:
+            stream_iter = RequestStream(RequestId("r1"))
+            reader = asyncio.create_task(_collect(stream_iter))
+            await asyncio.sleep(0.01)
+            stream_iter.close()
+            assert stream_iter.closed is True
+            assert await asyncio.wait_for(reader, 0.5) == []
+
+            stream_wait = RequestStream(RequestId("r2"))
+            waiter = asyncio.create_task(stream_wait.wait())
+            await asyncio.sleep(0.01)
+            stream_wait.close()
+            await asyncio.wait_for(waiter, 0.5)
+            await asyncio.wait_for(stream_wait.wait(), 0.5)  # repeated wait never blocks
+            assert stream_wait.drain_nowait() is None
+
+        asyncio.run(main())
+
+    def test_merge_outputs_preserves_prompt_token_ids_when_later_fragments_omit_it(self) -> None:
+        prompt = (10, 20, 30, 40)
+        first = RequestOutput(
+            request_id=RequestId("r"),
+            prompt_token_ids=prompt,
+            outputs=(CompletionOutput(index=0, token_ids=(1,), text="a"),),
+            finished=False,
+        )
+        second = RequestOutput(
+            request_id=RequestId("r"),
+            prompt_token_ids=None,
+            outputs=(
+                CompletionOutput(
+                    index=0, token_ids=(2,), text="b", finish_reason=FinishReason.STOP
+                ),
+            ),
+            finished=True,
+            usage=Usage(prompt_tokens=4, completion_tokens=2),
+        )
+
+        merged = merge_outputs(first, second)
+
+        assert merged.prompt_token_ids is prompt
+        assert merged.outputs[0].text == "ab"
+        assert merged.outputs[0].token_ids == (1, 2)
+        assert merged.finished is True
+
 
 class TestStepGapMetric:
     def test_step_gap_records_consecutive_steps_and_resets_when_idle(

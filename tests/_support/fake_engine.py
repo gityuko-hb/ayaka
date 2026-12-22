@@ -121,12 +121,15 @@ class FakeEngine:
                 stream.put(
                     RequestOutput(
                         request_id=request.request_id,
+                        prompt_token_ids=output.prompt_token_ids,
                         outputs=output.outputs,
                         finished=output.finished,
                         usage=Usage(
                             prompt_tokens=prompt, completion_tokens=output.usage.completion_tokens
                         ),
+                        metrics=output.metrics,
                         error=output.error,
+                        prompt_logprobs=output.prompt_logprobs,
                     )
                 )
             if stream.finished:

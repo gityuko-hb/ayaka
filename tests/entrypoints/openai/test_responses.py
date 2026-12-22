@@ -135,6 +135,29 @@ class TestReading:
         with pytest.raises(error, match=match):
             _parse(**{"input": "x", **body})
 
+    def test_chained_tool_choice_defers_only_when_tools_are_omitted(self) -> None:
+        req_required = _parse(previous_response_id="resp_1", input="next", tool_choice="required")
+        assert req_required.output.tool_choice == "required"
+        assert req_required.named_tool_choice is False
+
+        req_named = _parse(
+            previous_response_id="resp_1",
+            input="next",
+            tool_choice={"type": "function", "name": "get_weather"},
+        )
+        assert req_named.output.tool_choice == "get_weather"
+        assert req_named.named_tool_choice is True
+
+        with pytest.raises(InvalidRequestError, match="no function tools"):
+            _parse(previous_response_id="resp_1", input="next", tools=[], tool_choice="required")
+
+        with pytest.raises(InvalidRequestError, match="not among the tools"):
+            _parse(
+                input="next",
+                tools=[_WEATHER],
+                tool_choice={"type": "function", "name": "missing"},
+            )
+
 
 def _encoder() -> ResponsesStreamEncoder:
     return ResponsesStreamEncoder(_Snapshot("resp_1", 7, "m", {}), "1")
@@ -281,6 +304,126 @@ class TestOverHttp:
                 assert call["type"] == "function_call"
                 assert call["name"] == "get_weather"
                 assert call["call_id"].startswith("call_")
+
+        asyncio.run(main())
+
+    def test_chained_tool_choice_inherits_tools_strict_and_echo(self, tmp_path: Path) -> None:
+        directory = write_long_gpt2(tmp_path / "long-gpt2-tools")
+        strict_weather = {**_WEATHER, "strict": True}
+        call_script = script(
+            "<tool_call>",
+            '{"name": "get_weather", "arguments": {"city": "Hue"}}',
+            "</tool_call>",
+        )
+
+        async def main() -> None:
+            scripts = [
+                script("ready"),
+                call_script,
+                call_script,
+                script("no tools stored"),
+            ]
+            async with serve(directory, output_format=_TOOLS, scripts=scripts, num_blocks=None) as (
+                client,
+                _,
+                llm,
+            ):
+                scripted: FakeEngine = llm
+                t1_http = await client.post(
+                    _RESPONSES,
+                    json={
+                        "model": "tiny",
+                        "instructions": "be concise",
+                        "input": "start",
+                        "tools": [strict_weather],
+                        "store": True,
+                        "max_output_tokens": 16,
+                    },
+                )
+                assert t1_http.status == 200
+                t1 = await t1_http.json()
+
+                # Turn 2: omits tools and instructions, enforces tool_choice="required"
+                t2_http = await client.post(
+                    _RESPONSES,
+                    json={
+                        "model": "tiny",
+                        "previous_response_id": t1["id"],
+                        "input": "weather in Hue?",
+                        "tool_choice": "required",
+                        "max_output_tokens": 32,
+                    },
+                )
+                assert t2_http.status == 200, await t2_http.text()
+                t2 = await t2_http.json()
+                assert t2["instructions"] == "be concise"
+                assert t2["tools"] == [strict_weather]
+                assert t2["tool_choice"] == "required"
+                req2_structured = scripted.requests[1].structured
+                assert req2_structured is not None
+                assert req2_structured.tool_choice == "required"
+                assert req2_structured.strict is True
+
+                fetched_t2 = await client.get(f"{_RESPONSES}/{t2['id']}")
+                assert fetched_t2.status == 200
+                t2_get = await fetched_t2.json()
+                assert t2_get["instructions"] == "be concise"
+                assert t2_get["tools"] == [strict_weather]
+
+                # Turn 3: chained from t2 (which itself omitted tools/instructions) + named choice
+                t3_http = await client.post(
+                    _RESPONSES,
+                    json={
+                        "model": "tiny",
+                        "previous_response_id": t2["id"],
+                        "input": "again",
+                        "tool_choice": {"type": "function", "name": "get_weather"},
+                        "stream": True,
+                        "max_output_tokens": 32,
+                    },
+                )
+                assert t3_http.status == 200
+                t3_frames = await read_sse(t3_http)
+                t3_final = t3_frames[-1][1]["response"]
+                assert t3_final["instructions"] == "be concise"
+                assert t3_final["tools"] == [strict_weather]
+                assert t3_final["tool_choice"] == {"type": "function", "name": "get_weather"}
+                req3_structured = scripted.requests[2].structured
+                assert req3_structured is not None
+                assert req3_structured.tool_choice == "get_weather"
+                assert req3_structured.strict is True
+
+                # Named tool_choice not present in inherited tools -> 400
+                bad_name = await client.post(
+                    _RESPONSES,
+                    json={
+                        "model": "tiny",
+                        "previous_response_id": t1["id"],
+                        "input": "bad tool",
+                        "tool_choice": {"type": "function", "name": "unknown_tool"},
+                    },
+                )
+                assert bad_name.status == 400
+                assert (await bad_name.json())["error"]["param"] == "tool_choice"
+
+                # Chaining tool_choice="required" when prior response had no tools -> 400
+                no_tools_http = await client.post(
+                    _RESPONSES,
+                    json={"model": "tiny", "input": "plain", "store": True, "max_output_tokens": 4},
+                )
+                assert no_tools_http.status == 200
+                no_tools_id = (await no_tools_http.json())["id"]
+                bad_required = await client.post(
+                    _RESPONSES,
+                    json={
+                        "model": "tiny",
+                        "previous_response_id": no_tools_id,
+                        "input": "force tool",
+                        "tool_choice": "required",
+                    },
+                )
+                assert bad_required.status == 400
+                assert (await bad_required.json())["error"]["param"] == "tool_choice"
 
         asyncio.run(main())
 

@@ -298,7 +298,8 @@ def compact_conversation(
         config: Watermark and retention settings; defaults to :class:`CompactionConfig`.
         protocol: Target wire protocol (``"openai"`` or ``"anthropic"``).
         require_user_start: Override whether every cut must start on a ``user`` turn.
-            Defaults to ``True`` for ``protocol == "anthropic"`` and ``False`` otherwise.
+            Defaults to ``True`` for both protocols (pass ``False`` explicitly when
+            leading ``assistant`` turns are allowed).
 
     Returns:
         ``(compacted_conversation, report)``.
@@ -372,7 +373,18 @@ def compact_conversation(
     chosen = best_target
     if chosen is None:
         # Could not reach target_limit without dropping below preserve_recent_exchanges.
+        # Bisect below best_hard for the fewest dropped exchanges that fit max_prompt_tokens.
         if best_hard is not None:
+            h_low, h_high = 1, best_hard[1] - 1
+            while h_low <= h_high:
+                start = (h_low + h_high) // 2
+                candidate = candidate_from(start)
+                ok, count = measure(candidate)
+                if ok and count <= max_prompt_tokens:
+                    best_hard = (candidate, start, count)
+                    h_high = start - 1
+                else:
+                    h_low = start + 1
             chosen = best_hard
         else:
             last_candidate = candidate_from(max_drop)
