@@ -176,6 +176,35 @@ def test_async_disk_cost_gate_and_batched_host_promote(tmp_path: Path) -> None:
 
 
 @pytest.mark.unit
+def test_the_cost_gate_learns_what_a_restore_really_takes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ayaka.kvcache import disk_prefix
+
+    src = tmp_path / "model"
+    write_tiny_gpt2(src, seed=7)
+    disk = disk_prefix.DiskPrefix(DiskKVStore(tmp_path / "disk"), src, "id", async_writes=False)
+    pair = (torch.ones(2, 32 * 1024), torch.ones(2, 32 * 1024))
+    size = 2 * pair[0].nbytes
+    disk.record_prefill_rate(1600, 0.1)
+    assert disk.should_restore(100, size, 16)  # 52 MB at the assumed rates: 50 ms against 100 ms
+    try:
+        now = [0.0]
+
+        def clock() -> float:
+            now[0] += 0.001  # each look at the clock is a millisecond later
+            return now[0]
+
+        monkeypatch.setattr("ayaka.kvcache.disk_prefix.time.perf_counter", clock)
+        for _ in range(20):
+            assert disk.restore(bytes(size), pair)
+        # One block a millisecond is 100 ms for the prefix, no faster than computing it.
+        assert not disk.should_restore(100, size, 16)
+    finally:
+        disk.close()
+
+
+@pytest.mark.unit
 def test_disk_prefix_restart_faults_and_isolation(tmp_path: Path) -> None:
     src = tmp_path / "model"
     write_tiny_gpt2(src, seed=7)
@@ -1567,3 +1596,30 @@ def test_sealkv_snapshot_metrics_gated_on_logical_pool_and_cost_gate(tmp_path: P
             kv._pools[0].free_chain(filler_ids)
     finally:
         disk.close()
+
+
+@pytest.mark.unit
+def test_the_prefill_rate_covers_the_chunks_that_do_not_wait_for_the_gpu(tmp_path: Path) -> None:
+    # Only the last chunk of a prompt samples, so only its step waits for the device. Timing the
+    # others on their own made a prefill look so fast that no long prefix was ever restored.
+    src = tmp_path / "model"
+    write_tiny_gpt2(src, seed=7)
+    cfg = replace(
+        tiny_engine_config(src, block_size=4, num_blocks=65, max_tokens_per_step=32),
+        host_memory=HostMemoryConfig(disk_kv_dir=str(tmp_path / "disk"), disk_kv_max_mb=4),
+    )
+    engine = build_engine(cfg, tokenizer=tiny_tokenizer())
+    try:
+        disk = engine.kv.disk_prefix
+        assert disk is not None
+        recorded: list[tuple[int, float]] = []
+        disk.record_prefill_rate = lambda rows, seconds: recorded.append((rows, seconds))  # type: ignore[method-assign]
+        ticks = iter(range(10_000))
+        engine._clock = lambda: float(next(ticks))
+        _generate(engine, "a" * 100)
+    finally:
+        engine.shutdown()
+
+    [(rows, seconds)] = recorded
+    assert rows == 101  # the start token and 100 characters: four chunks, one rate
+    assert seconds > 4  # from the start of the first chunk to the end of the last
