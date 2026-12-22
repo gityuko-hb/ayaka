@@ -10,7 +10,7 @@ and do not report a step as done without its check's output.
 - Whether there is an NVIDIA GPU (`nvidia-smi` answers).
 - The model to serve (a Hugging Face repo id or a local directory with `config.json` and safetensors files), and
   whether downloading it is allowed.
-- Which coding tool: `claude-code`, `codex` or `opencode` (others get the generic setup).
+- Which coding tool: `claude-code`, `codex`, `opencode`, `pi`, `cline` or `agy` (others get the generic setup).
 
 ## Steps
 
@@ -30,7 +30,7 @@ and do not report a step as done without its check's output.
    uv run ayaka plan MODEL --device cuda --dtype fp16 --kv-reserve-tokens 32768 --for TOOL
    ```
 
-   **Check:** exit code 0 and a `for` line that says `FITS`. Exit code 5 prints what is short; lower
+   **Check:** exit code 0 and a `for` line that says `FITS` (tools without a recorded prompt floor, such as `pi` and `cline`, print `not measured` and exit 0; for `agy`, skip `--for` and start `ayaka serve` with `--mcp`). Exit code 5 prints what is short; lower
    `--kv-reserve-tokens`, change `--memory-ratio`, or choose a smaller model. A repo id must be in the Hub cache for
    `plan`; download it first with `ayaka run MODEL -p hi` if needed.
 
@@ -64,7 +64,13 @@ and do not report a step as done without its check's output.
    It prints a diff (the key redacted), backs the old file up next to it and asks before writing; `--yes` writes
    without asking and is only for when the user has seen the diff. **Check:** the line `wrote PATH` (with the backup's path when a file was replaced).
 
-6. Start the tool as the last line of step 5 says (for Codex and OpenCode, with `AYAKA_API_KEY` set to the key).
+6. Start the tool as the last line of step 5 says. When the server requires a key:
+
+   - Codex, OpenCode and Pi read it from `AYAKA_API_KEY`.
+   - Cline reads it from `OPENAI_API_KEY` (it replaces no other variable in its settings).
+   - Claude Code and Agy have it in the file step 5 wrote, readable by its owner only.
+
+   Agy uses Ayaka as an MCP server, not as its model, and needs its own login.
 
 ## Optional: expose Ayaka over local MCP
 

@@ -10,6 +10,7 @@ import time
 import tomllib
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -30,13 +31,12 @@ from ayaka.entrypoints.cli.connect.observe import (
     save_observation,
     serve_proxy,
 )
-from ayaka.entrypoints.cli.connect.tools import TOOLS, ServerInfo, render_config
+from ayaka.entrypoints.cli.connect.tools import TOOLS, ServerInfo, redact, render_config
 from ayaka.entrypoints.cli.connect.write import write_config
 from ayaka.entrypoints.console import EXIT_OK, EXIT_USAGE
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from pathlib import Path
 
 pytestmark = pytest.mark.unit
 
@@ -119,6 +119,98 @@ class TestRender:
 
         assert set(config["provider"]["ayaka"]["models"]) == {"big", "small"}
         assert config["small_model"] == "ayaka/small"
+
+    def test_pi_merges_provider_and_never_writes_raw_key(self) -> None:
+        current = json.dumps({"providers": {"other": {"baseUrl": "https://other.invalid"}}})
+
+        rendered = render_config(TOOLS["pi"], _SERVER, current)
+        config = json.loads(rendered)
+
+        assert config["providers"]["other"] == {"baseUrl": "https://other.invalid"}
+        ayaka = config["providers"]["ayaka"]
+        assert ayaka["baseUrl"] == "http://127.0.0.1:8000/v1"
+        assert ayaka["api"] == "openai-completions"
+        assert ayaka["apiKey"] == "$AYAKA_API_KEY"
+        assert ayaka["authHeader"] is True
+        assert ayaka["compat"] == {"supportsReasoningEffort": True}
+        assert ayaka["models"] == [
+            {"id": "tiny", "name": "tiny", "contextWindow": 1024, "maxTokens": 1024}
+        ]
+        assert "secret" not in rendered
+
+        keyless = json.loads(render_config(TOOLS["pi"], ServerInfo("http://h", None, "m")))
+        assert keyless["providers"]["ayaka"]["apiKey"] == "ayaka-local"
+        assert "authHeader" not in keyless["providers"]["ayaka"]
+
+    def test_cline_gets_the_layout_its_own_auth_command_writes(self) -> None:
+        other = {"settings": {"provider": "anthropic"}, "updatedAt": "x", "tokenSource": "manual"}
+        current = json.dumps(
+            {"version": 1, "lastUsedProvider": "anthropic", "providers": {"anthropic": other}}
+        )
+
+        rendered = render_config(TOOLS["cline"], _SERVER, current)
+        config = json.loads(rendered)
+
+        assert config["version"] == 1
+        assert config["modes"] == {}
+        assert config["lastUsedProvider"] == "openai-compatible"
+        assert config["providers"]["anthropic"] == other
+        entry = config["providers"]["openai-compatible"]
+        assert entry["tokenSource"] == "manual"
+        # Cline would send "$AYAKA_API_KEY" as it stands: without apiKey it reads OPENAI_API_KEY.
+        assert entry["settings"] == {
+            "provider": "openai-compatible",
+            "model": "tiny",
+            "baseUrl": "http://127.0.0.1:8000/v1",
+            "contextWindow": 1024,
+        }
+        assert "secret" not in rendered
+        assert render_config(TOOLS["cline"], _SERVER, rendered) == rendered  # no change, no diff
+
+        keyless = json.loads(render_config(TOOLS["cline"], ServerInfo("http://h", None, "m")))
+        settings = keyless["providers"]["openai-compatible"]["settings"]
+        assert settings["apiKey"] == "ayaka-local"
+
+    def test_agy_gets_the_key_itself_and_printing_hides_it(self) -> None:
+        current = json.dumps({"mcpServers": {"sqlite": {"command": "npx", "args": ["sqlite"]}}})
+
+        rendered = render_config(TOOLS["agy"], _SERVER, current)
+        config = json.loads(rendered)
+
+        assert config["mcpServers"]["sqlite"] == {"command": "npx", "args": ["sqlite"]}
+        # Agy replaces no variable in a header, so the file holds the key.
+        assert config["mcpServers"]["ayaka"] == {
+            "disabled": False,
+            "headers": {"Authorization": f"Bearer {_SERVER.api_key}"},
+            "serverUrl": "http://127.0.0.1:8000/mcp",
+        }
+        assert _SERVER.api_key is not None
+        assert _SERVER.api_key not in redact(rendered, _SERVER)
+
+        keyless = json.loads(
+            render_config(TOOLS["agy"], ServerInfo("http://127.0.0.1:8000", None, "m"))
+        )
+        assert "headers" not in keyless["mcpServers"]["ayaka"]
+
+    def test_new_tool_env_vars_override_config_path(self, tmp_path: Path) -> None:
+        env = {
+            "PI_CODING_AGENT_DIR": str(tmp_path / "pi"),
+            "CLINE_DIR": str(tmp_path / "cline"),
+        }
+        assert TOOLS["pi"].config_path(env) == tmp_path / "pi" / "models.json"
+        assert TOOLS["cline"].config_path(env) == (
+            tmp_path / "cline" / "data" / "settings" / "providers.json"
+        )
+        assert TOOLS["agy"].config_home_env is None  # agy has no variable for its folder
+
+    def test_observing_a_tool_that_sends_no_prompt_is_refused(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # It used to start the proxy and wait for a model request that never comes.
+        code = main(["connect", "agy", "--observe", "--url", "http://127.0.0.1:9"])
+
+        assert code == EXIT_USAGE
+        assert "MCP server" in capsys.readouterr().err
 
     def test_every_record_has_a_home_path(self) -> None:
         for record in TOOLS.values():
@@ -412,7 +504,7 @@ def long_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return directory
 
 
-def _check(checkpoint: Path, record: str, **server: Any) -> Any:
+def _check(checkpoint: Path, record: str, *, key: str | None = None, **server: Any) -> Any:
     pytest.importorskip("aiohttp")
     pytest.importorskip("llguidance")
     from ayaka.entrypoints.parsers.output import OutputFormat
@@ -424,13 +516,15 @@ def _check(checkpoint: Path, record: str, **server: Any) -> Any:
         async with serve(
             checkpoint,
             tokenizer=loaded_for(tokenizer, stream=False),
-            output_format=OutputFormat.resolve(tool_calls="hermes", tokenizer=tokenizer),
             max_tokens_per_step=128,
             num_blocks=600,
-            **server,
+            **{
+                "output_format": OutputFormat.resolve(tool_calls="hermes", tokenizer=tokenizer),
+                **server,
+            },
         ) as (client, _, _):
             base = str(client.make_url("")).rstrip("/")
-            info = ServerInfo(base, None, "tiny")
+            info = ServerInfo(base, key, "tiny")
             return await asyncio.to_thread(run_check, TOOLS[record], info, timeout=30.0)
 
     return asyncio.run(main())
@@ -451,6 +545,89 @@ class TestCheck:
         payload = report.as_json()
         assert payload["protocol"] == TOOLS[record].protocol
         assert [step["id"] for step in payload["steps"]] == [1, 2, 3, 4, 5, 6, 7]
+
+    @pytest.mark.parametrize("record", ["pi", "cline"])
+    def test_new_harnesses_pass_all_six_live_steps_with_unmeasured_floor(
+        self, long_checkpoint: Path, record: str
+    ) -> None:
+        report = _check(long_checkpoint, record)
+
+        results = {step.id: step.ok for step in report.steps}
+        details = [f"{step.id} {step.ok} {step.detail}" for step in report.steps]
+        assert results == {1: True, 2: True, 3: True, 4: True, 5: True, 6: True, 7: None}, details
+        assert report.ok
+        assert report.as_json()["protocol"] == TOOLS[record].protocol
+
+    @pytest.mark.parametrize("record", ["claude-code", "codex", "opencode"])
+    def test_an_answer_that_is_still_reasoning_is_not_a_failure(
+        self, long_checkpoint: Path, record: str
+    ) -> None:
+        # The text step asks for 16 tokens: a model that thinks first spends them all on that.
+        from ayaka.entrypoints.parsers.output import OutputFormat
+        from tokenizer_fakes import ToolTokenizer
+
+        fmt = OutputFormat.resolve(
+            reasoning="deepseek_r1", tool_calls="hermes", tokenizer=ToolTokenizer()
+        )
+        report = _check(long_checkpoint, record, output_format=fmt)
+
+        text = report.steps[2]
+        assert text.name == "text"
+        assert text.ok, text.detail
+        assert "0 characters" in text.detail
+        assert "still reasoning" in text.detail
+
+    def test_agy_check_probes_real_mcp_endpoint(self, long_checkpoint: Path) -> None:
+        from ayaka.configs.server import ServerConfig
+
+        # Without --mcp, agy --check MUST fail on /mcp initialize (never false-positive pass!)
+        disabled = _check(long_checkpoint, "agy", config=ServerConfig(mcp_enabled=False))
+        assert not disabled.ok
+        assert disabled.steps[0].ok is True
+        assert disabled.steps[1].name == "mcp initialize"
+        assert disabled.steps[1].ok is False
+
+        # With --mcp enabled, agy --check verifies initialize, tools/list, and ping
+        enabled = _check(long_checkpoint, "agy", config=ServerConfig(mcp_enabled=True))
+        results = {step.id: step.ok for step in enabled.steps}
+        assert results == {1: True, 2: True, 3: True, 4: True}
+        assert enabled.ok
+        assert enabled.as_json()["protocol"] == "mcp"
+
+    def test_agy_check_sends_the_key_and_ends_its_session(
+        self, long_checkpoint: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pytest.importorskip("aiohttp")
+        from ayaka.configs.server import ServerConfig
+        from ayaka.entrypoints.mcp.http import McpHttpBridge
+
+        bridges: list[McpHttpBridge] = []
+        seen: list[tuple[str, str | None, str | None]] = []
+        mount, access = McpHttpBridge.mount, McpHttpBridge._check_access
+
+        def spy_mount(self: McpHttpBridge, *args: Any, **kwargs: Any) -> None:
+            bridges.append(self)
+            mount(self, *args, **kwargs)
+
+        def spy_access(self: McpHttpBridge, request: Any) -> Any:
+            header = request.headers.get
+            seen.append((request.method, header("accept"), header("mcp-protocol-version")))
+            return access(self, request)
+
+        monkeypatch.setattr(McpHttpBridge, "mount", spy_mount)
+        monkeypatch.setattr(McpHttpBridge, "_check_access", spy_access)
+        config = ServerConfig(mcp_enabled=True, api_key="sk-agy")
+
+        refused = _check(long_checkpoint, "agy", config=config)
+        report = _check(long_checkpoint, "agy", key="sk-agy", config=config)
+
+        assert refused.steps[1].ok is False
+        assert report.ok, [step.detail for step in report.steps]
+        assert len(report.steps) == 4
+        assert not bridges[-1]._sessions
+        assert seen[-1][0] == "DELETE"
+        assert {accept for _, accept, _ in seen} == {"application/json, text/event-stream"}
+        assert all(version for _, _, version in seen[-3:])
 
     def test_a_server_that_is_down_fails_the_first_step_with_a_fix(self) -> None:
         report = run_check(
@@ -891,3 +1068,76 @@ class TestObserve:
 
         assert answer == {"late": True}
         assert closed.wait(10)
+
+
+class TestBenchAgent100Turns:
+    def test_zero_tool_calls_reports_null_validity_and_failed_turn_raises(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import importlib.util
+        import sys
+
+        script_path = Path(__file__).resolve().parents[2] / "benchmarks/e2e/bench_agent_100turns.py"
+        spec = importlib.util.spec_from_file_location("bench_agent_100turns", script_path)
+        assert spec is not None
+        assert spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, spec.name, mod)
+        spec.loader.exec_module(mod)
+
+        seen_efforts: list[object] = []
+
+        def fake_stream(
+            url: str, payload: dict[str, object], headers: dict[str, str], timeout: float
+        ) -> tuple[dict[str, object], float, float]:
+            del url, headers, timeout
+            seen_efforts.append(payload["reasoning"])
+            return (
+                {
+                    "id": f"resp_{len(seen_efforts)}",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "message",
+                            "content": [{"type": "output_text", "text": "ok"}],
+                        }
+                    ],
+                    "usage": {
+                        "input_tokens": 100,
+                        "output_tokens": 5,
+                        "input_tokens_details": {"cached_tokens": 80},
+                    },
+                },
+                10.0,
+                20.0,
+            )
+
+        monkeypatch.setattr(mod, "_stream_response", fake_stream)
+        report = mod.run_benchmark(
+            base_url="http://127.0.0.1:8000",
+            model="local",
+            turns=3,
+            max_output_tokens=1024,
+            api_key=None,
+            timeout=10.0,
+        )
+        assert report["tool_calls"]["total"] == 0
+        assert report["tool_calls"]["validity_rate"] is None
+        assert seen_efforts == [{"effort": "medium"}] * 3
+
+        def fake_failed(
+            url: str, payload: dict[str, object], headers: dict[str, str], timeout: float
+        ) -> tuple[dict[str, object], float, float]:
+            del url, payload, headers, timeout
+            return ({"id": "resp_err", "status": "failed", "error": {"message": "boom"}}, 5.0, 5.0)
+
+        monkeypatch.setattr(mod, "_stream_response", fake_failed)
+        with pytest.raises(RuntimeError, match="turn 1 failed"):
+            mod.run_benchmark(
+                base_url="http://127.0.0.1:8000",
+                model="local",
+                turns=2,
+                max_output_tokens=1024,
+                api_key=None,
+                timeout=10.0,
+            )
