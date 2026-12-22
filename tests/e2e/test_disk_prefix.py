@@ -704,3 +704,29 @@ def test_engine_core_cycle_overlap_records_prefill_rate(tmp_path: Path) -> None:
         assert disk.stats().ewma_prefill_tok_per_sec is not None
     finally:
         engine.shutdown()
+
+
+def test_the_prefill_rate_covers_the_chunks_that_do_not_wait_for_the_gpu(tmp_path: Path) -> None:
+    # Only the last chunk of a prompt samples, so only its step waits for the device. Timing the
+    # others on their own made a prefill look so fast that no long prefix was ever restored.
+    src = tmp_path / "model"
+    write_tiny_gpt2(src, seed=7)
+    cfg = replace(
+        tiny_engine_config(src, block_size=4, num_blocks=65, max_tokens_per_step=32),
+        host_memory=HostMemoryConfig(disk_kv_dir=str(tmp_path / "disk"), disk_kv_max_mb=4),
+    )
+    engine = build_engine(cfg, tokenizer=tiny_tokenizer())
+    try:
+        disk = engine.kv.disk_prefix
+        assert disk is not None
+        recorded: list[tuple[int, float]] = []
+        disk.record_prefill_rate = lambda rows, seconds: recorded.append((rows, seconds))  # type: ignore[method-assign]
+        ticks = iter(range(10_000))
+        engine._clock = lambda: float(next(ticks))
+        _generate(engine, "a" * 100)
+    finally:
+        engine.shutdown()
+
+    [(rows, seconds)] = recorded
+    assert rows == 101  # the start token and 100 characters: four chunks, one rate
+    assert seconds > 4  # from the start of the first chunk to the end of the last
