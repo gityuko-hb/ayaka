@@ -146,6 +146,10 @@ def _engine_config(model_id: str, vision_load: Literal["eager", "lazy"]) -> Engi
         cache=CacheConfig(
             block_size=16,
             kv_reserve_tokens=2048,
+            # The same KV cache in both modes. The plan gives all memory that is left to the KV
+            # cache, so without this the tower's bytes that lazy loading saves turn into more
+            # blocks, and the allocated bytes of the two modes say nothing about the tower.
+            num_blocks=1024,
             prefix_cache=True,
             state_checkpoint_max_bytes=2 * 2**30,
         ),
