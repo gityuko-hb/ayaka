@@ -157,6 +157,35 @@ def test_async_disk_cost_gate_and_batched_host_promote(tmp_path: Path) -> None:
 
 
 @pytest.mark.unit
+def test_the_cost_gate_learns_what_a_restore_really_takes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ayaka.kvcache import disk_prefix
+
+    src = tmp_path / "model"
+    write_tiny_gpt2(src, seed=7)
+    disk = disk_prefix.DiskPrefix(DiskKVStore(tmp_path / "disk"), src, "id", async_writes=False)
+    pair = (torch.ones(2, 32 * 1024), torch.ones(2, 32 * 1024))
+    size = 2 * pair[0].nbytes
+    disk.record_prefill_rate(1600, 0.1)
+    assert disk.should_restore(100, size, 16)  # 52 MB at the assumed rates: 50 ms against 100 ms
+    try:
+        now = [0.0]
+
+        def clock() -> float:
+            now[0] += 0.001  # each look at the clock is a millisecond later
+            return now[0]
+
+        monkeypatch.setattr("ayaka.kvcache.disk_prefix.time.perf_counter", clock)
+        for _ in range(20):
+            assert disk.restore(bytes(size), pair)
+        # One block a millisecond is 100 ms for the prefix, no faster than computing it.
+        assert not disk.should_restore(100, size, 16)
+    finally:
+        disk.close()
+
+
+@pytest.mark.unit
 def test_disk_prefix_restart_faults_and_isolation(tmp_path: Path) -> None:
     src = tmp_path / "model"
     write_tiny_gpt2(src, seed=7)
