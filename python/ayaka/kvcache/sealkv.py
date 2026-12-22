@@ -32,6 +32,8 @@ from ayaka.utils.torch_utils import require_torch, resolve_device
 from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from torch import Tensor
 
     from ayaka.kvcache.storage.pool import KVPool
@@ -50,6 +52,7 @@ __all__ = [
     "SealKVBuffers",
     "SealKVPool",
     "SealKVSpec",
+    "SealKVUnsealPlan",
     "sealkv_block_stride_bytes",
     "sealkv_codec_bits",
     "sealkv_cold_smem_attention",
@@ -326,6 +329,47 @@ def sealkv_fixed_device_bytes(
     plain_blocks = sealkv_plain_pool_blocks(chunk_tokens)
     signs_bytes = spec.head_dim * 4
     return (raw_blocks + plain_blocks) * spec.raw_bytes_per_block() + signs_bytes
+
+
+class SealKVUnsealPlan(NamedTuple):
+    """Where each block of a prefill step lies when its sealed blocks are decoded into scratch.
+
+    Attributes:
+        table: ``[requests, blocks]`` scratch block of each logical block.
+        raw: The raw block to copy to each scratch block; any block for a sealed one.
+        source: The sealed blocks to decode.
+        target: The scratch block of each of them.
+    """
+
+    table: Tensor
+    raw: Tensor
+    source: Tensor
+    target: Tensor
+
+    @classmethod
+    def of(cls, rows: Sequence[Sequence[int]], device: Any) -> SealKVUnsealPlan:
+        """The plan for the signed block ids of each request."""
+        torch = require_torch(capability="sealkv")
+        flat = [block for row in rows for block in row]
+        width = max((len(row) for row in rows), default=1)
+        table: list[list[int]] = []
+        first = 0
+        for row in rows:
+            table.append([*range(first, first + len(row)), *[0] * (width - len(row))])
+            first += len(row)
+        sealed = [index for index, block in enumerate(flat) if block < 0]
+        i32 = {"dtype": torch.int32, "device": device}
+        return cls(
+            table=torch.tensor(table, **i32),
+            raw=torch.tensor([max(block, 0) for block in flat], device=device),
+            source=torch.tensor([-flat[index] for index in sealed], **i32),
+            target=torch.tensor(sealed, **i32),
+        )
+
+    def fits(self, raw: Tensor) -> bool:
+        """Whether decoded keys and values stay within the scratch of one dense prefill."""
+        block = raw[0].numel() * raw.element_size()
+        return 2 * int(self.raw.numel()) * block <= 256 * 1024**2
 
 
 class SealKVBuffers(NamedTuple):
@@ -1256,11 +1300,18 @@ class SealKVPool:
         has_sealed: bool = True,
         host_rows: tuple[int, ...] | None = None,
         host_lengths: tuple[int, ...] | None = None,
+        unseal: SealKVUnsealPlan | None = None,
     ) -> None:
-        """Run fused ragged PREFILL/VERIFY/MIXED attention directly over mixed Raw + Sealed VRAM."""
+        """Run fused ragged PREFILL/VERIFY/MIXED attention directly over mixed Raw + Sealed VRAM.
+
+        The fused kernel decodes a sealed block again for every query row. A long chunk has
+        hundreds of rows over the same blocks, so with ``unseal`` the blocks are decoded once
+        into scratch and a dense kernel runs over them.
+        """
         buf = self.buffers(layer_id)
         if q.device.type == "cuda":
             from ayaka.ops.backends.cuda import kernels as cuda_kernels
+            from ayaka.ops.backends.cuda._prefill import fits_sdpa, prefill_sdpa
 
             if cuda_kernels.is_available():
                 torch = require_torch(capability="sealkv")
@@ -1274,34 +1325,50 @@ class SealKVPool:
                     if sinks is not None and sinks.dtype != torch.float32
                     else (sinks.contiguous() if sinks is not None else None)
                 )
+                nhd = buf.layout is KVLayoutKind.NHD
+                raw_k = buf.raw_k if nhd else buf.raw_k.permute(0, 2, 1, 3)
+                raw_v = buf.raw_v if nhd else buf.raw_v.permute(0, 2, 1, 3)
+                if (
+                    sinks_f32 is None
+                    and window is None
+                    and q_c.dtype in (torch.float16, torch.bfloat16)
+                    and q_c.dtype == raw_k.dtype
+                    and host_rows is not None
+                    and host_lengths is not None
+                    and (not has_sealed or (unseal is not None and unseal.fits(raw_k)))
+                    and fits_sdpa(
+                        host_rows,
+                        host_lengths,
+                        q_c.shape[1],
+                        raw_k.shape[2],
+                        q_c.shape[2],
+                        SEALKV_BLOCK_SIZE,
+                    )
+                ):
+                    table = bt
+                    if unseal is not None:
+                        raw_k = raw_k.index_select(0, unseal.raw)
+                        raw_v = raw_v.index_select(0, unseal.raw)
+                        table = unseal.table
+                        for sealed, target, bits in (
+                            (buf.sealed_k, raw_k, buf.k_bits),
+                            (buf.sealed_v, raw_v, buf.v_bits),
+                        ):
+                            cuda_kernels.sealkv_unseal_blocks(
+                                sealed,
+                                buf.signs,
+                                unseal.source,
+                                unseal.target,
+                                target,
+                                layout=KVLayoutKind.NHD,
+                                bits=bits,
+                            )
+                    prefill_sdpa(
+                        q_c, raw_k, raw_v, table, host_rows, host_lengths, out, scale=scale
+                    )
+                    return
                 if not has_sealed:
-                    from ayaka.ops.backends.cuda._prefill import fits_sdpa, prefill_sdpa
-
                     # Fresh prefill has zero sealed blocks: bypass WHT overhead completely.
-                    if (
-                        sinks_f32 is None
-                        and window is None
-                        and q_c.dtype in (torch.float16, torch.bfloat16)
-                        and host_rows is not None
-                        and host_lengths is not None
-                        and fits_sdpa(
-                            host_rows, host_lengths, q_c.shape[1], q_c.shape[2], SEALKV_BLOCK_SIZE
-                        )
-                    ):
-                        raw_k = (
-                            buf.raw_k
-                            if buf.layout is KVLayoutKind.NHD
-                            else buf.raw_k.permute(0, 2, 1, 3)
-                        )
-                        raw_v = (
-                            buf.raw_v
-                            if buf.layout is KVLayoutKind.NHD
-                            else buf.raw_v.permute(0, 2, 1, 3)
-                        )
-                        prefill_sdpa(
-                            q_c, raw_k, raw_v, bt, host_rows, host_lengths, out, scale=scale
-                        )
-                        return
                     cuda_kernels.paged_ragged_attention(
                         q_c,
                         buf.raw_k,

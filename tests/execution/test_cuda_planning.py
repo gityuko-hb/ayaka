@@ -12,7 +12,7 @@ from ayaka.scheduler.scheduler import Scheduler
 torch: Any = pytest.importorskip("torch")
 from ayaka.execution.graph import GraphRunner  # noqa: E402
 from ayaka.execution.inputs import InputBuilder  # noqa: E402
-from ayaka.ops.backends.cuda import attention  # noqa: E402
+from ayaka.ops.backends.cuda import _prefill, attention  # noqa: E402
 from ayaka.ops.backends.cuda._prefill import fits_sdpa, prefill_sdpa  # noqa: E402
 from fake_runner import BLOCK_SIZE, make_kv, make_request  # noqa: E402
 
@@ -36,8 +36,40 @@ def test_cuda_prefill_receives_host_mirrors(size: int) -> None:
     assert plan.host_lengths is not None
     assert plan.host_rows == (size, 4)
     assert plan.host_lengths == (size, 4)
-    assert fits_sdpa(plan.host_rows, plan.host_lengths, 8, 64, 16) == (size == 512)
-    assert not fits_sdpa((size,), (131072,), 8, 64, 16)
+    assert fits_sdpa(plan.host_rows, plan.host_lengths, 8, 8, 64, 16) == (size == 512)
+    assert not fits_sdpa((size,), (131072,), 8, 8, 64, 16)
+
+
+def test_the_scratch_estimate_follows_the_fused_kernels() -> None:
+    # 32 query heads of 128 over 8 key heads, Qwen3-4B. Measured on an L4, SDPA takes 4 MiB at
+    # 1,024 fresh rows of 32 x 64 and 44 MiB for 2,048 rows over 8,192 tokens with a mask.
+    def fits(rows: int, length: int) -> bool:
+        return fits_sdpa((rows,), (length,), 32, 8, 128, 16)
+
+    assert fits(1024, 1024)
+    assert fits(4096, 4096)
+    assert fits(2048, 8192)
+    assert fits(2048, 40960)  # cut into chunks of at least 512 rows
+    assert not fits(2048, 65536)  # keys and values alone fill the limit
+
+
+def test_a_chunk_cut_to_the_limit_attends_like_a_whole_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch.manual_seed(3)
+    rows, length = (40, 24), (72, 24)
+    keys, values = torch.randn(2, 7, 16, 2, 8).unbind()
+    table = torch.tensor([[1, 2, 3, 4, 5], [6, 0, 0, 0, 0]])
+    table[1, 1] = 5
+    q = torch.randn(sum(rows), 4, 8)
+    whole, cut = torch.empty_like(q), torch.empty_like(q)
+    prefill_sdpa(q, keys, values, table, rows, length, whole, scale=0.3)
+
+    context = 4 * 2 * 8 * 80
+    monkeypatch.setattr(_prefill, "_MAX_SCRATCH", context + 9 * (4 * 4 * 8 + 3 * 72))
+    prefill_sdpa(q, keys, values, table, rows, length, cut, scale=0.3)
+
+    torch.testing.assert_close(cut, whole, atol=1e-6, rtol=1e-6)
 
 
 @pytest.mark.parametrize(("batch", "expected"), [(7, None), (8, None), (9, 16)])

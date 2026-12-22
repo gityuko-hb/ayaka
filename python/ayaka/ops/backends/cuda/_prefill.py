@@ -2,21 +2,49 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import torch
 from torch.nn import functional
+from torch.nn.attention import SDPBackend, sdpa_kernel
+
+#: Scratch one request may take. The startup run measures what its largest step really used.
+_MAX_SCRATCH = 256 * 1024**2
+
+#: Rows below which a chunk stays in the paged kernel, and into which a long one is not cut.
+_MIN_ROWS = 512
+
+
+def _rows_at_once(
+    count: int, length: int, heads: int, kv_heads: int, width: int, block_size: int
+) -> int:
+    """How many of ``count`` query rows over ``length`` tokens fit the scratch limit together.
+
+    Keys and values are gathered once, at 16 bits. Each row takes its query and output, and its
+    line of the mask when the chunk starts from cached context: one byte an element, two more
+    once SDPA made it a bias.
+    """
+    padded = (length + block_size - 1) // block_size * block_size
+    context = 4 * kv_heads * width * padded
+    mask = 0 if count == length else 3 * length
+    return min(count, max(0, _MAX_SCRATCH - context) // (4 * heads * width + mask))
 
 
 def fits_sdpa(
-    rows: tuple[int, ...], lengths: tuple[int, ...], heads: int, width: int, block_size: int
+    rows: tuple[int, ...],
+    lengths: tuple[int, ...],
+    heads: int,
+    kv_heads: int,
+    width: int,
+    block_size: int,
 ) -> bool:
-    """Limit estimated scratch per request, including a math fallback with GQA expansion."""
-    if max(rows, default=0) < 512:
+    """Whether a prefill step is long enough for fused SDPA and stays within its scratch limit."""
+    if max(rows, default=0) < _MIN_ROWS:
         return False
     for count, length in zip(rows, lengths, strict=True):
-        padded = (length + block_size - 1) // block_size * block_size
-        # Gathered K/V, expanded inputs, output, FP32 attention and softmax, and causal mask.
-        estimate = 16 * heads * width * (padded + count) + (8 * heads + 1) * count * length
-        if estimate > 256 * 1024**2:
+        fitting = _rows_at_once(count, length, heads, kv_heads, width, block_size)
+        # A chunk with context can be cut; a fresh one runs whole, as is_causal needs.
+        if fitting < (count if count == length else min(count, _MIN_ROWS)):
             return False
     return True
 
@@ -33,25 +61,34 @@ def prefill_sdpa(
     scale: float,
 ) -> None:
     """Gather one request at a time. A cached prefix shifts the causal diagonal."""
-    block_size = keys.shape[1]
+    block_size, kv_heads, width = keys.shape[1:]
     first = 0
-    for req, (count, length) in enumerate(zip(host_rows, host_lengths, strict=True)):
-        if count and length:
-            n_blocks = (length + block_size - 1) // block_size
-            blocks = block_table[req, :n_blocks].long()
-            k_req = keys[blocks].flatten(0, 1)[:length].transpose(0, 1).unsqueeze(0)
-            v_req = values[blocks].flatten(0, 1)[:length].transpose(0, 1).unsqueeze(0)
-            q_req = q[first : first + count].transpose(0, 1).unsqueeze(0)
-            if count == length:
-                res = functional.scaled_dot_product_attention(
-                    q_req, k_req, v_req, is_causal=True, scale=scale, enable_gqa=True
-                )
-            else:
+    # The math kernel would take ``heads * rows * length`` floats, which the limit rules out.
+    fused = [SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION]
+    with sdpa_kernel(fused) if q.is_cuda else nullcontext():
+        for req, (count, length) in enumerate(zip(host_rows, host_lengths, strict=True)):
+            if count and length:
+                n_blocks = (length + block_size - 1) // block_size
+                blocks = block_table[req, :n_blocks].long()
+                k_req = keys[blocks].flatten(0, 1)[:length].transpose(0, 1).unsqueeze(0)
+                v_req = values[blocks].flatten(0, 1)[:length].transpose(0, 1).unsqueeze(0)
+                fresh = count == length
+                step = _rows_at_once(count, length, q.shape[1], kv_heads, width, block_size)
+                step = count if fresh else max(step, 1)
                 k_pos = torch.arange(length, device=q.device)[None, :]
-                q_pos = torch.arange(length - count, length, device=q.device)[:, None]
-                res = functional.scaled_dot_product_attention(
-                    q_req, k_req, v_req, attn_mask=(k_pos <= q_pos), scale=scale, enable_gqa=True
-                )
-            out[first : first + count] = res.squeeze(0).transpose(0, 1)
-            del k_req, v_req, res
-        first += count
+                for start in range(0, count, step):
+                    stop = min(start + step, count)
+                    q_pos = length - count + torch.arange(start, stop, device=q.device)[:, None]
+                    res = functional.scaled_dot_product_attention(
+                        q[first + start : first + stop].transpose(0, 1).unsqueeze(0),
+                        k_req,
+                        v_req,
+                        attn_mask=None if fresh else k_pos <= q_pos,
+                        is_causal=fresh,
+                        scale=scale,
+                        enable_gqa=True,
+                    )
+                    out[first + start : first + stop] = res.squeeze(0).transpose(0, 1)
+                    del res
+                del k_req, v_req
+            first += count
