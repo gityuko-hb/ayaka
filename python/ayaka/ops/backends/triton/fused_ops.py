@@ -54,13 +54,14 @@ def _init_triton() -> bool:
         stride_out,
         hidden_dim,
         eps,
+        weight_offset,
         block_size: tl.constexpr,  # type: ignore[valid-type]
     ):
         row = tl.program_id(0)
         cols = tl.arange(0, block_size)
         mask = cols < hidden_dim
         x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
-        w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32) + weight_offset
         var = tl.sum(x * x, axis=0) / hidden_dim
         rstd = tl.rsqrt(var + eps)
         tl.store(out_ptr + row * stride_out + cols, x * rstd * w, mask=mask)
@@ -74,6 +75,7 @@ def _init_triton() -> bool:
         stride_res,
         hidden_dim,
         eps,
+        weight_offset,
         block_size: tl.constexpr,  # type: ignore[valid-type]
     ):
         row = tl.program_id(0)
@@ -83,7 +85,7 @@ def _init_triton() -> bool:
         r = tl.load(res_ptr + row * stride_res + cols, mask=mask, other=0.0).to(tl.float32)
         s = x + r
         tl.store(res_ptr + row * stride_res + cols, s, mask=mask)
-        w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32) + weight_offset
         var = tl.sum(s * s, axis=0) / hidden_dim
         rstd = tl.rsqrt(var + eps)
         tl.store(x_ptr + row * stride_x + cols, s * rstd * w, mask=mask)
@@ -225,7 +227,12 @@ def _next_pow2(n: int) -> int:
 
 
 def triton_rms_norm(
-    x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor, *, eps: float
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    eps: float,
+    weight_offset: float = 0.0,
 ) -> bool:
     """1-pass Triton RMSNorm; returns ``False`` if unsupported."""
     if not (x.is_cuda and _init_triton()):
@@ -248,6 +255,7 @@ def triton_rms_norm(
         flat_out.stride(0),
         hidden,
         float(eps),
+        float(weight_offset),
         block_size=block,
         num_warps=num_warps,
     )
@@ -255,7 +263,12 @@ def triton_rms_norm(
 
 
 def triton_fused_add_rms_norm(
-    x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, *, eps: float
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    eps: float,
+    weight_offset: float = 0.0,
 ) -> bool:
     """1-pass Triton fused residual-add + RMSNorm in place; returns ``False`` if unsupported."""
     if not (x.is_cuda and residual.is_cuda and _init_triton()):
@@ -278,6 +291,7 @@ def triton_fused_add_rms_norm(
         flat_r.stride(0),
         hidden,
         float(eps),
+        float(weight_offset),
         block_size=block,
         num_warps=num_warps,
     )

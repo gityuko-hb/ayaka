@@ -351,6 +351,7 @@ class PagedExpertPool:
         #: Rows of the decode step being replayed; the rows after them are padding.
         self.graph_rows = 0
         self._routed_event: Any = torch.cuda.Event() if dev.type == "cuda" else None
+        self._tok_ids_cache: dict[tuple[int, int], torch.Tensor] = {}
         self._pure_cache: PureCache | None = (
             PureCache(self.capacity, device=dev)
             if (use_pure_cache and self.capacity >= 2)
@@ -804,9 +805,16 @@ class PagedExpertPool:
         slots = chosen.to(self._device, non_blocking=True)
         values: torch.Tensor | None = None
         if indexed_rows is not None:
+            tok_key = (num_rows, top_k)
+            tok_ids = self._tok_ids_cache.get(tok_key)
+            if tok_ids is None:
+                base_rows = torch.arange(num_rows, dtype=torch.int32, device=self._device)
+                tok_ids = base_rows.repeat_interleave(top_k)
+                if not (self._device.type == "cuda" and torch.cuda.is_current_stream_capturing()):
+                    self._tok_ids_cache[tok_key] = tok_ids
             values = indexed_rows(
                 rows,
-                torch.arange(num_rows, device=self._device).repeat_interleave(top_k),
+                tok_ids,
                 self.gate_up,
                 self.down,
                 slots,
@@ -819,8 +827,7 @@ class PagedExpertPool:
             values = expert_rows_fn(
                 rows.repeat_interleave(top_k, dim=0), self.gate_up, self.down, slots
             )
-        ordered = values.float().view(num_rows, top_k, rows.shape[1])
-        return (ordered * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
+        return _weighted_expert_sum(values, weights, num_rows, top_k, rows.dtype)
 
     def _compute_cold_on_host(
         self,
@@ -1153,5 +1160,22 @@ class PagedExpertPool:
                 )
                 each.index_copy_(0, idx_t, vals)
 
-        ordered = each.float().view(num_rows, top_k, rows.shape[1])
-        return (ordered * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
+        return _weighted_expert_sum(each, weights, num_rows, top_k, rows.dtype)
+
+
+def _weighted_expert_sum(
+    values: torch.Tensor,
+    weights: torch.Tensor,
+    num_rows: int,
+    top_k: int,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    if values.is_cuda and values.dtype == out_dtype:
+        from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+        if cuda_kernels.is_available():
+            out = torch.empty((num_rows, values.shape[-1]), dtype=out_dtype, device=values.device)
+            if cuda_kernels.fused_moe_weighted_sum(values, weights, out, top_k=top_k):
+                return out
+    ordered = values.float().view(num_rows, top_k, values.shape[-1])
+    return (ordered * weights.unsqueeze(-1)).sum(dim=1).to(out_dtype)
