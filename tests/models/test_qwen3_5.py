@@ -302,6 +302,18 @@ def test_qwen3_5_matches_transformers_tiny_cpu(moe: bool) -> None:
     torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
 
 
+def _stored_fp8(state: dict[str, Any], layer: str) -> tuple[Any, Any]:
+    """Weight and scales of a projection, with the gate and up parts of a fused one stacked."""
+    parts = [layer]
+    if layer.endswith("gate_up_proj"):
+        base = layer.removesuffix("gate_up_proj")
+        parts = [base + "gate_proj", base + "up_proj"]
+    return (
+        torch.cat([state[part + ".weight"] for part in parts]),
+        torch.cat([state[part + ".weight_scale_inv"] for part in parts]),
+    )
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize("order", ["single", "weights-first", "scales-first"])
 def test_paged_fp8_qwen35_matches_resident_dequantization(tmp_path: Any, order: str) -> None:
@@ -378,6 +390,13 @@ def test_paged_fp8_qwen35_matches_resident_dequantization(tmp_path: Any, order: 
     x = torch.randn((5, 128), generator=generator)
     block = "layers.0.mlp"
     assert paged.get_parameter(block + ".experts.gate_up_proj").dtype == torch.float8_e4m3fn
+    for stored in ("mlp.shared_expert.gate_up_proj", "mlp.shared_expert.down_proj", "attn.q_proj"):
+        layer = paged.get_submodule("layers.0." + stored)
+        source = _stored_fp8(state, "layers.0." + stored)
+        assert layer.weight.dtype == torch.float8_e4m3fn
+        torch.testing.assert_close(layer.weight.float(), source[0].float(), atol=0, rtol=0)
+        torch.testing.assert_close(layer.weight_scale, source[1], atol=0, rtol=0)
+    assert paged.get_parameter(block + ".gate.weight").dtype == torch.float32
     for batch in (x, x[:1], x.flip(0), x):
         torch.testing.assert_close(
             resident.get_submodule(block)(batch), paged.get_submodule(block)(batch)
