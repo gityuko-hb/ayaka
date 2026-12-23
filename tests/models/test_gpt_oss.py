@@ -144,6 +144,51 @@ def test_gpt_oss_mxfp4_gathered_vs_grouped_paths_agree() -> None:
     torch.testing.assert_close(grouped, gathered, rtol=3e-2, atol=3e-2)
 
 
+def test_gathered_experts_unpack_a_few_weights_at_a_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A decode batch must not unpack the weights of all its experts at once.
+
+    Eight rows of gpt-oss-20b chose 32 experts and needed about 4 GB of scratch, more than a
+    24 GB GPU keeps free beside the KV cache, so the engine did not start.
+    """
+    quant = QuantFormat(
+        producer="mxfp4",
+        weight_dtype=DType.FP4_E2M1,
+        scale_layout="block",
+        block=(1, 32),
+        scale_name="scales",
+    )
+    cfg = ModelConfig.from_hf_config(_tiny_gpt_oss_config())
+    ops = load_backend(["torch"], device="cpu", dtype=DType.FP32)
+    model = GptOssForCausalLM(cfg, ops=ops, dtype=DType.FP32, quant=quant)
+    experts: Any = model.get_submodule("layers.0.mlp.experts")
+    torch.manual_seed(5)
+    with torch.no_grad():
+        for param in experts.parameters():
+            if param.dtype == torch.uint8:
+                param.random_(120, 130)
+            else:
+                param.normal_(0.0, 0.1)
+    rows, top_k = 8, cfg.experts_per_token
+    hidden = torch.randn(rows, cfg.hidden_size)
+    chosen = torch.stack([torch.randperm(cfg.num_experts)[:top_k] for _ in range(rows)])
+    weights = torch.softmax(torch.randn(rows, top_k), dim=-1)
+    unpacked: list[int] = []
+
+    def spy(blocks: Any, scales: Any, *, dtype: Any) -> Any:
+        unpacked.append(scales.shape[0] * scales.shape[1])
+        return dequantize_mxfp4(blocks, scales, dtype=dtype)
+
+    monkeypatch.setattr("ayaka.models.gpt_oss.dequantize_mxfp4", spy)
+    with torch.no_grad():
+        limited = experts(hidden, chosen, weights)
+        assert max(unpacked) <= 4
+        assert sum(unpacked) == 2 * rows * top_k  # both projections of every pair, once
+
+        monkeypatch.setattr("ayaka.models.gpt_oss._GATHERED_EXPERTS", rows * top_k)
+        at_once = experts(hidden, chosen, weights)
+    torch.testing.assert_close(limited, at_once)
+
+
 @pytest.mark.integration
 def test_gpt_oss_matches_transformers_and_mxfp4_dequant() -> None:
     transformers: Any = pytest.importorskip("transformers")

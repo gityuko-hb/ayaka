@@ -51,6 +51,9 @@ _RENAMES: Final = (
     ),
 )
 _ROTARY_BUFFERS: Final = (r"model\.layers\.\d+\.self_attn\.rotary_emb\.inv_freq",)
+#: (row, expert) pairs one round of the fixed-shape path dequantizes. Each pair of gpt-oss-20b takes
+#: about 125 MB of scratch while its larger weight is unpacked.
+_GATHERED_EXPERTS: Final = 4
 
 
 def _gpt_oss_swiglu(gate_up: torch.Tensor, *, alpha: float, limit: float | None) -> torch.Tensor:
@@ -192,10 +195,18 @@ class _GptOssExperts(nn.Module):
         capturing = hidden.is_cuda and torch.cuda.is_current_stream_capturing()
         if capturing or rows <= 8:
             # Fixed-shape gathered execution avoids any dynamic nonzero() host sync inside graphs.
-            x_exp = hidden.unsqueeze(1).expand(-1, router_indices.shape[1], -1)
-            gate_up = self._gate_up_linear(x_exp, router_indices)
-            gated = _gpt_oss_swiglu(gate_up, alpha=self.alpha, limit=self.limit)
-            out = self._down_linear(gated, router_indices)
+            # Every (row, expert) pair gathers its own copy of the expert's weights, so the pairs
+            # run a few at a time: all 32 of 8 rows at once need about 4 GB for gpt-oss-20b.
+            experts = router_indices.shape[1]
+            x_exp = hidden.unsqueeze(1).expand(-1, experts, -1).reshape(rows * experts, 1, -1)
+            chosen = router_indices.reshape(rows * experts, 1)
+            parts: list[torch.Tensor] = []
+            for first in range(0, rows * experts, _GATHERED_EXPERTS):
+                pairs = slice(first, first + _GATHERED_EXPERTS)
+                gate_up = self._gate_up_linear(x_exp[pairs], chosen[pairs])
+                gated = _gpt_oss_swiglu(gate_up, alpha=self.alpha, limit=self.limit)
+                parts.append(self._down_linear(gated, chosen[pairs]))
+            out = torch.cat(parts).reshape(rows, experts, -1)
             return (out * routing_weights.unsqueeze(-1)).sum(dim=1).to(hidden.dtype)
 
         next_states = torch.zeros_like(hidden)
