@@ -1175,7 +1175,12 @@ class SealKVPool:
                         and host_rows is not None
                         and host_lengths is not None
                         and fits_sdpa(
-                            host_rows, host_lengths, q_c.shape[1], q_c.shape[2], SEALKV_BLOCK_SIZE
+                            host_rows,
+                            host_lengths,
+                            q_c.shape[1],
+                            self._spec.num_kv_heads,
+                            q_c.shape[2],
+                            SEALKV_BLOCK_SIZE,
                         )
                     ):
                         raw_k = (
