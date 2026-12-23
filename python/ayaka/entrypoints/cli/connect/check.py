@@ -1,7 +1,8 @@
-"""``ayaka connect --check``: seven steps against a running server, in the tool's own protocol.
+"""``ayaka connect --check``: steps against a running server, in the tool's own protocol.
 
-Each step is a request the tool would send; a step that fails says how to fix it. The API key
-is never written to a report.
+A tool that calls the model gets seven steps; one that speaks MCP gets four (ready, initialize,
+tools/list, ping). Each step is a request the tool would send; a step that fails says how to fix
+it. The API key is never written to a report.
 """
 
 from __future__ import annotations
@@ -118,72 +119,46 @@ class _Client:
             headers["anthropic-version"] = "2023-06-01"
         return headers
 
-    def _open(self, request: urllib.request.Request) -> tuple[int, bytes]:
+    def _open(self, request: urllib.request.Request) -> tuple[int, bytes, dict[str, str]]:
         try:
             with _NO_REDIRECT_OPENER.open(request, timeout=self.timeout) as response:
-                return response.status, response.read()
+                headers = {name.lower(): value for name, value in response.headers.items()}
+                return response.status, response.read(), headers
         except urllib.error.HTTPError as exc:
             with exc:
-                return exc.code, exc.read()
+                return exc.code, exc.read(), {}
         except (
             OSError,
             ValueError,
             http.client.HTTPException,
         ) as exc:  # refused, timed out, bad URL
-            return 0, redact(f"{type(exc).__name__}: {exc}", self.server).encode()
+            return 0, redact(f"{type(exc).__name__}: {exc}", self.server).encode(), {}
 
-    def get(self, path: str) -> tuple[int, bytes]:
-        return self._open(
-            urllib.request.Request(  # noqa: S310  # the server's own URL
-                self.server.base_url.rstrip("/") + path, headers=self._headers("openai-chat")
-            )
-        )
-
-    def post(
+    def request(
         self,
+        method: str,
         path: str,
-        body: Mapping[str, object],
         protocol: Protocol,
-        *,
+        body: Mapping[str, object] | None = None,
         extra_headers: Mapping[str, str] | None = None,
-    ) -> tuple[int, bytes]:
-        headers = self._headers(protocol)
-        if extra_headers:
-            headers.update(extra_headers)
+    ) -> tuple[int, bytes, dict[str, str]]:
+        """``(status, body, headers)`` of one request; header names are lower case."""
         return self._open(
             urllib.request.Request(  # noqa: S310  # the server's own URL
                 self.server.base_url.rstrip("/") + path,
-                data=json.dumps(body).encode(),
-                headers=headers,
-                method="POST",
+                data=None if body is None else json.dumps(body).encode(),
+                headers={**self._headers(protocol), **(extra_headers or {})},
+                method=method,
             )
         )
 
-    def post_with_headers(
-        self,
-        path: str,
-        body: Mapping[str, object],
-        protocol: Protocol,
-        *,
-        extra_headers: Mapping[str, str] | None = None,
-    ) -> tuple[int, bytes, dict[str, str]]:
-        headers = self._headers(protocol)
-        if extra_headers:
-            headers.update(extra_headers)
-        request = urllib.request.Request(  # noqa: S310  # the server's own URL
-            self.server.base_url.rstrip("/") + path,
-            data=json.dumps(body).encode(),
-            headers=headers,
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:  # noqa: S310
-                resp_headers = {k.lower(): v for k, v in response.headers.items()}
-                return response.status, response.read(), resp_headers
-        except urllib.error.HTTPError as exc:
-            return exc.code, exc.read(), {}
-        except (OSError, ValueError, http.client.HTTPException) as exc:
-            return 0, redact(f"{type(exc).__name__}: {exc}", self.server).encode(), {}
+    def get(self, path: str) -> tuple[int, bytes]:
+        status, body, _ = self.request("GET", path, "openai-chat")
+        return status, body
+
+    def post(self, path: str, body: Mapping[str, object], protocol: Protocol) -> tuple[int, bytes]:
+        status, answer, _ = self.request("POST", path, protocol, body)
+        return status, answer
 
 
 def _answered(status: int, body: bytes) -> str:
@@ -333,6 +308,22 @@ def _text_of(protocol: Protocol, answer: Mapping[str, object]) -> str:
     return content if isinstance(content, str) else ""
 
 
+def _reasoning_tokens(protocol: Protocol, answer: Mapping[str, object]) -> int:
+    """Reasoning the answer holds: a thinking model may spend a short answer on it alone.
+
+    Counted in tokens where the protocol reports them, in characters for Anthropic's blocks.
+    """
+    if protocol == "anthropic":
+        blocks = _objects(answer.get("content"))
+        return sum(len(str(b.get("thinking") or "")) for b in blocks if b.get("type") == "thinking")
+    key = "output_tokens_details" if protocol == "openai-responses" else "completion_tokens_details"
+    usage = answer.get("usage")
+    details = cast("dict[str, object]", usage).get(key) if isinstance(usage, dict) else None
+    if not isinstance(details, dict):
+        return 0
+    return _number(cast("dict[str, object]", details).get("reasoning_tokens"))
+
+
 def _call_of(protocol: Protocol, answer: Mapping[str, object]) -> tuple[str, object] | None:
     """``(name, arguments)`` of the first call, arguments decoded from JSON when they are text."""
     if protocol == "anthropic":
@@ -438,7 +429,7 @@ def run_check(
     timeout: float = 60.0,
     version: str | None = None,
 ) -> CheckReport:
-    """The seven steps of ``--check`` against a running server, in the tool's protocol.
+    """The steps of ``--check`` against a running server, in the tool's protocol.
 
     A step that cannot get an answer fails with what happened; a step whose subject the server
     does not have (a prefix cache, a measured floor) is reported as not measured, never as a pass.
@@ -493,14 +484,17 @@ def run_check(
     status, body = client.post(
         path, _text_request(record.protocol, server.model, stream=False), record.protocol
     )
-    text = _text_of(record.protocol, json_object(body) or {}) if status == 200 else ""
+    said = (json_object(body) or {}) if status == 200 else {}
+    text = _text_of(record.protocol, said)
+    wrote = bool(text.strip()) or _reasoning_tokens(record.protocol, said) > 0
     steps.append(
         CheckStep(
             3,
             "text",
-            bool(text.strip()),
-            f"{path} answered {_answered(status, body)} with {len(text)} characters of text",
-            None if text.strip() else "the server log names this request's error",
+            wrote,
+            f"{path} answered {_answered(status, body)} with {len(text)} characters of text"
+            + ("" if text.strip() or not wrote else "; the model was still reasoning"),
+            None if wrote else "the server log names this request's error",
         )
     )
 
@@ -590,82 +584,85 @@ def run_check(
     return report
 
 
+#: The MCP revision the check speaks; the server answers with the one it settles on.
+_MCP_VERSION: Final = "2025-06-18"
+
+
 def _run_mcp_check(client: _Client, report: CheckReport) -> CheckReport:
-    """Verify Streamable HTTP MCP endpoints (``initialize``, ``tools/list``, ``ping``)."""
-    steps = report.steps
-    init_req: dict[str, object] = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "ayaka-connect-check", "version": __version__},
-        },
+    """The Streamable HTTP MCP endpoint: ``initialize``, ``tools/list`` and ``ping``."""
+    headers = {"accept": "application/json, text/event-stream"}
+    params = {
+        "protocolVersion": _MCP_VERSION,
+        "capabilities": {},
+        "clientInfo": {"name": "ayaka-connect-check", "version": __version__},
     }
-    status, body, resp_headers = client.post_with_headers("/mcp", init_req, "mcp")
-    init_obj = json_object(body) if status == 200 else None
-    init_res = init_obj.get("result") if isinstance(init_obj, dict) else None
-    init_ok = status == 200 and isinstance(init_res, dict) and "protocolVersion" in init_res
-    steps.append(
+    body: dict[str, object] = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": params}
+    status, answer, found = client.request("POST", "/mcp", "mcp", body, headers)
+    result = _mcp_result(status, answer)
+    ready = result is not None and "protocolVersion" in result
+    report.steps.append(
         CheckStep(
             2,
             "mcp initialize",
-            init_ok,
-            f"/mcp initialize answered {_answered(status, body)}",
+            ready,
+            f"/mcp initialize answered {_answered(status, answer)}",
             None
-            if init_ok
+            if ready
             else "start ayaka serve with --mcp (and pass --api-key-file if auth is enabled)",
         )
     )
-    if not init_ok:
+    if result is None or not ready:
         return report
+    headers["mcp-protocol-version"] = str(result["protocolVersion"])
+    session = found.get("mcp-session-id")
+    if session:
+        headers["mcp-session-id"] = session
+    try:
+        _mcp_steps(client, report, headers)
+    finally:
+        if session:
+            # The server keeps a session until it is deleted or expires.
+            client.request("DELETE", "/mcp", "mcp", extra_headers=headers)
+    return report
 
-    session_id = resp_headers.get("mcp-session-id")
-    extra = {"Mcp-Session-Id": session_id} if session_id else None
 
-    status, body = client.post(
-        "/mcp",
-        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
-        "mcp",
-        extra_headers=extra,
-    )
-    list_obj = json_object(body) if status == 200 else None
-    list_res = list_obj.get("result") if isinstance(list_obj, dict) else None
-    tools_raw = (
-        cast("dict[str, object]", list_res).get("tools") if isinstance(list_res, dict) else None
-    )
-    tools = _objects(tools_raw)
-    names = [str(t.get("name")) for t in tools if isinstance(t.get("name"), str)]
-    list_ok = status == 200 and bool(names)
-    steps.append(
+def _mcp_steps(client: _Client, report: CheckReport, headers: Mapping[str, str]) -> None:
+    done: dict[str, object] = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+    client.request("POST", "/mcp", "mcp", done, headers)
+
+    body: dict[str, object] = {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+    status, answer, _ = client.request("POST", "/mcp", "mcp", body, headers)
+    tools = _objects((_mcp_result(status, answer) or {}).get("tools"))
+    names = [str(tool["name"]) for tool in tools if isinstance(tool.get("name"), str)]
+    report.steps.append(
         CheckStep(
             3,
             "mcp tools/list",
-            list_ok,
-            f"/mcp tools/list answered {_answered(status, body)} with {len(names)} tools: {names}",
-            None if list_ok else "verify the local MCP server registered its default tools",
+            bool(names),
+            f"/mcp tools/list answered {_answered(status, answer)} with {len(names)} tools: "
+            f"{names}",
+            None if names else "verify the local MCP server registered its default tools",
         )
     )
 
-    status, body = client.post(
-        "/mcp",
-        {"jsonrpc": "2.0", "id": 3, "method": "ping", "params": {}},
-        "mcp",
-        extra_headers=extra,
-    )
-    ping_obj = json_object(body) if status == 200 else None
-    ping_ok = status == 200 and isinstance(ping_obj, dict) and "result" in ping_obj
-    steps.append(
+    body = {"jsonrpc": "2.0", "id": 3, "method": "ping", "params": {}}
+    status, answer, _ = client.request("POST", "/mcp", "mcp", body, headers)
+    alive = _mcp_result(status, answer) is not None
+    report.steps.append(
         CheckStep(
             4,
             "mcp ping",
-            ping_ok,
-            f"/mcp ping answered {_answered(status, body)}",
-            None if ping_ok else "check the server log for /mcp errors",
+            alive,
+            f"/mcp ping answered {_answered(status, answer)}",
+            None if alive else "check the server log for /mcp errors",
         )
     )
-    return report
+
+
+def _mcp_result(status: int, answer: bytes) -> dict[str, object] | None:
+    """The ``result`` of a JSON-RPC answer, or ``None`` when it is not one."""
+    result = (json_object(answer) or {}).get("result") if status == 200 else None
+    return cast("dict[str, object]", result) if isinstance(result, dict) else None
 
 
 def _context_step(record: ToolRecord, server: ServerInfo, entry: Mapping[str, object]) -> CheckStep:
