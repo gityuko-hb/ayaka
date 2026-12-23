@@ -124,8 +124,11 @@ def test_async_disk_cost_gate_and_batched_host_promote(tmp_path: Path) -> None:
             disk_kv_max_mb=4,
         ),
     )
+    from ayaka.metrics.loggers import PrometheusStatLogger
+
     prompt = "a" * 64
-    engine = build_engine(cfg, tokenizer=tiny_tokenizer())
+    metrics = PrometheusStatLogger()
+    engine = build_engine(cfg, tokenizer=tiny_tokenizer(), stat_loggers=(metrics,))
     try:
         cold, expected = _generate(engine, prompt)
         assert cold == 0
@@ -146,6 +149,11 @@ def test_async_disk_cost_gate_and_batched_host_promote(tmp_path: Path) -> None:
         assert tstats.ram_batch_promotes >= 1
         assert tstats.disk_promoted_blocks == 0
         disk.flush()
+        sample = metrics.registry.get_sample_value
+        for _ in range(2):
+            assert sample("ayaka_kv_ram_promoted_blocks_total") == tstats.ram_promoted_blocks
+            assert sample("ayaka_kv_ssd_writes_completed_total") == disk.stats().writes_completed
+            assert sample("ayaka_kv_ssd_pending_bytes") == 0
     finally:
         engine.shutdown()
 
