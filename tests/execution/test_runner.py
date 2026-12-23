@@ -574,6 +574,24 @@ def test_full_queue_rejects_launch_before_input_staging(monkeypatch: pytest.Monk
     assert _run(stack)["a"] == greedy_reference(stack.state, stack.config, prompt, 5)
 
 
+def test_sealkv_graph_auto_keeps_eager_without_native_kernels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from ayaka.ops.backends.cuda import kernels
+
+    runner = build_tiny_stack().runner
+    spec = SealKVSpec(num_layers=1, num_kv_heads=1, head_dim=64, dtype=DType.BF16)
+    monkeypatch.setattr(runner, "_device", torch.device("cuda", 0))
+    monkeypatch.setattr(runner, "_sealkv_manager", SimpleNamespace(spec=spec))
+    monkeypatch.setattr(kernels, "is_available", lambda: False)
+    # Plenty of free VRAM: auto mode must still keep eager because torch-fallback graphs are slower.
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (16 * 1024**3, 24 * 1024**3))
+
+    assert runner.capture_graphs((1, 2, 4), allow_eager_fallback=True) == []
+
+
 @pytest.mark.parametrize(("free", "expected"), [(0, ()), (8, (1,)), (32, (1, 2, 4))])
 def test_sealkv_graph_fallback_respects_workspace(
     monkeypatch: pytest.MonkeyPatch, free: int, expected: tuple[int, ...]
@@ -596,7 +614,10 @@ def test_sealkv_graph_fallback_respects_workspace(
     # free_bytes = free * row_bytes // 2 -> budget = free // 4 = free * row_bytes // 8.
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free * row_bytes // 2, 2**30))
     if not expected:
-        assert runner.capture_graphs((1, 2, 4)) == []
+        assert runner.capture_graphs((1, 2, 4), allow_eager_fallback=True) == []
+        with pytest.raises(ConfigError) as exc_info:
+            runner.capture_graphs((1, 2, 4), allow_eager_fallback=False)
+        assert exc_info.value.code == "GRAPH_BUCKETS_INVALID"
         return
 
     class CapturedError(Exception):
@@ -608,7 +629,7 @@ def test_sealkv_graph_fallback_respects_workspace(
 
     monkeypatch.setattr(runner_module, "GraphRunner", capture)
     with pytest.raises(CapturedError):
-        runner.capture_graphs((1, 2, 4))
+        runner.capture_graphs((1, 2, 4), allow_eager_fallback=False)
 
 
 def test_sealkv_graph_allows_8b_8k_workspace_without_256mib_cap(
@@ -644,7 +665,7 @@ def test_sealkv_graph_allows_8b_8k_workspace_without_256mib_cap(
 
     monkeypatch.setattr(runner_module, "GraphRunner", capture)
     with pytest.raises(CapturedError):
-        runner.capture_graphs((1, 2, 4, 8, 16))
+        runner.capture_graphs((1, 2, 4, 8, 16), allow_eager_fallback=False)
     assert captured_buckets == [(1, 2, 4, 8)]
 
 

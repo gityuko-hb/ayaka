@@ -341,8 +341,14 @@ class ModelRunner:
             if kernels.is_available():
                 log.info("SealKV CUDA Graph using native kernels for buckets %s", buckets)
             elif self._device.type == "cuda":
+                if allow_eager_fallback:
+                    log.warning(
+                        "SealKV native CUDA kernels unavailable; keeping eager decode "
+                        "because the torch fallback graph is slower than eager"
+                    )
+                    return []
                 # The torch fallback expands the signed table into dense FP32 K/V and
-                # unpacking scratch. Bound this before warm-up or capture can allocate it.
+                # unpacking scratch. Bound explicit --cuda-graph before warm-up or capture.
                 spec = self._sealkv_manager.spec
                 tokens = self._builder.max_blocks * spec.block_size
                 kv_elements = tokens * spec.num_kv_heads * spec.head_dim
