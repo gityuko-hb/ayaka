@@ -302,6 +302,18 @@ def test_qwen3_5_matches_transformers_tiny_cpu(moe: bool) -> None:
     torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
 
 
+def _stored_fp8(state: dict[str, Any], layer: str) -> tuple[Any, Any]:
+    """Weight and scales of a projection, with the gate and up parts of a fused one stacked."""
+    parts = [layer]
+    if layer.endswith("gate_up_proj"):
+        base = layer.removesuffix("gate_up_proj")
+        parts = [base + "gate_proj", base + "up_proj"]
+    return (
+        torch.cat([state[part + ".weight"] for part in parts]),
+        torch.cat([state[part + ".weight_scale_inv"] for part in parts]),
+    )
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize("order", ["single", "weights-first", "scales-first"])
 def test_paged_fp8_qwen35_matches_resident_dequantization(tmp_path: Any, order: str) -> None:
@@ -312,8 +324,10 @@ def test_paged_fp8_qwen35_matches_resident_dequantization(tmp_path: Any, order: 
     from ayaka.configs.model_source import ModelSourceConfig
     from ayaka.model_loader.loader import load_model
     from ayaka.weights.quant import read_quant_format
+    from fp8_support import fp8_data
+    from gpt2_support import tensor_data
+    from safetensors_files import write_safetensors
 
-    safetensors: Any = pytest.importorskip("safetensors.torch")
     raw = _moe_config()
     raw["text_config"].update(
         hidden_size=128,
@@ -344,9 +358,16 @@ def test_paged_fp8_qwen35_matches_resident_dequantization(tmp_path: Any, order: 
         else:
             value = value * 0.05
         state[name] = value
+
+    def _encoded(tensors: dict[str, Any]) -> dict[str, Any]:
+        return {
+            name: fp8_data(value) if value.dtype == torch.float8_e4m3fn else tensor_data(value)
+            for name, value in tensors.items()
+        }
+
     (tmp_path / "config.json").write_text(json.dumps(raw), encoding="utf-8")
     if order == "single":
-        safetensors.save_file(state, str(tmp_path / "model.safetensors"))
+        write_safetensors(tmp_path / "model.safetensors", _encoded(state))
     else:
         weight_map = {}
         for idx in (1, 2):
@@ -357,7 +378,7 @@ def test_paged_fp8_qwen35_matches_resident_dequantization(tmp_path: Any, order: 
                 if name.endswith("scale_inv") == scales_only
             }
             filename = f"model-{idx:05d}-of-00002.safetensors"
-            safetensors.save_file(shard, str(tmp_path / filename))
+            write_safetensors(tmp_path / filename, _encoded(shard))
             weight_map.update(dict.fromkeys(shard, filename))
         (tmp_path / "model.safetensors.index.json").write_text(
             json.dumps({"weight_map": weight_map}), encoding="utf-8"
@@ -378,6 +399,13 @@ def test_paged_fp8_qwen35_matches_resident_dequantization(tmp_path: Any, order: 
     x = torch.randn((5, 128), generator=generator)
     block = "layers.0.mlp"
     assert paged.get_parameter(block + ".experts.gate_up_proj").dtype == torch.float8_e4m3fn
+    for stored in ("mlp.shared_expert.gate_up_proj", "mlp.shared_expert.down_proj", "attn.q_proj"):
+        layer = paged.get_submodule("layers.0." + stored)
+        source = _stored_fp8(state, "layers.0." + stored)
+        assert layer.weight.dtype == torch.float8_e4m3fn
+        torch.testing.assert_close(layer.weight.float(), source[0].float(), atol=0, rtol=0)
+        torch.testing.assert_close(layer.weight_scale, source[1], atol=0, rtol=0)
+    assert paged.get_parameter(block + ".gate.weight").dtype == torch.float32
     for batch in (x, x[:1], x.flip(0), x):
         torch.testing.assert_close(
             resident.get_submodule(block)(batch), paged.get_submodule(block)(batch)

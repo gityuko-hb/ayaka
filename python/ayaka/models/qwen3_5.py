@@ -212,6 +212,8 @@ class _SparseMLP(MoEBlock):
         ops: OpsBackend,
         dtype: torch.dtype,
         device: torch.device | str | None,
+        prefix: str = "",
+        quant_fn: Callable[[str], QuantMethod] | None = None,
     ) -> None:
         super().__init__(
             config.hidden_size,
@@ -231,6 +233,8 @@ class _SparseMLP(MoEBlock):
             ops=ops,
             dtype=dtype,
             device=device,
+            quant=quant_fn(f"{prefix}.shared_expert.gate_up_proj") if quant_fn else None,
+            down_quant=quant_fn(f"{prefix}.shared_expert.down_proj") if quant_fn else None,
         )
         self.shared_expert_gate = Linear(
             config.hidden_size, 1, bias=False, ops=ops, dtype=dtype, device=device
@@ -311,7 +315,14 @@ class _Qwen35Block(nn.Module):
         )
         self.mlp: nn.Module
         if config.architecture == "Qwen3_5MoeForConditionalGeneration":
-            self.mlp = _SparseMLP(config, ops=ops, dtype=dtype, device=device)
+            self.mlp = _SparseMLP(
+                config,
+                ops=ops,
+                dtype=dtype,
+                device=device,
+                prefix=f"layers.{layer_id}.mlp",
+                quant_fn=quant_fn,
+            )
             return
         mlp_prefix = f"layers.{layer_id}.mlp"
         gate_up_q = quant_fn(f"{mlp_prefix}.gate_up_proj") if quant_fn is not None else None
@@ -673,11 +684,10 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):  # no
             ops=ops,
             dtype=dtype,
             device=device,
-            quant=None,
-            quant_plan=quant_plan,
+            quant=quant,
+            quant_plan=quant_plan or _fp8_plan(quant),
             host_embedding=host_embedding,
         )
-        self.quant_format = quant
         self._pending: dict[str, torch.Tensor] = {}
 
     def checkpoint_specs(self) -> list[TensorSpec]:
@@ -686,42 +696,39 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):  # no
             return specs
         result: list[TensorSpec] = []
         for spec in specs:
-            name = spec.name
-            if not name.startswith("layers.") or not name.endswith(
-                ("_proj.weight", "in_proj_qkv.weight", "in_proj_z.weight")
-            ):
+            if ".mlp.experts." not in spec.name:
                 result.append(spec)
                 continue
             rows, cols = spec.shape
-            result.append(TensorSpec(name, spec.shape, DType.FP8_E4M3))
+            result.append(TensorSpec(spec.name, spec.shape, DType.FP8_E4M3))
             result.append(
-                TensorSpec(name + "_scale", ((rows + 127) // 128, (cols + 127) // 128), DType.FP32)
+                TensorSpec(
+                    spec.name + "_scale", ((rows + 127) // 128, (cols + 127) // 128), DType.FP32
+                )
             )
         return result
 
     def load_weight(self, name: str, tensor: torch.Tensor) -> None:
-        if self.quant_format is None or (
-            tensor.dtype != torch.float8_e4m3fn and not name.endswith(".weight_scale")
-        ):
+        if self.quant_format is None or ".mlp.experts." not in name:
             super().load_weight(name, tensor)
             return
         weight_name = name.removesuffix("_scale")
-        if ".mlp.experts." in name:
-            target = self._part_target(weight_name)
-            if target is None:
-                raise ModelLoadError(f"unknown expert projection {weight_name}")
-            fused, start, rows = target
-            owner = self.get_submodule(fused.rsplit(".", 1)[0])
-            if hasattr(owner, "gate_up_scale"):
-                if name != weight_name:
-                    scale: torch.Tensor = getattr(
-                        owner, "gate_up_scale" if fused.endswith("gate_up_proj") else "down_scale"
-                    )
-                    scale[start // 128 : (start + rows) // 128].copy_(tensor)
-                else:
-                    super().load_weight(name, tensor)
-                return
-        # The two tensors may live in different shards. Never retain an mmap view.
+        target = self._part_target(weight_name)
+        if target is None:
+            raise ModelLoadError(f"unknown expert projection {weight_name}")
+        fused, start, rows = target
+        owner = self.get_submodule(fused.rsplit(".", 1)[0])
+        if hasattr(owner, "gate_up_scale"):
+            if name != weight_name:
+                scale: torch.Tensor = getattr(
+                    owner, "gate_up_scale" if fused.endswith("gate_up_proj") else "down_scale"
+                )
+                scale[start // 128 : (start + rows) // 128].copy_(tensor)
+            else:
+                super().load_weight(name, tensor)
+            return
+        # Resident experts are held in the compute dtype. The two tensors may live in different
+        # shards. Never retain an mmap view.
         other = self._pending.pop(weight_name, None)
         if other is None:
             self._pending[weight_name] = tensor.clone()
@@ -732,11 +739,24 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):  # no
         super().load_weight(weight_name, weight.float() * expanded[:rows, :cols])
 
     def stored_parts(self, name: str) -> tuple[tuple[str, int], ...]:
-        if name.endswith(".mlp.shared_expert.gate_up_proj.weight"):
-            base = name.removesuffix("gate_up_proj.weight")
+        base, fused, parameter = name.rpartition(".mlp.shared_expert.gate_up_proj.")
+        if fused:
+            base += ".mlp.shared_expert."
             width = self.config.shared_expert_intermediate_size
-            return ((base + "gate_proj.weight", width), (base + "up_proj.weight", width))
+            return ((f"{base}gate_proj.{parameter}", width), (f"{base}up_proj.{parameter}", width))
         return expert_parts(self.config, name) or super().stored_parts(name)
+
+
+def _fp8_plan(quant: QuantFormat | None) -> QuantPlan | None:
+    """Block FP8 for every projection the checkpoint stores so; the head and the gates are not."""
+    if quant is None:
+        return None
+    from ayaka.weights.quant_plan import ModuleQuantRule, QuantPlan
+
+    return QuantPlan(
+        default=quant,
+        rules=(ModuleQuantRule(r"lm_head", None), ModuleQuantRule(r".*\.in_proj_[ab]", None)),
+    )
 
 
 def _qwen3_5_delta(prompt_len: int, spans: Sequence[ImageSpan], merge: int) -> int:
