@@ -16,7 +16,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Final, cast
 
 from ayaka.core.constraints import ConstraintKind, StructuralTagItem, StructuralTagSpec
 from ayaka.core.errors import InvalidRequestError, UnsupportedFeatureError
@@ -511,14 +511,37 @@ def _chat_tools(body: JsonObject, builder: ConversationBuilder) -> tuple[bool, s
 # -- completions ------------------------------------------------------------------------------
 
 
+#: What a Completions request without ``max_tokens`` gets: the default of OpenAI's specification.
+_DEFAULT_COMPLETION_TOKENS: Final = 16
+
+#: Prompts one request may carry: each is a request of its own to the engine.
+_MAX_PROMPTS: Final = 2048
+
+
 @dataclass(frozen=True, slots=True)
 class CompletionRequest:
-    """A Completions request, read and checked."""
+    """A Completions request, read and checked.
+
+    Attributes:
+        model: The model the request names, or ``None``.
+        prompts: The prompts, each text or token ids, in request order.
+        sampling: The sampling fields, without ``max_tokens`` and ``best_of``.
+        max_tokens: The limit on generated tokens; 0 returns none.
+        logprobs: Alternatives per token, or ``None`` when the answer carries no logprobs.
+        echo: Whether each choice starts with its prompt.
+        best_of: Candidates drawn per prompt, of which the best ``n`` are returned.
+        stream: Whether to answer with server-sent events.
+        include_usage: Whether a stream ends with a usage chunk.
+        priority: The queue priority.
+    """
 
     model: str | None
-    prompt: str | tuple[int, ...]
+    prompts: tuple[str | tuple[int, ...], ...]
     sampling: SamplingFields
-    max_tokens: int | None
+    max_tokens: int
+    logprobs: int | None
+    echo: bool
+    best_of: int
     stream: bool
     include_usage: bool
     priority: int = 0
@@ -529,45 +552,110 @@ def parse_completion_request(body: JsonObject) -> CompletionRequest:
 
     Raises:
         InvalidRequestError: For a malformed field, naming it.
-        UnsupportedFeatureError: For ``echo``, ``suffix``, ``best_of > 1`` or several prompts.
+        UnsupportedFeatureError: For ``suffix``, structured output, and what a stream cannot carry.
     """
     apply_policy(body, "/v1/completions")
-    if body.flag("echo"):
-        raise _unsupported("echo", "returning the prompt is not available")
-    best_of = body.integer("best_of")
-    if best_of is not None and best_of > 1:
-        raise _unsupported("best_of", "several candidates per request are not available")
+    prompts = _prompts(body)
+    stream = body.flag("stream")
     max_tokens = body.integer("max_tokens")
+    if max_tokens is None:
+        max_tokens = _DEFAULT_COMPLETION_TOKENS
+    elif max_tokens < 0:
+        raise InvalidRequestError("max_tokens: must be >= 0", context={"param": "max_tokens"})
+    logprobs = body.integer("logprobs")
+    echo = body.flag("echo")
     return CompletionRequest(
         model=body.string("model"),
-        prompt=_prompt(body),
+        prompts=prompts,
         sampling=read_sampling(
             body,
             "/v1/completions",
-            logprobs=body.integer("logprobs"),
-            prompt_logprobs=_prompt_logprobs(body),
+            logprobs=logprobs,
+            prompt_logprobs=_completion_prompt_logprobs(
+                body, prompts=len(prompts), echoed=logprobs if echo else None
+            ),
         ),
-        max_tokens=16 if max_tokens is None else max_tokens,
-        stream=body.flag("stream"),
+        max_tokens=max_tokens,
+        logprobs=logprobs,
+        echo=echo,
+        best_of=_best_of(body, stream=stream),
+        stream=stream,
         include_usage=_stream_options(body),
         priority=read_priority(body),
     )
 
 
-def _prompt(body: JsonObject) -> str | tuple[int, ...]:
+def _best_of(body: JsonObject, *, stream: bool) -> int:
+    """How many candidates to draw per prompt: ``best_of``, or ``n`` without it."""
+    count = body.integer("n")
+    if count is None:
+        count = 1
+    best_of = body.integer("best_of")
+    if best_of is None:
+        return count
+    if best_of < max(count, 1):
+        raise InvalidRequestError(
+            f"best_of: must be at least n ({max(count, 1)})", context={"param": "best_of"}
+        )
+    if best_of > count and stream:
+        raise _unsupported("best_of", "the best candidates are known only at the end; no stream")
+    return best_of
+
+
+def _completion_prompt_logprobs(
+    body: JsonObject, *, prompts: int, echoed: int | None
+) -> int | None:
+    """Alternatives per prompt token to ask the engine for, or ``None``.
+
+    ``echoed`` is ``logprobs`` of a request with ``echo``: its ``logprobs`` object covers the
+    prompt too. Otherwise the ``prompt_logprobs`` extension asks for them.
+    """
+    asked = _prompt_logprobs(body)
+    if echoed is not None:
+        if body.flag("stream"):
+            raise _unsupported("echo", "the prompt's logprobs are not available with stream")
+        if asked is not None:
+            raise _unsupported("prompt_logprobs", "echo with logprobs already returns them")
+        return echoed
+    if asked is not None and prompts > 1:
+        raise _unsupported("prompt_logprobs", "only with one prompt; use echo with logprobs")
+    return asked
+
+
+def _is_ids(items: list[object]) -> bool:
+    return bool(items) and all(isinstance(i, int) and not isinstance(i, bool) for i in items)
+
+
+def _prompts(body: JsonObject) -> tuple[str | tuple[int, ...], ...]:
+    """``prompt``: a string, an array of token ids, or an array of either."""
     value = body.raw("prompt")
     if isinstance(value, str) and value:
-        return value
+        return (value,)
     if isinstance(value, list):
         items = cast("list[object]", value)
-        if items and all(isinstance(i, int) and not isinstance(i, bool) for i in items):
-            return tuple(cast("list[int]", items))
-        if len(items) == 1 and isinstance(items[0], (str, list)):
-            return _prompt(JsonObject({"prompt": items[0]}))
-        if len(items) > 1:
-            raise _unsupported("prompt", "several prompts in one request are not available")
+        if _is_ids(items):
+            return (tuple(cast("list[int]", items)),)
+        if len(items) > _MAX_PROMPTS:
+            raise InvalidRequestError(
+                f"prompt: at most {_MAX_PROMPTS} prompts per request, got {len(items)}",
+                context={"param": "prompt"},
+            )
+        if items and all(isinstance(item, (str, list)) for item in items):
+            return tuple(_one_prompt(item, index) for index, item in enumerate(items))
     raise InvalidRequestError(
-        "prompt: must be a non-empty string or an array of token ids", context={"param": "prompt"}
+        "prompt: must be a non-empty string, an array of token ids, or an array of those",
+        context={"param": "prompt"},
+    )
+
+
+def _one_prompt(item: object, index: int) -> str | tuple[int, ...]:
+    if isinstance(item, str) and item:
+        return item
+    if isinstance(item, list) and _is_ids(cast("list[object]", item)):
+        return tuple(cast("list[int]", item))
+    raise InvalidRequestError(
+        f"prompt[{index}]: must be a non-empty string or an array of token ids",
+        context={"param": f"prompt[{index}]"},
     )
 
 
@@ -620,28 +708,47 @@ def prompt_logprobs_body(entries: Sequence[TokenLogprob]) -> list[dict[str, obje
     return items
 
 
-def completion_logprobs(entries: Sequence[TokenLogprob], offset: int = 0) -> dict[str, object]:
-    """The legacy ``logprobs`` object of a Completions choice; ``offset`` is the text before."""
+def completion_logprobs(
+    entries: Sequence[TokenLogprob], offset: int = 0, *, first: str | None = None
+) -> dict[str, object]:
+    """The legacy ``logprobs`` object of a Completions choice.
+
+    ``top_logprobs`` maps the text of each alternative to its logprob and always holds the token
+    itself, so it has up to one entry more than the request asked for. Alternatives with the same
+    text share one entry, the likeliest.
+
+    Args:
+        entries: The tokens, in order.
+        offset: Characters of the choice's text before them.
+        first: The text of the prompt's first token, when ``entries`` follow it in an echoed
+            prompt. It starts the text and has no logprob (nothing comes before it).
+    """
     tokens: list[str] = []
     offsets: list[int] = []
+    logprobs: list[float | None] = []
+    tops: list[dict[str, float] | None] = []
+    if first is not None:
+        tokens.append(first)
+        offsets.append(0)
+        logprobs.append(None)
+        tops.append(None)
     for entry in entries:
-        offsets.append(offset)
         text = entry.decoded or ""
         tokens.append(text)
+        offsets.append(offset)
+        logprobs.append(entry.logprob)
+        top: dict[str, float] = {}
+        for name, (_, logprob) in zip(
+            entry.top_decoded or ("",) * len(entry.top), entry.top, strict=True
+        ):
+            top.setdefault(name, logprob)
+        top.setdefault(text, entry.logprob)
+        tops.append(top)
         offset += len(text)
     return {
         "tokens": tokens,
-        "token_logprobs": [entry.logprob for entry in entries],
-        "top_logprobs": [
-            dict(
-                zip(
-                    entry.top_decoded or ("",) * len(entry.top),
-                    (lp for _, lp in entry.top),
-                    strict=True,
-                )
-            )
-            for entry in entries
-        ],
+        "token_logprobs": logprobs,
+        "top_logprobs": tops,
         "text_offset": offsets,
     }
 

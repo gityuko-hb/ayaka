@@ -126,7 +126,6 @@ _OPENAI_SAMPLING: Final = (
     *_rules(Rule.READ, "the model the request is for; another name is 404", "model"),
     *_rules(Rule.READ, "answer with server-sent events", "stream"),
     *_rules(Rule.READ, "include_usage adds a usage chunk at the end", "stream_options"),
-    *_rules(Rule.READ, "capped by the room the prompt leaves", "max_tokens"),
     *_rules(Rule.READ, "sampling", "n", "temperature", "top_p", "stop", "logprobs"),
     *_EXTENSIONS,
     *_PRIORITY,
@@ -152,6 +151,7 @@ _CHAT: Final = EndpointPolicy(
     (
         *_rules(Rule.READ, "the conversation", "messages"),
         *_OPENAI_SAMPLING,
+        *_rules(Rule.READ, "capped by the room the prompt leaves", "max_tokens"),
         *_rules(Rule.READ, "the output limit; wins over max_tokens", "max_completion_tokens"),
         *_rules(Rule.READ, "alternatives per token, with logprobs", "top_logprobs"),
         *_rules(
@@ -206,11 +206,41 @@ _COMPLETIONS: Final = EndpointPolicy(
     "/v1/completions",
     "completions",
     (
-        *_rules(Rule.READ, "a string or an array of token ids; one prompt only", "prompt"),
+        *_rules(
+            Rule.READ,
+            "a string, an array of token ids, or an array of up to 2048 of either; the choices "
+            "of prompt p start at index p * n",
+            "prompt",
+        ),
         *_OPENAI_SAMPLING,
-        *_rules(Rule.READ, "true is refused: returning the prompt is not available", "echo"),
-        *_rules(Rule.READ, "above 1 is refused: one candidate per request", "best_of"),
+        *_rules(
+            Rule.READ,
+            "the output limit (default: 16), capped by the room the prompt leaves; 0 returns no "
+            "generated text, to score a prompt with echo and logprobs",
+            "max_tokens",
+        ),
+        *_rules(
+            Rule.READ,
+            "start each choice with its prompt; with logprobs the prompt's tokens are covered "
+            "too, which skips the prefix cache and is refused with stream",
+            "echo",
+        ),
+        *_rules(
+            Rule.READ,
+            "candidates drawn per prompt (at least n), of which the n with the highest mean "
+            "logprob are returned; above n it is refused with stream",
+            "best_of",
+        ),
         *_rules(Rule.REFUSE, "fill-in-the-middle is not available", "suffix"),
+        *_rules(
+            Rule.REFUSE,
+            "structured output is not available here; use /v1/chat/completions",
+            "response_format",
+            "guided_regex",
+            "guided_choice",
+            "guided_grammar",
+            "structural_tag",
+        ),
     ),
 )
 

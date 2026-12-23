@@ -56,6 +56,7 @@ from ayaka.entrypoints.parsers.output_grammar import (
 from ayaka.entrypoints.parsers.parameters import ToolSchemas
 from ayaka.entrypoints.parsers.unified import OutputInterpretation
 from ayaka.entrypoints.render.selection import PromptRenderer
+from ayaka.entrypoints.server._batch import PromptBatch
 from ayaka.entrypoints.server._delivery import ResponseDelivery
 from ayaka.entrypoints.server._metrics import ServingMetrics
 from ayaka.entrypoints.server._normalize import Normalizer, identify_client
@@ -107,6 +108,7 @@ class Generation:
         prompt_tokens: Length of the prompt.
         stream: The engine's outputs.
         parser: The request's output parser.
+        batch: The requests behind ``stream`` when the client sent several prompts.
         started: When it was admitted, on the monotonic clock.
         usage: The token counts, once reported.
         outcome: How it ended: a finish reason, an error code, ``slow_client`` or
@@ -118,6 +120,7 @@ class Generation:
     prompt_tokens: int
     stream: RequestStream
     parser: EventParser
+    batch: PromptBatch | None = None
     started: float = field(default_factory=time.monotonic)
     usage: UsageEvent | None = None
     outcome: str = "unfinished"
@@ -478,6 +481,63 @@ class Serving(PromptPreparation):
         parser: EventParser = parsers[0] if sampling.n == 1 else ChoicesParser(parsers)
         self.metrics.running.inc()
         return Generation(request_id, public_id, len(prompt), stream, parser)
+
+    async def start_prompts(
+        self,
+        prompts: Sequence[tuple[int, ...]],
+        samplings: Sequence[SamplingParams],
+        *,
+        public_id: str,
+        priority: int = 0,
+    ) -> Generation:
+        """Admit several tokenized prompts of one client request, answered together as raw text.
+
+        Each prompt is a request of its own to the engine; the generation joins them, so choice
+        ``c`` of prompt ``p`` is choice ``p * n + c`` of the answer. Every item of ``samplings``
+        has the same ``n``. If one prompt is refused, the ones already admitted are cancelled.
+
+        Raises:
+            As :meth:`start`.
+        """
+        members: list[Generation] = []
+        try:
+            for index, (prompt, sampling) in enumerate(zip(prompts, samplings, strict=True)):
+                members.append(
+                    await self.start(
+                        prompt,
+                        sampling,
+                        public_id=f"{public_id}-{index}",
+                        tools=False,
+                        priority=priority,
+                        raw_tokens=True,
+                    )
+                )
+        except BaseException:
+            for member in members:
+                member.outcome = "cancelled"
+                self.finish(member)
+            raise
+        self.metrics.running.dec(len(members) - 1)  # one request of the client, counted once
+        count = samplings[0].n
+        batch = PromptBatch(
+            RequestId(f"ayaka-{public_id}"), [member.stream for member in members], choices=count
+        )
+        plain = OutputFormat()
+        parser = ChoicesParser(
+            [
+                TokenParser(plain.parser(call_id_prefix="", tools=False))
+                for _ in range(len(members) * count)
+            ]
+        )
+        return Generation(
+            batch.stream.request_id,
+            public_id,
+            sum(member.prompt_tokens for member in members),
+            batch.stream,
+            parser,
+            batch=batch,
+            started=members[0].started,
+        )
 
     def _stop_at_tool_call(self, sampling: SamplingParams) -> SamplingParams:
         """Stop at the single-token opening call marker, keeping decode inside CUDA graphs."""

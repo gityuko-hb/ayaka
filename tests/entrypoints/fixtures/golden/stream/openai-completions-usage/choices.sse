@@ -4,7 +4,7 @@ data: {"id":"cmpl-0123456789abcdef0123456789abcdef","object":"text_completion","
 
 data: {"id":"cmpl-0123456789abcdef0123456789abcdef","object":"text_completion","created":1700000000,"model":"tiny","choices":[{"index":1,"text":"b","logprobs":null,"finish_reason":null}]}
 
-data: {"id":"cmpl-0123456789abcdef0123456789abcdef","object":"text_completion","created":1700000000,"model":"tiny","choices":[{"index":0,"text":"","logprobs":{"tokens":["H"],"token_logprobs":[-0.25],"top_logprobs":[{"H":-0.25}],"text_offset":[1]},"finish_reason":null}]}
+data: {"id":"cmpl-0123456789abcdef0123456789abcdef","object":"text_completion","created":1700000000,"model":"tiny","choices":[{"index":0,"text":"","logprobs":{"tokens":["H"],"token_logprobs":[-0.25],"top_logprobs":[{"H":-0.25}],"text_offset":[0]},"finish_reason":null}]}
 
 data: {"id":"cmpl-0123456789abcdef0123456789abcdef","object":"text_completion","created":1700000000,"model":"tiny","choices":[{"index":0,"text":"","logprobs":null,"finish_reason":"stop"}]}
 
