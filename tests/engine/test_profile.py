@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from ayaka.configs.device import DeviceConfig
+from ayaka.configs.speculative import SpeculativeConfig
 from ayaka.engine.profile import (
     PROFILE_VERSION,
     ProfileKey,
@@ -646,3 +647,45 @@ def test_memory_left_free_for_the_widest_sampling_step_is_not_a_mismatch() -> No
 
     assert reconciliation.ledger_bytes == reconciliation.measured_bytes == 400 * MIB
     assert reconciliation.matches
+
+
+@pytest.mark.parametrize(
+    ("controller", "k", "running", "expected"),
+    [
+        # Four requests with one drafted token each never have more than eight rows.
+        ("fixed", 1, 4, (2, 3, 4, 5, 6, 8)),
+        # 20 rows at most: the fixed window of 5 rows gives a bucket for exactly that.
+        ("fixed", 4, 4, (2, 3, 4, 5, 6, 8, 9, 10, 12, 16, 20)),
+        # 36 rows at most: the first bucket that holds them stays, the next one goes.
+        ("cost", 8, 4, (2, 3, 4, 5, 6, 8, 9, 10, 12, 16, 24, 32, 48)),
+        # 128 rows at most: every bucket can be used.
+        ("cost", 15, 8, (2, 3, 4, 5, 6, 8, 9, 10, 12, 16, 24, 32, 48, 64)),
+    ],
+)
+def test_verify_graphs_stop_at_the_widest_step_the_engine_can_run(
+    controller: Any, k: int, running: int, expected: tuple[int, ...]
+) -> None:
+    config: Any = SimpleNamespace(
+        speculative=SpeculativeConfig(
+            enabled=True, method="lookup", controller=controller, fixed_k=k, max_draft_tokens=k
+        ),
+        device=DeviceConfig(device="cuda"),
+    )
+    runner: Any = SimpleNamespace(proposer=object(), builder=SimpleNamespace(max_rows=512))
+
+    assert engine_startup.verify_buckets(config, runner, running) == expected
+
+
+def test_verify_graphs_need_speculation_and_fit_the_step_buffers() -> None:
+    builder = SimpleNamespace(max_rows=6)
+    device = DeviceConfig(device="cuda")
+    off: Any = SimpleNamespace(speculative=SpeculativeConfig(), device=device)
+    on: Any = SimpleNamespace(
+        speculative=SpeculativeConfig(enabled=True, method="lookup", max_draft_tokens=4),
+        device=device,
+    )
+
+    idle: Any = SimpleNamespace(proposer=None, builder=builder)
+    assert engine_startup.verify_buckets(off, idle, 4) == ()
+    drafting: Any = SimpleNamespace(proposer=object(), builder=builder)
+    assert engine_startup.verify_buckets(on, drafting, 4) == (2, 3, 4, 5, 6)
