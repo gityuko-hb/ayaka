@@ -331,7 +331,8 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         "--disk-kv-dir",
         default=None,
         metavar="DIR",
-        help="trusted local directory for persistent non-SealKV text KV prefixes (off by default)",
+        help="trusted local directory for persistent text KV prefixes (off by default). "
+        "SealKV can restore complete snapshots at matching block boundaries",
     )
     where.add_argument(
         "--disk-kv-max-mb",
