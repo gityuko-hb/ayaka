@@ -351,6 +351,7 @@ class PagedExpertPool:
         #: Rows of the decode step being replayed; the rows after them are padding.
         self.graph_rows = 0
         self._routed_event: Any = torch.cuda.Event() if dev.type == "cuda" else None
+        self._tok_ids_cache: dict[tuple[int, int], torch.Tensor] = {}
         self._pure_cache: PureCache | None = (
             PureCache(self.capacity, device=dev)
             if (use_pure_cache and self.capacity >= 2)
@@ -804,9 +805,16 @@ class PagedExpertPool:
         slots = chosen.to(self._device, non_blocking=True)
         values: torch.Tensor | None = None
         if indexed_rows is not None:
+            tok_key = (num_rows, top_k)
+            tok_ids = self._tok_ids_cache.get(tok_key)
+            if tok_ids is None:
+                base_rows = torch.arange(num_rows, dtype=torch.int32, device=self._device)
+                tok_ids = base_rows.repeat_interleave(top_k)
+                if not (self._device.type == "cuda" and torch.cuda.is_current_stream_capturing()):
+                    self._tok_ids_cache[tok_key] = tok_ids
             values = indexed_rows(
                 rows,
-                torch.arange(num_rows, device=self._device).repeat_interleave(top_k),
+                tok_ids,
                 self.gate_up,
                 self.down,
                 slots,
@@ -819,8 +827,7 @@ class PagedExpertPool:
             values = expert_rows_fn(
                 rows.repeat_interleave(top_k, dim=0), self.gate_up, self.down, slots
             )
-        ordered = values.float().view(num_rows, top_k, rows.shape[1])
-        return (ordered * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
+        return _weighted_expert_sum(values, weights, num_rows, top_k, rows.dtype)
 
     def _compute_cold_on_host(
         self,
@@ -1153,5 +1160,68 @@ class PagedExpertPool:
                 )
                 each.index_copy_(0, idx_t, vals)
 
-        ordered = each.float().view(num_rows, top_k, rows.shape[1])
-        return (ordered * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
+        return _weighted_expert_sum(each, weights, num_rows, top_k, rows.dtype)
+
+
+def _bind_fused_weighted_sum() -> Any:
+    import ctypes
+
+    from ayaka.utils.native_lib import load_native_kernels
+
+    lib = load_native_kernels()
+    if lib is None or not hasattr(lib, "ayaka_fused_moe_weighted_sum"):
+        return None
+    fn = lib.ayaka_fused_moe_weighted_sum
+    vp = ctypes.c_void_p
+    i32 = ctypes.c_int32
+    fn.argtypes = [vp, vp, vp, i32, i32, i32, i32, vp]
+    fn.restype = i32
+    return fn
+
+
+def _weighted_expert_sum(
+    values: torch.Tensor,
+    weights: torch.Tensor,
+    num_rows: int,
+    top_k: int,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    if (
+        values.is_cuda
+        and values.dtype == out_dtype
+        and values.ndim == 2
+        and weights.ndim == 2
+        and weights.dtype == torch.float32
+        and weights.is_contiguous()
+        and top_k > 0
+        and values.shape[0] == num_rows * top_k
+        and weights.shape == (num_rows, top_k)
+    ):
+        fn = _bind_fused_weighted_sum()
+        dtype_code = (
+            1
+            if out_dtype == torch.bfloat16
+            else (0 if out_dtype == torch.float16 else (2 if out_dtype == torch.float32 else -1))
+        )
+        if fn is not None and dtype_code >= 0:
+            import ctypes
+
+            vals_c = values if values.is_contiguous() else values.contiguous()
+            out = torch.empty((num_rows, values.shape[-1]), dtype=out_dtype, device=values.device)
+            stream_ptr = int(torch.cuda.current_stream(values.device).cuda_stream)
+            rc = int(
+                fn(
+                    ctypes.c_void_p(vals_c.data_ptr()),
+                    ctypes.c_void_p(weights.data_ptr()),
+                    ctypes.c_void_p(out.data_ptr()),
+                    num_rows,
+                    top_k,
+                    int(values.shape[-1]),
+                    dtype_code,
+                    ctypes.c_void_p(stream_ptr),
+                )
+            )
+            if rc == 0:
+                return out
+    ordered = values.float().view(num_rows, top_k, values.shape[-1])
+    return (ordered * weights.unsqueeze(-1)).sum(dim=1).to(out_dtype)
