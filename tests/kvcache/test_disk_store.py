@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 import ayaka.kvcache.disk_store as disk_store_module
+from ayaka.core.errors import ConfigError
 from ayaka.kvcache.disk_store import DISK_KV_ALIGN_BYTES, DiskKVStore
 
 pytestmark = pytest.mark.unit
@@ -106,13 +107,39 @@ def test_payload_corruption_in_session_and_partial_write_recovery(tmp_path: Path
     assert other.read_bytes() == b"unrelated"
 
 
+def test_start_up_reads_headers_not_payloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = DiskKVStore(tmp_path, max_bytes=2**20, min_free_bytes=0, max_tenant_bytes=2**20)
+    assert first.put_block(b"1" * 16, bytes(100_000), tenant=b"a" * 16)
+    assert first.put_block(b"2" * 16, bytes(100_000))
+    first.close()
+    checked: list[Path] = []
+    intact = disk_store_module._payload_intact
+
+    def spy(path: Path) -> bool:
+        checked.append(path)
+        return intact(path)
+
+    monkeypatch.setattr(disk_store_module, "_payload_intact", spy)
+    second = DiskKVStore(tmp_path, max_bytes=2**20, min_free_bytes=0, max_tenant_bytes=2**20)
+    assert second.stats().num_entries == 2
+    assert checked == []
+    assert second.get_block(b"1" * 16) == bytes(100_000)
+    second.close()
+
+    # Room for one: which one stays must not depend on a damaged record.
+    DiskKVStore(tmp_path, max_bytes=110_592, min_free_bytes=0)
+    assert len(checked) == 2
+
+
 def test_exclusive_lock_ttl_fsync_and_prune(tmp_path: Path) -> None:
     import time
 
     first = DiskKVStore(tmp_path, max_bytes=16384, min_free_bytes=0, exclusive=True, fsync=True)
     try:
         assert first.put_block(b"1" * 16, b"durable")
-        with pytest.raises((PermissionError, BlockingIOError)):
+        with pytest.raises(ConfigError, match="in use by another ayaka process"):
             DiskKVStore(tmp_path, max_bytes=16384, min_free_bytes=0, exclusive=True)
     finally:
         first.close()
@@ -210,7 +237,7 @@ def test_get_raw_catches_oserror_and_preserves_accounting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     digest = b"e" * 16
-    store = DiskKVStore(tmp_path, max_bytes=8192, min_free_bytes=0)
+    store = DiskKVStore(tmp_path, max_bytes=8192, min_free_bytes=0, use_native_direct_io=False)
     assert store.put_block(digest, b"payload")
 
     # Case 1: OSError with unlink allowed removes entry and drops used_bytes to 0.

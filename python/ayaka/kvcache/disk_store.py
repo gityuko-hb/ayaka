@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Final
 
+from ayaka.core.errors import ConfigError
 from ayaka.utils.math_utils import div_ceil
 from ayaka.utils.validation import require_int
 
@@ -48,6 +49,12 @@ DISK_KV_ALIGN_BYTES: Final[int] = 4096
 _MAGIC: Final[bytes] = b"AYAKAKV1"
 _HEADER_FMT: Final[str] = "<8sBBHIQ"  # magic(8), kind(1), pad(1), ver(2), crc32(4), payload_len(8)
 _HEADER_SIZE: Final[int] = struct.calcsize(_HEADER_FMT)
+#: Version 3 only, at the start of the payload: quota owner(16) and crc32 of header and owner(4).
+#: Start-up trusts the owner after reading these few bytes, not the whole record.
+_OWNER_FMT: Final[str] = "<16sI"
+_OWNER_SIZE: Final[int] = struct.calcsize(_OWNER_FMT)
+#: Windows cannot open a directory to flush it; ``os.replace`` is as durable as it gets there.
+_SYNCS_DIRECTORY: Final[bool] = sys.platform != "win32"
 
 
 class DiskEntryKind:
@@ -139,7 +146,48 @@ def _alloc_aligned_buffer(size: int) -> tuple[bytearray, int, int]:
     return raw, offset, base_addr + offset
 
 
-def _encode_frame(kind: int, payload: bytes, version: int = 2) -> tuple[bytearray, int, int, int]:
+def _sync_directory(root: Path) -> None:
+    """Flush the directory entry of a published record."""
+    fd = os.open(root, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _lock_directory(root: Path) -> IO[bytes]:
+    """Take the store's directory for this process until the returned file is closed."""
+    owner = (root / ".ayaka_disk_kv.lock").open("a+b")
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            owner.seek(0)
+            msvcrt.locking(owner.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, PermissionError) as exc:
+        owner.close()
+        raise ConfigError(
+            "host_memory.disk_kv_dir",
+            "DIRECTORY_IN_USE",
+            f"{root} is in use by another ayaka process; stop it or choose another directory",
+        ) from exc
+    except BaseException:
+        owner.close()
+        raise
+    return owner
+
+
+def _encode_frame(kind: int, payload: bytes, owner: bytes = b"") -> tuple[bytearray, int, int, int]:
+    """An aligned record: version 3 with the quota ``owner`` in front, version 2 without one."""
+    if owner:
+        length = _OWNER_SIZE + len(payload)
+        fixed = struct.pack("<8sBBHQ", _MAGIC, kind, 0, 3, length)
+        payload = struct.pack(_OWNER_FMT, owner, zlib.crc32(owner, zlib.crc32(fixed))) + payload
+    version = 3 if owner else 2
     total_raw = _HEADER_SIZE + len(payload)
     aligned = _aligned_size(total_raw)
     buf, off, addr = _alloc_aligned_buffer(aligned)
@@ -164,42 +212,51 @@ def _decode_frame(raw: memoryview, expected_kind: int) -> bytes:
     if len(raw) != _aligned_size(end) or zlib.crc32(payload) != checksum:
         raise ValueError("corrupt disk cache entry: invalid alignment or checksum")
     if ver == 3:
-        if len(payload) < 16:
+        if len(payload) < _OWNER_SIZE:
             raise ValueError("missing quota identity")
-        payload = payload[16:]
+        payload = payload[_OWNER_SIZE:]
     return bytes(payload)
 
 
 def _record_owner(path: Path, size: int, expected_kind: int) -> bytes | None:
-    """Verify the whole record before trusting its quota identity. V2 uses a shared bucket."""
+    """The quota owner of a record whose header is sound, or ``None``. V2 uses a shared bucket.
+
+    Reads a few bytes, not the payload: a damaged payload is a miss when it is read, and
+    :func:`_payload_intact` checks it before a start-up evicts one record in favour of another.
+    """
     with path.open("rb") as stream:
-        header = stream.read(_HEADER_SIZE)
-        if len(header) != _HEADER_SIZE:
-            return None
-        magic, kind, _, version, checksum, remaining = struct.unpack(_HEADER_FMT, header)
-        if (
-            magic != _MAGIC
-            or kind != expected_kind
-            or version not in (2, 3)
-            or _aligned_size(_HEADER_SIZE + remaining) != size
-        ):
-            return None
-        owner = b""
-        if version == 3:
-            if remaining < 16:
-                return None
-            owner = stream.read(16)
-            if len(owner) != 16:
-                return None
-            remaining -= 16
-        actual = zlib.crc32(owner)
+        header = stream.read(_HEADER_SIZE + _OWNER_SIZE)
+    if len(header) < _HEADER_SIZE:
+        return None
+    magic, kind, pad, version, _, length = struct.unpack(_HEADER_FMT, header[:_HEADER_SIZE])
+    if (
+        magic != _MAGIC
+        or kind != expected_kind
+        or version not in (2, 3)
+        or _aligned_size(_HEADER_SIZE + length) != size
+    ):
+        return None
+    if version == 2:
+        return b""
+    if length < _OWNER_SIZE or len(header) != _HEADER_SIZE + _OWNER_SIZE:
+        return None
+    owner, checksum = struct.unpack(_OWNER_FMT, header[_HEADER_SIZE:])
+    fixed = struct.pack("<8sBBHQ", magic, kind, pad, version, length)
+    return owner if zlib.crc32(owner, zlib.crc32(fixed)) == checksum else None
+
+
+def _payload_intact(path: Path) -> bool:
+    """Whether the payload of a record with a sound header matches its checksum."""
+    with path.open("rb") as stream:
+        *_, checksum, remaining = struct.unpack(_HEADER_FMT, stream.read(_HEADER_SIZE))
+        actual = 0
         while remaining:
             chunk = stream.read(min(remaining, 1024**2))
             if not chunk:
-                return None
+                return False
             actual = zlib.crc32(chunk, actual)
             remaining -= len(chunk)
-        return owner if actual == checksum else None
+    return actual == checksum
 
 
 class DiskKVStore:
@@ -240,24 +297,7 @@ class DiskKVStore:
             max(1, int(ttl_seconds * 1e9)) if ttl_seconds is not None else None
         )
         self._fsync = bool(fsync)
-        self._owner_file: IO[bytes] | None = None
-        if exclusive:
-            lock_path = self._root / ".ayaka_disk_kv.lock"
-            owner = lock_path.open("a+b")
-            try:
-                if sys.platform == "win32":
-                    import msvcrt
-
-                    owner.seek(0)
-                    msvcrt.locking(owner.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BaseException:
-                owner.close()
-                raise
-            self._owner_file = owner
+        self._owner_file: IO[bytes] | None = _lock_directory(self._root) if exclusive else None
         self._native = _load_native_io() if use_native_direct_io else None
         self._backend = (
             self._native.ayaka_direct_io_backend_name().decode("ascii", errors="replace")
@@ -294,7 +334,6 @@ class DiskKVStore:
                     if path.name.startswith("kv_")
                     else DiskEntryKind.GDN_STATE
                 )
-                # Check even the newest records before trimming good entries on restart.
                 owner_id = (
                     None
                     if info.st_size > self._max_bytes
@@ -308,8 +347,31 @@ class DiskKVStore:
             except OSError:
                 continue
             entries.append((info.st_mtime_ns, path, info.st_size, owner_id))
+        if self._over_budget(entries):
+            # A smaller limit than last time: do not evict a good record for a damaged one.
+            entries = [entry for entry in entries if self._keep_intact(entry[1])]
         for mtime_ns, path, size, owner_id in sorted(entries):
             self._index(path.stem, path, size, mtime_ns, owner_id)
+
+    def _over_budget(self, entries: list[tuple[int, Path, int, bytes]]) -> bool:
+        """Whether indexing ``entries`` would evict some of them."""
+        used: dict[bytes, int] = {}
+        for _, _, size, owner in entries:
+            used[owner] = used.get(owner, 0) + size
+        if sum(used.values()) > self._max_bytes:
+            return True
+        return self._tenant_cap is not None and max(used.values(), default=0) > self._tenant_cap
+
+    @staticmethod
+    def _keep_intact(path: Path) -> bool:
+        """Whether a record found at start-up is intact; a damaged one is deleted."""
+        try:
+            if _payload_intact(path):
+                return True
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
 
     @property
     def root(self) -> Path:
@@ -456,7 +518,7 @@ class DiskKVStore:
             tenant = b""
         if tenant and len(tenant) != 16:
             raise ValueError("a quota identity must contain 16 bytes")
-        size = _aligned_size(_HEADER_SIZE + len(tenant) + len(payload))
+        size = _aligned_size(_HEADER_SIZE + (_OWNER_SIZE if tenant else 0) + len(payload))
         with self._lock:
             if (
                 self._closed
@@ -467,7 +529,7 @@ class DiskKVStore:
                 return False
             existing = None if key in self._publishing else self._lru.get(key)
             existing_owner = self._owners.get(key, b"") if self._tenant_cap is not None else b""
-        frame_buf, off, addr, aligned = _encode_frame(kind, tenant + payload, 3 if tenant else 2)
+        frame_buf, off, addr, aligned = _encode_frame(kind, payload, tenant)
         frame_bytes = memoryview(frame_buf)[off : off + aligned]
         if (
             self._ttl_ns is None
@@ -512,7 +574,7 @@ class DiskKVStore:
             elif self._fsync:
                 with temporary.open("r+b") as stream:
                     os.fsync(stream.fileno())
-            needs_dir_fsync = self._fsync and sys.platform != "win32"
+            needs_dir_fsync = self._fsync and _SYNCS_DIRECTORY
             with self._lock:
                 if self._closed:
                     return False
@@ -530,11 +592,7 @@ class DiskKVStore:
                 clear_epoch = self._clear_epoch
                 self._publishing[key] = publish_token
             try:
-                fd = os.open(self._root, os.O_RDONLY)
-                try:
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
+                _sync_directory(self._root)
             except BaseException:
                 with self._lock:
                     if self._publishing.get(key) == publish_token:
