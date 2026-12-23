@@ -18,8 +18,8 @@ How the request maps:
   are refused.
 * Tools without an ``input_schema`` (the provider's own tools, such as web search) are left out of
   the prompt with an info log line: only the provider can run them.
-* ``thinking.budget_tokens`` is checked as Anthropic checks it but not enforced: the model reasons
-  as long as it was trained to, within ``max_tokens``.
+* ``thinking.budget_tokens`` is checked as Anthropic checks it and enforced when the server has a
+  reasoning parser: at the budget the sampler writes the closing marker and the answer starts.
 """
 
 from __future__ import annotations

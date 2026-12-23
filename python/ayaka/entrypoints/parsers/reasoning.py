@@ -175,7 +175,8 @@ class ReasoningParser:
         if not text:
             return
         if not self._inside:
-            self._may_open = False  # answer text came first: no block opens after it
+            if text.strip():
+                self._may_open = False  # answer text came first: no block opens after it
             pieces.append((False, text))
             return
         body = text.rstrip()

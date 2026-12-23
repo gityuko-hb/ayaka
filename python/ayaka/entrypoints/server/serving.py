@@ -435,6 +435,8 @@ class Serving(PromptPreparation):
             open_token_ids=open_ids,
             close_token_ids=close_ids,
             starts_inside=starts_inside,
+            tool_start=fmt.reasoning.tool_start,
+            tool_start_at_line_start=fmt.reasoning.tool_start_at_line_start,
         )
 
     async def start(

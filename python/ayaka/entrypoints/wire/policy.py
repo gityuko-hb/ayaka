@@ -178,7 +178,8 @@ _CHAT: Final = EndpointPolicy(
         *_rules(Rule.READ, "only text output is available", "modalities"),
         *_rules(
             Rule.READ,
-            "request-scoped thinking: none disables it, minimal..max sets effort",
+            "request-scoped thinking: none disables it, minimal..max sets effort and, with "
+            "--reasoning-parser, a reasoning token budget",
             "reasoning_effort",
         ),
         *_rules(
@@ -293,7 +294,8 @@ _RESPONSES: Final = EndpointPolicy(
         *_rules(Rule.READ, "echoed in the response object", "metadata"),
         *_rules(
             Rule.READ,
-            "reasoning.effort or reasoning.enabled controls request-scoped thinking",
+            "reasoning.effort or reasoning.enabled controls request-scoped thinking; effort sets "
+            "a reasoning token budget with --reasoning-parser",
             "reasoning",
         ),
         *_rules(
@@ -323,7 +325,7 @@ _MESSAGES_PROMPT: Final = (
     *_rules(
         Rule.READ,
         "type disabled, enabled, or adaptive controls request-scoped thinking; "
-        "budget_tokens is checked",
+        "budget_tokens caps the reasoning when --reasoning-parser is set",
         "thinking",
     ),
     *_rules(Rule.READ, "one answer per request; 1 only", "n"),

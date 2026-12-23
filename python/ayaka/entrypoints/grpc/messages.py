@@ -216,16 +216,22 @@ def encode_reasoning_budget(budget: ReasoningBudget) -> dict[str, object]:
         "close_token_ids": list(budget.close_token_ids),
         "open_token_ids": list(budget.open_token_ids),
         "starts_inside": budget.starts_inside,
+        "tool_start": list(budget.tool_start),
+        "tool_start_at_line_start": budget.tool_start_at_line_start,
     }
 
 
 def decode_reasoning_budget(data: dict[str, object]) -> ReasoningBudget:
     """Deserialize :class:`~ayaka.core.reasoning.ReasoningBudget`."""
+    # The contract validates every field, so values go in as they arrived: ``int(True)`` would
+    # turn a malformed ``true`` into a budget of one token.
     return ReasoningBudget(
-        max_reasoning_tokens=as_int(data.get("max_reasoning_tokens"), 0),
-        close_token_ids=tuple(int(t) for t in cast("list[int]", data.get("close_token_ids") or [])),
-        open_token_ids=tuple(int(t) for t in cast("list[int]", data.get("open_token_ids") or [])),
-        starts_inside=bool(data.get("starts_inside", False)),
+        max_reasoning_tokens=cast("int", data.get("max_reasoning_tokens")),
+        close_token_ids=tuple(cast("list[int]", data.get("close_token_ids") or [])),
+        open_token_ids=tuple(cast("list[int]", data.get("open_token_ids") or [])),
+        starts_inside=cast("bool", data.get("starts_inside", False)),
+        tool_start=tuple(str(tag) for tag in cast("list[object]", data.get("tool_start") or [])),
+        tool_start_at_line_start=cast("bool", data.get("tool_start_at_line_start", False)),
     )
 
 
