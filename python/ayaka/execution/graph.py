@@ -21,6 +21,10 @@ costs one launch.
         replay the smallest bucket that holds the step, in the variant the step needs
         read the sampled tokens back: the step's one device-to-host synchronisation
 
+With paged experts (``--paged-expert-slots``) a decode step is several graphs: each ends where a
+layer has routed its rows, the host stages the experts that are not on the device, and the next
+graph starts with them (:class:`~ayaka.utils.split_graph.SplitGraph`).
+
 Only plain decode steps replay: one row per request, no draft rows. Prefill and
 verify steps run eagerly (``ModelRunner`` decides), and so does a step with a row that
 needs more than a token mask: bias, penalties, logprobs, allowed ids, ``min_tokens``. The
@@ -44,9 +48,11 @@ import torch
 from ayaka.core.errors import ConfigError, EngineError
 from ayaka.core.types import ForwardMode
 from ayaka.layers.context import FeatureSink, ForwardContext
+from ayaka.layers.ffn.moe import paged_experts
 from ayaka.sampling.logits import LogitControls
 from ayaka.sampling.sampler import Sampler
 from ayaka.utils.gc_control import paused_gc
+from ayaka.utils.split_graph import SplitGraph
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -153,10 +159,15 @@ class GraphRunner:
             )
         # A verify window is captured for one KV group of paged KV only: the staged verify step
         # carries one block table, and a recurrent state or a latent cache has no verify kernel.
+        # Paged experts are staged between the graphs of a decode step only.
         # Such models still verify draft windows eagerly (or refuse speculation, see
         # ``speculative.proposer``).
         verify_capturable = (
-            builder.num_groups == 1 and not latent_map and not state_map and sealkv_manager is None
+            builder.num_groups == 1
+            and not latent_map
+            and not state_map
+            and sealkv_manager is None
+            and paged_experts(model) is None
         )
         verify_usable = tuple(
             sorted({bucket for bucket in verify_buckets if 2 <= bucket <= builder.max_rows})
@@ -177,7 +188,9 @@ class GraphRunner:
         self._meta: dict[int, tuple[AttentionMetadata, ...]] = {}
         self._verify_meta: dict[int, AttentionMetadata] = {}
         # (bucket, greedy, masked)
-        self._graphs: dict[tuple[int, bool, bool], torch.cuda.CUDAGraph] = {}
+        self._graphs: dict[tuple[int, bool, bool], torch.cuda.CUDAGraph | SplitGraph] = {}
+        # Paged experts: the host stages the routed ones between the graphs of a step.
+        self._paged = paged_experts(model)
         # (bucket, greedy) for VERIFY steps
         self._verify_graphs: dict[tuple[int, bool], torch.cuda.CUDAGraph] = {}
         self._pool: Any = None
@@ -387,13 +400,7 @@ class GraphRunner:
             self._sampler.sample(logits, batch, sampled, None)
 
         self._reset_verify_inputs(bucket)
-        side = _warmup_stream(self._device)
-        side.wait_stream(torch.cuda.current_stream(self._device))
-        with torch.inference_mode(), torch.cuda.stream(side):
-            for _ in range(_WARMUP_RUNS):
-                body()
-        torch.cuda.current_stream(self._device).wait_stream(side)
-        torch.cuda.synchronize(self._device)
+        self._warm_up(body)
         graph = torch.cuda.CUDAGraph()
         with torch.inference_mode(), paused_gc(), torch.cuda.graph(graph, pool=self._pool):
             body()
@@ -459,6 +466,24 @@ class GraphRunner:
             self._sampler.sample(logits, batch, sampled, controls)
 
         self._reset_inputs(bucket)
+        if self._paged is None:
+            self._warm_up(body)
+            graph = torch.cuda.CUDAGraph()
+            with torch.inference_mode(), paused_gc(), torch.cuda.graph(graph, pool=self._pool):
+                body()
+            return graph
+        steps = SplitGraph(self._pool)
+        self._paged.graph_split = steps.split
+        self._paged.graph_rows = bucket
+        try:
+            self._warm_up(body)
+            with torch.inference_mode():
+                steps.capture(body)
+        finally:
+            self._paged.graph_split = None
+        return steps
+
+    def _warm_up(self, body: Callable[[], None]) -> None:
         side = _warmup_stream(self._device)
         side.wait_stream(torch.cuda.current_stream(self._device))
         with torch.inference_mode(), torch.cuda.stream(side):
@@ -466,10 +491,6 @@ class GraphRunner:
                 body()
         torch.cuda.current_stream(self._device).wait_stream(side)
         torch.cuda.synchronize(self._device)
-        graph = torch.cuda.CUDAGraph()
-        with torch.inference_mode(), paused_gc(), torch.cuda.graph(graph, pool=self._pool):
-            body()
-        return graph
 
     def _reset_inputs(self, bucket: int) -> None:
         """Fill a bucket's inputs with a valid all-padding step: what the capture runs on."""
@@ -532,6 +553,8 @@ class GraphRunner:
             staged_hook()
         if on_staged is not None:
             on_staged()
+        if self._paged is not None:
+            self._paged.graph_rows = staged.count
         self._graphs[bucket, staged.all_greedy, masked].replay()
         self.replays += 1
         return staged

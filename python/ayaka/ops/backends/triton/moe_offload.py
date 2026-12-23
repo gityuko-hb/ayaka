@@ -14,7 +14,7 @@ from typing import Any
 
 import torch
 
-__all__ = ["triton_indexed_moe_rows"]
+__all__ = ["indexed_moe_available", "triton_indexed_moe_rows"]
 
 tl: Any = None
 
@@ -121,6 +121,17 @@ def _kernels() -> tuple[Any, Any]:
     triton = import_module("triton")
     tl = import_module("triton.language")
     return triton.jit(_indexed_gate_up_silu_kernel), triton.jit(_indexed_down_kernel)
+
+
+def indexed_moe_available(device: torch.device) -> bool:
+    """Whether :func:`triton_indexed_moe_rows` can read FP8 experts on ``device``."""
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) < (8, 9):
+        return False
+    try:
+        _kernels()
+    except ImportError:
+        return False
+    return True
 
 
 def triton_indexed_moe_rows(

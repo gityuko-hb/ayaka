@@ -22,6 +22,8 @@ __all__ = ["ExpertPool", "PagedExpertPool", "PagedExpertStats"]
 
 #: Routes up to which the experts' weights are gathered into one batched product.
 _GATHER_MAX_ROUTES: Final = 32
+#: Mean routes per expert up to which an eager group runs in the indexed kernel.
+_INDEXED_MAX_ROUTES_PER_EXPERT: Final = 2.0
 
 
 class _IndexedRows(Protocol):
@@ -328,6 +330,11 @@ class PagedExpertPool:
         self._compute_event: Any = torch.cuda.Event() if dev.type == "cuda" else None
         self._layer_events: dict[int, Any] = {}
         self._slot_dma_events: dict[int, Any] = {}
+        #: Set while decode graphs are captured: runs host work between two graphs of a step.
+        self.graph_split: Callable[[Callable[[], None]], None] | None = None
+        #: Rows of the decode step being replayed; the rows after them are padding.
+        self.graph_rows = 0
+        self._routed_event: Any = torch.cuda.Event() if dev.type == "cuda" else None
         self._pure_cache: PureCache | None = (
             PureCache(self.capacity, device=dev)
             if (use_pure_cache and self.capacity >= 2)
@@ -692,6 +699,113 @@ class PagedExpertPool:
             self._slot_table_dirty = False
         return self.slot_table[layer_idx].index_select(0, ids.reshape(-1).long()).view_as(ids)
 
+    def _assign_slots(
+        self,
+        layer_idx: int,
+        routed: Sequence[int],
+        gate_up_host: torch.Tensor,
+        down_host: torch.Tensor,
+        scales: tuple[torch.Tensor, torch.Tensor] | None,
+    ) -> list[int]:
+        """The slot of every routed expert, after queueing the copies of the missing ones."""
+        self.wait_layer(layer_idx)
+        keys = [(layer_idx, expert_id) for expert_id in routed]
+        protect = set(keys)
+        if len(protect | self._pinned) > self.capacity:
+            raise RuntimeError("insufficient unpinned expert slots")
+        missing: list[tuple[int, int]] = []
+        for key in dict.fromkeys(keys):
+            slot = self._key_to_slot.get(key)
+            if slot is None:
+                missing.append(key)
+                continue
+            self.hits += 1
+            self._touch(key)
+            if self._slot_dma_events:
+                pending = self._slot_dma_events.pop(slot, None)
+                if pending is not None:
+                    torch.cuda.current_stream(self._device).wait_event(pending)
+        for key in missing:
+            slot = self._select_victim_slot(protect=protect, update_slot_table=False)
+            self._copy_into_slot(
+                slot,
+                layer_idx,
+                key[1],
+                gate_up_host,
+                down_host,
+                on_dma_stream=False,
+                scales=scales,
+                update_slot_table=False,
+            )
+            self._key_to_slot[key] = slot
+            self._slot_to_key[slot] = key
+            self._touch(key)
+            self.misses += 1
+        return [self._key_to_slot[key] for key in keys]
+
+    def dispatch_split(
+        self,
+        layer_idx: int,
+        rows: torch.Tensor,
+        gate_up_host: torch.Tensor,
+        down_host: torch.Tensor,
+        weights: torch.Tensor,
+        ids: torch.Tensor,
+        expert_rows_fn: Callable[
+            [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor
+        ],
+        *,
+        split: Callable[[Callable[[], None]], None],
+        scales: tuple[torch.Tensor, torch.Tensor] | None = None,
+        indexed_rows: _IndexedRows | None = None,
+    ) -> torch.Tensor:
+        """The dispatch of a captured decode step: exact for any mix of hits and misses.
+
+        The device work before ``split`` copies the routed expert ids to pinned host memory. The
+        host work reads them, queues the copies of the missing experts and writes the slot of
+        every route to pinned memory. The device work after ``split`` reads those slots, so the
+        same graphs serve every routing. A padding row uses the zero-filled slot 0.
+        """
+        self._validate_layer(layer_idx)
+        self._validate_host(gate_up_host, down_host, scales)
+        num_rows, top_k = ids.shape
+        routes = num_rows * top_k
+        routed = torch.empty(routes, dtype=torch.int32, pin_memory=True)
+        chosen = torch.zeros(routes, dtype=torch.int32, pin_memory=True)
+        routed_view, chosen_view = routed.numpy(), chosen.numpy()
+        routed.copy_(ids.reshape(-1), non_blocking=True)
+
+        def stage() -> None:
+            self._routed_event.record()
+            self._routed_event.synchronize()
+            active = min(self.graph_rows, num_rows) * top_k
+            chosen_view[:active] = self._assign_slots(
+                layer_idx, routed_view[:active].tolist(), gate_up_host, down_host, scales
+            )
+            chosen_view[active:] = 0
+
+        split(stage)
+        slots = chosen.to(self._device, non_blocking=True)
+        values: torch.Tensor | None = None
+        if indexed_rows is not None:
+            values = indexed_rows(
+                rows,
+                torch.arange(num_rows, device=self._device).repeat_interleave(top_k),
+                self.gate_up,
+                self.down,
+                slots,
+                gate_up_scale=self.gate_up_scale,
+                down_scale=self.down_scale,
+            )
+        if values is None:
+            if self.fp8:
+                raise RuntimeError("captured FP8 experts need the indexed Triton kernel")
+            values = expert_rows_fn(
+                rows.repeat_interleave(top_k, dim=0), self.gate_up, self.down, slots
+            )
+        ordered = values.float().view(num_rows, top_k, rows.shape[1])
+        return (ordered * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
+
     def _compute_cold_on_host(
         self,
         rows_gpu: torch.Tensor,
@@ -799,7 +913,11 @@ class PagedExpertPool:
             num_group_routes = len(flat_indices)
             avg_per_expert = num_group_routes / max(len(experts_group), 1)
             # Zero-copy Triton indexed kernel for decode / low-reuse batches (eliminates VRAM copy).
-            if indexed_rows is not None and rows.is_cuda and avg_per_expert <= 2.0:
+            if (
+                indexed_rows is not None
+                and rows.is_cuda
+                and avg_per_expert <= _INDEXED_MAX_ROUTES_PER_EXPERT
+            ):
                 idx_t = torch.tensor(flat_indices, dtype=torch.long, device=rows.device)
                 slot_t = torch.tensor(slot_ids, dtype=torch.int32, device=rows.device)
                 tok_t = idx_t // top_k
