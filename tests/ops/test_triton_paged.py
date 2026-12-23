@@ -1,4 +1,4 @@
-"""Paged attention on fragmented pages, including ragged verification and padding."""
+"""Triton kernels: paged attention on fragmented pages, and the fused decoder-layer kernels."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import pytest
 
 from ayaka.core.types import ForwardMode, KVLayoutKind
 from ayaka.ops.backend import load_backend
+from ayaka.ops.backends.triton import fused_ops
 from ayaka.ops.kvcache import FP8_E4M3_CODEC, RAW_CODEC, KVBuffers
 from ayaka.utils.dtypes import DType
 
@@ -55,47 +56,45 @@ def test_visible_prefix(mode: ForwardMode, layout: KVLayoutKind, fp8: bool) -> N
 
 @pytest.mark.parametrize("width", [128, 1024, 3072])
 def test_decoder_norm_and_swiglu(width: int) -> None:
-    ops = load_backend(["triton_fused", "torch"], device="cuda", dtype=DType.BF16)
     ref = load_backend(["torch"], device="cuda", dtype=DType.BF16)
-    assert ops.providers["norm"] == "triton_fused"
-    assert ops.providers["activation"] == "triton_fused"
+    assert fused_ops.is_available()
     x = torch.randn(9, width, device="cuda", dtype=torch.bfloat16)
     r = torch.randn_like(x)
     w = torch.randn_like(x[0])
     actual = torch.empty_like(x)
     expected = torch.empty_like(x)
-    ops.norm.rms_norm(x, w, actual, eps=1e-6)
+    assert fused_ops.triton_rms_norm(x, w, actual, eps=1e-6)
     ref.norm.rms_norm(x, w, expected, eps=1e-6)
     torch.testing.assert_close(actual, expected)
     packed = torch.cat([x, r], -1)
-    ops.activation.silu_and_mul(packed, actual)
+    assert fused_ops.triton_silu_and_mul(packed, actual)
     ref.activation.silu_and_mul(packed, expected)
     torch.testing.assert_close(actual, expected)
     orig_r = r.clone()
     orig_x = x.clone()
-    ops.norm.fused_add_rms_norm(x, r, w, eps=1e-6)
+    assert fused_ops.triton_fused_add_rms_norm(x, r, w, eps=1e-6)
     ref.norm.fused_add_rms_norm(orig_x, orig_r, w, eps=1e-6)
     torch.testing.assert_close(r, orig_r, atol=0, rtol=0)
     torch.testing.assert_close(x, orig_x)
 
 
+@pytest.mark.parametrize("layout", [KVLayoutKind.NHD, KVLayoutKind.HND])
 @pytest.mark.parametrize("interleaved", [False, True])
 @pytest.mark.parametrize("fp8", [False, True])
-def test_rotate_and_write(interleaved: bool, fp8: bool) -> None:
-    ops = load_backend(["triton_fused", "torch"], device="cuda", dtype=DType.BF16)
+def test_rotate_and_write(layout: KVLayoutKind, interleaved: bool, fp8: bool) -> None:
     ref = load_backend(["torch"], device="cuda", dtype=DType.BF16)
-    assert ops.providers["rope"] == ops.providers["kvcache"] == "triton_fused"
     q = torch.randn(4, 8, 128, device="cuda", dtype=torch.bfloat16)
     k = torch.randn_like(q[:, :2].contiguous())
     v = torch.randn_like(k)
     v[0, 0, 0] = 4096
-    rot = torch.randn(64, 64, device="cuda")
-    pos = torch.tensor([2, 3, 17, 18], device="cuda")
-    qr, kr = q.clone(), k.clone()
-    ops.rope.apply(pos, q, k, rot, interleaved=interleaved)
-    ref.rope.apply(pos, qr, kr, rot, interleaved=interleaved)
-    torch.testing.assert_close(q, qr, atol=0, rtol=0)
-    torch.testing.assert_close(k, kr, atol=0, rtol=0)
+    qkv = torch.cat([part.flatten(1) for part in (q, k, v)], dim=-1)
+    rot = torch.empty(64, 128, device="cuda")
+    ref.rope.build_cache(
+        10000.0 ** (-torch.arange(0, 128, 2, device="cuda").float() / 128),
+        rot,
+        attention_factor=1.0,
+    )
+    pos = torch.tensor([2, 3, 17, 18], dtype=torch.int32, device="cuda")
 
     def idx(values: Any) -> Any:
         return torch.tensor(values, dtype=torch.int32, device="cuda")
@@ -105,18 +104,44 @@ def test_rotate_and_write(interleaved: bool, fp8: bool) -> None:
     )
 
     def buffers() -> KVBuffers:
-        t = torch.zeros(
-            (4, 2, 16, 128), device="cuda", dtype=torch.float8_e4m3fn if fp8 else torch.bfloat16
-        )
-        return KVBuffers(
-            t, t.clone(), KVLayoutKind.HND, FP8_E4M3_CODEC if fp8 else RAW_CODEC, 2.0, 0.5
-        )
+        shape = (4, 2, 16, 128) if layout is KVLayoutKind.HND else (4, 16, 2, 128)
+        t = torch.zeros(shape, device="cuda", dtype=torch.float8_e4m3fn if fp8 else torch.bfloat16)
+        return KVBuffers(t, t.clone(), layout, FP8_E4M3_CODEC if fp8 else RAW_CODEC, 2.0, 0.5)
 
     actual, expected = buffers(), buffers()
-    ops.kvcache.store(k, v, actual, meta)
-    ref.kvcache.store(kr, v, expected, meta)
-    torch.testing.assert_close(actual.k.float(), expected.k.float(), atol=0, rtol=0)
-    torch.testing.assert_close(actual.v.float(), expected.v.float(), atol=0, rtol=0)
+    q_out = torch.zeros_like(q)
+    ran = fused_ops.triton_qkv_qknorm_rope_store(
+        qkv,
+        None,
+        None,
+        rot,
+        pos,
+        meta.slot_mapping,
+        q_out,
+        actual.k,
+        actual.v,
+        num_heads=8,
+        num_kv_heads=2,
+        head_dim=128,
+        rotary_dim=128,
+        interleaved=interleaved,
+        layout=layout,
+        is_fp8=fp8,
+        eps=1e-6,
+    )
+    if fp8 or interleaved:
+        # The kernel declines these and leaves the outputs alone, so the caller runs the plain ops.
+        assert not ran
+        assert not q_out.any()
+        assert not actual.k.float().any()
+        assert not actual.v.float().any()
+        return
+    assert ran
+    ref.rope.apply(pos, q, k, rot, interleaved=interleaved)
+    ref.kvcache.store(k, v, expected, meta)
+    torch.testing.assert_close(q_out, q, atol=0, rtol=0)
+    torch.testing.assert_close(actual.k, expected.k, atol=0, rtol=0)
+    torch.testing.assert_close(actual.v, expected.v, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
