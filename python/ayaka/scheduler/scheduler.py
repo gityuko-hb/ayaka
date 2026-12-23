@@ -497,6 +497,12 @@ class Scheduler:
                 if not allow_images and resuming.images:
                     break
                 tokens = resuming.prefill_tokens()
+                if (
+                    self._running
+                    and resuming.prefix_cache
+                    and not self._kv.prepare_disk_prefix(tokens, resuming.cache_salt)
+                ):
+                    break
                 match = (
                     self._kv.match_and_promote_prefix(tokens, resuming.cache_salt)
                     if resuming.prefix_cache
@@ -540,6 +546,12 @@ class Scheduler:
                     head is None
                     or self._waits_for_sibling(head)
                     or (not allow_images and head.images)
+                ):
+                    break
+                if (
+                    self._running
+                    and head.prefix_cache
+                    and not self._kv.prepare_disk_prefix(head.prompt, head.cache_salt)
                 ):
                     break
                 match = (

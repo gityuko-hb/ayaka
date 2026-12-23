@@ -9,7 +9,8 @@ import queue
 import struct
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -17,6 +18,7 @@ from ayaka.core.errors import UnsupportedFeatureError
 from ayaka.utils.torch_utils import require_torch
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
     from torch import Tensor
@@ -178,6 +180,12 @@ class DiskPrefix:
         self._ewma_h2d_bps = _DEFAULT_H2D_BPS
         self._ewma_prefill_tps: float | None = None
 
+        self._reader: ThreadPoolExecutor | None = None
+        self._prefetch_cache: OrderedDict[bytes, bytes] = OrderedDict()
+        self._prefetch_bytes = 0
+        self._max_prefetch_bytes = self._max_pending_bytes
+        self._inflight_reads: dict[bytes, Future[bytes | None]] = {}
+
         self._worker: threading.Thread | None = None
         if self._async_writes:
             self._worker = threading.Thread(
@@ -186,6 +194,11 @@ class DiskPrefix:
                 daemon=True,
             )
             self._worker.start()
+
+    @property
+    def max_prefetch_bytes(self) -> int:
+        """Maximum bytes retained in the background prefetch cache."""
+        return self._max_prefetch_bytes
 
     def _key(self, digest: bytes) -> bytes:
         return hashlib.blake2b(self._namespace + digest, digest_size=16).digest()
@@ -446,9 +459,121 @@ class DiskPrefix:
         key = self._key(digest)
         self._enqueue_or_write(key, bytes(payload), None, len(payload), tenant)
 
+    def _ensure_reader(self) -> ThreadPoolExecutor:
+        if self._reader is None:
+            self._reader = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ayaka-disk-read")
+        return self._reader
+
+    def _read_from_store(self, key: bytes) -> bytes | None:
+        t0 = time.perf_counter()
+        try:
+            record = self.store.get_block(key)
+        except OSError as exc:
+            _LOG.warning("disk KV read failed (%s)", exc)
+            with self._lock:
+                self._read_misses += 1
+            return None
+        elapsed = max(time.perf_counter() - t0, 1e-6)
+        if record is None or not record.startswith(key):
+            with self._lock:
+                self._read_misses += 1
+            return None
+        payload = record[len(key) :]
+        with self._lock:
+            self._read_ms_total += elapsed * 1000.0
+            if len(payload) >= 32 * 1024:
+                inst_bps = len(payload) / elapsed
+                self._ewma_ssd_read_bps = 0.7 * self._ewma_ssd_read_bps + 0.3 * inst_bps
+        return payload
+
+    def _store_prefetched(self, key: bytes, payload: bytes | None) -> bytes | None:
+        with self._lock:
+            self._inflight_reads.pop(key, None)
+            if payload is None or self._closed:
+                return payload
+            size = len(payload)
+            if size > self._max_prefetch_bytes:
+                return payload
+            old = self._prefetch_cache.pop(key, None)
+            if old is not None:
+                self._prefetch_bytes = max(0, self._prefetch_bytes - len(old))
+            while self._prefetch_cache and self._prefetch_bytes + size > self._max_prefetch_bytes:
+                _, evicted = self._prefetch_cache.popitem(last=False)
+                self._prefetch_bytes = max(0, self._prefetch_bytes - len(evicted))
+            self._prefetch_cache[key] = payload
+            self._prefetch_bytes += size
+        return payload
+
+    def _prefetch_task(self, key: bytes) -> bytes | None:
+        payload = self._read_from_store(key)
+        return self._store_prefetched(key, payload)
+
+    def prefetch(self, digests: Sequence[bytes]) -> bool:
+        """Queue missing on-disk reads on a background pool; return True once ready."""
+        if not digests:
+            return True
+        with self._lock:
+            if self._closed:
+                return True
+        ready = True
+        to_submit: list[bytes] = []
+        for digest in digests:
+            key = self._key(digest)
+            with self._lock:
+                if self._closed:
+                    return True
+                if key in self._pending:
+                    continue
+                if key in self._prefetch_cache:
+                    self._prefetch_cache.move_to_end(key)
+                    continue
+                if key in self._inflight_reads:
+                    ready = False
+                    continue
+                if self._prefetch_bytes >= self._max_prefetch_bytes and to_submit:
+                    break
+            if self.store.contains_block(key):
+                to_submit.append(key)
+                ready = False
+        if not to_submit:
+            return ready
+        with self._lock:
+            if self._closed:
+                return True
+            reader = self._ensure_reader()
+            for key in to_submit:
+                if key in self._prefetch_cache or key in self._inflight_reads:
+                    continue
+                if key in self._pending:
+                    continue
+                fut = reader.submit(self._prefetch_task, key)
+                self._inflight_reads[key] = fut
+                ready = False
+        return ready
+
     def read(self, digest: bytes) -> bytes | None:
-        """Check pending queue, then CRC and embedded key on SSD before reserving VRAM."""
+        """Check prefetch cache, in-flight read, pending queue, then CRC/key on SSD."""
         key = self._key(digest)
+        with self._lock:
+            prefetched = self._prefetch_cache.pop(key, None)
+            if prefetched is not None:
+                self._prefetch_bytes = max(0, self._prefetch_bytes - len(prefetched))
+                self._read_hits_disk += 1
+                self._bytes_read += len(prefetched)
+                return prefetched
+            inflight = self._inflight_reads.get(key)
+        if inflight is not None:
+            raw = inflight.result()
+            with self._lock:
+                popped = self._prefetch_cache.pop(key, None)
+                if popped is not None:
+                    self._prefetch_bytes = max(0, self._prefetch_bytes - len(popped))
+                    raw = popped
+                if raw is not None:
+                    self._read_hits_disk += 1
+                    self._bytes_read += len(raw)
+                return raw
+
         with self._lock:
             pending = self._pending.get(key)
             if pending is not None and isinstance(pending[0], _StagedBuffer):
@@ -465,27 +590,11 @@ class DiskPrefix:
                 self._bytes_read += len(raw)
             return raw
 
-        t0 = time.perf_counter()
-        try:
-            record = self.store.get_block(key)
-        except OSError as exc:
-            _LOG.warning("disk KV read failed (%s)", exc)
+        payload = self._read_from_store(key)
+        if payload is not None:
             with self._lock:
-                self._read_misses += 1
-            return None
-        elapsed = max(time.perf_counter() - t0, 1e-6)
-        if record is None or not record.startswith(key):
-            with self._lock:
-                self._read_misses += 1
-            return None
-        payload = record[len(key) :]
-        with self._lock:
-            self._read_hits_disk += 1
-            self._bytes_read += len(payload)
-            self._read_ms_total += elapsed * 1000.0
-            if len(payload) >= 32 * 1024:
-                inst_bps = len(payload) / elapsed
-                self._ewma_ssd_read_bps = 0.7 * self._ewma_ssd_read_bps + 0.3 * inst_bps
+                self._read_hits_disk += 1
+                self._bytes_read += len(payload)
         return payload
 
     def read_raw(self, digest: bytes) -> bytes | None:
@@ -511,13 +620,13 @@ class DiskPrefix:
             else:
                 self._ewma_prefill_tps = 0.7 * self._ewma_prefill_tps + 0.3 * tps
 
-    def should_restore(
+    def will_restore(
         self,
         num_blocks: int,
         bytes_per_block: int,
         block_size: int,
     ) -> bool:
-        """Return True when estimated SSD+H2D restore beats cold prefill (T_resume < T_cold)."""
+        """Pure cost check: True when estimated SSD+H2D restore beats cold prefill."""
         if num_blocks <= 0 or bytes_per_block <= 0 or block_size <= 0:
             return False
         with self._lock:
@@ -529,7 +638,18 @@ class DiskPrefix:
         total_bytes = num_blocks * bytes_per_block
         est_resume_s = (total_bytes / max(ssd_bps, 1e6)) + (total_bytes / max(h2d_bps, 1e6))
         est_cold_s = (num_blocks * block_size) / max(prefill_tps, 1.0)
-        if est_resume_s < self._cost_ratio * est_cold_s:
+        return est_resume_s < self._cost_ratio * est_cold_s
+
+    def should_restore(
+        self,
+        num_blocks: int,
+        bytes_per_block: int,
+        block_size: int,
+    ) -> bool:
+        """Return True when estimated SSD+H2D restore beats cold prefill (T_resume < T_cold)."""
+        if num_blocks <= 0 or bytes_per_block <= 0 or block_size <= 0:
+            return False
+        if self.will_restore(num_blocks, bytes_per_block, block_size):
             return True
         with self._lock:
             self._cost_gate_skips += 1
@@ -550,7 +670,13 @@ class DiskPrefix:
             self._queue.put(None)
             self._worker.join()
             self._worker = None
+        if self._reader is not None:
+            self._reader.shutdown(wait=True, cancel_futures=True)
+            self._reader = None
         with self._lock:
+            self._inflight_reads.clear()
+            self._prefetch_cache.clear()
+            self._prefetch_bytes = 0
             self._staging_pool.clear()
             self._staging_pool_bytes = 0
             self._staging_pool_count = 0
@@ -595,3 +721,63 @@ class DiskPrefix:
             with self._lock:
                 self._ewma_h2d_bps = 0.7 * self._ewma_h2d_bps + 0.3 * rate
         return True
+
+    def restore_batch(
+        self,
+        payloads: Sequence[bytes],
+        targets: Sequence[tuple[Tensor, Tensor]],
+    ) -> int:
+        """Restore a contiguous run of blocks via pooled pinned buffers and async H2D."""
+        if not payloads:
+            return 0
+        if len(payloads) != len(targets):
+            raise ValueError("payloads and targets must have the same length")
+        torch = require_torch(capability="disk_kv")
+        device = targets[0][0].device
+        if device.type != "cuda":
+            restored = 0
+            for payload, blocks in zip(payloads, targets, strict=True):
+                if not self.restore(payload, blocks):
+                    break
+                restored += 1
+            return restored
+
+        began = time.perf_counter()
+        stream = torch.cuda.current_stream(device)
+        restored = 0
+        total_bytes_done = 0
+        last_event: Any = None
+        staged_pairs: list[tuple[Tensor, Any]] = []
+        try:
+            for payload, blocks in zip(payloads, targets, strict=True):
+                expected = sum(int(t.numel()) * int(t.element_size()) for t in blocks)
+                if len(payload) != expected:
+                    break
+                staged = self._acquire_staging_buffer(expected)
+                mv = memoryview(staged.numpy())[:expected]
+                mv[:] = payload
+                del mv
+                start = 0
+                for tensor in blocks:
+                    end = start + int(tensor.numel()) * int(tensor.element_size())
+                    tensor.copy_(
+                        staged[start:end].view(tensor.dtype).reshape(tensor.shape),
+                        non_blocking=True,
+                    )
+                    start = end
+                ev = stream.record_event()
+                staged_pairs.append((staged, ev))
+                last_event = ev
+                restored += 1
+                total_bytes_done += expected
+        finally:
+            if last_event is not None:
+                last_event.synchronize()
+            with self._lock:
+                for staged, ev in staged_pairs:
+                    self._return_staging_buffer_locked(staged, ev)
+        if total_bytes_done >= 32 * 1024:
+            rate = total_bytes_done / max(time.perf_counter() - began, 1e-6)
+            with self._lock:
+                self._ewma_h2d_bps = 0.7 * self._ewma_h2d_bps + 0.3 * rate
+        return restored
