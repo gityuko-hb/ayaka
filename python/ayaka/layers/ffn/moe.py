@@ -204,11 +204,12 @@ class MoEBlock(nn.Module):
         ids: torch.Tensor,
     ) -> torch.Tensor:
         gate_up, down = self.experts.stacked()
-        indexed_rows = None
+        indexed_rows = grouped_rows = None
         if rows.is_cuda:
+            from ayaka.ops.backends.triton.moe_grouped import grouped_fp8_moe_rows
             from ayaka.ops.backends.triton.moe_offload import triton_indexed_moe_rows
 
-            indexed_rows = triton_indexed_moe_rows
+            indexed_rows, grouped_rows = triton_indexed_moe_rows, grouped_fp8_moe_rows
         if pool.graph_split is not None:
             return pool.dispatch_split(
                 self.layer_id,
@@ -244,6 +245,7 @@ class MoEBlock(nn.Module):
             self._moe.expert_rows,
             scales=self.expert_scales(),
             indexed_rows=indexed_rows,
+            grouped_rows=grouped_rows,
         )
 
     def _offload(

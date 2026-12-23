@@ -24,6 +24,8 @@ __all__ = ["ExpertPool", "PagedExpertPool", "PagedExpertStats"]
 _GATHER_MAX_ROUTES: Final = 32
 #: Mean routes per expert up to which an eager group runs in the indexed kernel.
 _INDEXED_MAX_ROUTES_PER_EXPERT: Final = 2.0
+#: Most rows of one expert that a program of the grouped FP8 kernels takes.
+_TILE_ROWS: Final = 32
 
 
 class _IndexedRows(Protocol):
@@ -38,6 +40,20 @@ class _IndexedRows(Protocol):
         *,
         gate_up_scale: torch.Tensor | None,
         down_scale: torch.Tensor | None,
+    ) -> torch.Tensor | None: ...
+
+
+class _GroupedRows(Protocol):
+    def __call__(
+        self,
+        rows: torch.Tensor,
+        tokens: torch.Tensor,
+        tiles: torch.Tensor,
+        gate_up: torch.Tensor,
+        down: torch.Tensor,
+        gate_up_scale: torch.Tensor,
+        down_scale: torch.Tensor,
+        /,
     ) -> torch.Tensor | None: ...
 
 
@@ -848,6 +864,7 @@ class PagedExpertPool:
         *,
         scales: tuple[torch.Tensor, torch.Tensor] | None = None,
         indexed_rows: _IndexedRows | None = None,
+        grouped_rows: _GroupedRows | None = None,
     ) -> torch.Tensor:
         """Exact MoE dispatch combining VRAM slot hits, LFU-evicted GPU misses, and optional
         Roofline host-CPU execution for cold low-batch experts.
@@ -884,6 +901,15 @@ class PagedExpertPool:
                 gpu_misses.append(expert_id)
 
         self.hits += len(hits)
+        # Choose kernel/execution path once per layer call so hits vs async DMA miss chunks
+        # never switch kernels mid-layer and drift numerically across cache states.
+        layer_avg_per_expert = ids.numel() / max(len(positions), 1)
+        use_indexed_layer = (
+            indexed_rows is not None
+            and rows.is_cuda
+            and layer_avg_per_expert <= _INDEXED_MAX_ROUTES_PER_EXPERT
+        )
+        use_in_place_layer = ids.numel() > _GATHER_MAX_ROUTES
 
         def _dequant_slot(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
             m, n = scale.shape
@@ -910,14 +936,8 @@ class PagedExpertPool:
                 slot_ids.extend([slot] * len(p_list))
             if not flat_indices:
                 return
-            num_group_routes = len(flat_indices)
-            avg_per_expert = num_group_routes / max(len(experts_group), 1)
             # Zero-copy Triton indexed kernel for decode / low-reuse batches (eliminates VRAM copy).
-            if (
-                indexed_rows is not None
-                and rows.is_cuda
-                and avg_per_expert <= _INDEXED_MAX_ROUTES_PER_EXPERT
-            ):
+            if use_indexed_layer and indexed_rows is not None:
                 idx_t = torch.tensor(flat_indices, dtype=torch.long, device=rows.device)
                 slot_t = torch.tensor(slot_ids, dtype=torch.int32, device=rows.device)
                 tok_t = idx_t // top_k
@@ -939,6 +959,31 @@ class PagedExpertPool:
                 dn_scale = self.down_scale
                 if gu_scale is None or dn_scale is None:
                     raise RuntimeError("FP8 PagedExpertPool missing block scale buffers")
+                if grouped_rows is not None and rows.is_cuda:
+                    # Prefill: two launches for the group, on the weights where they lie.
+                    tiles: list[tuple[int, int, int]] = []
+                    first = 0
+                    for eid in experts_group:
+                        slot = self._key_to_slot[layer_idx, eid]
+                        stop = first + len(positions[eid])
+                        tiles.extend(
+                            (slot, at, min(_TILE_ROWS, stop - at))
+                            for at in range(first, stop, _TILE_ROWS)
+                        )
+                        first = stop
+                    order = torch.tensor(flat_indices, dtype=torch.int32, device=rows.device)
+                    vals = grouped_rows(
+                        rows,
+                        order // top_k,
+                        torch.tensor(tiles, dtype=torch.int32, device=rows.device),
+                        self.gate_up,
+                        self.down,
+                        gu_scale,
+                        dn_scale,
+                    )
+                    if vals is not None:
+                        each.index_copy_(0, order.long(), vals)
+                        return
                 inner = self.intermediate_size
                 for eid in experts_group:
                     slot = self._key_to_slot[layer_idx, eid]
@@ -950,7 +995,7 @@ class PagedExpertPool:
                     act = functional.silu(hidden[..., :inner]) * hidden[..., inner:]
                     each.index_copy_(0, sub_idx, functional.linear(act, dn_w))
                 return
-            if num_group_routes > _GATHER_MAX_ROUTES:
+            if use_in_place_layer:
                 # Prefill: gathering would copy an expert's weights once per route. Multiply each
                 # expert's rows in place instead, as the backend does with resident experts.
                 inner = self.intermediate_size
