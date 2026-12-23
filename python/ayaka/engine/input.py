@@ -150,6 +150,8 @@ class InputProcessor:
         prediction_ids = self._tokenize_prediction(request.prediction)
         if prediction_ids:
             tokenized = replace(tokenized, prediction_token_ids=prediction_ids)
+        if request.reasoning_budget is not None:
+            tokenized = replace(tokenized, reasoning_budget=request.reasoning_budget)
         if request.structured is None:
             return tokenized
         # Compiled after tokenizing, so a prompt that does not fit is refused without compiling.

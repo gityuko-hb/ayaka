@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from ayaka.core.types import RequestId, TokenId
     from ayaka.execution.graph import GraphRunner
     from ayaka.execution.inputs import InputBuilder
+    from ayaka.sampling.reasoning_budget import ReasoningBudgetRuntime
     from ayaka.sampling.structured.runtime import ConstraintRuntime
     from ayaka.scheduler.step import StepInput, StepOutput
     from ayaka.speculative.policy import DraftController
@@ -65,11 +66,13 @@ class SpeculationState:
         self,
         constraints: ConstraintRuntime,
         *,
+        reasoning_budgets: ReasoningBudgetRuntime | None = None,
         speculative: SpeculativeConfig | None = None,
         proposer: Proposer | None = None,
         controller: DraftController | None = None,
     ) -> None:
         self._constraints = constraints
+        self._reasoning_budgets = reasoning_budgets
         self.speculative = speculative
         self._proposer = proposer
         self.controller = controller
@@ -276,22 +279,28 @@ class SpeculationState:
         return plan
 
     def window_masked(self, step: StepInput, drafts: Sequence[Sequence[TokenId]]) -> bool:
-        """Whether any row of a verify window has a grammar mask.
+        """Whether any row of a verify window has a grammar or reasoning-budget mask.
 
-        A lazy grammar may be free at the first row and start inside the drafts (its trigger is
-        a draft), so every row is checked, not only the first. A captured verify graph applies no
+        A lazy grammar or reasoning budget may be free at the first row and start inside the
+        drafts, so every row is checked, not only the first. A captured verify graph applies no
         mask, so such a window runs eagerly, where each row gets its mask.
         """
         constraints = self._constraints
-        if not len(constraints):
+        budgets = self._reasoning_budgets
+        has_constraints = bool(len(constraints))
+        has_budgets = budgets is not None and bool(len(budgets))
+        if not has_constraints and not has_budgets:
             return False
         for index, request_id in enumerate(step.request_ids):
-            if request_id not in constraints:
-                continue
             given = drafts[index] if index < len(drafts) else ()
-            window = constraints.window_masks(request_id, given)
-            if window is not None and any(mask is not None for mask in window):
-                return True
+            if has_constraints and request_id in constraints:
+                window = constraints.window_masks(request_id, given)
+                if window is not None and any(mask is not None for mask in window):
+                    return True
+            if has_budgets and budgets is not None and request_id in budgets:
+                window = budgets.window_masks(request_id, given)
+                if window is not None and any(mask is not None for mask in window):
+                    return True
         return False
 
     def capture_draft_graphs(self, builder: InputBuilder, pool: object) -> int:
@@ -364,22 +373,27 @@ class SpeculationState:
             if sink is not None:
                 sink.clear()
 
+    def _valid_draft_prefix(self, request_id: RequestId, tokens: Sequence[TokenId]) -> bool:
+        if not self._constraints.validate_tokens(request_id, tokens):
+            return False
+        budgets = self._reasoning_budgets
+        return True if budgets is None else budgets.validate_tokens(request_id, tokens)
+
     def _grammar_prefix(self, request_id: RequestId, proposal: Proposal) -> Proposal:
-        """``proposal`` cut before its first token the request's grammar refuses.
+        """``proposal`` cut before its first token the request's grammar or budget refuses.
 
         A refused draft would be rejected by verification anyway (its row's mask excludes it);
-        cutting it here saves the rows. ``validate_tokens`` leaves the committed grammar state as
-        it was, and a prefix of a valid continuation is valid, so a binary search finds the
+        cutting it here saves the rows. ``validate_tokens`` leaves the committed state as it
+        was, and a prefix of a valid continuation is valid, so a binary search finds the
         longest valid prefix.
         """
-        constraints = self._constraints
         tokens = proposal.tokens
-        if constraints.validate_tokens(request_id, tokens):
+        if self._valid_draft_prefix(request_id, tokens):
             return proposal
         valid, invalid = 0, len(tokens)
         while invalid - valid > 1:
             middle = (valid + invalid) // 2
-            if constraints.validate_tokens(request_id, tokens[:middle]):
+            if self._valid_draft_prefix(request_id, tokens[:middle]):
                 valid = middle
             else:
                 invalid = middle

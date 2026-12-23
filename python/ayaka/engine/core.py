@@ -368,7 +368,9 @@ class EngineCore:
                 request.request_id,
                 request.prompt_token_ids,
                 sampling=request.sampling,
-                has_constraint=request.constraint_id is not None,
+                has_constraint=(
+                    request.constraint_id is not None or request.reasoning_budget is not None
+                ),
                 prediction=request.prediction_token_ids,
             )
             self.runner.register_sealkv_prompt(
@@ -377,6 +379,8 @@ class EngineCore:
                 salt=request.cache_salt,
             )
         except BaseException:
+            self.runner.constraints.drop(request.request_id)
+            self.runner.reasoning_budgets.drop(request.request_id)
             self.runner.release_sealkv(request.request_id)
             self.runner.release_speculative(request.request_id)
             self._scheduler.abort(request.request_id, FinishReason.CANCELLED)
@@ -387,10 +391,17 @@ class EngineCore:
                 self._recorder.admitted(request)
 
     def _admit_constraint(self, request: TokenizedRequest) -> None:
-        """Start the request's output constraint from its compiled grammar, if it has one."""
+        """Start the request's output constraint and reasoning budget, if present."""
         if request.constraint_id is not None and request.structured is not None:
             matcher = self._input.compiler.matcher(request.constraint_id, request.structured)
             self.runner.constraints.admit(request.request_id, matcher)
+        if request.reasoning_budget is not None:
+            from ayaka.sampling.reasoning_budget import ReasoningBudgetController
+
+            controller = ReasoningBudgetController(
+                request.reasoning_budget, self.runner.model.config.vocab_size
+            )
+            self.runner.reasoning_budgets.admit(request.request_id, controller)
 
     def _admit_family(self, request: TokenizedRequest, stream: bool) -> None:
         """Queue the ``n`` sequences of a request as siblings; all of them or none."""
@@ -432,7 +443,9 @@ class EngineCore:
                     child.request_id,
                     child.prompt_token_ids,
                     sampling=child.sampling,
-                    has_constraint=child.constraint_id is not None,
+                    has_constraint=(
+                        child.constraint_id is not None or child.reasoning_budget is not None
+                    ),
                     prediction=child.prediction_token_ids,
                 )
                 self.runner.register_sealkv_prompt(
@@ -442,6 +455,8 @@ class EngineCore:
                 )
         except BaseException:
             for child_id in added:
+                self.runner.constraints.drop(child_id)
+                self.runner.reasoning_budgets.drop(child_id)
                 self.runner.release_sealkv(child_id)
                 self.runner.release_speculative(child_id)
                 self._scheduler.abort(child_id, FinishReason.CANCELLED)
@@ -814,19 +829,22 @@ class EngineCore:
         runner = self.runner
         penalties = runner.penalties
         constraints = runner.constraints
+        budgets = runner.reasoning_budgets
         has_spec = runner.proposer is not None
         has_sealkv = runner.sealkv_manager is not None
         while events := self._scheduler.take_events():
-            if len(penalties) or len(constraints) or has_spec or has_sealkv:
+            if len(penalties) or len(constraints) or len(budgets) or has_spec or has_sealkv:
                 for event in events:
                     if event.finished:
                         penalties.drop(event.request_id)
                         constraints.drop(event.request_id)
+                        budgets.drop(event.request_id)
                         runner.release_speculative(event.request_id)
                         runner.release_sealkv(event.request_id)
                     elif event.token_ids:
                         penalties.commit(event.request_id, event.token_ids)
                         constraints.accept(event.request_id, event.token_ids)
+                        budgets.accept(event.request_id, event.token_ids)
                         runner.commit_speculative(event.request_id, event.token_ids)
                         runner.commit_sealkv(event.request_id, event.token_ids)
             if self._output_thread is not None:

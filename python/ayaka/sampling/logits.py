@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from ayaka.core.params import SamplingParams
     from ayaka.core.types import RequestId, TokenId
     from ayaka.sampling.penalties import PenaltyStates
+    from ayaka.sampling.reasoning_budget import ReasoningBudgetRuntime
     from ayaka.sampling.structured.runtime import ConstraintRuntime
 
 __all__ = ["LogitControls", "LogitRow", "LogprobRequest", "build_controls", "needs_controls"]
@@ -136,6 +137,7 @@ def build_controls(
     penalties: PenaltyStates | None,
     device: torch.device | str,
     constraints: ConstraintRuntime | None = None,
+    reasoning_budgets: ReasoningBudgetRuntime | None = None,
     draft_tokens: Mapping[RequestId, Sequence[TokenId]] | None = None,
 ) -> LogitControls | None:
     """The transforms of a step, or ``None`` when no row asks for one.
@@ -155,24 +157,9 @@ def build_controls(
     has_eos = bool(eos_token_ids)
     structural: list[NDArray[np.uint32] | None] = [None] * len(rows)
     if constraints is not None and len(constraints):
-        windows: dict[RequestId, list[NDArray[np.uint32] | None]] = {}
-        offsets: dict[RequestId, int] = {}
-        for index, row in enumerate(rows):
-            rid = row.request_id
-            window = windows.get(rid)
-            if window is None:
-                drafts = draft_tokens.get(rid, ()) if draft_tokens is not None else ()
-                window = constraints.window_masks(rid, drafts)
-                if window is None:
-                    windows[rid] = []
-                    offsets[rid] = 0
-                    continue
-                windows[rid] = window
-                offsets[rid] = 0
-            offset = offsets[rid]
-            if offset < len(window):
-                structural[index] = window[offset]
-                offsets[rid] = offset + 1
+        _merge_window_masks(structural, rows, constraints, draft_tokens)
+    if reasoning_budgets is not None and len(reasoning_budgets):
+        _merge_window_masks(structural, rows, reasoning_budgets, draft_tokens)
     if all(mask is None for mask in structural) and not any(
         needs_controls(row.params, row.produced, has_eos=has_eos) for row in rows
     ):
@@ -183,6 +170,42 @@ def build_controls(
         penalties=_penalties(rows, penalties, device),
         logprobs=tuple(_logprob_request(row.params) for row in rows),
     )
+
+
+def _merge_window_masks(
+    target: list[NDArray[np.uint32] | None],
+    rows: Sequence[LogitRow],
+    runtime: ConstraintRuntime | ReasoningBudgetRuntime,
+    draft_tokens: Mapping[RequestId, Sequence[TokenId]] | None,
+) -> None:
+    """Intersect per-row window masks from ``runtime`` into ``target`` in place."""
+    windows: dict[RequestId, list[NDArray[np.uint32] | None]] = {}
+    offsets: dict[RequestId, int] = {}
+    for index, row in enumerate(rows):
+        rid = row.request_id
+        window = windows.get(rid)
+        if window is None:
+            drafts = draft_tokens.get(rid, ()) if draft_tokens is not None else ()
+            window = runtime.window_masks(rid, drafts)
+            if window is None:
+                windows[rid] = []
+                offsets[rid] = 0
+                continue
+            windows[rid] = window
+            offsets[rid] = 0
+        offset = offsets[rid]
+        if offset < len(window):
+            mask = window[offset]
+            if mask is not None:
+                existing = target[index]
+                if existing is None:
+                    target[index] = mask
+                else:
+                    combined = np.bitwise_and(existing, mask)
+                    # Never emit an all-zero bitmask (would crash eager batches with BackendError
+                    # or corrupt CUDA-graph decode); fall back to the active forced mask.
+                    target[index] = combined if bool(combined.any()) else mask
+            offsets[rid] = offset + 1
 
 
 def _bitmask(
@@ -221,7 +244,11 @@ def _bitmask(
             if token < vocab:
                 bits[token // 32] &= ~np.uint64(1 << (token % 32)) & np.uint64(_ALL_BITS)
         if grammar is not None:
-            bits &= grammar[:words].astype(np.uint64)
+            combined = bits & grammar[:words].astype(np.uint64)
+            if bool(combined.any()):
+                bits = combined
+            elif bool(grammar[:words].any()):
+                bits = grammar[:words].astype(np.uint64)
         table[index] = bits  # every word fits in 32 bits
         masked = True
     if not masked:
