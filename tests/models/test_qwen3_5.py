@@ -324,8 +324,10 @@ def test_paged_fp8_qwen35_matches_resident_dequantization(tmp_path: Any, order: 
     from ayaka.configs.model_source import ModelSourceConfig
     from ayaka.model_loader.loader import load_model
     from ayaka.weights.quant import read_quant_format
+    from fp8_support import fp8_data
+    from gpt2_support import tensor_data
+    from safetensors_files import write_safetensors
 
-    safetensors: Any = pytest.importorskip("safetensors.torch")
     raw = _moe_config()
     raw["text_config"].update(
         hidden_size=128,
@@ -356,9 +358,16 @@ def test_paged_fp8_qwen35_matches_resident_dequantization(tmp_path: Any, order: 
         else:
             value = value * 0.05
         state[name] = value
+
+    def _encoded(tensors: dict[str, Any]) -> dict[str, Any]:
+        return {
+            name: fp8_data(value) if value.dtype == torch.float8_e4m3fn else tensor_data(value)
+            for name, value in tensors.items()
+        }
+
     (tmp_path / "config.json").write_text(json.dumps(raw), encoding="utf-8")
     if order == "single":
-        safetensors.save_file(state, str(tmp_path / "model.safetensors"))
+        write_safetensors(tmp_path / "model.safetensors", _encoded(state))
     else:
         weight_map = {}
         for idx in (1, 2):
@@ -369,7 +378,7 @@ def test_paged_fp8_qwen35_matches_resident_dequantization(tmp_path: Any, order: 
                 if name.endswith("scale_inv") == scales_only
             }
             filename = f"model-{idx:05d}-of-00002.safetensors"
-            safetensors.save_file(shard, str(tmp_path / filename))
+            write_safetensors(tmp_path / filename, _encoded(shard))
             weight_map.update(dict.fromkeys(shard, filename))
         (tmp_path / "model.safetensors.index.json").write_text(
             json.dumps({"weight_map": weight_map}), encoding="utf-8"
