@@ -46,7 +46,9 @@ class CacheConfig(ConfigMixin):
             dtype unchanged; ``"fp8"`` halves KV cache VRAM using ``float8_e4m3fn``.
         kv_fp8_scale: Static scale applied when storing and reading FP8 KV values.
         state_checkpoint_stride: Store recurrent state checkpoints every N blocks
-            on hybrid linear-attention models (>= 1).
+            on hybrid linear-attention models (>= 1), besides one near the end of every
+            prompt. Each checkpoint interrupts the prefill of every recurrent layer and
+            copies its state to the host, so a small stride makes long prompts slow.
         state_checkpoint_max_bytes: Host RAM byte ceiling for recurrent state
             checkpoints (0 disables state checkpointing).
     """
@@ -58,7 +60,7 @@ class CacheConfig(ConfigMixin):
     prefix_cache: bool = True
     kv_dtype: KVDtypeMode = "auto"
     kv_fp8_scale: float = 1.0
-    state_checkpoint_stride: int = 1
+    state_checkpoint_stride: int = 64
     state_checkpoint_max_bytes: int = 512 * 1024 * 1024
 
     def __post_init__(self) -> None:

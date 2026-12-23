@@ -115,7 +115,8 @@ class StateSlotPool:
 class StateCheckpointStore:
     """Bounded LRU store of recurrent state checkpoints indexed by block-chain digest.
 
-    Only checkpoints at block indices matching ``stride_blocks`` are retained,
+    Checkpoints are taken at block indices matching ``stride_blocks``, and near the
+    end of every prompt (``KVCacheManager.preview_state_checkpoints``),
     allowing callers to trade host RAM overhead against bounded suffix recompute
     on prefix-cache hits.
 
