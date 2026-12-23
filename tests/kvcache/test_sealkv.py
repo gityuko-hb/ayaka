@@ -66,6 +66,29 @@ def test_sealkv_spec_compression_ratios_and_effective_bits() -> None:
 
 
 @pytest.mark.unit
+def test_moe_sink_does_not_splice_different_prefill_chunks() -> None:
+    root = ChainRoot("moe", "fp16", SEALKV_K4V4_CODEC, 16, sink_blocks=2)
+    grouped = HashPrefixCache(root, moe_chunk_tokens=32)
+    parent = grouped.root("tenant")
+    tokens = list(range(64))
+    original = grouped.digests(parent, tokens)
+    # Only the last token in the first chunk differs. Its first block must
+    # also miss, otherwise the next snapshot can restore the wrong sink.
+    other = tokens.copy()
+    other[31] += 1
+    assert grouped.digests(parent, other)[0] != original[0]
+    other = tokens.copy()
+    other[63] += 1
+    changed = grouped.digests(parent, other)
+    assert changed[:2] == original[:2]
+    assert changed[2] != original[2]
+    assert grouped.digests(parent, tokens[:32]) == original[:2]
+    assert grouped.digests(parent, tokens[:16])[0] != original[0]
+    with pytest.raises(ValueError, match="block-aligned"):
+        HashPrefixCache(root, moe_chunk_tokens=17)
+
+
+@pytest.mark.unit
 def test_prefix_cache_distinguishes_sink_and_sealed_tiers() -> None:
     # 1. Existing non-SealKV ChainRoot digests must remain invariant.
     plain_a = ChainRoot("qwen3-8b", "bf16", "raw", 16)

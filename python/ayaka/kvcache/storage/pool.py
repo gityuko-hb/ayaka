@@ -33,7 +33,14 @@ class KVPool:
     (``HND``). Block 0 is the padding block and is zero-filled.
     """
 
-    def __init__(self, group: KVGroup, num_blocks: int, *, device: Any = None) -> None:
+    def __init__(
+        self,
+        group: KVGroup,
+        num_blocks: int,
+        *,
+        device: Any = None,
+        backing: tuple[Tensor, Tensor] | None = None,
+    ) -> None:
         require_int(num_blocks, "num_blocks", minimum=2)
         spec = group.spec
         torch = require_torch(capability="kv_storage")
@@ -57,6 +64,11 @@ class KVPool:
             )
         self._group = group
         self._num_blocks = num_blocks
+        if backing is not None:
+            if any(t.shape != shape or t.dtype != dtype or t.device != resolved for t in backing):
+                raise ValueError("KV backing tensors do not match pool geometry, dtype or device")
+            self._k, self._v = backing
+            return
         # torch.zeros on float8_e4m3fn creates zero-initialized FP8 KV tensors directly.
         self._k: Tensor = torch.zeros(shape, dtype=dtype, device=resolved)
         self._v: Tensor = torch.zeros(shape, dtype=dtype, device=resolved)

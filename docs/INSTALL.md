@@ -70,7 +70,8 @@ uv run python csrc/build_kernels.py --archs 86
 The script stages the shared library in the CUDA backend's `_lib` directory. Use
 `--device cuda --backends cuda,torch` to select CUDA first and keep Torch available for
 other operations. To use SealKV, choose `--kv-dtype sealkv_k4v4`, `sealkv_k4v2` or
-`sealkv_k2v2`. These modes cannot be combined with `--host-kv` or MTP speculation.
+`sealkv_k2v2`. SealKV supports `--host-kv` on CUDA with prefix caching and
+`--host-kv-codec raw`. MTP speculation is unsupported with SealKV.
 
 Use `--disk-kv-dir DIR` to persist completed non-SealKV text prefix blocks across restarts. Choose a
 private directory on trusted local storage. The cache contains sensitive model activations

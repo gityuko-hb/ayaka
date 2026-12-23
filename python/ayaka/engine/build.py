@@ -891,12 +891,30 @@ def build_engine(
                     config.host_memory.disk_kv_dir,
                     max_bytes=config.host_memory.disk_kv_max_mb * 1024 * 1024,
                 )
+            moe_chunk = (
+                max(kv.block_size, scheduler.token_budget // kv.block_size * kv.block_size)
+                if model_config.is_moe
+                else 0
+            )
             sealkv_manager = SealKVSessionManager(
                 sealkv_pool,
-                model_id=f"{config.source.fingerprint}/{model_config.fingerprint}",
-                enable_prefix_cache=config.cache.prefix_cache,
+                model_id=(
+                    f"{config.source.fingerprint}/{model_config.fingerprint}"
+                    + (f"/moe-chunk-v2/{moe_chunk}" if moe_chunk else "")
+                ),
+                moe_chunk_tokens=moe_chunk,
                 arena_log=arena_log,
+                enable_prefix_cache=config.cache.prefix_cache,
             )
+            kv.attach_sealkv(
+                sealkv_manager,
+                chunk_tokens=scheduler.token_budget,
+                whole_chunks=model_config.is_moe,
+            )
+            if config.host_memory.enabled:
+                from ayaka.engine.memory_setup import configure_host_kv
+
+                configure_host_kv(kv, [sealkv_pool.raw_pool_view(group)], config)
             sealkv_layer_ids = group.layer_ids
         verify_scratch = None
         if state_group is not None and state_group.spec.supports_verify and proposer is not None:
