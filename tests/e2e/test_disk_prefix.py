@@ -1622,3 +1622,92 @@ def test_sealkv_snapshot_metrics_gated_on_logical_pool_and_cost_gate(tmp_path: P
             kv._pools[0].free_chain(filler_ids)
     finally:
         disk.close()
+
+
+@pytest.mark.unit
+def test_disk_restore_does_not_block_inflight_decode_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In-flight decoding request keeps stepping while another request's disk read is blocked."""
+    from ayaka.core.request import GenerateRequest
+    from ayaka.kvcache.disk_store import DiskKVStore
+
+    src = tmp_path / "model"
+    write_tiny_gpt2(src, seed=13)
+    disk_dir = tmp_path / "disk"
+    cfg = replace(
+        tiny_engine_config(src, block_size=4, num_blocks=65, max_tokens_per_step=32),
+        host_memory=HostMemoryConfig(disk_kv_dir=str(disk_dir), disk_kv_max_mb=8),
+    )
+    prompt_a = "short decode"
+    prompt_b = "abcdefgh" * 8  # 64 chars -> 16 full blocks
+    sp_a = SamplingParams(temperature=0.0, max_tokens=16, ignore_eos=True)
+    sp_b = SamplingParams(temperature=0.0, max_tokens=4, ignore_eos=True)
+
+    # 1. Populate disk with prompt_b and capture cold greedy token ids.
+    cold_engine = build_engine(cfg, tokenizer=tiny_tokenizer())
+    try:
+        cold_engine.add_request(
+            GenerateRequest(request_id=RequestId("b-cold"), prompt=prompt_b, sampling=sp_b)
+        )
+        cold_b_ids: list[int] = []
+        while cold_engine.has_unfinished:
+            for out in cold_engine.step():
+                if out.request_id == RequestId("b-cold") and out.outputs:
+                    cold_b_ids.extend(out.outputs[0].token_ids)
+        assert cold_engine.kv.disk_prefix is not None
+        cold_engine.kv.disk_prefix.flush()
+    finally:
+        cold_engine.shutdown()
+
+    # 2. Restart against the same disk dir and block get_block on a threading.Event.
+    entered = threading.Event()
+    release = threading.Event()
+    real_get_block = DiskKVStore.get_block
+
+    def gated_get_block(self: DiskKVStore, digest: bytes) -> bytes | None:
+        entered.set()
+        assert release.wait(timeout=10.0), "test timed out waiting to release disk read"
+        return real_get_block(self, digest)
+
+    monkeypatch.setattr(DiskKVStore, "get_block", gated_get_block)
+    engine = build_engine(cfg, tokenizer=tiny_tokenizer())
+    try:
+        rid_a = RequestId("req-a")
+        rid_b = RequestId("req-b")
+        engine.add_request(
+            GenerateRequest(request_id=rid_a, prompt=prompt_a, sampling=sp_a), stream=True
+        )
+        a_tokens = 0
+        for _ in range(10):
+            for out in engine.step():
+                if out.request_id == rid_a and out.outputs:
+                    a_tokens += len(out.outputs[0].token_ids)
+            if a_tokens >= 2:
+                break
+        assert a_tokens >= 2
+
+        # Add req-b whose prefix is on disk; req-a must keep emitting tokens while get_block blocks.
+        engine.add_request(
+            GenerateRequest(request_id=rid_b, prompt=prompt_b, sampling=sp_b), stream=True
+        )
+        a_during_block = 0
+        for _ in range(4):
+            for out in engine.step():
+                if out.request_id == rid_a and out.outputs:
+                    a_during_block += len(out.outputs[0].token_ids)
+        assert entered.wait(timeout=5.0), "background disk read never started"
+        assert a_during_block >= 4, f"req-a stalled while disk read was blocked: {a_during_block}"
+
+        # Release disk reads and confirm req-b restores from disk with exact greedy parity.
+        release.set()
+        b_ids: list[int] = []
+        while engine.has_unfinished:
+            for out in engine.step():
+                if out.request_id == rid_b and out.outputs:
+                    b_ids.extend(out.outputs[0].token_ids)
+        assert engine.kv.tier_stats().disk_promoted_blocks > 0
+        assert b_ids == cold_b_ids
+    finally:
+        release.set()
+        engine.shutdown()

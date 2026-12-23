@@ -167,6 +167,12 @@ def _plan_prefill_entries(
         while roster.preempted and remaining > 0 and len(roster.running) < max_running:
             resuming = next(iter(roster.preempted.values()))
             tokens = resuming.prefill_tokens()
+            if (
+                roster.running
+                and resuming.prefix_cache
+                and not kv.prepare_disk_prefix(tokens, resuming.cache_salt)
+            ):
+                break
             match = (
                 kv.match_and_promote_prefix(tokens, resuming.cache_salt)
                 if resuming.prefix_cache
@@ -209,6 +215,12 @@ def _plan_prefill_entries(
                 break
             head = queue.peek()
             if head is None or _waits_for_sibling(roster, head):
+                break
+            if (
+                roster.running
+                and head.prefix_cache
+                and not kv.prepare_disk_prefix(head.prompt, head.cache_salt)
+            ):
                 break
             match = (
                 kv.match_and_promote_prefix(head.prompt, head.cache_salt)

@@ -587,6 +587,121 @@ class KVCacheManager:
             else PrefixMatch.miss(match.root, match.digests, len(self._pools))
         )
 
+    def prepare_disk_prefix(self, token_ids: Sequence[TokenId], salt: str | None = None) -> bool:
+        """Start background disk reads for a prefix; return True once ready (or nothing to read)."""
+        disk = self._disk
+        if disk is None or self._prefix is None:
+            return True
+        if self._storage_pools is None and self._sealkv is None:
+            return True
+        if self._state_slots is not None and self._state_checkpoints is None:
+            return True
+        match = self.match_prefix(token_ids, salt)
+        if match is None:
+            return True
+        digests = match.digests
+        limit = len(digests) - int(len(digests) * self._block_size >= len(token_ids))
+        if limit <= match.num_blocks:
+            return True
+        if self._state_slots is not None and self._state_checkpoints is not None:
+            ckpts = self._state_checkpoints
+            last = next(
+                (
+                    k
+                    for k in range(limit - 1, match.num_blocks - 1, -1)
+                    if ckpts.contains(digests[k])
+                ),
+                -1,
+            )
+            if last < 0:
+                return True
+            limit = last + 1
+        if self._sealkv is not None:
+            return self._sealkv.prepare_disk_prefix(
+                disk, digests[:limit], chunk_tokens=self._seal_chunk
+            )
+        storage = self._storage_pools
+        if storage is None:
+            return True
+        host = self._host_store
+        bytes_per_block = sum(p.group.spec.bytes_per_block() for p in storage)
+        prefer_disk_over_lossy_host = (
+            host is not None and not host.is_lossless and bytes_per_block > 0
+        )
+        idx = match.num_blocks
+        while idx < limit:
+            if any(p.lookup(digests[idx]) is not None for p in self._pools):
+                idx += 1
+                continue
+            if host is not None and not prefer_disk_over_lossy_host and host.has(digests[idx]):
+                idx += 1
+                continue
+            break
+        if idx >= limit or not disk.has(digests[idx]):
+            return True
+        max_free = min(p.free_count for p in self._pools)
+        ssd_end = idx
+        while ssd_end < limit and (ssd_end - idx) < max_free:
+            d = digests[ssd_end]
+            if any(p.lookup(d) is not None for p in self._pools):
+                break
+            if host is not None and not prefer_disk_over_lossy_host and host.has(d):
+                break
+            if not disk.has(d):
+                break
+            ssd_end += 1
+        ssd_run = ssd_end - idx
+        if ssd_run <= 0:
+            return True
+        if not disk.will_restore(ssd_run, bytes_per_block, self._block_size):
+            return True
+        chunk_cap = max(1, disk.max_prefetch_bytes // max(1, bytes_per_block))
+        if ssd_run <= chunk_cap:
+            return disk.prefetch(digests[idx:ssd_end])
+        chunk = digests[idx : idx + chunk_cap]
+        if not disk.prefetch(chunk):
+            return False
+        if idx != match.num_blocks or self._state_slots is not None:
+            return True
+        # Prefix exceeds the prefetch cache budget: promote this ready chunk into VRAM now,
+        # then queue the next chunk in the background so large restores never livelock.
+        promoted_count = self._promote_prefetched_chunk(disk, storage, chunk)
+        if promoted_count <= 0:
+            return True
+        next_start = idx + promoted_count
+        if next_start >= ssd_end:
+            return True
+        next_end = min(ssd_end, next_start + chunk_cap)
+        disk.prefetch(digests[next_start:next_end])
+        return False
+
+    def _promote_prefetched_chunk(
+        self,
+        disk: DiskPrefix,
+        storage: Sequence[KVPool],
+        chunk: Sequence[bytes],
+    ) -> int:
+        held: list[tuple[BlockPool, int]] = []
+        matched: list[list[int]] = [[] for _ in self._pools]
+        entries: list[tuple[bytes, bytes, list[int]]] = []
+        try:
+            for d in chunk:
+                payload = disk.read(d)
+                if payload is None:
+                    break
+                row_ids = [pool.allocate() for pool in self._pools]
+                for pool, bid in zip(self._pools, row_ids, strict=True):
+                    held.append((pool, bid))
+                entries.append((d, payload, row_ids))
+            if not entries:
+                return 0
+            before = self._disk_promoted_blocks
+            self._flush_disk_batch(disk, storage, entries, matched)
+            return self._disk_promoted_blocks - before
+        finally:
+            for pool, bid in held:
+                pool.free(bid)
+
     def match_and_promote_prefix(
         self, token_ids: Sequence[TokenId], salt: str | None
     ) -> PrefixMatch | None:
@@ -820,10 +935,17 @@ class KVCacheManager:
             if not disk.should_restore(ssd_run, bytes_per_block, self._block_size):
                 self._cost_gate_skips += 1
                 break
+            pending_entries: list[tuple[bytes, bytes, list[int]]] = []
             progressed = False
             for d in digests[idx:ssd_end]:
                 payload = disk.read(d)
                 if payload is None:
+                    if pending_entries:
+                        if not self._flush_disk_batch(disk, storage, pending_entries, matched):
+                            return
+                        idx += len(pending_entries)
+                        pending_entries.clear()
+                        progressed = True
                     # Fallback to lossy host RAM if disk entry was corrupt/missing.
                     if host is not None and host.has(d):
                         with host.protect((d,)):
@@ -843,16 +965,32 @@ class KVCacheManager:
                 row_ids = [pool.allocate() for pool in self._pools]
                 for pool, bid in zip(self._pools, row_ids, strict=True):
                     held.append((pool, bid))
-                if not disk.restore(payload, storage[0].block_tensors(row_ids[0])):
+                pending_entries.append((d, payload, row_ids))
+            if pending_entries:
+                if not self._flush_disk_batch(disk, storage, pending_entries, matched):
                     return
-                if not self._register_promoted_row(d, row_ids, matched):
-                    return
-                self._disk_promoted_blocks += 1
-                self._disk_promoted_bytes += len(payload)
-                idx += 1
+                idx += len(pending_entries)
                 progressed = True
             if not progressed:
                 break
+
+    def _flush_disk_batch(
+        self,
+        disk: DiskPrefix,
+        storage: Sequence[KVPool],
+        entries: Sequence[tuple[bytes, bytes, list[int]]],
+        matched: list[list[int]],
+    ) -> bool:
+        """Copy prefetched disk payloads to VRAM with pinned H2D and register them."""
+        payloads = [p for _, p, _ in entries]
+        targets = [storage[0].block_tensors(rids[0]) for _, _, rids in entries]
+        restored = disk.restore_batch(payloads, targets)
+        for (d, payload, row_ids), _ in zip(entries[:restored], range(restored), strict=True):
+            if not self._register_promoted_row(d, row_ids, matched):
+                return False
+            self._disk_promoted_blocks += 1
+            self._disk_promoted_bytes += len(payload)
+        return restored == len(entries)
 
     def _prefix_block_ids(
         self, token_ids: Sequence[TokenId], salt: str | None = None

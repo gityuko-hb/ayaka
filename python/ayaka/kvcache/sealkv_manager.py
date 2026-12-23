@@ -860,6 +860,79 @@ class SealKVSessionManager:
             self._raw_blocks.free_chain(held_raw)
             self._sealed_blocks.free_chain(held_sealed)
 
+    def prepare_disk_prefix(
+        self,
+        disk: DiskPrefix | None,
+        digests: Sequence[bytes],
+        *,
+        chunk_tokens: int,
+    ) -> bool:
+        """Prefetch the longest matching SealKV snapshot manifest and missing blocks."""
+        if disk is None or len(digests) <= self._spec.sink_blocks:
+            return True
+        for k in range(len(digests) - 1, self._spec.sink_blocks - 1, -1):
+            tail = digests[k]
+            snap = self._snapshots.get(tail)
+            if snap is None:
+                manifest_key = _snap_key(tail, chunk_tokens, k + 1)
+                if not disk.has(manifest_key):
+                    continue
+                if not disk.prefetch((manifest_key,)):
+                    return False
+                raw_manifest = disk.read_raw(manifest_key)
+                if raw_manifest is None:
+                    continue
+                unpacked = _SealKVSnapshot.unpack(raw_manifest)
+                if (
+                    unpacked is None
+                    or unpacked.num_blocks != k + 1
+                    or unpacked.sink_count != self._spec.sink_blocks
+                    or unpacked.middle_end
+                    != max(self._spec.sink_blocks, k + 1 - self._spec.window_blocks)
+                    or unpacked.chunk_tokens != chunk_tokens
+                    or unpacked.digests != tuple(digests[: k + 1])
+                ):
+                    continue
+                snap = unpacked
+                self._put_snapshot(snap)
+            if (
+                snap.num_blocks == k + 1
+                and snap.chunk_tokens == chunk_tokens
+                and snap.digests == tuple(digests[: k + 1])
+            ):
+                tail = snap.digests[-1]
+                raw_keys = list(snap.digests[: snap.sink_count]) + [
+                    _win_key(tail, i) for i in range(snap.middle_end, snap.num_blocks)
+                ]
+                mid_keys = [
+                    _mid_key(snap.digests[i]) for i in range(snap.sink_count, snap.middle_end)
+                ]
+                missing_raw = [
+                    rkey
+                    for rkey in raw_keys
+                    if self._lookup_raw_block(rkey) is None
+                    and self._raw_lookup_host_key(rkey) is None
+                ]
+                missing_mid = [
+                    mkey
+                    for mkey in mid_keys
+                    if self._sealed_blocks.lookup(mkey) is None and mkey not in self._host_sealed
+                ]
+                if not missing_raw and not missing_mid:
+                    return True
+                est_blocks = len(missing_raw) + len(missing_mid)
+                total_bytes = (
+                    len(missing_raw) * self.raw_block_bytes
+                    + len(missing_mid) * self.sealed_block_bytes
+                )
+                avg_bytes = max(1, total_bytes // est_blocks)
+                if total_bytes > disk.max_prefetch_bytes:
+                    return True
+                if not disk.will_restore(est_blocks, avg_bytes, SEALKV_BLOCK_SIZE):
+                    return True
+                return disk.prefetch([*missing_raw, *missing_mid])
+        return True
+
     def promote_prefix(
         self,
         disk: DiskPrefix | None,
