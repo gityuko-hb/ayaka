@@ -121,7 +121,7 @@ def test_a_paged_fp8_prefill_is_invariant_to_cache_residency_and_async_dma() -> 
     def unused(*_: Any) -> Any:
         raise AssertionError("FP8 experts do not gather weight copies")
 
-    def run_dispatch(*, slots: int, prestage: list[int], async_dma: bool) -> Any:
+    def run_dispatch(*, slots: int, prestage: list[int], async_dma: bool) -> tuple[Any, list[str]]:
         pool = PagedExpertPool(
             slots, 1, num_experts, _HIDDEN, _INNER, dtype=torch.bfloat16, device="cuda", fp8=True
         )
@@ -129,7 +129,17 @@ def test_a_paged_fp8_prefill_is_invariant_to_cache_residency_and_async_dma() -> 
             pool._dma_stream = None
         if prestage:
             pool.stage_experts(0, prestage, gu, dn, scales=scales)
-        return pool.dispatch_exact(
+        kernels_used: list[str] = []
+
+        def tracked_indexed(*args: Any, **kwargs: Any) -> Any:
+            kernels_used.append("indexed")
+            return triton_indexed_moe_rows(*args, **kwargs)
+
+        def tracked_grouped(*args: Any, **kwargs: Any) -> Any:
+            kernels_used.append("grouped")
+            return grouped_fp8_moe_rows(*args, **kwargs)
+
+        out = pool.dispatch_exact(
             0,
             x,
             gu,
@@ -138,15 +148,22 @@ def test_a_paged_fp8_prefill_is_invariant_to_cache_residency_and_async_dma() -> 
             ids.cuda(),
             unused,
             scales=scales,
-            indexed_rows=triton_indexed_moe_rows,
-            grouped_rows=grouped_fp8_moe_rows,
+            indexed_rows=tracked_indexed,
+            grouped_rows=tracked_grouped,
         )
+        return out, kernels_used
 
-    cold_sync = run_dispatch(slots=4, prestage=[], async_dma=False)
-    cold_async = run_dispatch(slots=4, prestage=[], async_dma=True)
-    rare_hits_async = run_dispatch(slots=8, prestage=[12, 13, 14, 15], async_dma=True)
-    warm_async = run_dispatch(slots=num_experts, prestage=list(range(num_experts)), async_dma=True)
+    cold_sync, cold_sync_kernels = run_dispatch(slots=4, prestage=[], async_dma=False)
+    cold_async, cold_async_kernels = run_dispatch(slots=4, prestage=[], async_dma=True)
+    rare_hits_async, rare_kernels = run_dispatch(slots=8, prestage=[12, 13, 14, 15], async_dma=True)
+    warm_async, warm_kernels = run_dispatch(
+        slots=num_experts, prestage=list(range(num_experts)), async_dma=True
+    )
 
+    assert set(cold_sync_kernels) == {"grouped"}
+    assert set(cold_async_kernels) == {"grouped"}
+    assert set(rare_kernels) == {"grouped"}
+    assert set(warm_kernels) == {"grouped"}
     assert torch.equal(cold_async, cold_sync)
     assert torch.equal(rare_hits_async, cold_sync)
     assert torch.equal(warm_async, cold_sync)
