@@ -917,5 +917,5 @@ def build_engine(
         device=device.device,
         dtype=device.dtype.label,
         backends=device.backends,
-        cuda_graph=device.uses_cuda_graph,
+        cuda_graph=bool(startup and startup.graphs),
     )

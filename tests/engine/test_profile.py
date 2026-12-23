@@ -11,6 +11,7 @@ import pytest
 
 from ayaka.configs.device import DeviceConfig
 from ayaka.configs.speculative import SpeculativeConfig
+from ayaka.core.errors import ConfigError
 from ayaka.engine.profile import (
     PROFILE_VERSION,
     ProfileKey,
@@ -689,3 +690,104 @@ def test_verify_graphs_need_speculation_and_fit_the_step_buffers() -> None:
     assert engine_startup.verify_buckets(off, idle, 4) == ()
     drafting: Any = SimpleNamespace(proposer=object(), builder=builder)
     assert engine_startup.verify_buckets(on, drafting, 4) == (2, 3, 4, 5, 6)
+
+
+@pytest.mark.parametrize("cuda_graph", [None, True])
+def test_startup_run_cuda_graph_auto_vs_explicit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cuda_graph: bool | None
+) -> None:
+    monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
+    profile = _profile()
+    reading = MemoryReading(
+        free=2400 * MIB,
+        total=4096 * MIB,
+        allocated=300 * MIB,
+        reserved=300 * MIB,
+        peak_allocated=300 * MIB,
+    )
+
+    class _FakeDevice:
+        def __init__(self, spec: object) -> None:
+            self.spec = spec
+
+        def synchronize(self) -> None:
+            pass
+
+        def memory(self) -> MemoryReading:
+            return reading
+
+    import ayaka.device.context as device_context
+
+    monkeypatch.setattr(device_context, "Device", _FakeDevice)
+    monkeypatch.setattr(engine_startup, "measure_startup", lambda *args, **kwargs: profile)
+
+    base_config = tiny_engine_config(tmp_path)
+    config = type(base_config)(
+        source=base_config.source,
+        device=DeviceConfig(device="cuda", dtype=DType.FP16, cuda_graph=cuda_graph),
+        cache=base_config.cache,
+        scheduler=base_config.scheduler,
+    )
+    baseline = 3000 * MIB
+    plan = plan_budget(
+        BudgetInputs(
+            baseline_bytes=baseline,
+            memory_ratio=0.9,
+            weights_bytes=profile.weights_bytes,
+            kv=(KVCost(bytes_per_block=MIB, block_size=16),),
+            kv_reserve_tokens=64,
+        )
+    )
+    seen_fallback: list[bool] = []
+
+    def capture_graphs(
+        buckets: Any, *, verify_buckets: Any = (), allow_eager_fallback: bool = True
+    ) -> list[Any]:
+        seen_fallback.append(allow_eager_fallback)
+        if not allow_eager_fallback:
+            raise ConfigError("device.cuda_graph", "GRAPH_BUCKETS_INVALID", "no bucket fits")
+        return []
+
+    runner: Any = SimpleNamespace(
+        model=object(),
+        kv_buffers={},
+        draw_for_measurement=lambda logits: None,
+        extra_graph_bytes=0,
+        capture_graphs=capture_graphs,
+    )
+    pool: Any = SimpleNamespace(
+        nbytes=profile.kv_bytes,
+        usable_blocks=16,
+        group=SimpleNamespace(spec=SimpleNamespace(block_size=16)),
+    )
+
+    if cuda_graph is True:
+        with pytest.raises(ConfigError) as exc_info:
+            startup_run(
+                config,
+                runner,
+                pool,
+                key=profile.key,
+                plan=plan,
+                baseline=baseline,
+                baseline_reserved=0,
+                chunk_tokens=16,
+                running=4,
+            )
+        assert exc_info.value.code == "GRAPH_BUCKETS_INVALID"
+        assert seen_fallback == [False]
+    else:
+        report = startup_run(
+            config,
+            runner,
+            pool,
+            key=profile.key,
+            plan=plan,
+            baseline=baseline,
+            baseline_reserved=0,
+            chunk_tokens=16,
+            running=4,
+        )
+        assert seen_fallback == [True]
+        assert report.graphs == ()
+        assert report.profile.graph_bytes == 0
