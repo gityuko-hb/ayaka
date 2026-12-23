@@ -13,7 +13,7 @@ the code or ask before assuming either way.
 | `GET /metrics` | Prometheus text | counters, gauges and histograms; no per-request labels. `ayaka_engine_progress_age_seconds` is the seconds since the engine last made progress while it had work (0 when idle); memory & host-tier metrics expose `ayaka_engine_preemptions_total`, `ayaka_engine_kv_pressure_level`, `ayaka_engine_oom_recoveries_total`, `ayaka_kv_host_stored_blocks`, `ayaka_kv_host_offloads_total`, and `ayaka_kv_host_promotions_total` |
 | `GET /v1/models` | OpenAI | each served name with `max_model_len`, `max_context_tokens` (what one request can hold on this machine), `prefix_cache` and, when detected from the chat template, `suggested_tool_call_parser` |
 | `POST /v1/chat/completions` | OpenAI Chat Completions | streaming, tools, `n`, logprobs, `response_format` |
-| `POST /v1/completions` | OpenAI Completions | streaming; `echo` and `suffix` are refused; `prompt_logprobs` (not with streaming) |
+| `POST /v1/completions` | OpenAI Completions | streaming; several prompts, `echo` and `best_of`; 16 tokens without `max_tokens`; `suffix` and structured output are refused; `prompt_logprobs` (not with streaming); the text is what the model wrote, reasoning markers included |
 | `POST /v1/responses` | OpenAI Responses | stateful via `previous_response_id` and `store` (bounded in-memory LRU/TTL by default, opt-in `--session-dir` on disk); `GET` and `DELETE /v1/responses/{response_id}` inspect or remove stored responses; `conversation` is refused; `n` must be 1 |
 | `POST /v1/messages` | Anthropic Messages | streaming, tools, `system` messages inside `messages`; `n` must be 1 |
 | `POST /v1/messages/count_tokens` | Anthropic | the prompt length of a Messages request |
@@ -83,7 +83,6 @@ ignored with a debug log line. The tables below are generated from the table the
 | `model` | read | the model the request is for; another name is 404 |
 | `stream` | read | answer with server-sent events |
 | `stream_options` | read | include_usage adds a usage chunk at the end |
-| `max_tokens` | read | capped by the room the prompt leaves |
 | `n` | read | sampling |
 | `temperature` | read | sampling |
 | `top_p` | read | sampling |
@@ -103,6 +102,7 @@ ignored with a debug log line. The tables below are generated from the table the
 | `allowed_token_ids` | read | sampling, read by every generation endpoint (send it in extra_body) |
 | `priority` | read | higher first: orders the queue under --scheduling-policy priority, and the lowest priority is preempted first under any policy |
 | `prompt_logprobs` | read | alternatives per prompt token (0 to 20): adds prompt_logprobs to the answer and skips the prefix cache; refused with stream |
+| `max_tokens` | read | capped by the room the prompt leaves |
 | `max_completion_tokens` | read | the output limit; wins over max_tokens |
 | `top_logprobs` | read | alternatives per token, with logprobs |
 | `tools` | read | function tools; a call needs --tool-call-parser |
@@ -131,11 +131,10 @@ ignored with a debug log line. The tables below are generated from the table the
 
 | Field | Rule | Why |
 | --- | --- | --- |
-| `prompt` | read | a string or an array of token ids; one prompt only |
+| `prompt` | read | a string, an array of token ids, or an array of up to 2048 of either; the choices of prompt p start at index p * n |
 | `model` | read | the model the request is for; another name is 404 |
 | `stream` | read | answer with server-sent events |
 | `stream_options` | read | include_usage adds a usage chunk at the end |
-| `max_tokens` | read | capped by the room the prompt leaves |
 | `n` | read | sampling |
 | `temperature` | read | sampling |
 | `top_p` | read | sampling |
@@ -155,13 +154,19 @@ ignored with a debug log line. The tables below are generated from the table the
 | `allowed_token_ids` | read | sampling, read by every generation endpoint (send it in extra_body) |
 | `priority` | read | higher first: orders the queue under --scheduling-policy priority, and the lowest priority is preempted first under any policy |
 | `prompt_logprobs` | read | alternatives per prompt token (0 to 20): adds prompt_logprobs to the answer and skips the prefix cache; refused with stream |
-| `echo` | read | true is refused: returning the prompt is not available |
-| `best_of` | read | above 1 is refused: one candidate per request |
+| `max_tokens` | read | the output limit (default: 16), capped by the room the prompt leaves; 0 returns no generated text, to score a prompt with echo and logprobs |
+| `echo` | read | start each choice with its prompt; with logprobs the prompt's tokens are covered too, which skips the prefix cache and is refused with stream |
+| `best_of` | read | candidates drawn per prompt (at least n), of which the n with the highest mean logprob are returned; above n it is refused with stream |
 | `user` | ignore | accounting and storage fields; nothing is stored |
 | `metadata` | ignore | accounting and storage fields; nothing is stored |
 | `store` | ignore | accounting and storage fields; nothing is stored |
 | `service_tier` | ignore | accounting and storage fields; nothing is stored |
 | `suffix` | refuse | fill-in-the-middle is not available |
+| `response_format` | refuse | structured output is not available here; use /v1/chat/completions |
+| `guided_regex` | refuse | structured output is not available here; use /v1/chat/completions |
+| `guided_choice` | refuse | structured output is not available here; use /v1/chat/completions |
+| `guided_grammar` | refuse | structured output is not available here; use /v1/chat/completions |
+| `structural_tag` | refuse | structured output is not available here; use /v1/chat/completions |
 
 `POST /v1/responses`
 

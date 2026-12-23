@@ -172,9 +172,12 @@ class ResponseDelivery:
         The log line carries the request id, how it ended and token counts, never text.
         """
         if not generation.stream.finished and llm is not None:
-            llm.abort(generation.request_id)
+            if generation.batch is None:
+                llm.abort(generation.request_id)
             if generation.outcome == "unfinished":
                 generation.outcome = "client_gone"
+        if generation.batch is not None:
+            generation.batch.release(llm)
         self._metrics.running.dec()
         seconds = time.monotonic() - generation.started
         self._metrics.duration.observe(seconds)
