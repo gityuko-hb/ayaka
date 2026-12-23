@@ -152,6 +152,9 @@ class EngineCore:
         self._dead: EngineDeadError | None = None
         self._closed = False
         self._ran_step = False
+        # Rows and start of the prefill chunks whose GPU work no step has waited for yet.
+        self._prefill_rows = 0
+        self._prefill_since = 0.0
         self._async_scheduling = async_scheduling
         # The decode step launched ahead and not read yet, and when it was launched.
         self._launched: LaunchedStep | None = None
@@ -622,13 +625,7 @@ class EngineCore:
             return self._overlap(runner.launch(step), started, schedule_seconds, outputs)
         answer = runner.execute(step)
         seconds = self._clock() - started
-        if (
-            answer.error is None
-            and step.mode is ForwardMode.PREFILL
-            and step.num_rows >= 64
-            and self._kv.disk_prefix is not None
-        ):
-            self._kv.disk_prefix.record_prefill_rate(step.num_rows, seconds)
+        self._note_prefill(step, seconds, failed=answer.error is not None)
         if answer.error is not None and answer.error.code == "out_of_memory":
             scheduler.recover_from_oom(answer.error)
             self._record_iteration(scheduler.take_stats(), seconds)
@@ -779,18 +776,33 @@ class EngineCore:
         answer = self.runner.resolve(pending)
         return self._apply_answer(answer, self._clock() - started, step=pending.step)
 
+    def _note_prefill(self, step: StepInput, seconds: float, *, failed: bool) -> None:
+        """Tell the disk cache how fast a prefill is; it restores only what is slower to compute.
+
+        A chunk that ends no prompt samples nothing, so its step returns before the GPU is done.
+        The time of a run of chunks is only known at the one that does.
+        """
+        disk = self._kv.disk_prefix
+        if disk is None:
+            return
+        if failed or step.mode is not ForwardMode.PREFILL:
+            self._prefill_rows = 0
+            return
+        now = self._clock()
+        if not self._prefill_rows:
+            self._prefill_since = now - seconds
+        self._prefill_rows += step.num_rows
+        if any(step.need_logits):
+            if self._prefill_rows >= 64:
+                disk.record_prefill_rate(self._prefill_rows, now - self._prefill_since)
+            self._prefill_rows = 0
+
     def _apply_answer(
         self, answer: StepOutput, seconds: float, *, step: StepInput | None = None
     ) -> list[RequestOutput]:
         scheduler = self._scheduler
-        if (
-            step is not None
-            and answer.error is None
-            and step.mode is ForwardMode.PREFILL
-            and step.num_rows >= 64
-            and self._kv.disk_prefix is not None
-        ):
-            self._kv.disk_prefix.record_prefill_rate(step.num_rows, seconds)
+        if step is not None:
+            self._note_prefill(step, seconds, failed=answer.error is not None)
         if answer.error is not None and answer.error.code == "out_of_memory":
             while self._pending:
                 later, _ = self._pending.popleft()

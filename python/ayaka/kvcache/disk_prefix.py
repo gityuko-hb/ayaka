@@ -175,6 +175,7 @@ class DiskPrefix:
         self._read_ms_total = 0.0
         self._cost_gate_skips = 0
         self._ewma_ssd_read_bps = _DEFAULT_SSD_READ_BPS
+        self._ewma_h2d_bps = _DEFAULT_H2D_BPS
         self._ewma_prefill_tps: float | None = None
 
         self._worker: threading.Thread | None = None
@@ -515,8 +516,6 @@ class DiskPrefix:
         num_blocks: int,
         bytes_per_block: int,
         block_size: int,
-        *,
-        h2d_bps: float = _DEFAULT_H2D_BPS,
     ) -> bool:
         """Return True when estimated SSD+H2D restore beats cold prefill (T_resume < T_cold)."""
         if num_blocks <= 0 or bytes_per_block <= 0 or block_size <= 0:
@@ -524,6 +523,7 @@ class DiskPrefix:
         with self._lock:
             prefill_tps = self._ewma_prefill_tps
             ssd_bps = self._ewma_ssd_read_bps
+            h2d_bps = self._ewma_h2d_bps
         if prefill_tps is None:
             return True
         total_bytes = num_blocks * bytes_per_block
@@ -576,16 +576,22 @@ class DiskPrefix:
                 ewma_prefill_tok_per_sec=self._ewma_prefill_tps,
             )
 
-    @staticmethod
-    def restore(payload: bytes, blocks: tuple[Tensor, Tensor]) -> bool:
+    def restore(self, payload: bytes, blocks: tuple[Tensor, Tensor]) -> bool:
         """Validate both lengths before changing either destination. Never deserialize objects."""
         torch = require_torch(capability="disk_kv")
         if len(payload) != sum(int(t.numel()) * int(t.element_size()) for t in blocks):
             return False
+        began = time.perf_counter()
         data = torch.frombuffer(bytearray(payload), dtype=torch.uint8)
         start = 0
         for tensor in blocks:
             end = start + int(tensor.numel()) * int(tensor.element_size())
             tensor.copy_(data[start:end].view(tensor.dtype).reshape(tensor.shape))
             start = end
+        # Copies from pageable memory return when they are done, so this is their real cost. It is
+        # far above what the link needs: a block is spread over the layers of the pool.
+        if len(payload) >= 32 * 1024:
+            rate = len(payload) / max(time.perf_counter() - began, 1e-6)
+            with self._lock:
+                self._ewma_h2d_bps = 0.7 * self._ewma_h2d_bps + 0.3 * rate
         return True
