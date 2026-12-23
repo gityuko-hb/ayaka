@@ -901,6 +901,15 @@ class PagedExpertPool:
                 gpu_misses.append(expert_id)
 
         self.hits += len(hits)
+        # Choose kernel/execution path once per layer call so hits vs async DMA miss chunks
+        # never switch kernels mid-layer and drift numerically across cache states.
+        layer_avg_per_expert = ids.numel() / max(len(positions), 1)
+        use_indexed_layer = (
+            indexed_rows is not None
+            and rows.is_cuda
+            and layer_avg_per_expert <= _INDEXED_MAX_ROUTES_PER_EXPERT
+        )
+        use_in_place_layer = ids.numel() > _GATHER_MAX_ROUTES
 
         def _dequant_slot(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
             m, n = scale.shape
@@ -927,14 +936,8 @@ class PagedExpertPool:
                 slot_ids.extend([slot] * len(p_list))
             if not flat_indices:
                 return
-            num_group_routes = len(flat_indices)
-            avg_per_expert = num_group_routes / max(len(experts_group), 1)
             # Zero-copy Triton indexed kernel for decode / low-reuse batches (eliminates VRAM copy).
-            if (
-                indexed_rows is not None
-                and rows.is_cuda
-                and avg_per_expert <= _INDEXED_MAX_ROUTES_PER_EXPERT
-            ):
+            if use_indexed_layer and indexed_rows is not None:
                 idx_t = torch.tensor(flat_indices, dtype=torch.long, device=rows.device)
                 slot_t = torch.tensor(slot_ids, dtype=torch.int32, device=rows.device)
                 tok_t = idx_t // top_k
@@ -992,7 +995,7 @@ class PagedExpertPool:
                     act = functional.silu(hidden[..., :inner]) * hidden[..., inner:]
                     each.index_copy_(0, sub_idx, functional.linear(act, dn_w))
                 return
-            if num_group_routes > _GATHER_MAX_ROUTES:
+            if use_in_place_layer:
                 # Prefill: gathering would copy an expert's weights once per route. Multiply each
                 # expert's rows in place instead, as the backend does with resident experts.
                 inner = self.intermediate_size
