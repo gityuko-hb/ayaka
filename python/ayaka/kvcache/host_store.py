@@ -9,7 +9,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import cache
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from ayaka.kvcache.codecs import HostCodec, RawHostCodec, resolve_host_codec
 from ayaka.utils.torch_utils import require_torch
@@ -24,6 +24,10 @@ if TYPE_CHECKING:
     from ayaka.kvcache.storage.spec import KVGroup, LatentKVGroup
 
 __all__ = ["HostKVStats", "HostKVStore", "LayerPromoteHandle"]
+
+
+#: Device scratch one restore may take at a time.
+_RESTORE_SCRATCH_BYTES: Final = 64 * 1024**2
 
 
 @cache
@@ -488,6 +492,13 @@ class HostKVStore:
             self._codec.decode_into(k[slots[0]], v[slots[0]], *pool.block_tensors(ids[0]))
             return
 
+        if stream is not None and self._pinned and type(self._codec) is RawHostCodec:
+            self._copy_raw_staged(g, pool, slots, ids, stream)
+            if pipeline:
+                done = stream.record_event()
+                events.update((lid, (pool.device, done)) for lid in self._groups[g].layer_ids)
+            return
+
         # A layer-major buffer can transfer adjacent slots in one DMA.
         merge_slots = stream is None or (k[:, 0].is_contiguous() and v[:, 0].is_contiguous())
         runs: list[tuple[int, int, int]] = []
@@ -512,6 +523,56 @@ class HostKVStore:
                 )
             if pipeline:
                 events[lid] = (pool.device, stream.record_event() if stream is not None else None)
+
+    def _copy_raw_staged(
+        self,
+        g: int,
+        pool: KVPool | LatentKVPool,
+        slots: list[int],
+        ids: list[int],
+        stream: Any,
+    ) -> None:
+        """Move raw blocks to the device in long DMAs, then scatter them to their places there.
+
+        Copying each layer of each block into its place takes thousands of short transfers, and
+        their set-up costs far more than the bytes. The host side is contiguous by slot (or by
+        layer), so a run of neighbouring slots goes into scratch in one transfer.
+        """
+        torch = self._torch
+        hosts = (self._k_hosts[g], self._v_hosts[g])
+        layer_major = not hosts[0][0].is_contiguous()
+        layers = [pool.layer_tensors(lid) for lid in self._groups[g].layer_ids]
+        per_block = sum(host[0].numel() * host.element_size() for host in hosts)
+        most = max(1, _RESTORE_SCRATCH_BYTES // per_block)
+        for first in range(0, len(slots), most):
+            part = slots[first : first + most]
+            runs: list[tuple[int, int, int]] = []  # position in scratch, first slot, slots
+            for at, slot in enumerate(part):
+                if runs and slot == runs[-1][1] + runs[-1][2]:
+                    runs[-1] = (runs[-1][0], runs[-1][1], runs[-1][2] + 1)
+                else:
+                    runs.append((at, slot, 1))
+            where = torch.tensor(ids[first : first + most], dtype=torch.int64).pin_memory()
+            index = where.to(pool.device, non_blocking=True)
+            for part_of_pair, host in enumerate(hosts):
+                shape = (host.size(1), len(part)) if layer_major else (len(part), host.size(1))
+                scratch = torch.empty(
+                    (*shape, *host.shape[2:]), dtype=host.dtype, device=pool.device
+                )
+                for at, slot, count in runs:
+                    if layer_major:
+                        for layer in range(host.size(1)):
+                            scratch[layer, at : at + count].copy_(
+                                host[slot : slot + count, layer], non_blocking=True
+                            )
+                    else:
+                        scratch[at : at + count].copy_(host[slot : slot + count], non_blocking=True)
+                for layer, pair in enumerate(layers):
+                    target = pair[part_of_pair]
+                    target.record_stream(stream)
+                    target.index_copy_(
+                        0, index, scratch[layer] if layer_major else scratch[:, layer]
+                    )
 
     def flush(self) -> None:
         """Drain all submitted reads and writes before releasing their slots."""
