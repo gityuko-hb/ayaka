@@ -123,6 +123,11 @@ def connect_command(args: argparse.Namespace) -> int:
                 print(line)
         return EXIT_OK if report.ok else EXIT_BUG
     if args.observe:
+        if record.protocol == "mcp":
+            raise InvalidRequestError(
+                f"--observe counts the prompt of a tool that calls the model; {record.name} uses "
+                "Ayaka as an MCP server and sends no prompt here"
+            )
         return _observe(args, record, server)
     path = record.config_path()
     installed = tool_version(record)

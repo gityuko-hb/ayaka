@@ -64,7 +64,13 @@ and do not report a step as done without its check's output.
    It prints a diff (the key redacted), backs the old file up next to it and asks before writing; `--yes` writes
    without asking and is only for when the user has seen the diff. **Check:** the line `wrote PATH` (with the backup's path when a file was replaced).
 
-6. Start the tool as the last line of step 5 says (for Codex, OpenCode, Pi, Cline and Agy, with `AYAKA_API_KEY` set to the key when the server requires authentication).
+6. Start the tool as the last line of step 5 says. When the server requires a key:
+
+   - Codex, OpenCode and Pi read it from `AYAKA_API_KEY`.
+   - Cline reads it from `OPENAI_API_KEY` (it replaces no other variable in its settings).
+   - Claude Code and Agy have it in the file step 5 wrote, readable by its owner only.
+
+   Agy uses Ayaka as an MCP server, not as its model, and needs its own login.
 
 ## Optional: expose Ayaka over local MCP
 

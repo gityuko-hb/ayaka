@@ -10,7 +10,7 @@ across ``low`` / ``medium`` / ``high`` / ``max``).
 Reports JSON summary metrics suitable for PR tables:
 
 - prefix cache reuse (``cached_tokens`` total, turns with cache hit, cache hit ratio),
-- tool-call JSON validity rate (``null`` when zero tool calls were observed),
+- tool-call validity rate: a known tool with exactly its fields (``null`` without tool calls),
 - per-phase latency stability (p50/p95 TTFT and TPOT across early, mid, and late turns),
 - client process peak RSS (POSIX ``resource.getrusage``; ``null`` on Windows).
 
@@ -168,6 +168,22 @@ def _stream_response(
     return final_response, ttft_ms, total_ms
 
 
+def valid_call(name: str, arguments: object) -> bool:
+    """Whether a call names one of the tools and gives exactly its fields, all strings."""
+    tool = next((tool for tool in _TOOLS if tool["name"] == name), None)
+    if tool is None or not isinstance(arguments, str):
+        return False
+    try:
+        parsed: object = json.loads(arguments)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    values = cast("dict[str, object]", parsed)
+    required = cast("dict[str, list[str]]", tool["parameters"])["required"]
+    return set(values) == set(required) and all(isinstance(v, str) for v in values.values())
+
+
 def _phase_stats(results: list[TurnResult]) -> dict[str, float]:
     ttfts = [r.ttft_ms for r in results]
     tpots = [r.tpot_ms for r in results if r.tpot_ms > 0]
@@ -263,15 +279,10 @@ def run_benchmark(
             if obj.get("type") != "function_call":
                 continue
             calls_seen += 1
-            raw_args = obj.get("arguments")
             call_id = str(obj.get("call_id") or "")
             name = str(obj.get("name") or "")
-            try:
-                parsed = json.loads(raw_args) if isinstance(raw_args, str) else None
-                if isinstance(parsed, dict) and call_id:
-                    calls_valid += 1
-            except json.JSONDecodeError:
-                pass
+            if call_id and valid_call(name, obj.get("arguments")):
+                calls_valid += 1
             if call_id:
                 pending_tool_outputs.append(
                     {
