@@ -625,9 +625,7 @@ class KVCacheManager:
             return True
         host = self._host_store
         bytes_per_block = sum(p.group.spec.bytes_per_block() for p in storage)
-        prefer_disk_over_lossy_host = (
-            host is not None and not host.is_lossless and bytes_per_block > 0
-        )
+        prefer_disk_over_lossy_host = host is not None and host.codec_name != "raw"
         idx = match.num_blocks
         while idx < limit:
             if any(p.lookup(digests[idx]) is not None for p in self._pools):
