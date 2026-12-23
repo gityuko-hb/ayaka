@@ -268,13 +268,90 @@ def test_a_kv_pool_resize_rebinds_the_prediction_layer_to_the_new_storage(
         engine.shutdown()
 
 
+def _bf16_step(value: float) -> float:
+    """The distance between ``value`` and the next larger bf16 number (8 bits of precision)."""
+    return 2.0 ** (math.frexp(value)[1] - 8)
+
+
+def _more_than_a_near_tie(
+    got: tuple[int, ...], plain: tuple[int, ...], top_two: list[tuple[tuple[int, float], ...]]
+) -> str | None:
+    """Why ``got`` differs from plain decoding by more than a bf16 near tie, or ``None``.
+
+    ``top_two`` holds, for every position of ``plain``, the two largest logits plain decoding
+    chose from. The first differing token must be the runner-up of the two, at most one bf16 step
+    below the best. What follows it answers another text and is not compared.
+    """
+    for index, (token, want) in enumerate(zip(got, plain, strict=False)):
+        if token == want:
+            continue
+        (best, high), (second, low) = top_two[index]
+        if best != want or second != token:
+            return f"token {index}: {token} is not the runner-up {second} of {want}"
+        if high - low > _bf16_step(high):
+            return f"token {index}: {token} is {high - low} below {want}, more than one bf16 step"
+        return None
+    return None if len(got) == len(plain) else f"{len(got)} tokens instead of {len(plain)}"
+
+
+def _generate_reading_top_two(
+    llm: LLM, prompt: tuple[int, ...], monkeypatch: pytest.MonkeyPatch
+) -> tuple[tuple[int, ...], list[tuple[tuple[int, float], ...]]]:
+    """The 48 greedy ids of ``prompt`` and the two largest logits behind each of them."""
+    model: Any = llm.engine.runner.model
+    compute_logits = model.compute_logits
+    chosen_from: list[tuple[tuple[int, float], ...]] = []
+
+    def read_logits(hidden: Any) -> Any:
+        logits = compute_logits(hidden)
+        top = logits[-1].float().topk(2)
+        pairs = zip(top.indices.tolist(), top.values.tolist(), strict=True)
+        # Equal logits go to the smaller id, as greedy decoding resolves them.
+        chosen_from.append(tuple(sorted(pairs, key=lambda pair: (-pair[1], pair[0]))))
+        return logits
+
+    # A request with logprobs runs outside the graphs, where its logits can be read.
+    params = SamplingParams(temperature=0.0, max_tokens=48, logprobs=1)
+    with monkeypatch.context() as patch:
+        patch.setattr(model, "compute_logits", read_logits)
+        res = llm.generate(prompt, params)
+    assert not isinstance(res, list)
+    return res.outputs[0].token_ids, chosen_from
+
+
+def test_only_the_runner_up_one_bf16_step_away_counts_as_a_near_tie() -> None:
+    plain = (5, 7, 9)
+    clear = ((5, 20.0), (1, 12.0))
+    last = ((9, 20.0), (2, 12.0))
+
+    def second(gap: float) -> list[tuple[tuple[int, float], ...]]:
+        return [clear, ((7, 21.875), (8, 21.875 - gap)), last]
+
+    assert _bf16_step(21.875) == 0.125
+    assert _bf16_step(15.9375) == 0.0625
+    assert _more_than_a_near_tie(plain, plain, second(3.0)) is None
+    assert _more_than_a_near_tie((5, 8, 4), plain, second(0.125)) is None
+    assert _more_than_a_near_tie((5, 8, 4), plain, second(0.0)) is None
+    assert "more than one bf16 step" in str(_more_than_a_near_tie((5, 8, 4), plain, second(0.25)))
+    assert "not the runner-up" in str(_more_than_a_near_tie((5, 6, 4), plain, second(0.125)))
+    assert "2 tokens instead of 3" in str(_more_than_a_near_tie((5, 7), plain, second(0.125)))
+
+
 @pytest.mark.gpu
-def test_mimo_7b_rl_drafts_from_its_prediction_layer_without_changing_the_ids() -> None:
+def test_mimo_7b_rl_drafts_from_its_prediction_layer_without_changing_the_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """XiaomiMiMo/MiMo-7B-RL with its prediction layer as the drafter, three prompts, 48 tokens.
 
     Checks that the plan loads the drafter, that start-up reconciliation matches, that the greedy
-    ids equal plain decoding's, that at least 70% of the drafts are accepted, and that the draft
-    step replays its graph. It does not compare the draft ids with a reference implementation.
+    ids equal plain decoding's up to a bf16 near tie, that at least 70% of the drafts are accepted,
+    and that the draft step replays its graph. It does not compare the draft ids with a reference
+    implementation.
+
+    A verify step runs two rows through the matrices where plain decoding runs one, and in bf16
+    that moves the logits by about 0.04 on average. Two tokens one bf16 step apart can therefore
+    change places, whatever the acceptance rule does. Every other difference fails. That the rule
+    itself is exact is checked in float32 by ``test_engine_mtp_matches_plain_and_prefix_cache``.
     """
     tokenizers: Any = pytest.importorskip("tokenizers")  # tests/tokenizers shadows it for pyright
 
@@ -303,14 +380,21 @@ def test_mimo_7b_rl_drafts_from_its_prediction_layer_without_changing_the_ids() 
         device=DeviceConfig(
             device="cuda", dtype=DType.BF16, backends=("flashinfer", "torch"), cuda_graph=True
         ),
-        cache=CacheConfig(kv_reserve_tokens=2048),
+        # Each prompt runs twice, and both runs must compute the same prefill.
+        cache=CacheConfig(kv_reserve_tokens=2048, prefix_cache=False),
     )
     plain_tokens: list[tuple[int, ...]] = []
+    plain_top_two: list[list[tuple[tuple[int, float], ...]]] = []
     with LLM.from_config(plain_cfg) as plain_llm:
         for pr in prompts:
             res = plain_llm.generate(pr, SamplingParams(temperature=0.0, max_tokens=48))
             assert not isinstance(res, list)
             plain_tokens.append(res.outputs[0].token_ids)
+        for pr, tokens in zip(prompts, plain_tokens, strict=True):
+            again, top_two = _generate_reading_top_two(plain_llm, pr, monkeypatch)
+            assert again == tokens
+            assert len(top_two) == len(tokens)
+            plain_top_two.append(top_two)
     del plain_llm
     gc.collect()
     torch.cuda.empty_cache()
@@ -340,7 +424,9 @@ def test_mimo_7b_rl_drafts_from_its_prediction_layer_without_changing_the_ids() 
                 assert not isinstance(res, list)
                 mtp_tokens.append(res.outputs[0].token_ids)
 
-            assert mtp_tokens == plain_tokens
+            for got, plain, top_two in zip(mtp_tokens, plain_tokens, plain_top_two, strict=True):
+                problem = _more_than_a_near_tie(got, plain, top_two)
+                assert problem is None, problem
             stats: Any = mtp_llm.engine.runner.controller
             assert stats is not None
             snap_stats = stats.snapshot()
