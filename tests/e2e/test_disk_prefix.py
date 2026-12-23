@@ -1,0 +1,706 @@
+"""A hit must describe data actually present in the live physical KV pool."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import struct
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+from ayaka.configs.host_memory import HostMemoryConfig
+from ayaka.configs.model import ModelConfig
+from ayaka.configs.scheduler import SchedulerConfig
+from ayaka.core.errors import UnsupportedFeatureError
+from ayaka.core.params import SamplingParams
+from ayaka.core.request import GenerateRequest
+from ayaka.core.types import KVLayoutKind, RequestId
+from ayaka.engine.build import _disk_prefix_identity, build_engine, plan_engine
+from ayaka.kvcache.disk_prefix import DiskPrefix, _hash_safetensors_fast
+from ayaka.kvcache.disk_store import DiskKVStore
+from ayaka.kvcache.host_store import HostKVStore
+from ayaka.kvcache.manager import KVCacheManager
+from ayaka.kvcache.prefix.hash_cache import HashPrefixCache
+from ayaka.kvcache.prefix.hashing import ChainRoot
+from ayaka.kvcache.storage.pool import KVPool
+from ayaka.kvcache.storage.spec import KVGroup, KVSpec
+from ayaka.utils.dtypes import DType
+
+torch: Any = pytest.importorskip("torch")
+
+from tiny_model import tiny_engine_config, tiny_tokenizer, write_tiny_gpt2  # noqa: E402
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from ayaka.engine.core import EngineCore
+
+
+def _generate(
+    engine: EngineCore, prompt: str, *, salt: str = "tenant", cache: bool = True
+) -> tuple[int, list[int]]:
+    engine.add_request(
+        GenerateRequest(
+            request_id=RequestId("request"),
+            prompt=prompt,
+            cache_salt=salt,
+            prefix_cache=cache,
+            sampling=SamplingParams(temperature=0.0, max_tokens=6, ignore_eos=True),
+        ),
+        stream=True,
+    )
+    ids: list[int] = []
+    cached = -1
+    while engine.has_unfinished:
+        for output in engine.step():
+            assert not output.error
+            ids.extend(output.outputs[0].token_ids)
+            if output.finished:
+                assert output.usage is not None
+                cached = output.usage.cached_tokens
+    assert len(ids) == 6
+    engine.kv.check_integrity()
+    return cached, ids
+
+
+@pytest.mark.unit
+def test_wrong_record_and_exhausted_quota_do_not_restore(tmp_path: Path) -> None:
+    src = write_tiny_gpt2(tmp_path / "model").directory
+    root = tmp_path / "disk"
+    prefix = DiskPrefix(DiskKVStore(root, max_bytes=8192), src, "raw")
+    blocks = (torch.ones(64, dtype=torch.bfloat16), torch.ones(64, dtype=torch.bfloat16))
+    try:
+        with pytest.raises(ValueError, match="quota identity"):
+            prefix.write_raw(b"bad", b"payload", tenant=b"short")
+        prefix.write(b"first", blocks)
+        prefix.flush()
+        first = next(root.glob("kv_*.ayk"))
+        prefix.write(b"second", blocks)
+        prefix.flush()
+        second = next(path for path in root.glob("kv_*.ayk") if path != first)
+        first.write_bytes(second.read_bytes())
+        # Valid frame, valid CRC and width, but the wrong salted chain.
+        assert prefix.read(b"first") is None
+        assert not prefix.restore(b"short", blocks)
+        assert torch.equal(blocks[0], torch.ones_like(blocks[0]))
+        too_large = torch.ones(8192)
+        prefix.write(b"large", (too_large, too_large))
+        prefix.flush()
+        assert prefix.read(b"large") is None
+        assert prefix.stats().writes_completed == 2
+        assert prefix.stats().writes_dropped == 1
+        assert prefix.read(b"second") is not None
+    finally:
+        prefix.close()
+
+
+@pytest.mark.unit
+def test_async_disk_cost_gate_and_batched_host_promote(tmp_path: Path) -> None:
+    src = tmp_path / "model"
+    write_tiny_gpt2(src, seed=7)
+    directory = tmp_path / "disk"
+    cfg = replace(
+        tiny_engine_config(src, block_size=4, num_blocks=33, max_running=1),
+        host_memory=HostMemoryConfig(
+            enabled=True,
+            max_host_kv_mb=4,
+            pinned=False,
+            allow_pageable=True,
+            host_codec="raw",
+            disk_kv_dir=str(directory),
+            disk_kv_max_mb=4,
+        ),
+    )
+    prompt = "a" * 64
+    engine = build_engine(cfg, tokenizer=tiny_tokenizer())
+    try:
+        cold, expected = _generate(engine, prompt)
+        assert cold == 0
+        disk = engine.kv.disk_prefix
+        host = engine.kv.host_store
+        assert disk is not None
+        assert host is not None
+        disk.flush()
+        assert disk.stats().writes_completed >= 16
+
+        # Force VRAM eviction into Host RAM, then return to trigger batched RAM promote.
+        _generate(engine, "b" * 64)
+        _generate(engine, "c" * 64)
+        host.flush()
+        assert _generate(engine, prompt) == (64, expected)
+        tstats = engine.kv.tier_stats()
+        assert tstats.ram_promoted_blocks >= 16
+        assert tstats.ram_batch_promotes >= 1
+        assert tstats.disk_promoted_blocks == 0
+        disk.flush()
+    finally:
+        engine.shutdown()
+
+    # Restart with disk only and verify T_resume < T_cold cost gate behavior.
+    disk_only = replace(
+        tiny_engine_config(src, block_size=4, num_blocks=33, max_running=1),
+        host_memory=HostMemoryConfig(disk_kv_dir=str(directory), disk_kv_max_mb=4),
+    )
+    engine = build_engine(disk_only, tokenizer=tiny_tokenizer())
+    try:
+        disk = engine.kv.disk_prefix
+        assert disk is not None
+        # Unrealistically fast prefill rate makes T_cold < T_resume -> cost gate skips SSD.
+        disk.record_prefill_rate(1_000_000_000, 0.001)
+        assert _generate(engine, prompt) == (0, expected)
+        assert engine.kv.tier_stats().cost_gate_skips >= 1
+        assert disk.stats().cost_gate_skips >= 1
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.unit
+def test_disk_prefix_restart_faults_and_isolation(tmp_path: Path) -> None:
+    src = tmp_path / "model"
+    write_tiny_gpt2(src, seed=7)
+    directory = tmp_path / "disk"
+    cfg = replace(
+        tiny_engine_config(src, block_size=4, num_blocks=33, max_running=1),
+        host_memory=HostMemoryConfig(
+            disk_kv_dir=str(directory), disk_kv_max_mb=2, disk_kv_tenant_max_mb=1
+        ),
+    )
+    prompt = "a" * 64
+    engine = build_engine(cfg, tokenizer=tiny_tokenizer())
+    try:
+        cold, expected = _generate(engine, prompt)
+        assert cold == 0
+        store = engine.kv.disk_prefix
+        assert store is not None
+        store.flush()
+        assert store.store.stats().writes >= 16
+        _generate(engine, "b" * 64)
+        _generate(engine, "c" * 64)
+        assert _generate(engine, prompt) == (64, expected)
+        assert store.store.stats().hits >= 16
+    finally:
+        engine.shutdown()
+
+    engine = build_engine(cfg, tokenizer=tiny_tokenizer())
+    try:
+        assert _generate(engine, prompt) == (64, expected)
+        assert _generate(engine, prompt, cache=False) == (0, expected)
+        assert _generate(engine, prompt, salt="other") == (0, expected)
+    finally:
+        engine.shutdown()
+
+    engine = build_engine(cfg, tokenizer=tiny_tokenizer())
+    try:
+        for path in directory.glob("kv_*.ayk"):
+            path.write_bytes(b"truncated")
+        assert _generate(engine, prompt) == (0, expected)
+    finally:
+        engine.shutdown()
+
+    write_tiny_gpt2(src, seed=37)
+    engine = build_engine(cfg, tokenizer=tiny_tokenizer())
+    try:
+        assert _generate(engine, prompt)[0] == 0
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.unit
+def test_disk_prefix_rejects_gguf_short_reads_and_closed_sync_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = DiskKVStore(tmp_path / "disk", max_bytes=16384)
+    try:
+        gguf_file = tmp_path / "model.gguf"
+        gguf_file.write_bytes(b"GGUF")
+        with pytest.raises(UnsupportedFeatureError):
+            DiskPrefix(store, gguf_file, "raw")
+
+        gguf_dir = tmp_path / "gguf_dir"
+        gguf_dir.mkdir()
+        (gguf_dir / "weights.gguf").write_bytes(b"GGUF")
+        with pytest.raises(UnsupportedFeatureError):
+            DiskPrefix(store, gguf_dir, "raw")
+    finally:
+        store.close()
+
+    # Short reads in _hash_safetensors_fast must hash identical bytes to a full read.
+    shard = tmp_path / "model.safetensors"
+    header = b'{"x":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}'
+    payload = b"\x01\x02\x03\x04" * 60000  # > 3 * _SAMPLE_WINDOW
+    shard.write_bytes(struct.pack("<Q", len(header)) + header + payload)
+
+    full_hasher = hashlib.sha256()
+    _hash_safetensors_fast(shard, full_hasher)
+
+    raw_bytes = shard.read_bytes()
+
+    class _ShortReader:
+        def __init__(self, data: bytes) -> None:
+            self._buf = io.BytesIO(data)
+
+        def read(self, n: int = -1) -> bytes:
+            if n <= 0:
+                return self._buf.read(n)
+            return self._buf.read(min(n, 3))
+
+        def seek(self, offset: int) -> int:
+            return self._buf.seek(offset)
+
+        def __enter__(self) -> _ShortReader:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    real_open = type(shard).open
+
+    def _short_open(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if self == shard and mode == "rb":
+            return _ShortReader(raw_bytes)
+        return real_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(type(shard), "open", _short_open)
+    short_hasher = hashlib.sha256()
+    _hash_safetensors_fast(shard, short_hasher)
+    assert short_hasher.digest() == full_hasher.digest()
+
+    monkeypatch.undo()
+    shard.write_bytes(struct.pack("<Q", len(header)) + header[:4])
+    with pytest.raises(ValueError, match="invalid safetensors header length"):
+        _hash_safetensors_fast(shard, hashlib.sha256())
+    shard.write_bytes(raw_bytes[:4])
+    with pytest.raises(ValueError, match="truncated"):
+        _hash_safetensors_fast(shard, hashlib.sha256())
+
+    # Sync write_raw after close() must be a no-op and leave stats untouched.
+    src = write_tiny_gpt2(tmp_path / "model").directory
+    sync_store = DiskKVStore(tmp_path / "sync_disk", max_bytes=16384)
+    prefix = DiskPrefix(sync_store, src, "raw", async_writes=False)
+    prefix.write_raw(b"before", b"payload")
+    assert prefix.stats().writes_completed == 1
+    prefix.close()
+    prefix.write_raw(b"after", b"payload")
+    assert prefix.stats().writes_queued == 1
+    assert prefix.stats().writes_dropped == 0
+
+
+@pytest.mark.unit
+def test_disk_prefix_cuda_async_staging_pool_reservation_and_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ayaka.kvcache.disk_prefix as disk_prefix_mod
+
+    src = write_tiny_gpt2(tmp_path / "model").directory
+    store = DiskKVStore(tmp_path / "disk", max_bytes=65536)
+    prefix = DiskPrefix(store, src, "raw", max_pending_writes=1, max_pending_bytes=4096)
+
+    created_events: list[_FakeEvent] = []
+    main_wait_events: list[_FakeEvent] = []
+    alloc_sizes: list[int] = []
+
+    class _FakeEvent:
+        def __init__(self, kind: str) -> None:
+            self.kind = kind
+            self.ready = False
+            self.sync_calls = 0
+
+        def query(self) -> bool:
+            return self.ready
+
+        def synchronize(self) -> None:
+            self.sync_calls += 1
+            self.ready = True
+
+    copy_calls = 0
+
+    class _FakeStream:
+        def __init__(self, is_main: bool = False) -> None:
+            self.is_main = is_main
+            self.sync_calls = 0
+            self._last_copy_calls = 0
+
+        def wait_stream(self, other: Any) -> None:
+            pass
+
+        def wait_event(self, ev: _FakeEvent) -> None:
+            if self.is_main:
+                main_wait_events.append(ev)
+
+        def record_event(self) -> _FakeEvent:
+            kind = "d2h" if copy_calls > self._last_copy_calls else "d2d"
+            self._last_copy_calls = copy_calls
+            ev = _FakeEvent(kind)
+            created_events.append(ev)
+            return ev
+
+        def synchronize(self) -> None:
+            self.sync_calls += 1
+
+    main_stream = _FakeStream(is_main=True)
+    d2h_stream = _FakeStream(is_main=False)
+
+    class _FakeStreamCtx:
+        def __init__(self, stream: Any) -> None:
+            self._stream = stream
+
+        def __enter__(self) -> _FakeStreamCtx:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+    class _FakeCUDA:
+        @staticmethod
+        def Stream(device: Any = None) -> _FakeStream:  # noqa: N802
+            return d2h_stream
+
+        @staticmethod
+        def current_stream(device: Any = None) -> _FakeStream:
+            return main_stream
+
+        @staticmethod
+        def stream(stream: Any) -> _FakeStreamCtx:
+            return _FakeStreamCtx(stream)
+
+    class _FakeStagedTensor:
+        def __init__(self, nbytes: int) -> None:
+            self._buf = torch.zeros(nbytes, dtype=torch.uint8)
+
+        def numel(self) -> int:
+            return int(self._buf.numel())
+
+        def element_size(self) -> int:
+            return 1
+
+        def numpy(self) -> Any:
+            return self._buf.numpy()
+
+        def __getitem__(self, key: slice) -> _FakeStagedSlice:
+            return _FakeStagedSlice(self._buf[key])
+
+    fail_copy = False
+
+    class _FakeStagedSlice:
+        def __init__(self, view: Any) -> None:
+            self._view = view
+
+        def copy_(self, src_t: Any, non_blocking: bool = False) -> None:
+            nonlocal copy_calls
+            if fail_copy:
+                raise RuntimeError("simulated copy failure")
+            copy_calls += 1
+            self._view.copy_(src_t._tensor)
+
+    class _FakeCUDATensor:
+        def __init__(self, data: Any) -> None:
+            self._tensor = data
+            self.device = type("_Dev", (), {"type": "cuda", "index": 0})()
+
+        def numel(self) -> int:
+            return int(self._tensor.numel())
+
+        def element_size(self) -> int:
+            return int(self._tensor.element_size())
+
+        def detach(self) -> _FakeCUDATensor:
+            return self
+
+        def contiguous(self) -> _FakeCUDATensor:
+            return _FakeCUDATensor(self._tensor.clone())
+
+        def clone(self) -> _FakeCUDATensor:
+            return _FakeCUDATensor(self._tensor.clone())
+
+        def data_ptr(self) -> int:
+            return int(self._tensor.data_ptr())
+
+        def record_stream(self, stream: Any) -> None:
+            pass
+
+        def view(self, dtype: Any) -> _FakeCUDATensor:
+            return _FakeCUDATensor(self._tensor.view(dtype))
+
+        def reshape(self, *shape: int) -> _FakeCUDATensor:
+            return _FakeCUDATensor(self._tensor.reshape(*shape))
+
+    class _FakeTorch:
+        uint8 = torch.uint8
+        cuda = _FakeCUDA()
+
+        @staticmethod
+        def empty(size: int, *, dtype: Any = None, pin_memory: bool = False) -> _FakeStagedTensor:
+            alloc_sizes.append(size)
+            return _FakeStagedTensor(size)
+
+    monkeypatch.setattr(disk_prefix_mod, "require_torch", lambda capability="": _FakeTorch)
+    try:
+        blk = (
+            _FakeCUDATensor(torch.ones(16, dtype=torch.float32)),
+            _FakeCUDATensor(torch.ones(16, dtype=torch.float32)),
+        )
+        # 1. Invalid tenant fails before allocating staging buffer or launching D2H.
+        with pytest.raises(ValueError, match="quota identity"):
+            prefix.write(b"bad-tenant", blk, tenant=b"short")  # type: ignore[arg-type]
+        assert alloc_sizes == []
+        assert created_events == []
+
+        # 2. Failed D2H synchronizes D2H stream and rolls back reservation without leaking.
+        fail_copy = True
+        with pytest.raises(RuntimeError, match="simulated copy failure"):
+            prefix.write(b"fail-d2h", blk)  # type: ignore[arg-type]
+        fail_copy = False
+        assert d2h_stream.sync_calls == 1
+        assert prefix.stats().pending_writes == 0
+        assert prefix.stats().pending_bytes == 0
+        # Buffer from failed write was returned to pool after sync -> next write reuses it.
+        assert len(alloc_sizes) == 1
+
+        # 3. Normal write reuses pooled buffer, main stream only waits on d2d_event (not d2h_event).
+        main_wait_events.clear()
+        created_events.clear()
+        prefix.write(b"k1", blk)  # type: ignore[arg-type]
+        assert len(alloc_sizes) == 1  # reused from pool!
+        assert [ev.kind for ev in main_wait_events] == ["d2d"]
+        assert any(ev.kind == "d2h" for ev in created_events)
+
+        # 4. Pending limit drops second write BEFORE allocating another buffer or launching D2H.
+        before_events = len(created_events)
+        prefix.write(b"k2", blk)  # type: ignore[arg-type]
+        assert len(alloc_sizes) == 1
+        assert len(created_events) == before_events
+        assert prefix.stats().writes_dropped == 1
+
+        prefix.flush()
+        assert prefix.stats().writes_completed == 1
+        assert prefix.read(b"k1") is not None
+
+        # 5. Subsequent write reuses pooled staging buffer once its event finished.
+        prefix.write(b"k3", blk)  # type: ignore[arg-type]
+        prefix.flush()
+        assert len(alloc_sizes) == 1
+        assert prefix.stats().writes_completed == 2
+    finally:
+        prefix.close()
+
+
+@pytest.mark.unit
+def test_build_engine_closes_disk_and_host_store_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ayaka.engine.build as build_mod
+
+    src = tmp_path / "model"
+    write_tiny_gpt2(src, seed=7)
+    directory = tmp_path / "disk"
+    cfg = replace(
+        tiny_engine_config(src, block_size=4, num_blocks=33, max_running=1),
+        host_memory=HostMemoryConfig(
+            enabled=True,
+            max_host_kv_mb=4,
+            pinned=False,
+            allow_pageable=True,
+            host_codec="raw",
+            disk_kv_dir=str(directory),
+            disk_kv_max_mb=4,
+        ),
+    )
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("injected build failure")
+
+    monkeypatch.setattr(build_mod, "tokenizer_service", _boom)
+    with pytest.raises(RuntimeError, match="injected build failure"):
+        build_engine(cfg, tokenizer=tiny_tokenizer())
+
+    # If DiskPrefix/DiskKVStore were not closed, acquiring exclusive=True raises EWOULDBLOCK.
+    probe_store = DiskKVStore(directory, max_bytes=4 * 1024 * 1024, exclusive=True)
+    probe_store.close()
+
+
+@pytest.mark.unit
+def test_disk_prefix_identity_ignores_chunk_tokens_for_dense_models(tmp_path: Path) -> None:
+    src = tmp_path / "model"
+    write_tiny_gpt2(src, seed=7)
+    directory = tmp_path / "disk"
+    cfg_small_chunk = replace(
+        tiny_engine_config(src, block_size=4, num_blocks=33, max_running=1),
+        scheduler=SchedulerConfig(max_tokens_per_step=128),
+        host_memory=HostMemoryConfig(disk_kv_dir=str(directory), disk_kv_max_mb=4),
+    )
+    cfg_large_chunk = replace(
+        cfg_small_chunk,
+        scheduler=SchedulerConfig(max_tokens_per_step=256),
+    )
+    prompt = "a" * 64
+    engine = build_engine(cfg_small_chunk, tokenizer=tiny_tokenizer())
+    try:
+        cold, expected = _generate(engine, prompt)
+        assert cold == 0
+        assert engine.kv.disk_prefix is not None
+        engine.kv.disk_prefix.flush()
+    finally:
+        engine.shutdown()
+
+    # Different chunk_tokens on the same dense model must still hit disk prefixes.
+    engine = build_engine(cfg_large_chunk, tokenizer=tiny_tokenizer())
+    try:
+        assert _generate(engine, prompt) == (64, expected)
+    finally:
+        engine.shutdown()
+
+    plan_small = plan_engine(cfg_small_chunk)
+    plan_large = plan_engine(cfg_large_chunk)
+    assert isinstance(plan_small.group, KVGroup)
+    assert _disk_prefix_identity(cfg_small_chunk, plan_small, plan_small.group) == (
+        _disk_prefix_identity(cfg_large_chunk, plan_large, plan_small.group)
+    )
+
+    moe_cfg = ModelConfig(
+        architecture="Qwen3MoeForCausalLM",
+        vocab_size=32,
+        hidden_size=32,
+        num_layers=2,
+        num_attention_heads=4,
+        num_kv_heads=2,
+        head_dim=8,
+        intermediate_size=64,
+        max_position_embeddings=64,
+        hidden_act="silu",
+        norm_eps=1e-6,
+        tie_word_embeddings=False,
+        num_experts=4,
+        experts_per_token=2,
+        moe_intermediate_size=16,
+    )
+    assert moe_cfg.is_moe
+    moe_plan_a = replace(plan_small, model_config=moe_cfg, chunk_tokens=128)
+    moe_plan_b = replace(plan_small, model_config=moe_cfg, chunk_tokens=256)
+    assert _disk_prefix_identity(cfg_small_chunk, moe_plan_a, plan_small.group) != (
+        _disk_prefix_identity(cfg_large_chunk, moe_plan_b, plan_small.group)
+    )
+
+
+@pytest.mark.unit
+def test_promote_plain_runs_protects_ram_digests_and_rolls_back_register(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spec = KVSpec(
+        num_layers=1,
+        num_kv_heads=2,
+        head_dim=4,
+        block_size=4,
+        dtype=DType.FP32,
+        layout=KVLayoutKind.NHD,
+    )
+    group = KVGroup(layer_ids=(0,), spec=spec)
+    pools = [KVPool(group, 4, device="cpu")]  # 3 usable blocks
+    host = HostKVStore([group], capacity_blocks=2, pinned=False, allow_pageable=True)
+    root = ChainRoot(model_id="tiny", dtype="fp32", codec="raw", block_size=4)
+    kv = KVCacheManager(
+        [group],
+        [4],
+        max_requests=4,
+        max_blocks_per_request=4,
+        prefix=HashPrefixCache(root),
+        host_store=host,
+        pools=pools,
+    )
+    try:
+        tokens_a = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        tokens_b = [11, 12, 13, 14, 15, 16, 17, 18, 19]
+        assert kv.allocate(
+            RequestId("a"), len(tokens_a), kv.match_and_promote_prefix(tokens_a, None)
+        )
+        kv.commit(RequestId("a"), len(tokens_a))
+        kv.cache_blocks(RequestId("a"), tokens_a[:8])
+        kv.free(RequestId("a"))
+
+        assert kv.allocate(
+            RequestId("b"), len(tokens_b), kv.match_and_promote_prefix(tokens_b, None)
+        )
+        kv.commit(RequestId("b"), len(tokens_b))
+        kv.cache_blocks(RequestId("b"), tokens_b[:8])
+        kv.free(RequestId("b"))
+        host.flush()
+
+        # Host RAM is full (2/2) with A0, A1 while VRAM holds B0, B1.
+        # Promoting A allocates 2 blocks (evicting B0, B1), which must NOT evict queued A0, A1.
+        promoted = kv.match_and_promote_prefix(tokens_a, None)
+        assert promoted is not None
+        assert promoted.num_blocks == 2
+        kv.check_integrity()
+    finally:
+        host.close()
+
+    # Multi-group registration failure must roll back partial matched appends cleanly.
+    g0 = KVGroup(layer_ids=(0,), spec=spec)
+    g1 = KVGroup(layer_ids=(1,), spec=spec)
+    multi_pools = [KVPool(g0, 5, device="cpu"), KVPool(g1, 5, device="cpu")]
+    multi_host = HostKVStore([g0, g1], capacity_blocks=4, pinned=False, allow_pageable=True)
+    multi_kv = KVCacheManager(
+        [g0, g1],
+        [5, 5],
+        max_requests=4,
+        max_blocks_per_request=4,
+        prefix=HashPrefixCache(root),
+        host_store=multi_host,
+        pools=multi_pools,
+    )
+    try:
+        tokens = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        assert multi_kv.allocate(
+            RequestId("seed"), len(tokens), multi_kv.match_prefix(tokens, None)
+        )
+        multi_kv.commit(RequestId("seed"), len(tokens))
+        multi_kv.cache_blocks(RequestId("seed"), tokens[:8])
+        multi_kv.free(RequestId("seed"))
+
+        # Evict everything to host RAM, then pre-register digest 0 only in group 1 so
+        # group 0 registers and group 1 fails during batch promotion.
+        other = [30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45]
+        assert multi_kv.allocate(RequestId("evict"), len(other), multi_kv.match_prefix(other, None))
+        multi_kv.commit(RequestId("evict"), len(other))
+        multi_kv.free(RequestId("evict"))
+        multi_host.flush()
+
+        # Simulate group 1 failing pool.register() after group 0 appended to matched[0].
+        monkeypatch.setattr(multi_kv._pools[1], "register", lambda _bid, _d: False)
+
+        res = multi_kv.match_and_promote_prefix(tokens, None)
+        assert res is not None
+        assert res.num_blocks == 0
+        assert len(res.blocks[0]) == len(res.blocks[1]) == 0
+        multi_kv.check_integrity()
+    finally:
+        multi_host.close()
+
+
+@pytest.mark.unit
+def test_engine_core_cycle_overlap_records_prefill_rate(tmp_path: Path) -> None:
+    src = tmp_path / "model"
+    write_tiny_gpt2(src, seed=7)
+    directory = tmp_path / "disk"
+    cfg = replace(
+        tiny_engine_config(
+            src,
+            block_size=4,
+            num_blocks=33,
+            max_running=2,
+            max_tokens_per_step=128,
+            max_in_flight=2,
+        ),
+        host_memory=HostMemoryConfig(disk_kv_dir=str(directory), disk_kv_max_mb=4),
+    )
+    engine = build_engine(cfg, tokenizer=tiny_tokenizer())
+    try:
+        disk = engine.kv.disk_prefix
+        assert disk is not None
+        assert disk.stats().ewma_prefill_tok_per_sec is None
+        cold, _ = _generate(engine, "a" * 64)
+        assert cold == 0
+        assert disk.stats().ewma_prefill_tok_per_sec is not None
+    finally:
+        engine.shutdown()

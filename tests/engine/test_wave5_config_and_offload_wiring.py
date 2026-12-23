@@ -187,6 +187,11 @@ def test_cli_flags_and_removed_flags_fail_fast(tmp_path: Path) -> None:
             str(tmp_path),
             "--disk-kv-max-mb",
             "512",
+            "--disk-kv-tenant-max-mb",
+            "128",
+            "--disk-kv-ttl-seconds",
+            "120.5",
+            "--disk-kv-fsync",
             "--paged-expert-slots",
             "16",
             "--mlp-vram-fraction",
@@ -205,6 +210,9 @@ def test_cli_flags_and_removed_flags_fail_fast(tmp_path: Path) -> None:
     assert cfg.host_memory.host_codec == "wht_int4"
     assert cfg.host_memory.disk_kv_dir == str(tmp_path)
     assert cfg.host_memory.disk_kv_max_mb == 512
+    assert cfg.host_memory.disk_kv_tenant_max_mb == 128
+    assert cfg.host_memory.disk_kv_ttl_seconds == 120.5
+    assert cfg.host_memory.disk_kv_fsync
     assert cfg.host_memory.paged_expert_slots == 16
     assert cfg.host_memory.mlp_vram_fraction == 0.75
     assert cfg.scheduler.backend == "rust"

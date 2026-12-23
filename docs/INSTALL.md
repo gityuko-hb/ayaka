@@ -72,6 +72,29 @@ The script stages the shared library in the CUDA backend's `_lib` directory. Use
 other operations. To use SealKV, choose `--kv-dtype sealkv_k4v4`, `sealkv_k4v2` or
 `sealkv_k2v2`. These modes cannot be combined with `--host-kv` or MTP speculation.
 
+Use `--disk-kv-dir DIR` to persist completed non-SealKV text prefix blocks across restarts. Choose a
+private directory on trusted local storage. The cache contains sensitive model activations
+and is unencrypted. Set `--disk-kv-max-mb` to bound its size. Disk caching requires prefix
+caching, safetensors and one full-attention KV group without vision, recurrent state or
+speculation. Persistent prefixes do not increase the active context limit.
+
+Each engine locks its disk directory while it is open. Use a separate directory per
+engine. The following settings are optional.
+
+- `--disk-kv-tenant-max-mb` limits stored bytes per model prefix identity and cache salt
+  within the global limit. Assign salts in trusted application code. Requests without
+  a salt share a budget. This limit does not authenticate tenants or reserve space.
+- `--disk-kv-ttl-seconds` expires records by age since writing. Ayaka checks expiry at
+  startup and on access. A hit does not reset the timer.
+- `--disk-kv-fsync` flushes each record before replacing the published file. On POSIX
+  it also syncs the directory after replacement. This can slow writes. A crash can
+  still lose queued writes. Treat this cache as disposable even with syncing enabled.
+
+At startup, Ayaka identifies each weight shard using file metadata, its safetensors header
+and samples of the tensor data. Use a separate cache directory when replacing weights in
+place. Writes run in the background and may be dropped when the queue is full. Once Ayaka
+has measured prefill speed, it can skip a disk read when recomputing the prefix is cheaper.
+
 For the optional Rust scheduler, install a Rust toolchain and build the Python extension
 from the workspace in this checkout:
 
@@ -81,7 +104,7 @@ uv run --with maturin maturin develop --release --manifest-path rust/crates/ayak
 
 Select `--scheduler-backend rust` for text-only, standard KV decoding with one step in flight.
 The engine falls back to Python when the binding is unavailable or the configuration needs
-speculation, vision, recurrent state, SealKV, host KV, shared loop blocks or multiple steps
+speculation, vision, recurrent state, SealKV, host or disk KV, shared loop blocks or multiple steps
 in flight. Check the startup log to see which scheduler is active. The Rust scheduler does
 not support dynamic pool resizing or prefix prewarming.
 
