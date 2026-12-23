@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import struct
+import threading
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -339,6 +340,9 @@ def test_disk_prefix_cuda_async_staging_pool_reservation_and_cleanup(
     created_events: list[_FakeEvent] = []
     main_wait_events: list[_FakeEvent] = []
     alloc_sizes: list[int] = []
+    # The writer thread waits for a copy to land before it writes; clearing this keeps it pending.
+    copied = threading.Event()
+    copied.set()
 
     class _FakeEvent:
         def __init__(self, kind: str) -> None:
@@ -350,6 +354,7 @@ def test_disk_prefix_cuda_async_staging_pool_reservation_and_cleanup(
             return self.ready
 
         def synchronize(self) -> None:
+            assert copied.wait(timeout=30)
             self.sync_calls += 1
             self.ready = True
 
@@ -500,6 +505,7 @@ def test_disk_prefix_cuda_async_staging_pool_reservation_and_cleanup(
         # 3. Normal write reuses pooled buffer, main stream only waits on d2d_event (not d2h_event).
         main_wait_events.clear()
         created_events.clear()
+        copied.clear()
         prefix.write(b"k1", blk)  # type: ignore[arg-type]
         assert len(alloc_sizes) == 1  # reused from pool!
         assert [ev.kind for ev in main_wait_events] == ["d2d"]
@@ -512,6 +518,7 @@ def test_disk_prefix_cuda_async_staging_pool_reservation_and_cleanup(
         assert len(created_events) == before_events
         assert prefix.stats().writes_dropped == 1
 
+        copied.set()
         prefix.flush()
         assert prefix.stats().writes_completed == 1
         assert prefix.read(b"k1") is not None
@@ -522,6 +529,7 @@ def test_disk_prefix_cuda_async_staging_pool_reservation_and_cleanup(
         assert len(alloc_sizes) == 1
         assert prefix.stats().writes_completed == 2
     finally:
+        copied.set()
         prefix.close()
 
 
@@ -934,7 +942,9 @@ def test_sealkv_graph_prefix_restart(
             patch.setattr(mgr, "seal_eligible", trace_seal)
             patch.setattr(readback, "staged", trace_staged)
             cold, ids = _generate(engine, prompt)
-        assert events[:2] == ["seal", "fence"]
+        # The first chunk samples nothing, so no readback protects its pinned inputs: the step
+        # fences them itself, right after the copies and before its compute (and seal) is queued.
+        assert events[:2] == ["fence", "seal"]
         assert cold == 0
         # Full append-only SealKV snapshot restores the entire committed prefix (192 or 512).
         assert _generate(engine, prompt) == (length, ids)
