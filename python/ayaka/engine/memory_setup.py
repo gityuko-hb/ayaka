@@ -175,7 +175,14 @@ def configure_weight_offload(
                 warm_ids = list(range(min(per_layer_warm, block.experts.num_experts)))
                 gu_3d, dn_3d = block.experts.stacked()
                 scales = block.expert_scales()
-                paged_pool.prefetch_layer(layer_idx, warm_ids, gu_3d, dn_3d, scales=scales)
+                paged_pool.prefetch_layer(
+                    layer_idx,
+                    warm_ids,
+                    gu_3d,
+                    dn_3d,
+                    scales=scales,
+                    host_slab=block.experts.host_slab,
+                )
                 paged_pool.wait_layer(layer_idx)
             paged_moe_layers = len(moe_blocks)
             _LOG.info(
