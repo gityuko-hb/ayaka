@@ -225,7 +225,7 @@ def test_staging_gives_every_route_the_slot_that_holds_its_expert() -> None:
             parameter.normal_()
     gate_up, down = block.experts.stacked()
     for routed in ([0, 1, 1, 0], [1, 2], [3, 0], [3, 3]):
-        slots = pool._assign_slots(0, routed, gate_up, down, None)
+        slots, _ = pool._assign_slots(0, routed, gate_up, down, None)
         for expert, slot in zip(routed, slots, strict=True):
             torch.testing.assert_close(pool.gate_up[slot], gate_up[expert], atol=0, rtol=0)
             torch.testing.assert_close(pool.down[slot], down[expert], atol=0, rtol=0)
