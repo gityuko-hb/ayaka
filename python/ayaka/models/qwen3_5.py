@@ -365,6 +365,7 @@ class Qwen3_5ForConditionalGeneration(CausalLM):  # noqa: N801 -- matches Huggin
         "gptq",
         "lut3",
     )
+    per_module_quant: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -650,6 +651,7 @@ class Qwen3_5ForConditionalGeneration(CausalLM):  # noqa: N801 -- matches Huggin
 class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):  # noqa: N801
     """Text-only hybrid decoder with separate per-expert checkpoint projections."""
 
+    per_module_quant: ClassVar[bool] = False  # it derives its own plan from the FP8 recipe
     checkpoint_renames: ClassVar[tuple[tuple[str, str], ...]] = (
         *_RENAMES,
         (

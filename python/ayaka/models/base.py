@@ -116,6 +116,9 @@ class CausalLM(nn.Module, ABC):
     quantizable: ClassVar[bool] = False
     #: Supported quantization producers when ``quantizable`` is True.
     supported_quants: ClassVar[tuple[str, ...]] = ("fp8", "compressed-tensors", "awq", "gptq")
+    #: Whether the constructor takes a ``quant_plan``, so one checkpoint may keep some modules in
+    #: 16 bit; otherwise every decoder linear layer has the same recipe.
+    per_module_quant: ClassVar[bool] = False
 
     def __init__(
         self,
