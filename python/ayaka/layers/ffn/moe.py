@@ -67,6 +67,8 @@ class StackedExperts(nn.Module):
 
         self.gate_up_proj = matrix(num_experts * 2 * intermediate_size, hidden_size)
         self.down_proj = matrix(num_experts * hidden_size, intermediate_size)
+        #: Whether paging packs these experts into page-locked RAM; the loader decides by the host.
+        self.page_lock = True
         self._host_slab: torch.Tensor | None = None
         self._packed_views: tuple[torch.Tensor, torch.Tensor] | None = None
         self._packed_scales: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -200,8 +202,14 @@ class MoEBlock(nn.Module):
         if self._pool is not None:
             self._pool.clear()
 
-    def attach_paged_pool(self, pool: PagedExpertPool, *, layer_id: int) -> None:
-        """Migrate resident expert weights to pinned host RAM and bind a shared paged pool."""
+    def attach_paged_pool(
+        self, pool: PagedExpertPool, *, layer_id: int, pin_host: bool = True
+    ) -> None:
+        """Migrate resident expert weights to host RAM and bind a shared paged pool.
+
+        With ``pin_host`` the experts are packed into one page-locked slab, so a miss is a single
+        device copy. Without it they stay pageable and the pool stages each miss through its ring.
+        """
         if (
             pool.hidden_size != self.experts.hidden_size
             or pool.intermediate_size != self.experts.intermediate_size
@@ -214,7 +222,7 @@ class MoEBlock(nn.Module):
                 gu_host, _ = empty_host_tensor(
                     tuple(self.experts.gate_up_proj.shape),
                     self.experts.gate_up_proj.dtype,
-                    pinned=True,
+                    pinned=pin_host,
                     allow_pageable=True,
                 )
                 gu_host.copy_(self.experts.gate_up_proj.detach().cpu())
@@ -223,14 +231,19 @@ class MoEBlock(nn.Module):
                 dn_host, _ = empty_host_tensor(
                     tuple(self.experts.down_proj.shape),
                     self.experts.down_proj.dtype,
-                    pinned=True,
+                    pinned=pin_host,
                     allow_pageable=True,
                 )
                 dn_host.copy_(self.experts.down_proj.detach().cpu())
                 self.experts.down_proj = nn.Parameter(dn_host, requires_grad=False)
-        if pool.device.type == "cuda" and (
-            self.experts.host_slab is None
-            or tuple(self.experts.host_slab.shape) != (self.experts.num_experts, pool.slab_bytes)
+        if (
+            pin_host
+            and pool.device.type == "cuda"
+            and (
+                self.experts.host_slab is None
+                or tuple(self.experts.host_slab.shape)
+                != (self.experts.num_experts, pool.slab_bytes)
+            )
         ):
             gu_3d, dn_3d = self.experts.stacked()
             scales = self.expert_scales()
