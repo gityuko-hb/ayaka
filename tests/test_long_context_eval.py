@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 pytestmark = pytest.mark.unit
 
@@ -64,3 +68,76 @@ def test_decode_rate_bootstrap_ci_and_quality_suite_builder() -> None:
     }
     for case in cases:
         assert case.expected_answer.isdigit()
+
+
+def test_quality_prompts_fill_the_target_whatever_a_token_costs() -> None:
+    mod = _load_harness()
+
+    def count(text: str) -> int:
+        # Digits and punctuation cost a token each, words one: the filler of the kinds differs.
+        return sum(1 if part.isalpha() else len(part) for part in text.split())
+
+    cases = mod.fit_quality_suite(4000, count, seeds=(11,))
+    assert [c.task_kind for c in cases] == [
+        "multi_needle",
+        "conflicting_update",
+        "cross_file_dependency",
+    ]
+    for case in cases:
+        assert 0.97 * 4000 <= count(case.prompt) <= 4000
+        assert case.expected_answer in case.prompt or case.task_kind == "cross_file_dependency"
+
+
+def test_compare_gives_each_engine_the_card_and_counts_reported_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mod = _load_harness()
+    log: list[tuple[str, str]] = []
+
+    @contextlib.contextmanager
+    def served(command: str, url: str, model: str, timeout_s: float) -> Iterator[None]:
+        log.append(("start", command))
+        yield
+        log.append(("stop", command))
+
+    def request(url: str, model: str, prompt: str, tokens: int, timeout_s: float) -> dict[str, Any]:
+        log.append((url, prompt.partition("\n")[0]))
+        return {"decode_tok_per_sec": 2.0 if url == "http://a" else 1.0, "ttft_ms": 1.0}
+
+    monkeypatch.setattr(mod, "_served", served)
+    monkeypatch.setattr(mod, "_http_stream_completion", request)
+    args = mod._parse_args(
+        [
+            "--mode",
+            "compare",
+            "--model",
+            "m",
+            "--ayaka-url",
+            "http://a",
+            "--competitor-url",
+            "http://c",
+            "--ayaka-cmd",
+            "run-a",
+            "--competitor-cmd",
+            "run-c",
+        ]
+    )
+    report = mod.run_compare_eval(args)
+    assert report["decode_speedup_ci95"]["median_ratio"] == 2.0
+    order = [name for event, name in log if event == "start"]
+    assert order[:4] == ["run-a", "run-c", "run-c", "run-a"]
+    running = 0
+    for event, _ in log:
+        running += {"start": 1, "stop": -1}.get(event, 0)
+        assert running <= 1
+    assert len({p for u, p in log if u == "http://a" and p.startswith("# round")}) == 5
+
+
+def test_compare_rejects_a_server_that_reports_no_usage(monkeypatch: pytest.MonkeyPatch) -> None:
+    mod = _load_harness()
+    events = [b'data: {"choices": [{"text": "a"}]}\n', b"data: [DONE]\n"]
+    monkeypatch.setattr(
+        mod.urllib.request, "urlopen", lambda *_a, **_k: contextlib.nullcontext(iter(events))
+    )
+    with pytest.raises(ValueError, match="usage"):
+        mod._http_stream_completion("http://x", "m", "p", 4, 1.0)

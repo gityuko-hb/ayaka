@@ -158,18 +158,22 @@ def estimate_model_weights_bytes(
     non_expert_bits: float = 16.0,
     expert_bits: float = 16.0,
     include_vision: bool = False,
+    embedding_bits: float = 16.0,
+    embed_on_host: bool = False,
 ) -> tuple[int, int, int]:
     """Return ``(resident_non_expert_bytes, total_routed_expert_bytes, per_expert_slot_bytes)``.
 
-    Models embeddings, LM head, norms, full-attention & GDN projections, shared experts, dense
-    FFN, and MoE routed experts from :class:`ModelConfig` geometry without allocating tensors.
+    FP8 and INT4 checkpoints keep the token embedding and the LM head in 16 bits, so those two
+    tables take ``embedding_bits`` and never ``non_expert_bits``. ``embed_on_host`` leaves an untied
+    embedding out of the device total. Models embeddings, LM head, norms, full-attention & GDN
+    projections, shared experts, dense FFN, and MoE routed experts from :class:`ModelConfig`
+    geometry without allocating tensors.
     """
     full_layers, linear_layers = _full_and_linear_layers(config)
     h = config.hidden_size
-    non_expert_params = config.vocab_size * h  # embed_tokens
-    if not config.tie_word_embeddings:
-        non_expert_params += config.vocab_size * h  # lm_head
-    non_expert_params += h  # final norm
+    tables = 1 if config.tie_word_embeddings or embed_on_host else 2  # embed_tokens and lm_head
+    embedding_bytes = int(tables * config.vocab_size * h * embedding_bits / 8.0)
+    non_expert_params = h  # final norm
 
     # Full attention layers
     q_mult = 2 if config.attn_output_gate else 1
@@ -211,7 +215,7 @@ def estimate_model_weights_bytes(
     else:
         non_expert_params += config.num_layers * 3 * h * config.intermediate_size
 
-    resident_bytes = int(non_expert_params * non_expert_bits / 8.0)
+    resident_bytes = embedding_bytes + int(non_expert_params * non_expert_bits / 8.0)
     if include_vision and config.vision_config is not None:
         vc = config.vision_config
         vh = int(vc.get("hidden_size", 1152))
@@ -406,8 +410,14 @@ def plan_long_context_configurations(
     include_vision: bool = False,
     draft_tokens: int = 0,
     min_useful_expert_fraction: float = 0.10,
+    embed_on_host: bool = False,
 ) -> list[UnifiedPlanCandidate]:
-    """Evaluate joint VRAM/RAM trade-offs across KV codecs, chunks, concurrency & expert slots."""
+    """Evaluate joint VRAM/RAM trade-offs across KV codecs, chunks, concurrency & expert slots.
+
+    ``vram_bytes`` is what the device really offers (its free memory on an idle card), not the size
+    on the box: an ECC card sold as 24 GB reports about 22 GiB. ``embed_on_host`` plans for an
+    engine that keeps an untied token embedding in host RAM.
+    """
     require_int(vram_bytes, "vram_bytes", minimum=1)
     require_int(host_ram_bytes, "host_ram_bytes", minimum=1)
     require_int(target_context, "target_context", minimum=1)
@@ -419,6 +429,7 @@ def plan_long_context_configurations(
         non_expert_bits=non_expert_bits,
         expert_bits=exp_bits,
         include_vision=include_vision,
+        embed_on_host=embed_on_host and not config.tie_word_embeddings,
     )
     total_experts = (
         (config.num_layers - len(config.dense_layers)) * config.num_experts if config.is_moe else 0

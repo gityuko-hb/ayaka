@@ -14,6 +14,7 @@ from ayaka.core.types import KVLayoutKind, RequestId
 from ayaka.engine.long_context_planner import (
     LONG_CONTEXT_MODES,
     estimate_kv_breakdown,
+    estimate_model_weights_bytes,
     estimate_recurrent_state_slot_bytes,
     pareto_frontier,
     plan_long_context_configurations,
@@ -262,3 +263,32 @@ def test_pure_attention_dense_model_planner_has_zero_recurrent_state() -> None:
         max_running_options=(1,),
     )
     assert any(c.feasible and c.vram_state_bytes == 0 for c in cands)
+
+
+def test_embedding_and_head_stay_16_bit_and_the_embedding_can_leave_the_device() -> None:
+    cfg = _qwen36_config()
+    table = cfg.vocab_size * cfg.hidden_size * 2
+    fp8, _, _ = estimate_model_weights_bytes(cfg, non_expert_bits=8.0, expert_bits=8.0)
+    int4, _, _ = estimate_model_weights_bytes(cfg, non_expert_bits=4.0, expert_bits=4.0)
+    assert int4 > 2 * table
+    assert fp8 - 2 * table == pytest.approx(2 * (int4 - 2 * table), rel=1e-6)
+    on_host, _, _ = estimate_model_weights_bytes(
+        cfg, non_expert_bits=8.0, expert_bits=8.0, embed_on_host=True
+    )
+    assert fp8 - on_host == table
+
+    def slots(*, embed_on_host: bool) -> int:
+        [plan] = plan_long_context_configurations(
+            cfg,
+            vram_bytes=22 * 1024**3,
+            host_ram_bytes=64 * 1024**3,
+            target_context=131_072,
+            non_expert_bits=8.0,
+            codecs=("auto",),
+            chunk_sizes=(2048,),
+            max_running_options=(1,),
+            embed_on_host=embed_on_host,
+        )
+        return plan.expert_slots
+
+    assert slots(embed_on_host=True) > slots(embed_on_host=False)

@@ -19,9 +19,12 @@ import dataclasses
 import hashlib
 import inspect
 import json
+import os
 import platform
 import random
+import shlex
 import shutil
+import signal
 import statistics
 import subprocess
 import time
@@ -29,7 +32,7 @@ import urllib.request
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from ayaka.configs.cache import CacheConfig, KVDtypeMode
 from ayaka.configs.device import DeviceConfig
@@ -53,6 +56,9 @@ from ayaka.engine.long_context_planner import (
 from ayaka.kvcache.state_slots import StateCheckpointStore
 from ayaka.utils.dtypes import COMPUTE_DTYPES
 from ayaka.utils.math_utils import div_ceil
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
 
 type StateCheckpointPolicy = Literal["fixed", "adaptive"]
 
@@ -291,6 +297,37 @@ def build_quality_suite(
     return cases
 
 
+def fit_quality_suite(
+    target_tokens: int,
+    count_tokens: Callable[[str], int],
+    *,
+    seeds: tuple[int, ...] = (11, 23, 37),
+    fill: float = 0.97,
+) -> list[QualityCase]:
+    """Build the suite so that every prompt takes ``fill`` to 1.0 of ``target_tokens``.
+
+    The filler of the three task kinds differs by a factor of almost two in characters per token,
+    so each kind is sized on its own.
+    """
+    fitted: list[QualityCase] = []
+    for kind in ("multi_needle", "conflicting_update", "cross_file_dependency"):
+        # A token is at least one character, so the first try always fits; then scale it up.
+        chars = max(512, target_tokens)
+        best: list[QualityCase] = []
+        for _ in range(8):
+            cases = [c for c in build_quality_suite(chars, seeds=seeds) if c.task_kind == kind]
+            longest = max(count_tokens(c.prompt) for c in cases)
+            if longest <= target_tokens:
+                best = cases
+                if longest >= fill * target_tokens:
+                    break
+            chars = max(512, int(chars * 0.985 * target_tokens / longest))
+        if not best:
+            raise ValueError(f"no {kind} prompt fits {target_tokens} tokens")
+        fitted.extend(best)
+    return fitted
+
+
 def _host_env_manifest() -> dict[str, Any]:
     git_sha = "unknown"
     git_bin = shutil.which("git")
@@ -323,6 +360,18 @@ def _host_env_manifest() -> dict[str, Any]:
     except Exception:
         info["torch"] = "unavailable"
     return info
+
+
+def _device_vram_bytes() -> int | None:
+    """Free memory of the current CUDA device, or ``None`` without one.
+
+    A 24 GB card with ECC on (an L4) offers about 22 GiB: a plan for ``24 * GiB`` overfills it.
+    """
+    try:
+        import torch
+    except ImportError:
+        return None
+    return int(torch.cuda.mem_get_info()[0]) if torch.cuda.is_available() else None
 
 
 def run_audit_memory() -> dict[str, Any]:
@@ -359,16 +408,20 @@ def run_audit_memory() -> dict[str, Any]:
                 }
 
     gpu_tiers_gb = (4, 6, 8, 12, 16, 24, 48)
+    tiers = [(f"{gb}GB", gb * _GIB) for gb in gpu_tiers_gb]
+    if (measured := _device_vram_bytes()) is not None:
+        tiers.append(("this_gpu", measured))
     unified_plans: dict[str, Any] = {}
     for label, (cfg, non_exp_b, exp_b) in models.items():
         unified_plans[label] = {}
-        for vram_gb in gpu_tiers_gb:
+        for tier, vram_bytes in tiers:
+            vram_gb = vram_bytes / _GIB
             host_gb = 16 if vram_gb <= 8 else (64 if vram_gb <= 24 else 128)
             tier_map: dict[str, Any] = {}
             for ctx in _TARGET_LENGTHS:
                 cands = plan_long_context_configurations(
                     cfg,
-                    vram_bytes=vram_gb * _GIB,
+                    vram_bytes=vram_bytes,
                     host_ram_bytes=host_gb * _GIB,
                     target_context=ctx,
                     non_expert_bits=non_exp_b,
@@ -404,7 +457,7 @@ def run_audit_memory() -> dict[str, Any]:
                     ),
                     "modes": modes,
                 }
-            unified_plans[label][f"{vram_gb}GB"] = tier_map
+            unified_plans[label][tier] = tier_map
 
     return {
         "mode": "audit-memory",
@@ -900,9 +953,6 @@ def run_coding_agent_eval(args: argparse.Namespace, *, tokenizer: Any = None) ->
 def run_quality_eval(args: argparse.Namespace) -> dict[str, Any]:
     """Run deterministic multi-needle, conflicting-update, and cross-file dependency tasks."""
     target_len = int(args.context_len)
-    # Approximate ~3.5 chars per token so rendered prompt stays within target_len - 128.
-    target_chars = max(512, int((target_len - 128) * 3.2))
-    cases = build_quality_suite(target_chars)
     engine = _build_engine_for_eval(
         args.model,
         device=args.device,
@@ -926,6 +976,11 @@ def run_quality_eval(args: argparse.Namespace) -> dict[str, Any]:
         memory_ratio=args.memory_ratio,
     )
     try:
+        cases = fit_quality_suite(
+            target_len - 128,
+            lambda text: len(engine.tokenizer.encode(text).token_ids),
+            seeds=tuple(int(seed) for seed in str(args.seeds).split(",")),
+        )
         rows: list[dict[str, Any]] = []
         for case in cases:
             res = _run_prompt_timed(
@@ -972,7 +1027,11 @@ def run_quality_eval(args: argparse.Namespace) -> dict[str, Any]:
 def _http_stream_completion(
     base_url: str, model_name: str, prompt: str, max_tokens: int, timeout_s: float
 ) -> dict[str, Any]:
-    """Time one SSE streaming request against an OpenAI-compatible ``/v1/completions`` endpoint."""
+    """Time one SSE streaming request against an OpenAI-compatible ``/v1/completions`` endpoint.
+
+    The rate uses the server's ``usage.completion_tokens``: an event may carry several tokens
+    (speculative decoding, coalescing) or none that is visible, so events are not tokens.
+    """
     url = base_url.rstrip("/") + "/v1/completions"
     if not url.startswith(("http://", "https://")):
         raise ValueError(f"endpoint URL must use http:// or https://, got {base_url!r}")
@@ -982,7 +1041,9 @@ def _http_stream_completion(
             "prompt": prompt,
             "max_tokens": max_tokens,
             "temperature": 0.0,
+            "ignore_eos": True,
             "stream": True,
+            "stream_options": {"include_usage": True},
         }
     ).encode("utf-8")
     req = urllib.request.Request(  # noqa: S310 - scheme validated above
@@ -992,6 +1053,7 @@ def _http_stream_completion(
     first_t: float | None = None
     last_t: float | None = None
     chunks = 0
+    usage: dict[str, Any] = {}
     text_parts: list[str] = []
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:  # noqa: S310 - scheme validated above
         for raw_line in resp:
@@ -1002,6 +1064,7 @@ def _http_stream_completion(
             if body == "[DONE]":
                 break
             data = json.loads(body)
+            usage = data.get("usage") or usage
             delta = (data.get("choices") or [{}])[0].get("text", "")
             if delta:
                 now = time.perf_counter()
@@ -1011,14 +1074,19 @@ def _http_stream_completion(
                 chunks += 1
                 text_parts.append(delta)
     t_end = time.perf_counter()
+    tokens = int(usage.get("completion_tokens") or 0)
+    if tokens == 0:
+        raise ValueError(f"{base_url} reported no usage.completion_tokens; cannot count tokens")
     ttft_ms = ((first_t - t0) * 1000.0) if first_t is not None else 0.0
     dec_tps = (
-        decode_rate_tps(chunks, first_t, last_t)
+        decode_rate_tps(tokens, first_t, last_t)
         if first_t is not None and last_t is not None
         else 0.0
     )
     return {
         "chunks": chunks,
+        "prompt_tokens": usage.get("prompt_tokens"),
+        "completion_tokens": tokens,
         "ttft_ms": round(ttft_ms, 2),
         "decode_tok_per_sec": round(dec_tps, 2),
         "wall_ms": round((t_end - t0) * 1000.0, 2),
@@ -1026,54 +1094,89 @@ def _http_stream_completion(
     }
 
 
+@contextlib.contextmanager
+def _served(command: str, base_url: str, model_name: str, timeout_s: float) -> Iterator[None]:
+    """Run ``command`` until the block ends, once the server answers a completion.
+
+    An empty command means the server is managed by the caller.
+    """
+    if not command:
+        yield
+        return
+    proc = subprocess.Popen(shlex.split(command), start_new_session=True)  # noqa: S603 - the user's own command
+    try:
+        deadline = time.monotonic() + timeout_s
+        while True:
+            if proc.poll() is not None:
+                raise RuntimeError(f"server exited with {proc.returncode}: {command}")
+            try:
+                _http_stream_completion(base_url, model_name, "Hello", 2, timeout_s)
+                break
+            except (OSError, ValueError):
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(1.0)
+        yield
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGTERM)
+        try:
+            proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+
+
 def run_compare_eval(args: argparse.Namespace) -> dict[str, Any]:
-    """Paired alternating sequential HTTP race (Ayaka vs Strata/Seppia/vLLM)."""
+    """Paired alternating HTTP race (Ayaka vs Strata/Seppia/vLLM), one engine at a time.
+
+    With ``--ayaka-cmd`` and ``--competitor-cmd`` every round starts and stops the servers in turn,
+    so two engines that each fill the card can be compared. Each round uses a new prompt, sent to
+    both engines, so a prefix cache cannot answer it.
+    """
     if not args.ayaka_url or not args.competitor_url:
         raise ValueError("--ayaka-url and --competitor-url are required for --mode compare")
+    if bool(args.ayaka_cmd) != bool(args.competitor_cmd):
+        raise ValueError("--ayaka-cmd and --competitor-cmd go together")
     rounds = max(5, int(args.rounds))
-    prompt = "def solve(x):\n    return x * 2 + 1\n" * max(1, int(args.context_len) // 16)
-    # Warmup both engines sequentially.
-    _http_stream_completion(args.ayaka_url, args.model, prompt, 16, args.timeout)
-    _http_stream_completion(
-        args.competitor_url, args.competitor_model or args.model, prompt, 16, args.timeout
-    )
-
-    ayaka_runs: list[dict[str, Any]] = []
-    comp_runs: list[dict[str, Any]] = []
+    body = "def solve(x):\n    return x * 2 + 1\n" * max(1, int(args.context_len) // 16)
+    engines = {
+        "ayaka": (args.ayaka_cmd, args.ayaka_url, args.model),
+        "competitor": (
+            args.competitor_cmd,
+            args.competitor_url,
+            args.competitor_model or args.model,
+        ),
+    }
+    runs: dict[str, list[dict[str, Any]]] = {"ayaka": [], "competitor": []}
     for idx in range(rounds):
-        order = ("ayaka", "competitor") if idx % 2 == 0 else ("competitor", "ayaka")
-        for who in order:
-            if who == "ayaka":
-                ayaka_runs.append(
+        for who in ("ayaka", "competitor") if idx % 2 == 0 else ("competitor", "ayaka"):
+            command, url, model = engines[who]
+            with _served(command, url, model, args.timeout):
+                if command or idx == 0:
                     _http_stream_completion(
-                        args.ayaka_url, args.model, prompt, args.output_tokens, args.timeout
+                        url, model, f"# warm-up {idx}\n{body}", 16, args.timeout
                     )
-                )
-            else:
-                comp_runs.append(
+                runs[who].append(
                     _http_stream_completion(
-                        args.competitor_url,
-                        args.competitor_model or args.model,
-                        prompt,
-                        args.output_tokens,
-                        args.timeout,
+                        url, model, f"# round {idx}\n{body}", args.output_tokens, args.timeout
                     )
                 )
     dec_ci = paired_ratio_bootstrap_ci(
-        [r["decode_tok_per_sec"] for r in ayaka_runs],
-        [r["decode_tok_per_sec"] for r in comp_runs],
+        [r["decode_tok_per_sec"] for r in runs["ayaka"]],
+        [r["decode_tok_per_sec"] for r in runs["competitor"]],
     )
     ttft_ci = paired_ratio_bootstrap_ci(
-        [r["ttft_ms"] for r in comp_runs],
-        [r["ttft_ms"] for r in ayaka_runs],
+        [r["ttft_ms"] for r in runs["competitor"]],
+        [r["ttft_ms"] for r in runs["ayaka"]],
     )
     return {
         "mode": "compare",
         "environment": _host_env_manifest(),
         "competitor_name": args.competitor_name,
         "rounds": rounds,
-        "ayaka_runs": ayaka_runs,
-        "competitor_runs": comp_runs,
+        "ayaka_runs": runs["ayaka"],
+        "competitor_runs": runs["competitor"],
         "decode_speedup_ci95": dec_ci,
         "ttft_speedup_ci95": ttft_ci,
         "verdict": "WIN" if dec_ci["significant_win"] > 0.5 else "INCONCLUSIVE_OR_LOSS",
@@ -1116,6 +1219,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--competitor-name", default="competitor")
     p.add_argument("--competitor-model", default="")
     p.add_argument("--rounds", type=int, default=5)
+    p.add_argument("--seeds", default="11,23,37", help="Comma-separated seeds of --mode quality.")
+    p.add_argument("--ayaka-cmd", default="", help="Start Ayaka with this command for each round.")
+    p.add_argument("--competitor-cmd", default="", help="Start the competitor the same way.")
     p.add_argument("--timeout", type=float, default=300.0)
     p.add_argument(
         "--out", type=Path, default=None, help="Output JSON path under benchmarks/results/"
