@@ -19,7 +19,8 @@ from ayaka.configs.scheduler import SchedulerConfig  # noqa: E402
 from ayaka.core.params import SamplingParams  # noqa: E402
 from ayaka.core.request import GenerateRequest  # noqa: E402
 from ayaka.core.types import RequestId  # noqa: E402
-from ayaka.engine.build import build_engine  # noqa: E402
+from ayaka.engine.build import build_engine, plan_engine  # noqa: E402
+from ayaka.layers.embedding.token import TokenEmbedding  # noqa: E402
 from ayaka.layers.ffn.moe import MoEBlock, paged_experts, paged_graph_rows  # noqa: E402
 from ayaka.memory.expert_pool import PagedExpertPool  # noqa: E402
 from ayaka.models.qwen3_5 import Qwen3_5MoeForConditionalGeneration  # noqa: E402
@@ -232,3 +233,81 @@ def test_staging_gives_every_route_the_slot_that_holds_its_expert() -> None:
     assert (pool.hits, pool.misses, pool.evictions) == (2, 5, 3)
     with pytest.raises(RuntimeError, match="insufficient"):
         pool._assign_slots(0, [0, 1, 2], gate_up, down, None)
+
+
+@pytest.mark.unit
+def test_host_embed_offload_reduces_planned_device_weights(tmp_path: Path) -> None:
+    from ayaka.engine._plan_helpers import device_weights_bytes, should_offload_embed_to_host
+
+    _write_checkpoint(tmp_path, fp8=False)
+    raw = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    cfg_model = ModelConfig.from_hf_config(raw)
+    ops = load_backend(["torch"], device="cpu", dtype=DType.BF16)
+    model = Qwen3_5MoeForConditionalGeneration(cfg_model, ops=ops, dtype=DType.BF16, device="meta")
+
+    def _ecfg(offload_embed: bool | None) -> EngineConfig:
+        return EngineConfig(
+            source=ModelSourceConfig(str(tmp_path), offline=True),
+            device=DeviceConfig(device="cuda", dtype=DType.BF16, backends=("torch",)),
+            host_memory=HostMemoryConfig(
+                paged_expert_slots=_EXPERTS, offload_embed_to_host=offload_embed
+            ),
+        )
+
+    assert should_offload_embed_to_host(model, _ecfg(None)) is True
+    assert should_offload_embed_to_host(model, _ecfg(True)) is True
+    assert should_offload_embed_to_host(model, _ecfg(False)) is False
+    embed_bytes = model.embed_tokens.weight.numel() * model.embed_tokens.weight.element_size()
+    assert (
+        device_weights_bytes(model, _ecfg(False)) - device_weights_bytes(model, _ecfg(None))
+        == embed_bytes
+    )
+
+
+@pytest.mark.gpu
+@pytest.mark.filterwarnings("ignore:.*AnnAssign.*:DeprecationWarning")
+def test_host_embed_offload_matches_gpu_embed_in_paged_graphs(tmp_path: Path) -> None:
+    pytest.importorskip("triton")
+    _write_checkpoint(tmp_path, fp8=True)
+
+    def _cfg(offload_embed: bool | None) -> EngineConfig:
+        return EngineConfig(
+            source=ModelSourceConfig(str(tmp_path), offline=True),
+            device=DeviceConfig(
+                device="cuda", dtype=DType.BF16, backends=("torch",), cuda_graph=True
+            ),
+            cache=CacheConfig(block_size=16, num_blocks=32, prefix_cache=False),
+            scheduler=SchedulerConfig(max_running=4, max_tokens_per_step=64),
+            host_memory=HostMemoryConfig(
+                paged_expert_slots=_EXPERTS,
+                expert_host_compute_max_rows=0,
+                offload_embed_to_host=offload_embed,
+            ),
+        )
+
+    plan_auto = plan_engine(_cfg(None))
+    plan_gpu = plan_engine(_cfg(False))
+    assert plan_auto.weights_bytes < plan_gpu.weights_bytes
+
+    def _run_tokens(offload_embed: bool | None) -> list[int]:
+        eng = build_engine(_cfg(offload_embed), tokenizer=tiny_tokenizer())
+        try:
+            embed = eng.runner.model.embed_tokens
+            assert isinstance(embed, TokenEmbedding)
+            if offload_embed is False:
+                assert embed.host_resident is False
+                assert embed.weight.device.type == "cuda"
+            else:
+                assert embed.host_resident is True
+                assert embed.weight.device.type == "cpu"
+            eng.add_request(_request("h", 1, 10))
+            while eng.has_unfinished:
+                for out in eng.step():
+                    assert out.error is None
+                    if out.finished:
+                        return list(out.outputs[0].token_ids)
+            raise AssertionError("request did not finish")
+        finally:
+            eng.shutdown()
+
+    assert _run_tokens(None) == _run_tokens(False)

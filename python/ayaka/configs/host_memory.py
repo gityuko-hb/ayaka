@@ -55,6 +55,7 @@ class HostMemoryConfig(ConfigMixin):
     expert_host_compute_max_rows: int = 1
     mlp_vram_fraction: float = 1.0
     mlp_stream_chunks: int = 2
+    offload_embed_to_host: bool | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(cast("object", self.enabled), bool):
@@ -120,3 +121,7 @@ class HostMemoryConfig(ConfigMixin):
             )
         object.__setattr__(self, "mlp_vram_fraction", mlp_frac)
         require_int(self.mlp_stream_chunks, "host_memory.mlp_stream_chunks", minimum=1)
+        if self.offload_embed_to_host is not None and not isinstance(
+            cast("object", self.offload_embed_to_host), bool
+        ):
+            raise TypeError("host_memory.offload_embed_to_host must be a bool or None")

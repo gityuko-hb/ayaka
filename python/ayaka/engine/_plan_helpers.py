@@ -39,6 +39,7 @@ __all__ = [
     "max_running",
     "release_cached_device_memory",
     "resolve_kv_codec",
+    "should_offload_embed_to_host",
     "tokenizer_service",
     "weights_bytes",
 ]
@@ -265,21 +266,53 @@ def _host_free_bytes_without_proc() -> int:
         return 0
 
 
+_HOST_EMBED_ARCHITECTURES: Final = frozenset(
+    {
+        "Qwen3_5MoeForConditionalGeneration",
+        "Qwen3_5ForConditionalGeneration",
+        "Gemma4ForCausalLM",
+    }
+)
+
+
+def should_offload_embed_to_host(model: CausalLM, config: EngineConfig) -> bool:
+    """Whether untied ``embed_tokens`` should live on CPU and stage embeddings per step."""
+    if config.device.device_type == "cpu":
+        return False
+    pref = config.host_memory.offload_embed_to_host
+    if pref is False or model.config.tie_word_embeddings:
+        return False
+    if model.config.architecture not in _HOST_EMBED_ARCHITECTURES:
+        return False
+    from ayaka.layers.embedding.token import TokenEmbedding
+
+    if not isinstance(getattr(model, "embed_tokens", None), TokenEmbedding):
+        return False
+    return True if pref is True else config.host_memory.paged_expert_slots > 0
+
+
 def weights_bytes(model: CausalLM) -> int:
     """Bytes of the model's parameters, a shared (tied) tensor counted once."""
     return sum(parameter.numel() * parameter.element_size() for parameter in model.parameters())
 
 
 def device_weights_bytes(model: CausalLM, config: EngineConfig) -> int:
-    """VRAM-resident weight bytes after accounting for opt-in MoE/MLP host offloading."""
+    """VRAM-resident weight bytes after accounting for opt-in MoE/MLP/embed host offloading."""
     total = weights_bytes(model)
     host_cfg = config.host_memory
+    offload_embed = should_offload_embed_to_host(model, config)
     if config.device.device_type == "cpu" or (
-        host_cfg.paged_expert_slots == 0 and host_cfg.mlp_vram_fraction >= 1.0
+        host_cfg.paged_expert_slots == 0 and host_cfg.mlp_vram_fraction >= 1.0 and not offload_embed
     ):
         return total
     saved = 0
     pool_bytes = 0
+    if offload_embed:
+        from ayaka.layers.embedding.token import TokenEmbedding
+
+        embed = getattr(model, "embed_tokens", None)
+        if isinstance(embed, TokenEmbedding):
+            saved += embed.weight.numel() * embed.weight.element_size()
     if host_cfg.paged_expert_slots > 0:
         from ayaka.layers.ffn.moe import MoEBlock
 
