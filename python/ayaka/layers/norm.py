@@ -38,42 +38,48 @@ class RMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Return the normalised ``x`` as a new tensor."""
-        if self.unit_offset:
-            xf = x.float()
-            normed = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)
-            return (normed * (1.0 + self.weight.float())).to(x.dtype)
         out = torch.empty_like(x)
+        offset = 1.0 if self.unit_offset else 0.0
         if x.is_cuda:
             from ayaka.ops.backends.cuda import kernels as cuda_kernels
 
             if cuda_kernels.is_available() and cuda_kernels.fused_rms_norm(
-                x, self.weight, out, eps=self.eps
+                x, self.weight, out, eps=self.eps, weight_offset=offset
             ):
                 return out
             from ayaka.ops.backends.triton import fused_ops as triton_fused
 
-            if triton_fused.triton_rms_norm(x, self.weight, out, eps=self.eps):
+            if triton_fused.triton_rms_norm(
+                x, self.weight, out, eps=self.eps, weight_offset=offset
+            ):
                 return out
+        if self.unit_offset:
+            xf = x.float()
+            normed = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)
+            return (normed * (1.0 + self.weight.float())).to(x.dtype)
         self._ops.rms_norm(x, self.weight, out, eps=self.eps)
         return out
 
     def fused_add(self, x: torch.Tensor, residual: torch.Tensor) -> None:
         """Set ``residual`` to ``x + residual`` and ``x`` to its normalisation, in place."""
-        if self.unit_offset:
-            residual.add_(x)
-            x.copy_(self.forward(residual))
-            return
+        offset = 1.0 if self.unit_offset else 0.0
         if x.is_cuda:
             from ayaka.ops.backends.cuda import kernels as cuda_kernels
 
             if cuda_kernels.is_available() and cuda_kernels.fused_add_rms_norm(
-                x, residual, self.weight, eps=self.eps
+                x, residual, self.weight, eps=self.eps, weight_offset=offset
             ):
                 return
             from ayaka.ops.backends.triton import fused_ops as triton_fused
 
-            if triton_fused.triton_fused_add_rms_norm(x, residual, self.weight, eps=self.eps):
+            if triton_fused.triton_fused_add_rms_norm(
+                x, residual, self.weight, eps=self.eps, weight_offset=offset
+            ):
                 return
+        if self.unit_offset:
+            residual.add_(x)
+            x.copy_(self.forward(residual))
+            return
         self._ops.fused_add_rms_norm(x, residual, self.weight, eps=self.eps)
 
 
@@ -112,6 +118,13 @@ class RMSNormGated(nn.Module):
 
     def forward(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         """Normalise ``x`` in float32, scale in ``x.dtype``, then multiply by ``silu(gate)``."""
+        if x.is_cuda and gate.is_cuda:
+            from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+            if cuda_kernels.is_available():
+                out = torch.empty_like(x)
+                if cuda_kernels.fused_gated_rms_norm(x, gate, self.weight, out, eps=self.eps):
+                    return out
         xf = x.float()
         normed = (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)).to(x.dtype)
         weighted = self.weight * normed

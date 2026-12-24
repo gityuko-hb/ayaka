@@ -727,6 +727,79 @@ AYAKA_API int32_t ayaka_fused_rms_norm(
     void* stream
 );
 
+AYAKA_API int32_t ayaka_fused_add_rms_norm_offset(
+    void* x,
+    void* residual,
+    const void* weight,
+    int32_t num_rows,
+    int32_t hidden_size,
+    float eps,
+    float weight_offset,
+    int32_t dtype,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_fused_rms_norm_offset(
+    const void* x,
+    const void* weight,
+    void* out,
+    int32_t num_rows,
+    int32_t hidden_size,
+    float eps,
+    float weight_offset,
+    int32_t dtype,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_fused_gated_rms_norm(
+    const void* x,
+    const void* z,
+    const void* weight,
+    void* out,
+    int32_t num_rows,
+    int32_t hidden_size,
+    float eps,
+    int32_t dtype,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_fused_gdn_gate(
+    const void* a,
+    const void* b,
+    const void* a_log,
+    const void* dt_bias,
+    float* g_out,
+    float* beta_out,
+    int32_t num_rows,
+    int32_t num_heads,
+    int32_t ab_dtype,
+    int32_t param_dtype,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_fused_moe_route(
+    const void* logits,
+    float* weights_out,
+    int32_t* ids_out,
+    int32_t num_rows,
+    int32_t num_experts,
+    int32_t top_k,
+    int32_t renormalize,
+    int32_t dtype,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_fused_moe_weighted_sum(
+    const void* values,
+    const float* weights,
+    void* out,
+    int32_t num_rows,
+    int32_t top_k,
+    int32_t hidden_size,
+    int32_t dtype,
+    void* stream
+);
+
 AYAKA_API int32_t ayaka_fused_silu_and_mul(
     const void* gate_up,
     void* out,

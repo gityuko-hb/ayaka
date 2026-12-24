@@ -51,6 +51,19 @@ def route(
         )
     require_like(op, "weights", weights, (rows, top_k), torch.float32)
     require_like(op, "ids", ids, (rows, top_k), torch.int32)
+    if (
+        logits.is_cuda
+        and weights.is_cuda
+        and ids.is_cuda
+        and weights.is_contiguous()
+        and ids.is_contiguous()
+    ):
+        from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+        if cuda_kernels.is_available() and cuda_kernels.fused_moe_route(
+            logits, weights, ids, renormalize=renormalize
+        ):
+            return
     probabilities = torch.softmax(logits.to(torch.float32), dim=-1)
     # A stable descending sort breaks ties by the lower expert id, on every device.
     ordered, order = torch.sort(probabilities, dim=-1, descending=True, stable=True)

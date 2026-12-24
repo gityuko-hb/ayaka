@@ -758,9 +758,9 @@ class PagedExpertPool:
         self._last_touch.clear()
         for flat_k, slot in enumerate(k2s):
             t_val = touches[flat_k]
-            if t_val > 0 or slot > 0:
+            if t_val != 0 or slot > 0:
                 key = (flat_k // num_exp, flat_k % num_exp)
-                if t_val > 0:
+                if t_val != 0:  # negative after a scan, see _touch
                     self._ema_scores[key] = scores[flat_k]
                     self._last_touch[key] = t_val
                 if slot > 0:
@@ -813,12 +813,23 @@ class PagedExpertPool:
         if not 0 <= layer_idx < self.num_layers:
             raise ValueError(f"layer_idx {layer_idx} out of range [0, {self.num_layers})")
 
-    def _touch(self, key: tuple[int, int]) -> None:
+    def _touch(self, key: tuple[int, int], *, scan: bool = False) -> None:
+        """Record a use of ``key``; in a ``scan`` it is the next to go, not the last.
+
+        A prompt chunk uses most experts of layer 0, then of layer 1, and the next chunk starts
+        again at layer 0. With fewer slots than experts, evicting the least recently used one drops
+        each expert just before its next use. A scan therefore leaves the frequency score alone, so
+        the experts decode uses keep their slots, and stores a negative stamp, so that among equal
+        scores the most recent use is evicted first.
+        """
         self._step_clock += 1
-        score = self._ema_scores.get(key, 0.0) * self._ema_decay + 1.0
+        score = self._ema_scores.get(key, 0.0)
+        if not scan:
+            score = score * self._ema_decay + 1.0
+        stamp = -self._step_clock if scan else self._step_clock
         self._ema_scores[key] = score
-        self._last_touch[key] = self._step_clock
-        heapq.heappush(self._evict_heap, (score, self._step_clock, key))
+        self._last_touch[key] = stamp
+        heapq.heappush(self._evict_heap, (score, stamp, key))
         if len(self._evict_heap) > max(64, self.capacity * 4):
             self._compact_heap()
 
@@ -1322,8 +1333,7 @@ class PagedExpertPool:
             values = expert_rows_fn(
                 rows.repeat_interleave(top_k, dim=0), self.gate_up, self.down, slots
             )
-        ordered = values.float().view(num_rows, top_k, rows.shape[1])
-        return (ordered * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
+        return _weighted_expert_sum(values, weights, num_rows, top_k, rows.dtype)
 
     def _compute_cold_on_host(
         self,
@@ -1392,13 +1402,14 @@ class PagedExpertPool:
                 raise ValueError(f"expert ID {expert_id} outside [0, {self.num_experts})")
             positions.setdefault(expert_id, []).append(flat_idx)
 
+        scan = 2 * len(positions) >= self.num_experts  # a prompt chunk; see _touch
         hits: list[int] = []
         cold_host: list[int] = []
         gpu_misses: list[int] = []
         for expert_id, pos_list in positions.items():
             key = (layer_idx, expert_id)
             if key in self._key_to_slot:
-                self._touch(key)
+                self._touch(key, scan=scan)
                 hits.append(expert_id)
             elif (
                 not self.fp8
@@ -1563,7 +1574,7 @@ class PagedExpertPool:
                         self._slot_table_dirty = True
                     self._key_to_slot[key] = slot
                     self._slot_to_key[slot] = key
-                    self._touch(key)
+                    self._touch(key, scan=scan)
                     self._misses += 1
             if staged_slots and host_slab is not None:
                 self._copy_slots_from_slab(
@@ -1677,5 +1688,65 @@ class PagedExpertPool:
                 )
                 each.index_copy_(0, idx_t, vals)
 
-        ordered = each.float().view(num_rows, top_k, rows.shape[1])
-        return (ordered * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
+        return _weighted_expert_sum(each, weights, num_rows, top_k, rows.dtype)
+
+
+def _bind_fused_weighted_sum() -> Any:
+    import ctypes
+
+    from ayaka.utils.native_lib import load_native_kernels
+
+    lib = load_native_kernels()
+    if lib is None or not hasattr(lib, "ayaka_fused_moe_weighted_sum"):
+        return None
+    fn = lib.ayaka_fused_moe_weighted_sum
+    vp = ctypes.c_void_p
+    i32 = ctypes.c_int32
+    fn.argtypes = [vp, vp, vp, i32, i32, i32, i32, vp]
+    fn.restype = i32
+    return fn
+
+
+def _weighted_expert_sum(
+    values: torch.Tensor,
+    weights: torch.Tensor,
+    num_rows: int,
+    top_k: int,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    if (
+        values.is_cuda
+        and values.dtype == out_dtype
+        and values.ndim == 2
+        and weights.ndim == 2
+        and weights.dtype == torch.float32
+        and weights.is_contiguous()
+        and top_k > 0
+        and values.shape[0] == num_rows * top_k
+        and weights.shape == (num_rows, top_k)
+    ):
+        fn = _bind_fused_weighted_sum()
+        # AyakaDType in csrc/include/ayaka_kernels.h: BF16 = 0, FP16 = 1, FP32 = 2.
+        dtype_code = {torch.bfloat16: 0, torch.float16: 1, torch.float32: 2}.get(out_dtype, -1)
+        if fn is not None and dtype_code >= 0:
+            import ctypes
+
+            vals_c = values if values.is_contiguous() else values.contiguous()
+            out = torch.empty((num_rows, values.shape[-1]), dtype=out_dtype, device=values.device)
+            stream_ptr = int(torch.cuda.current_stream(values.device).cuda_stream)
+            rc = int(
+                fn(
+                    ctypes.c_void_p(vals_c.data_ptr()),
+                    ctypes.c_void_p(weights.data_ptr()),
+                    ctypes.c_void_p(out.data_ptr()),
+                    num_rows,
+                    top_k,
+                    int(values.shape[-1]),
+                    dtype_code,
+                    ctypes.c_void_p(stream_ptr),
+                )
+            )
+            if rc == 0:
+                return out
+    ordered = values.float().view(num_rows, top_k, values.shape[-1])
+    return (ordered * weights.unsqueeze(-1)).sum(dim=1).to(out_dtype)

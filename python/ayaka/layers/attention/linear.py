@@ -181,8 +181,30 @@ class _BaseDeltaAttention(nn.Module):
         b = self.in_proj_b(hidden)
         if self.per_channel_decay:
             a = a.reshape(rows, self.num_v_heads, self.key_head_dim)
-        g = -self.a_log.float().exp() * functional.softplus(a.float() + self.dt_bias.float())
-        beta = torch.sigmoid(b.float())
+            g = -self.a_log.float().exp() * functional.softplus(a.float() + self.dt_bias.float())
+            beta = torch.sigmoid(b.float())
+        else:
+            g_buf: torch.Tensor | None = None
+            beta_buf: torch.Tensor | None = None
+            if a.is_cuda and b.is_cuda:
+                from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+                if cuda_kernels.is_available():
+                    g_cand = torch.empty(
+                        (rows, self.num_v_heads), dtype=torch.float32, device=a.device
+                    )
+                    beta_cand = torch.empty_like(g_cand)
+                    if cuda_kernels.fused_gdn_gate(
+                        a, b, self.a_log, self.dt_bias, g_cand, beta_cand
+                    ):
+                        g_buf, beta_buf = g_cand, beta_cand
+            if g_buf is not None and beta_buf is not None:
+                g, beta = g_buf, beta_buf
+            else:
+                g = -self.a_log.float().exp() * functional.softplus(
+                    a.float() + self.dt_bias.float()
+                )
+                beta = torch.sigmoid(b.float())
 
         capture = context.checkpoint_capture
         has_ckpts = (
@@ -275,15 +297,25 @@ class _BaseDeltaAttention(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         q_end = self.key_dim
         k_end = q_end + self.key_dim
+        q = conv_out[:, :q_end].reshape(rows, self.num_k_heads, self.key_head_dim)
+        k = conv_out[:, q_end:k_end].reshape(rows, self.num_k_heads, self.key_head_dim)
+        v = conv_out[:, k_end:].reshape(rows, self.num_v_heads, self.value_head_dim)
         return (
-            conv_out[:, :q_end].reshape(rows, self.num_k_heads, self.key_head_dim).contiguous(),
-            conv_out[:, q_end:k_end]
-            .reshape(rows, self.num_k_heads, self.key_head_dim)
-            .contiguous(),
-            conv_out[:, k_end:].reshape(rows, self.num_v_heads, self.value_head_dim).contiguous(),
+            q if q.is_contiguous() else q.contiguous(),
+            k if k.is_contiguous() else k.contiguous(),
+            v if v.is_contiguous() else v.contiguous(),
         )
 
     def _gated_rms_norm(self, x: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+        if x.is_cuda and z.is_cuda:
+            from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+            if cuda_kernels.is_available():
+                out = torch.empty_like(x)
+                if cuda_kernels.fused_gated_rms_norm(
+                    x, z, self.norm_weight, out, eps=self.norm_eps
+                ):
+                    return out
         xf = x.float()
         variance = xf.pow(2).mean(dim=-1, keepdim=True)
         normed = (xf * torch.rsqrt(variance + self.norm_eps)).to(x.dtype)
