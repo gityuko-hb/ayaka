@@ -79,7 +79,7 @@ _IGNORE: Final = (
 )
 
 
-class _Qwen35FullAttention(nn.Module):
+class Qwen35FullAttention(nn.Module):
     """Full GQA attention with optional Qwen3.5 sigmoid output gating and partial RoPE."""
 
     def __init__(
@@ -202,7 +202,7 @@ class _Qwen35FullAttention(nn.Module):
         return self.o_proj(out)
 
 
-class _SparseMLP(MoEBlock):
+class Qwen35SparseMLP(MoEBlock):
     """Normalized top-k routed experts plus an independently gated shared expert."""
 
     def __init__(
@@ -246,7 +246,7 @@ class _SparseMLP(MoEBlock):
         )
 
 
-class _Qwen35Block(nn.Module):
+class Qwen35Block(nn.Module):
     def __init__(
         self,
         config: ModelConfig,
@@ -257,10 +257,17 @@ class _Qwen35Block(nn.Module):
         dtype: torch.dtype,
         device: torch.device | str | None,
         quant_fn: Callable[[str], QuantMethod] | None = None,
+        layer_type_override: str | None = None,
     ) -> None:
         super().__init__()
         kind = (
-            config.layer_types[layer_id] if layer_id < len(config.layer_types) else "full_attention"
+            layer_type_override
+            if layer_type_override is not None
+            else (
+                config.layer_types[layer_id]
+                if layer_id < len(config.layer_types)
+                else "full_attention"
+            )
         )
         self.input_layernorm = RMSNorm(
             config.hidden_size,
@@ -296,7 +303,7 @@ class _Qwen35Block(nn.Module):
                 quant_map=gdn_qmap,
             )
         else:
-            self.attn = _Qwen35FullAttention(
+            self.attn = Qwen35FullAttention(
                 config,
                 layer_id=layer_id,
                 rotary=rotary,
@@ -315,7 +322,7 @@ class _Qwen35Block(nn.Module):
         )
         self.mlp: nn.Module
         if config.architecture == "Qwen3_5MoeForConditionalGeneration":
-            self.mlp = _SparseMLP(
+            self.mlp = Qwen35SparseMLP(
                 config,
                 ops=ops,
                 dtype=dtype,
@@ -444,7 +451,7 @@ class Qwen3_5ForConditionalGeneration(CausalLM):  # noqa: N801 -- matches Huggin
         )
         qfn = self.quant_method_for if self.quant_plan.producers else None
         self.layers = nn.ModuleList(
-            _Qwen35Block(
+            Qwen35Block(
                 config,
                 layer_id,
                 self.rotary,
@@ -685,7 +692,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):  # no
             dtype=dtype,
             device=device,
             quant=quant,
-            quant_plan=quant_plan or _fp8_plan(quant),
+            quant_plan=quant_plan or qwen3_5_fp8_plan(quant),
             host_embedding=host_embedding,
         )
         self._pending: dict[str, torch.Tensor] = {}
@@ -747,7 +754,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):  # no
         return expert_parts(self.config, name) or super().stored_parts(name)
 
 
-def _fp8_plan(quant: QuantFormat | None) -> QuantPlan | None:
+def qwen3_5_fp8_plan(quant: QuantFormat | None) -> QuantPlan | None:
     """Block FP8 for every projection the checkpoint stores so; the head and the gates are not."""
     if quant is None:
         return None
