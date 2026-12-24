@@ -53,6 +53,7 @@ from ayaka.utils.torch_utils import resolve_device
 from ayaka.weights.gguf import gguf_hf_config, read_gguf
 from ayaka.weights.manifest import WeightManifest
 from ayaka.weights.quant import read_quant_format
+from ayaka.weights.quant_plan import ModuleQuantRule, QuantPlan
 from ayaka.weights.safetensors import SafetensorsFile
 
 if TYPE_CHECKING:
@@ -61,7 +62,9 @@ if TYPE_CHECKING:
     from ayaka.configs.device import DeviceConfig
     from ayaka.configs.host_memory import ExpertPinMode
     from ayaka.configs.model_source import ModelSourceConfig
+    from ayaka.layers.ffn.moe import StackedExperts
     from ayaka.models.base import CausalLM
+    from ayaka.models.qwen3_5 import Qwen3_5ForConditionalGeneration
     from ayaka.ops.backend import OpsBackend
     from ayaka.weights.mapping import WeightMapping
     from ayaka.weights.quant import QuantFormat
@@ -72,6 +75,7 @@ __all__ = [
     "load_model",
     "load_weights",
     "read_model_config",
+    "should_pin_host_experts",
     "stored_weights",
 ]
 
@@ -94,9 +98,14 @@ _MAX_STREAM_WORKERS: Final = 8
 _PARALLEL_STREAM_MIN_BYTES: Final = 64 * 2**20
 
 
-def _should_pin_host_experts(
+def should_pin_host_experts(
     total_host_bytes: int, target_is_cuda: bool, mode: ExpertPinMode
 ) -> bool:
+    """Whether experts held in host RAM are page-locked as a whole.
+
+    Page-locked experts are packed into one slab per layer and copied straight to the device. The
+    others are copied through the pool's small pinned ring, which costs one more copy per miss.
+    """
     if not target_is_cuda or total_host_bytes <= 0:
         return False
     if mode == "all":
@@ -117,16 +126,17 @@ def _materialize_model(
     *,
     offload_experts_to_cpu: bool,
     offload_dense_mlp_to_cpu: bool,
+    offload_embed_to_cpu: bool = False,
     expert_pin_mode: ExpertPinMode = "auto",
 ) -> None:
-    """Materialise parameters on ``target``, keeping offloaded MoE/MLP submodules on CPU.
+    """Materialise parameters on ``target``, keeping offloaded MoE/MLP/embed submodules on CPU.
 
     Prevents large MoE (30B-100B+) or split-MLP models from allocating their full
     weight footprint on VRAM before ``configure_weight_offload`` attaches host pools.
     """
-    if (not offload_experts_to_cpu and not offload_dense_mlp_to_cpu) or (
-        target.type == "cpu" and not (offload_experts_to_cpu and model.quant_format is not None)
-    ):
+    if (
+        not offload_experts_to_cpu and not offload_dense_mlp_to_cpu and not offload_embed_to_cpu
+    ) or (target.type == "cpu" and not (offload_experts_to_cpu and model.quant_format is not None)):
         model.to_empty(device=target)
         return
 
@@ -141,16 +151,20 @@ def _materialize_model(
         raise ModelLoadError("FP8 paging requires Qwen3.5 MoE with 128-aligned projections")
 
     host_params: set[int] = set()
+    expert_host_params: set[int] = set()
+    embed_host_params: set[int] = set()
     fp8_experts_mods: list[torch.nn.Module] = []
+    routed_experts: list[StackedExperts] = []
     if offload_experts_to_cpu:
         from ayaka.layers.ffn.moe import MoEBlock
 
         for module in model.modules():
             if isinstance(module, MoEBlock):
+                routed_experts.append(module.experts)
                 if fp8_experts:
                     fp8_experts_mods.append(module.experts)
                 for param in module.experts.parameters():
-                    host_params.add(id(param))
+                    expert_host_params.add(id(param))
     if offload_dense_mlp_to_cpu and target.type != "cpu":
         from ayaka.layers.ffn.dense import GatedMLP
 
@@ -158,8 +172,15 @@ def _materialize_model(
             if isinstance(module, GatedMLP) and module.gate_up_proj.bias is None:
                 for param in module.parameters():
                     host_params.add(id(param))
+    if offload_embed_to_cpu and target.type != "cpu" and not model.config.tie_word_embeddings:
+        from ayaka.layers.embedding.token import TokenEmbedding
 
-    if not host_params:
+        embed = getattr(model, "embed_tokens", None)
+        if isinstance(embed, TokenEmbedding):
+            embed.host_resident = True
+            embed_host_params.add(id(embed.weight))
+
+    if not host_params and not expert_host_params and not embed_host_params:
         model.to_empty(device=target)
         return
 
@@ -171,9 +192,13 @@ def _materialize_model(
         )
         for module in model.modules()
         for name, param in module.named_parameters(recurse=False)
-        if id(param) in host_params
+        if id(param) in host_params or id(param) in expert_host_params
     )
-    pin_host = _should_pin_host_experts(total_host_bytes, target.type == "cuda", expert_pin_mode)
+    pin_host = should_pin_host_experts(total_host_bytes, target.type == "cuda", expert_pin_mode)
+    # Decided while the host RAM is still free: once the experts are read, they take up the very RAM
+    # that the rule looks at. The pool packs the experts later, by this decision.
+    for experts in routed_experts:
+        experts.page_lock = pin_host
     logger.debug(
         "materialising %d bytes of host offloaded weights (pin_host=%s, mode=%s)",
         total_host_bytes,
@@ -182,7 +207,7 @@ def _materialize_model(
     )
     for module in model.modules():
         for name, param in list(module.named_parameters(recurse=False)):
-            if id(param) in host_params:
+            if id(param) in host_params or id(param) in expert_host_params:
                 p_dtype = (
                     torch.float8_e4m3fn
                     if fp8_experts and name in ("gate_up_proj", "down_proj")
@@ -191,10 +216,18 @@ def _materialize_model(
                 tensor, _ = empty_host_tensor(
                     tuple(param.shape),
                     p_dtype,
-                    pinned=pin_host,
+                    pinned=pin_host and id(param) in host_params,
                     allow_pageable=True,
                 )
                 module.register_parameter(name, torch.nn.Parameter(tensor, requires_grad=False))
+            elif id(param) in embed_host_params:
+                module.register_parameter(
+                    name,
+                    torch.nn.Parameter(
+                        torch.empty(tuple(param.shape), dtype=param.dtype, device="cpu"),
+                        requires_grad=False,
+                    ),
+                )
             else:
                 module.register_parameter(
                     name,
@@ -208,7 +241,7 @@ def _materialize_model(
             scale_t, _ = empty_host_tensor(
                 (weight.shape[0] // 128, weight.shape[1] // 128),
                 torch.float32,
-                pinned=pin_host,
+                pinned=False,
                 allow_pageable=True,
             )
             exp_mod.register_buffer(sname, scale_t)
@@ -221,6 +254,7 @@ def load_model(
     ops: OpsBackend | None = None,
     offload_experts_to_cpu: bool = False,
     offload_dense_mlp_to_cpu: bool = False,
+    offload_embed_to_cpu: bool = False,
     expert_pin_mode: ExpertPinMode = "auto",
     max_workers: int | None = None,
 ) -> CausalLM:
@@ -269,13 +303,14 @@ def load_model(
     )
     target = resolve_device(device.device, capability="model_loader")
 
-    model = model_class(config, ops=backend, dtype=device.dtype, device="meta", quant=quant)
+    model = _on_meta(directory, model_class, config, quant, backend, device.dtype)
     bound, manifest = _bind(model, directory)
     _materialize_model(
         model,
         target,
         offload_experts_to_cpu=offload_experts_to_cpu,
         offload_dense_mlp_to_cpu=offload_dense_mlp_to_cpu,
+        offload_embed_to_cpu=offload_embed_to_cpu,
         expert_pin_mode=expert_pin_mode,
     )
     model.tie_weights()
@@ -321,7 +356,7 @@ def describe_model(
     backend = ops or load_backend(
         device.backends, device=device.device_type, dtype=device.dtype, head_dim=config.head_dim
     )
-    model = model_class(config, ops=backend, dtype=device.dtype, device="meta", quant=quant)
+    model = _on_meta(directory, model_class, config, quant, backend, device.dtype)
     model.tie_weights()
     if quant is not None and device.device_type == "cpu":
         logger.warning(
@@ -438,11 +473,64 @@ def _read_checkpoint_config(directory: Path) -> tuple[ModelConfig, QuantFormat |
     return ModelConfig.from_hf_config(raw), read_quant_format(raw)
 
 
+def _on_meta(
+    directory: Path,
+    model_class: type[CausalLM],
+    config: ModelConfig,
+    quant: QuantFormat | None,
+    ops: OpsBackend,
+    dtype: DType,
+) -> CausalLM:
+    """The model without storage, each module with the recipe its checkpoint tensors have."""
+    plan = _plan_from_header(directory, model_class, config, quant)
+    if plan is None:
+        return model_class(config, ops=ops, dtype=dtype, device="meta", quant=quant)
+    planned = cast("type[Qwen3_5ForConditionalGeneration]", model_class)
+    return planned(config, ops=ops, dtype=dtype, device="meta", quant=quant, quant_plan=plan)
+
+
+def _plan_from_header(
+    directory: Path,
+    model_class: type[CausalLM],
+    config: ModelConfig,
+    quant: QuantFormat | None,
+) -> QuantPlan | None:
+    """The recipe of a packed 4-bit checkpoint, minus the modules it keeps in 16 bit.
+
+    GPTQ and AWQ tools leave out the layers whose width they cannot pack, such as the per-head
+    gates of a Gated DeltaNet layer, and ``config.json`` does not say so. The header does: such a
+    module stores ``weight`` where the others store ``qweight``. ``None`` when the recipe needs no
+    exception, the architecture has one recipe for all layers, or there are no tensors to look at.
+    """
+    if quant is None or quant.weight_name == "weight" or not model_class.per_module_quant:
+        return None
+    if not any(directory.glob("*.safetensors")):
+        return None
+    manifest = WeightManifest.from_directory(directory)
+    mapping = model_class.weight_mapping(config)
+    plain: set[str] = set()
+    for name in manifest:
+        module = name.removesuffix(".weight")
+        if module == name or len(manifest[name].shape) != 2:
+            continue
+        if f"{module}.{quant.weight_name}" in manifest:
+            continue
+        target = mapping.target(name)
+        if target is not None and target.endswith(".weight"):
+            plain.add(target.removesuffix(".weight"))
+    if not plain:
+        return None
+    rules = tuple(ModuleQuantRule(re.escape(module), None) for module in sorted(plain))
+    return QuantPlan(default=quant, rules=rules)
+
+
 def _bind(model: CausalLM, directory: Path) -> tuple[Mapping[str, TensorRef], WeightManifest]:
     """Match the checkpoint to the model from headers alone; raise one error for every problem."""
     manifest = WeightManifest.from_directory(directory)
+    mapping = _mapping(model)
+    model.adapt_checkpoint_specs(manifest.keys(), mapping)
     specs = {spec.name: spec for spec in model.checkpoint_specs()}
-    bound = _mapping(model).bind(manifest, specs.values())
+    bound = mapping.bind(manifest, specs.values())
     unsupported = {
         name: ref.dtype.label
         for name, ref in bound.items()

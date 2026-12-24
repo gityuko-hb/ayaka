@@ -45,6 +45,7 @@ from ayaka.engine._plan_helpers import (
     max_running,
     release_cached_device_memory,
     resolve_kv_codec,
+    should_offload_embed_to_host,
     tokenizer_service,
 )
 from ayaka.engine.core import EngineCore
@@ -164,6 +165,7 @@ class EnginePlan:
     displaced_kv_basis: str = ""
     context_tokens: int = 0
     sealkv_fixed_bytes: int = 0
+    embed_offloaded: bool = False
 
     @property
     def context(self) -> int:
@@ -357,6 +359,7 @@ def _fingerprints(
     quant: str | None,
     kv_codec: str,
     drafts: Sequence[DraftCost],
+    host_embed: bool = False,
 ) -> tuple[str, str]:
     """``(engine, plain)``: the model fingerprints of the start-up profile, with and without the
     drafters and verify windows."""
@@ -366,6 +369,8 @@ def _fingerprints(
         plain = f"{plain}+vision:{config.device.vision_load}"
     if config.host_memory.paged_expert_slots > 0:
         plain = f"{plain}+paged:{config.host_memory.paged_expert_slots}"
+    if host_embed:
+        plain = f"{plain}+host_embed"
     engine = plain
     if drafts:
         engine += "+" + "+".join(cost.name for cost in drafts)
@@ -405,12 +410,14 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
     state_group = model.state_spec()
     block_size = group.spec.block_size
     context, reserve_tokens = _serving_context(config, model_config, groups)
+    embed_offloaded = should_offload_embed_to_host(model, config)
     model_fp, plain_fp = _fingerprints(
         config,
         model_config,
         quant=None if quant is None else quant.name,
         kv_codec=kv_codec,
         drafts=draft_costs,
+        host_embed=embed_offloaded,
     )
 
     def profile_key(fingerprint: str) -> ProfileKey:
@@ -446,6 +453,7 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
     if (
         config.host_memory.paged_expert_slots > 0
         or config.host_memory.mlp_vram_fraction < 1.0
+        or embed_offloaded
         or stored is None
     ):
         base_weights = device_weights_bytes(model, config)
@@ -584,6 +592,7 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
         displaced_kv_basis=displaced_basis,
         context_tokens=context if config.max_model_len is not None else 0,
         sealkv_fixed_bytes=sealkv_fixed,
+        embed_offloaded=embed_offloaded,
     )
     return plan, ops, found.baseline_reserved, previous
 
@@ -764,6 +773,7 @@ def build_engine(
         ops=ops,
         offload_experts_to_cpu=(config.host_memory.paged_expert_slots > 0),
         offload_dense_mlp_to_cpu=(config.host_memory.mlp_vram_fraction < 1.0),
+        offload_embed_to_cpu=engine_plan.embed_offloaded,
         expert_pin_mode=config.host_memory.expert_pin_mode,
     )
     configure_weight_offload(model, config, ops=ops, device=device.device)

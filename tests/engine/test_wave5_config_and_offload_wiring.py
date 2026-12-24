@@ -263,3 +263,15 @@ def test_configure_weight_offload_cuda_live_parity() -> None:
     d_handles = configure_weight_offload(dense, cfg_dense, ops=ops, device="cuda")
     assert d_handles.split_mlp_layers == 2
     assert torch.allclose(dense(x), y_dense_ref, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [([], None), (["auto"], None), (["on"], True), (["off"], False)],
+)
+def test_embed_offload_flag_reaches_the_host_memory_config(
+    flags: list[str], expected: bool | None
+) -> None:
+    given = ["--embed-offload", *flags] if flags else []
+    cfg = _engine_config(build_parser().parse_args(["run", "dummy/model", *given]))
+    assert cfg.host_memory.offload_embed_to_host is expected

@@ -81,6 +81,7 @@ if TYPE_CHECKING:
 __all__ = ["main"]
 
 _DTYPES: Final = {dtype.label: dtype for dtype in COMPUTE_DTYPES}
+_EMBED_OFFLOAD: Final[dict[str, bool | None]] = {"auto": None, "on": True, "off": False}
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -256,6 +257,7 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
             expert_pin_mode=cast("ExpertPinMode", getattr(args, "expert_pin_mode", "auto")),
             expert_warmup=cast("ExpertWarmupMode", getattr(args, "expert_warmup", "async")),
             mlp_vram_fraction=mlp_vram_fraction,
+            offload_embed_to_host=_EMBED_OFFLOAD[getattr(args, "embed_offload", "auto")],
         ),
         structured_backend=args.structured_backend,
         speculative=speculative,

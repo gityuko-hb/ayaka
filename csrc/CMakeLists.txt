@@ -25,6 +25,7 @@ add_library(ayaka_cuda_kernels SHARED
     gemm/lut3_gemm.cu
     ops/fused_qkv_rope_store.cu
     ops/fused_norm_act.cu
+    ops/paged_pool_host.cc
     linear_attn/gdn_verify_factor.cu
     distributed/custom_allreduce.cu
     cache/pure_cache.cu
@@ -46,7 +47,10 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|i[3-6]86")
     set_source_files_properties(cpu/simd_gemm_avx512.cc PROPERTIES COMPILE_OPTIONS "-mavx512f;-mfma")
 endif()
 
-target_include_directories(ayaka_cuda_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(ayaka_cuda_kernels PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}
+)
 target_compile_definitions(ayaka_cuda_kernels PRIVATE AYAKA_BUILD_SHARED=1)
 
 set_target_properties(ayaka_cuda_kernels PROPERTIES

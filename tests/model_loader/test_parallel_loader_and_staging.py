@@ -18,7 +18,7 @@ torch: Any = pytest.importorskip("torch")
 from ayaka.layers.ffn.moe import MoEBlock  # noqa: E402
 from ayaka.memory.expert_pool import PagedExpertPool  # noqa: E402
 from ayaka.model_loader import loader  # noqa: E402
-from ayaka.model_loader.loader import _should_pin_host_experts, load_model  # noqa: E402
+from ayaka.model_loader.loader import load_model, should_pin_host_experts  # noqa: E402
 from ayaka.ops.backend import load_backend  # noqa: E402
 from gpt2_support import hf_state, tiny_config, write_checkpoint  # noqa: E402
 
@@ -96,10 +96,10 @@ def test_auto_pins_the_experts_the_host_has_room_for(
     gib = 2**30
     monkeypatch.setattr(loader, "host_available_bytes", lambda: available and available * gib)
     monkeypatch.setattr(loader, "host_total_ram_bytes", lambda: total and total * gib)
-    assert _should_pin_host_experts(experts * gib, True, "auto") is pinned
-    assert _should_pin_host_experts(experts * gib, True, "all") is True
-    assert _should_pin_host_experts(experts * gib, True, "staging") is False
-    assert _should_pin_host_experts(experts * gib, False, "all") is False
+    assert should_pin_host_experts(experts * gib, True, "auto") is pinned
+    assert should_pin_host_experts(experts * gib, True, "all") is True
+    assert should_pin_host_experts(experts * gib, True, "staging") is False
+    assert should_pin_host_experts(experts * gib, False, "all") is False
 
 
 @pytest.mark.gpu
@@ -183,3 +183,57 @@ def test_paged_expert_pool_staging_ring_bit_exact_on_cuda() -> None:
 
     assert pool_staged.stats().staged_copies > 0
     assert 0 < pool_staged.staging_ring_bytes <= 96 * 2**20
+
+
+@pytest.mark.unit
+def test_the_pin_decision_is_taken_before_the_experts_fill_the_ram(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The RAM the experts take must not count against them when the pool packs them."""
+    from ayaka.configs.model import ModelConfig
+    from ayaka.models.registry import resolve_model
+
+    raw = {
+        "architectures": ["Qwen3_5MoeForConditionalGeneration"],
+        "tie_word_embeddings": False,
+        "text_config": {
+            "vocab_size": 64,
+            "hidden_size": 128,
+            "num_hidden_layers": 1,
+            "layer_types": ["full_attention"],
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "hidden_act": "silu",
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 64,
+            "num_experts": 4,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": 128,
+            "shared_expert_intermediate_size": 128,
+        },
+    }
+    config = ModelConfig.from_hf_config(raw)
+    ops = load_backend(("torch",), device="cpu", dtype=DType.BF16)
+    experts_bytes = 4 * 3 * 128 * 128 * 2
+    seen: list[int] = []
+
+    def decide(total: int, target_is_cuda: bool, mode: str) -> bool:
+        seen.append(total)
+        return mode == "all"
+
+    monkeypatch.setattr(loader, "should_pin_host_experts", decide)
+    for mode in ("all", "staging"):
+        model = resolve_model(config.architecture)(
+            config, ops=ops, dtype=DType.BF16, device="meta", quant=None
+        )
+        loader._materialize_model(
+            model,
+            torch.device("meta"),
+            offload_experts_to_cpu=True,
+            offload_dense_mlp_to_cpu=False,
+            expert_pin_mode=mode,
+        )
+        [block] = [m for m in model.modules() if isinstance(m, MoEBlock)]
+        assert block.experts.page_lock is (mode == "all")
+    assert seen == [experts_bytes, experts_bytes]

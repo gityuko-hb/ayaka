@@ -9,7 +9,7 @@ import pytest
 torch: Any = pytest.importorskip("torch")
 
 from ayaka.layers.ffn.moe import MoEBlock  # noqa: E402
-from ayaka.memory.expert_pool import ExpertPool  # noqa: E402
+from ayaka.memory.expert_pool import ExpertPool, PagedExpertPool  # noqa: E402
 from ayaka.ops.backend import load_backend  # noqa: E402
 from ayaka.utils.dtypes import DType  # noqa: E402
 
@@ -193,3 +193,84 @@ def test_frequency_is_local_to_resident_layer_and_expert() -> None:
     assert pool.misses == misses
     route(0, 0)
     assert pool.misses == misses + 1
+
+
+@pytest.mark.unit
+def test_prompt_chunks_reuse_paged_experts_and_keep_the_ones_decode_uses() -> None:
+    layers, experts, capacity = 4, 8, 20
+    pool = PagedExpertPool(
+        capacity,
+        layers,
+        experts,
+        4,
+        8,
+        dtype=torch.float32,
+        device="cpu",
+        host_compute_max_rows=0,
+    )
+    gate_up, down = torch.zeros(experts, 16, 4), torch.zeros(experts, 4, 8)
+
+    def step(ids: list[list[int]]) -> int:
+        """Run ``ids`` through every layer and return how many experts were already in a slot."""
+        before = pool.stats().hits
+        for layer in range(layers):
+            routes = torch.tensor(ids, dtype=torch.int32)
+            pool.dispatch_exact(
+                layer,
+                torch.zeros(len(ids), 4),
+                gate_up,
+                down,
+                torch.ones(routes.shape),
+                routes,
+                lambda rows, *_: rows,
+            )
+        return pool.stats().hits - before
+
+    chunk = [[expert, (expert + 1) % experts] for expert in range(experts)]
+    assert step(chunk) == 0
+    # 32 experts take turns in 20 slots: evicting the least recently used one would never hit. Only
+    # the slots of the layer being filled change hands, so the others are still there next time.
+    assert min(step(chunk) for _ in range(6)) >= capacity - experts
+
+    step([[0, 1]])
+    step(chunk)
+    assert step([[0, 1]]) == 2 * layers
+
+
+@pytest.mark.unit
+def test_native_controller_returns_what_a_prompt_chunk_recorded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ayaka.memory import _native_paged_pool as native
+
+    pool = PagedExpertPool(
+        8, 1, 8, 4, 8, dtype=torch.float32, device="cpu", host_compute_max_rows=0
+    )
+    gate_up, down = torch.zeros(8, 16, 4), torch.zeros(8, 4, 8)
+    chunk = [[0, 1], [2, 3], [4, 5], [6, 7]]
+    for ids in (chunk[:1], chunk):  # a decode step, then a prompt chunk
+        routes = torch.tensor(ids, dtype=torch.int32)
+        weights = torch.ones(routes.shape)
+        pool.dispatch_exact(
+            0, torch.zeros(len(ids), 4), gate_up, down, weights, routes, lambda rows, *_: rows
+        )
+    scores, stamps = dict(pool._ema_scores), dict(pool._last_touch)
+    assert max(stamps.values()) < 0 < max(scores.values())
+
+    held: list[Any] = []
+
+    def push(_handle: Any, *state: Any, **counters: int) -> None:
+        held.extend([[tensor.clone() for tensor in state[:3]], tuple(counters.values())])
+
+    def pull(_handle: Any, *state: Any) -> tuple[int, ...]:
+        for target, source in zip(state, held[0], strict=True):
+            target.copy_(source)
+        return held[1]
+
+    monkeypatch.setattr(native, "paged_pool_push_state", push)
+    monkeypatch.setattr(native, "paged_pool_pull_state", pull)
+    monkeypatch.setattr(pool, "_cpp_pool", 1)
+    pool._ensure_cpp_state()
+    pool._ensure_python_state()
+    monkeypatch.setattr(pool, "_cpp_pool", None)
+    assert (pool._ema_scores, pool._last_touch) == (scores, stamps)

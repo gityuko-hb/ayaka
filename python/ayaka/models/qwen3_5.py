@@ -33,7 +33,7 @@ from ayaka.weights.mapping import WeightMapping
 from ayaka.weights.spec import TensorSpec
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Collection, Sequence
     from pathlib import Path
 
     from ayaka.configs.model import ModelConfig
@@ -366,6 +366,7 @@ class Qwen3_5ForConditionalGeneration(CausalLM):  # noqa: N801 -- matches Huggin
         "gptq",
         "lut3",
     )
+    per_module_quant: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -649,8 +650,9 @@ class Qwen3_5ForConditionalGeneration(CausalLM):  # noqa: N801 -- matches Huggin
 
 
 class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):  # noqa: N801
-    """Text-only hybrid decoder with separate per-expert checkpoint projections."""
+    """Text-only hybrid decoder supporting both split 2D and stacked 3D expert checkpoints."""
 
+    per_module_quant: ClassVar[bool] = False  # it derives its own plan from the FP8 recipe
     checkpoint_renames: ClassVar[tuple[tuple[str, str], ...]] = (
         *_RENAMES,
         (
@@ -660,6 +662,14 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):  # no
         (
             rf"{_PREFIX}layers\.(\d+)\.mlp\.(experts\.\d+|shared_expert)\.(gate|up|down)_proj\.weight",
             r"layers.\1.mlp.\2.\3_proj.weight",
+        ),
+        (
+            rf"{_PREFIX}layers\.(\d+)\.mlp\.experts\.(gate_up_proj|down_proj)(?:\.weight)?",
+            r"layers.\1.mlp.experts.\2",
+        ),
+        (
+            rf"{_PREFIX}layers\.(\d+)\.mlp\.experts\.(gate_up_proj|down_proj)(?:\.weight)?_scale(?:_inv)?",
+            r"layers.\1.mlp.experts.\2_scale",
         ),
     )
 
@@ -691,14 +701,58 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):  # no
         )
         self._pending: dict[str, torch.Tensor] = {}
         self._pending_lock = threading.Lock()
+        self._stacked_experts: bool = False
+
+    def adapt_checkpoint_specs(
+        self, checkpoint_names: Collection[str], mapping: WeightMapping
+    ) -> None:
+        """Select stacked 3D or per-expert 2D specs from the checkpoint header."""
+        has_stacked = False
+        has_split = False
+        for raw_name in checkpoint_names:
+            target = mapping.target(raw_name)
+            if target is None or ".mlp.experts." not in target:
+                continue
+            if target.endswith((".mlp.experts.gate_up_proj", ".mlp.experts.down_proj")):
+                has_stacked = True
+            elif re.search(r"\.mlp\.experts\.\d+\.(?:gate|up|down)_proj\.weight$", target):
+                has_split = True
+        if has_stacked and has_split:
+            raise ModelLoadError(
+                "checkpoint mixes stacked 3D and per-expert 2D MoE weight layouts",
+                context={"architecture": self.config.architecture},
+            )
+        self._stacked_experts = has_stacked
+        self._parts = None
+
+    def _stacked_expert_shape(self, name: str) -> tuple[int, int, int] | None:
+        count = self.config.num_experts
+        if name.endswith(".mlp.experts.gate_up_proj"):
+            return (count, 2 * self.config.moe_intermediate_size, self.config.hidden_size)
+        if name.endswith(".mlp.experts.down_proj"):
+            return (count, self.config.hidden_size, self.config.moe_intermediate_size)
+        return None
 
     def checkpoint_specs(self) -> list[TensorSpec]:
         specs = super().checkpoint_specs()
-        if self.quant_format is None:
-            return specs
         result: list[TensorSpec] = []
         for spec in specs:
-            if ".mlp.experts." not in spec.name:
+            stacked_shape = self._stacked_expert_shape(spec.name) if self._stacked_experts else None
+            if stacked_shape is not None:
+                count, rows, cols = stacked_shape
+                if self.quant_format is None:
+                    result.append(TensorSpec(spec.name, stacked_shape, spec.dtype))
+                else:
+                    result.append(TensorSpec(spec.name, stacked_shape, DType.FP8_E4M3))
+                    result.append(
+                        TensorSpec(
+                            spec.name + "_scale",
+                            (count, (rows + 127) // 128, (cols + 127) // 128),
+                            DType.FP32,
+                        )
+                    )
+                continue
+            if self.quant_format is None or ".mlp.experts." not in spec.name:
                 result.append(spec)
                 continue
             rows, cols = spec.shape
@@ -710,11 +764,60 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):  # no
             )
         return result
 
+    def _load_stacked_expert(self, name: str, tensor: torch.Tensor) -> None:
+        is_scale = name.endswith("_scale")
+        weight_name = name.removesuffix("_scale")
+        expected_w = self._stacked_expert_shape(weight_name)
+        if expected_w is None:
+            raise ModelLoadError(f"unknown stacked expert tensor {name}")
+        count, rows, cols = expected_w
+        expected_s = (count, (rows + 127) // 128, (cols + 127) // 128)
+        expected = expected_s if is_scale else expected_w
+        if tuple(tensor.shape) != expected:
+            raise ModelLoadError(
+                f"{name} expected stacked shape {list(expected)}, got {list(tensor.shape)}",
+                context={"parameter": weight_name},
+            )
+        if self.quant_format is None:
+            if is_scale:
+                raise ModelLoadError(f"unexpected scale tensor {name} for unquantized MoE model")
+            parameter = self.get_parameter(weight_name)
+            parameter.copy_(tensor.reshape(count * rows, cols))
+            return
+        owner = self.get_submodule(weight_name.rsplit(".", 1)[0])
+        if hasattr(owner, "gate_up_scale"):
+            if is_scale:
+                scale: torch.Tensor = getattr(
+                    owner,
+                    "gate_up_scale" if weight_name.endswith("gate_up_proj") else "down_scale",
+                )
+                scale.copy_(tensor.reshape(count * expected_s[1], expected_s[2]))
+            else:
+                self.get_parameter(weight_name).copy_(tensor.reshape(count * rows, cols))
+            return
+        # Resident FP8 experts dequantize in bounded per-expert slices to keep peak RAM low.
+        other = self._pending.pop(weight_name, None)
+        if other is None:
+            self._pending[weight_name] = tensor.clone()
+            return
+        weight, scales = (other, tensor) if is_scale else (tensor, other)
+        parameter = self.get_parameter(weight_name)
+        for expert in range(count):
+            w_e = weight[expert].float()
+            s_e = scales[expert].float().repeat_interleave(128, 0).repeat_interleave(128, 1)
+            start = expert * rows
+            parameter[start : start + rows].copy_(w_e * s_e[:rows, :cols])
+
     def load_weight(self, name: str, tensor: torch.Tensor) -> None:
+        weight_name = name.removesuffix("_scale")
+        if self._stacked_expert_shape(weight_name) is not None and (
+            tensor.ndim == 3 or self._stacked_experts
+        ):
+            self._load_stacked_expert(name, tensor)
+            return
         if self.quant_format is None or ".mlp.experts." not in name:
             super().load_weight(name, tensor)
             return
-        weight_name = name.removesuffix("_scale")
         target = self._part_target(weight_name)
         if target is None:
             raise ModelLoadError(f"unknown expert projection {weight_name}")
@@ -747,6 +850,8 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):  # no
             base += ".mlp.shared_expert."
             width = self.config.shared_expert_intermediate_size
             return ((f"{base}gate_proj.{parameter}", width), (f"{base}up_proj.{parameter}", width))
+        if self._stacked_experts and self._stacked_expert_shape(name) is not None:
+            return ()
         return expert_parts(self.config, name) or super().stored_parts(name)
 
 

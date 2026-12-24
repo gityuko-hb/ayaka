@@ -67,9 +67,60 @@ class StackedExperts(nn.Module):
 
         self.gate_up_proj = matrix(num_experts * 2 * intermediate_size, hidden_size)
         self.down_proj = matrix(num_experts * hidden_size, intermediate_size)
+        #: Whether paging packs these experts into page-locked RAM; the loader decides by the host.
+        self.page_lock = True
+        self._host_slab: torch.Tensor | None = None
+        self._packed_views: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._packed_scales: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    @property
+    def host_slab(self) -> torch.Tensor | None:
+        """Contiguous pinned ``[E, slab_bytes]`` uint8 slab owning all experts and scales."""
+        return self._host_slab
+
+    @property
+    def packed_scales(self) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """``[E, ...]`` FP32 block scale views inside :attr:`host_slab`, if FP8-packed."""
+        return self._packed_scales
+
+    def apply_packed_slab(
+        self,
+        slab: torch.Tensor,
+        views: tuple[torch.Tensor, torch.Tensor],
+        scales: tuple[torch.Tensor, torch.Tensor] | None,
+    ) -> None:
+        """Bind a single pinned ``uint8`` host slab and release unpacked parameter storage."""
+        self._host_slab = slab
+        self._packed_views = views
+        self._packed_scales = scales
+        with torch.no_grad():
+            was_pinned = self.gate_up_proj.is_pinned() or self.down_proj.is_pinned()
+            gu_dtype = self.gate_up_proj.dtype
+            dn_dtype = self.down_proj.dtype
+            self.gate_up_proj = nn.Parameter(
+                torch.empty(0, dtype=gu_dtype, device="cpu"), requires_grad=False
+            )
+            self.down_proj = nn.Parameter(
+                torch.empty(0, dtype=dn_dtype, device="cpu"), requires_grad=False
+            )
+            if "gate_up_scale" in self._buffers:
+                self.register_buffer(
+                    "gate_up_scale", torch.empty(0, dtype=torch.float32, device="cpu")
+                )
+            if "down_scale" in self._buffers:
+                self.register_buffer(
+                    "down_scale", torch.empty(0, dtype=torch.float32, device="cpu")
+                )
+            if was_pinned:
+                torch_c = getattr(torch, "_C", None)
+                empty_host = getattr(torch_c, "_host_emptyCache", None)
+                if callable(empty_host):
+                    empty_host()
 
     def stacked(self) -> tuple[torch.Tensor, torch.Tensor]:
         """``gate_up`` ``[E, 2I, H]`` and ``down`` ``[E, H, I]``: views, nothing is copied."""
+        if self._packed_views is not None:
+            return self._packed_views
         count, inner, hidden = self.num_experts, self.intermediate_size, self.hidden_size
         return (
             self.gate_up_proj.view(count, 2 * inner, hidden),
@@ -154,7 +205,11 @@ class MoEBlock(nn.Module):
     def attach_paged_pool(
         self, pool: PagedExpertPool, *, layer_id: int, pin_host: bool = True
     ) -> None:
-        """Migrate resident expert weights to host RAM and bind a shared paged pool."""
+        """Migrate resident expert weights to host RAM and bind a shared paged pool.
+
+        With ``pin_host`` the experts are packed into one page-locked slab, so a miss is a single
+        device copy. Without it they stay pageable and the pool stages each miss through its ring.
+        """
         if (
             pool.hidden_size != self.experts.hidden_size
             or pool.intermediate_size != self.experts.intermediate_size
@@ -181,6 +236,19 @@ class MoEBlock(nn.Module):
                 )
                 dn_host.copy_(self.experts.down_proj.detach().cpu())
                 self.experts.down_proj = nn.Parameter(dn_host, requires_grad=False)
+        if (
+            pin_host
+            and pool.device.type == "cuda"
+            and (
+                self.experts.host_slab is None
+                or tuple(self.experts.host_slab.shape)
+                != (self.experts.num_experts, pool.slab_bytes)
+            )
+        ):
+            gu_3d, dn_3d = self.experts.stacked()
+            scales = self.expert_scales()
+            slab, views, packed_scales = pool.pack_host_slab(gu_3d, dn_3d, scales=scales)
+            self.experts.apply_packed_slab(slab, views, packed_scales)
         was_attached = self._pool is not None
         self._pool = pool
         self.layer_id = layer_id
@@ -189,6 +257,8 @@ class MoEBlock(nn.Module):
 
     def expert_scales(self) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Stacked ``[E, 2I//128, H//128]`` and ``[E, H//128, I//128]`` FP32 block scales if FP8."""
+        if self.experts.packed_scales is not None:
+            return self.experts.packed_scales
         if self.experts.gate_up_proj.dtype != torch.float8_e4m3fn:
             return None
         count = self.experts.num_experts
@@ -212,6 +282,7 @@ class MoEBlock(nn.Module):
             from ayaka.ops.backends.triton.moe_offload import triton_indexed_moe_rows
 
             indexed_rows, grouped_rows = triton_indexed_moe_rows, grouped_fp8_moe_rows
+        host_slab = self.experts.host_slab
         if pool.graph_split is not None:
             return pool.dispatch_split(
                 self.layer_id,
@@ -224,6 +295,7 @@ class MoEBlock(nn.Module):
                 split=pool.graph_split,
                 scales=self.expert_scales(),
                 indexed_rows=indexed_rows,
+                host_slab=host_slab,
             )
         # Inside CUDA Graph capture, execute 100% on-device through fixed-address slot_table!
         if rows.is_cuda and torch.cuda.is_current_stream_capturing() and not pool.fp8:
@@ -248,6 +320,7 @@ class MoEBlock(nn.Module):
             scales=self.expert_scales(),
             indexed_rows=indexed_rows,
             grouped_rows=grouped_rows,
+            host_slab=host_slab,
         )
 
     def _offload(
