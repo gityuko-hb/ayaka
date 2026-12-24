@@ -134,6 +134,10 @@ def indexed_moe_available(device: torch.device) -> bool:
     return True
 
 
+def _inner2d_contiguous(t: torch.Tensor) -> bool:
+    return t.ndim == 3 and t.stride(2) == 1 and t.stride(1) == t.shape[2]
+
+
 def triton_indexed_moe_rows(
     rows: torch.Tensor,
     token_ids: torch.Tensor,
@@ -158,15 +162,15 @@ def triton_indexed_moe_rows(
         or hidden % 128
         or inner % 128
         or not rows.is_contiguous()
-        or not gate_up.is_contiguous()
-        or not down.is_contiguous()
+        or not _inner2d_contiguous(gate_up)
+        or not _inner2d_contiguous(down)
         or (
             is_fp8
             and (
                 gate_up_scale is None
                 or down_scale is None
-                or not gate_up_scale.is_contiguous()
-                or not down_scale.is_contiguous()
+                or not _inner2d_contiguous(gate_up_scale)
+                or not _inner2d_contiguous(down_scale)
             )
         )
     ):
