@@ -13,7 +13,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from ayaka.core.errors import EngineError
-from ayaka.utils.math_utils import div_ceil
 from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
@@ -184,6 +183,8 @@ class StateCheckpointStore:
         self._stride_blocks = stride_blocks
         self._policy: StateCheckpointPolicy = policy
         self._slot_bytes = slot_bytes
+        self._interior_key: tuple[int, int] | None = None
+        self._interior: frozenset[int] = frozenset()
         self._entries: OrderedDict[bytes, _CheckpointEntry] = OrderedDict()
         self._current_bytes = 0
         self._hits = 0
@@ -262,26 +263,47 @@ class StateCheckpointStore:
         self._disk_encoder = None
         self._disk_decoder = None
 
-    def _adaptive_stride(self, block_index: int, prompt_blocks: int | None) -> int:
+    def _adaptive_stride(self, block_index: int) -> int:
+        """Stride by depth alone, for a prompt whose length or state size is unknown."""
         base = self._stride_blocks
         pos1 = block_index + 1
         if pos1 < 4 * base:
-            depth_stride = base
-        elif pos1 < 16 * base:
-            depth_stride = base * 4
-        elif pos1 < 64 * base:
-            depth_stride = base * 16
-        else:
-            depth_stride = base * 64
-        if prompt_blocks is None or self._slot_bytes <= 0:
-            return depth_stride
-        capacity = self._max_bytes // self._slot_bytes
-        if capacity <= 2:
-            return max(prompt_blocks + 1, depth_stride)
-        interior_slots = capacity - 2
-        usable_blocks = max(1, prompt_blocks - 2)
-        budget_stride = max(base, div_ceil(usable_blocks, interior_slots + 1))
-        return max(depth_stride, budget_stride)
+            return base
+        if pos1 < 16 * base:
+            return base * 4
+        if pos1 < 64 * base:
+            return base * 16
+        return base * 64
+
+    def _adaptive_interior(self, prompt_blocks: int, capacity: int) -> frozenset[int]:
+        """Blocks to checkpoint between the early anchor and the tail of a prompt.
+
+        A later turn mostly edits a prompt near its end, and everything after the last checkpoint
+        before the edit is computed again. So the distances to the tail grow geometrically: with
+        ratio ``r`` a request recomputes at most about ``r`` times what its edit requires, wherever
+        the edit is. The ratio is the smallest that spans the prompt with the slots the budget has.
+        """
+        key = (prompt_blocks, capacity)
+        if self._interior_key == key:
+            return self._interior
+        base = self._stride_blocks
+        tail = prompt_blocks - 2
+        slots = capacity - 2
+        chosen: set[int] = set()
+        span = tail - base  # from the early anchor (block ``base - 1``) to the tail
+        if slots > 0 and span > base:
+            ratio = max(1.0, (span / base) ** (1.0 / slots))
+            distance = float(base)
+            last = 0
+            for _ in range(slots):
+                step = max(last + base, round(distance))
+                if step >= span:
+                    break
+                chosen.add(tail - step)
+                last = step
+                distance *= ratio
+        self._interior_key, self._interior = key, frozenset(chosen)
+        return self._interior
 
     def should_checkpoint(
         self,
@@ -309,12 +331,11 @@ class StateCheckpointStore:
                 return True
             if capacity == 2:
                 return False
-            if prompt_blocks is not None and pos1 >= prompt_blocks - 2:
-                return False
+            if prompt_blocks is not None:
+                return block_index in self._adaptive_interior(prompt_blocks, capacity)
         elif pos1 == base:
             return True
-        stride = self._adaptive_stride(block_index, prompt_blocks)
-        return pos1 % stride == 0
+        return pos1 % self._adaptive_stride(block_index) == 0
 
     def plan_prompt_checkpoints(
         self, prompt_blocks: int, *, include_tail: bool = True

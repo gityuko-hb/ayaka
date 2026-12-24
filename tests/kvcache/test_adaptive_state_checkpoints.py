@@ -255,3 +255,31 @@ def test_hybrid_qwen3_5_disk_prefix_restart_and_corruption_fallback(tmp_path: Pa
         assert corrupt_ids == cold_ids
     finally:
         eng3.shutdown()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("prompt_blocks", [200, 2048, 8176, 62_500])
+@pytest.mark.parametrize("capacity", [3, 8, 33])
+def test_adaptive_checkpoints_bound_the_work_of_an_edit_near_the_end(
+    prompt_blocks: int, capacity: int
+) -> None:
+    """An edit recomputes a bounded multiple of its own suffix, not half of a long prompt."""
+    slot = 100
+    store = StateCheckpointStore(
+        capacity * slot, stride_blocks=64, policy="adaptive", slot_bytes=slot
+    )
+    plan = store.plan_prompt_checkpoints(prompt_blocks)
+    assert len(plan) <= capacity
+    assert 63 in plan
+    assert prompt_blocks - 2 in plan
+    for idx, digest in enumerate(plan):
+        assert store.put(idx.to_bytes(4, "little"), digest, slot)
+    assert store.evictions == 0
+
+    ratio = max(2.0, (prompt_blocks / 64) ** (1 / (capacity - 2)))
+    for edited_pct in (1, 5, 10, 25):
+        edit = max(64, prompt_blocks * edited_pct // 100)
+        first_changed = prompt_blocks - edit
+        restore = max((b + 1 for b in plan if b < first_changed), default=0)
+        recomputed = prompt_blocks - restore
+        assert recomputed <= max(ratio * edit, 0) + 2 * 64
