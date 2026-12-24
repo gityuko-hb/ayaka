@@ -9,12 +9,26 @@ from ayaka.configs.base import ConfigMixin
 from ayaka.core.errors import ConfigError
 from ayaka.utils.validation import require_int, require_number
 
-__all__ = ["SUPPORTED_HOST_CODECS", "HostCodecName", "HostMemoryConfig"]
+__all__ = [
+    "SUPPORTED_EXPERT_PIN_MODES",
+    "SUPPORTED_EXPERT_WARMUP_MODES",
+    "SUPPORTED_HOST_CODECS",
+    "ExpertPinMode",
+    "ExpertWarmupMode",
+    "HostCodecName",
+    "HostMemoryConfig",
+]
 
 type HostCodecName = Literal["raw", "fp8", "wht_int4"]
+type ExpertPinMode = Literal["auto", "staging", "all"]
+type ExpertWarmupMode = Literal["async", "lazy", "none"]
 
 #: Supported host-RAM KV codec names.
 SUPPORTED_HOST_CODECS: Final[tuple[HostCodecName, ...]] = ("raw", "fp8", "wht_int4")
+#: Supported host expert page-locking strategies.
+SUPPORTED_EXPERT_PIN_MODES: Final[tuple[ExpertPinMode, ...]] = ("auto", "staging", "all")
+#: Supported startup warm-up modes for PagedExpertPool.
+SUPPORTED_EXPERT_WARMUP_MODES: Final[tuple[ExpertWarmupMode, ...]] = ("async", "lazy", "none")
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +67,8 @@ class HostMemoryConfig(ConfigMixin):
     disk_kv_fsync: bool = False
     paged_expert_slots: int = 0
     expert_host_compute_max_rows: int = 1
+    expert_pin_mode: ExpertPinMode = "auto"
+    expert_warmup: ExpertWarmupMode = "async"
     mlp_vram_fraction: float = 1.0
     mlp_stream_chunks: int = 2
 
@@ -111,6 +127,24 @@ class HostMemoryConfig(ConfigMixin):
             "host_memory.expert_host_compute_max_rows",
             minimum=0,
         )
+        if not isinstance(cast("object", self.expert_pin_mode), str):
+            raise TypeError("host_memory.expert_pin_mode must be a str")
+        if self.expert_pin_mode not in SUPPORTED_EXPERT_PIN_MODES:
+            raise ConfigError(
+                "host_memory.expert_pin_mode",
+                "INVALID_VALUE",
+                f"expert_pin_mode must be one of {list(SUPPORTED_EXPERT_PIN_MODES)}, "
+                f"got {self.expert_pin_mode!r}",
+            )
+        if not isinstance(cast("object", self.expert_warmup), str):
+            raise TypeError("host_memory.expert_warmup must be a str")
+        if self.expert_warmup not in SUPPORTED_EXPERT_WARMUP_MODES:
+            raise ConfigError(
+                "host_memory.expert_warmup",
+                "INVALID_VALUE",
+                f"expert_warmup must be one of {list(SUPPORTED_EXPERT_WARMUP_MODES)}, "
+                f"got {self.expert_warmup!r}",
+            )
         mlp_frac = require_number(self.mlp_vram_fraction, "host_memory.mlp_vram_fraction")
         if not 0.0 <= mlp_frac <= 1.0:
             raise ConfigError(

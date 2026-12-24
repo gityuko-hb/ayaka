@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import threading
 from typing import TYPE_CHECKING, ClassVar, Final
 
 import torch
@@ -689,6 +690,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):  # no
             host_embedding=host_embedding,
         )
         self._pending: dict[str, torch.Tensor] = {}
+        self._pending_lock = threading.Lock()
 
     def checkpoint_specs(self) -> list[TensorSpec]:
         specs = super().checkpoint_specs()
@@ -729,10 +731,11 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):  # no
             return
         # Resident experts are held in the compute dtype. The two tensors may live in different
         # shards. Never retain an mmap view.
-        other = self._pending.pop(weight_name, None)
-        if other is None:
-            self._pending[weight_name] = tensor.clone()
-            return
+        with self._pending_lock:
+            other = self._pending.pop(weight_name, None)
+            if other is None:
+                self._pending[weight_name] = tensor.clone()
+                return
         weight, scales = (tensor, other) if name == weight_name else (other, tensor)
         rows, cols = weight.shape
         expanded = scales.float().repeat_interleave(128, 0).repeat_interleave(128, 1)

@@ -29,9 +29,11 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import logging
+import os
 import re
 import time
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from itertools import groupby
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
@@ -45,6 +47,7 @@ from ayaka.model_loader.source import resolve_source
 from ayaka.models.registry import resolve_model
 from ayaka.ops.backend import load_backend
 from ayaka.utils.dtypes import DType
+from ayaka.utils.host_info import host_available_bytes
 from ayaka.utils.parsing import parse_json_strict
 from ayaka.utils.torch_utils import resolve_device
 from ayaka.weights.gguf import gguf_hf_config, read_gguf
@@ -56,6 +59,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from ayaka.configs.device import DeviceConfig
+    from ayaka.configs.host_memory import ExpertPinMode
     from ayaka.configs.model_source import ModelSourceConfig
     from ayaka.models.base import CausalLM
     from ayaka.ops.backend import OpsBackend
@@ -79,6 +83,28 @@ _CONFIG_LIMIT: Final = 16 * 2**20
 #: scales that the copy would drop, so they load only into a parameter of their own dtype.
 _PLAIN_FLOATS: Final = (DType.FP64, DType.FP32, DType.FP16, DType.BF16)
 _UNWRITABLE: Final = "The given buffer is not writable"
+#: Above 8 GiB of host experts, default ``expert_pin_mode="auto"`` avoids multi-second
+#: upfront ``cudaHostAlloc`` locks and lets ``PagedExpertPool`` use its bounded pinned ring.
+_AUTO_PIN_MAX_EXPERT_BYTES: Final = 8 * 2**30
+#: Upper cap on parallel shard-reader threads to saturate NVMe without thrashing page faults.
+_MAX_STREAM_WORKERS: Final = 8
+#: Minimum total payload before auto-parallelizing shard reads (avoids tiny-model overhead).
+_PARALLEL_STREAM_MIN_BYTES: Final = 64 * 2**20
+
+
+def _should_pin_host_experts(
+    total_host_bytes: int, target_is_cuda: bool, mode: ExpertPinMode
+) -> bool:
+    if not target_is_cuda or total_host_bytes <= 0:
+        return False
+    if mode == "all":
+        return True
+    if mode == "staging":
+        return False
+    if total_host_bytes > _AUTO_PIN_MAX_EXPERT_BYTES:
+        return False
+    avail = host_available_bytes()
+    return not (avail is not None and total_host_bytes > int(avail * 0.35))
 
 
 def _materialize_model(
@@ -87,6 +113,7 @@ def _materialize_model(
     *,
     offload_experts_to_cpu: bool,
     offload_dense_mlp_to_cpu: bool,
+    expert_pin_mode: ExpertPinMode = "auto",
 ) -> None:
     """Materialise parameters on ``target``, keeping offloaded MoE/MLP submodules on CPU.
 
@@ -132,7 +159,23 @@ def _materialize_model(
         model.to_empty(device=target)
         return
 
-    pin_host = target.type == "cuda"
+    total_host_bytes = sum(
+        (
+            param.numel()
+            if fp8_experts and name in ("gate_up_proj", "down_proj")
+            else param.numel() * param.element_size()
+        )
+        for module in model.modules()
+        for name, param in module.named_parameters(recurse=False)
+        if id(param) in host_params
+    )
+    pin_host = _should_pin_host_experts(total_host_bytes, target.type == "cuda", expert_pin_mode)
+    logger.debug(
+        "materialising %d bytes of host offloaded weights (pin_host=%s, mode=%s)",
+        total_host_bytes,
+        pin_host,
+        expert_pin_mode,
+    )
     for module in model.modules():
         for name, param in list(module.named_parameters(recurse=False)):
             if id(param) in host_params:
@@ -174,6 +217,8 @@ def load_model(
     ops: OpsBackend | None = None,
     offload_experts_to_cpu: bool = False,
     offload_dense_mlp_to_cpu: bool = False,
+    expert_pin_mode: ExpertPinMode = "auto",
+    max_workers: int | None = None,
 ) -> CausalLM:
     """Build the model a source describes and load its weights.
 
@@ -221,16 +266,17 @@ def load_model(
     target = resolve_device(device.device, capability="model_loader")
 
     model = model_class(config, ops=backend, dtype=device.dtype, device="meta", quant=quant)
-    bound = _bind(model, directory)
+    bound, manifest = _bind(model, directory)
     _materialize_model(
         model,
         target,
         offload_experts_to_cpu=offload_experts_to_cpu,
         offload_dense_mlp_to_cpu=offload_dense_mlp_to_cpu,
+        expert_pin_mode=expert_pin_mode,
     )
     model.tie_weights()
     model.initialize_buffers()
-    _stream(model, bound)
+    _stream(model, bound, manifest=manifest, max_workers=max_workers)
     model.finalize_weights()
     model.attach_vision_source(directory, lazy=(device.vision_load == "lazy"))
     model.eval()
@@ -342,7 +388,8 @@ def load_weights(model: CausalLM, directory: str | Path) -> None:
             by several tensors) and ``unsupported_dtype``. The same lists are in
             ``error.context``.
     """
-    _stream(model, _bind(model, Path(directory)))
+    bound, manifest = _bind(model, Path(directory))
+    _stream(model, bound, manifest=manifest)
     model.finalize_weights()
 
 
@@ -387,7 +434,7 @@ def _read_checkpoint_config(directory: Path) -> tuple[ModelConfig, QuantFormat |
     return ModelConfig.from_hf_config(raw), read_quant_format(raw)
 
 
-def _bind(model: CausalLM, directory: Path) -> Mapping[str, TensorRef]:
+def _bind(model: CausalLM, directory: Path) -> tuple[Mapping[str, TensorRef], WeightManifest]:
     """Match the checkpoint to the model from headers alone; raise one error for every problem."""
     manifest = WeightManifest.from_directory(directory)
     specs = {spec.name: spec for spec in model.checkpoint_specs()}
@@ -408,7 +455,7 @@ def _bind(model: CausalLM, directory: Path) -> Mapping[str, TensorRef]:
             f"{_quant_label(model)}: {listed}",
             context={"unsupported_dtype": unsupported},
         )
-    return bound
+    return bound, manifest
 
 
 def _mapping(model: CausalLM) -> WeightMapping:
@@ -446,26 +493,64 @@ def _quant_label(model: CausalLM) -> str:
     return "" if quant is None else f" with {quant.producer} {quant.name} quantization"
 
 
-def _stream(model: CausalLM, bound: Mapping[str, TensorRef]) -> None:
-    """Copy every bound tensor into its parameter, one at a time, in file order."""
+def _stream(
+    model: CausalLM,
+    bound: Mapping[str, TensorRef],
+    *,
+    manifest: WeightManifest | None = None,
+    max_workers: int | None = None,
+) -> None:
+    """Copy every bound tensor into its parameter in file order, parallelizing across shards."""
     started = time.monotonic()
     total = sum(ref.nbytes for ref in bound.values())
     in_file_order = sorted(bound.items(), key=lambda item: (str(item[1].path), item[1].offset))
-    with torch.no_grad():
-        for path, group in groupby(in_file_order, key=lambda item: item[1].path):
-            file = SafetensorsFile(path)
-            try:
-                for parameter, ref in group:
+    shard_groups: list[tuple[Path, list[tuple[str, TensorRef]]]] = [
+        (path, list(group)) for path, group in groupby(in_file_order, key=lambda item: item[1].path)
+    ]
+
+    def _load_shard(shard_path: Path, items: list[tuple[str, TensorRef]]) -> None:
+        file = (
+            manifest.open_file(shard_path) if manifest is not None else SafetensorsFile(shard_path)
+        )
+        try:
+            with torch.no_grad():
+                for parameter, ref in items:
                     _copy_tensor(model, file, parameter, ref)
-            except BaseException:
-                # The traceback of the failure still holds views of the mapped file, which
-                # keeps it mapped until the traceback is dropped; do not let that mask the error.
-                with contextlib.suppress(BufferError):
-                    file.close()
-                raise
-            file.close()
+        except BaseException:
+            # The traceback of the failure still holds views of the mapped file, which
+            # keeps it mapped until the traceback is dropped; do not let that mask the error.
+            with contextlib.suppress(BufferError):
+                file.close()
+            raise
+        file.close()
+
+    if max_workers is not None:
+        workers = max(1, max_workers)
+    elif len(shard_groups) > 1 and total >= _PARALLEL_STREAM_MIN_BYTES:
+        workers = min(_MAX_STREAM_WORKERS, max(1, os.cpu_count() or 1), len(shard_groups))
+    else:
+        workers = 1
+    with warnings.catch_warnings():
+        # The mapping is read-only and nothing here writes through the tensor: it is copied.
+        warnings.filterwarnings("ignore", message=_UNWRITABLE, category=UserWarning)
+        if workers <= 1 or len(shard_groups) <= 1:
+            for shard_path, items in shard_groups:
+                _load_shard(shard_path, items)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [
+                    pool.submit(_load_shard, shard_path, items)
+                    for shard_path, items in shard_groups
+                ]
+                for future in futures:
+                    future.result()
     logger.debug(
-        "copied %d tensors, %d bytes in %.2fs", len(bound), total, time.monotonic() - started
+        "copied %d tensors across %d shard(s) (%d worker(s)), %d bytes in %.2fs",
+        len(bound),
+        len(shard_groups),
+        workers,
+        total,
+        time.monotonic() - started,
     )
 
 
@@ -475,8 +560,5 @@ def _copy_tensor(model: CausalLM, file: SafetensorsFile, parameter: str, ref: Te
         model.load_weight(parameter, torch.empty(ref.shape, dtype=stored))
         return
     view = file.read(ref.name)
-    with warnings.catch_warnings():
-        # The mapping is read-only and nothing here writes through the tensor: it is copied.
-        warnings.filterwarnings("ignore", message=_UNWRITABLE, category=UserWarning)
-        tensor = torch.frombuffer(view, dtype=stored).reshape(ref.shape)
+    tensor = torch.frombuffer(view, dtype=stored).reshape(ref.shape)
     model.load_weight(parameter, tensor)

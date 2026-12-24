@@ -202,7 +202,7 @@ def plan_engine(config: EngineConfig) -> EnginePlan:
         As :func:`build_engine`, except that nothing is loaded; ``CapacityError`` when the plan
         does not fit.
     """
-    plan, _, _ = _plan(config)
+    plan, _, _, _ = _plan(config)
     return plan
 
 
@@ -376,8 +376,8 @@ def _fingerprints(
     return engine, plain
 
 
-def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int]:
-    """The plan, the ops backend it was made for, and the bytes torch held before it."""
+def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupProfile | None]:
+    """The plan, the ops backend, pre-plan torch bytes, and any loaded start-up profile."""
     from ayaka.model_loader.loader import describe_model, stored_weights
 
     device = config.device
@@ -585,7 +585,7 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int]:
         context_tokens=context if config.max_model_len is not None else 0,
         sealkv_fixed_bytes=sealkv_fixed,
     )
-    return plan, ops, found.baseline_reserved
+    return plan, ops, found.baseline_reserved, previous
 
 
 @dataclass(frozen=True, slots=True)
@@ -757,13 +757,14 @@ def build_engine(
     from ayaka.model_loader.loader import load_model
 
     device = config.device
-    engine_plan, ops, baseline_reserved = _plan(config)
+    engine_plan, ops, baseline_reserved, cached_profile = _plan(config)
     model = load_model(
         config.source,
         device,
         ops=ops,
         offload_experts_to_cpu=(config.host_memory.paged_expert_slots > 0),
         offload_dense_mlp_to_cpu=(config.host_memory.mlp_vram_fraction < 1.0),
+        expert_pin_mode=config.host_memory.expert_pin_mode,
     )
     configure_weight_offload(model, config, ops=ops, device=device.device)
     model_config = engine_plan.model_config
@@ -950,6 +951,7 @@ def build_engine(
                 chunk_tokens=scheduler.token_budget,
                 running=scheduler.max_running,
                 draft_bytes=speculation.draft_bytes,
+                cached_profile=cached_profile,
             )
         registered_collectors: list[tuple[Any, Any]] = []
         for stat_logger in stat_loggers:

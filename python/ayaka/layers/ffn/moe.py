@@ -151,8 +151,10 @@ class MoEBlock(nn.Module):
         if self._pool is not None:
             self._pool.clear()
 
-    def attach_paged_pool(self, pool: PagedExpertPool, *, layer_id: int) -> None:
-        """Migrate resident expert weights to pinned host RAM and bind a shared paged pool."""
+    def attach_paged_pool(
+        self, pool: PagedExpertPool, *, layer_id: int, pin_host: bool = True
+    ) -> None:
+        """Migrate resident expert weights to host RAM and bind a shared paged pool."""
         if (
             pool.hidden_size != self.experts.hidden_size
             or pool.intermediate_size != self.experts.intermediate_size
@@ -165,7 +167,7 @@ class MoEBlock(nn.Module):
                 gu_host, _ = empty_host_tensor(
                     tuple(self.experts.gate_up_proj.shape),
                     self.experts.gate_up_proj.dtype,
-                    pinned=True,
+                    pinned=pin_host,
                     allow_pageable=True,
                 )
                 gu_host.copy_(self.experts.gate_up_proj.detach().cpu())
@@ -174,7 +176,7 @@ class MoEBlock(nn.Module):
                 dn_host, _ = empty_host_tensor(
                     tuple(self.experts.down_proj.shape),
                     self.experts.down_proj.dtype,
-                    pinned=True,
+                    pinned=pin_host,
                     allow_pageable=True,
                 )
                 dn_host.copy_(self.experts.down_proj.detach().cpu())

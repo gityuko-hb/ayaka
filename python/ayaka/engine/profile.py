@@ -273,12 +273,15 @@ class StartupReport:
         budget: The ledger: weights, KV, runtime, workspace and graph bytes.
         reconciliation: The ledger against the device.
         graphs: What each captured decode bucket cost; empty without graphs.
+        profile_reused: Whether a cached :class:`StartupProfile` satisfied reconciliation without
+            running the start-up dummy prefill measurement.
     """
 
     profile: StartupProfile
     budget: MemoryBudget
     reconciliation: Reconciliation
     graphs: tuple[CapturedBucket, ...] = ()
+    profile_reused: bool = False
 
 
 @dataclass(frozen=True, slots=True)

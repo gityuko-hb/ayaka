@@ -292,6 +292,12 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         help="keep the vision encoder resident (eager) or load it only for uncached images (lazy)",
     )
     where.add_argument(
+        "--reprofile",
+        action="store_true",
+        default=False,
+        help="force fresh GPU startup memory measurement instead of reusing a cached profile",
+    )
+    where.add_argument(
         "--no-prefix-cache",
         dest="prefix_cache",
         action="store_false",
@@ -364,6 +370,21 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         default=0,
         metavar="N",
         help="VRAM slots for In-Graph PagedExpertPool on MoE models; 0 keeps experts resident (0)",
+    )
+    where.add_argument(
+        "--expert-pin-mode",
+        choices=("auto", "staging", "all"),
+        default="auto",
+        help="host expert page-locking policy for offloaded MoE: auto (bounded 128 MiB staging "
+        "ring for large models), staging (always use bounded pinned ring), or all (pin all "
+        "host expert tensors upfront) (auto)",
+    )
+    where.add_argument(
+        "--expert-warmup",
+        choices=("async", "lazy", "none"),
+        default="async",
+        help="PagedExpertPool startup warm-up: async (pipelined non-blocking DMA), lazy/none "
+        "(stage experts on demand with 0 startup copy) (async)",
     )
     where.add_argument(
         "--mlp-vram-fraction",
