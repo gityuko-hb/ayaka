@@ -675,9 +675,13 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):  # no
     ) -> None:
         if not config.is_moe or config.dense_layers or not config.shared_expert_intermediate_size:
             raise ModelLoadError("Qwen3.5 MoE requires routed and shared experts in every layer")
-        if quant is not None and (quant.producer != "fp8" or quant.block != (128, 128)):
+        if (
+            quant is not None
+            and quant_plan is None
+            and (quant.producer != "fp8" or quant.block != (128, 128))
+        ):
             raise ModelLoadError(
-                "Qwen3.5 MoE only supports block FP8 128x128 or unquantized weights"
+                "Qwen3.5 MoE only supports block FP8 128x128, explicit QuantPlan, or unquantized"
             )
         super().__init__(
             config,

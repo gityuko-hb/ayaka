@@ -25,6 +25,7 @@ if TYPE_CHECKING:
         QuantProducer,
         ScaleLayout,
         qwen3_5_target13_quant_plan,
+        qwen3_6_moe_quant_plan,
         read_quant_format,
     )
     from ayaka.weights.quant_plan import ModuleQuantRule, QuantPlan
@@ -51,6 +52,7 @@ __all__ = [
     "gguf_hf_config",
     "mxfp4_lut",
     "qwen3_5_target13_quant_plan",
+    "qwen3_6_moe_quant_plan",
     "read_gguf",
     "read_quant_format",
 ]
@@ -66,6 +68,7 @@ _EXPORTS = {
         "QuantProducer",
         "ScaleLayout",
         "qwen3_5_target13_quant_plan",
+        "qwen3_6_moe_quant_plan",
         "read_quant_format",
     ),
     "safetensors": ("SafetensorsFile",),
