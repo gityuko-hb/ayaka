@@ -9,7 +9,7 @@ import pytest
 torch: Any = pytest.importorskip("torch")
 
 from ayaka.layers.ffn.moe import MoEBlock  # noqa: E402
-from ayaka.memory.expert_pool import ExpertPool  # noqa: E402
+from ayaka.memory.expert_pool import ExpertPool, PagedExpertPool  # noqa: E402
 from ayaka.ops.backend import load_backend  # noqa: E402
 from ayaka.utils.dtypes import DType  # noqa: E402
 
@@ -193,3 +193,45 @@ def test_frequency_is_local_to_resident_layer_and_expert() -> None:
     assert pool.misses == misses
     route(0, 0)
     assert pool.misses == misses + 1
+
+
+@pytest.mark.unit
+def test_prompt_chunks_reuse_paged_experts_and_keep_the_ones_decode_uses() -> None:
+    layers, experts, capacity = 4, 8, 20
+    pool = PagedExpertPool(
+        capacity,
+        layers,
+        experts,
+        4,
+        8,
+        dtype=torch.float32,
+        device="cpu",
+        host_compute_max_rows=0,
+    )
+    gate_up, down = torch.zeros(experts, 16, 4), torch.zeros(experts, 4, 8)
+
+    def step(ids: list[list[int]]) -> int:
+        """Run ``ids`` through every layer and return how many experts were already in a slot."""
+        before = pool.stats().hits
+        for layer in range(layers):
+            routes = torch.tensor(ids, dtype=torch.int32)
+            pool.dispatch_exact(
+                layer,
+                torch.zeros(len(ids), 4),
+                gate_up,
+                down,
+                torch.ones(routes.shape),
+                routes,
+                lambda rows, *_: rows,
+            )
+        return pool.stats().hits - before
+
+    chunk = [[expert, (expert + 1) % experts] for expert in range(experts)]
+    assert step(chunk) == 0
+    # 32 experts take turns in 20 slots: evicting the least recently used one would never hit. Only
+    # the slots of the layer being filled change hands, so the others are still there next time.
+    assert min(step(chunk) for _ in range(6)) >= capacity - experts
+
+    step([[0, 1]])
+    step(chunk)
+    assert step([[0, 1]]) == 2 * layers

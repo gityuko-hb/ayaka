@@ -451,12 +451,23 @@ class PagedExpertPool:
         if not 0 <= layer_idx < self.num_layers:
             raise ValueError(f"layer_idx {layer_idx} out of range [0, {self.num_layers})")
 
-    def _touch(self, key: tuple[int, int]) -> None:
+    def _touch(self, key: tuple[int, int], *, scan: bool = False) -> None:
+        """Record a use of ``key``; in a ``scan`` it is the next to go, not the last.
+
+        A prompt chunk uses most experts of layer 0, then of layer 1, and the next chunk starts
+        again at layer 0. With fewer slots than experts, evicting the least recently used one drops
+        each expert just before its next use. A scan therefore leaves the frequency score alone, so
+        the experts decode uses keep their slots, and stores a negative stamp, so that among equal
+        scores the most recent use is evicted first.
+        """
         self._step_clock += 1
-        score = self._ema_scores.get(key, 0.0) * self._ema_decay + 1.0
+        score = self._ema_scores.get(key, 0.0)
+        if not scan:
+            score = score * self._ema_decay + 1.0
+        stamp = -self._step_clock if scan else self._step_clock
         self._ema_scores[key] = score
-        self._last_touch[key] = self._step_clock
-        heapq.heappush(self._evict_heap, (score, self._step_clock, key))
+        self._last_touch[key] = stamp
+        heapq.heappush(self._evict_heap, (score, stamp, key))
         if len(self._evict_heap) > max(64, self.capacity * 4):
             self._compact_heap()
 
@@ -882,13 +893,14 @@ class PagedExpertPool:
                 raise ValueError(f"expert ID {expert_id} outside [0, {self.num_experts})")
             positions.setdefault(expert_id, []).append(flat_idx)
 
+        scan = 2 * len(positions) >= self.num_experts  # a prompt chunk; see _touch
         hits: list[int] = []
         cold_host: list[int] = []
         gpu_misses: list[int] = []
         for expert_id, pos_list in positions.items():
             key = (layer_idx, expert_id)
             if key in self._key_to_slot:
-                self._touch(key)
+                self._touch(key, scan=scan)
                 hits.append(expert_id)
             elif (
                 not self.fp8
@@ -1046,7 +1058,7 @@ class PagedExpertPool:
                     )
                     self._key_to_slot[key] = slot
                     self._slot_to_key[slot] = key
-                    self._touch(key)
+                    self._touch(key, scan=scan)
                     self.misses += 1
             if on_dma and self._dma_stream is not None:
                 ev = self._dma_events[ev_slot & 1]
