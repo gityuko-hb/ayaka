@@ -39,7 +39,7 @@ from ayaka.utils.mmap_utils import advise_sequential
 from ayaka.utils.parsing import parse_json_strict
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
     from os import PathLike
     from types import TracebackType
 
@@ -53,11 +53,15 @@ __all__ = [
     "AYPK_MAGIC",
     "AYPK_VERSION",
     "AypkFile",
+    "AypkPayload",
     "AypkTensorEntry",
     "compute_source_fingerprint",
     "packed_cache_directory",
     "write_aypk",
 ]
+
+#: The raw bytes of one tensor, or a function that returns them when the writer gets to it.
+type AypkPayload = bytes | memoryview | Callable[[], bytes | memoryview]
 
 AYPK_MAGIC: Final = b"AYPK01\x00\x00"
 AYPK_VERSION: Final = 1
@@ -160,9 +164,23 @@ def compute_source_fingerprint(
     return h.digest()
 
 
+def _check_length(
+    name: str, dtype: DType, shape: tuple[int, ...], payload: bytes | memoryview
+) -> int:
+    """The byte length of ``payload``, which must be what ``shape`` and ``dtype`` need."""
+    nbytes = payload.nbytes if isinstance(payload, memoryview) else len(payload)
+    expected = (_numel(shape) * dtype.bits) // 8
+    if nbytes != expected:
+        raise ValueError(
+            f"tensor {name!r} byte length {nbytes} disagrees with shape {list(shape)} "
+            f"of {dtype.label} ({expected} bytes)"
+        )
+    return nbytes
+
+
 def write_aypk(
     path: str | PathLike[str],
-    tensors: Iterable[tuple[str, DType, tuple[int, ...], int, bytes | memoryview]],
+    tensors: Iterable[tuple[str, DType, tuple[int, ...], int, AypkPayload]],
     *,
     source_sha256: bytes,
     metadata: Mapping[str, Any] | None = None,
@@ -172,7 +190,10 @@ def write_aypk(
 ) -> int:
     """Atomically write an ``AYPK01`` packed file and return its total byte size.
 
-    Each element in ``tensors`` is ``(name, dtype, shape, layout_code, raw_bytes)``.
+    Each element in ``tensors`` is ``(name, dtype, shape, layout_code, payload)``. A payload is the
+    raw bytes or a function that returns them. Functions are called in order, one at a time, right
+    before their bytes are written: a caller that packs a model larger than its free memory passes
+    functions, and the writer never holds more than one tensor.
     Writes to a temporary sibling file, optionally calls ``os.fsync``, and publishes via
     atomic ``Path.replace`` so interrupted writes never leave a corrupt cache behind.
     """
@@ -202,12 +223,8 @@ def write_aypk(
             raise ValueError(f"dtype {dtype.label!r} cannot be stored in AYPK01")
         if len(shape) > _MAX_NDIM:
             raise ValueError(f"tensor {name!r} has ndim={len(shape)} > {_MAX_NDIM}")
-        expected_bytes = (_numel(shape) * dtype.bits) // 8
-        if len(raw) != expected_bytes:
-            raise ValueError(
-                f"tensor {name!r} byte length {len(raw)} disagrees with shape {list(shape)} "
-                f"of {dtype.label} ({expected_bytes} bytes)"
-            )
+        if not callable(raw):
+            _check_length(name, dtype, shape, raw)
         seen_names.add(name)
         enc = name.encode("utf-8")
         if len(enc) > 65535:
@@ -218,32 +235,6 @@ def write_aypk(
     table_offset = align_up(_HEADER_STRUCT.size + len(meta_bytes), 64)
     table_bytes = len(items) * _ENTRY_STRUCT.size
     data_offset = align_up(table_offset + table_bytes + len(str_pool), alignment)
-
-    cur_offset = data_offset
-    directory_blob = bytearray()
-    payload_offsets: list[int] = []
-    for (name, dtype, shape, layout, raw), (n_off, n_len) in zip(items, name_spans, strict=True):
-        padded_shape = (*shape, 0, 0, 0, 0)[:_MAX_NDIM]
-        crc = zlib.crc32(raw) & 0xFFFFFFFF if compute_crc else 0
-        directory_blob.extend(
-            _ENTRY_STRUCT.pack(
-                _name_hash64(name),
-                n_off,
-                n_len,
-                _DTYPE_TO_CODE[dtype],
-                layout & 0xFF,
-                len(shape),
-                padded_shape[0],
-                padded_shape[1],
-                padded_shape[2],
-                padded_shape[3],
-                cur_offset,
-                len(raw),
-                crc,
-            )
-        )
-        payload_offsets.append(cur_offset)
-        cur_offset = align_up(cur_offset + max(len(raw), 1), alignment)
 
     header = _HEADER_STRUCT.pack(
         AYPK_MAGIC,
@@ -265,18 +256,40 @@ def write_aypk(
             handle.write(meta_bytes)
             if handle.tell() < table_offset:
                 handle.write(b"\x00" * (table_offset - handle.tell()))
-            handle.write(directory_blob)
+            handle.write(b"\x00" * table_bytes)  # filled in below, once the checksums are known
             handle.write(str_pool)
-            if handle.tell() < data_offset:
-                handle.write(b"\x00" * (data_offset - handle.tell()))
-            for (_name, _dtype, _shape, _layout, raw), off in zip(
-                items, payload_offsets, strict=True
+            handle.write(b"\x00" * (data_offset - handle.tell()))
+            directory_blob = bytearray()
+            for (name, dtype, shape, layout, raw), (n_off, n_len) in zip(
+                items, name_spans, strict=True
             ):
-                pos = handle.tell()
-                if pos < off:
-                    handle.write(b"\x00" * (off - pos))
-                handle.write(raw)
+                offset = align_up(handle.tell(), alignment)
+                handle.write(b"\x00" * (offset - handle.tell()))
+                payload = raw() if callable(raw) else raw
+                nbytes = _check_length(name, dtype, shape, payload)
+                handle.write(payload)
+                crc = zlib.crc32(payload) & 0xFFFFFFFF if compute_crc else 0
+                del payload
+                if nbytes == 0:
+                    handle.write(b"\x00")  # keeps the offsets of two tensors apart
+                padded_shape = (*shape, 0, 0, 0, 0)[:_MAX_NDIM]
+                directory_blob.extend(
+                    _ENTRY_STRUCT.pack(
+                        _name_hash64(name),
+                        n_off,
+                        n_len,
+                        _DTYPE_TO_CODE[dtype],
+                        layout & 0xFF,
+                        len(shape),
+                        *padded_shape,
+                        offset,
+                        nbytes,
+                        crc,
+                    )
+                )
             total_written = handle.tell()
+            handle.seek(table_offset)
+            handle.write(directory_blob)
             handle.flush()
             if fsync:
                 os.fsync(handle.fileno())

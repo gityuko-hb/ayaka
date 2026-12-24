@@ -45,6 +45,7 @@ from ayaka.model_loader.packer import (
     aypk_cache_path,
     load_model_from_aypk,
     pack_loaded_model,
+    pack_quant_tag,
 )
 from ayaka.model_loader.source import resolve_source
 from ayaka.models.registry import resolve_model
@@ -73,6 +74,7 @@ __all__ = [
     "load_model",
     "load_weights",
     "read_model_config",
+    "stored_quant_format",
     "stored_weights",
 ]
 
@@ -285,13 +287,9 @@ def load_model(
     pack_path: Path | None = None
     pack_sha: bytes | None = None
     if source.pack_cache != "off":
-        pack_quant_tag = (
-            "none"
-            if quant is None
-            else f"{quant.producer}:{quant.name}:offload={int(offload_experts_to_cpu)}"
-        )
+        quant_tag = pack_quant_tag(quant, offload_experts=offload_experts_to_cpu)
         pack_path, pack_sha = aypk_cache_path(
-            directory, compute_dtype=device.dtype, quant_tag=pack_quant_tag
+            directory, compute_dtype=device.dtype, quant_tag=quant_tag
         )
         if pack_path.is_file():
             host_names = _collect_host_param_names(
@@ -491,6 +489,12 @@ def _require_readable_format(source: ModelSourceConfig) -> None:
         f"format {source.format.value!r} is not supported: {reason}; use a safetensors checkpoint",
         context={"format": source.format.value},
     )
+
+
+def stored_quant_format(directory: Path) -> tuple[QuantFormat | None, bool]:
+    """The quantization recipe a checkpoint declares, and whether its model routes experts."""
+    config, quant = _read_checkpoint_config(directory)
+    return quant, config.is_moe
 
 
 def _read_checkpoint_config(directory: Path) -> tuple[ModelConfig, QuantFormat | None]:

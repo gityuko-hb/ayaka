@@ -8,39 +8,53 @@ import json
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
-import torch
-from safetensors.torch import save_file
 
-from ayaka.configs.device import DeviceConfig
-from ayaka.configs.model_source import ModelSourceConfig
-from ayaka.core.errors import ModelLoadError
-from ayaka.core.types import ForwardMode
-from ayaka.entrypoints.cli._flags import build_parser
-from ayaka.entrypoints.cli.command import main as cli_main
-from ayaka.kvcache.storage.pool import KVPool
-from ayaka.kvcache.storage.spec import KVGroup
-from ayaka.layers.context import ForwardContext
-from ayaka.layers.ffn.moe import MoEBlock
-from ayaka.memory.expert_pool import PagedExpertPool
-from ayaka.model_loader.loader import load_model
-from ayaka.model_loader.packer import aypk_cache_path, pack_checkpoint
-from ayaka.models.qwen3_5 import Qwen3_5MoeForConditionalGeneration
-from ayaka.ops.backend import load_backend
-from ayaka.utils.dtypes import DType
-from ayaka.weights.aypk import (
+torch: Any = pytest.importorskip("torch")
+
+from ayaka.configs.device import DeviceConfig  # noqa: E402
+from ayaka.configs.model_source import ModelSourceConfig  # noqa: E402
+from ayaka.core.errors import ModelLoadError  # noqa: E402
+from ayaka.core.types import ForwardMode  # noqa: E402
+from ayaka.entrypoints.cli._flags import build_parser  # noqa: E402
+from ayaka.entrypoints.cli.command import main as cli_main  # noqa: E402
+from ayaka.kvcache.storage.pool import KVPool  # noqa: E402
+from ayaka.kvcache.storage.spec import KVGroup  # noqa: E402
+from ayaka.layers.context import ForwardContext  # noqa: E402
+from ayaka.layers.ffn.moe import MoEBlock  # noqa: E402
+from ayaka.memory.expert_pool import PagedExpertPool  # noqa: E402
+from ayaka.model_loader.loader import load_model  # noqa: E402
+from ayaka.model_loader.packer import aypk_cache_path, pack_checkpoint  # noqa: E402
+from ayaka.models.qwen3_5 import Qwen3_5MoeForConditionalGeneration  # noqa: E402
+from ayaka.ops.backend import load_backend  # noqa: E402
+from ayaka.utils.dtypes import DType  # noqa: E402
+from ayaka.weights.aypk import (  # noqa: E402
     AYPK_ALIGNMENT,
     AYPK_LAYOUT_RHT_LUT3,
     AYPK_LAYOUT_ROW_MAJOR,
     AypkFile,
     write_aypk,
 )
-from tiny_model import write_tiny_gpt2
+from safetensors_files import ITEMSIZE, write_safetensors  # noqa: E402
+from tiny_model import write_tiny_gpt2  # noqa: E402
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from ayaka.models.base import CausalLM
     from ayaka.utils.mmap_utils import MmapLease
+
+
+_TOKENS: dict[Any, str] = {torch.float32: "F32", torch.float16: "F16", torch.bfloat16: "BF16"}
+
+
+def _save_shard(path: Path, tensors: dict[str, Any]) -> None:
+    """Write one shard with the repository's own writer, which needs no ``safetensors`` package."""
+    entries: dict[str, tuple[str, tuple[int, ...], bytes]] = {}
+    for name, tensor in tensors.items():
+        payload = tensor.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()
+        entries[name] = (_TOKENS[tensor.dtype], tuple(tensor.shape), payload)
+        assert len(payload) == tensor.numel() * ITEMSIZE[_TOKENS[tensor.dtype]]
+    write_safetensors(path, entries)
 
 
 def _write_tiny_qwen35_moe_checkpoint(
@@ -50,7 +64,7 @@ def _write_tiny_qwen35_moe_checkpoint(
     num_experts: int = 4,
     hidden_size: int = 128,
     moe_intermediate_size: int = 128,
-    dtype: torch.dtype = torch.float32,
+    dtype: Any = torch.float32,
     num_shards: int = 2,
     seed: int = 7,
 ) -> Path:
@@ -90,7 +104,7 @@ def _write_tiny_qwen35_moe_checkpoint(
     meta = Qwen3_5MoeForConditionalGeneration(mcfg, ops=ops, dtype=DType.FP32, device="meta")
     gen = torch.Generator().manual_seed(seed)
 
-    tensors: dict[str, torch.Tensor] = {}
+    tensors: dict[str, Any] = {}
     for spec in meta.checkpoint_specs():
         # Prefix with model.language_model. as in HuggingFace Qwen3.5/Qwen3.6 checkpoints.
         hf_name = (
@@ -102,7 +116,7 @@ def _write_tiny_qwen35_moe_checkpoint(
         tensors[hf_name] = t
 
     keys = sorted(tensors)
-    shards: list[dict[str, torch.Tensor]] = [{} for _ in range(num_shards)]
+    shards: list[dict[str, Any]] = [{} for _ in range(num_shards)]
     weight_map: dict[str, str] = {}
     for idx, key in enumerate(keys):
         shard_idx = idx % num_shards
@@ -111,7 +125,7 @@ def _write_tiny_qwen35_moe_checkpoint(
         weight_map[key] = fname
     for shard_idx, shard in enumerate(shards):
         fname = f"model-{shard_idx + 1:05d}-of-{num_shards:05d}.safetensors"
-        save_file(shard, str(directory / fname))
+        _save_shard(directory / fname, shard)
     (directory / "model.safetensors.index.json").write_text(
         json.dumps({"metadata": {}, "weight_map": weight_map}, indent=2),
         encoding="utf-8",
@@ -119,7 +133,7 @@ def _write_tiny_qwen35_moe_checkpoint(
     return directory
 
 
-def _param_sha256_map(model: torch.nn.Module) -> dict[str, str]:
+def _param_sha256_map(model: Any) -> dict[str, str]:
     result: dict[str, str] = {}
     for name, p in model.named_parameters():
         raw = p.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()
@@ -127,7 +141,7 @@ def _param_sha256_map(model: torch.nn.Module) -> dict[str, str]:
     return result
 
 
-def _forward_logits(model: CausalLM, ids: torch.Tensor) -> torch.Tensor:
+def _forward_logits(model: CausalLM, ids: Any) -> Any:
     device = str(ids.device)
     seq_len = int(ids.shape[0])
     block_size = 16
@@ -452,3 +466,128 @@ def test_aypk_zero_copy_moe_offload_staging_ring_bit_exact_on_cuda(
     gc.collect()
     lease.close()
     assert lease.active_count == 0
+
+
+def _write_tiny_fp8_moe_checkpoint(directory: Path) -> Path:
+    """The layout of Qwen3.6-35B-A3B-FP8: block FP8 experts and projections, 16-bit gates."""
+    from ayaka.configs.model import ModelConfig
+    from ayaka.weights.quant import read_quant_format
+
+    directory.mkdir(parents=True, exist_ok=True)
+    layers = 2
+    gates = [f"model.language_model.layers.{i}.mlp.gate" for i in range(layers)]
+    raw: dict[str, Any] = {
+        "architectures": ["Qwen3_5MoeForConditionalGeneration"],
+        "text_config": {
+            "vocab_size": 128,
+            "hidden_size": 128,
+            "num_hidden_layers": layers,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "hidden_act": "silu",
+            "max_position_embeddings": 128,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10000.0,
+            "partial_rotary_factor": 0.5,
+            "layer_types": ["full_attention"] * layers,
+            "num_experts": 4,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": 128,
+            "shared_expert_intermediate_size": 128,
+        },
+        "tie_word_embeddings": False,
+        "quantization_config": {
+            "quant_method": "fp8",
+            "weight_block_size": [128, 128],
+            "modules_to_not_convert": ["lm_head", *gates],
+        },
+    }
+    model = Qwen3_5MoeForConditionalGeneration(
+        ModelConfig.from_hf_config(raw),
+        ops=load_backend(["torch"], device="cpu", dtype=DType.BF16),
+        dtype=DType.BF16,
+        quant=read_quant_format(raw),
+        device="meta",
+    )
+    generator = torch.Generator().manual_seed(11)
+    entries: dict[str, tuple[str, tuple[int, ...], bytes]] = {}
+    for spec in model.checkpoint_specs():
+        value = torch.randn(spec.shape, generator=generator) * 0.2
+        token = "F32"
+        if spec.dtype is DType.FP8_E4M3:
+            value, token = value.to(torch.float8_e4m3fn), "F8_E4M3"
+        elif spec.name.endswith("weight_scale"):
+            value = value.abs()
+        payload = value.contiguous().view(torch.uint8).numpy().tobytes()
+        name = spec.name.replace("weight_scale", "weight_scale_inv")
+        entries[name] = (token, tuple(value.shape), payload)
+    (directory / "config.json").write_text(json.dumps(raw), encoding="utf-8")
+    write_safetensors(directory / "model.safetensors", entries)
+    return directory
+
+
+@pytest.mark.unit
+def test_ayaka_pack_writes_the_file_a_paged_fp8_engine_looks_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``ayaka pack`` then ``pack_cache="require"``: same key, experts still 8 bit, same weights."""
+    monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
+    source = _write_tiny_fp8_moe_checkpoint(tmp_path / "ckpt")
+    device = DeviceConfig(device="cpu", dtype=DType.BF16)
+    expected = load_model(
+        ModelSourceConfig(str(source), offline=True), device, offload_experts_to_cpu=True
+    )
+    report = pack_checkpoint(source, compute_dtype=DType.BF16)
+    packed = load_model(
+        ModelSourceConfig(str(source), offline=True, pack_cache="require"),
+        device,
+        offload_experts_to_cpu=True,
+    )
+    assert _param_sha256_map(packed) == _param_sha256_map(expected)
+    scales = {n: b for n, b in expected.named_buffers() if n.endswith("_scale")}
+    assert scales
+    for name, value in packed.named_buffers():
+        if name in scales:
+            assert torch.equal(value, scales[name])
+    expert_bytes = sum(p.nbytes for n, p in expected.named_parameters() if ".experts." in n)
+    expert_values = sum(p.numel() for n, p in expected.named_parameters() if ".experts." in n)
+    assert expert_bytes == expert_values  # one byte each: not expanded to 16 bits
+    assert report.source_sha256_hex[:24] == report.output_path.stem
+    lease = cast("Any", packed)._aypk_mmap_lease
+    del packed, value
+    gc.collect()
+    lease.close()
+
+
+@pytest.mark.unit
+def test_packing_holds_one_tensor_at_a_time(tmp_path: Path) -> None:
+    """A 35 GB model is packed on a host that has no second 35 GB."""
+    import tracemalloc
+
+    count, size = 24, 2**20
+    produced: list[str] = []
+
+    def payload(name: str) -> bytes:
+        produced.append(name)
+        return bytes(size)
+
+    tracemalloc.start()
+    try:
+        write_aypk(
+            tmp_path / "big.ayaka",
+            [
+                (f"t{i}", DType.UINT8, (size,), AYPK_LAYOUT_ROW_MAJOR, lambda i=i: payload(f"t{i}"))
+                for i in range(count)
+            ],
+            source_sha256=bytes(32),
+            fsync=False,
+        )
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert produced == [f"t{i}" for i in range(count)]
+    assert peak < 4 * size
+    with AypkFile(tmp_path / "big.ayaka") as packed:
+        assert len(packed.tensors) == count
+        assert bytes(packed.read("t7")) == bytes(size)

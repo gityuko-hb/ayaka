@@ -31,6 +31,8 @@ if TYPE_CHECKING:
     from collections.abc import Collection
 
     from ayaka.models.base import CausalLM
+    from ayaka.weights.aypk import AypkPayload
+    from ayaka.weights.quant import QuantFormat
 
 __all__ = [
     "PACK_QUANT_MODES",
@@ -40,10 +42,13 @@ __all__ = [
     "load_model_from_aypk",
     "pack_checkpoint",
     "pack_loaded_model",
+    "pack_quant_tag",
 ]
 
 type PackQuantMode = Literal["none", "rht-lut3"]
 PACK_QUANT_MODES: Final[tuple[PackQuantMode, ...]] = ("none", "rht-lut3")
+#: Name endings of the buffers that hold checkpoint data; every other buffer is computed.
+_PACKED_BUFFERS: Final = ("_scale", "lut3_codebook")
 
 logger = logging.getLogger(__name__)
 _UNWRITABLE: Final = "The given buffer is not writable"
@@ -91,13 +96,33 @@ def aypk_cache_path(
     return folder / f"{sha.hex()[:24]}.ayaka", sha
 
 
-def _tensor_raw_bytes(tensor: torch.Tensor) -> tuple[DType, tuple[int, ...], bytes]:
-    cpu = tensor.detach().cpu().contiguous()
-    dtype = _TORCH_TO_DTYPE.get(cpu.dtype)
+def pack_quant_tag(quant: QuantFormat | None, *, offload_experts: bool) -> str:
+    """The part of the cache key that says how the weights of a quantized checkpoint are held.
+
+    Paged experts stay in the checkpoint's 8 bits and resident ones are expanded, so the two do not
+    share a file. ``ayaka pack`` and the loader must both take the tag from here.
+    """
+    if quant is None:
+        return "none"
+    return f"{quant.producer}:{quant.name}:offload={int(offload_experts)}"
+
+
+def _tensor_entry(
+    name: str, tensor: torch.Tensor, layout: int
+) -> tuple[str, DType, tuple[int, ...], int, AypkPayload]:
+    """One entry of the packed file; its bytes are read only when the writer asks for them."""
+    dtype = _TORCH_TO_DTYPE.get(tensor.dtype)
     if dtype is None:
-        raise ModelLoadError(f"cannot pack tensor of unsupported dtype {cpu.dtype}")
-    raw = cpu.view(torch.uint8).numpy().tobytes()
-    return dtype, tuple(int(d) for d in cpu.shape), raw
+        raise ModelLoadError(f"cannot pack tensor of unsupported dtype {tensor.dtype}")
+
+    def payload() -> memoryview:
+        host = tensor.detach().cpu().contiguous()
+        if host.numel() == 0:
+            return memoryview(b"")
+        # A view of the tensor's own memory, flat: nothing is copied for a tensor on the CPU.
+        return memoryview(host.reshape(-1).view(torch.uint8).numpy())
+
+    return name, dtype, tuple(int(d) for d in tensor.shape), layout, payload
 
 
 def pack_loaded_model(
@@ -112,28 +137,26 @@ def pack_loaded_model(
     """Serialize a loaded ``CausalLM``'s parameters & persistent buffers into ``AYPK01``."""
     started = time.monotonic()
     seen_storage: set[int] = set()
-    entries: list[tuple[str, DType, tuple[int, ...], int, bytes]] = []
+    entries: list[tuple[str, DType, tuple[int, ...], int, AypkPayload]] = []
 
     for name, param in model.named_parameters():
         # Preserve tied weights once under their canonical first name.
         if id(param) in seen_storage:
             continue
         seen_storage.add(id(param))
-        dtype, shape, raw = _tensor_raw_bytes(param)
         layout = (
             AYPK_LAYOUT_RHT_LUT3
-            if quant_mode == "rht-lut3" and ".mlp.experts." in name and dtype is DType.INT32
+            if quant_mode == "rht-lut3" and ".mlp.experts." in name and param.dtype == torch.int32
             else (AYPK_LAYOUT_STACKED_3D if ".mlp.experts." in name else AYPK_LAYOUT_ROW_MAJOR)
         )
-        entries.append((name, dtype, shape, layout, raw))
+        entries.append(_tensor_entry(name, param, layout))
 
     # Also persist non-ephemeral scale / codebook buffers (e.g. FP8 or LUT3 expert scales).
     for name, buf in model.named_buffers():
-        if not name.endswith(("_scale", "lut3_codebook")) or id(buf) in seen_storage:
+        if not name.endswith(_PACKED_BUFFERS) or id(buf) in seen_storage:
             continue
         seen_storage.add(id(buf))
-        dtype, shape, raw = _tensor_raw_bytes(buf)
-        entries.append((name, dtype, shape, AYPK_LAYOUT_ROW_MAJOR, raw))
+        entries.append(_tensor_entry(name, buf, AYPK_LAYOUT_ROW_MAJOR))
 
     total_bytes = write_aypk(
         output_path,
@@ -174,18 +197,27 @@ def pack_checkpoint(
     compute_dtype: DType = DType.BF16,
     quant_mode: PackQuantMode = "none",
     fsync: bool = True,
+    offload_experts: bool | None = None,
 ) -> PackReport:
-    """Load a safetensors checkpoint once on CPU and pack it into an ``AYPK01`` file."""
-    from ayaka.model_loader.loader import load_model
+    """Load a safetensors checkpoint once on CPU and pack it into an ``AYPK01`` file.
+
+    ``offload_experts`` packs the experts of a quantized MoE checkpoint the way an engine with
+    ``paged_expert_slots`` holds them (8 bit); ``None`` does so for every FP8 MoE checkpoint. The
+    file is found again only by an engine that holds them the same way.
+    """
+    from ayaka.model_loader.loader import load_model, stored_quant_format
 
     src_path = Path(source_dir)
+    quant, is_moe = stored_quant_format(src_path)
+    if offload_experts is None:
+        offload_experts = is_moe and quant is not None and quant.producer == "fp8"
     if quant_mode not in PACK_QUANT_MODES:
         raise ValueError(f"quant_mode must be one of {list(PACK_QUANT_MODES)}, got {quant_mode!r}")
 
     model = load_model(
         ModelSourceConfig(str(src_path), offline=True, pack_cache="off"),
         DeviceConfig(device="cpu", dtype=compute_dtype),
-        offload_experts_to_cpu=False,
+        offload_experts_to_cpu=offload_experts,
     )
     if quant_mode == "rht-lut3":
         from ayaka.layers.ffn.moe import MoEBlock, StackedExperts
@@ -214,7 +246,10 @@ def pack_checkpoint(
             if isinstance(mod, MoEBlock):
                 cast("Any", mod.experts).quantize_to_lut3(recipe, refine_iters=2)
 
-    default_path, sha = aypk_cache_path(src_path, compute_dtype=compute_dtype, quant_tag=quant_mode)
+    tag = pack_quant_tag(quant, offload_experts=offload_experts)
+    default_path, sha = aypk_cache_path(
+        src_path, compute_dtype=compute_dtype, quant_tag=tag if quant_mode == "none" else quant_mode
+    )
     dest = Path(output_path) if output_path is not None else default_path
     return pack_loaded_model(
         model,
@@ -253,8 +288,9 @@ def load_model_from_aypk(
     try:
         param_map = dict(model.named_parameters())
         buf_map = dict(model.named_buffers())
-        expected_params = set(param_map)
-        missing = sorted(expected_params.difference(aypk.tensors))
+        # The scales of 8-bit experts are buffers. Without them the weights would load and be wrong.
+        expected = set(param_map) | {n for n in buf_map if n.endswith(_PACKED_BUFFERS)}
+        missing = sorted(expected.difference(aypk.tensors))
         if missing:
             raise ModelLoadError(
                 f"{aypk_path}: missing {len(missing)} parameter(s): {missing[:8]}",
