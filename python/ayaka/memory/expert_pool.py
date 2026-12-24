@@ -1198,11 +1198,8 @@ def _weighted_expert_sum(
         and weights.shape == (num_rows, top_k)
     ):
         fn = _bind_fused_weighted_sum()
-        dtype_code = (
-            1
-            if out_dtype == torch.bfloat16
-            else (0 if out_dtype == torch.float16 else (2 if out_dtype == torch.float32 else -1))
-        )
+        # AyakaDType in csrc/include/ayaka_kernels.h: BF16 = 0, FP16 = 1, FP32 = 2.
+        dtype_code = {torch.bfloat16: 0, torch.float16: 1, torch.float32: 2}.get(out_dtype, -1)
         if fn is not None and dtype_code >= 0:
             import ctypes
 
