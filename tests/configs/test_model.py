@@ -323,7 +323,6 @@ class TestFromHfConfig:
         [
             {"rope_type": "dynamic", "factor": 2.0},
             {"rope_type": "longrope", "factor": 2.0},
-            {"rope_type": "yarn", "factor": 4.0, "mscale": 0.7},
         ],
     )
     def test_scalings_that_are_not_implemented_are_refused(
@@ -333,6 +332,22 @@ class TestFromHfConfig:
             ModelConfig.from_hf_config({**LLAMA_JSON, "rope_scaling": scaling})
 
         assert caught.value.code == "ROPE_SCALING_UNSUPPORTED"
+
+    def test_yarn_mscale_and_mscale_all_dim_are_parsed(self) -> None:
+        raw = {
+            **LLAMA_JSON,
+            "rope_scaling": {
+                "rope_type": "yarn",
+                "factor": 4.0,
+                "original_max_position_embeddings": 32768,
+                "mscale": 0.7,
+                "mscale_all_dim": 0.5,
+            },
+        }
+        scaling = ModelConfig.from_hf_config(raw).rope_scaling
+        assert scaling is not None
+        assert scaling.mscale == 0.7
+        assert scaling.mscale_all_dim == 0.5
 
     def test_partial_rotary_factor_is_validated(self) -> None:
         cfg = ModelConfig.from_hf_config({**LLAMA_JSON, "partial_rotary_factor": 0.25})

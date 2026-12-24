@@ -21,7 +21,12 @@ if TYPE_CHECKING:
     from ayaka.configs.device import DeviceConfig
     from ayaka.configs.engine import REMOVED_FLAGS, EngineConfig, check_removed_flags
     from ayaka.configs.host_memory import SUPPORTED_HOST_CODECS, HostCodecName, HostMemoryConfig
-    from ayaka.configs.model import ModelConfig, RopeScaling, RopeScalingKind
+    from ayaka.configs.model import (
+        ModelConfig,
+        RopeScaling,
+        RopeScalingKind,
+        recommended_yarn_scaling,
+    )
     from ayaka.configs.model_source import ModelSourceConfig, ModelTrustPolicy, RequestFormat
     from ayaka.configs.scheduler import (
         PreemptionPolicyName,
@@ -103,6 +108,7 @@ __all__ = [
     "TruncationSide",
     "check_removed_flags",
     "freeze_mapping",
+    "recommended_yarn_scaling",
     "tokenizer_config_from_source",
     "validate_buckets",
 ]
@@ -118,7 +124,7 @@ _EXPORTS = {
     "device": ("DeviceConfig",),
     "engine": ("REMOVED_FLAGS", "EngineConfig", "check_removed_flags"),
     "host_memory": ("SUPPORTED_HOST_CODECS", "HostCodecName", "HostMemoryConfig"),
-    "model": ("ModelConfig", "RopeScaling", "RopeScalingKind"),
+    "model": ("ModelConfig", "RopeScaling", "RopeScalingKind", "recommended_yarn_scaling"),
     "model_source": ("ModelSourceConfig", "ModelTrustPolicy", "RequestFormat"),
     "scheduler": (
         "PreemptionPolicyName",

@@ -21,12 +21,13 @@ from __future__ import annotations
 import dataclasses
 import logging
 import sys
-from typing import TYPE_CHECKING, Final, TextIO, cast
+from typing import TYPE_CHECKING, Any, Final, TextIO, cast
 
 from ayaka.configs.cache import CacheConfig
 from ayaka.configs.device import DeviceConfig
 from ayaka.configs.engine import EngineConfig, check_removed_flags
 from ayaka.configs.host_memory import HostCodecName, HostMemoryConfig
+from ayaka.configs.model import RopeScaling
 from ayaka.configs.model_source import ModelSourceConfig
 from ayaka.configs.scheduler import SchedulerBackendName, SchedulerConfig
 from ayaka.configs.speculative import (
@@ -170,6 +171,62 @@ def _run(args: argparse.Namespace) -> int:
         return _print(chunks, sys.stdout)
 
 
+def _parse_rope_scaling_flag(
+    raw: str | None,
+) -> tuple[RopeScaling | None, float | None, bool]:
+    """Parse ``--rope-scaling`` into ``(rope_scaling, yarn_factor, auto_yarn)``."""
+    if raw is None or not raw.strip():
+        return None, None, False
+    spec = raw.strip()
+    lower = spec.lower()
+    if lower in ("auto", "yarn:auto"):
+        return None, None, True
+    if lower.startswith("yarn:"):
+        factor_text = spec.split(":", 1)[1].strip()
+        try:
+            factor = float(factor_text)
+        except ValueError as exc:
+            raise ConfigError(
+                "engine.rope_scaling",
+                "INVALID_ROPE_SCALING",
+                f"invalid --rope-scaling {raw!r}; expected 'yarn:auto', 'yarn:<factor>', or JSON",
+            ) from exc
+        return None, factor, False
+    if spec.startswith("{"):
+        from ayaka.utils.parsing import parse_json_strict
+
+        try:
+            parsed = parse_json_strict(spec)
+        except ValueError as exc:
+            raise ConfigError(
+                "engine.rope_scaling",
+                "INVALID_ROPE_SCALING",
+                f"--rope-scaling JSON is invalid: {exc}",
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise ConfigError(
+                "engine.rope_scaling",
+                "INVALID_ROPE_SCALING",
+                "--rope-scaling JSON must be an object",
+            )
+        parsed_map = cast("dict[str, Any]", parsed)
+        orig = parsed_map.get("original_max_position_embeddings")
+        if orig is None and parsed_map.get("rope_type", parsed_map.get("type")) == "yarn":
+            factor_raw = parsed_map.get("factor")
+            if isinstance(factor_raw, (int, float)) and not isinstance(factor_raw, bool):
+                return None, float(factor_raw), False
+        scaling = RopeScaling.from_hf(
+            parsed_map,
+            max_position_embeddings=int(orig) if isinstance(orig, int) else 1,
+        )
+        return scaling, None, False
+    raise ConfigError(
+        "engine.rope_scaling",
+        "INVALID_ROPE_SCALING",
+        f"invalid --rope-scaling {raw!r}; expected 'yarn:auto', 'yarn:<factor>', or JSON",
+    )
+
+
 def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> EngineConfig:
     """The engine configuration the flags describe; ``run`` runs one request at a time."""
     cache = CacheConfig(
@@ -192,6 +249,9 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
     mlp_vram_fraction = float(getattr(args, "mlp_vram_fraction", 1.0))
     scheduler_backend = cast("SchedulerBackendName", getattr(args, "scheduler_backend", "auto"))
     raw_graph_buckets = getattr(args, "graph_buckets", None)
+    rope_scaling, yarn_factor, auto_yarn = _parse_rope_scaling_flag(
+        getattr(args, "rope_scaling", None)
+    )
     device_cfg = DeviceConfig(
         device=args.device,
         dtype=_DTYPES[args.dtype],
@@ -252,6 +312,9 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
         structured_backend=args.structured_backend,
         speculative=speculative,
         max_model_len=args.max_model_len,
+        rope_scaling=rope_scaling,
+        yarn_factor=yarn_factor,
+        auto_yarn=auto_yarn,
     )
 
 

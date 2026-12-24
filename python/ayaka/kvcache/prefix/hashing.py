@@ -88,6 +88,7 @@ class ChainRoot:
     host_codec: str = "raw"
     sink_blocks: int = 0
     sealkv_seed: int = 0
+    rope_signature: str = ""
 
     def __post_init__(self) -> None:
         require_int(self.block_size, "block_size", minimum=1)
@@ -110,6 +111,7 @@ def root_digest_v1(root: ChainRoot, salt: str | None) -> bytes:
         or root.host_codec != "raw"
         or root.sink_blocks
         or root.sealkv_seed
+        or root.rope_signature
     ):
         raise ValueError("extended identity requires version 2")
     hasher = hashlib.blake2b(digest_size=DIGEST_SIZE)
@@ -142,6 +144,9 @@ def root_digest(root: ChainRoot, salt: str | None) -> bytes:
     if root.sink_blocks > 0 or root.sealkv_seed > 0:
         hasher.update(_U32.pack(root.sink_blocks))
         hasher.update(_U32.pack(root.sealkv_seed))
+    if root.rope_signature:
+        hasher.update(b"rope\0")
+        hasher.update(_field(root.rope_signature.encode()))
     hasher.update(_field((salt or "").encode()))
     return hasher.digest()
 

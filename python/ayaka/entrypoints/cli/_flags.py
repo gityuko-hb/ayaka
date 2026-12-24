@@ -384,7 +384,15 @@ def _scheduling_flags(command: argparse.ArgumentParser) -> None:
         default=None,
         metavar="N",
         help="longest sequence (prompt and output) a request may reach, below the model's "
-        "context; less KV per request lets more run at once (the model's context)",
+        "context (or extended context with --rope-scaling); less KV per request lets more run at "
+        "once (the model's context)",
+    )
+    order.add_argument(
+        "--rope-scaling",
+        default=None,
+        metavar="SPEC",
+        help="explicit rotary context extension: 'yarn:auto' (2x <=2x native, 4x <=4x native), "
+        "'yarn:<factor>' (e.g. yarn:2.0, yarn:4.0), or a JSON rope_scaling object (native)",
     )
     order.add_argument(
         "--max-tokens-per-step",

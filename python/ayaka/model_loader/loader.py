@@ -174,6 +174,7 @@ def load_model(
     ops: OpsBackend | None = None,
     offload_experts_to_cpu: bool = False,
     offload_dense_mlp_to_cpu: bool = False,
+    config_override: ModelConfig | None = None,
 ) -> CausalLM:
     """Build the model a source describes and load its weights.
 
@@ -214,6 +215,8 @@ def load_model(
     started = time.monotonic()
     directory = resolve_source(source)
     config, quant = _read_checkpoint_config(directory)
+    if config_override is not None:
+        config = config_override
     model_class = resolve_model(config.architecture)
     backend = ops or load_backend(
         device.backends, device=device.device_type, dtype=device.dtype, head_dim=config.head_dim
@@ -246,7 +249,11 @@ def load_model(
 
 
 def describe_model(
-    source: ModelSourceConfig, device: DeviceConfig, *, ops: OpsBackend | None = None
+    source: ModelSourceConfig,
+    device: DeviceConfig,
+    *,
+    ops: OpsBackend | None = None,
+    config_override: ModelConfig | None = None,
 ) -> tuple[Path, CausalLM]:
     """The model a source describes, built on the meta device: shapes and code, no weights.
 
@@ -267,6 +274,8 @@ def describe_model(
     else:
         directory = resolve_source(source)
         config, quant = _read_checkpoint_config(directory)
+    if config_override is not None:
+        config = config_override
     model_class = resolve_model(config.architecture)
     backend = ops or load_backend(
         device.backends, device=device.device_type, dtype=device.dtype, head_dim=config.head_dim

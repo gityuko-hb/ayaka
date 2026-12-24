@@ -28,11 +28,20 @@ def build_cache(inv_freq: torch.Tensor, out: torch.Tensor, *, attention_factor: 
     half = inv_freq.shape[0]
     positions = out.shape[0] if out.ndim == 2 else 0
     require_like(op, "out", out, (positions, 2 * half), torch.float32)
-    angles = torch.outer(
-        torch.arange(positions, dtype=torch.float32, device=inv_freq.device), inv_freq
-    )
-    out[:, :half] = torch.cos(angles) * attention_factor
-    out[:, half:] = torch.sin(angles) * attention_factor
+    chunk = 65536
+    if positions <= chunk:
+        angles = torch.outer(
+            torch.arange(positions, dtype=torch.float32, device=inv_freq.device), inv_freq
+        )
+        out[:, :half] = torch.cos(angles) * attention_factor
+        out[:, half:] = torch.sin(angles) * attention_factor
+        return
+    for start in range(0, positions, chunk):
+        stop = min(start + chunk, positions)
+        pos = torch.arange(start, stop, dtype=torch.float32, device=inv_freq.device)
+        angles = torch.outer(pos, inv_freq)
+        out[start:stop, :half] = torch.cos(angles) * attention_factor
+        out[start:stop, half:] = torch.sin(angles) * attention_factor
 
 
 def apply(

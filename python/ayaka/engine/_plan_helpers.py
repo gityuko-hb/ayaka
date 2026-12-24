@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
     from ayaka.configs.device import DeviceConfig
     from ayaka.configs.engine import EngineConfig
+    from ayaka.configs.model import ModelConfig
     from ayaka.device.info import DeviceInfo
     from ayaka.engine.profile import StartupProfile
     from ayaka.kvcache.storage.spec import KVGroup, LatentKVGroup, RecurrentStateGroup
@@ -39,6 +40,8 @@ __all__ = [
     "max_running",
     "release_cached_device_memory",
     "resolve_kv_codec",
+    "resolve_serving_model_config",
+    "rotary_buffer_bytes",
     "tokenizer_service",
     "weights_bytes",
 ]
@@ -96,6 +99,57 @@ def _state_cost(
     return StateCost(bytes_per_slot=per_slot, max_slots=slots)
 
 
+def resolve_serving_model_config(model_config: ModelConfig, config: EngineConfig) -> ModelConfig:
+    """Apply explicit YaRN / RoPE scaling extension to ``model_config`` when requested.
+
+    Native RoPE remains the default when no extension is requested. Unsupported lengths
+    without explicit scaling still raise :class:`ConfigError` in ``_serving_context``.
+    """
+    from ayaka.configs.model import RopeScaling, recommended_yarn_scaling
+
+    if config.rope_scaling is not None:
+        return model_config.with_rope_extension(
+            config.rope_scaling,
+            max_position_embeddings=config.max_model_len,
+        )
+    if config.yarn_factor is not None:
+        scaling = RopeScaling(
+            kind="yarn",
+            factor=config.yarn_factor,
+            original_max_position_embeddings=model_config.original_context_length,
+        )
+        return model_config.with_rope_extension(
+            scaling,
+            max_position_embeddings=config.max_model_len,
+        )
+    if config.auto_yarn and config.max_model_len is not None:
+        if config.max_model_len <= model_config.context_length:
+            return model_config
+        scaling = recommended_yarn_scaling(
+            model_config.original_context_length, config.max_model_len
+        )
+        if scaling is None:
+            return model_config
+        return model_config.with_rope_extension(
+            scaling,
+            max_position_embeddings=config.max_model_len,
+        )
+    return model_config
+
+
+def rotary_buffer_bytes(model: CausalLM) -> int:
+    """Total device bytes held by non-parameter :class:`RotaryEmbedding` cache buffers."""
+    from ayaka.layers.rope import RotaryEmbedding
+
+    seen: set[int] = set()
+    total = 0
+    for module in model.modules():
+        if isinstance(module, RotaryEmbedding) and id(module.cache) not in seen:
+            seen.add(id(module.cache))
+            total += int(module.cache.numel() * module.cache.element_size())
+    return total
+
+
 def compute_budget(
     config: EngineConfig,
     groups: tuple[KVGroup | LatentKVGroup, ...],
@@ -108,6 +162,7 @@ def compute_budget(
     initial_runtime_bytes: int = 0,
     drafts: tuple[DraftCost, ...] = (),
     sealkv_fixed_bytes: int = 0,
+    rotary_bytes: int = 0,
 ) -> BudgetPlan:
     """Compute the engine's memory budget from free memory, weights, and KV/state geometry.
 
@@ -128,7 +183,9 @@ def compute_budget(
         )
         for group in groups
     )
-    approx_usable = max(0, int(baseline * config.cache.memory_ratio) - weights - late_alloc_bytes)
+    approx_usable = max(
+        0, int(baseline * config.cache.memory_ratio) - weights - late_alloc_bytes - rotary_bytes
+    )
     state_cost = _state_cost(
         config, state_group, kv_costs, approx_usable, reserve_tokens, groups[0].spec.block_size
     )
@@ -137,6 +194,7 @@ def compute_budget(
             baseline_bytes=baseline,
             memory_ratio=config.cache.memory_ratio,
             weights_bytes=weights,
+            rotary_bytes=rotary_bytes,
             kv=kv_costs,
             state=state_cost,
             kv_reserve_tokens=reserve_tokens,

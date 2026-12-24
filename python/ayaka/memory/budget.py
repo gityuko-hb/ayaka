@@ -184,6 +184,7 @@ class BudgetInputs:
     activation_bytes_per_token: int = 0
     activation_fixed_bytes: int = 0
     safety_bytes: int = 0
+    rotary_bytes: int = 0
 
     def __post_init__(self) -> None:
         require_int(self.baseline_bytes, "baseline_bytes")
@@ -194,6 +195,7 @@ class BudgetInputs:
         require_int(self.activation_bytes_per_token, "activation_bytes_per_token")
         require_int(self.activation_fixed_bytes, "activation_fixed_bytes")
         require_int(self.safety_bytes, "safety_bytes")
+        require_int(self.rotary_bytes, "rotary_bytes")
         ratio = cast("object", self.memory_ratio)
         if isinstance(ratio, bool) or not isinstance(ratio, (int, float)):
             raise TypeError("memory_ratio must be a number")
@@ -256,7 +258,12 @@ def plan_budget(inputs: BudgetInputs) -> BudgetPlan:
         return _kv_cost(unit, draft_per_token * block_size, blocks)
 
     base_fixed = (
-        inputs.weights_bytes + inputs.late_alloc_bytes + kv_fixed + state_bytes + vision_weights
+        inputs.weights_bytes
+        + inputs.late_alloc_bytes
+        + inputs.rotary_bytes
+        + kv_fixed
+        + state_bytes
+        + vision_weights
     )
     if base_fixed > usable:
         raise _short("weights and fixed memory", base_fixed, usable)
