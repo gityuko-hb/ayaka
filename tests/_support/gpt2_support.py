@@ -121,6 +121,7 @@ def hf_state(
 def load_hf_state(model: CausalLM, state: dict[str, torch.Tensor]) -> None:
     """Write a state dict into a model through its own mapping, the way the loader does."""
     mapping = type(model).weight_mapping(model.config)
+    model.adapt_checkpoint_specs(state.keys(), mapping)
     for name, tensor in state.items():
         target = mapping.target(name)
         if target is not None:
