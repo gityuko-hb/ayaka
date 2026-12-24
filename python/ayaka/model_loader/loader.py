@@ -89,15 +89,16 @@ def _materialize_model(
     *,
     offload_experts_to_cpu: bool,
     offload_dense_mlp_to_cpu: bool,
+    offload_embed_to_cpu: bool = False,
 ) -> None:
-    """Materialise parameters on ``target``, keeping offloaded MoE/MLP submodules on CPU.
+    """Materialise parameters on ``target``, keeping offloaded MoE/MLP/embed submodules on CPU.
 
     Prevents large MoE (30B-100B+) or split-MLP models from allocating their full
     weight footprint on VRAM before ``configure_weight_offload`` attaches host pools.
     """
-    if (not offload_experts_to_cpu and not offload_dense_mlp_to_cpu) or (
-        target.type == "cpu" and not (offload_experts_to_cpu and model.quant_format is not None)
-    ):
+    if (
+        not offload_experts_to_cpu and not offload_dense_mlp_to_cpu and not offload_embed_to_cpu
+    ) or (target.type == "cpu" and not (offload_experts_to_cpu and model.quant_format is not None)):
         model.to_empty(device=target)
         return
 
@@ -113,6 +114,7 @@ def _materialize_model(
 
     host_params: set[int] = set()
     expert_host_params: set[int] = set()
+    embed_host_params: set[int] = set()
     fp8_experts_mods: list[torch.nn.Module] = []
     if offload_experts_to_cpu:
         from ayaka.layers.ffn.moe import MoEBlock
@@ -130,8 +132,15 @@ def _materialize_model(
             if isinstance(module, GatedMLP) and module.gate_up_proj.bias is None:
                 for param in module.parameters():
                     host_params.add(id(param))
+    if offload_embed_to_cpu and target.type != "cpu" and not model.config.tie_word_embeddings:
+        from ayaka.layers.embedding.token import TokenEmbedding
 
-    if not host_params and not expert_host_params:
+        embed = getattr(model, "embed_tokens", None)
+        if isinstance(embed, TokenEmbedding):
+            embed.host_resident = True
+            embed_host_params.add(id(embed.weight))
+
+    if not host_params and not expert_host_params and not embed_host_params:
         model.to_empty(device=target)
         return
 
@@ -151,6 +160,14 @@ def _materialize_model(
                     allow_pageable=True,
                 )
                 module.register_parameter(name, torch.nn.Parameter(tensor, requires_grad=False))
+            elif id(param) in embed_host_params:
+                module.register_parameter(
+                    name,
+                    torch.nn.Parameter(
+                        torch.empty(tuple(param.shape), dtype=param.dtype, device="cpu"),
+                        requires_grad=False,
+                    ),
+                )
             else:
                 module.register_parameter(
                     name,
@@ -177,6 +194,7 @@ def load_model(
     ops: OpsBackend | None = None,
     offload_experts_to_cpu: bool = False,
     offload_dense_mlp_to_cpu: bool = False,
+    offload_embed_to_cpu: bool = False,
 ) -> CausalLM:
     """Build the model a source describes and load its weights.
 
@@ -230,6 +248,7 @@ def load_model(
         target,
         offload_experts_to_cpu=offload_experts_to_cpu,
         offload_dense_mlp_to_cpu=offload_dense_mlp_to_cpu,
+        offload_embed_to_cpu=offload_embed_to_cpu,
     )
     model.tie_weights()
     model.initialize_buffers()

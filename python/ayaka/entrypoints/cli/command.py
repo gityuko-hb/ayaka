@@ -76,6 +76,7 @@ if TYPE_CHECKING:
 __all__ = ["main"]
 
 _DTYPES: Final = {dtype.label: dtype for dtype in COMPUTE_DTYPES}
+_EMBED_OFFLOAD: Final[dict[str, bool | None]] = {"auto": None, "on": True, "off": False}
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -248,6 +249,7 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
             disk_kv_fsync=getattr(args, "disk_kv_fsync", False),
             paged_expert_slots=paged_expert_slots,
             mlp_vram_fraction=mlp_vram_fraction,
+            offload_embed_to_host=_EMBED_OFFLOAD[getattr(args, "embed_offload", "auto")],
         ),
         structured_backend=args.structured_backend,
         speculative=speculative,

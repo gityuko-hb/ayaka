@@ -48,9 +48,11 @@ import torch
 from ayaka.core.errors import ConfigError, EngineError
 from ayaka.core.types import ForwardMode
 from ayaka.layers.context import FeatureSink, ForwardContext
+from ayaka.layers.embedding.token import TokenEmbedding
 from ayaka.layers.ffn.moe import paged_experts
 from ayaka.sampling.logits import LogitControls
 from ayaka.sampling.sampler import Sampler
+from ayaka.scheduler.step import placeholder_row
 from ayaka.utils.gc_control import paused_gc
 from ayaka.utils.split_graph import SplitGraph
 
@@ -211,6 +213,27 @@ class GraphRunner:
             if feature_layer_ids
             else None
         )
+        embed = getattr(model, "embed_tokens", None)
+        use_host_embeds = (
+            resolved.type == "cuda" and isinstance(embed, TokenEmbedding) and embed.host_resident
+        )
+        self._host_embed_module: TokenEmbedding | None = (
+            embed if use_host_embeds and isinstance(embed, TokenEmbedding) else None
+        )
+        self._graph_embeds: torch.Tensor | None = (
+            torch.zeros((max_cap, hidden_size), dtype=embed.weight.dtype, device=resolved)
+            if use_host_embeds and isinstance(embed, TokenEmbedding)
+            else None
+        )
+        self._host_embeds: torch.Tensor | None = (
+            torch.zeros((max_cap, hidden_size), dtype=embed.weight.dtype, pin_memory=True)
+            if use_host_embeds and isinstance(embed, TokenEmbedding)
+            else None
+        )
+        self._host_embed_event: Any = (
+            torch.cuda.Event() if use_host_embeds and isinstance(embed, TokenEmbedding) else None
+        )
+        self._host_embed_pending = False
         self._sealkv_manager = sealkv_manager
         self._sealkv_layer_map: dict[int, int] = dict(sealkv_layer_id_to_idx or {})
         self._sealkv_graph_bufs: SealKVGraphBuffers | None = None
@@ -389,7 +412,10 @@ class GraphRunner:
         tokens, batch, sampled = self._builder.graph_views(bucket)
         batch = replace(batch, all_greedy=greedy)
         context = ForwardContext(
-            attention=meta, kv_buffers=self._kv_buffers, feature_sink=self._feature_sink
+            attention=meta,
+            kv_buffers=self._kv_buffers,
+            feature_sink=self._feature_sink,
+            input_embeds=self._graph_embeds[:bucket] if self._graph_embeds is not None else None,
         )
 
         def body() -> None:
@@ -415,6 +441,8 @@ class GraphRunner:
         self._model.ops.attention.update_verify_graph_metadata(
             self._verify_meta[bucket], rows, lengths, table
         )
+        if self._graph_embeds is not None:
+            self._graph_embeds[:bucket].zero_()
         builder.reset_graph_inputs(bucket)
 
     def _capture_one(
@@ -444,6 +472,7 @@ class GraphRunner:
             linear_attention=linear_meta,
             feature_sink=self._feature_sink,
             sealkv=sealkv_view,
+            input_embeds=self._graph_embeds[:bucket] if self._graph_embeds is not None else None,
         )
         # The same controls an eager step with only a structural mask builds, so the two draw
         # from the same float32 logits.
@@ -501,7 +530,34 @@ class GraphRunner:
             self._model.ops.attention.update_graph_metadata(meta, lengths, rows)
         if self._sealkv_graph_bufs is not None:
             self._sealkv_graph_bufs.reset_for_capture(bucket)
+        if self._graph_embeds is not None:
+            self._graph_embeds[:bucket].zero_()
         builder.reset_graph_inputs(bucket)
+
+    def _stage_host_embeds(self, count: int, bucket: int, *, gpu_chained: bool) -> None:
+        embed = self._host_embed_module
+        graph_embeds = self._graph_embeds
+        host_embeds = self._host_embeds
+        if embed is None or graph_embeds is None or host_embeds is None:
+            return
+        if self._host_embed_pending and self._host_embed_event is not None:
+            # Ensure any prior non_blocking H2D copy finished reading the shared pinned buffer
+            # before CPU overwrites it under async overlap.
+            self._host_embed_event.synchronize()
+            self._host_embed_pending = False
+        if count > 0:
+            tok_cpu = (
+                self._builder.buffers["tokens"][:count].cpu()
+                if gpu_chained
+                else self._builder.host_tokens[:count]
+            )
+            torch.index_select(embed.weight, 0, tok_cpu, out=host_embeds[:count])
+        if count < bucket:
+            host_embeds[count:bucket].zero_()
+        graph_embeds[:bucket].copy_(host_embeds[:bucket], non_blocking=True)
+        if self._host_embed_event is not None:
+            self._host_embed_event.record(torch.cuda.current_stream(graph_embeds.device))
+            self._host_embed_pending = True
 
     def launch(
         self,
@@ -553,6 +609,11 @@ class GraphRunner:
             staged_hook()
         if on_staged is not None:
             on_staged()
+        if self._graph_embeds is not None:
+            gpu_chained = bool(step.prev_token_sources) or any(
+                placeholder_row(known[0]) is not None for known in step.tokens if known
+            )
+            self._stage_host_embeds(staged.count, bucket, gpu_chained=gpu_chained)
         if self._paged is not None:
             self._paged.graph_rows = staged.count
         self._graphs[bucket, staged.all_greedy, masked].replay()
@@ -583,6 +644,8 @@ class GraphRunner:
             staged.kv_lengths,
             staged.block_rows,
         )
+        if self._graph_embeds is not None:
+            self._stage_host_embeds(staged.num_rows, bucket, gpu_chained=False)
         self._verify_graphs[bucket, staged.all_greedy].replay()
         self.verify_replays += 1
         return staged

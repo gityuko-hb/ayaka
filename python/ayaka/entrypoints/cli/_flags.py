@@ -372,6 +372,14 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         metavar="F",
         help="fraction of dense GatedMLP channels kept in VRAM via SplitGatedMLP, in [0, 1] (1.0)",
     )
+    where.add_argument(
+        "--embed-offload",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="keep the token embedding table in host RAM and copy one step's rows to the GPU: on, "
+        "off, or auto (on with --paged-expert-slots); only for untied tables of the supported "
+        "architectures (auto)",
+    )
     _scheduling_flags(command)
     _speculative_flags(command)
 
