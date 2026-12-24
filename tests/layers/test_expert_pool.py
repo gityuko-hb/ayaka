@@ -235,3 +235,42 @@ def test_prompt_chunks_reuse_paged_experts_and_keep_the_ones_decode_uses() -> No
     step([[0, 1]])
     step(chunk)
     assert step([[0, 1]]) == 2 * layers
+
+
+@pytest.mark.unit
+def test_native_controller_returns_what_a_prompt_chunk_recorded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ayaka.memory import _native_paged_pool as native
+
+    pool = PagedExpertPool(
+        8, 1, 8, 4, 8, dtype=torch.float32, device="cpu", host_compute_max_rows=0
+    )
+    gate_up, down = torch.zeros(8, 16, 4), torch.zeros(8, 4, 8)
+    chunk = [[0, 1], [2, 3], [4, 5], [6, 7]]
+    for ids in (chunk[:1], chunk):  # a decode step, then a prompt chunk
+        routes = torch.tensor(ids, dtype=torch.int32)
+        weights = torch.ones(routes.shape)
+        pool.dispatch_exact(
+            0, torch.zeros(len(ids), 4), gate_up, down, weights, routes, lambda rows, *_: rows
+        )
+    scores, stamps = dict(pool._ema_scores), dict(pool._last_touch)
+    assert max(stamps.values()) < 0 < max(scores.values())
+
+    held: list[Any] = []
+
+    def push(_handle: Any, *state: Any, **counters: int) -> None:
+        held.extend([[tensor.clone() for tensor in state[:3]], tuple(counters.values())])
+
+    def pull(_handle: Any, *state: Any) -> tuple[int, ...]:
+        for target, source in zip(state, held[0], strict=True):
+            target.copy_(source)
+        return held[1]
+
+    monkeypatch.setattr(native, "paged_pool_push_state", push)
+    monkeypatch.setattr(native, "paged_pool_pull_state", pull)
+    monkeypatch.setattr(pool, "_cpp_pool", 1)
+    pool._ensure_cpp_state()
+    pool._ensure_python_state()
+    monkeypatch.setattr(pool, "_cpp_pool", None)
+    assert (pool._ema_scores, pool._last_touch) == (scores, stamps)

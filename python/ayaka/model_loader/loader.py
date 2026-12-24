@@ -112,6 +112,7 @@ def _materialize_model(
         raise ModelLoadError("FP8 paging requires Qwen3.5 MoE with 128-aligned projections")
 
     host_params: set[int] = set()
+    expert_host_params: set[int] = set()
     fp8_experts_mods: list[torch.nn.Module] = []
     if offload_experts_to_cpu:
         from ayaka.layers.ffn.moe import MoEBlock
@@ -121,7 +122,7 @@ def _materialize_model(
                 if fp8_experts:
                     fp8_experts_mods.append(module.experts)
                 for param in module.experts.parameters():
-                    host_params.add(id(param))
+                    expert_host_params.add(id(param))
     if offload_dense_mlp_to_cpu and target.type != "cpu":
         from ayaka.layers.ffn.dense import GatedMLP
 
@@ -130,14 +131,14 @@ def _materialize_model(
                 for param in module.parameters():
                     host_params.add(id(param))
 
-    if not host_params:
+    if not host_params and not expert_host_params:
         model.to_empty(device=target)
         return
 
     pin_host = target.type == "cuda"
     for module in model.modules():
         for name, param in list(module.named_parameters(recurse=False)):
-            if id(param) in host_params:
+            if id(param) in host_params or id(param) in expert_host_params:
                 p_dtype = (
                     torch.float8_e4m3fn
                     if fp8_experts and name in ("gate_up_proj", "down_proj")
@@ -146,7 +147,7 @@ def _materialize_model(
                 tensor, _ = empty_host_tensor(
                     tuple(param.shape),
                     p_dtype,
-                    pinned=pin_host,
+                    pinned=pin_host and id(param) in host_params,
                     allow_pageable=True,
                 )
                 module.register_parameter(name, torch.nn.Parameter(tensor, requires_grad=False))
@@ -163,7 +164,7 @@ def _materialize_model(
             scale_t, _ = empty_host_tensor(
                 (weight.shape[0] // 128, weight.shape[1] // 128),
                 torch.float32,
-                pinned=pin_host,
+                pinned=False,
                 allow_pageable=True,
             )
             exp_mod.register_buffer(sname, scale_t)
