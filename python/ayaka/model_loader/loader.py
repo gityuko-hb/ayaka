@@ -47,7 +47,7 @@ from ayaka.model_loader.source import resolve_source
 from ayaka.models.registry import resolve_model
 from ayaka.ops.backend import load_backend
 from ayaka.utils.dtypes import DType
-from ayaka.utils.host_info import host_available_bytes
+from ayaka.utils.host_info import host_available_bytes, host_total_ram_bytes
 from ayaka.utils.parsing import parse_json_strict
 from ayaka.utils.torch_utils import resolve_device
 from ayaka.weights.gguf import gguf_hf_config, read_gguf
@@ -83,9 +83,11 @@ _CONFIG_LIMIT: Final = 16 * 2**20
 #: scales that the copy would drop, so they load only into a parameter of their own dtype.
 _PLAIN_FLOATS: Final = (DType.FP64, DType.FP32, DType.FP16, DType.BF16)
 _UNWRITABLE: Final = "The given buffer is not writable"
-#: Above 8 GiB of host experts, default ``expert_pin_mode="auto"`` avoids multi-second
-#: upfront ``cudaHostAlloc`` locks and lets ``PagedExpertPool`` use its bounded pinned ring.
-_AUTO_PIN_MAX_EXPERT_BYTES: Final = 8 * 2**30
+#: Most of the usable host RAM that ``expert_pin_mode="auto"`` page-locks for experts. The rest
+#: stays for the page cache the checkpoint is read through and for the other processes.
+_AUTO_PIN_MAX_FRACTION: Final = 0.65
+#: What ``"auto"`` page-locks where the host does not say how much RAM it has.
+_AUTO_PIN_MAX_UNKNOWN_HOST_BYTES: Final = 8 * 2**30
 #: Upper cap on parallel shard-reader threads to saturate NVMe without thrashing page faults.
 _MAX_STREAM_WORKERS: Final = 8
 #: Minimum total payload before auto-parallelizing shard reads (avoids tiny-model overhead).
@@ -101,10 +103,12 @@ def _should_pin_host_experts(
         return True
     if mode == "staging":
         return False
-    if total_host_bytes > _AUTO_PIN_MAX_EXPERT_BYTES:
-        return False
-    avail = host_available_bytes()
-    return not (avail is not None and total_host_bytes > int(avail * 0.35))
+    # A miss of a pageable expert goes through the staging ring, one more copy of its bytes. For a
+    # model that misses thousands of experts per prompt this costs more than page-locking at start.
+    limits = [b for b in (host_available_bytes(), host_total_ram_bytes()) if b is not None]
+    if not limits:
+        return total_host_bytes <= _AUTO_PIN_MAX_UNKNOWN_HOST_BYTES
+    return total_host_bytes <= int(min(limits) * _AUTO_PIN_MAX_FRACTION)
 
 
 def _materialize_model(

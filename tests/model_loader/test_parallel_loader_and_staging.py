@@ -17,6 +17,7 @@ torch: Any = pytest.importorskip("torch")
 
 from ayaka.layers.ffn.moe import MoEBlock  # noqa: E402
 from ayaka.memory.expert_pool import PagedExpertPool  # noqa: E402
+from ayaka.model_loader import loader  # noqa: E402
 from ayaka.model_loader.loader import _should_pin_host_experts, load_model  # noqa: E402
 from ayaka.ops.backend import load_backend  # noqa: E402
 from gpt2_support import hf_state, tiny_config, write_checkpoint  # noqa: E402
@@ -74,13 +75,31 @@ def test_parallel_sharded_load_is_bit_exact_with_single_worker(tmp_path: Path) -
 
 
 @pytest.mark.unit
-def test_expert_pin_mode_policy_thresholds() -> None:
+@pytest.mark.parametrize(
+    ("available", "total", "experts", "pinned"),
+    [
+        (50, 52, 30, True),  # Qwen3.6-35B-A3B-FP8 on a 52 GiB host
+        (29, 32, 30, False),  # the same model does not fit a 32 GiB host
+        (500, 40, 30, False),  # a container: the host has the RAM, its limit does not
+        (10, 52, 7, False),  # little of a large host is free
+        (None, None, 7, True),  # the host does not report its RAM
+        (None, None, 30, False),
+    ],
+)
+def test_auto_pins_the_experts_the_host_has_room_for(
+    monkeypatch: pytest.MonkeyPatch,
+    available: int | None,
+    total: int | None,
+    experts: int,
+    pinned: bool,
+) -> None:
     gib = 2**30
-    assert _should_pin_host_experts(4 * gib, False, "all") is False
-    assert _should_pin_host_experts(35 * gib, True, "all") is True
-    assert _should_pin_host_experts(1 * gib, True, "staging") is False
-    # 35 GiB MoE automatically avoids upfront cudaHostAlloc in "auto" mode.
-    assert _should_pin_host_experts(35 * gib, True, "auto") is False
+    monkeypatch.setattr(loader, "host_available_bytes", lambda: available and available * gib)
+    monkeypatch.setattr(loader, "host_total_ram_bytes", lambda: total and total * gib)
+    assert _should_pin_host_experts(experts * gib, True, "auto") is pinned
+    assert _should_pin_host_experts(experts * gib, True, "all") is True
+    assert _should_pin_host_experts(experts * gib, True, "staging") is False
+    assert _should_pin_host_experts(experts * gib, False, "all") is False
 
 
 @pytest.mark.gpu

@@ -375,9 +375,9 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         "--expert-pin-mode",
         choices=("auto", "staging", "all"),
         default="auto",
-        help="host expert page-locking policy for offloaded MoE: auto (bounded 128 MiB staging "
-        "ring for large models), staging (always use bounded pinned ring), or all (pin all "
-        "host expert tensors upfront) (auto)",
+        help="how offloaded MoE experts are held in host RAM: all (page-locked: fastest misses), "
+        "staging (pageable, copied through a pinned ring of at most 96 MiB: least locked RAM), or "
+        "auto (all when the experts fit 65%% of the usable RAM, else staging) (auto)",
     )
     where.add_argument(
         "--expert-warmup",
