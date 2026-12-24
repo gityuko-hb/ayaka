@@ -33,6 +33,7 @@ __all__ = [
     "QuantProducer",
     "ScaleLayout",
     "qwen3_5_target13_quant_plan",
+    "qwen3_6_moe_quant_plan",
     "read_quant_format",
 ]
 
@@ -84,6 +85,8 @@ class QuantFormat:
     symmetric: bool = True
     packing: str | None = None
     zp_offset: int = 0
+    rht_block_size: int | None = None
+    rht_seed: int = 0x5A17
 
     def __post_init__(self) -> None:
         if self.scale_layout not in _LAYOUTS:
@@ -113,6 +116,16 @@ class QuantFormat:
                 )
         elif self.weight_dtype not in _FP8:
             raise ValueError(f"weight_dtype must be an 8-bit float, got {self.weight_dtype.label}")
+        if self.rht_block_size is not None:
+            if not self.is_lut3:
+                raise ValueError("rht_block_size is only supported for lut3 quantization")
+            bs = self.rht_block_size
+            if bs < 32 or (bs & (bs - 1)) != 0:
+                raise ValueError(f"rht_block_size must be a power of 2 >= 32, got {bs}")
+            if self.group_size is not None and self.group_size % bs != 0:
+                raise ValueError(
+                    f"rht_block_size ({bs}) must divide group_size ({self.group_size})"
+                )
 
     @property
     def bits(self) -> int:
@@ -131,7 +144,9 @@ class QuantFormat:
 
     @property
     def name(self) -> str:
-        """A short label: ``fp8_e4m3/block-128x128``, ``int4/awq-g128``, ``int3/lut3-g128``."""
+        """Short label, e.g. ``fp8_e4m3/block-128x128`` or ``int3/rht_lut3-b128-g128``."""
+        if self.is_lut3 and self.rht_block_size is not None:
+            return f"{self.weight_dtype.label}/rht_lut3-b{self.rht_block_size}-g{self.group_size}"
         if self.is_lut3 or self.is_w4a16:
             kind = self.packing or self.producer
             return f"{self.weight_dtype.label}/{kind}-g{self.group_size}"
@@ -193,6 +208,21 @@ def read_quant_format(config: Mapping[str, object]) -> QuantFormat | None:
             group_size = _positive_int(block.get("group_size", 128), "group_size")
             if group_size % 32 != 0:
                 raise _refused(f"lut3 group_size must be a multiple of 32, got {group_size}")
+            raw_rht = block.get("rht_block_size")
+            rht_block_size: int | None = None
+            if raw_rht is not None:
+                rht_block_size = _positive_int(raw_rht, "rht_block_size")
+                if rht_block_size < 32 or (rht_block_size & (rht_block_size - 1)) != 0:
+                    raise _refused(
+                        f"lut3 rht_block_size must be a power of 2 >= 32, got {rht_block_size}"
+                    )
+                if group_size % rht_block_size != 0:
+                    raise _refused(
+                        f"lut3 rht_block_size ({rht_block_size}) must divide "
+                        f"group_size ({group_size})"
+                    )
+            raw_seed = block.get("rht_seed", 0x5A17)
+            rht_seed = _positive_int(raw_seed, "rht_seed")
             return QuantFormat(
                 producer="lut3",
                 weight_dtype=DType.INT3,
@@ -204,6 +234,8 @@ def read_quant_format(config: Mapping[str, object]) -> QuantFormat | None:
                 zero_point_name="weight_zero_point",
                 symmetric=True,
                 packing="lut3",
+                rht_block_size=rht_block_size,
+                rht_seed=rht_seed,
             )
         case _:
             raise _refused(
@@ -443,7 +475,9 @@ def _refused(reason: str) -> ModelLoadError:
     )
 
 
-def qwen3_5_target13_quant_plan(*, group_size: int = 128) -> QuantPlan:
+def qwen3_5_target13_quant_plan(
+    *, group_size: int = 128, rht_block_size: int | None = None
+) -> QuantPlan:
     """Sensitivity-aware ``target-13`` plan fitting Qwen3.8-27B (~25.6B active) in <=13 GB VRAM.
 
     - Keeps GDN decay/update gates (``in_proj_a``, ``in_proj_b``) in BF16 (0.1% noise
@@ -451,7 +485,7 @@ def qwen3_5_target13_quant_plan(*, group_size: int = 128) -> QuantPlan:
     - Keeps ``in_proj_qkv``, ``in_proj_z``, ``out_proj``, full attention ``q/k/v/o``
       and untied ``lm_head`` at 4-bit group (W4A16) or higher (caller may override to FP8).
     - Quantizes dense FFN ``gate_up_proj`` and ``down_proj`` (61.6% of total params) to
-      3-bit LUT-3 (exact 3.0 bpw payload + per-group scales).
+      3-bit LUT-3 (or Block-RHT LUT-3 when ``rht_block_size`` is set, e.g. 128).
     """
     lut3 = QuantFormat(
         producer="lut3",
@@ -464,6 +498,7 @@ def qwen3_5_target13_quant_plan(*, group_size: int = 128) -> QuantPlan:
         zero_point_name="weight_zero_point",
         symmetric=True,
         packing="lut3",
+        rht_block_size=rht_block_size,
     )
     w4 = QuantFormat(
         producer="compressed-tensors",
@@ -482,9 +517,76 @@ def qwen3_5_target13_quant_plan(*, group_size: int = 128) -> QuantPlan:
         rules=(
             # Protect ultra-sensitive GDN decay/update gates in compute dtype (BF16).
             ModuleQuantRule(r".*\.attn\.in_proj_(a|b)$", None),
-            # Dense FFN (largest parameter share) -> 3-bit LUT-3.
+            # Dense FFN (largest parameter share) -> 3-bit LUT-3 / RHT-LUT3.
             ModuleQuantRule(r".*\.mlp\.(gate_up|down)_proj$", lut3),
             # Untied lm_head -> W4A16 (or FP8 via custom plan) on GPU.
             ModuleQuantRule(r"^lm_head$", w4),
+        ),
+    )
+
+
+def qwen3_6_moe_quant_plan(
+    *,
+    expert_mode: Literal["rht_lut3", "w4a16", "fp8"] = "rht_lut3",
+    group_size: int = 128,
+    rht_block_size: int = 128,
+) -> QuantPlan:
+    """Unified sensitivity-aware plan for Qwen3.6-35B-A3B MoE (30 GDN + 10 full attn, 256E).
+
+    - Protects GDN decay/update gates (``in_proj_a``, ``in_proj_b``) and MoE routing gates
+      (``mlp.gate``, ``mlp.shared_expert_gate``) in BF16 (<0.2% of model bytes).
+    - Keeps attention, GDN projections, shared experts, and ``lm_head`` in W4A16 (or FP8).
+    - Quantizes the 32.2B routed experts (~92% of total bytes) to ``rht_lut3`` (~11.7 GiB),
+      ``w4a16`` (~15.5 GiB), or ``fp8`` (~30.0 GiB).
+    """
+    w4 = QuantFormat(
+        producer="compressed-tensors",
+        weight_dtype=DType.INT4,
+        scale_layout="group",
+        block=None,
+        scale_name="weight_scale",
+        group_size=group_size,
+        weight_name="weight_packed",
+        zero_point_name=None,
+        symmetric=True,
+        packing="packed_k",
+    )
+    fp8 = QuantFormat(
+        producer="fp8",
+        weight_dtype=DType.FP8_E4M3,
+        scale_layout="block",
+        block=(128, 128),
+        scale_name="weight_scale_inv",
+    )
+    if expert_mode == "rht_lut3":
+        expert_fmt = QuantFormat(
+            producer="lut3",
+            weight_dtype=DType.INT3,
+            scale_layout="group",
+            block=None,
+            scale_name="weight_scale",
+            group_size=group_size,
+            weight_name="weight",
+            zero_point_name="weight_zero_point",
+            symmetric=True,
+            packing="lut3",
+            rht_block_size=rht_block_size,
+        )
+        default_fmt = w4
+    elif expert_mode == "w4a16":
+        expert_fmt = w4
+        default_fmt = w4
+    elif expert_mode == "fp8":
+        expert_fmt = fp8
+        default_fmt = fp8
+    else:
+        raise ValueError(f"expert_mode must be 'rht_lut3', 'w4a16', or 'fp8', got {expert_mode!r}")
+    return QuantPlan(
+        default=default_fmt,
+        rules=(
+            ModuleQuantRule(r".*\.attn\.in_proj_(a|b)$", None),
+            ModuleQuantRule(r".*\.mlp\.(gate|shared_expert_gate)$", None),
+            ModuleQuantRule(r".*\.mlp\.experts\.(gate_up_proj|down_proj)$", expert_fmt),
+            ModuleQuantRule(r"^lm_head$", default_fmt),
         ),
     )

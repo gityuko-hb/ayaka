@@ -20,13 +20,21 @@ from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
+from torch.nn import functional
 
 from ayaka.layers.linear import Linear
+from ayaka.layers.quantization.lut3 import (
+    LUT3_BLOCK_ELEMS,
+    LUT3_WORDS_PER_BLOCK,
+    quantize_lut3_weights,
+)
+from ayaka.layers.quantization.rht import block_rht
 from ayaka.utils.torch_memory import empty_host_tensor
 
 if TYPE_CHECKING:
     from ayaka.memory.expert_pool import ExpertPool, PagedExpertPool
     from ayaka.ops.backend import OpsBackend
+    from ayaka.weights.quant import QuantFormat
 
 __all__ = ["MoEBlock", "StackedExperts", "paged_experts", "paged_graph_rows"]
 
@@ -67,6 +75,62 @@ class StackedExperts(nn.Module):
 
         self.gate_up_proj = matrix(num_experts * 2 * intermediate_size, hidden_size)
         self.down_proj = matrix(num_experts * hidden_size, intermediate_size)
+        self._lut3_format: QuantFormat | None = None
+
+    @property
+    def lut3_format(self) -> QuantFormat | None:
+        """Active 3-bit LUT-3 / RHT-LUT3 quantization format, or ``None`` when unquantized."""
+        return self._lut3_format
+
+    def quantize_to_lut3(self, recipe: QuantFormat, *, refine_iters: int = 2) -> None:
+        """Quantize stacked floating experts in place into packed 3-bit LUT-3 / RHT-LUT3."""
+        if not recipe.is_lut3 or recipe.group_size is None:
+            raise ValueError(f"expected a lut3 QuantFormat, got {recipe.name}")
+        group_size = recipe.group_size
+        rht_bs = recipe.rht_block_size
+        rht_seed = recipe.rht_seed
+        with torch.no_grad():
+            gu_q, gu_s, codebook = quantize_lut3_weights(
+                self.gate_up_proj.detach(),
+                group_size=group_size,
+                rht_block_size=rht_bs,
+                rht_seed=rht_seed,
+                refine_iters=refine_iters,
+            )
+            dn_q, dn_s, _ = quantize_lut3_weights(
+                self.down_proj.detach(),
+                group_size=group_size,
+                rht_block_size=rht_bs,
+                rht_seed=rht_seed,
+                refine_iters=refine_iters,
+            )
+        self.gate_up_proj = nn.Parameter(gu_q, requires_grad=False)
+        self.down_proj = nn.Parameter(dn_q, requires_grad=False)
+        self.register_buffer("gate_up_scale", gu_s)
+        self.register_buffer("down_scale", dn_s)
+        self.register_buffer("lut3_codebook", codebook)
+        self._lut3_format = recipe
+
+    def stacked_lut3(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return ``(gu_q, gu_s, dn_q, dn_s, codebook)`` reshaped with leading ``E`` dimension."""
+        if self._lut3_format is None or self._lut3_format.group_size is None:
+            raise RuntimeError("StackedExperts is not quantized as lut3")
+        count, inner, hidden = self.num_experts, self.intermediate_size, self.hidden_size
+        gs = self._lut3_format.group_size
+        gu_words = (hidden // LUT3_BLOCK_ELEMS) * LUT3_WORDS_PER_BLOCK
+        dn_words = (inner // LUT3_BLOCK_ELEMS) * LUT3_WORDS_PER_BLOCK
+        gu_s = self.get_buffer("gate_up_scale").view(count, 2 * inner, hidden // gs)
+        dn_s = self.get_buffer("down_scale").view(count, hidden, inner // gs)
+        codebook = self.get_buffer("lut3_codebook")
+        return (
+            self.gate_up_proj.view(count, 2 * inner, gu_words),
+            gu_s,
+            self.down_proj.view(count, hidden, dn_words),
+            dn_s,
+            codebook,
+        )
 
     def stacked(self) -> tuple[torch.Tensor, torch.Tensor]:
         """``gate_up`` ``[E, 2I, H]`` and ``down`` ``[E, H, I]``: views, nothing is copied."""
@@ -141,6 +205,7 @@ class MoEBlock(nn.Module):
             host=expert_pool is not None,
         )
         self._moe = ops.moe
+        self._linear = ops.linear
 
     @property
     def paged_pool(self) -> ExpertPool | PagedExpertPool | None:
@@ -268,6 +333,52 @@ class MoEBlock(nn.Module):
         ordered = each.float().view(*ids.shape, rows.shape[1])
         return (ordered * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
 
+    def _forward_lut3(
+        self,
+        rows: torch.Tensor,
+        weights: torch.Tensor,
+        ids: torch.Tensor,
+    ) -> torch.Tensor:
+        recipe = self.experts.lut3_format
+        if recipe is None or recipe.group_size is None:
+            raise RuntimeError("MoEBlock._forward_lut3 called on non-lut3 experts")
+        gu_q, gu_s, dn_q, dn_s, codebook = self.experts.stacked_lut3()
+        if codebook.device != rows.device:
+            codebook = codebook.to(device=rows.device)
+        rht_bs = recipe.rht_block_size
+        rht_seed = recipe.rht_seed
+        gs = recipe.group_size
+        inner = self.experts.intermediate_size
+        hidden = self.experts.hidden_size
+        num_rows, top_k = ids.shape
+        x_in = block_rht(rows, block_size=rht_bs, seed=rht_seed) if rht_bs is not None else rows
+
+        out_acc = torch.zeros((num_rows, hidden), dtype=torch.float32, device=rows.device)
+        ids_cpu = ids.reshape(-1).detach().cpu()
+        flat_ids = [int(ids_cpu[i].item()) for i in range(int(ids_cpu.shape[0]))]
+        flat_w = weights.reshape(-1)
+        by_expert: dict[int, list[int]] = {}
+        for flat_pos, eid in enumerate(flat_ids):
+            by_expert.setdefault(int(eid), []).append(flat_pos)
+
+        for eid, route_positions in by_expert.items():
+            pos_t = torch.tensor(route_positions, dtype=torch.long, device=rows.device)
+            tok_t = pos_t // top_k
+            sub_x = x_in.index_select(0, tok_t)
+            h_buf = torch.empty((sub_x.shape[0], 2 * inner), dtype=rows.dtype, device=rows.device)
+            gu_w_e = gu_q[eid].to(device=rows.device, non_blocking=True)
+            gu_s_e = gu_s[eid].to(device=rows.device, non_blocking=True)
+            self._linear.lut3_linear(sub_x, gu_w_e, gu_s_e, codebook, None, h_buf, group_size=gs)
+            act = functional.silu(h_buf[..., :inner]) * h_buf[..., inner:]
+            act_in = block_rht(act, block_size=rht_bs, seed=rht_seed) if rht_bs is not None else act
+            y_buf = torch.empty((sub_x.shape[0], hidden), dtype=rows.dtype, device=rows.device)
+            dn_w_e = dn_q[eid].to(device=rows.device, non_blocking=True)
+            dn_s_e = dn_s[eid].to(device=rows.device, non_blocking=True)
+            self._linear.lut3_linear(act_in, dn_w_e, dn_s_e, codebook, None, y_buf, group_size=gs)
+            w_e = flat_w.index_select(0, pos_t).unsqueeze(-1)
+            out_acc.index_add_(0, tok_t, y_buf.float() * w_e)
+        return out_acc.to(rows.dtype)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Map ``[..., hidden_size]`` to ``[..., hidden_size]``."""
         rows = x.reshape(-1, x.shape[-1])
@@ -275,6 +386,8 @@ class MoEBlock(nn.Module):
         weights = torch.empty(rows.shape[0], self.top_k, dtype=torch.float32, device=x.device)
         ids = torch.empty(rows.shape[0], self.top_k, dtype=torch.int32, device=x.device)
         self._moe.route(logits, weights, ids, renormalize=self.renormalize)
+        if self.experts.lut3_format is not None:
+            return self._forward_lut3(rows, weights, ids).view(x.shape)
         if self._pool is not None:
             from ayaka.memory.expert_pool import PagedExpertPool
 

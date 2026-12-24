@@ -27,12 +27,14 @@ if TYPE_CHECKING:
         Unquantized,
         quant_method,
     )
+    from ayaka.layers.quantization.rht import RHT_DEFAULT_SEED, block_rht, block_rht_inverse
     from ayaka.layers.quantization.w4a16 import W4A16Method, repack_w4a16_tensors
 
 __all__ = [
     "LLOYD_MAX_3BIT_LUT",
     "LUT3_BLOCK_ELEMS",
     "LUT3_WORDS_PER_BLOCK",
+    "RHT_DEFAULT_SEED",
     "UNIFORM_SYM_3BIT_LUT",
     "UNQUANTIZED",
     "Fp8Method",
@@ -40,6 +42,8 @@ __all__ = [
     "QuantMethod",
     "Unquantized",
     "W4A16Method",
+    "block_rht",
+    "block_rht_inverse",
     "pack_lut3_weights",
     "quant_method",
     "quantize_lut3_weights",
@@ -60,6 +64,7 @@ _EXPORTS = {
         "unpack_lut3_weights",
     ),
     "method": ("UNQUANTIZED", "QuantMethod", "Unquantized", "quant_method"),
+    "rht": ("RHT_DEFAULT_SEED", "block_rht", "block_rht_inverse"),
     "w4a16": ("W4A16Method", "repack_w4a16_tensors"),
 }
 
