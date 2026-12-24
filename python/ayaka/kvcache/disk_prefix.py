@@ -609,6 +609,54 @@ class DiskPrefix:
                 return True
         return self.store.contains_block(key)
 
+    def write_state(self, digest: bytes, payload: bytes) -> bool:
+        """Persist a verified GDN recurrent state checkpoint keyed by ``digest``."""
+        key = self._key(digest)
+        with self._lock:
+            if self._closed:
+                return False
+        if self.store.contains_state(key):
+            return False
+        try:
+            wrote = self.store.put_state(key, key + bytes(payload))
+        except OSError as exc:
+            with self._lock:
+                self._write_errors += 1
+            _LOG.warning("disk GDN state write failed (%s)", exc)
+            return False
+        with self._lock:
+            self._writes_queued += 1
+            self._writes_completed += int(wrote)
+            self._writes_dropped += int(not wrote)
+        return wrote
+
+    def read_state(self, digest: bytes) -> bytes | None:
+        """Load a namespaced GDN recurrent state checkpoint, verifying embedded key."""
+        key = self._key(digest)
+        t0 = time.perf_counter()
+        try:
+            record = self.store.get_state(key)
+        except OSError as exc:
+            _LOG.warning("disk GDN state read failed (%s)", exc)
+            with self._lock:
+                self._read_misses += 1
+            return None
+        elapsed = max(time.perf_counter() - t0, 1e-6)
+        if record is None or not record.startswith(key):
+            with self._lock:
+                self._read_misses += 1
+            return None
+        payload = record[len(key) :]
+        with self._lock:
+            self._read_hits_disk += 1
+            self._bytes_read += len(payload)
+            self._read_ms_total += elapsed * 1000.0
+        return payload
+
+    def has_state(self, digest: bytes) -> bool:
+        """Return True if a GDN state checkpoint for ``digest`` is indexed on disk."""
+        return self.store.contains_state(self._key(digest))
+
     def record_prefill_rate(self, num_tokens: int, elapsed_seconds: float) -> None:
         """Calibrate observed cold prefill throughput for the ``T_resume < T_cold`` gate."""
         if num_tokens < 64 or elapsed_seconds <= 1e-4:

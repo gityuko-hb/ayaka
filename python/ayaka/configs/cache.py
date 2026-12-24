@@ -20,12 +20,16 @@ from ayaka.core.errors import ConfigError
 from ayaka.utils.math_utils import div_ceil
 from ayaka.utils.validation import require_bool, require_int, require_number
 
-__all__ = ["CacheConfig", "KVDtypeMode"]
+__all__ = ["CacheConfig", "KVDtypeMode", "StateCheckpointPolicy"]
 
 type KVDtypeMode = Literal["auto", "fp8", "sealkv_k4v4", "sealkv_k4v2", "sealkv_k2v2"]
 """KV cache storage dtype policy: ``"auto"``, ``"fp8"``, or SealKV 4/2-bit codecs."""
 
+type StateCheckpointPolicy = Literal["fixed", "adaptive"]
+"""Recurrent state checkpoint placement policy: ``"fixed"`` stride or ``"adaptive"``."""
+
 _KV_DTYPE_MODES: Final = ("auto", "fp8", "sealkv_k4v4", "sealkv_k4v2", "sealkv_k2v2")
+_STATE_CHECKPOINT_POLICIES: Final = ("fixed", "adaptive")
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +66,7 @@ class CacheConfig(ConfigMixin):
     kv_fp8_scale: float = 1.0
     state_checkpoint_stride: int = 64
     state_checkpoint_max_bytes: int = 512 * 1024 * 1024
+    state_checkpoint_policy: StateCheckpointPolicy = "adaptive"
 
     def __post_init__(self) -> None:
         require_int(self.block_size, "cache.block_size", minimum=1)
@@ -82,6 +87,13 @@ class CacheConfig(ConfigMixin):
         object.__setattr__(self, "kv_fp8_scale", float(fp8_scale))
         require_int(self.state_checkpoint_stride, "cache.state_checkpoint_stride", minimum=1)
         require_int(self.state_checkpoint_max_bytes, "cache.state_checkpoint_max_bytes", minimum=0)
+        if self.state_checkpoint_policy not in _STATE_CHECKPOINT_POLICIES:
+            raise ConfigError(
+                "cache.state_checkpoint_policy",
+                "INVALID_CHOICE",
+                f"must be one of {list(_STATE_CHECKPOINT_POLICIES)}, got "
+                f"{self.state_checkpoint_policy!r}",
+            )
         ratio = require_number(self.memory_ratio, "cache.memory_ratio")
         if not 0.0 < ratio <= 1.0:
             raise ConfigError(

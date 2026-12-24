@@ -272,8 +272,12 @@ class KVCacheManager:
         return min(proposed, self._seal_chunk - prefix.num_tokens % self._seal_chunk)
 
     def attach_disk(self, disk: DiskPrefix) -> None:
-        """Attach a single-group, write-through text prefix store."""
-        if len(self._pools) != 1 or not self.prefix_caching or self._state_slots is not None:
+        """Attach a single-group, write-through text prefix store (including hybrid models)."""
+        if (
+            len(self._pools) != 1
+            or not self.prefix_caching
+            or (self._state_slots is not None and self._state_checkpoints is None)
+        ):
             raise EngineError("disk KV requires one text prefix group")
         self._disk = disk
 
@@ -301,6 +305,8 @@ class KVCacheManager:
         """Drop the storage pools, so a shut-down engine holds no KV memory while referenced."""
         if self._sealkv is not None:
             self._sealkv.detach_host()
+        if self._state_checkpoints is not None:
+            self._state_checkpoints.detach_disk()
         self._storage_pools = None
         self._sealkv = None
         self._seal_chunk = 0
@@ -499,12 +505,14 @@ class KVCacheManager:
                     parent, prefix_tokens[known * block_size : last_full * block_size]
                 )
             )
+        prompt_blocks = None if prompt_len is None else prompt_len // block_size
         tail = -1 if prompt_len is None else (prompt_len - block_size) // block_size - 1
         targets: list[tuple[int, bytes]] = []
         for block_idx in range(first_block, last_full):
             end_pos = (block_idx + 1) * block_size
             if start_position < end_pos <= stop_pos and (
-                block_idx == tail or self._state_checkpoints.should_checkpoint(block_idx)
+                block_idx == tail
+                or self._state_checkpoints.should_checkpoint(block_idx, prompt_blocks=prompt_blocks)
             ):
                 targets.append((end_pos - start_position, chain.digests[block_idx]))
         return tuple(targets)
@@ -538,7 +546,7 @@ class KVCacheManager:
         )
 
     def _align_to_checkpoint(
-        self, match: PrefixMatch, limit: int, min_blocks: int = 0
+        self, match: PrefixMatch, limit: int, min_blocks: int = 0, *, allow_disk: bool = False
     ) -> PrefixMatch | None:
         """Trim ``match`` back to the longest cached block that holds a state checkpoint."""
         ckpts = self._state_checkpoints
@@ -546,7 +554,7 @@ class KVCacheManager:
             return None
         for idx in range(limit - 1, min_blocks - 1, -1):
             digest = match.digests[idx]
-            if ckpts.contains(digest):
+            if ckpts.contains(digest) or (allow_disk and ckpts.promote_from_disk(digest)):
                 count = idx + 1
                 return PrefixMatch(
                     num_tokens=count * self._block_size,
@@ -724,7 +732,7 @@ class KVCacheManager:
                 (
                     k
                     for k in range(limit - 1, match.num_blocks - 1, -1)
-                    if ckpts.contains(digests[k])
+                    if ckpts.has_anywhere(digests[k])
                 ),
                 -1,
             )
@@ -826,7 +834,9 @@ class KVCacheManager:
             blocks=tuple(tuple(ids[:count]) for ids in matched),
         )
         if self._state_slots is not None:
-            aligned = self._align_to_checkpoint(promoted, count, min_blocks=match.num_blocks)
+            aligned = self._align_to_checkpoint(
+                promoted, count, min_blocks=match.num_blocks, allow_disk=True
+            )
             return aligned if aligned is not None else match
         return promoted
 

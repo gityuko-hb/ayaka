@@ -23,7 +23,7 @@ import logging
 import sys
 from typing import TYPE_CHECKING, Final, TextIO, cast
 
-from ayaka.configs.cache import CacheConfig
+from ayaka.configs.cache import CacheConfig, StateCheckpointPolicy
 from ayaka.configs.device import DeviceConfig
 from ayaka.configs.engine import EngineConfig, check_removed_flags
 from ayaka.configs.host_memory import HostCodecName, HostMemoryConfig
@@ -179,6 +179,9 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
         kv_fp8_scale=args.kv_fp8_scale,
         state_checkpoint_stride=args.state_checkpoint_stride,
         state_checkpoint_max_bytes=args.state_checkpoint_max_mb * 1024 * 1024,
+        state_checkpoint_policy=cast(
+            "StateCheckpointPolicy", getattr(args, "state_checkpoint_policy", "adaptive")
+        ),
     )
     if args.memory_ratio is not None:
         cache = dataclasses.replace(cache, memory_ratio=args.memory_ratio)
