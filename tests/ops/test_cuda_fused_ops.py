@@ -233,3 +233,24 @@ def test_fused_moe_route_large_batch_deterministic() -> None:
         else:
             assert torch.equal(cu_i, first_i)
             assert torch.equal(cu_w, first_w)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_paged_pool_weighted_sum_passes_the_kernel_the_right_dtype(dtype: Any) -> None:
+    """The pool binds the kernel itself, so its dtype codes need a check of their own."""
+    from ayaka.memory.expert_pool import _weighted_expert_sum
+    from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+    if not torch.cuda.is_available() or not cuda_kernels.is_available():
+        pytest.skip("requires CUDA GPU and built ayaka_cuda_kernels")
+    torch.manual_seed(5)
+    rows, top_k, hidden = 3, 8, 2048
+    values = torch.randn((rows * top_k, hidden), dtype=dtype, device="cuda")
+    weights = torch.rand((rows, top_k), device="cuda")
+    expected = (values.float().view(rows, top_k, hidden) * weights.unsqueeze(-1)).sum(1).to(dtype)
+    # The kernel accumulates in another order than torch, so a result may round to the neighbour.
+    ulp = max(torch.finfo(dtype).eps, 1e-6)
+    torch.testing.assert_close(
+        _weighted_expert_sum(values, weights, rows, top_k, dtype), expected, rtol=ulp, atol=ulp
+    )
