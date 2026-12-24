@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from ayaka.core.types import KVLayoutKind
     from ayaka.layers.context import ForwardContext
     from ayaka.layers.quantization.method import QuantMethod
+    from ayaka.memory.expert_pool import PagedExpertPool
     from ayaka.memory.placement import WeightRole
     from ayaka.ops.backend import OpsBackend
     from ayaka.weights.quant import QuantFormat
@@ -240,10 +241,16 @@ class _SparseMLP(MoEBlock):
             config.hidden_size, 1, bias=False, ops=ops, dtype=dtype, device=device
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return super().forward(x) + torch.sigmoid(self.shared_expert_gate(x)) * self.shared_expert(
-            x
-        )
+    def _shared_forward(self, rows: torch.Tensor) -> torch.Tensor:
+        return torch.sigmoid(self.shared_expert_gate(rows)) * self.shared_expert(rows)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        shared_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        return super().forward(x, shared_fn=shared_fn or self._shared_forward)
 
 
 class _Qwen35Block(nn.Module):
@@ -574,9 +581,59 @@ class Qwen3_5ForConditionalGeneration(CausalLM):  # noqa: N801 -- matches Huggin
             if context.input_embeds is not None
             else self.embed_tokens(token_ids)
         )
+        # During large prefills on paged MoE, asynchronously pre-stage the upcoming layer's
+        # missing experts on the DMA stream while the GPU runs GDN / full attention.
+        prefetch_layers: list[MoEBlock] | None = None
+        prefetch_pool: PagedExpertPool | None = None
+        prefetch_budget = 0
+        if (
+            self.layers
+            and x.shape[0] > 0
+            and not (x.is_cuda and torch.cuda.is_current_stream_capturing())
+        ):
+            first_mlp = getattr(self.layers[0], "mlp", None)
+            if isinstance(first_mlp, MoEBlock) and first_mlp.paged_pool is not None:
+                from ayaka.memory.expert_pool import PagedExpertPool
+
+                cand_pool = first_mlp.paged_pool
+                if (
+                    isinstance(cand_pool, PagedExpertPool)
+                    and cand_pool.prefill_lookahead_rows > 0
+                    and x.shape[0] >= cand_pool.prefill_lookahead_rows
+                ):
+                    moe_seq = [
+                        mlp
+                        for blk in self.layers
+                        if isinstance(mlp := getattr(blk, "mlp", None), MoEBlock)
+                    ]
+                    if len(moe_seq) == len(self.layers):
+                        prefetch_layers = moe_seq
+                        prefetch_pool = cand_pool
+                        prefetch_budget = min(
+                            cand_pool.num_experts,
+                            max(1, cand_pool.resident_capacity // 2),
+                        )
+
+        def _kick_lookahead(idx: int) -> None:
+            if prefetch_layers is None or prefetch_pool is None or idx >= len(prefetch_layers):
+                return
+            blk = prefetch_layers[idx]
+            gu, dn = blk.experts.stacked()
+            if x.is_cuda and not (gu.is_pinned() and dn.is_pinned()):
+                return
+            prefetch_pool.prefetch_layer_missing(
+                blk.layer_id,
+                gu,
+                dn,
+                scales=blk.expert_scales(),
+                max_experts=prefetch_budget,
+            )
+
+        _kick_lookahead(0)
         residual: torch.Tensor | None = None
-        for layer in self.layers:
+        for idx, layer in enumerate(self.layers):
             x, residual = layer(x, residual, context)
+            _kick_lookahead(idx + 1)
         if residual is None:
             return self.norm(x)
         self.norm.fused_add(x, residual)

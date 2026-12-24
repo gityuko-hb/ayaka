@@ -155,6 +155,9 @@ def configure_weight_offload(
                 dtype=compute_dtype,
                 device=device,
                 host_compute_max_rows=0 if is_fp8 else host_cfg.expert_host_compute_max_rows,
+                fp8_host_compute_max_rows=host_cfg.expert_fp8_host_compute_max_rows,
+                admission_min_hits=host_cfg.expert_admission_min_hits,
+                prefill_lookahead_rows=host_cfg.expert_prefill_lookahead_rows,
                 fp8=is_fp8,
             )
             model.register_buffer("_expert_gate_up_cache", paged_pool.gate_up, persistent=False)
@@ -180,11 +183,13 @@ def configure_weight_offload(
             paged_moe_layers = len(moe_blocks)
             _LOG.info(
                 "PagedExpertPool enabled: %d slots (%s) across %d MoE layer(s) "
-                "(host_compute_max_rows=%d)",
+                "(host_compute_max_rows=%d, admission_min_hits=%d, prefill_lookahead_rows=%d)",
                 host_cfg.paged_expert_slots,
                 "fp8" if is_fp8 else str(compute_dtype),
                 paged_moe_layers,
-                0 if is_fp8 else host_cfg.expert_host_compute_max_rows,
+                paged_pool.effective_host_compute_max_rows,
+                host_cfg.expert_admission_min_hits,
+                host_cfg.expert_prefill_lookahead_rows,
             )
 
     if host_cfg.mlp_vram_fraction < 1.0:

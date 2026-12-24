@@ -366,6 +366,30 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         help="VRAM slots for In-Graph PagedExpertPool on MoE models; 0 keeps experts resident (0)",
     )
     where.add_argument(
+        "--expert-admission-min-hits",
+        type=int,
+        default=1,
+        metavar="N",
+        help="minimum accesses before a cold MoE expert evicts a warm VRAM slot; 2 uses transient "
+        "scratch slots on 1st miss (1)",
+    )
+    where.add_argument(
+        "--expert-prefill-lookahead-rows",
+        type=int,
+        default=128,
+        metavar="N",
+        help="minimum prefill rows to asynchronously pre-stage the next layer's missing MoE "
+        "experts while attention/GDN runs; 0 disables (128)",
+    )
+    where.add_argument(
+        "--expert-fp8-host-compute-max-rows",
+        type=int,
+        default=0,
+        metavar="N",
+        help="max rows per cold FP8 expert evaluated on host CPU instead of PCIe upload; "
+        "0 keeps FP8 experts GPU-only and CUDA-graph compatible (0)",
+    )
+    where.add_argument(
         "--mlp-vram-fraction",
         type=float,
         default=1.0,

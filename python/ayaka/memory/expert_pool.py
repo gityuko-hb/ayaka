@@ -231,6 +231,8 @@ class PagedExpertStats:
     evictions: int
     host_compute_calls: int
     uploaded_bytes: int
+    lookahead_prefetches: int = 0
+    admission_bypasses: int = 0
 
     @property
     def hit_rate(self) -> float:
@@ -260,6 +262,9 @@ class PagedExpertPool:
         device: torch.device | str,
         ema_decay: float = 0.92,
         host_compute_max_rows: int = 0,
+        fp8_host_compute_max_rows: int = 0,
+        admission_min_hits: int = 1,
+        prefill_lookahead_rows: int = 128,
         use_pure_cache: bool = True,
         fp8: bool = False,
     ) -> None:
@@ -270,6 +275,13 @@ class PagedExpertPool:
         self.intermediate_size = require_int(intermediate_size, "intermediate_size", minimum=1)
         self.host_compute_max_rows = require_int(
             host_compute_max_rows, "host_compute_max_rows", minimum=0
+        )
+        self.fp8_host_compute_max_rows = require_int(
+            fp8_host_compute_max_rows, "fp8_host_compute_max_rows", minimum=0
+        )
+        self.admission_min_hits = require_int(admission_min_hits, "admission_min_hits", minimum=1)
+        self.prefill_lookahead_rows = require_int(
+            prefill_lookahead_rows, "prefill_lookahead_rows", minimum=0
         )
         if not 0.0 < ema_decay <= 1.0:
             raise ValueError(f"ema_decay must be in (0, 1], got {ema_decay}")
@@ -328,11 +340,23 @@ class PagedExpertPool:
         )
 
         # Host-side bookkeeping synchronized with device slot_table.
+        # When admission_min_hits > 1, reserve a small slice of top slots as transient scratch
+        # slots so 1st-hit cold tail experts never evict warm resident experts from VRAM.
+        scratch_count = (
+            min(8, max(1, self.capacity // 16))
+            if (self.admission_min_hits > 1 and self.capacity >= 4)
+            else 0
+        )
+        self._resident_capacity = self.capacity - scratch_count
+        self._scratch_slots: tuple[int, ...] = tuple(
+            range(self._resident_capacity + 1, self.capacity + 1)
+        )
         self._key_to_slot: dict[tuple[int, int], int] = {}
         self._slot_to_key: dict[int, tuple[int, int]] = {}
-        self._free_slots: list[int] = list(range(self.capacity, 0, -1))
+        self._free_slots: list[int] = list(range(self._resident_capacity, 0, -1))
         self._pinned: set[tuple[int, int]] = set()
         self._ema_scores: dict[tuple[int, int], float] = {}
+        self._access_counts: dict[tuple[int, int], int] = {}
         self._step_clock = 0
         self._last_touch: dict[tuple[int, int], int] = {}
         self._evict_heap: list[tuple[float, int, tuple[int, int]]] = []
@@ -362,10 +386,27 @@ class PagedExpertPool:
         self.prefetches = 0
         self.evictions = 0
         self.host_compute_calls = 0
+        self.lookahead_prefetches = 0
+        self.admission_bypasses = 0
 
     @property
     def device(self) -> torch.device:
         return self._device
+
+    @property
+    def resident_capacity(self) -> int:
+        """Usable resident cache slots excluding transient admission-filter scratch slots."""
+        return self._resident_capacity
+
+    @property
+    def scratch_slots(self) -> tuple[int, ...]:
+        """Physical slots reserved for transient 1-hit cold experts under admission filtering."""
+        return self._scratch_slots
+
+    @property
+    def effective_host_compute_max_rows(self) -> int:
+        """Active per-expert row threshold for host-CPU cold bypass in the pool's storage dtype."""
+        return self.fp8_host_compute_max_rows if self.fp8 else self.host_compute_max_rows
 
     @property
     def uploaded_bytes(self) -> int:
@@ -382,6 +423,8 @@ class PagedExpertPool:
             evictions=self.evictions,
             host_compute_calls=self.host_compute_calls,
             uploaded_bytes=self.uploaded_bytes,
+            lookahead_prefetches=self.lookahead_prefetches,
+            admission_bypasses=self.admission_bypasses,
         )
 
     @property
@@ -426,9 +469,10 @@ class PagedExpertPool:
         """Invalidate all slots (keeping fixed tensor addresses intact for CUDA Graphs)."""
         self._key_to_slot.clear()
         self._slot_to_key.clear()
-        self._free_slots = list(range(self.capacity, 0, -1))
+        self._free_slots = list(range(self._resident_capacity, 0, -1))
         self._pinned.clear()
         self._ema_scores.clear()
+        self._access_counts.clear()
         self._last_touch.clear()
         self._evict_heap.clear()
         self._slot_table_dirty = False
@@ -446,6 +490,7 @@ class PagedExpertPool:
         if self._pure_cache is not None:
             self._pure_cache.reset()
         self.hits = self.misses = self.prefetches = self.evictions = self.host_compute_calls = 0
+        self.lookahead_prefetches = self.admission_bypasses = 0
 
     def _validate_layer(self, layer_idx: int) -> None:
         if not 0 <= layer_idx < self.num_layers:
@@ -455,10 +500,18 @@ class PagedExpertPool:
         self._step_clock += 1
         score = self._ema_scores.get(key, 0.0) * self._ema_decay + 1.0
         self._ema_scores[key] = score
+        self._access_counts[key] = self._access_counts.get(key, 0) + 1
         self._last_touch[key] = self._step_clock
         heapq.heappush(self._evict_heap, (score, self._step_clock, key))
         if len(self._evict_heap) > max(64, self.capacity * 4):
             self._compact_heap()
+
+    def _record_bypass_access(self, key: tuple[int, int]) -> None:
+        """Record frequency of a bypassed cold expert without adding it to the resident heap."""
+        self._step_clock += 1
+        self._ema_scores[key] = self._ema_scores.get(key, 0.0) * self._ema_decay + 1.0
+        self._access_counts[key] = self._access_counts.get(key, 0) + 1
+        self._last_touch[key] = self._step_clock
 
     def _compact_heap(self) -> None:
         self._evict_heap = [
@@ -591,6 +644,8 @@ class PagedExpertPool:
         pin: bool = False,
         async_dma: bool = False,
         scales: tuple[torch.Tensor, torch.Tensor] | None = None,
+        protect_keys: set[tuple[int, int]] | None = None,
+        defer_slot_table: bool = False,
     ) -> int:
         """Load missing experts for ``layer_idx`` into VRAM slots and update ``slot_table``.
 
@@ -604,7 +659,9 @@ class PagedExpertPool:
         if any(not 0 <= eid < self.num_experts for eid in unique_ids):
             raise ValueError("expert_id out of range")
         protect = {(layer_idx, e) for e in unique_ids}
-        if len(protect | self._pinned) > self.capacity:
+        if protect_keys:
+            protect |= protect_keys
+        if len(protect | self._pinned) > self._resident_capacity:
             raise RuntimeError("insufficient unpinned expert slots")
         if not async_dma and self._device.type == "cuda":
             self.wait_layer(layer_idx)
@@ -623,7 +680,7 @@ class PagedExpertPool:
                     self._pinned.add(key)
                 continue
             evictions_before = self.evictions
-            slot = self._select_victim_slot(protect=protect)
+            slot = self._select_victim_slot(protect=protect, update_slot_table=not defer_slot_table)
             if (
                 async_dma
                 and self._dma_stream is not None
@@ -641,6 +698,7 @@ class PagedExpertPool:
                 down_host,
                 on_dma_stream=async_dma,
                 scales=scales,
+                update_slot_table=not defer_slot_table,
             )
             self._key_to_slot[key] = slot
             self._slot_to_key[slot] = key
@@ -685,6 +743,48 @@ class PagedExpertPool:
             scales=scales,
         )
 
+    def prefetch_layer_missing(
+        self,
+        layer_idx: int,
+        gate_up_host: torch.Tensor,
+        down_host: torch.Tensor,
+        *,
+        scales: tuple[torch.Tensor, torch.Tensor] | None = None,
+        max_experts: int | None = None,
+        protect_layer: int | None = None,
+    ) -> int:
+        """Asynchronously pre-stage missing experts of ``layer_idx`` for prefill lookahead.
+
+        During large prefills (e.g. 2,044 tokens with top-8 of 256 experts), >99% of every
+        layer's experts are guaranteed to be active. Pre-staging the next layer's missing
+        experts onto the DMA stream overlaps PCIe H2D directly behind GDN/full-attention
+        compute without evicting pinned or ``protect_layer`` slots.
+        """
+        self._validate_layer(layer_idx)
+        missing = [e for e in range(self.num_experts) if (layer_idx, e) not in self._key_to_slot]
+        if not missing:
+            return 0
+        extra_protect: set[tuple[int, int]] = set()
+        if protect_layer is not None:
+            extra_protect = {k for k in self._key_to_slot if k[0] == protect_layer}
+        avail = max(0, self._resident_capacity - len(self._pinned | extra_protect))
+        limit = min(len(missing), avail if max_experts is None else min(max_experts, avail))
+        if limit <= 0:
+            return 0
+        uploaded = self.stage_experts(
+            layer_idx,
+            missing[:limit],
+            gate_up_host,
+            down_host,
+            pin=False,
+            async_dma=True,
+            scales=scales,
+            protect_keys=extra_protect,
+            defer_slot_table=True,
+        )
+        self.lookahead_prefetches += uploaded
+        return uploaded
+
     def wait_layer(self, layer_idx: int) -> None:
         """Synchronize the current compute stream with any pending async DMA for ``layer_idx``."""
         ev = self._layer_events.pop(layer_idx, None)
@@ -722,15 +822,19 @@ class PagedExpertPool:
         gate_up_host: torch.Tensor,
         down_host: torch.Tensor,
         scales: tuple[torch.Tensor, torch.Tensor] | None,
-    ) -> list[int]:
+        *,
+        on_dma_stream: bool = False,
+    ) -> tuple[list[int], Any]:
         """The slot of every routed expert, after queueing the copies of the missing ones."""
         self.wait_layer(layer_idx)
         keys = [(layer_idx, expert_id) for expert_id in routed]
-        protect = set(keys)
+        unique_keys = list(dict.fromkeys(keys))
+        protect = set(unique_keys)
         if len(protect | self._pinned) > self.capacity:
             raise RuntimeError("insufficient unpinned expert slots")
+
         missing: list[tuple[int, int]] = []
-        for key in dict.fromkeys(keys):
+        for key in unique_keys:
             slot = self._key_to_slot.get(key)
             if slot is None:
                 missing.append(key)
@@ -741,7 +845,44 @@ class PagedExpertPool:
                 pending = self._slot_dma_events.pop(slot, None)
                 if pending is not None:
                     torch.cuda.current_stream(self._device).wait_event(pending)
+
+        use_dma = (
+            on_dma_stream
+            and bool(missing)
+            and self._dma_stream is not None
+            and self._device.type == "cuda"
+        )
+        if use_dma and self._dma_stream is not None:
+            self._compute_event.record(torch.cuda.current_stream(self._device))
+            self._dma_stream.wait_event(self._compute_event)
+
+        transient_slots: dict[tuple[int, int], int] = {}
+        scratch_cursor = 0
         for key in missing:
+            can_bypass = (
+                self.admission_min_hits > 1
+                and scratch_cursor < len(self._scratch_slots)
+                and not self._free_slots
+                and (self._access_counts.get(key, 0) + 1) < self.admission_min_hits
+            )
+            if can_bypass:
+                slot = self._scratch_slots[scratch_cursor]
+                scratch_cursor += 1
+                self._copy_into_slot(
+                    slot,
+                    layer_idx,
+                    key[1],
+                    gate_up_host,
+                    down_host,
+                    on_dma_stream=use_dma,
+                    scales=scales,
+                    update_slot_table=False,
+                )
+                self._record_bypass_access(key)
+                transient_slots[key] = slot
+                self.admission_bypasses += 1
+                self.misses += 1
+                continue
             slot = self._select_victim_slot(protect=protect, update_slot_table=False)
             self._copy_into_slot(
                 slot,
@@ -749,7 +890,7 @@ class PagedExpertPool:
                 key[1],
                 gate_up_host,
                 down_host,
-                on_dma_stream=False,
+                on_dma_stream=use_dma,
                 scales=scales,
                 update_slot_table=False,
             )
@@ -757,7 +898,16 @@ class PagedExpertPool:
             self._slot_to_key[slot] = key
             self._touch(key)
             self.misses += 1
-        return [self._key_to_slot[key] for key in keys]
+
+        dma_ev: Any = None
+        if use_dma:
+            dma_ev = self._dma_events[0]
+            dma_ev.record(self._dma_stream)
+        resolved = [
+            transient_slots[key] if key in transient_slots else self._key_to_slot[key]
+            for key in keys
+        ]
+        return resolved, dma_ev
 
     def dispatch_split(
         self,
@@ -774,13 +924,16 @@ class PagedExpertPool:
         split: Callable[[Callable[[], None]], None],
         scales: tuple[torch.Tensor, torch.Tensor] | None = None,
         indexed_rows: _IndexedRows | None = None,
+        shared_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """The dispatch of a captured decode step: exact for any mix of hits and misses.
 
         The device work before ``split`` copies the routed expert ids to pinned host memory. The
-        host work reads them, queues the copies of the missing experts and writes the slot of
-        every route to pinned memory. The device work after ``split`` reads those slots, so the
-        same graphs serve every routing. A padding row uses the zero-filled slot 0.
+        host work reads them, queues the copies of the missing experts (on ``_dma_stream`` when
+        ``shared_fn`` is provided so the resident shared expert runs concurrently on the compute
+        stream!) and writes the slot of every route to pinned memory. The device work after
+        ``split`` reads those slots, so the same graphs serve every routing. A padding row uses
+        the zero-filled slot 0.
         """
         self._validate_layer(layer_idx)
         self._validate_host(gate_up_host, down_host, scales)
@@ -790,15 +943,35 @@ class PagedExpertPool:
         chosen = torch.zeros(routes, dtype=torch.int32, pin_memory=True)
         routed_view, chosen_view = routed.numpy(), chosen.numpy()
         routed.copy_(ids.reshape(-1), non_blocking=True)
+        shared_buf: torch.Tensor | None = torch.empty_like(rows) if shared_fn is not None else None
+        overlap_shared_dma = (
+            shared_fn is not None
+            and shared_buf is not None
+            and self._dma_stream is not None
+            and rows.is_cuda
+            and gate_up_host.is_pinned()
+            and down_host.is_pinned()
+        )
 
         def stage() -> None:
             self._routed_event.record()
             self._routed_event.synchronize()
             active = min(self.graph_rows, num_rows) * top_k
-            chosen_view[:active] = self._assign_slots(
-                layer_idx, routed_view[:active].tolist(), gate_up_host, down_host, scales
+            slots_list, dma_ev = self._assign_slots(
+                layer_idx,
+                routed_view[:active].tolist(),
+                gate_up_host,
+                down_host,
+                scales,
+                on_dma_stream=overlap_shared_dma,
             )
+            chosen_view[:active] = slots_list
             chosen_view[active:] = 0
+            if shared_fn is not None and shared_buf is not None:
+                # Overlap resident shared-expert GPU compute with async PCIe miss DMA!
+                shared_buf.copy_(shared_fn(rows))
+            if dma_ev is not None:
+                torch.cuda.current_stream(self._device).wait_event(dma_ev)
 
         split(stage)
         slots = chosen.to(self._device, non_blocking=True)
@@ -820,7 +993,8 @@ class PagedExpertPool:
                 rows.repeat_interleave(top_k, dim=0), self.gate_up, self.down, slots
             )
         ordered = values.float().view(num_rows, top_k, rows.shape[1])
-        return (ordered * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
+        routed_out = (ordered * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
+        return routed_out if shared_buf is None else routed_out + shared_buf
 
     def _compute_cold_on_host(
         self,
@@ -828,13 +1002,31 @@ class PagedExpertPool:
         gate_up_host: torch.Tensor,
         down_host: torch.Tensor,
         expert_id: int,
+        *,
+        scales: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """Evaluate a cold expert directly on host pinned RAM (saves 20+ MB PCIe transfer)."""
+        """Evaluate a cold expert directly on host RAM (saves PCIe weight transfer & eviction)."""
         x_cpu = rows_gpu.detach().to("cpu", non_blocking=False)
         w_gu = gate_up_host[expert_id]
         w_dn = down_host[expert_id]
         inner = self.intermediate_size
-        if w_gu.dtype == torch.bfloat16 and w_dn.dtype == torch.bfloat16 and has_native_cpu_simd():
+        if self.fp8:
+            if scales is None:
+                raise RuntimeError("FP8 host cold-expert compute requires block scales")
+            gu_s = scales[0][expert_id]
+            dn_s = scales[1][expert_id]
+            gu_f = (
+                w_gu.float().view(gu_s.shape[0], 128, gu_s.shape[1], 128) * gu_s[:, None, :, None]
+            ).reshape(w_gu.shape)
+            dn_f = (
+                w_dn.float().view(dn_s.shape[0], 128, dn_s.shape[1], 128) * dn_s[:, None, :, None]
+            ).reshape(w_dn.shape)
+            hidden = functional.linear(x_cpu.float(), gu_f)
+            act = functional.silu(hidden[..., :inner]) * hidden[..., inner:]
+            out_cpu = functional.linear(act, dn_f).to(rows_gpu.dtype)
+        elif (
+            w_gu.dtype == torch.bfloat16 and w_dn.dtype == torch.bfloat16 and has_native_cpu_simd()
+        ):
             # Wave P3: Zero-copy AVX-512/AVX2 BF16 GEMV directly from pinned host RAM
             hidden = cpu_bf16_gemv(x_cpu, w_gu)
             act = functional.silu(hidden[..., :inner]) * hidden[..., inner:]
@@ -865,9 +1057,10 @@ class PagedExpertPool:
         scales: tuple[torch.Tensor, torch.Tensor] | None = None,
         indexed_rows: _IndexedRows | None = None,
         grouped_rows: _GroupedRows | None = None,
+        shared_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """Exact MoE dispatch combining VRAM slot hits, LFU-evicted GPU misses, and optional
-        Roofline host-CPU execution for cold low-batch experts.
+        """Exact MoE dispatch combining VRAM slot hits, LFU-evicted GPU misses, optional
+        frequency-gated 2-hit admission, shared-expert DMA overlap, and host-CPU cold bypass.
         """
         self._validate_layer(layer_idx)
         self._validate_host(gate_up_host, down_host, scales)
@@ -882,20 +1075,30 @@ class PagedExpertPool:
                 raise ValueError(f"expert ID {expert_id} outside [0, {self.num_experts})")
             positions.setdefault(expert_id, []).append(flat_idx)
 
+        effective_host_rows = self.effective_host_compute_max_rows
         hits: list[int] = []
         cold_host: list[int] = []
+        scratch_misses: list[int] = []
         gpu_misses: list[int] = []
         for expert_id, pos_list in positions.items():
             key = (layer_idx, expert_id)
             if key in self._key_to_slot:
                 self._touch(key)
                 hits.append(expert_id)
-            elif (
-                not self.fp8
-                and self.host_compute_max_rows > 0
-                and len(pos_list) <= self.host_compute_max_rows
-            ):
+            elif effective_host_rows > 0 and len(pos_list) <= effective_host_rows:
                 cold_host.append(expert_id)
+                self._record_bypass_access(key)
+                self.misses += 1
+            elif (
+                self.admission_min_hits > 1
+                and num_rows <= 4
+                and len(scratch_misses) < len(self._scratch_slots)
+                and not self._free_slots
+                and (self._access_counts.get(key, 0) + 1) < self.admission_min_hits
+            ):
+                scratch_misses.append(expert_id)
+                self._record_bypass_access(key)
+                self.admission_bypasses += 1
                 self.misses += 1
             else:
                 gpu_misses.append(expert_id)
@@ -919,18 +1122,27 @@ class PagedExpertPool:
                 .to(rows.dtype)
             )
 
-        def _run_gpu_group(experts_group: Sequence[int]) -> None:
+        def _run_gpu_group(
+            experts_group: Sequence[int],
+            *,
+            slot_overrides: dict[int, int] | None = None,
+        ) -> None:
+            def _slot_for(eid: int) -> int:
+                if slot_overrides is not None and eid in slot_overrides:
+                    return slot_overrides[eid]
+                return self._key_to_slot[layer_idx, eid]
+
             if rows.is_cuda and self._slot_dma_events:
                 cur_stream = torch.cuda.current_stream(rows.device)
                 for eid in experts_group:
-                    slot = self._key_to_slot[layer_idx, eid]
+                    slot = _slot_for(eid)
                     ev = self._slot_dma_events.pop(slot, None)
                     if ev is not None:
                         cur_stream.wait_event(ev)
             flat_indices: list[int] = []
             slot_ids: list[int] = []
             for eid in experts_group:
-                slot = self._key_to_slot[layer_idx, eid]
+                slot = _slot_for(eid)
                 p_list = positions[eid]
                 flat_indices.extend(p_list)
                 slot_ids.extend([slot] * len(p_list))
@@ -964,7 +1176,7 @@ class PagedExpertPool:
                     tiles: list[tuple[int, int, int]] = []
                     first = 0
                     for eid in experts_group:
-                        slot = self._key_to_slot[layer_idx, eid]
+                        slot = _slot_for(eid)
                         stop = first + len(positions[eid])
                         tiles.extend(
                             (slot, at, min(_TILE_ROWS, stop - at))
@@ -986,7 +1198,7 @@ class PagedExpertPool:
                         return
                 inner = self.intermediate_size
                 for eid in experts_group:
-                    slot = self._key_to_slot[layer_idx, eid]
+                    slot = _slot_for(eid)
                     p_list = positions[eid]
                     sub_idx = torch.tensor(p_list, dtype=torch.long, device=rows.device)
                     gu_w = _dequant_slot(self.gate_up[slot], gu_scale[slot])
@@ -1003,7 +1215,7 @@ class PagedExpertPool:
                 taken = rows[order // top_k]
                 start = 0
                 for eid in experts_group:
-                    slot = self._key_to_slot[layer_idx, eid]
+                    slot = _slot_for(eid)
                     stop = start + len(positions[eid])
                     hidden = functional.linear(taken[start:stop], self.gate_up[slot])
                     act = functional.silu(hidden[..., :inner]) * hidden[..., inner:]
@@ -1054,16 +1266,17 @@ class PagedExpertPool:
                 return ev
             return None
 
-        unpinned_cap = self.capacity - len(self._pinned)
+        unpinned_cap = self._resident_capacity - len(self._pinned)
         use_async_dma = (
             self._dma_stream is not None
             and rows.is_cuda
             and bool(gpu_misses)
-            and self.capacity >= 4
+            and self._resident_capacity >= 4
             and unpinned_cap >= 2
             and gate_up_host.is_pinned()
             and down_host.is_pinned()
         )
+        shared_out: torch.Tensor | None = None
         # Keep a single token's routes in one batch whenever they fit. Splitting
         # hits from misses changes a top-2 BMM into two GEMVs with different
         # FP16 rounding. Stage on the compute stream before reading any slot.
@@ -1073,11 +1286,14 @@ class PagedExpertPool:
             and num_rows == 1
             and not self.fp8
             and not cold_host
+            and not scratch_misses
             and top_k <= 32
-            and len(route_protect | self._pinned) <= self.capacity
+            and len(route_protect | self._pinned) <= self._resident_capacity
         ):
             _stage_miss_chunk(gpu_misses, protect=route_protect, on_dma=False)
             _run_gpu_group(list(positions))
+            if shared_fn is not None:
+                shared_out = shared_fn(rows)
         elif use_async_dma and self._dma_stream is not None:
             compute_stream = torch.cuda.current_stream(rows.device)
             dma_stream = self._dma_stream
@@ -1087,7 +1303,9 @@ class PagedExpertPool:
             hit_keys = {(layer_idx, e) for e in hits}
             miss0_keys = {(layer_idx, e) for e in miss_chunks[0]}
             hit_protect: set[tuple[int, int]] = (
-                hit_keys if len(hit_keys | miss0_keys | self._pinned) <= self.capacity else set()
+                hit_keys
+                if len(hit_keys | miss0_keys | self._pinned) <= self._resident_capacity
+                else set()
             )
             if hits and not hit_protect:
                 _run_gpu_group(hits)
@@ -1107,6 +1325,10 @@ class PagedExpertPool:
             if hits and not hits_ran:
                 # Overlap hit compute on compute_stream with miss_chunks[0] H2D DMA!
                 _run_gpu_group(hits)
+            if shared_fn is not None:
+                # Overlap resident shared-expert GPU compute with miss_chunks[0] H2D DMA!
+                shared_out = shared_fn(rows)
+            if (hits and not hits_ran) or shared_out is not None:
                 prev_done.record(compute_stream)
 
             for idx, group in enumerate(miss_chunks):
@@ -1128,12 +1350,15 @@ class PagedExpertPool:
         else:
             if hits:
                 _run_gpu_group(hits)
+            if shared_fn is not None:
+                # Queue resident shared-expert GPU compute before host-CPU cold GEMVs overlap.
+                shared_out = shared_fn(rows)
 
             for eid in cold_host:
                 pos_list = positions[eid]
                 idx_t = torch.tensor(pos_list, dtype=torch.long, device=rows.device)
                 vals = self._compute_cold_on_host(
-                    rows[idx_t // top_k], gate_up_host, down_host, eid
+                    rows[idx_t // top_k], gate_up_host, down_host, eid, scales=scales
                 )
                 each.index_copy_(0, idx_t, vals)
 
@@ -1144,14 +1369,36 @@ class PagedExpertPool:
                     _stage_miss_chunk(group, protect=protect, on_dma=False)
                     _run_gpu_group(group)
 
+        if scratch_misses:
+            # Execute 1st-hit cold tail experts via transient scratch slots (0 resident evictions).
+            scratch_map: dict[int, int] = {}
+            for s_idx, eid in enumerate(scratch_misses):
+                slot = self._scratch_slots[s_idx]
+                self._copy_into_slot(
+                    slot,
+                    layer_idx,
+                    eid,
+                    gate_up_host,
+                    down_host,
+                    on_dma_stream=False,
+                    scales=scales,
+                    update_slot_table=False,
+                )
+                scratch_map[eid] = slot
+            _run_gpu_group(scratch_misses, slot_overrides=scratch_map)
+
         if use_async_dma and cold_host:
             for eid in cold_host:
                 pos_list = positions[eid]
                 idx_t = torch.tensor(pos_list, dtype=torch.long, device=rows.device)
                 vals = self._compute_cold_on_host(
-                    rows[idx_t // top_k], gate_up_host, down_host, eid
+                    rows[idx_t // top_k], gate_up_host, down_host, eid, scales=scales
                 )
                 each.index_copy_(0, idx_t, vals)
 
+        if shared_fn is not None and shared_out is None:
+            shared_out = shared_fn(rows)
+
         ordered = each.float().view(num_rows, top_k, rows.shape[1])
-        return (ordered * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
+        routed_out = (ordered * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
+        return routed_out if shared_out is None else routed_out + shared_out

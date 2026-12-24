@@ -53,6 +53,9 @@ class HostMemoryConfig(ConfigMixin):
     disk_kv_fsync: bool = False
     paged_expert_slots: int = 0
     expert_host_compute_max_rows: int = 1
+    expert_fp8_host_compute_max_rows: int = 0
+    expert_admission_min_hits: int = 1
+    expert_prefill_lookahead_rows: int = 128
     mlp_vram_fraction: float = 1.0
     mlp_stream_chunks: int = 2
 
@@ -109,6 +112,21 @@ class HostMemoryConfig(ConfigMixin):
         require_int(
             self.expert_host_compute_max_rows,
             "host_memory.expert_host_compute_max_rows",
+            minimum=0,
+        )
+        require_int(
+            self.expert_fp8_host_compute_max_rows,
+            "host_memory.expert_fp8_host_compute_max_rows",
+            minimum=0,
+        )
+        require_int(
+            self.expert_admission_min_hits,
+            "host_memory.expert_admission_min_hits",
+            minimum=1,
+        )
+        require_int(
+            self.expert_prefill_lookahead_rows,
+            "host_memory.expert_prefill_lookahead_rows",
             minimum=0,
         )
         mlp_frac = require_number(self.mlp_vram_fraction, "host_memory.mlp_vram_fraction")

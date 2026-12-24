@@ -25,6 +25,8 @@ from ayaka.layers.linear import Linear
 from ayaka.utils.torch_memory import empty_host_tensor
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from ayaka.memory.expert_pool import ExpertPool, PagedExpertPool
     from ayaka.ops.backend import OpsBackend
 
@@ -202,6 +204,8 @@ class MoEBlock(nn.Module):
         rows: torch.Tensor,
         weights: torch.Tensor,
         ids: torch.Tensor,
+        *,
+        shared_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         gate_up, down = self.experts.stacked()
         indexed_rows = grouped_rows = None
@@ -222,6 +226,7 @@ class MoEBlock(nn.Module):
                 split=pool.graph_split,
                 scales=self.expert_scales(),
                 indexed_rows=indexed_rows,
+                shared_fn=shared_fn,
             )
         # Inside CUDA Graph capture, execute 100% on-device through fixed-address slot_table!
         if rows.is_cuda and torch.cuda.is_current_stream_capturing() and not pool.fp8:
@@ -234,7 +239,8 @@ class MoEBlock(nn.Module):
                 slots.reshape(-1),
             )
             ordered = each.float().view(num_rows, top_k, rows.shape[1])
-            return (ordered * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
+            out = (ordered * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
+            return out if shared_fn is None else out + shared_fn(rows)
         return pool.dispatch_exact(
             self.layer_id,
             rows,
@@ -246,6 +252,7 @@ class MoEBlock(nn.Module):
             scales=self.expert_scales(),
             indexed_rows=indexed_rows,
             grouped_rows=grouped_rows,
+            shared_fn=shared_fn,
         )
 
     def _offload(
@@ -268,7 +275,12 @@ class MoEBlock(nn.Module):
         ordered = each.float().view(*ids.shape, rows.shape[1])
         return (ordered * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        shared_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         """Map ``[..., hidden_size]`` to ``[..., hidden_size]``."""
         rows = x.reshape(-1, x.shape[-1])
         logits = self.gate(rows)
@@ -279,11 +291,18 @@ class MoEBlock(nn.Module):
             from ayaka.memory.expert_pool import PagedExpertPool
 
             if isinstance(self._pool, PagedExpertPool):
-                return self._offload_paged(self._pool, rows, weights, ids).view(x.shape)
-            return self._offload(self._pool, rows, weights, ids).view(x.shape)
+                return self._offload_paged(
+                    self._pool, rows, weights, ids, shared_fn=shared_fn
+                ).view(x.shape)
+            out = self._offload(self._pool, rows, weights, ids)
+            if shared_fn is not None:
+                out = out + shared_fn(rows)
+            return out.view(x.shape)
         gate_up, down = self.experts.stacked()
         out = torch.empty_like(rows)
         self._moe.experts(rows, gate_up, down, weights, ids, out)
+        if shared_fn is not None:
+            out = out + shared_fn(rows)
         return out.view(x.shape)
 
 
@@ -309,7 +328,9 @@ def paged_graph_rows(model: nn.Module) -> int | None:
     pool = paged_experts(model)
     if pool is None:
         return None
-    if pool.host_compute_max_rows > 0 or (pool.fp8 and not indexed_moe_available(pool.device)):
+    if pool.effective_host_compute_max_rows > 0 or (
+        pool.fp8 and not indexed_moe_available(pool.device)
+    ):
         return 0
     top_k = max(m.top_k for m in model.modules() if isinstance(m, MoEBlock))
     return pool.capacity // top_k

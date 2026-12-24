@@ -247,6 +247,11 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
             disk_kv_ttl_seconds=getattr(args, "disk_kv_ttl_seconds", None),
             disk_kv_fsync=getattr(args, "disk_kv_fsync", False),
             paged_expert_slots=paged_expert_slots,
+            expert_fp8_host_compute_max_rows=int(
+                getattr(args, "expert_fp8_host_compute_max_rows", 0)
+            ),
+            expert_admission_min_hits=int(getattr(args, "expert_admission_min_hits", 1)),
+            expert_prefill_lookahead_rows=int(getattr(args, "expert_prefill_lookahead_rows", 128)),
             mlp_vram_fraction=mlp_vram_fraction,
         ),
         structured_backend=args.structured_backend,
