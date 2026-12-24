@@ -623,6 +623,77 @@ def _unpack_records(
     return restored.permute(0, 2, 1, 3).contiguous()
 
 
+def _gather_sealkv_tile(
+    buffers: SealKVBuffers,
+    entries: Sequence[int],
+    head_dim: int,
+    device: Any,
+) -> tuple[Tensor, Tensor]:
+    """Gather and unseal a bounded tile of signed raw/sealed blocks into ``[T, H_kv, D]`` fp32."""
+    torch = require_torch(capability="sealkv")
+    num_blocks = len(entries)
+    num_kv_heads = int(buffers.sealed_k.shape[1])
+    k_tile = torch.zeros(
+        (num_blocks, SEALKV_BLOCK_SIZE, num_kv_heads, head_dim),
+        dtype=torch.float32,
+        device=device,
+    )
+    v_tile = torch.zeros_like(k_tile)
+
+    raw_dst: list[int] = []
+    raw_src: list[int] = []
+    sealed_dst: list[int] = []
+    sealed_src: list[int] = []
+    for idx, entry in enumerate(entries):
+        if entry > 0:
+            raw_dst.append(idx)
+            raw_src.append(entry)
+        elif entry < 0:
+            sealed_dst.append(idx)
+            sealed_src.append(-entry)
+
+    if raw_src:
+        src_idx = torch.tensor(raw_src, dtype=torch.long, device=device)
+        dst_idx = torch.tensor(raw_dst, dtype=torch.long, device=device)
+        rk = buffers.raw_k.index_select(0, src_idx)
+        rv = buffers.raw_v.index_select(0, src_idx)
+        if buffers.layout is KVLayoutKind.HND:
+            rk = rk.permute(0, 2, 1, 3)
+            rv = rv.permute(0, 2, 1, 3)
+        k_tile.index_copy_(0, dst_idx, rk.float())
+        v_tile.index_copy_(0, dst_idx, rv.float())
+
+    if sealed_src:
+        src_idx = torch.tensor(sealed_src, dtype=torch.long, device=device)
+        dst_idx = torch.tensor(sealed_dst, dtype=torch.long, device=device)
+        sk = sealkv_unseal_reference(
+            buffers.sealed_k.index_select(0, src_idx),
+            buffers.signs,
+            head_dim=head_dim,
+            bits=buffers.k_bits,
+            dtype=torch.float32,
+        )
+        sv = sealkv_unseal_reference(
+            buffers.sealed_v.index_select(0, src_idx),
+            buffers.signs,
+            head_dim=head_dim,
+            bits=buffers.v_bits,
+            dtype=torch.float32,
+        )
+        k_tile.index_copy_(0, dst_idx, sk)
+        v_tile.index_copy_(0, dst_idx, sv)
+
+    return k_tile.reshape(-1, num_kv_heads, head_dim), v_tile.reshape(-1, num_kv_heads, head_dim)
+
+
+def _to_int_list(tensor: Tensor) -> list[int]:
+    return cast("list[int]", cast("Any", tensor.detach().cpu()).tolist())
+
+
+def _to_int_table(tensor: Tensor) -> list[list[int]]:
+    return cast("list[list[int]]", cast("Any", tensor.detach().cpu()).tolist())
+
+
 def sealkv_decode_reference(
     q: Tensor,
     buffers: SealKVBuffers,
@@ -632,72 +703,82 @@ def sealkv_decode_reference(
     scale: float,
     window: int | None = None,
     sinks: Tensor | None = None,
+    tile_blocks: int = 64,
 ) -> Tensor:
-    """Pure-PyTorch exact decode attention reference over mixed Raw + Sealed VRAM blocks."""
+    """Bounded-memory exact decode attention reference over mixed Raw + Sealed VRAM blocks.
+
+    Processes KV history in tiles of ``tile_blocks`` (default 64 blocks = 1,024 tokens) using
+    online softmax so compressed history is never fully materialized in FP32/BF16.
+    """
     torch = require_torch(capability="sealkv")
     batch, num_heads, head_dim = q.shape
     num_kv_heads = int(buffers.sealed_k.shape[1])
     group_size = num_heads // num_kv_heads
+    device = q.device
     out = torch.zeros_like(q)
+    bt_cpu = _to_int_table(block_table)
+    lens_cpu = _to_int_list(kv_lengths)
+    sink_logits = sinks.float().reshape(num_kv_heads, group_size) if sinks is not None else None
 
     for b in range(batch):
-        kv_len = int(kv_lengths[b].item())
+        kv_len = int(lens_cpu[b])
         if kv_len <= 0:
             continue
         win_start = max(0, kv_len - window) if (window is not None and window > 0) else 0
         first_blk = win_start // SEALKV_BLOCK_SIZE
         last_blk = (kv_len - 1) // SEALKV_BLOCK_SIZE
+        q_b = q[b].float().reshape(num_kv_heads, group_size, head_dim) * scale
 
-        k_parts: list[Tensor] = []
-        v_parts: list[Tensor] = []
-        for blk_idx in range(first_blk, last_blk + 1):
-            entry = int(block_table[b, blk_idx].item())
-            tok_lo = max(0, win_start - blk_idx * SEALKV_BLOCK_SIZE)
-            tok_hi = min(SEALKV_BLOCK_SIZE, kv_len - blk_idx * SEALKV_BLOCK_SIZE)
-            if entry == 0 or tok_lo >= tok_hi:
+        running_max = torch.full(
+            (num_kv_heads, group_size), float("-inf"), dtype=torch.float32, device=device
+        )
+        running_sum = torch.zeros((num_kv_heads, group_size), dtype=torch.float32, device=device)
+        acc = torch.zeros((num_kv_heads, group_size, head_dim), dtype=torch.float32, device=device)
+
+        row_blocks = bt_cpu[b]
+        for blk_lo in range(first_blk, last_blk + 1, max(1, tile_blocks)):
+            blk_hi = min(blk_lo + max(1, tile_blocks), last_blk + 1)
+            entries = [int(row_blocks[i]) for i in range(blk_lo, blk_hi)]
+            if not any(entries):
                 continue
-            if entry > 0:
-                if buffers.layout is KVLayoutKind.NHD:
-                    kb = buffers.raw_k[entry, tok_lo:tok_hi].float()
-                    vb = buffers.raw_v[entry, tok_lo:tok_hi].float()
-                else:
-                    kb = buffers.raw_k[entry, :, tok_lo:tok_hi].permute(1, 0, 2).float()
-                    vb = buffers.raw_v[entry, :, tok_lo:tok_hi].permute(1, 0, 2).float()
-            else:
-                pid = -entry
-                kb = sealkv_unseal_reference(
-                    buffers.sealed_k[pid : pid + 1],
-                    buffers.signs,
-                    head_dim=head_dim,
-                    bits=buffers.k_bits,
-                    dtype=torch.float32,
-                )[0, tok_lo:tok_hi]
-                vb = sealkv_unseal_reference(
-                    buffers.sealed_v[pid : pid + 1],
-                    buffers.signs,
-                    head_dim=head_dim,
-                    bits=buffers.v_bits,
-                    dtype=torch.float32,
-                )[0, tok_lo:tok_hi]
-            k_parts.append(kb)
-            v_parts.append(vb)
+            k_tile, v_tile = _gather_sealkv_tile(buffers, entries, head_dim, device)
+            tok_lo = blk_lo * SEALKV_BLOCK_SIZE
+            tok_hi = min(blk_hi * SEALKV_BLOCK_SIZE, kv_len)
+            tile_len = tok_hi - tok_lo
+            k_tile = k_tile[:tile_len]
+            v_tile = v_tile[:tile_len]
+            pos = torch.arange(tok_lo, tok_hi, device=device)
+            valid_blk = torch.tensor(
+                [e != 0 for e in entries], dtype=torch.bool, device=device
+            ).repeat_interleave(SEALKV_BLOCK_SIZE)[:tile_len]
+            visible = valid_blk & (pos >= win_start) & (pos < kv_len)
+            scores = torch.einsum("kgd,tkd->kgt", q_b, k_tile)
+            scores = scores.masked_fill(~visible[None, None, :], float("-inf"))
+            tile_max = scores.amax(dim=-1)
+            new_max = torch.maximum(running_max, tile_max)
+            shift = torch.where(torch.isfinite(new_max), new_max, 0.0)
+            correction = torch.where(
+                torch.isfinite(running_max), torch.exp(running_max - shift), 0.0
+            )
+            weights = torch.where(visible[None, None, :], torch.exp(scores - shift[..., None]), 0.0)
+            acc = acc * correction[..., None] + torch.einsum("kgt,tkd->kgd", weights, v_tile)
+            running_sum = running_sum * correction + weights.sum(dim=-1)
+            running_max = new_max
 
-        if not k_parts:
-            continue
-        k_seq = torch.cat(k_parts, dim=0)  # [T, H_kv, D]
-        v_seq = torch.cat(v_parts, dim=0)
-        k_exp = k_seq.repeat_interleave(group_size, dim=1)  # [T, H, D]
-        v_exp = v_seq.repeat_interleave(group_size, dim=1)
+        if sink_logits is not None:
+            final_max = torch.maximum(running_max, sink_logits)
+            shift = torch.where(torch.isfinite(final_max), final_max, 0.0)
+            correction = torch.where(
+                torch.isfinite(running_max), torch.exp(running_max - shift), 0.0
+            )
+            acc = acc * correction[..., None]
+            running_sum = running_sum * correction + torch.exp(sink_logits - shift)
 
-        q_b = q[b].float() * scale  # [H, D]
-        scores = torch.einsum("hd,thd->ht", q_b, k_exp)  # [H, T]
-        if sinks is not None:
-            sink_col = sinks.float().unsqueeze(-1)  # [H, 1]
-            all_scores = torch.cat((scores, sink_col), dim=-1)
-            probs = torch.softmax(all_scores, dim=-1)[..., :-1]
-        else:
-            probs = torch.softmax(scores, dim=-1)
-        out[b] = torch.einsum("ht,thd->hd", probs, v_exp).to(q.dtype)
+        seen = running_sum > 0
+        normed = torch.where(
+            seen[..., None], acc / torch.where(seen, running_sum, 1.0)[..., None], 0.0
+        )
+        out[b] = normed.reshape(num_heads, head_dim).to(q.dtype)
     return out
 
 
@@ -712,73 +793,128 @@ def sealkv_ragged_reference(
     scale: float,
     window: int | None = None,
     sinks: Tensor | None = None,
+    tile_blocks: int = 64,
+    q_tile_rows: int = 256,
 ) -> Tensor:
-    """Pure-PyTorch exact ragged attention reference over mixed Raw + Sealed VRAM blocks."""
+    """Bounded-memory exact ragged attention over mixed Raw + Sealed VRAM blocks.
+
+    Groups rows by request and unseals each KV tile ONCE per request chunk, maintaining online
+    softmax accumulators so neither the full compressed history nor a full ``T x T`` matrix is
+    ever materialized during 128K-1M prefills.
+    """
     torch = require_torch(capability="sealkv")
     total_rows, num_heads, head_dim = q.shape
     num_kv_heads = int(buffers.sealed_k.shape[1])
     group_size = num_heads // num_kv_heads
+    device = q.device
     out = torch.zeros_like(q)
+    if total_rows == 0:
+        return out
 
-    for row in range(total_rows):
-        req = int(request_of_row[row].item())
-        kv_len = int(kv_lengths[req].item())
-        q_pos = int(row_positions[row].item())
-        causal_end = min(kv_len, q_pos + 1)
-        if kv_len <= 0 or causal_end <= 0:
+    req_ids_cpu = _to_int_list(request_of_row)
+    pos_cpu = _to_int_list(row_positions)
+    lens_cpu = _to_int_list(kv_lengths)
+    bt_cpu = _to_int_table(block_table)
+    sink_logits = sinks.float().reshape(num_kv_heads, group_size, 1) if sinks is not None else None
+
+    rows_by_req: dict[int, list[int]] = {}
+    for row_idx, req in enumerate(req_ids_cpu):
+        rows_by_req.setdefault(int(req), []).append(row_idx)
+
+    for req, row_indices in rows_by_req.items():
+        kv_len = int(lens_cpu[req])
+        if kv_len <= 0:
             continue
-        win_start = max(0, causal_end - window) if (window is not None and window > 0) else 0
-        first_blk = win_start // SEALKV_BLOCK_SIZE
-        last_blk = (causal_end - 1) // SEALKV_BLOCK_SIZE
-
-        k_parts: list[Tensor] = []
-        v_parts: list[Tensor] = []
-        for blk_idx in range(first_blk, last_blk + 1):
-            entry = int(block_table[req, blk_idx].item())
-            tok_lo = max(0, win_start - blk_idx * SEALKV_BLOCK_SIZE)
-            tok_hi = min(SEALKV_BLOCK_SIZE, causal_end - blk_idx * SEALKV_BLOCK_SIZE)
-            if entry == 0 or tok_lo >= tok_hi:
+        row_blocks = bt_cpu[req]
+        max_blks = len(row_blocks)
+        for q_start in range(0, len(row_indices), max(1, q_tile_rows)):
+            chunk_rows = row_indices[q_start : q_start + max(1, q_tile_rows)]
+            q_len = len(chunk_rows)
+            row_idx_t = torch.tensor(chunk_rows, dtype=torch.long, device=device)
+            q_pos_vals = [int(pos_cpu[r]) for r in chunk_rows]
+            causal_ends = [min(kv_len, p + 1) for p in q_pos_vals]
+            max_causal = max(causal_ends)
+            if max_causal <= 0:
                 continue
-            if entry > 0:
-                if buffers.layout is KVLayoutKind.NHD:
-                    kb = buffers.raw_k[entry, tok_lo:tok_hi].float()
-                    vb = buffers.raw_v[entry, tok_lo:tok_hi].float()
-                else:
-                    kb = buffers.raw_k[entry, :, tok_lo:tok_hi].permute(1, 0, 2).float()
-                    vb = buffers.raw_v[entry, :, tok_lo:tok_hi].permute(1, 0, 2).float()
-            else:
-                pid = -entry
-                kb = sealkv_unseal_reference(
-                    buffers.sealed_k[pid : pid + 1],
-                    buffers.signs,
-                    head_dim=head_dim,
-                    bits=buffers.k_bits,
-                    dtype=torch.float32,
-                )[0, tok_lo:tok_hi]
-                vb = sealkv_unseal_reference(
-                    buffers.sealed_v[pid : pid + 1],
-                    buffers.signs,
-                    head_dim=head_dim,
-                    bits=buffers.v_bits,
-                    dtype=torch.float32,
-                )[0, tok_lo:tok_hi]
-            k_parts.append(kb)
-            v_parts.append(vb)
+            min_win = (
+                min(max(0, ce - window) for ce in causal_ends)
+                if (window is not None and window > 0)
+                else 0
+            )
+            first_blk = min_win // SEALKV_BLOCK_SIZE
+            last_blk = min(max_blks - 1, (max_causal - 1) // SEALKV_BLOCK_SIZE)
+            q_chunk = (
+                q.index_select(0, row_idx_t)
+                .float()
+                .reshape(q_len, num_kv_heads, group_size, head_dim)
+                .permute(1, 2, 0, 3)
+                * scale
+            )
+            causal_end_t = torch.tensor(causal_ends, dtype=torch.long, device=device)[:, None]
 
-        if not k_parts:
-            continue
-        k_seq = torch.cat(k_parts, dim=0)
-        v_seq = torch.cat(v_parts, dim=0)
-        k_exp = k_seq.repeat_interleave(group_size, dim=1)
-        v_exp = v_seq.repeat_interleave(group_size, dim=1)
-        q_r = q[row].float() * scale
-        scores = torch.einsum("hd,thd->ht", q_r, k_exp)
-        if sinks is not None:
-            sink_col = sinks.float().unsqueeze(-1)
-            probs = torch.softmax(torch.cat((scores, sink_col), dim=-1), dim=-1)[..., :-1]
-        else:
-            probs = torch.softmax(scores, dim=-1)
-        out[row] = torch.einsum("ht,thd->hd", probs, v_exp).to(q.dtype)
+            running_max = torch.full(
+                (num_kv_heads, group_size, q_len), float("-inf"), dtype=torch.float32, device=device
+            )
+            running_sum = torch.zeros(
+                (num_kv_heads, group_size, q_len), dtype=torch.float32, device=device
+            )
+            acc = torch.zeros(
+                (num_kv_heads, group_size, q_len, head_dim), dtype=torch.float32, device=device
+            )
+
+            for blk_lo in range(first_blk, last_blk + 1, max(1, tile_blocks)):
+                blk_hi = min(blk_lo + max(1, tile_blocks), last_blk + 1)
+                entries = [int(row_blocks[i]) for i in range(blk_lo, blk_hi)]
+                if not any(entries):
+                    continue
+                k_tile, v_tile = _gather_sealkv_tile(buffers, entries, head_dim, device)
+                tok_lo = blk_lo * SEALKV_BLOCK_SIZE
+                tok_hi = min(blk_hi * SEALKV_BLOCK_SIZE, max_causal)
+                tile_len = tok_hi - tok_lo
+                if tile_len <= 0:
+                    continue
+                k_tile = k_tile[:tile_len]
+                v_tile = v_tile[:tile_len]
+                k_pos = torch.arange(tok_lo, tok_hi, device=device)[None, :]
+                valid_blk = torch.tensor(
+                    [e != 0 for e in entries], dtype=torch.bool, device=device
+                ).repeat_interleave(SEALKV_BLOCK_SIZE)[:tile_len][None, :]
+                visible = valid_blk & (k_pos < causal_end_t)
+                if window is not None and window > 0:
+                    visible = visible & (k_pos >= (causal_end_t - window))
+                scores = torch.einsum("kgqd,tkd->kgqt", q_chunk, k_tile)
+                scores = scores.masked_fill(~visible[None, None, :, :], float("-inf"))
+                tile_max = scores.amax(dim=-1)
+                new_max = torch.maximum(running_max, tile_max)
+                shift = torch.where(torch.isfinite(new_max), new_max, 0.0)
+                correction = torch.where(
+                    torch.isfinite(running_max), torch.exp(running_max - shift), 0.0
+                )
+                weights = torch.where(
+                    visible[None, None, :, :], torch.exp(scores - shift[..., None]), 0.0
+                )
+                acc = acc * correction[..., None] + torch.einsum("kgqt,tkd->kgqd", weights, v_tile)
+                running_sum = running_sum * correction + weights.sum(dim=-1)
+                running_max = new_max
+
+            if sink_logits is not None:
+                final_max = torch.maximum(running_max, sink_logits)
+                shift = torch.where(torch.isfinite(final_max), final_max, 0.0)
+                correction = torch.where(
+                    torch.isfinite(running_max), torch.exp(running_max - shift), 0.0
+                )
+                acc = acc * correction[..., None]
+                running_sum = running_sum * correction + torch.exp(sink_logits - shift)
+
+            seen = running_sum > 0
+            normed = torch.where(
+                seen[..., None], acc / torch.where(seen, running_sum, 1.0)[..., None], 0.0
+            )
+            out.index_copy_(
+                0,
+                row_idx_t,
+                normed.permute(2, 0, 1, 3).reshape(q_len, num_heads, head_dim).to(q.dtype),
+            )
     return out
 
 
