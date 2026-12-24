@@ -50,6 +50,7 @@ from ayaka.utils.torch_utils import resolve_device
 from ayaka.weights.gguf import gguf_hf_config, read_gguf
 from ayaka.weights.manifest import WeightManifest
 from ayaka.weights.quant import read_quant_format
+from ayaka.weights.quant_plan import ModuleQuantRule, QuantPlan
 from ayaka.weights.safetensors import SafetensorsFile
 
 if TYPE_CHECKING:
@@ -58,6 +59,7 @@ if TYPE_CHECKING:
     from ayaka.configs.device import DeviceConfig
     from ayaka.configs.model_source import ModelSourceConfig
     from ayaka.models.base import CausalLM
+    from ayaka.models.qwen3_5 import Qwen3_5ForConditionalGeneration
     from ayaka.ops.backend import OpsBackend
     from ayaka.weights.mapping import WeightMapping
     from ayaka.weights.quant import QuantFormat
@@ -220,7 +222,7 @@ def load_model(
     )
     target = resolve_device(device.device, capability="model_loader")
 
-    model = model_class(config, ops=backend, dtype=device.dtype, device="meta", quant=quant)
+    model = _on_meta(directory, model_class, config, quant, backend, device.dtype)
     bound = _bind(model, directory)
     _materialize_model(
         model,
@@ -271,7 +273,7 @@ def describe_model(
     backend = ops or load_backend(
         device.backends, device=device.device_type, dtype=device.dtype, head_dim=config.head_dim
     )
-    model = model_class(config, ops=backend, dtype=device.dtype, device="meta", quant=quant)
+    model = _on_meta(directory, model_class, config, quant, backend, device.dtype)
     model.tie_weights()
     if quant is not None and device.device_type == "cpu":
         logger.warning(
@@ -385,6 +387,57 @@ def _read_checkpoint_config(directory: Path) -> tuple[ModelConfig, QuantFormat |
         )
     raw = cast("Mapping[str, object]", document)
     return ModelConfig.from_hf_config(raw), read_quant_format(raw)
+
+
+def _on_meta(
+    directory: Path,
+    model_class: type[CausalLM],
+    config: ModelConfig,
+    quant: QuantFormat | None,
+    ops: OpsBackend,
+    dtype: DType,
+) -> CausalLM:
+    """The model without storage, each module with the recipe its checkpoint tensors have."""
+    plan = _plan_from_header(directory, model_class, config, quant)
+    if plan is None:
+        return model_class(config, ops=ops, dtype=dtype, device="meta", quant=quant)
+    planned = cast("type[Qwen3_5ForConditionalGeneration]", model_class)
+    return planned(config, ops=ops, dtype=dtype, device="meta", quant=quant, quant_plan=plan)
+
+
+def _plan_from_header(
+    directory: Path,
+    model_class: type[CausalLM],
+    config: ModelConfig,
+    quant: QuantFormat | None,
+) -> QuantPlan | None:
+    """The recipe of a packed 4-bit checkpoint, minus the modules it keeps in 16 bit.
+
+    GPTQ and AWQ tools leave out the layers whose width they cannot pack, such as the per-head
+    gates of a Gated DeltaNet layer, and ``config.json`` does not say so. The header does: such a
+    module stores ``weight`` where the others store ``qweight``. ``None`` when the recipe needs no
+    exception, the architecture has one recipe for all layers, or there are no tensors to look at.
+    """
+    if quant is None or quant.weight_name == "weight" or not model_class.per_module_quant:
+        return None
+    if not any(directory.glob("*.safetensors")):
+        return None
+    manifest = WeightManifest.from_directory(directory)
+    mapping = model_class.weight_mapping(config)
+    plain: set[str] = set()
+    for name in manifest:
+        module = name.removesuffix(".weight")
+        if module == name or len(manifest[name].shape) != 2:
+            continue
+        if f"{module}.{quant.weight_name}" in manifest:
+            continue
+        target = mapping.target(name)
+        if target is not None and target.endswith(".weight"):
+            plain.add(target.removesuffix(".weight"))
+    if not plain:
+        return None
+    rules = tuple(ModuleQuantRule(re.escape(module), None) for module in sorted(plain))
+    return QuantPlan(default=quant, rules=rules)
 
 
 def _bind(model: CausalLM, directory: Path) -> Mapping[str, TensorRef]:
