@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -249,6 +250,11 @@ def test_pack_host_slab_roundtrips_expert_views_on_cpu() -> None:
     torch.testing.assert_close(dn_v, dn, atol=0, rtol=0)
 
 
+def _controller_stats(pool: PagedExpertPool) -> Any:
+    """What the slot controller decided; how the bytes travel (slab or staging ring) may differ."""
+    return replace(pool.stats(), staged_copies=0)
+
+
 @pytest.mark.gpu
 def test_paged_slab_cpp_controller_matches_python_fallback() -> None:
     if not torch.cuda.is_available():
@@ -319,7 +325,7 @@ def test_paged_slab_cpp_controller_matches_python_fallback() -> None:
         assert cpp_pool.hits == py_pool.hits
         assert cpp_pool.misses == py_pool.misses
         assert cpp_pool.evictions == py_pool.evictions
-        assert cpp_pool.stats() == py_pool.stats()
+        assert _controller_stats(cpp_pool) == _controller_stats(py_pool)
 
     for y_cpp, y_py in zip(cpp_outs, py_outs, strict=True):
         torch.testing.assert_close(y_cpp, y_py, atol=0, rtol=0)
@@ -347,7 +353,7 @@ def test_paged_slab_cpp_controller_matches_python_fallback() -> None:
         atol=0,
         rtol=0,
     )
-    assert cpp_pool.stats() == py_pool.stats()
+    assert _controller_stats(cpp_pool) == _controller_stats(py_pool)
     for l_idx in range(num_layers):
         for eid in range(num_experts):
             assert cpp_pool.slot_of(l_idx, eid) == py_pool.slot_of(l_idx, eid)
