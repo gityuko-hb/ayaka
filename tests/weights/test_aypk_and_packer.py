@@ -547,15 +547,14 @@ def test_ayaka_pack_writes_the_file_a_paged_fp8_engine_looks_for(
     assert _param_sha256_map(packed) == _param_sha256_map(expected)
     scales = {n: b for n, b in expected.named_buffers() if n.endswith("_scale")}
     assert scales
-    for name, value in packed.named_buffers():
-        if name in scales:
-            assert torch.equal(value, scales[name])
+    restored = dict(packed.named_buffers())
+    assert all(torch.equal(restored[name], scale) for name, scale in scales.items())
     expert_bytes = sum(p.nbytes for n, p in expected.named_parameters() if ".experts." in n)
     expert_values = sum(p.numel() for n, p in expected.named_parameters() if ".experts." in n)
     assert expert_bytes == expert_values  # one byte each: not expanded to 16 bits
     assert report.source_sha256_hex[:24] == report.output_path.stem
     lease = cast("Any", packed)._aypk_mmap_lease
-    del packed, value
+    del packed, restored
     gc.collect()
     lease.close()
 
