@@ -41,6 +41,11 @@ import torch
 from ayaka.configs.model import ModelConfig
 from ayaka.configs.model_source import RequestFormat
 from ayaka.core.errors import ModelLoadError
+from ayaka.model_loader.packer import (
+    aypk_cache_path,
+    load_model_from_aypk,
+    pack_loaded_model,
+)
 from ayaka.model_loader.source import resolve_source
 from ayaka.models.registry import resolve_model
 from ayaka.ops.backend import load_backend
@@ -53,7 +58,7 @@ from ayaka.weights.quant import read_quant_format
 from ayaka.weights.safetensors import SafetensorsFile
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterable, Mapping
 
     from ayaka.configs.device import DeviceConfig
     from ayaka.configs.model_source import ModelSourceConfig
@@ -81,23 +86,69 @@ _PLAIN_FLOATS: Final = (DType.FP64, DType.FP32, DType.FP16, DType.BF16)
 _UNWRITABLE: Final = "The given buffer is not writable"
 
 
+def _collect_host_param_names(
+    model: CausalLM,
+    target: torch.device,
+    *,
+    offload_experts_to_cpu: bool,
+    offload_dense_mlp_to_cpu: bool,
+) -> set[str]:
+    names: set[str] = set()
+    mod_list = list(cast("Iterable[tuple[str, torch.nn.Module]]", model.named_modules()))
+    if offload_experts_to_cpu:
+        from ayaka.layers.ffn.moe import MoEBlock
+
+        for mod_name, module in mod_list:
+            if isinstance(module, MoEBlock):
+                prefix = f"{mod_name}.experts." if mod_name else "experts."
+                for p_name, _ in module.experts.named_parameters():
+                    names.add(f"{prefix}{p_name}")
+    if offload_dense_mlp_to_cpu and target.type != "cpu":
+        from ayaka.layers.ffn.dense import GatedMLP
+
+        for mod_name, module in mod_list:
+            if isinstance(module, GatedMLP) and module.gate_up_proj.bias is None:
+                prefix = f"{mod_name}." if mod_name else ""
+                for p_name, _ in module.named_parameters():
+                    names.add(f"{prefix}{p_name}")
+    return names
+
+
 def _materialize_model(
     model: CausalLM,
     target: torch.device,
     *,
     offload_experts_to_cpu: bool,
     offload_dense_mlp_to_cpu: bool,
-) -> None:
+    zero_copy_host: bool = False,
+) -> bool:
     """Materialise parameters on ``target``, keeping offloaded MoE/MLP submodules on CPU.
 
-    Prevents large MoE (30B-100B+) or split-MLP models from allocating their full
-    weight footprint on VRAM before ``configure_weight_offload`` attaches host pools.
+    Returns ``True`` when host-offloaded parameters were allocated pinned, ``False`` otherwise.
+    When ``zero_copy_host=True`` and host tensors are not pinned, skips allocating full CPU
+    storage for those parameters so ``load_model_from_aypk`` can bind zero-copy ``mmap`` views.
     """
-    if (not offload_experts_to_cpu and not offload_dense_mlp_to_cpu) or (
-        target.type == "cpu" and not (offload_experts_to_cpu and model.quant_format is not None)
-    ):
+    if target.type == "cpu" and not (offload_experts_to_cpu and model.quant_format is not None):
+        if zero_copy_host:
+            for module in model.modules():
+                for name, param in list(module.named_parameters(recurse=False)):
+                    placeholder = (
+                        torch.empty(param.shape, dtype=param.dtype, device="cpu")
+                        if param.numel() == 0
+                        else torch.empty((), dtype=param.dtype, device="cpu").expand(param.shape)
+                    )
+                    module.register_parameter(
+                        name, torch.nn.Parameter(placeholder, requires_grad=False)
+                    )
+                for name, buf in list(module.named_buffers(recurse=False)):
+                    module.register_buffer(name, torch.empty_like(buf, device="cpu"))
+            return False
         model.to_empty(device=target)
-        return
+        return False
+
+    if not offload_experts_to_cpu and not offload_dense_mlp_to_cpu:
+        model.to_empty(device=target)
+        return False
 
     from ayaka.utils.torch_memory import empty_host_tensor
 
@@ -130,9 +181,9 @@ def _materialize_model(
 
     if not host_params:
         model.to_empty(device=target)
-        return
+        return False
 
-    pin_host = target.type == "cuda"
+    pin_host = target.type == "cuda" and not zero_copy_host
     for module in model.modules():
         for name, param in list(module.named_parameters(recurse=False)):
             if id(param) in host_params:
@@ -141,13 +192,21 @@ def _materialize_model(
                     if fp8_experts and name in ("gate_up_proj", "down_proj")
                     else param.dtype
                 )
-                tensor, _ = empty_host_tensor(
-                    tuple(param.shape),
-                    p_dtype,
-                    pinned=pin_host,
-                    allow_pageable=True,
-                )
-                module.register_parameter(name, torch.nn.Parameter(tensor, requires_grad=False))
+                if zero_copy_host and not pin_host:
+                    # 0-byte strided placeholder on CPU with matching logical shape & dtype;
+                    # replaced in place by zero-copy mmap view in load_model_from_aypk.
+                    placeholder = torch.empty((), dtype=p_dtype, device="cpu").expand(param.shape)
+                    module.register_parameter(
+                        name, torch.nn.Parameter(placeholder, requires_grad=False)
+                    )
+                else:
+                    tensor, _ = empty_host_tensor(
+                        tuple(param.shape),
+                        p_dtype,
+                        pinned=pin_host,
+                        allow_pageable=True,
+                    )
+                    module.register_parameter(name, torch.nn.Parameter(tensor, requires_grad=False))
             else:
                 module.register_parameter(
                     name,
@@ -165,6 +224,7 @@ def _materialize_model(
                 allow_pageable=True,
             )
             exp_mod.register_buffer(sname, scale_t)
+    return pin_host
 
 
 def load_model(
@@ -221,16 +281,89 @@ def load_model(
     target = resolve_device(device.device, capability="model_loader")
 
     model = model_class(config, ops=backend, dtype=device.dtype, device="meta", quant=quant)
-    bound = _bind(model, directory)
-    _materialize_model(
-        model,
-        target,
-        offload_experts_to_cpu=offload_experts_to_cpu,
-        offload_dense_mlp_to_cpu=offload_dense_mlp_to_cpu,
-    )
-    model.tie_weights()
-    model.initialize_buffers()
-    _stream(model, bound)
+    loaded_from_pack = False
+    pack_path: Path | None = None
+    pack_sha: bytes | None = None
+    if source.pack_cache != "off":
+        pack_quant_tag = (
+            "none"
+            if quant is None
+            else f"{quant.producer}:{quant.name}:offload={int(offload_experts_to_cpu)}"
+        )
+        pack_path, pack_sha = aypk_cache_path(
+            directory, compute_dtype=device.dtype, quant_tag=pack_quant_tag
+        )
+        if pack_path.is_file():
+            host_names = _collect_host_param_names(
+                model,
+                target,
+                offload_experts_to_cpu=offload_experts_to_cpu,
+                offload_dense_mlp_to_cpu=offload_dense_mlp_to_cpu,
+            )
+            # On CPU-only loads with pack_cache enabled, every row-major parameter can zero-copy.
+            zc_names = (
+                host_names if target.type != "cpu" else {n for n, _ in model.named_parameters()}
+            )
+            try:
+                _materialize_model(
+                    model,
+                    target,
+                    offload_experts_to_cpu=offload_experts_to_cpu,
+                    offload_dense_mlp_to_cpu=offload_dense_mlp_to_cpu,
+                    zero_copy_host=bool(zc_names),
+                )
+                model.tie_weights()
+                load_model_from_aypk(
+                    model,
+                    pack_path,
+                    expected_source_sha256=pack_sha,
+                    zero_copy_host_params=zc_names,
+                )
+                model.tie_weights()
+                model.initialize_buffers()
+                loaded_from_pack = True
+                logger.info("loaded packed AYPK01 cache %s", pack_path)
+            except ModelLoadError as exc:
+                if source.pack_cache == "require":
+                    raise
+                logger.warning(
+                    "ignoring stale/invalid AYPK01 cache %s (%s); falling back to safetensors",
+                    pack_path,
+                    exc,
+                )
+                model = model_class(
+                    config, ops=backend, dtype=device.dtype, device="meta", quant=quant
+                )
+        elif source.pack_cache == "require":
+            raise ModelLoadError(
+                f"{directory}: pack_cache='require' but packed cache {pack_path} does not exist; "
+                f"run `ayaka pack {directory} --dtype {device.dtype.label}` first",
+                context={"path": str(pack_path)},
+            )
+
+    if not loaded_from_pack:
+        bound = _bind(model, directory)
+        _materialize_model(
+            model,
+            target,
+            offload_experts_to_cpu=offload_experts_to_cpu,
+            offload_dense_mlp_to_cpu=offload_dense_mlp_to_cpu,
+        )
+        model.tie_weights()
+        model.initialize_buffers()
+        _stream(model, bound)
+        if source.pack_cache == "auto" and pack_path is not None and pack_sha is not None:
+            try:
+                pack_loaded_model(
+                    model,
+                    source_dir=directory,
+                    output_path=pack_path,
+                    source_sha256=pack_sha,
+                    quant_mode="none",
+                    fsync=False,
+                )
+            except OSError as exc:
+                logger.warning("could not write AYPK01 cache %s: %s", pack_path, exc)
     model.finalize_weights()
     model.attach_vision_source(directory, lazy=(device.vision_load == "lazy"))
     model.eval()

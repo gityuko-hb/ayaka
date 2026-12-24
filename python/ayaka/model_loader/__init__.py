@@ -16,12 +16,42 @@ from ayaka.utils.lazy_exports import build_lazy_exports
 
 if TYPE_CHECKING:
     from ayaka.model_loader.loader import describe_model, load_model, load_weights
+    from ayaka.model_loader.packer import (
+        PACK_QUANT_MODES,
+        PackQuantMode,
+        PackReport,
+        aypk_cache_path,
+        load_model_from_aypk,
+        pack_checkpoint,
+        pack_loaded_model,
+    )
     from ayaka.model_loader.source import resolve_source
 
-__all__ = ["describe_model", "load_model", "load_weights", "resolve_source"]
+__all__ = [
+    "PACK_QUANT_MODES",
+    "PackQuantMode",
+    "PackReport",
+    "aypk_cache_path",
+    "describe_model",
+    "load_model",
+    "load_model_from_aypk",
+    "load_weights",
+    "pack_checkpoint",
+    "pack_loaded_model",
+    "resolve_source",
+]
 
 _EXPORTS = {
     "loader": ("describe_model", "load_model", "load_weights"),
+    "packer": (
+        "PACK_QUANT_MODES",
+        "PackQuantMode",
+        "PackReport",
+        "aypk_cache_path",
+        "load_model_from_aypk",
+        "pack_checkpoint",
+        "pack_loaded_model",
+    ),
     "source": ("resolve_source",),
 }
 
