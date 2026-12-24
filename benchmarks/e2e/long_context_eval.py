@@ -1,0 +1,1151 @@
+"""Reproducible long-context evaluation, coding-agent, and competitive benchmark harness.
+
+Supports six deterministic modes:
+- ``audit-memory``: LC3 KV breakdown + LC5 unified Pareto frontier across GPUs and 128K-1M.
+- ``checkpoint-sweep``: LC4 fixed-stride vs adaptive recurrent state copy traffic & evictions.
+- ``boundary``: LC1/LC2 exact ``T-1``/``T``/``T+1`` + ``T-N`` input / ``N`` output GPU/CPU test.
+- ``quality``: LC9 seeded multi-needle, conflicting-update, and cross-file dependency tasks.
+- ``coding-agent``: LC10 multi-turn repo session with 90%, 95%, and 99% prefix reuse.
+- ``compare``: LC11 paired alternating sequential engine benchmark with bootstrap 95% CI.
+
+All raw run manifests go to ``benchmarks/results/`` (gitignored). Never modifies repository files.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import dataclasses
+import hashlib
+import inspect
+import json
+import platform
+import random
+import shutil
+import statistics
+import subprocess
+import time
+import urllib.request
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
+
+from ayaka.configs.cache import CacheConfig, KVDtypeMode
+from ayaka.configs.device import DeviceConfig
+from ayaka.configs.engine import EngineConfig
+from ayaka.configs.host_memory import HostMemoryConfig
+from ayaka.configs.model import ModelConfig
+from ayaka.configs.model_source import ModelSourceConfig
+from ayaka.configs.scheduler import SchedulerConfig
+from ayaka.core.errors import InvalidRequestError
+from ayaka.core.params import SamplingParams
+from ayaka.core.request import GenerateRequest
+from ayaka.core.types import RequestId
+from ayaka.engine.long_context_planner import (
+    LONG_CONTEXT_MODES,
+    estimate_kv_breakdown,
+    estimate_recurrent_state_slot_bytes,
+    pareto_frontier,
+    plan_long_context_configurations,
+    select_operating_mode,
+)
+from ayaka.kvcache.state_slots import StateCheckpointStore
+from ayaka.utils.dtypes import COMPUTE_DTYPES
+from ayaka.utils.math_utils import div_ceil
+
+type StateCheckpointPolicy = Literal["fixed", "adaptive"]
+
+_GIB = 1024**3
+_MIB = 1024**2
+_DTYPES = {d.label: d for d in COMPUTE_DTYPES}
+_TARGET_LENGTHS = (131_072, 262_144, 524_288, 1_000_000)
+
+
+def qwen36_35b_a3b_config() -> ModelConfig:
+    """Official Qwen/Qwen3.6-35B-A3B geometry (30 GDN + 10 full attention, 256E top-8)."""
+    return ModelConfig.from_hf_config(
+        {
+            "architectures": ["Qwen3_5MoeForConditionalGeneration"],
+            "tie_word_embeddings": False,
+            "text_config": {
+                "vocab_size": 248320,
+                "hidden_size": 2048,
+                "num_hidden_layers": 40,
+                "full_attention_interval": 4,
+                "layer_types": [
+                    "full_attention" if (i + 1) % 4 == 0 else "linear_attention" for i in range(40)
+                ],
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "partial_rotary_factor": 0.25,
+                "rope_theta": 10_000_000.0,
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 32,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4,
+                "num_experts": 256,
+                "num_experts_per_tok": 8,
+                "moe_intermediate_size": 512,
+                "shared_expert_intermediate_size": 512,
+                "hidden_act": "silu",
+                "rms_norm_eps": 1e-6,
+                "max_position_embeddings": 262144,
+            },
+        }
+    )
+
+
+def qwen38_27b_config() -> ModelConfig:
+    """Official Qwen/Qwen3.8-27B dense geometry (48 GDN + 16 full attention)."""
+    return ModelConfig.from_hf_config(
+        {
+            "architectures": ["Qwen3_5ForConditionalGeneration"],
+            "tie_word_embeddings": False,
+            "text_config": {
+                "vocab_size": 248320,
+                "hidden_size": 5120,
+                "intermediate_size": 17408,
+                "num_hidden_layers": 64,
+                "full_attention_interval": 4,
+                "layer_types": [
+                    "full_attention" if (i + 1) % 4 == 0 else "linear_attention" for i in range(64)
+                ],
+                "num_attention_heads": 24,
+                "num_key_value_heads": 4,
+                "head_dim": 256,
+                "partial_rotary_factor": 0.25,
+                "rope_theta": 10_000_000.0,
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 48,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4,
+                "hidden_act": "silu",
+                "rms_norm_eps": 1e-6,
+                "max_position_embeddings": 262144,
+            },
+        }
+    )
+
+
+def decode_rate_tps(committed_tokens: int, first_token_s: float, last_token_s: float) -> float:
+    """Standard decode rate ``(N - 1) / (t_last - t_first)`` for ``N > 1``."""
+    if committed_tokens <= 1:
+        return 0.0
+    elapsed = last_token_s - first_token_s
+    return (committed_tokens - 1) / elapsed if elapsed > 0.0 else 0.0
+
+
+def paired_ratio_bootstrap_ci(
+    candidate: list[float],
+    baseline: list[float],
+    *,
+    resamples: int = 4000,
+    seed: int = 2026,
+) -> dict[str, float]:
+    """Compute paired median ratio and 95% percentile bootstrap CI over matched rounds."""
+    if len(candidate) != len(baseline) or not candidate:
+        raise ValueError("candidate and baseline must be non-empty lists of equal length")
+    ratios = [c / b for c, b in zip(candidate, baseline, strict=True) if b > 0.0]
+    if not ratios:
+        raise ValueError("baseline values must be positive")
+    point = statistics.median(ratios)
+    rng = random.Random(seed)  # noqa: S311 - deterministic benchmark bootstrap resampling
+    n = len(ratios)
+    boot = sorted(
+        statistics.median(ratios[rng.randrange(n)] for _ in range(n)) for _ in range(resamples)
+    )
+    lo = boot[max(0, int(0.025 * resamples))]
+    hi = boot[min(resamples - 1, int(0.975 * resamples))]
+    return {
+        "n_pairs": float(n),
+        "median_ratio": point,
+        "ci95_low": lo,
+        "ci95_high": hi,
+        "significant_win": 1.0 if lo > 1.0 else 0.0,
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class QualityCase:
+    """One deterministic long-context quality evaluation prompt and expected answer."""
+
+    case_id: str
+    task_kind: str
+    seed: int
+    depth_fraction: float
+    prompt: str
+    expected_answer: str
+
+
+def build_quality_suite(
+    target_chars: int,
+    *,
+    seeds: tuple[int, ...] = (11, 23, 37),
+) -> list[QualityCase]:
+    """Build multi-needle, conflicting-update, and cross-file code dependency cases."""
+    cases: list[QualityCase] = []
+    depths = (0.10, 0.30, 0.50, 0.70, 0.90)
+    filler_line = (
+        "Log entry: worker routine heartbeat confirmed telemetry checksum nominal across shard.\n"
+    )
+    for seed in seeds:
+        rng = random.Random(seed)  # noqa: S311 - deterministic synthetic benchmark generator
+        # 1. Multi-needle retrieval with distractors across 5 depths.
+        needles = [
+            (d, f"KEY_{seed}_{i}", f"{rng.randint(100000, 999999)}") for i, d in enumerate(depths)
+        ]
+        target_depth, target_key, target_val = needles[seed % len(needles)]
+        chunks: list[str] = ["System archive log:\n"]
+        total_lines = max(20, target_chars // len(filler_line))
+        insert_map = {
+            max(1, min(total_lines - 1, int(d * total_lines))): (k, v) for d, k, v in needles
+        }
+        for line_idx in range(total_lines):
+            if line_idx in insert_map:
+                k, v = insert_map[line_idx]
+                chunks.append(f"RECORD {k} = {v}\n")
+            elif line_idx % 17 == 0:
+                chunks.append(f"DISTRACTOR KEY_{seed}_X = {rng.randint(100000, 999999)}\n")
+            else:
+                chunks.append(filler_line)
+        chunks.append(
+            f"\nQuestion: What is the exact numeric value assigned to {target_key}? "
+            "Answer with ONLY the digits.\nAnswer:"
+        )
+        cases.append(
+            QualityCase(
+                case_id=f"multi_needle_s{seed}",
+                task_kind="multi_needle",
+                seed=seed,
+                depth_fraction=target_depth,
+                prompt="".join(chunks),
+                expected_answer=target_val,
+            )
+        )
+
+        # 2. Conflicting update resolution (3 chronological updates; final value must win).
+        v_old = str(rng.randint(1000, 4999))
+        v_mid = str(rng.randint(5000, 7999))
+        v_new = str(rng.randint(8000, 9999))
+        u_lines = max(24, target_chars // len(filler_line))
+        u_parts: list[str] = ["Configuration revision history:\n"]
+        for line_idx in range(u_lines):
+            if line_idx == u_lines // 6:
+                u_parts.append(f"UPDATE v1: DEPLOY_PORT = {v_old}\n")
+            elif line_idx == u_lines // 2:
+                u_parts.append(f"UPDATE v2: DEPLOY_PORT = {v_mid}\n")
+            elif line_idx == (5 * u_lines) // 6:
+                u_parts.append(f"UPDATE v3 (FINAL): DEPLOY_PORT = {v_new}\n")
+            else:
+                u_parts.append(filler_line)
+        u_parts.append(
+            "\nQuestion: What is the FINAL value of DEPLOY_PORT? Answer with ONLY the digits.\n"
+            "Answer:"
+        )
+        cases.append(
+            QualityCase(
+                case_id=f"conflict_update_s{seed}",
+                task_kind="conflicting_update",
+                seed=seed,
+                depth_fraction=5.0 / 6.0,
+                prompt="".join(u_parts),
+                expected_answer=v_new,
+            )
+        )
+
+        # 3. Cross-file repository dependency reasoning.
+        base_num = rng.randint(10, 45)
+        offset_num = rng.randint(5, 30)
+        expected_sum = str(base_num + offset_num)
+        c_lines = max(24, target_chars // len(filler_line))
+        c_parts: list[str] = ["Repository snapshot:\n"]
+        for line_idx in range(c_lines):
+            if line_idx == c_lines // 5:
+                c_parts.append(f"# file: src/constants.py\nBASE_LIMIT = {base_num}\n")
+            elif line_idx == (3 * c_lines) // 5:
+                c_parts.append(
+                    f"# file: src/config.py\nfrom constants import BASE_LIMIT\n"
+                    f"EXTRA_LIMIT = {offset_num}\n"
+                    "TOTAL_LIMIT = BASE_LIMIT + EXTRA_LIMIT\n"
+                )
+            else:
+                c_parts.append(f"# file: src/mod_{line_idx}.py\nVALUE_{line_idx} = {line_idx}\n")
+        c_parts.append(
+            "\nQuestion: What integer does TOTAL_LIMIT evaluate to in src/config.py? "
+            "Answer with ONLY the integer.\nAnswer:"
+        )
+        cases.append(
+            QualityCase(
+                case_id=f"cross_file_code_s{seed}",
+                task_kind="cross_file_dependency",
+                seed=seed,
+                depth_fraction=0.60,
+                prompt="".join(c_parts),
+                expected_answer=expected_sum,
+            )
+        )
+    return cases
+
+
+def _host_env_manifest() -> dict[str, Any]:
+    git_sha = "unknown"
+    git_bin = shutil.which("git")
+    if git_bin is not None:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            git_sha = subprocess.check_output(  # noqa: S603 - fixed git rev-parse arguments
+                [git_bin, "rev-parse", "--short", "HEAD"],
+                cwd=str(Path(__file__).resolve().parent),
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+    info: dict[str, Any] = {
+        "timestamp_utc": datetime.now(UTC).isoformat(),
+        "git_sha": git_sha,
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+        "processor": platform.processor(),
+    }
+    try:
+        import torch
+
+        info["torch"] = torch.__version__
+        info["cuda_version"] = torch.version.cuda
+        info["cuda_available"] = bool(torch.cuda.is_available())
+        if torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(0)
+            info["gpu_name"] = props.name
+            info["gpu_vram_mib"] = int(props.total_memory // _MIB)
+            info["gpu_cc"] = f"{props.major}.{props.minor}"
+    except Exception:
+        info["torch"] = "unavailable"
+    return info
+
+
+def run_audit_memory() -> dict[str, Any]:
+    """Compute exact LC3 KV tables & LC5 Pareto/mode plans across GPUs and 128K-1M."""
+    models = {
+        "Qwen3.6-35B-A3B": (qwen36_35b_a3b_config(), 8.0, 8.0),
+        "Qwen3.8-27B-BF16": (qwen38_27b_config(), 16.0, 16.0),
+        "Qwen3.8-27B-FP8": (qwen38_27b_config(), 8.0, 8.0),
+        "Qwen3.8-27B-INT4": (qwen38_27b_config(), 4.5, 4.5),
+    }
+    kv_tables: dict[str, Any] = {}
+    for label, (cfg, _, _) in models.items():
+        if label.startswith("Qwen3.8-27B-") and label != "Qwen3.8-27B-BF16":
+            continue
+        base_label = "Qwen3.8-27B" if label.startswith("Qwen3.8-27B") else label
+        kv_tables[base_label] = {
+            "state_slot_mib": estimate_recurrent_state_slot_bytes(cfg) / _MIB,
+            "contexts": {},
+        }
+        for ctx in _TARGET_LENGTHS:
+            kv_tables[base_label]["contexts"][str(ctx)] = {}
+            for codec in ("auto", "fp8", "sealkv_k4v4", "sealkv_k4v2", "sealkv_k2v2"):
+                bd = estimate_kv_breakdown(cfg, ctx, codec=codec, chunk_tokens=2048, max_running=1)
+                kv_tables[base_label]["contexts"][str(ctx)][codec] = {
+                    "theoretical_gib": round(bd.theoretical_kv_payload_bytes / _GIB, 4),
+                    "total_device_kv_gib": round(bd.total_device_kv_bytes / _GIB, 4),
+                    "compressed_storage_gib": round(bd.compressed_block_storage_bytes / _GIB, 4),
+                    "metadata_gib": round(bd.quantization_metadata_bytes / _GIB, 4),
+                    "raw_sink_mib": round(bd.raw_sink_bytes / _MIB, 2),
+                    "raw_window_mib": round(bd.raw_window_bytes / _MIB, 2),
+                    "inflight_mib": round(bd.inflight_prefill_bytes / _MIB, 2),
+                    "alignment_mib": round(bd.alignment_overhead_bytes / _MIB, 2),
+                    "effective_bits_per_value": round(bd.effective_bits_per_value, 3),
+                }
+
+    gpu_tiers_gb = (4, 6, 8, 12, 16, 24, 48)
+    unified_plans: dict[str, Any] = {}
+    for label, (cfg, non_exp_b, exp_b) in models.items():
+        unified_plans[label] = {}
+        for vram_gb in gpu_tiers_gb:
+            host_gb = 16 if vram_gb <= 8 else (64 if vram_gb <= 24 else 128)
+            tier_map: dict[str, Any] = {}
+            for ctx in _TARGET_LENGTHS:
+                cands = plan_long_context_configurations(
+                    cfg,
+                    vram_bytes=vram_gb * _GIB,
+                    host_ram_bytes=host_gb * _GIB,
+                    target_context=ctx,
+                    non_expert_bits=non_exp_b,
+                    expert_bits=exp_b,
+                    chunk_sizes=(1024, 2048),
+                    max_running_options=(1,),
+                )
+                front = pareto_frontier(cands)
+                modes = {}
+                for m in LONG_CONTEXT_MODES:
+                    sel = select_operating_mode(cands, m)
+                    modes[m] = (
+                        None
+                        if sel is None
+                        else {
+                            "kv_codec": sel.kv_codec,
+                            "chunk_tokens": sel.chunk_tokens,
+                            "expert_slots": sel.expert_slots,
+                            "expert_residency": round(sel.expert_residency_ratio, 3),
+                            "vram_total_gib": round(sel.vram_total_bytes / _GIB, 3),
+                            "vram_kv_gib": round(sel.vram_kv_bytes / _GIB, 3),
+                            "vram_rotary_mib": round(sel.vram_rotary_bytes / _MIB, 1),
+                            "vram_state_mib": round(sel.vram_state_bytes / _MIB, 1),
+                            "host_ram_gib": round(sel.host_ram_total_bytes / _GIB, 3),
+                            "yarn_factor": sel.yarn_factor,
+                        }
+                    )
+                tier_map[str(ctx)] = {
+                    "feasible_count": sum(1 for c in cands if c.feasible),
+                    "pareto_count": len(front),
+                    "limiting_reasons": sorted(
+                        {c.limiting_budget for c in cands if not c.feasible}
+                    ),
+                    "modes": modes,
+                }
+            unified_plans[label][f"{vram_gb}GB"] = tier_map
+
+    return {
+        "mode": "audit-memory",
+        "environment": _host_env_manifest(),
+        "kv_tables": kv_tables,
+        "unified_plans": unified_plans,
+    }
+
+
+def _plan_blocks_fallback(
+    prompt_blocks: int, *, budget_bytes: int, slot_bytes: int, stride: int, policy: str
+) -> list[int]:
+    if budget_bytes <= 0 or slot_bytes > budget_bytes or prompt_blocks <= 0:
+        return []
+    if policy == "fixed":
+        blocks = [idx for idx in range(prompt_blocks) if (idx + 1) % stride == 0]
+        tail = prompt_blocks - 2
+        if tail >= 0 and tail not in blocks:
+            blocks.append(tail)
+        return sorted(blocks)
+    cap = budget_bytes // slot_bytes
+    if cap <= 0:
+        return []
+    tail = prompt_blocks - 2
+    if cap == 1:
+        return [tail] if tail >= 0 else []
+    selected: list[int] = []
+    if prompt_blocks > stride + 2:
+        selected.append(stride - 1)
+    if cap > 2 and tail > 0:
+        interior_slots = cap - 2
+        budget_stride = max(stride, div_ceil(max(1, prompt_blocks - 2), interior_slots + 1))
+        for idx in range(prompt_blocks - 2):
+            pos1 = idx + 1
+            if idx in selected:
+                continue
+            if pos1 < 4 * stride:
+                depth_stride = stride
+            elif pos1 < 16 * stride:
+                depth_stride = stride * 4
+            elif pos1 < 64 * stride:
+                depth_stride = stride * 16
+            else:
+                depth_stride = stride * 64
+            if pos1 % max(depth_stride, budget_stride) == 0:
+                selected.append(idx)
+    if tail >= 0 and tail not in selected:
+        selected.append(tail)
+    return sorted(selected)
+
+
+def run_checkpoint_sweep() -> dict[str, Any]:
+    """Compare fixed strides vs adaptive recurrent checkpointing at 128K-1M tokens."""
+    models = {
+        "Qwen3.6-35B-A3B": int(61.875 * _MIB),
+        "Qwen3.8-27B": int(147.75 * _MIB),
+    }
+    native_adaptive = "policy" in inspect.signature(StateCheckpointStore.__init__).parameters
+    results: dict[str, Any] = {}
+    for model_name, slot_bytes in models.items():
+        results[model_name] = {}
+        for budget_mib in (512, 2048):
+            budget_bytes = budget_mib * _MIB
+            b_key = f"{budget_mib}MiB"
+            results[model_name][b_key] = {}
+            for ctx in _TARGET_LENGTHS:
+                prompt_blocks = ctx // 16
+                ctx_rows: list[dict[str, Any]] = []
+                for policy, stride in (
+                    ("fixed", 1),
+                    ("fixed", 16),
+                    ("fixed", 64),
+                    ("fixed", 256),
+                    ("fixed", 1024),
+                    ("adaptive", 64),
+                ):
+                    if native_adaptive:
+                        store: Any = StateCheckpointStore(
+                            budget_bytes,
+                            stride_blocks=stride,
+                            **{"policy": policy, "slot_bytes": slot_bytes},
+                        )
+                        plan = store.plan_prompt_checkpoints(prompt_blocks)
+                        for idx in plan:
+                            store.put(
+                                idx.to_bytes(16, "little"),
+                                b"",
+                                slot_bytes,
+                                priority=(1 if idx == prompt_blocks - 2 else 0),
+                            )
+                        st = store.stats()
+                        created = st.checkpoints_created
+                        retained = st.checkpoints_retained
+                        evictions = st.evictions
+                        bytes_copied = st.bytes_copied
+                        retained_bytes = st.current_bytes
+                    else:
+                        store = StateCheckpointStore(budget_bytes, stride_blocks=stride)
+                        plan = _plan_blocks_fallback(
+                            prompt_blocks,
+                            budget_bytes=budget_bytes,
+                            slot_bytes=slot_bytes,
+                            stride=stride,
+                            policy=policy,
+                        )
+                        created = 0
+                        for idx in plan:
+                            if store.put(idx.to_bytes(16, "little"), b"", slot_bytes):
+                                created += 1
+                        retained = store.count
+                        evictions = store.evictions
+                        bytes_copied = created * slot_bytes
+                        retained_bytes = store.current_bytes
+                    ctx_rows.append(
+                        {
+                            "policy": policy,
+                            "stride_blocks": stride,
+                            "checkpoints_created": created,
+                            "checkpoints_retained": retained,
+                            "evictions": evictions,
+                            "bytes_copied_gib": round(bytes_copied / _GIB, 4),
+                            "retained_mib": round(retained_bytes / _MIB, 2),
+                        }
+                    )
+                results[model_name][b_key][str(ctx)] = ctx_rows
+    return {
+        "mode": "checkpoint-sweep",
+        "environment": _host_env_manifest(),
+        "results": results,
+    }
+
+
+def _build_engine_for_eval(
+    model_path: str,
+    *,
+    device: str,
+    dtype_label: str,
+    backends: tuple[str, ...],
+    kv_dtype: KVDtypeMode,
+    max_model_len: int,
+    max_tokens_per_step: int,
+    yarn_auto: bool,
+    yarn_factor: float | None,
+    paged_expert_slots: int,
+    cuda_graph: bool | None,
+    prefix_cache: bool,
+    state_policy: StateCheckpointPolicy,
+    memory_ratio: float,
+    tokenizer: Any = None,
+) -> Any:
+    from ayaka.engine.build import build_engine
+
+    cache_fields = {f.name for f in dataclasses.fields(CacheConfig)}
+    cache_kwargs: dict[str, Any] = {
+        "block_size": 16,
+        "memory_ratio": memory_ratio,
+        "kv_reserve_tokens": max_model_len,
+        "prefix_cache": prefix_cache,
+        "kv_dtype": kv_dtype,
+    }
+    if "state_checkpoint_policy" in cache_fields:
+        cache_kwargs["state_checkpoint_policy"] = state_policy
+
+    engine_fields = {f.name for f in dataclasses.fields(EngineConfig)}
+    engine_kwargs: dict[str, Any] = {
+        "source": ModelSourceConfig(model_path, offline=True),
+        "device": DeviceConfig(
+            device=device,
+            dtype=_DTYPES[dtype_label],
+            backends=backends,
+            cuda_graph=cuda_graph,
+        ),
+        "cache": CacheConfig(**cache_kwargs),
+        "scheduler": SchedulerConfig(max_running=1, max_tokens_per_step=max_tokens_per_step),
+        "host_memory": HostMemoryConfig(paged_expert_slots=paged_expert_slots),
+        "max_model_len": max_model_len,
+    }
+    if "yarn_factor" in engine_fields:
+        engine_kwargs["yarn_factor"] = yarn_factor
+    elif yarn_factor is not None:
+        raise ValueError(
+            "--rope-scaling yarn:<factor> requires YaRN extension support in EngineConfig"
+        )
+    if "auto_yarn" in engine_fields:
+        engine_kwargs["auto_yarn"] = yarn_auto
+    elif yarn_auto:
+        raise ValueError("--rope-scaling yarn:auto requires YaRN extension support in EngineConfig")
+
+    cfg = EngineConfig(**engine_kwargs)
+    return build_engine(cfg, tokenizer=tokenizer)
+
+
+def _run_prompt_timed(
+    engine: Any,
+    req_id: str,
+    *,
+    prompt: str | tuple[int, ...],
+    max_tokens: int,
+    ignore_eos: bool,
+    prefix_cache: bool,
+) -> dict[str, Any]:
+    import torch
+
+    if engine.info.device.startswith("cuda") and torch.cuda.is_available():
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+    req = GenerateRequest(
+        request_id=RequestId(req_id),
+        prompt=prompt,
+        prefix_cache=prefix_cache,
+        sampling=SamplingParams(temperature=0.0, max_tokens=max_tokens, ignore_eos=ignore_eos),
+    )
+    t_start = time.perf_counter()
+    engine.add_request(req, stream=True)
+    first_tok_t: float | None = None
+    last_tok_t: float | None = None
+    out_ids: list[int] = []
+    out_text: list[str] = []
+    final_usage: Any = None
+    finish_reason = None
+    while engine.has_unfinished:
+        outputs = engine.step()
+        now = time.perf_counter()
+        for out in outputs:
+            if out.request_id != RequestId(req_id):
+                continue
+            if out.error is not None:
+                raise RuntimeError(f"generation error: {out.error}")
+            if out.outputs:
+                comp = out.outputs[0]
+                if comp.token_ids:
+                    if first_tok_t is None:
+                        first_tok_t = now
+                    last_tok_t = now
+                    out_ids.extend(int(t) for t in comp.token_ids)
+                if comp.text:
+                    out_text.append(comp.text)
+                if comp.finish_reason is not None:
+                    finish_reason = comp.finish_reason.value
+            if out.finished:
+                final_usage = out.usage
+    if engine.info.device.startswith("cuda") and torch.cuda.is_available():
+        torch.cuda.synchronize()
+        peak_alloc = int(torch.cuda.max_memory_allocated())
+        peak_res = int(torch.cuda.max_memory_reserved())
+    else:
+        peak_alloc = 0
+        peak_res = 0
+    t_end = time.perf_counter()
+    ttft_ms = ((first_tok_t - t_start) * 1000.0) if first_tok_t is not None else 0.0
+    dec_tps = (
+        decode_rate_tps(len(out_ids), first_tok_t, last_tok_t)
+        if first_tok_t is not None and last_tok_t is not None
+        else 0.0
+    )
+    prompt_toks = final_usage.prompt_tokens if final_usage is not None else 0
+    cached_toks = final_usage.cached_tokens if final_usage is not None else 0
+    prefill_toks = max(0, prompt_toks - cached_toks)
+    prefill_tps = (prefill_toks / (ttft_ms / 1000.0)) if ttft_ms > 0.0 else 0.0
+    return {
+        "request_id": req_id,
+        "prompt_tokens": prompt_toks,
+        "cached_tokens": cached_toks,
+        "computed_prefill_tokens": prefill_toks,
+        "committed_output_tokens": len(out_ids),
+        "finish_reason": finish_reason,
+        "ttft_ms": round(ttft_ms, 2),
+        "prefill_tok_per_sec": round(prefill_tps, 2),
+        "decode_tok_per_sec": round(dec_tps, 2),
+        "wall_ms": round((t_end - t_start) * 1000.0, 2),
+        "peak_allocated_mib": round(peak_alloc / _MIB, 2),
+        "peak_reserved_mib": round(peak_res / _MIB, 2),
+        "token_ids": out_ids,
+        "text": "".join(out_text),
+    }
+
+
+def run_boundary_eval(args: argparse.Namespace, *, tokenizer: Any = None) -> dict[str, Any]:
+    """Run controlled exact T-1, T (T-out input + out committed), and T+1 boundary tests."""
+    target_len = int(args.context_len)
+    out_tokens = int(args.output_tokens)
+    in_tokens = target_len - out_tokens
+    if in_tokens < 1:
+        raise ValueError("context_len must be > output_tokens")
+
+    engine = _build_engine_for_eval(
+        args.model,
+        device=args.device,
+        dtype_label=args.dtype,
+        backends=tuple(b.strip() for b in args.backends.split(",") if b.strip()),
+        kv_dtype=args.kv_dtype,
+        max_model_len=target_len,
+        max_tokens_per_step=args.chunk_tokens,
+        yarn_auto=(args.rope_scaling == "yarn:auto"),
+        yarn_factor=(
+            float(args.rope_scaling.split(":", 1)[1])
+            if args.rope_scaling
+            and args.rope_scaling.startswith("yarn:")
+            and args.rope_scaling != "yarn:auto"
+            else None
+        ),
+        paged_expert_slots=args.paged_expert_slots,
+        cuda_graph=args.cuda_graph,
+        prefix_cache=True,
+        state_policy=args.state_checkpoint_policy,
+        memory_ratio=args.memory_ratio,
+        tokenizer=tokenizer,
+    )
+    try:
+        # Build non-repetitive deterministic token stream inside safe vocab range.
+        vocab = engine.model_config.vocab_size
+        lo = 32 if vocab <= 300 else 100
+        span = max(32, min(vocab - lo - 10, 10000))
+        base_ids = [lo + ((i * 7919 + 17) % span) for i in range(in_tokens)]
+        t_minus_1 = _run_prompt_timed(
+            engine,
+            "boundary-t-1",
+            prompt=tuple(base_ids[:-1]),
+            max_tokens=out_tokens,
+            ignore_eos=True,
+            prefix_cache=False,
+        )
+        t_exact = _run_prompt_timed(
+            engine,
+            "boundary-t-exact",
+            prompt=tuple(base_ids),
+            max_tokens=out_tokens,
+            ignore_eos=True,
+            prefix_cache=False,
+        )
+        t_plus_1_rejected = False
+        t_plus_1_error = ""
+        try:
+            engine.add_request(
+                GenerateRequest(
+                    request_id=RequestId("boundary-t-plus-1"),
+                    prompt=tuple(base_ids),
+                    sampling=SamplingParams(temperature=0.0, max_tokens=out_tokens + 1),
+                )
+            )
+        except InvalidRequestError as exc:
+            t_plus_1_rejected = True
+            t_plus_1_error = str(exc)
+
+        bd = estimate_kv_breakdown(
+            engine.model_config,
+            target_len,
+            compute_dtype=_DTYPES[args.dtype],
+            codec=args.kv_dtype,
+            chunk_tokens=args.chunk_tokens,
+        )
+        return {
+            "mode": "boundary",
+            "environment": _host_env_manifest(),
+            "model": args.model,
+            "architecture": engine.model_config.architecture,
+            "original_context": getattr(
+                engine.model_config,
+                "original_context_length",
+                engine.model_config.max_position_embeddings,
+            ),
+            "serving_context": target_len,
+            "rope_scaling": (
+                None
+                if engine.model_config.rope_scaling is None
+                else (
+                    engine.model_config.rope_scaling.cache_tag()
+                    if hasattr(engine.model_config.rope_scaling, "cache_tag")
+                    else repr(engine.model_config.rope_scaling)
+                )
+            ),
+            "kv_dtype": args.kv_dtype,
+            "planner_kv_mib": round(bd.total_device_kv_bytes / _MIB, 2),
+            "t_minus_1": {k: v for k, v in t_minus_1.items() if k not in ("token_ids", "text")},
+            "t_exact": {k: v for k, v in t_exact.items() if k not in ("token_ids", "text")},
+            "t_plus_1_rejected": t_plus_1_rejected,
+            "t_plus_1_error": t_plus_1_error,
+            "passed": (
+                t_exact["prompt_tokens"] == in_tokens
+                and t_exact["committed_output_tokens"] == out_tokens
+                and t_minus_1["committed_output_tokens"] == out_tokens
+                and t_plus_1_rejected
+            ),
+        }
+    finally:
+        engine.shutdown()
+
+
+def run_coding_agent_eval(args: argparse.Namespace, *, tokenizer: Any = None) -> dict[str, Any]:
+    """Measure cold repo ingestion vs 90%, 95%, and 99% warm prefix reuse turns + parity."""
+    target_len = int(args.context_len)
+    out_tokens = int(args.output_tokens)
+    prompt_len = target_len - out_tokens
+    engine = _build_engine_for_eval(
+        args.model,
+        device=args.device,
+        dtype_label=args.dtype,
+        backends=tuple(b.strip() for b in args.backends.split(",") if b.strip()),
+        kv_dtype=args.kv_dtype,
+        max_model_len=target_len,
+        max_tokens_per_step=args.chunk_tokens,
+        yarn_auto=(args.rope_scaling == "yarn:auto"),
+        yarn_factor=(
+            float(args.rope_scaling.split(":", 1)[1])
+            if args.rope_scaling
+            and args.rope_scaling.startswith("yarn:")
+            and args.rope_scaling != "yarn:auto"
+            else None
+        ),
+        paged_expert_slots=args.paged_expert_slots,
+        cuda_graph=args.cuda_graph,
+        prefix_cache=True,
+        state_policy=args.state_checkpoint_policy,
+        memory_ratio=args.memory_ratio,
+        tokenizer=tokenizer,
+    )
+    try:
+        vocab = engine.model_config.vocab_size
+        lo = 32 if vocab <= 300 else 120
+        span = max(32, min(vocab - lo - 10, 12000))
+        append_suffix_len = min(128, max(16, (prompt_len // 16) * 16 // 8))
+        repo_len = max(32, ((prompt_len - append_suffix_len) // 16) * 16)
+        repo_tokens = tuple(lo + ((i * 65537 + 31) % span) for i in range(repo_len))
+        cold = _run_prompt_timed(
+            engine,
+            "agent-cold-ingest",
+            prompt=repo_tokens,
+            max_tokens=out_tokens,
+            ignore_eos=True,
+            prefix_cache=True,
+        )
+        # Build all turn prompts in descending prefix-reuse order and run ALL warm turns before
+        # cold parity references so cold uncached runs never evict the hot repository prefix.
+        turn_specs: list[tuple[str, int, tuple[int, ...]]] = []
+        append_suffix = tuple(lo + (((i + 100) * 4099) % span) for i in range(append_suffix_len))
+        turn_specs.append(("append_128", 100, repo_tokens + append_suffix))
+        for pct in (99, 95, 90):
+            keep = (repo_len * pct // 100) // 16 * 16
+            keep = max(16, min(repo_len - 16, keep))
+            suffix_len = repo_len - keep
+            suffix = tuple(lo + (((i + pct) * 4099) % span) for i in range(suffix_len))
+            turn_specs.append((f"reuse_{pct}", pct, repo_tokens[:keep] + suffix))
+
+        warm_results: list[tuple[str, int, tuple[int, ...], dict[str, Any]]] = []
+        for label, pct, turn_prompt in turn_specs:
+            warm = _run_prompt_timed(
+                engine,
+                f"agent-warm-{label}",
+                prompt=turn_prompt,
+                max_tokens=out_tokens,
+                ignore_eos=True,
+                prefix_cache=True,
+            )
+            warm_results.append((label, pct, turn_prompt, warm))
+
+        turns: list[dict[str, Any]] = []
+        for label, pct, turn_prompt, warm in warm_results:
+            ref = _run_prompt_timed(
+                engine,
+                f"agent-cold-ref-{label}",
+                prompt=turn_prompt,
+                max_tokens=out_tokens,
+                ignore_eos=True,
+                prefix_cache=False,
+            )
+            turns.append(
+                {
+                    "turn": label,
+                    "target_reuse_pct": pct,
+                    "actual_reuse_pct": round(100.0 * warm["cached_tokens"] / len(turn_prompt), 2),
+                    "cached_tokens": warm["cached_tokens"],
+                    "incremental_prefill_tokens": warm["computed_prefill_tokens"],
+                    "warm_ttft_ms": warm["ttft_ms"],
+                    "cold_ref_ttft_ms": ref["ttft_ms"],
+                    "ttft_speedup": round(ref["ttft_ms"] / max(warm["ttft_ms"], 1e-3), 2),
+                    "decode_tok_per_sec": warm["decode_tok_per_sec"],
+                    "greedy_parity": warm["token_ids"] == ref["token_ids"],
+                }
+            )
+        return {
+            "mode": "coding-agent",
+            "environment": _host_env_manifest(),
+            "model": args.model,
+            "context_len": target_len,
+            "kv_dtype": args.kv_dtype,
+            "cold_ingest": {k: v for k, v in cold.items() if k not in ("token_ids", "text")},
+            "turns": turns,
+        }
+    finally:
+        engine.shutdown()
+
+
+def run_quality_eval(args: argparse.Namespace) -> dict[str, Any]:
+    """Run deterministic multi-needle, conflicting-update, and cross-file dependency tasks."""
+    target_len = int(args.context_len)
+    # Approximate ~3.5 chars per token so rendered prompt stays within target_len - 128.
+    target_chars = max(512, int((target_len - 128) * 3.2))
+    cases = build_quality_suite(target_chars)
+    engine = _build_engine_for_eval(
+        args.model,
+        device=args.device,
+        dtype_label=args.dtype,
+        backends=tuple(b.strip() for b in args.backends.split(",") if b.strip()),
+        kv_dtype=args.kv_dtype,
+        max_model_len=target_len,
+        max_tokens_per_step=args.chunk_tokens,
+        yarn_auto=(args.rope_scaling == "yarn:auto"),
+        yarn_factor=(
+            float(args.rope_scaling.split(":", 1)[1])
+            if args.rope_scaling
+            and args.rope_scaling.startswith("yarn:")
+            and args.rope_scaling != "yarn:auto"
+            else None
+        ),
+        paged_expert_slots=args.paged_expert_slots,
+        cuda_graph=args.cuda_graph,
+        prefix_cache=False,
+        state_policy=args.state_checkpoint_policy,
+        memory_ratio=args.memory_ratio,
+    )
+    try:
+        rows: list[dict[str, Any]] = []
+        for case in cases:
+            res = _run_prompt_timed(
+                engine,
+                case.case_id,
+                prompt=case.prompt,
+                max_tokens=24,
+                ignore_eos=False,
+                prefix_cache=False,
+            )
+            hit = case.expected_answer in res["text"]
+            rows.append(
+                {
+                    "case_id": case.case_id,
+                    "task_kind": case.task_kind,
+                    "depth_fraction": case.depth_fraction,
+                    "prompt_tokens": res["prompt_tokens"],
+                    "expected": case.expected_answer,
+                    "output_snippet": res["text"].strip()[:64],
+                    "exact_match": hit,
+                    "ttft_ms": res["ttft_ms"],
+                    "decode_tok_per_sec": res["decode_tok_per_sec"],
+                }
+            )
+        by_task: dict[str, float] = {}
+        for kind in sorted({r["task_kind"] for r in rows}):
+            sub = [r for r in rows if r["task_kind"] == kind]
+            by_task[kind] = round(sum(1 for r in sub if r["exact_match"]) / len(sub), 3)
+        overall = round(sum(1 for r in rows if r["exact_match"]) / max(len(rows), 1), 3)
+        return {
+            "mode": "quality",
+            "environment": _host_env_manifest(),
+            "model": args.model,
+            "context_len": target_len,
+            "kv_dtype": args.kv_dtype,
+            "overall_accuracy": overall,
+            "accuracy_by_task": by_task,
+            "cases": rows,
+        }
+    finally:
+        engine.shutdown()
+
+
+def _http_stream_completion(
+    base_url: str, model_name: str, prompt: str, max_tokens: int, timeout_s: float
+) -> dict[str, Any]:
+    """Time one SSE streaming request against an OpenAI-compatible ``/v1/completions`` endpoint."""
+    url = base_url.rstrip("/") + "/v1/completions"
+    if not url.startswith(("http://", "https://")):
+        raise ValueError(f"endpoint URL must use http:// or https://, got {base_url!r}")
+    payload = json.dumps(
+        {
+            "model": model_name,
+            "prompt": prompt,
+            "max_tokens": max_tokens,
+            "temperature": 0.0,
+            "stream": True,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(  # noqa: S310 - scheme validated above
+        url, data=payload, headers={"Content-Type": "application/json"}
+    )
+    t0 = time.perf_counter()
+    first_t: float | None = None
+    last_t: float | None = None
+    chunks = 0
+    text_parts: list[str] = []
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:  # noqa: S310 - scheme validated above
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            body = line[5:].strip()
+            if body == "[DONE]":
+                break
+            data = json.loads(body)
+            delta = (data.get("choices") or [{}])[0].get("text", "")
+            if delta:
+                now = time.perf_counter()
+                if first_t is None:
+                    first_t = now
+                last_t = now
+                chunks += 1
+                text_parts.append(delta)
+    t_end = time.perf_counter()
+    ttft_ms = ((first_t - t0) * 1000.0) if first_t is not None else 0.0
+    dec_tps = (
+        decode_rate_tps(chunks, first_t, last_t)
+        if first_t is not None and last_t is not None
+        else 0.0
+    )
+    return {
+        "chunks": chunks,
+        "ttft_ms": round(ttft_ms, 2),
+        "decode_tok_per_sec": round(dec_tps, 2),
+        "wall_ms": round((t_end - t0) * 1000.0, 2),
+        "text_sha256": hashlib.sha256("".join(text_parts).encode("utf-8")).hexdigest()[:16],
+    }
+
+
+def run_compare_eval(args: argparse.Namespace) -> dict[str, Any]:
+    """Paired alternating sequential HTTP race (Ayaka vs Strata/Seppia/vLLM)."""
+    if not args.ayaka_url or not args.competitor_url:
+        raise ValueError("--ayaka-url and --competitor-url are required for --mode compare")
+    rounds = max(5, int(args.rounds))
+    prompt = "def solve(x):\n    return x * 2 + 1\n" * max(1, int(args.context_len) // 16)
+    # Warmup both engines sequentially.
+    _http_stream_completion(args.ayaka_url, args.model, prompt, 16, args.timeout)
+    _http_stream_completion(
+        args.competitor_url, args.competitor_model or args.model, prompt, 16, args.timeout
+    )
+
+    ayaka_runs: list[dict[str, Any]] = []
+    comp_runs: list[dict[str, Any]] = []
+    for idx in range(rounds):
+        order = ("ayaka", "competitor") if idx % 2 == 0 else ("competitor", "ayaka")
+        for who in order:
+            if who == "ayaka":
+                ayaka_runs.append(
+                    _http_stream_completion(
+                        args.ayaka_url, args.model, prompt, args.output_tokens, args.timeout
+                    )
+                )
+            else:
+                comp_runs.append(
+                    _http_stream_completion(
+                        args.competitor_url,
+                        args.competitor_model or args.model,
+                        prompt,
+                        args.output_tokens,
+                        args.timeout,
+                    )
+                )
+    dec_ci = paired_ratio_bootstrap_ci(
+        [r["decode_tok_per_sec"] for r in ayaka_runs],
+        [r["decode_tok_per_sec"] for r in comp_runs],
+    )
+    ttft_ci = paired_ratio_bootstrap_ci(
+        [r["ttft_ms"] for r in comp_runs],
+        [r["ttft_ms"] for r in ayaka_runs],
+    )
+    return {
+        "mode": "compare",
+        "environment": _host_env_manifest(),
+        "competitor_name": args.competitor_name,
+        "rounds": rounds,
+        "ayaka_runs": ayaka_runs,
+        "competitor_runs": comp_runs,
+        "decode_speedup_ci95": dec_ci,
+        "ttft_speedup_ci95": ttft_ci,
+        "verdict": "WIN" if dec_ci["significant_win"] > 0.5 else "INCONCLUSIVE_OR_LOSS",
+    }
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Ayaka long-context evaluation and benchmark harness.")
+    p.add_argument(
+        "--mode",
+        choices=(
+            "audit-memory",
+            "checkpoint-sweep",
+            "boundary",
+            "coding-agent",
+            "quality",
+            "compare",
+        ),
+        required=True,
+    )
+    p.add_argument("--model", default="", help="Local checkpoint directory or served model name.")
+    p.add_argument("--device", default="cuda", help="cpu, cuda, or cuda:N")
+    p.add_argument("--dtype", choices=sorted(_DTYPES), default="bf16")
+    p.add_argument("--backends", default="torch")
+    p.add_argument(
+        "--kv-dtype",
+        choices=("auto", "fp8", "sealkv_k4v4", "sealkv_k4v2", "sealkv_k2v2"),
+        default="auto",
+    )
+    p.add_argument("--context-len", type=int, default=8192)
+    p.add_argument("--output-tokens", type=int, default=64)
+    p.add_argument("--chunk-tokens", type=int, default=2048)
+    p.add_argument("--rope-scaling", default=None, help="yarn:auto, yarn:2.0, or yarn:4.0")
+    p.add_argument("--paged-expert-slots", type=int, default=0)
+    p.add_argument("--cuda-graph", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--state-checkpoint-policy", choices=("adaptive", "fixed"), default="adaptive")
+    p.add_argument("--memory-ratio", type=float, default=0.88)
+    p.add_argument("--ayaka-url", default="")
+    p.add_argument("--competitor-url", default="")
+    p.add_argument("--competitor-name", default="competitor")
+    p.add_argument("--competitor-model", default="")
+    p.add_argument("--rounds", type=int, default=5)
+    p.add_argument("--timeout", type=float, default=300.0)
+    p.add_argument(
+        "--out", type=Path, default=None, help="Output JSON path under benchmarks/results/"
+    )
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+    if args.mode == "audit-memory":
+        report = run_audit_memory()
+    elif args.mode == "checkpoint-sweep":
+        report = run_checkpoint_sweep()
+    elif args.mode == "boundary":
+        report = run_boundary_eval(args)
+    elif args.mode == "coding-agent":
+        report = run_coding_agent_eval(args)
+    elif args.mode == "quality":
+        report = run_quality_eval(args)
+    else:
+        report = run_compare_eval(args)
+
+    text = json.dumps(report, indent=2, default=asdict)
+    if args.out is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(text + "\n", encoding="utf-8")
+    else:
+        print(text)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -22,12 +22,25 @@ if TYPE_CHECKING:
     from ayaka.engine.core import EngineCore
     from ayaka.engine.input import InputProcessor
     from ayaka.engine.llm import LLM
+    from ayaka.engine.long_context_planner import (
+        LONG_CONTEXT_MODES,
+        KVMemoryBreakdown,
+        LongContextMode,
+        UnifiedPlanCandidate,
+        estimate_kv_breakdown,
+        estimate_model_weights_bytes,
+        estimate_recurrent_state_slot_bytes,
+        pareto_frontier,
+        plan_long_context_configurations,
+        select_operating_mode,
+    )
     from ayaka.engine.output import OutputProcessor
     from ayaka.engine.recorder import SessionRecorder
     from ayaka.engine.seam import EngineClient, EngineHealth, EngineInfo, EngineState
 
 __all__ = [
     "LLM",
+    "LONG_CONTEXT_MODES",
     "AsyncLLM",
     "EngineClient",
     "EngineCore",
@@ -36,11 +49,20 @@ __all__ = [
     "EnginePlan",
     "EngineState",
     "InputProcessor",
+    "KVMemoryBreakdown",
+    "LongContextMode",
     "OutputProcessor",
     "RequestStream",
     "SessionRecorder",
+    "UnifiedPlanCandidate",
     "build_engine",
+    "estimate_kv_breakdown",
+    "estimate_model_weights_bytes",
+    "estimate_recurrent_state_slot_bytes",
+    "pareto_frontier",
     "plan_engine",
+    "plan_long_context_configurations",
+    "select_operating_mode",
 ]
 
 _EXPORTS = {
@@ -49,6 +71,18 @@ _EXPORTS = {
     "core": ("EngineCore",),
     "input": ("InputProcessor",),
     "llm": ("LLM",),
+    "long_context_planner": (
+        "LONG_CONTEXT_MODES",
+        "KVMemoryBreakdown",
+        "LongContextMode",
+        "UnifiedPlanCandidate",
+        "estimate_kv_breakdown",
+        "estimate_model_weights_bytes",
+        "estimate_recurrent_state_slot_bytes",
+        "pareto_frontier",
+        "plan_long_context_configurations",
+        "select_operating_mode",
+    ),
     "output": ("OutputProcessor",),
     "recorder": ("SessionRecorder",),
     "seam": ("EngineClient", "EngineHealth", "EngineInfo", "EngineState"),
