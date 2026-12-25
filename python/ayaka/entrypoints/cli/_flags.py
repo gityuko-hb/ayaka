@@ -292,6 +292,12 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         help="keep the vision encoder resident (eager) or load it only for uncached images (lazy)",
     )
     where.add_argument(
+        "--reprofile",
+        action="store_true",
+        default=False,
+        help="force fresh GPU startup memory measurement instead of reusing a cached profile",
+    )
+    where.add_argument(
         "--no-prefix-cache",
         dest="prefix_cache",
         action="store_false",
@@ -366,11 +372,34 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         help="VRAM slots for In-Graph PagedExpertPool on MoE models; 0 keeps experts resident (0)",
     )
     where.add_argument(
+        "--expert-pin-mode",
+        choices=("auto", "staging", "all"),
+        default="auto",
+        help="how offloaded MoE experts are held in host RAM: all (page-locked: fastest misses), "
+        "staging (pageable, copied through a pinned ring of at most 96 MiB: least locked RAM), or "
+        "auto (all when the experts fit 65%% of the usable RAM, else staging) (auto)",
+    )
+    where.add_argument(
+        "--expert-warmup",
+        choices=("async", "lazy", "none"),
+        default="async",
+        help="PagedExpertPool startup warm-up: async (pipelined non-blocking DMA), lazy/none "
+        "(stage experts on demand with 0 startup copy) (async)",
+    )
+    where.add_argument(
         "--mlp-vram-fraction",
         type=float,
         default=1.0,
         metavar="F",
         help="fraction of dense GatedMLP channels kept in VRAM via SplitGatedMLP, in [0, 1] (1.0)",
+    )
+    where.add_argument(
+        "--embed-offload",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="keep the token embedding table in host RAM and copy one step's rows to the GPU: on, "
+        "off, or auto (on with --paged-expert-slots); only for untied tables of the supported "
+        "architectures (auto)",
     )
     _scheduling_flags(command)
     _speculative_flags(command)

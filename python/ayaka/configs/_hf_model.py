@@ -44,6 +44,21 @@ SLIDING_WINDOW_ARCHITECTURES: Final = frozenset(
     }
 )
 
+#: Qwen3.5 / 3.6 / 3.8 hybrid Gated DeltaNet + full-attention architectures.
+_QWEN3_5_ARCHITECTURES: Final = frozenset(
+    {
+        "Qwen3_5ForConditionalGeneration",
+        "Qwen3_5MoeForConditionalGeneration",
+    }
+)
+
+_PARTIAL_ROTARY_DEFAULT: Final = {
+    "Qwen3_5ForConditionalGeneration": 0.25,
+    "Qwen3_5MoeForConditionalGeneration": 0.25,
+}
+
+_QWEN3_5_DEFAULT_MROPE_SECTION: Final = (11, 11, 10)
+
 _HF_KEYS: Final[dict[str, tuple[str, ...]]] = {
     "vocab_size": ("vocab_size",),
     "hidden_size": ("hidden_size", "n_embd"),
@@ -98,7 +113,7 @@ def _hf_sliding_window(config: Mapping[str, object], num_layers: int) -> int | N
 
 
 def _hf_experts(
-    config: Mapping[str, object], num_layers: int, intermediate_size: object
+    config: Mapping[str, object], num_layers: int, intermediate_size: object, architecture: str
 ) -> dict[str, Any]:
     experts = config.get(
         "num_experts", config.get("num_local_experts", config.get("n_routed_experts"))
@@ -119,11 +134,12 @@ def _hf_experts(
     dense = tuple(
         layer for layer in range(num_layers) if layer in listed or (layer + 1) % step_value
     )
+    default_norm_topk = architecture == "Qwen3_5MoeForConditionalGeneration"
     return {
         "num_experts": experts,
         "experts_per_token": config.get("num_experts_per_tok", config.get("experts_per_token", 0)),
         "moe_intermediate_size": config.get("moe_intermediate_size") or intermediate_size,
-        "norm_topk_prob": config.get("norm_topk_prob", False),
+        "norm_topk_prob": config.get("norm_topk_prob", default_norm_topk),
         "dense_layers": dense,
         "num_shared_experts": config.get("n_shared_experts", 0) or 0,
     }
@@ -142,9 +158,10 @@ def _hf_rope_branch(
         theta = _ROPE_THETA_DEFAULT.get(architecture)
     if theta is None:
         return None, None, 1.0
-    partial = config.get("partial_rotary_factor", raw.get("partial_rotary_factor", 1.0))
+    default_partial = _PARTIAL_ROTARY_DEFAULT.get(architecture, 1.0)
+    partial = config.get("partial_rotary_factor", raw.get("partial_rotary_factor", default_partial))
     scaling = RopeScaling.from_hf(raw, max_position_embeddings=max_positions)
-    partial_val = 1.0 if partial is None else float(cast("float", partial))
+    partial_val = default_partial if partial is None else float(cast("float", partial))
     if not (0.0 < partial_val <= 1.0):
         raise ConfigError(
             "model.partial_rotary_factor",
@@ -189,12 +206,15 @@ def _hf_rope(config: Mapping[str, object], architecture: str, max_positions: int
         scaling_raw = config.get("rope_scaling")
         raw = cast("Mapping[str, object]", scaling_raw) if isinstance(scaling_raw, Mapping) else {}
     theta, parsed_scaling, partial = _hf_rope_branch(raw, config, architecture, max_positions)
-    section_raw = raw.get("mrope_section")
-    mrope_section = (
-        tuple(int(x) for x in cast("Sequence[int]", section_raw))
-        if isinstance(section_raw, Sequence) and not isinstance(section_raw, str)
-        else ()
-    )
+    section_raw = raw.get("mrope_section", config.get("mrope_section"))
+    if isinstance(section_raw, Sequence) and not isinstance(section_raw, str):
+        mrope_section = tuple(int(x) for x in cast("Sequence[int]", section_raw))
+    elif architecture in _QWEN3_5_ARCHITECTURES:
+        mrope_section = _QWEN3_5_DEFAULT_MROPE_SECTION
+    else:
+        mrope_section = ()
+    default_interleaved = architecture in _QWEN3_5_ARCHITECTURES
+    mrope_interleaved_raw = raw.get("mrope_interleaved", config.get("mrope_interleaved"))
     return {
         "rope_theta": theta,
         "rope_scaling": parsed_scaling,
@@ -202,15 +222,30 @@ def _hf_rope(config: Mapping[str, object], architecture: str, max_positions: int
         "full_rope_theta": None,
         "full_rope_scaling": None,
         "full_partial_rotary_factor": 1.0,
-        "mrope_interleaved": bool(raw.get("mrope_interleaved", False)),
+        "mrope_interleaved": default_interleaved
+        if mrope_interleaved_raw is None
+        else bool(mrope_interleaved_raw),
         "mrope_section": mrope_section,
     }
 
 
-def _layer_types(config: Mapping[str, object]) -> tuple[str, ...]:
+def _layer_types(
+    config: Mapping[str, object], architecture: str, num_layers: int
+) -> tuple[str, ...]:
     raw = config.get("layer_types")
     if isinstance(raw, Sequence) and not isinstance(raw, str):
         return tuple(str(x) for x in cast("Sequence[object]", raw))
+    if architecture in _QWEN3_5_ARCHITECTURES:
+        interval_raw = config.get("full_attention_interval", 4)
+        interval = require_int(
+            4 if interval_raw is None else interval_raw,
+            "model.full_attention_interval",
+            minimum=1,
+        )
+        return tuple(
+            "linear_attention" if (layer + 1) % interval else "full_attention"
+            for layer in range(num_layers)
+        )
     return ()
 
 
@@ -298,8 +333,10 @@ def parse_hf_model_fields(raw_config: Mapping[str, object]) -> dict[str, Any]:
         "attention_bias": cast("bool", config.get("attention_bias", False)),
         "mlp_bias": cast("bool", config.get("mlp_bias", False)),
         "sliding_window": _hf_sliding_window(config, num_layers),
-        "layer_types": _layer_types(config),
-        "attn_output_gate": bool(config.get("attn_output_gate", False)),
+        "layer_types": _layer_types(config, architecture, num_layers),
+        "attn_output_gate": bool(
+            config.get("attn_output_gate", architecture in _QWEN3_5_ARCHITECTURES)
+        ),
         "linear_num_key_heads": int(cast("int", config.get("linear_num_key_heads") or 0)),
         "linear_num_value_heads": int(cast("int", config.get("linear_num_value_heads") or 0)),
         "linear_key_head_dim": int(cast("int", config.get("linear_key_head_dim") or 0)),
@@ -346,5 +383,5 @@ def parse_hf_model_fields(raw_config: Mapping[str, object]) -> dict[str, Any]:
             )
         ),
         **rope_fields,
-        **_hf_experts(config, num_layers, found["intermediate_size"]),
+        **_hf_experts(config, num_layers, found["intermediate_size"], architecture),
     }

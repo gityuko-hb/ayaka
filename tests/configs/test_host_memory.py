@@ -40,6 +40,11 @@ def test_host_memory_config_validation() -> None:
         HostMemoryConfig(host_codec="invalid")  # type: ignore[arg-type]
     assert HostMemoryConfig(host_codec="fp8").host_codec == "fp8"
     assert HostMemoryConfig(host_codec="wht_int4").host_codec == "wht_int4"
+    assert HostMemoryConfig().offload_embed_to_host is None
+    assert HostMemoryConfig(offload_embed_to_host=True).offload_embed_to_host is True
+    assert HostMemoryConfig(offload_embed_to_host=False).offload_embed_to_host is False
+    with pytest.raises(TypeError, match="offload_embed_to_host"):
+        HostMemoryConfig(offload_embed_to_host="yes")  # type: ignore[arg-type]
 
 
 def test_engine_config_carries_host_memory() -> None:

@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 from ayaka.core.errors import ConfigError
 from ayaka.engine.profile import (
     ProfileKey,
+    StartupProfile,
     StartupReport,
     measure_startup,
     profile_save_issues,
@@ -26,6 +27,7 @@ from ayaka.memory.budget import MemoryBudget
 
 if TYPE_CHECKING:
     from ayaka.configs.engine import EngineConfig
+    from ayaka.device.context import Device
     from ayaka.execution.runner import ModelRunner
     from ayaka.kvcache.storage.pool import KVPool, LatentKVPool, RecurrentStatePool
     from ayaka.memory.budget import BudgetPlan
@@ -33,6 +35,77 @@ if TYPE_CHECKING:
 __all__ = ["sampled_rows", "startup_run", "verify_buckets"]
 
 logger = logging.getLogger(__name__)
+
+_EXPERT_CACHE_BUFFERS = frozenset(
+    {
+        "_expert_gate_up_cache",
+        "_expert_down_cache",
+        "_expert_gate_up_scale_cache",
+        "_expert_down_scale_cache",
+        "_expert_slot_table_cache",
+    }
+)
+
+
+def _live_device_weights_bytes(runner: ModelRunner, device: Device, fallback: int) -> int:
+    """Actual parameter + resident vision + expert-cache bytes allocated on ``device``."""
+    model = getattr(runner, "model", None)
+    if model is None or not hasattr(model, "parameters"):
+        return fallback
+    dev_type = device.torch_device.type
+    total = sum(p.nbytes for p in model.parameters() if p.device.type == dev_type)
+    if hasattr(model, "vision_loaded") and model.vision_loaded():
+        total += int(model.vision_weight_bytes())
+    if hasattr(model, "named_buffers"):
+        total += sum(
+            buf.nbytes
+            for name, buf in model.named_buffers()
+            if name in _EXPERT_CACHE_BUFFERS and buf.device.type == dev_type
+        )
+    return int(total)
+
+
+def _can_reuse_cached_profile(
+    cached: StartupProfile | None,
+    *,
+    key: ProfileKey,
+    chunk_tokens: int,
+    reprofile: bool,
+) -> bool:
+    if reprofile or cached is None:
+        return False
+    return cached.key == key and cached.activation_tokens >= chunk_tokens
+
+
+def _build_budget(
+    baseline: int,
+    profile: StartupProfile,
+    *,
+    draft_bytes: int,
+    state_bytes: int,
+    lazy_workspace: bool,
+) -> MemoryBudget:
+    budget = MemoryBudget(baseline)
+    budget.reserve("weights", min(profile.weights_bytes, budget.free_bytes))
+    if draft_bytes > 0:
+        budget.reserve("draft", min(draft_bytes, budget.free_bytes))
+    budget.reserve("kv", min(profile.kv_bytes, budget.free_bytes))
+    if state_bytes:
+        budget.reserve("state", min(state_bytes, budget.free_bytes))
+    budget.reserve("runtime", min(profile.runtime_bytes, budget.free_bytes))
+    if lazy_workspace:
+        # Cached-profile fast path skips dummy prefill, so cuBLAS/activation scratch is not
+        # allocated yet; reserve the full workspace + sampling ceiling as lazy reserve.
+        budget.reserve(
+            "reserve",
+            min(profile.sampling_peak_bytes + profile.workspace_bytes, budget.free_bytes),
+        )
+    else:
+        retained = profile.workspace_bytes - profile.released_activation_bytes
+        reserve = profile.sampling_peak_bytes + profile.released_activation_bytes
+        budget.reserve("workspace", min(retained, budget.free_bytes))
+        budget.reserve("reserve", min(reserve, budget.free_bytes))
+    return budget
 
 
 def startup_run(
@@ -48,11 +121,15 @@ def startup_run(
     chunk_tokens: int,
     running: int,
     draft_bytes: int = 0,
+    cached_profile: StartupProfile | None = None,
 ) -> StartupReport:
-    """Measure, capture the graphs, fill the ledger and check it against the device (GPU only).
+    """Measure (or reuse cached profile), capture graphs, fill the ledger and reconcile (GPU only).
 
     ``draft_bytes`` are the weights of a speculative drafter loaded beside the model: the ledger
-    holds them apart from the model's own, so the reconciliation counts them once.
+    holds them apart from the model's own, so the reconciliation counts them once. When
+    ``cached_profile`` matches ``key`` and covers ``chunk_tokens`` (and ``config.device.reprofile``
+    is ``False``), the expensive dummy prefill measurement is skipped and verified against
+    :func:`reconcile`; any mismatch automatically falls back to a live :func:`measure_startup`.
     """
     from ayaka.device.context import Device
     from ayaka.kvcache.sealkv import SEALKV_CODECS
@@ -71,40 +148,86 @@ def startup_run(
         layer_id: (buf._replace(codec=RAW_CODEC) if buf.codec in SEALKV_CODECS else buf)
         for layer_id, buf in runner.kv_buffers.items()
     }
-    profile = measure_startup(
-        runner.model,
-        measure_kv_buffers,
+
+    def _run_live_measure() -> StartupProfile:
+        return measure_startup(
+            runner.model,
+            measure_kv_buffers,
+            key=key,
+            device=target,
+            baseline_bytes=baseline,
+            baseline_reserved_bytes=baseline_reserved,
+            kv_bytes=kv_total_bytes,
+            extra_weights_bytes=draft_bytes,
+            chunk_tokens=chunk_tokens,
+            buckets=buckets,
+            block_size=pool_seq[0].group.spec.block_size,
+            usable_blocks=pool_seq[0].usable_blocks,
+            latent_kv_buffers=getattr(runner, "latent_kv_buffers", {}),
+            state_buffers=getattr(runner, "state_buffers", {}),
+            group_layers=getattr(runner, "group_layers", ()),
+            state_bytes=state_bytes,
+            sampled_rows=sampled_rows(config, runner, running),
+            draw=runner.draw_for_measurement,
+        )
+
+    reused_cached = _can_reuse_cached_profile(
+        cached_profile,
         key=key,
-        device=target,
-        baseline_bytes=baseline,
-        baseline_reserved_bytes=baseline_reserved,
-        kv_bytes=kv_total_bytes,
-        extra_weights_bytes=draft_bytes,
         chunk_tokens=chunk_tokens,
-        buckets=buckets,
-        block_size=pool_seq[0].group.spec.block_size,
-        usable_blocks=pool_seq[0].usable_blocks,
-        latent_kv_buffers=getattr(runner, "latent_kv_buffers", {}),
-        state_buffers=getattr(runner, "state_buffers", {}),
-        group_layers=getattr(runner, "group_layers", ()),
-        state_bytes=state_bytes,
-        sampled_rows=sampled_rows(config, runner, running),
-        draw=runner.draw_for_measurement,
+        reprofile=config.device.reprofile,
     )
-    budget = MemoryBudget(baseline)
-    budget.reserve("weights", profile.weights_bytes)
-    if draft_bytes > 0:
-        budget.reserve("draft", min(draft_bytes, budget.free_bytes))
-    budget.reserve("kv", profile.kv_bytes)
-    if state_bytes:
-        budget.reserve("state", min(state_bytes, budget.free_bytes))
-    budget.reserve("runtime", min(profile.runtime_bytes, budget.free_bytes))
-    # The prefill peak still counts toward capacity. Only retained workspace is live
-    # after the allocator returns freed scratch to the driver.
-    retained = profile.workspace_bytes - profile.released_activation_bytes
-    reserve = profile.sampling_peak_bytes + profile.released_activation_bytes
-    budget.reserve("workspace", min(retained, budget.free_bytes))
-    budget.reserve("reserve", min(reserve, budget.free_bytes))
+    if reused_cached and cached_profile is not None:
+        pre_reading = target.memory()
+        live_weights = _live_device_weights_bytes(runner, target, cached_profile.weights_bytes)
+        live_reserved = max(pre_reading.reserved - baseline_reserved, 0)
+        live_reused = max(
+            live_weights + draft_bytes + kv_total_bytes + state_bytes - live_reserved, 0
+        )
+        profile = replace(
+            cached_profile,
+            weights_bytes=live_weights,
+            kv_bytes=kv_total_bytes,
+            reused_bytes=live_reused,
+            graph_bytes=0,
+        )
+        budget = _build_budget(
+            baseline, profile, draft_bytes=draft_bytes, state_bytes=state_bytes, lazy_workspace=True
+        )
+        pre_reconciliation = reconcile(
+            budget,
+            baseline_bytes=baseline,
+            baseline_reserved_bytes=baseline_reserved,
+            reading=pre_reading,
+            reused_bytes=profile.reused_bytes,
+        )
+        if not pre_reconciliation.matches or pre_reading.free <= 0:
+            logger.warning(
+                "cached startup profile %s did not match pre-graph memory (diff=%d B, free=%d B); "
+                "falling back to live startup measurement",
+                key.digest(),
+                pre_reconciliation.difference_bytes,
+                pre_reading.free,
+            )
+            reused_cached = False
+            profile = _run_live_measure()
+            budget = _build_budget(
+                baseline,
+                profile,
+                draft_bytes=draft_bytes,
+                state_bytes=state_bytes,
+                lazy_workspace=False,
+            )
+    else:
+        profile = _run_live_measure()
+        budget = _build_budget(
+            baseline,
+            profile,
+            draft_bytes=draft_bytes,
+            state_bytes=state_bytes,
+            lazy_workspace=False,
+        )
+
     captured = ()
     paged = config.host_memory.paged_expert_slots > 0
     limit = paged_graph_rows(runner.model) if paged else None
@@ -146,11 +269,40 @@ def startup_run(
         reading=reading,
         reused_bytes=profile.reused_bytes,
     )
+    if reused_cached and not reconciliation.matches:
+        logger.warning(
+            "cached startup profile %s diverged after graph capture (diff=%d B); "
+            "re-measuring startup profile",
+            key.digest(),
+            reconciliation.difference_bytes,
+        )
+        reused_cached = False
+        graph_bytes = profile.graph_bytes
+        profile = replace(_run_live_measure(), graph_bytes=graph_bytes)
+        budget = _build_budget(
+            baseline,
+            profile,
+            draft_bytes=draft_bytes,
+            state_bytes=state_bytes,
+            lazy_workspace=False,
+        )
+        if graph_bytes:
+            budget.reserve("graph", min(graph_bytes, budget.free_bytes))
+        target.synchronize()
+        reading = target.memory()
+        reconciliation = reconcile(
+            budget,
+            baseline_bytes=baseline,
+            baseline_reserved_bytes=baseline_reserved,
+            reading=reading,
+            reused_bytes=profile.reused_bytes,
+        )
+
     log = logger.info if reconciliation.matches else logger.warning
     log(
         "memory ledger %d bytes, allocator plus runtime %d bytes (difference %d, tolerance %d); "
         "the driver reports %d bytes lost since the baseline (diagnostic difference %d); "
-        "plan: %d usable, %d headroom",
+        "plan: %d usable, %d headroom%s",
         reconciliation.ledger_bytes,
         reconciliation.measured_bytes,
         reconciliation.difference_bytes,
@@ -159,14 +311,26 @@ def startup_run(
         reconciliation.device_difference_bytes,
         plan.usable_bytes,
         plan.headroom_bytes,
+        " [reused cached profile]" if reused_cached else "",
     )
-    if should_save_profile(reconciliation, reading):
+    if not reused_cached:
+        if should_save_profile(reconciliation, reading):
+            save_profile(profile)
+        else:
+            issues = "; ".join(profile_save_issues(reconciliation, reading))
+            logger.warning("skipping saving startup profile %s: %s", key.digest(), issues)
+    elif (
+        cached_profile is not None
+        and profile.graph_bytes != cached_profile.graph_bytes
+        and should_save_profile(reconciliation, reading)
+    ):
         save_profile(profile)
-    else:
-        issues = "; ".join(profile_save_issues(reconciliation, reading))
-        logger.warning("skipping saving startup profile %s: %s", key.digest(), issues)
     return StartupReport(
-        profile=profile, budget=budget, reconciliation=reconciliation, graphs=captured
+        profile=profile,
+        budget=budget,
+        reconciliation=reconciliation,
+        graphs=captured,
+        profile_reused=reused_cached,
     )
 
 

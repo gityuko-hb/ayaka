@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Final, cast
 
 from ayaka.core.errors import ModelLoadError
 from ayaka.utils.dtypes import DType
+from ayaka.utils.mmap_utils import advise_sequential
 from ayaka.utils.parsing import parse_json_strict
 from ayaka.weights.spec import TensorSpec
 from ayaka.weights.tensor import TensorRef
@@ -147,6 +148,7 @@ class SafetensorsFile:
                     f"the file is now {mapped_size} bytes but its header was read at "
                     f"{self.size}; it changed after it was opened",
                 )
+            advise_sequential(mapping)
             self._mapping = mapping
         return self._mapping
 
