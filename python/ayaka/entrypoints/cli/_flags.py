@@ -438,6 +438,23 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         "(stage experts on demand with 0 startup copy) (async)",
     )
     where.add_argument(
+        "--paged-expert-lookahead",
+        type=int,
+        default=0,
+        metavar="N",
+        help="with --paged-expert-slots, copy the experts the next N MoE layers will probably use "
+        "while the layers before them run; needs the native library; 0 copies on demand only (0)",
+    )
+    where.add_argument(
+        "--paged-expert-host-threads",
+        type=int,
+        default=0,
+        metavar="N",
+        help="with --paged-expert-slots and FP8 experts in bf16, let N CPU threads evaluate the "
+        "experts that are not on the GPU instead of waiting for their copy; needs the native "
+        "library; greedy tokens may then depend on which experts were on the GPU; 0 is off (0)",
+    )
+    where.add_argument(
         "--mlp-vram-fraction",
         type=float,
         default=1.0,

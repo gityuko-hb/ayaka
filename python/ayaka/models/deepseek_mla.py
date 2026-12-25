@@ -92,10 +92,7 @@ class _DeepseekMoE(nn.Module):
             self.shared = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out = self.routed(x)
-        if self.shared is not None:
-            out = out + self.shared(x)
-        return out
+        return self.routed(x, shared_fn=self.shared)
 
 
 class _DeepseekBlock(nn.Module):

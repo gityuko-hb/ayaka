@@ -22,6 +22,8 @@ __all__ = [
     "GatedDeltaFactors",
     "LinearVerifyScratch",
     "causal_conv1d",
+    "causal_conv1d_commit",
+    "causal_conv1d_verify",
     "gated_delta_commit_factors",
     "gated_delta_rule",
     "gated_delta_verify",
@@ -29,6 +31,7 @@ __all__ = [
     "kda_recurrence",
     "validate_conv1d_inputs",
     "validate_delta_inputs",
+    "verify_graph_safe",
 ]
 
 
@@ -82,6 +85,20 @@ def _host_ints(tensor: torch.Tensor) -> list[int]:
     return [int(x) for x in cast("list[int]", tensor.tolist())]  # pyright: ignore[reportUnknownMemberType]
 
 
+def _continue_conv1d(
+    seq_x: torch.Tensor, state: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
+) -> torch.Tensor:
+    """Depthwise convolution and SiLU of ``seq_x`` ``[C, rows]`` after ``state``: ``[rows, C]``."""
+    conv_dim, kernel_size = weight.shape
+    if kernel_size > 1:
+        prefix = state[:, -(kernel_size - 1) :].float()  # [C, K-1]
+        seq_x = torch.cat([prefix, seq_x], dim=-1)  # [C, K-1 + rows]
+    convolved = functional.conv1d(
+        seq_x.unsqueeze(0), weight.unsqueeze(1), bias=bias, groups=conv_dim
+    ).squeeze(0)
+    return functional.silu(convolved).transpose(0, 1)
+
+
 def causal_conv1d(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -94,7 +111,7 @@ def causal_conv1d(
     bias: torch.Tensor | None = None,
 ) -> None:
     op = "linear_attention.causal_conv1d"
-    w2, rows, conv_dim, kernel_size = validate_conv1d_inputs(
+    w2, rows, _, kernel_size = validate_conv1d_inputs(
         op, x, weight, conv_state, state_slots, out, bias
     )
     if rows == 0:
@@ -138,18 +155,7 @@ def causal_conv1d(
             out[start:stop].zero_()
             continue
         seq_x = x[start:stop].float().transpose(0, 1)  # [C, seq_len]
-        if kernel_size > 1:
-            prefix = conv_state[slot, :, -(kernel_size - 1) :].float()  # [C, K-1]
-            padded = torch.cat([prefix, seq_x], dim=-1)  # [C, K-1 + seq_len]
-        else:
-            padded = seq_x
-        conv_out = functional.conv1d(
-            padded.unsqueeze(0),
-            w_fp32.unsqueeze(1),
-            bias=b_fp32,
-            groups=conv_dim,
-        ).squeeze(0)  # [C, seq_len]
-        out[start:stop] = functional.silu(conv_out).transpose(0, 1).to(out.dtype)
+        out[start:stop] = _continue_conv1d(seq_x, conv_state[slot], w_fp32, b_fp32).to(out.dtype)
         # Update conv_state tail to last `kernel_size` inputs (padded on the left if shorter).
         if seq_len >= kernel_size:
             conv_state[slot].copy_(seq_x[:, -kernel_size:].to(conv_state.dtype))
@@ -530,6 +536,82 @@ def gated_delta_commit_factors(
                 w = torch.exp(g_last - stash_g_cum[row]).view(num_v_heads, 1, 1)
                 state = state + w * (stash_k[row].unsqueeze(-1) * stash_u[row].unsqueeze(-2))
         ssm_state[slot].copy_(state.to(ssm_state.dtype))
+
+
+def causal_conv1d_verify(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    conv_state: torch.Tensor,
+    state_slots: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    *,
+    stash_x: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """Convolve speculative windows; ``stash_x`` keeps their inputs, ``conv_state`` stays."""
+    op = "linear_attention.causal_conv1d_verify"
+    w2, rows, conv_dim, _ = validate_conv1d_inputs(
+        op, x, weight, conv_state, state_slots, out, None
+    )
+    if stash_x.ndim != 2 or stash_x.shape[0] < rows or stash_x.shape[1] != conv_dim:
+        raise BackendError(
+            f"{op}: stash_x must be [>= {rows}, {conv_dim}], got {list(stash_x.shape)}"
+        )
+    require_index_tensor(op, "cu_seqlens", cu_seqlens, ndim=1)
+    if rows == 0:
+        return
+    if x.is_cuda:
+        from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+        if cuda_kernels.is_available() and cuda_kernels.gdn_conv_verify(
+            x, w2, conv_state, state_slots, cu_seqlens, stash_x, out
+        ):
+            return
+    weight_f = w2.float()
+    offsets = _host_ints(cu_seqlens)
+    for index, slot in enumerate(_host_ints(state_slots)):
+        start, stop = offsets[index], offsets[index + 1]
+        if stop <= start:
+            continue
+        if slot <= 0:
+            out[start:stop].zero_()
+            continue
+        stash_x[start:stop].copy_(x[start:stop])
+        seq_x = x[start:stop].float().transpose(0, 1)
+        out[start:stop] = _continue_conv1d(seq_x, conv_state[slot], weight_f, None).to(out.dtype)
+
+
+def causal_conv1d_commit(
+    conv_state: torch.Tensor,
+    state_slots: torch.Tensor,
+    accepted_counts: torch.Tensor,
+    accepted_rows: torch.Tensor,
+    stash_x: torch.Tensor,
+) -> None:
+    """Shift the accepted rows of a verified window from ``stash_x`` into ``conv_state``."""
+    if conv_state.is_cuda:
+        from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+        if cuda_kernels.is_available() and cuda_kernels.gdn_conv_commit(
+            conv_state, state_slots, accepted_counts, accepted_rows, stash_x
+        ):
+            return
+    kernel_size = int(conv_state.shape[2])
+    counts = _host_ints(accepted_counts)
+    for index, (slot, count) in enumerate(zip(_host_ints(state_slots), counts, strict=True)):
+        if slot <= 0 or count <= 0:
+            continue
+        newest = accepted_rows[index, max(0, count - kernel_size) : count].long()
+        tail = stash_x[newest].transpose(0, 1).to(conv_state.dtype)
+        kept = conv_state[slot, :, int(tail.shape[1]) :]
+        conv_state[slot].copy_(torch.cat([kept, tail], dim=-1))
+
+
+def verify_graph_safe() -> bool:
+    """Whether the native kernels, which read the step's layout on the device, are there."""
+    from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+    return cuda_kernels.is_available() and cuda_kernels.has_gdn_verify()
 
 
 class GatedDeltaFactors(NamedTuple):

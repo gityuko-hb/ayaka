@@ -486,6 +486,40 @@ AYAKA_API int32_t ayaka_gdn_commit_factors(
     void* stream
 );
 
+/* Causal convolution + SiLU of every row of a ragged verify window [rows, conv_dim]. conv_state
+ * [slots, conv_dim, taps] is only read; the inputs are kept in stash_x [rows, conv_dim]. Slot 0 is
+ * padding and gets zeros. weight is [conv_dim, taps]. */
+AYAKA_API int32_t ayaka_gdn_conv_verify(
+    const void* x,
+    const void* weight,
+    const void* conv_state,
+    const int32_t* state_slots,
+    const int32_t* cu_seqlens,
+    void* stash_x,
+    void* out,
+    int32_t rows,
+    int32_t batch,
+    int32_t conv_dim,
+    int32_t taps,
+    int32_t dtype,
+    void* stream
+);
+
+/* Shifts accepted_rows[r, :accepted_counts[r]] of stash_x into conv_state[state_slots[r]]. */
+AYAKA_API int32_t ayaka_gdn_conv_commit(
+    void* conv_state,
+    const int32_t* state_slots,
+    const int32_t* accepted_counts,
+    const int32_t* accepted_rows,
+    const void* stash_x,
+    int32_t batch,
+    int32_t conv_dim,
+    int32_t taps,
+    int32_t max_rows,
+    int32_t dtype,
+    void* stream
+);
+
 /* L3 NVMe Direct I/O (Windows 11 IoRing / Win10 Overlapped / Linux io_uring & O_DIRECT)
  * and consumer OS Large-Page capability probe.
  */
@@ -855,11 +889,12 @@ AYAKA_API int32_t ayaka_batch_copy_slabs(
     void* stream
 );
 
+/* half_life: a use counts half as much after half_life * capacity more uses of any expert. */
 AYAKA_API void* ayaka_paged_pool_create(
     int32_t capacity,
     int32_t num_layers,
     int32_t num_experts,
-    float ema_decay
+    float half_life
 );
 
 AYAKA_API void ayaka_paged_pool_destroy(void* handle);
@@ -869,7 +904,7 @@ AYAKA_API void ayaka_paged_pool_clear(void* handle);
 AYAKA_API int32_t ayaka_paged_pool_push_state(
     void* handle,
     const int32_t* key_to_slot,
-    const double* ema_scores,
+    const double* scores,
     const int64_t* last_touch,
     const uint8_t* pinned,
     int64_t step_clock,
@@ -881,7 +916,7 @@ AYAKA_API int32_t ayaka_paged_pool_push_state(
 AYAKA_API int32_t ayaka_paged_pool_pull_state(
     void* handle,
     int32_t* key_to_slot,
-    double* ema_scores,
+    double* scores,
     int64_t* last_touch,
     int64_t* step_clock_out,
     int64_t* hits_out,
@@ -909,6 +944,101 @@ AYAKA_API int32_t ayaka_paged_pool_assign_and_copy(
     int64_t slab_bytes,
     void* stream
 );
+
+/* Copies `count` integers with a kernel; either side may be pinned host memory. */
+AYAKA_API int32_t ayaka_copy_i32(const int32_t* src, int32_t* dst, int32_t count, void* stream);
+
+/* For every row r with marks[r] != 0: waits until the host has set ready[r], then copies row r of
+ * host_rows to `out`. host_rows and ready are pinned, marks and out are on the device; row_bytes is
+ * a multiple of 8. The host must set every flag that is waited for, or the stream never ends. */
+AYAKA_API int32_t ayaka_merge_host_rows(
+    const void* host_rows,
+    const int32_t* ready,
+    const int32_t* marks,
+    void* out,
+    int32_t rows,
+    int32_t row_bytes,
+    void* stream
+);
+
+/* Threads that evaluate block-FP8 experts from their slabs in host memory; `threads` counts the
+ * calling one. The offsets say where the parts of an expert lie in its slab: gate_up is
+ * [2 * inner, hidden] and down [hidden, inner], both with a float32 scale per 128 x 128 block. */
+AYAKA_API void* ayaka_host_experts_create(
+    int32_t hidden,
+    int32_t inner,
+    int64_t gate_up_at,
+    int64_t down_at,
+    int64_t gate_up_scale_at,
+    int64_t down_scale_at,
+    int32_t threads
+);
+AYAKA_API void ayaka_host_experts_destroy(void* handle);
+
+/* out [experts, rows, hidden] = every expert applied to x [rows, hidden], both BF16; rows <= 8. */
+AYAKA_API int32_t ayaka_host_experts_run(
+    void* handle,
+    const void* const* slabs,
+    int32_t experts,
+    const uint16_t* x,
+    int32_t rows,
+    uint16_t* out
+);
+
+/* One layer of a step that ayaka_paged_replay_run replays. The arrays are pinned. */
+typedef struct AyakaPagedStage {
+    int32_t layer;          /* layer of the pool */
+    int32_t rows;           /* rows the graphs were captured for */
+    int32_t top_k;          /* experts per row */
+    int32_t hint_stages;    /* later stages the hints are for, 0 = no hints */
+    int32_t hint_k;         /* hinted experts per row and stage, best first */
+    int32_t reserved;
+    int32_t* routed;        /* [rows, top_k] experts, written by `graph` */
+    int32_t* chosen;        /* [rows, top_k] their slots, read by the graph after it; with `x`
+                               followed by [rows, top_k] marks: 1 = the host evaluates the route */
+    int32_t* hints;         /* [hint_stages, rows, hint_k] experts, written by `graph` */
+    const void* host_slab;  /* the layer's experts in pinned memory */
+    void* graph;            /* cudaGraphExec_t that routes the layer */
+    const uint16_t* x;      /* [rows, hidden] BF16 input of the experts, written by `graph`;
+                               NULL if the host evaluates none */
+    uint16_t* values;       /* [rows, top_k, hidden] BF16 outputs of marked routes */
+    int32_t* ready;         /* [rows, top_k] set to 1 once the output is there */
+} AyakaPagedStage;
+
+/* The copies into the slots of `pool`, on their own stream. Prefetches go in chunks. */
+AYAKA_API void* ayaka_expert_dma_create(
+    void* pool,
+    void* device_slab,
+    int64_t slab_bytes,
+    int64_t chunk_bytes,
+    void* stream
+);
+AYAKA_API void ayaka_expert_dma_destroy(void* handle);
+
+/* Lets the replays of stages with `x` evaluate missing experts on `host_experts` (from
+ * ayaka_host_experts_create, NULL to stop). They are then copied in the background, and only over
+ * an expert that is used less. */
+AYAKA_API void ayaka_expert_dma_set_host(void* handle, void* host_experts);
+
+/* Of all replays: runs, ns waiting for ids, ns from ids to launch, stages that waited for a copy;
+ * experts copied ahead, of these used, of these late, evicted unused; experts evaluated on the
+ * host, ns spent on them, experts copied in the background after that.
+ */
+AYAKA_API int32_t ayaka_expert_dma_stats(void* handle, int64_t* out, int32_t count);
+
+AYAKA_API void* ayaka_paged_replay_create(
+    void* dma,
+    const AyakaPagedStage* stages,
+    int32_t num_stages
+);
+AYAKA_API void ayaka_paged_replay_destroy(void* handle);
+
+/* Launches the graph of every stage in order and stages its experts. On return the experts of the
+ * last stage are ready for the graph after it, which the caller launches on `compute_stream`.
+ * Returns 0; -1 bad argument, -2 bad expert id, -3 too few slots, -4 a copy failed, -5 a launch
+ * failed, -6 the compute stream failed.
+ */
+AYAKA_API int32_t ayaka_paged_replay_run(void* handle, int32_t rows, void* compute_stream);
 
 AYAKA_API int32_t ayaka_cpu_lut3_linear(
     const float* x,

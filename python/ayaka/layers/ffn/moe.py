@@ -25,10 +25,18 @@ from ayaka.layers.linear import Linear
 from ayaka.utils.torch_memory import empty_host_tensor
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
     from ayaka.memory.expert_pool import ExpertPool, PagedExpertPool
     from ayaka.ops.backend import OpsBackend
 
-__all__ = ["MoEBlock", "StackedExperts", "paged_experts", "paged_graph_rows"]
+__all__ = [
+    "MoEBlock",
+    "StackedExperts",
+    "link_expert_hints",
+    "paged_experts",
+    "paged_graph_rows",
+]
 
 
 class StackedExperts(nn.Module):
@@ -173,6 +181,8 @@ class MoEBlock(nn.Module):
         )
         self._pool: ExpertPool | PagedExpertPool | None = expert_pool
         self._layer_key = object()
+        # The blocks of the next layers, nearest first; a tuple keeps them out of the module tree.
+        self._hint_blocks: tuple[MoEBlock, ...] = ()
         if expert_pool is not None:
             if (
                 expert_pool.hidden_size != hidden_size
@@ -197,6 +207,10 @@ class MoEBlock(nn.Module):
     def paged_pool(self) -> ExpertPool | PagedExpertPool | None:
         """The pool the experts are read from, or ``None`` when they stay on the device."""
         return self._pool
+
+    def set_hint_blocks(self, blocks: Sequence[MoEBlock]) -> None:
+        """The blocks whose experts a captured step of this block hints, nearest layer first."""
+        self._hint_blocks = tuple(blocks)
 
     def _invalidate(self, module: nn.Module, incompatible_keys: object) -> None:
         if self._pool is not None:
@@ -274,6 +288,8 @@ class MoEBlock(nn.Module):
         rows: torch.Tensor,
         weights: torch.Tensor,
         ids: torch.Tensor,
+        *,
+        shared_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         gate_up, down = self.experts.stacked()
         indexed_rows = grouped_rows = None
@@ -296,6 +312,8 @@ class MoEBlock(nn.Module):
                 scales=self.expert_scales(),
                 indexed_rows=indexed_rows,
                 host_slab=host_slab,
+                shared_fn=shared_fn,
+                hint_fn=self._expert_hints if self._hint_blocks else None,
             )
         # Inside CUDA Graph capture, execute 100% on-device through fixed-address slot_table!
         if rows.is_cuda and torch.cuda.is_current_stream_capturing() and not pool.fp8:
@@ -308,8 +326,9 @@ class MoEBlock(nn.Module):
                 slots.reshape(-1),
             )
             ordered = each.float().view(num_rows, top_k, rows.shape[1])
-            return (ordered * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
-        return pool.dispatch_exact(
+            out = (ordered * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
+            return out if shared_fn is None else out + shared_fn(rows)
+        out = pool.dispatch_exact(
             self.layer_id,
             rows,
             gate_up,
@@ -322,6 +341,19 @@ class MoEBlock(nn.Module):
             grouped_rows=grouped_rows,
             host_slab=host_slab,
         )
+        return out if shared_fn is None else out + shared_fn(rows)
+
+    def _expert_hints(self, rows: torch.Tensor) -> torch.Tensor:
+        """The experts the routers of the next layers choose for the input of this one.
+
+        A layer changes the hidden state little, so most of them are what those layers will ask for.
+        """
+        shape = (len(self._hint_blocks), rows.shape[0], self.top_k)
+        ids = torch.empty(shape, dtype=torch.int32, device=rows.device)
+        scratch = torch.empty(shape[1:], dtype=torch.float32, device=rows.device)
+        for index, block in enumerate(self._hint_blocks):
+            self._moe.route(block.gate(rows), scratch, ids[index], renormalize=False)
+        return ids
 
     def _offload(
         self, pool: ExpertPool, rows: torch.Tensor, weights: torch.Tensor, ids: torch.Tensor
@@ -343,8 +375,20 @@ class MoEBlock(nn.Module):
         ordered = each.float().view(*ids.shape, rows.shape[1])
         return (ordered * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Map ``[..., hidden_size]`` to ``[..., hidden_size]``."""
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        shared_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        """Map ``[..., hidden_size]`` to ``[..., hidden_size]``.
+
+        Args:
+            x: The rows.
+            shared_fn: What every row gets besides its experts, a function of ``[rows,
+                hidden_size]``; its result is added. A captured step with paged experts computes
+                it while the host stages the experts.
+        """
         rows = x.reshape(-1, x.shape[-1])
         logits = self.gate(rows)
         weights = torch.empty(rows.shape[0], self.top_k, dtype=torch.float32, device=x.device)
@@ -354,12 +398,26 @@ class MoEBlock(nn.Module):
             from ayaka.memory.expert_pool import PagedExpertPool
 
             if isinstance(self._pool, PagedExpertPool):
-                return self._offload_paged(self._pool, rows, weights, ids).view(x.shape)
-            return self._offload(self._pool, rows, weights, ids).view(x.shape)
-        gate_up, down = self.experts.stacked()
-        out = torch.empty_like(rows)
-        self._moe.experts(rows, gate_up, down, weights, ids, out)
-        return out.view(x.shape)
+                return self._offload_paged(
+                    self._pool, rows, weights, ids, shared_fn=shared_fn
+                ).view(x.shape)
+            out = self._offload(self._pool, rows, weights, ids)
+        else:
+            gate_up, down = self.experts.stacked()
+            out = torch.empty_like(rows)
+            self._moe.experts(rows, gate_up, down, weights, ids, out)
+        return (out if shared_fn is None else out + shared_fn(rows)).view(x.shape)
+
+
+def link_expert_hints(blocks: Sequence[MoEBlock], layers: int) -> None:
+    """Let every block hint the experts of the ``layers`` blocks after it, ``0`` for no hints.
+
+    Args:
+        blocks: The blocks of one model in the order a step runs them.
+        layers: How many blocks ahead a hint reaches.
+    """
+    for index, block in enumerate(blocks):
+        block.set_hint_blocks(blocks[index + 1 : index + 1 + layers])
 
 
 def paged_experts(model: nn.Module) -> PagedExpertPool | None:

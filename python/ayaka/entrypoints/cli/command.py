@@ -341,6 +341,8 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
             paged_expert_slots=paged_expert_slots,
             expert_pin_mode=cast("ExpertPinMode", getattr(args, "expert_pin_mode", "auto")),
             expert_warmup=cast("ExpertWarmupMode", getattr(args, "expert_warmup", "async")),
+            paged_expert_lookahead=int(getattr(args, "paged_expert_lookahead", 0)),
+            paged_expert_host_threads=int(getattr(args, "paged_expert_host_threads", 0)),
             mlp_vram_fraction=mlp_vram_fraction,
             offload_embed_to_host=_EMBED_OFFLOAD[getattr(args, "embed_offload", "auto")],
         ),

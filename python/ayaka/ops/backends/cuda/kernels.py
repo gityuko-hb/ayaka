@@ -37,7 +37,10 @@ __all__ = [
     "fused_rms_norm",
     "fused_silu_and_mul",
     "gdn_commit_factors",
+    "gdn_conv_commit",
+    "gdn_conv_verify",
     "gdn_verify_factor",
+    "has_gdn_verify",
     "is_available",
     "lut3_linear",
     "paged_decode_splitkv",
@@ -613,6 +616,12 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
             c_vp,
         ]
         lib.ayaka_gdn_commit_factors.restype = c_i32
+
+    if hasattr(lib, "ayaka_gdn_conv_verify"):
+        lib.ayaka_gdn_conv_verify.argtypes = [*([c_vp] * 7), *([c_i32] * 5), c_vp]
+        lib.ayaka_gdn_conv_verify.restype = c_i32
+        lib.ayaka_gdn_conv_commit.argtypes = [*([c_vp] * 5), *([c_i32] * 5), c_vp]
+        lib.ayaka_gdn_conv_commit.restype = c_i32
 
 
 def _load_library() -> ctypes.CDLL | None:
@@ -1488,6 +1497,107 @@ def gdn_commit_factors(
     )
     if rc != 0:
         raise BackendError(f"ayaka_gdn_commit_factors failed with status {rc}")
+
+
+def has_gdn_verify() -> bool:
+    """Whether the library has every kernel of a GDN verify window and of its delayed commit."""
+    lib = _require_lib()
+    return all(
+        hasattr(lib, name)
+        for name in (
+            "ayaka_gdn_verify_factor",
+            "ayaka_gdn_commit_factors",
+            "ayaka_gdn_conv_verify",
+            "ayaka_gdn_conv_commit",
+        )
+    )
+
+
+def gdn_conv_verify(
+    x: Tensor,
+    weight: Tensor,
+    conv_state: Tensor,
+    state_slots: Tensor,
+    cu_seqlens: Tensor,
+    stash_x: Tensor,
+    out: Tensor,
+) -> bool:
+    """Causal convolution and SiLU of ragged verify windows; ``conv_state`` is only read.
+
+    Returns ``False`` if the library predates the kernel or cannot take the given tensors.
+    """
+    lib = _require_lib()
+    tensors = (x, weight, conv_state, stash_x, out)
+    if (
+        not hasattr(lib, "ayaka_gdn_conv_verify")
+        or any(t.dtype != x.dtype or not t.is_contiguous() for t in tensors)
+        or not _int32_contiguous(state_slots, cu_seqlens)
+    ):
+        return False
+    rc = int(
+        lib.ayaka_gdn_conv_verify(
+            x.data_ptr(),
+            weight.data_ptr(),
+            conv_state.data_ptr(),
+            state_slots.data_ptr(),
+            cu_seqlens.data_ptr(),
+            stash_x.data_ptr(),
+            out.data_ptr(),
+            int(x.shape[0]),
+            int(state_slots.shape[0]),
+            int(x.shape[1]),
+            int(weight.shape[1]),
+            _dtype_code(x),
+            _current_stream_ptr(x),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_gdn_conv_verify failed with status {rc}")
+    return True
+
+
+def gdn_conv_commit(
+    conv_state: Tensor,
+    state_slots: Tensor,
+    accepted_counts: Tensor,
+    accepted_rows: Tensor,
+    stash_x: Tensor,
+) -> bool:
+    """Shift the accepted rows of ``stash_x`` into ``conv_state``.
+
+    Returns ``False`` if the library predates the kernel or cannot take the given tensors.
+    """
+    lib = _require_lib()
+    if (
+        not hasattr(lib, "ayaka_gdn_conv_commit")
+        or conv_state.dtype != stash_x.dtype
+        or not (conv_state.is_contiguous() and stash_x.is_contiguous())
+        or not _int32_contiguous(state_slots, accepted_counts, accepted_rows)
+    ):
+        return False
+    rc = int(
+        lib.ayaka_gdn_conv_commit(
+            conv_state.data_ptr(),
+            state_slots.data_ptr(),
+            accepted_counts.data_ptr(),
+            accepted_rows.data_ptr(),
+            stash_x.data_ptr(),
+            int(state_slots.shape[0]),
+            int(conv_state.shape[1]),
+            int(conv_state.shape[2]),
+            int(accepted_rows.shape[1]),
+            _dtype_code(conv_state),
+            _current_stream_ptr(conv_state),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_gdn_conv_commit failed with status {rc}")
+    return True
+
+
+def _int32_contiguous(*tensors: Tensor) -> bool:
+    torch = require_torch(capability="ops.cuda")
+    return all(t.dtype == torch.int32 and t.is_contiguous() for t in tensors)
 
 
 def fused_qkv_qknorm_rope_store(

@@ -243,7 +243,11 @@ def startup_run(
             )
         logger.info("CUDA Graph disabled for dynamic paged expert transfers")
     elif config.device.uses_cuda_graph and buckets:
-        windows = verify_buckets(config, runner, running) if limit is None else ()
+        windows = tuple(
+            rows
+            for rows in verify_buckets(config, runner, running)
+            if limit is None or rows <= limit
+        )
         captured = tuple(
             runner.capture_graphs(
                 buckets,

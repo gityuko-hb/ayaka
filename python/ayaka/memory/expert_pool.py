@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import heapq
+import math
 from collections import OrderedDict
 from dataclasses import dataclass
 from itertools import batched
@@ -13,6 +14,7 @@ import torch
 from torch.nn import functional
 
 from ayaka.memory.cpu_simd import cpu_bf16_gemv, has_native_cpu_simd
+from ayaka.memory.paged_replay import HostRoutes, PagedReplay, PagedReplayStats, PagedStage
 from ayaka.memory.pure_cache import PureCache, PureCacheKind, PureCacheStepResult
 from ayaka.utils.validation import require_int
 
@@ -31,6 +33,9 @@ _TILE_ROWS: Final = 32
 _STAGING_RING_MAX_BYTES: Final = 96 * 2**20
 
 
+#: Bytes of an expert that a prefetch copies at a time. Two pieces are in flight at most, so a layer
+#: that waits for an expert waits behind less than one whole expert that was only expected.
+_PREFETCH_CHUNK_BYTES: Final = 512 * 1024
 #: Alignment inside a single contiguous GPU/host expert slot slab (satisfies uint4 & TMA alignment).
 _SLOT_ALIGN_BYTES: Final = 16
 
@@ -170,6 +175,10 @@ class _IndexedRows(Protocol):
         gate_up_scale: torch.Tensor | None,
         down_scale: torch.Tensor | None,
     ) -> torch.Tensor | None: ...
+
+
+class _Split(Protocol):
+    def __call__(self, host_work: Callable[[], None], detail: object | None = None) -> None: ...
 
 
 class _GroupedRows(Protocol):
@@ -370,12 +379,18 @@ class PagedExpertStats:
 
 class PagedExpertPool:
     """In-Graph Paged Expert pool with fixed-address VRAM slot table, async DMA prefetch,
-    LFU-EMA eviction, and Roofline host-CPU cold-expert execution.
+    eviction by how often and how lately an expert was used, and Roofline host-CPU cold-expert
+    execution.
 
     Slot ``0`` is always a zero-filled padding/sentinel slot so in-graph CUDA Graph replays
     never read out of bounds even if an expert is absent from VRAM. Physical slots ``1..slots``
     live at fixed device addresses for the lifetime of the pool, and ``slot_table[layer, expert]``
     is updated in place between graph replays.
+
+    Args:
+        slots: Experts that fit on the device.
+        half_life: A use of an expert counts half as much after ``half_life * slots`` more uses of
+            any expert; the one with the lowest count goes first.
     """
 
     def __init__(
@@ -388,7 +403,7 @@ class PagedExpertPool:
         *,
         dtype: torch.dtype,
         device: torch.device | str,
-        ema_decay: float = 0.92,
+        half_life: float = 2.0,
         host_compute_max_rows: int = 0,
         use_pure_cache: bool = True,
         fp8: bool = False,
@@ -401,9 +416,9 @@ class PagedExpertPool:
         self.host_compute_max_rows = require_int(
             host_compute_max_rows, "host_compute_max_rows", minimum=0
         )
-        if not 0.0 < ema_decay <= 1.0:
-            raise ValueError(f"ema_decay must be in (0, 1], got {ema_decay}")
-        self._ema_decay = float(ema_decay)
+        if not half_life > 0.0:
+            raise ValueError(f"half_life must be positive, got {half_life}")
+        self._half_life = float(half_life)
         self.fp8 = bool(fp8)
         self.compute_dtype = dtype
 
@@ -482,7 +497,7 @@ class PagedExpertPool:
         self._slot_to_key: dict[int, tuple[int, int]] = {}
         self._free_slots: list[int] = list(range(self.capacity, 0, -1))
         self._pinned: set[tuple[int, int]] = set()
-        self._ema_scores: dict[tuple[int, int], float] = {}
+        self._scores: dict[tuple[int, int], float] = {}
         self._step_clock = 0
         self._last_touch: dict[tuple[int, int], int] = {}
         self._evict_heap: list[tuple[float, int, tuple[int, int]]] = []
@@ -500,7 +515,7 @@ class PagedExpertPool:
 
             if native_pool.is_available():
                 self._cpp_pool = native_pool.paged_pool_create(
-                    self.capacity, self.num_layers, self.num_experts, self._ema_decay
+                    self.capacity, self.num_layers, self.num_experts, self._half_life
                 )
 
         # Dedicated async DMA stream + reusable completion events on CUDA.
@@ -509,10 +524,28 @@ class PagedExpertPool:
             (torch.cuda.Event(), torch.cuda.Event()) if dev.type == "cuda" else (None, None)
         )
         self._compute_event: Any = torch.cuda.Event() if dev.type == "cuda" else None
+        # The copies of the native replay, on the same stream. `_replay_copies` is set while some of
+        # them may still be running, for the steps that do not go through the native replay.
+        self._expert_dma: int | None = None
+        self._replay_copies = False
+        if self._cpp_pool is not None and self._slab is not None:
+            from ayaka.memory import _native_paged_pool as native_pool
+
+            if native_pool.replay_available():
+                self._expert_dma = native_pool.expert_dma_create(
+                    self._cpp_pool,
+                    self._slab,
+                    slab_bytes=self._slab_bytes,
+                    chunk_bytes=_PREFETCH_CHUNK_BYTES,
+                    stream_ptr=int(self._dma_stream.cuda_stream),
+                )
+        # Threads that evaluate missing experts during a native replay; see use_host_experts.
+        self._host_experts: int | None = None
+        self._host_routes: dict[tuple[int, int], HostRoutes] = {}
         self._layer_events: dict[int, Any] = {}
         self._slot_dma_events: dict[int, Any] = {}
         #: Set while decode graphs are captured: runs host work between two graphs of a step.
-        self.graph_split: Callable[[Callable[[], None]], None] | None = None
+        self.graph_split: _Split | None = None
         #: Rows of the decode step being replayed; the rows after them are padding.
         self.graph_rows = 0
         self._routed_event: Any = torch.cuda.Event() if dev.type == "cuda" else None
@@ -541,6 +574,20 @@ class PagedExpertPool:
         self._staging_recorded: list[bool] = []
 
     def __del__(self) -> None:
+        dma = getattr(self, "_expert_dma", None)
+        if dma:
+            self._expert_dma = None
+            with contextlib.suppress(Exception):
+                from ayaka.memory import _native_paged_pool as native_pool
+
+                native_pool.expert_dma_destroy(dma)
+        host = getattr(self, "_host_experts", None)
+        if host:
+            self._host_experts = None
+            with contextlib.suppress(Exception):
+                from ayaka.memory import _native_paged_pool as native_pool
+
+                native_pool.host_experts_destroy(host)
         handle = getattr(self, "_cpp_pool", None)
         if handle:
             self._cpp_pool = None
@@ -601,9 +648,86 @@ class PagedExpertPool:
 
     @property
     def uploaded_bytes(self) -> int:
-        return (self.misses + self.prefetches) * self.bytes_per_slot
+        return self.stats().uploaded_bytes
+
+    @property
+    def native_replays(self) -> bool:
+        """Whether the native library can replay a captured step of this pool in one call."""
+        return self._expert_dma is not None
+
+    def use_host_experts(self, threads: int) -> bool:
+        """Evaluate missing experts on the host in the steps that are captured from now on.
+
+        Sending an expert's few rows to the host takes far less of the bus than copying the expert
+        to the device. The host sums in another order than the kernel, so the last bit of a value
+        may depend on whether its expert was on the device.
+
+        Args:
+            threads: Host threads that work, the one that replays the step included; ``0`` copies
+                every missing expert to the device instead.
+
+        Returns:
+            Whether the host will evaluate experts. It needs block-FP8 experts, BF16 rows and the
+            native library.
+        """
+        from ayaka.memory import _native_paged_pool as native_pool
+
+        if self._expert_dma is None or not native_pool.host_experts_available():
+            return False
+        if self._host_experts is not None:
+            native_pool.expert_dma_set_host(self._expert_dma, None)
+            native_pool.host_experts_destroy(self._host_experts)
+            self._host_experts = None
+        if threads <= 0 or not self.fp8 or self.compute_dtype != torch.bfloat16:
+            return False
+        self._host_experts = native_pool.host_experts_create(
+            self.hidden_size, self.intermediate_size, self._layout[1:], threads
+        )
+        if self._host_experts is not None:
+            native_pool.expert_dma_set_host(self._expert_dma, self._host_experts)
+        return self._host_experts is not None
+
+    def _routes_for_host(self, num_rows: int, top_k: int) -> HostRoutes:
+        key = (num_rows, top_k)
+        routes = self._host_routes.get(key)
+        if routes is None:
+            count, hidden = num_rows * top_k, self.hidden_size
+            routes = HostRoutes(
+                rows=torch.zeros((num_rows, hidden), dtype=torch.bfloat16, pin_memory=True),
+                values=torch.zeros((count, hidden), dtype=torch.bfloat16, pin_memory=True),
+                ready=torch.zeros(count, dtype=torch.int32, pin_memory=True),
+            )
+            self._host_routes[key] = routes
+        return routes
+
+    def replay_stats(self) -> PagedReplayStats:
+        """What the native replays of this pool have done; all zero without them."""
+        if self._expert_dma is None:
+            return PagedReplayStats()
+        from ayaka.memory import _native_paged_pool as native_pool
+
+        runs, wait_ns, host_ns, stalls, *copied = native_pool.expert_dma_stats(self._expert_dma)
+        prefetched, used, late, wasted, host_experts, compute_ns, admitted = copied
+        return PagedReplayStats(
+            runs=runs,
+            wait_seconds=wait_ns * 1e-9,
+            host_seconds=host_ns * 1e-9,
+            stalls=stalls,
+            prefetched=prefetched,
+            used=used,
+            late=late,
+            wasted=wasted,
+            host_experts=host_experts,
+            compute_seconds=compute_ns * 1e-9,
+            admitted=admitted,
+        )
 
     def stats(self) -> PagedExpertStats:
+        replays = self.replay_stats()
+        prefetches = self.prefetches + replays.prefetched
+        # An expert that the host evaluated counts as a miss, but is copied only if admitted.
+        copies = prefetches + replays.admitted - replays.host_experts
+        host_calls = self.host_compute_calls + replays.host_experts
         if self._cpp_active and self._cpp_pool is not None:
             occ, pin, hits, misses, evictions = self._cpp_counters()
             return PagedExpertStats(
@@ -612,10 +736,10 @@ class PagedExpertPool:
                 pinned_slots=pin,
                 hits=hits,
                 misses=misses,
-                prefetches=self.prefetches,
+                prefetches=prefetches,
                 evictions=evictions,
-                host_compute_calls=self.host_compute_calls,
-                uploaded_bytes=(misses + self.prefetches) * self.bytes_per_slot,
+                host_compute_calls=host_calls,
+                uploaded_bytes=(misses + copies) * self.bytes_per_slot,
             )
         return PagedExpertStats(
             capacity=self.capacity,
@@ -623,10 +747,10 @@ class PagedExpertPool:
             pinned_slots=len(self._pinned),
             hits=self._hits,
             misses=self._misses,
-            prefetches=self.prefetches,
+            prefetches=prefetches,
             evictions=self._evictions,
-            host_compute_calls=self.host_compute_calls,
-            uploaded_bytes=(self._misses + self.prefetches) * self.bytes_per_slot,
+            host_compute_calls=host_calls,
+            uploaded_bytes=(self._misses + copies) * self.bytes_per_slot,
             staged_copies=self.staged_copies,
         )
 
@@ -714,17 +838,19 @@ class PagedExpertPool:
             self._sync_pinned = torch.zeros(total, dtype=torch.uint8)
         return self._sync_k2s, self._sync_scores, self._sync_touch, self._sync_pinned
 
+    def _settle_python_copies(self) -> None:
+        """Order the current stream after the copies :meth:`stage_experts` has queued."""
+        if self._layer_events or self._slot_dma_events:
+            stream = torch.cuda.current_stream(self._device)
+            for event in (*self._layer_events.values(), *self._slot_dma_events.values()):
+                stream.wait_event(event)
+            self._layer_events.clear()
+            self._slot_dma_events.clear()
+
     def _ensure_cpp_state(self) -> None:
         if self._cpp_active or self._cpp_pool is None:
             return
-        if self._device.type == "cuda" and (self._layer_events or self._slot_dma_events):
-            cur_stream = torch.cuda.current_stream(self._device)
-            for ev in self._layer_events.values():
-                cur_stream.wait_event(ev)
-            for ev in self._slot_dma_events.values():
-                cur_stream.wait_event(ev)
-            self._layer_events.clear()
-            self._slot_dma_events.clear()
+        self._settle_python_copies()
         k2s, scores, touch, pinned_buf = self._ensure_sync_buffers()
         k2s.zero_()
         scores.zero_()
@@ -733,7 +859,7 @@ class PagedExpertPool:
         num_exp = self.num_experts
         for (l_idx, e_idx), s_idx in self._key_to_slot.items():
             k2s[l_idx * num_exp + e_idx] = s_idx
-        for (l_idx, e_idx), sc in self._ema_scores.items():
+        for (l_idx, e_idx), sc in self._scores.items():
             scores[l_idx * num_exp + e_idx] = sc
         for (l_idx, e_idx), tc in self._last_touch.items():
             touch[l_idx * num_exp + e_idx] = tc
@@ -754,9 +880,16 @@ class PagedExpertPool:
         )
         self._cpp_active = True
 
+    def _settle_replay_copies(self) -> None:
+        """Order the current stream after the copies the native replay has queued."""
+        if self._replay_copies:
+            torch.cuda.current_stream(self._device).wait_stream(self._dma_stream)
+            self._replay_copies = False
+
     def _ensure_python_state(self) -> None:
         if not self._cpp_active or self._cpp_pool is None:
             return
+        self._settle_replay_copies()
         k2s_t, scores_t, touch_t, _ = self._ensure_sync_buffers()
         from ayaka.memory import _native_paged_pool as native_pool
 
@@ -769,14 +902,14 @@ class PagedExpertPool:
         num_exp = self.num_experts
         self._key_to_slot.clear()
         self._slot_to_key.clear()
-        self._ema_scores.clear()
+        self._scores.clear()
         self._last_touch.clear()
         for flat_k, slot in enumerate(k2s):
             t_val = touches[flat_k]
             if t_val != 0 or slot > 0:
                 key = (flat_k // num_exp, flat_k % num_exp)
                 if t_val != 0:  # negative after a scan, see _touch
-                    self._ema_scores[key] = scores[flat_k]
+                    self._scores[key] = scores[flat_k]
                     self._last_touch[key] = t_val
                 if slot > 0:
                     self._key_to_slot[key] = slot
@@ -792,6 +925,7 @@ class PagedExpertPool:
 
     def clear(self) -> None:
         """Invalidate all slots (keeping fixed tensor addresses intact for CUDA Graphs)."""
+        self._settle_replay_copies()
         self._cpp_active = False
         if self._cpp_pool is not None:
             from ayaka.memory import _native_paged_pool as native_pool
@@ -801,18 +935,11 @@ class PagedExpertPool:
         self._slot_to_key.clear()
         self._free_slots = list(range(self.capacity, 0, -1))
         self._pinned.clear()
-        self._ema_scores.clear()
+        self._scores.clear()
         self._last_touch.clear()
         self._evict_heap.clear()
         self._slot_table_dirty = False
-        if self._device.type == "cuda" and (self._layer_events or self._slot_dma_events):
-            cur_stream = torch.cuda.current_stream(self._device)
-            for ev in self._layer_events.values():
-                cur_stream.wait_event(ev)
-            for ev in self._slot_dma_events.values():
-                cur_stream.wait_event(ev)
-        self._layer_events.clear()
-        self._slot_dma_events.clear()
+        self._settle_python_copies()
         self.slot_table.zero_()
         if self._slab is not None:
             self._slab[0].zero_()
@@ -832,6 +959,10 @@ class PagedExpertPool:
     def _touch(self, key: tuple[int, int], *, scan: bool = False) -> None:
         """Record a use of ``key``; in a ``scan`` it is the next to go, not the last.
 
+        The score is the number of uses, each counting half as much after ``half_life * slots`` more
+        uses of any expert. All scores fade alike, so ``log2(score) + now`` is stored: it ranks the
+        experts the same at any time and changes only when its expert is used.
+
         A prompt chunk uses most experts of layer 0, then of layer 1, and the next chunk starts
         again at layer 0. With fewer slots than experts, evicting the least recently used one drops
         each expert just before its next use. A scan therefore leaves the frequency score alone, so
@@ -839,11 +970,12 @@ class PagedExpertPool:
         scores the most recent use is evicted first.
         """
         self._step_clock += 1
-        score = self._ema_scores.get(key, 0.0)
+        score = self._scores.get(key, 0.0)
         if not scan:
-            score = score * self._ema_decay + 1.0
+            now = self._step_clock / (self._half_life * self.capacity)
+            score = now + (math.log2(1.0 + math.exp2(score - now)) if score > 0.0 else 0.0)
         stamp = -self._step_clock if scan else self._step_clock
-        self._ema_scores[key] = score
+        self._scores[key] = score
         self._last_touch[key] = stamp
         heapq.heappush(self._evict_heap, (score, stamp, key))
         if len(self._evict_heap) > max(64, self.capacity * 4):
@@ -851,7 +983,7 @@ class PagedExpertPool:
 
     def _compact_heap(self) -> None:
         self._evict_heap = [
-            (self._ema_scores.get(k, 0.0), self._last_touch.get(k, 0), k) for k in self._key_to_slot
+            (self._scores.get(k, 0.0), self._last_touch.get(k, 0), k) for k in self._key_to_slot
         ]
         heapq.heapify(self._evict_heap)
 
@@ -867,14 +999,14 @@ class PagedExpertPool:
         deferred: list[tuple[float, int, tuple[int, int]]] = []
         heap = self._evict_heap
         key_to_slot = self._key_to_slot
-        ema_scores = self._ema_scores
+        scores = self._scores
         last_touch = self._last_touch
         pinned = self._pinned
         while heap:
             score, touch, key = heapq.heappop(heap)
             if key not in key_to_slot:
                 continue
-            if ema_scores.get(key, 0.0) != score or last_touch.get(key, 0) != touch:
+            if scores.get(key, 0.0) != score or last_touch.get(key, 0) != touch:
                 continue
             if key in pinned or (protect is not None and key in protect):
                 deferred.append((score, touch, key))
@@ -889,7 +1021,7 @@ class PagedExpertPool:
             for key in key_to_slot:
                 if key in pinned or (protect is not None and key in protect):
                     continue
-                rank = (ema_scores.get(key, 0.0), last_touch.get(key, 0))
+                rank = (scores.get(key, 0.0), last_touch.get(key, 0))
                 if victim_rank is None or rank < victim_rank:
                     victim_rank = rank
                     victim_key = key
@@ -1325,10 +1457,12 @@ class PagedExpertPool:
             [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor
         ],
         *,
-        split: Callable[[Callable[[], None]], None],
+        split: _Split,
         scales: tuple[torch.Tensor, torch.Tensor] | None = None,
         indexed_rows: _IndexedRows | None = None,
         host_slab: torch.Tensor | None = None,
+        shared_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        hint_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """The dispatch of a captured decode step: exact for any mix of hits and misses.
 
@@ -1336,6 +1470,12 @@ class PagedExpertPool:
         host work reads them, queues the copies of the missing experts and writes the slot of
         every route to pinned memory. The device work after ``split`` reads those slots, so the
         same graphs serve every routing. A padding row uses the zero-filled slot 0.
+
+        Args:
+            shared_fn: Work on ``rows`` that needs no expert, added to the result. It runs before
+                ``split``, so the host does its part while the device is busy with it.
+            hint_fn: Maps ``rows`` to the experts the next layers may need, ``int32``
+                ``[stages, rows, k]`` with the best first. Only the native replay uses them.
         """
         self._validate_layer(layer_idx)
         self._validate_host(gate_up_host, down_host, scales)
@@ -1350,9 +1490,31 @@ class PagedExpertPool:
         num_rows, top_k = ids.shape
         routes = num_rows * top_k
         routed = torch.empty(routes, dtype=torch.int32, pin_memory=True)
-        chosen = torch.zeros(routes, dtype=torch.int32, pin_memory=True)
+        native = use_cpp_fast_path and self._expert_dma is not None
+        host_routes: HostRoutes | None = None
+        if native and self._host_experts is not None and rows.dtype == torch.bfloat16:
+            host_routes = self._routes_for_host(num_rows, top_k)
+        # The slot of every route, and with host experts then a mark for those the host takes.
+        chosen = torch.zeros(
+            routes if host_routes is None else 2 * routes, dtype=torch.int32, pin_memory=True
+        )
         routed_view, chosen_view = routed.numpy(), chosen.numpy()
-        routed.copy_(ids.reshape(-1), non_blocking=True)
+        stage_data: PagedStage | None = None
+        if native and host_slab is not None:
+            if host_routes is not None:  # before the ids: the host reads them once those are there
+                self._copy_ids(rows.view(torch.int32), host_routes.rows.view(torch.int32))
+            self._copy_ids(ids.reshape(-1), routed)
+            hints: torch.Tensor | None = None
+            if hint_fn is not None:
+                hinted = hint_fn(rows)
+                hints = torch.empty(hinted.shape, dtype=torch.int32, pin_memory=True)
+                self._copy_ids(hinted, hints)
+            stage_data = PagedStage(
+                layer_idx, num_rows, top_k, routed, chosen, hints, host_slab, host_routes
+            )
+        else:
+            routed.copy_(ids.reshape(-1), non_blocking=True)
+        shared = None if shared_fn is None else shared_fn(rows)
 
         if (
             use_cpp_fast_path
@@ -1374,16 +1536,9 @@ class PagedExpertPool:
                 _owners = (routed_view, host_slab)
                 self._routed_event.record()
                 self._routed_event.synchronize()
-                if not self._cpp_active:
-                    self._ensure_cpp_state()
-                elif self._layer_events or self._slot_dma_events:
-                    cur = torch.cuda.current_stream(dev)
-                    for ev in self._layer_events.values():
-                        cur.wait_event(ev)
-                    for ev in self._slot_dma_events.values():
-                        cur.wait_event(ev)
-                    self._layer_events.clear()
-                    self._slot_dma_events.clear()
+                self._settle_replay_copies()
+                self._ensure_cpp_state()
+                self._settle_python_copies()
                 active = min(self.graph_rows, num_rows) * top_k
                 if active > 0:
                     stream_ptr = int(torch.cuda.current_stream(dev).cuda_stream)
@@ -1404,8 +1559,7 @@ class PagedExpertPool:
                         if rc == -3:
                             raise RuntimeError("insufficient unpinned expert slots")
                         raise RuntimeError(f"paged_pool_assign_and_copy failed with status {rc}")
-                if active < routes:
-                    chosen_view[active:] = 0
+                chosen_view[active:] = 0
                 del _owners
 
         else:
@@ -1419,8 +1573,13 @@ class PagedExpertPool:
                 )
                 chosen_view[active:] = 0
 
-        split(stage)
-        slots = chosen.to(self._device, non_blocking=True)
+        split(stage, stage_data)
+        if stage_data is None:
+            slots = chosen.to(self._device, non_blocking=True)
+        else:
+            slots = torch.empty(chosen.shape, dtype=torch.int32, device=self._device)
+            self._copy_ids(chosen, slots)
+        slots, marks = slots[:routes], slots[routes:]
         values: torch.Tensor | None = None
         if indexed_rows is not None:
             tok_key = (num_rows, top_k)
@@ -1445,7 +1604,53 @@ class PagedExpertPool:
             values = expert_rows_fn(
                 rows.repeat_interleave(top_k, dim=0), self.gate_up, self.down, slots
             )
-        return _weighted_expert_sum(values, weights, num_rows, top_k, rows.dtype)
+        if host_routes is not None:
+            self._merge_host_values(host_routes, marks, values)
+        out = _weighted_expert_sum(values, weights, num_rows, top_k, rows.dtype)
+        return out if shared is None else out + shared
+
+    def _copy_ids(self, source: torch.Tensor, target: torch.Tensor) -> None:
+        """Queue a kernel that copies ``int32`` ids between the device and pinned memory."""
+        from ayaka.memory import _native_paged_pool as native_pool
+
+        stream = torch.cuda.current_stream(self._device)
+        native_pool.copy_i32(source, target, stream_ptr=int(stream.cuda_stream))
+
+    def _merge_host_values(
+        self, host: HostRoutes, marks: torch.Tensor, values: torch.Tensor
+    ) -> None:
+        """Queue a kernel that waits for the routes the host evaluates and puts them in place."""
+        from ayaka.memory import _native_paged_pool as native_pool
+
+        stream = torch.cuda.current_stream(self._device)
+        native_pool.merge_host_rows(
+            host.values, host.ready, marks, values, stream_ptr=int(stream.cuda_stream)
+        )
+
+    def native_replay(
+        self, graphs: Sequence[torch.cuda.CUDAGraph], details: Sequence[object | None]
+    ) -> Callable[[], None] | None:
+        """One call that replays a captured step up to its last graph.
+
+        Args:
+            graphs: The graphs before each cut (:meth:`~ayaka.utils.split_graph.SplitGraph.fuse`).
+            details: What :meth:`dispatch_split` left at each cut.
+
+        Returns:
+            The call, or ``None`` when the native library cannot replay the step.
+        """
+        stages = [detail for detail in details if isinstance(detail, PagedStage)]
+        if self._expert_dma is None or len(stages) != len(details):
+            return None
+        replay = PagedReplay(self._expert_dma, graphs, stages)
+
+        def run() -> None:
+            self._ensure_cpp_state()
+            self._settle_python_copies()
+            self._replay_copies = True
+            replay.run(self.graph_rows, torch.cuda.current_stream(self._device))
+
+        return run
 
     def _compute_cold_on_host(
         self,

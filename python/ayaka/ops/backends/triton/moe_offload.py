@@ -14,9 +14,13 @@ from typing import Any
 
 import torch
 
+from ayaka.ops.backends.torch.fp8_gemm import device_compute_capability
+from ayaka.ops.backends.triton._e4m3 import e4m3_decoder, e4m3_weight
+
 __all__ = ["indexed_moe_available", "triton_indexed_moe_rows"]
 
 tl: Any = None
+_decode_weight: Any = None
 
 
 def _indexed_gate_up_silu_kernel(
@@ -58,8 +62,8 @@ def _indexed_gate_up_silu_kernel(
     for k_blk in range(0, hidden_dim // block_k):
         k_col = k_blk * block_k + k_offs
         x_val = tl.load(x_base + k_col).to(tl.float32)
-        wg = tl.load(w_base_g + k_col[None, :]).to(tl.float32)
-        wu = tl.load(w_base_u + k_col[None, :]).to(tl.float32)
+        wg = _decode_weight(tl.load(w_base_g + k_col[None, :])).to(tl.float32)
+        wu = _decode_weight(tl.load(w_base_u + k_col[None, :])).to(tl.float32)
         if is_fp8:
             sg = tl.load(s_ptr + slot * ss0 + n_blk_g * ss1 + k_blk)
             su = tl.load(s_ptr + slot * ss0 + n_blk_u * ss1 + k_blk)
@@ -105,7 +109,7 @@ def _indexed_down_kernel(
     for k_blk in range(0, inner_dim // block_k):
         k_col = k_blk * block_k + k_offs
         a_val = tl.load(a_base + k_col).to(tl.float32)
-        w = tl.load(w_base + k_col[None, :]).to(tl.float32)
+        w = _decode_weight(tl.load(w_base + k_col[None, :])).to(tl.float32)
         if is_fp8:
             sc = tl.load(s_ptr + slot * ss0 + n_blk * ss1 + k_blk)
             acc += tl.sum(w * a_val[None, :], axis=1) * sc
@@ -117,15 +121,17 @@ def _indexed_down_kernel(
 
 @cache
 def _kernels() -> tuple[Any, Any]:
-    global tl
+    global tl, _decode_weight
     triton = import_module("triton")
     tl = import_module("triton.language")
+    _decode_weight = e4m3_decoder()
     return triton.jit(_indexed_gate_up_silu_kernel), triton.jit(_indexed_down_kernel)
 
 
 def indexed_moe_available(device: torch.device) -> bool:
     """Whether :func:`triton_indexed_moe_rows` can read FP8 experts on ``device``."""
-    if device.type != "cuda" or torch.cuda.get_device_capability(device) < (8, 9):
+    capability = device_compute_capability(device)
+    if capability is None or capability < (8, 0):
         return False
     try:
         _kernels()
@@ -175,7 +181,7 @@ def triton_indexed_moe_rows(
         )
     ):
         return None
-    if is_fp8 and torch.cuda.get_device_capability(rows.device) < (8, 9):
+    if is_fp8 and not indexed_moe_available(rows.device):
         return None
     try:
         gu_kernel, dn_kernel = _kernels()
@@ -190,6 +196,7 @@ def triton_indexed_moe_rows(
     gu_ss1 = gu_s.stride(1) if gate_up_scale is not None else 0
     dn_ss0 = dn_s.stride(0) if down_scale is not None else 0
     dn_ss1 = dn_s.stride(1) if down_scale is not None else 0
+    gate_up, down = e4m3_weight(gate_up), e4m3_weight(down)
 
     block_n = 64
     with torch.cuda.device(rows.device):
