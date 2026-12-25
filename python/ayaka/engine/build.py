@@ -612,6 +612,7 @@ def _disk_prefix_identity(config: EngineConfig, plan: EnginePlan, group: KVGroup
     parts: list[object] = [
         plan.model_config.fingerprint,
         group,
+        plan.state_group,
         config.device.dtype.label,
         plan.quantization,
         config.cache.kv_dtype,
@@ -656,6 +657,8 @@ def _kv_storage(config: EngineConfig, plan: EnginePlan, *, mtp_active: bool) -> 
             state_checkpoints = StateCheckpointStore(
                 config.cache.state_checkpoint_max_bytes,
                 stride_blocks=config.cache.state_checkpoint_stride,
+                policy=config.cache.state_checkpoint_policy,
+                slot_bytes=state_group.spec.bytes_per_slot(),
             )
     kv = KVCacheManager(
         groups,
@@ -694,7 +697,7 @@ def _kv_storage(config: EngineConfig, plan: EnginePlan, *, mtp_active: bool) -> 
             if (
                 len(groups) != 1
                 or not isinstance(group, KVGroup)
-                or state_group is not None
+                or (state_group is not None and state_checkpoints is None)
                 or plan.model_config.has_vision
                 or config.speculative.enabled
                 or kv.group_block_cap(0) is not None
@@ -702,14 +705,27 @@ def _kv_storage(config: EngineConfig, plan: EnginePlan, *, mtp_active: bool) -> 
             ):
                 raise UnsupportedFeatureError(
                     "disk KV requires prefix caching and a single full-attention text KV group "
-                    "without recurrent state or speculation",
+                    "without vision or speculation",
                     context={"features": ("disk_kv",)},
                 )
             disk = configure_disk_kv(config)
             if disk is not None:
                 try:
                     identity = _disk_prefix_identity(config, plan, group)
-                    kv.attach_disk(DiskPrefix(disk, plan.directory, identity))
+                    disk_prefix = DiskPrefix(disk, plan.directory, identity)
+                    kv.attach_disk(disk_prefix)
+                    if state_group is not None and state_checkpoints is not None:
+                        from ayaka.execution.prefill_states import (
+                            decode_recurrent_state,
+                            encode_recurrent_state,
+                        )
+
+                        spec = state_group.spec
+                        state_checkpoints.attach_disk(
+                            disk_prefix,
+                            encoder=encode_recurrent_state,
+                            decoder=lambda raw, _s=spec: decode_recurrent_state(raw, _s),
+                        )
                 except BaseException:
                     if kv.disk_prefix is None:
                         disk.close()
