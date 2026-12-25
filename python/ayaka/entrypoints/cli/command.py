@@ -350,6 +350,7 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
         backends=tuple(name.strip() for name in args.backends.split(",") if name.strip()),
         cuda_graph=args.cuda_graph,
         piecewise_graph=args.piecewise_graph,
+        sphere_blocks=args.sphere_blocks,
         vision_load=args.vision_load,
         reprofile=bool(getattr(args, "reprofile", False)),
     )

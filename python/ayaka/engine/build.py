@@ -973,6 +973,7 @@ def build_engine(
             sealkv_manager=sealkv_manager,
             sealkv_layer_ids=sealkv_layer_ids,
             piecewise_graph=device.piecewise_graph,
+            sphere_blocks=device.sphere_blocks,
             verify_scratch=verify_scratch,
             release_vision_after_prefill=(device.vision_load == "lazy"),
             speculative=spec_cfg,
