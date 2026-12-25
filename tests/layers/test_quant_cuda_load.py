@@ -5,6 +5,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
+
+pytest.importorskip("torch")
+
 import torch
 
 from ayaka.layers.quantization.checkpoint import (

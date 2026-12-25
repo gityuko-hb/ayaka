@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import pytest
+
+pytest.importorskip("torch")
+
 import torch
 
 from ayaka.ops.backends.cuda.kernels import mxfp4_gemm

@@ -7,6 +7,9 @@ import json
 from typing import TYPE_CHECKING
 
 import pytest
+
+pytest.importorskip("torch")
+
 import torch
 
 from ayaka.entrypoints.cli.command import main
