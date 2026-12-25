@@ -1,14 +1,15 @@
-"""Multi-token-prediction (MTP) drafter (e.g., XiaomiMiMo/MiMo-7B-RL layer 36)."""
+"""Multi-token-prediction (MTP) drafter (MiMo and Qwen3.5 / Qwen3.6 / Qwen3.8)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
 import torch
 
 from ayaka.core.types import ForwardMode, RequestId, TokenId
 from ayaka.layers.context import ForwardContext
+from ayaka.layers.ffn.moe import paged_experts
 from ayaka.speculative.ngram import LookupProposer
 from ayaka.speculative.proposer import EMPTY_PROPOSAL, Proposal
 from ayaka.utils.gc_control import paused_gc
@@ -40,15 +41,6 @@ class MTPEmbedProtocol(Protocol):
     def __call__(self, token_ids: torch.Tensor) -> torch.Tensor: ...
 
 
-class _Depth2Capable(Protocol):
-    token_layernorm: Callable[[torch.Tensor], torch.Tensor]
-    hidden_layernorm: Callable[[torch.Tensor], torch.Tensor]
-    input_proj: Callable[[torch.Tensor], torch.Tensor]
-    post_attention_layernorm: Callable[[torch.Tensor], torch.Tensor]
-    mlp: Callable[[torch.Tensor], torch.Tensor]
-    final_layernorm: Callable[[torch.Tensor], torch.Tensor]
-
-
 @dataclass(slots=True)
 class _MTPRequestState:
     prompt: list[TokenId]
@@ -59,7 +51,7 @@ class _MTPRequestState:
 
 
 class MTPProposer:
-    """Lossless 1-step (and experimental 2-step) multi-token-prediction drafter."""
+    """Lossless single- or multi-step multi-token-prediction drafter."""
 
     name: ClassVar[str] = "mtp"
 
@@ -134,6 +126,8 @@ class MTPProposer:
     ) -> int:
         """Capture MTP layer + draft head CUDA graphs for fast replay after verify steps."""
         if self._device.type != "cuda" or not buckets:
+            return 0
+        if isinstance(self._layer, torch.nn.Module) and paged_experts(self._layer) is not None:
             return 0
         usable = tuple(sorted({b for b in buckets if b >= 2}))
         if not usable:
@@ -281,7 +275,7 @@ class MTPProposer:
         active_indices: list[int] = []
         q_lens: list[int] = []
         kv_lens: list[int] = []
-        draft_targets: list[tuple[RequestId, int]] = []
+        draft_targets: list[tuple[RequestId, int, int]] = []
 
         offset = 0
         row_cursor = 0
@@ -309,42 +303,50 @@ class MTPProposer:
                 continue
             rows_hidden.append(hidden[row_start : row_start + used])
             rows_toks.extend(paired)
+            active_slot = len(active_indices)
             active_indices.append(idx)
             q_lens.append(used)
             kv_lens.append(start_pos + used)
             row_cursor += used
             if emitted:
-                draft_targets.append((request_id, row_cursor - 1))
+                draft_targets.append((request_id, row_cursor - 1, active_slot))
 
         if not rows_hidden:
             return
-        all_hid = torch.cat(rows_hidden, dim=0)
-        all_tok = torch.tensor(rows_toks, dtype=torch.int64, device=self._device)
-        bt = block_tables[active_indices]
-        meta = self._attention.plan(
-            ForwardMode.PREFILL,
-            torch.tensor(q_lens, dtype=torch.int32, device=self._device),
-            torch.tensor(kv_lens, dtype=torch.int32, device=self._device),
-            bt,
-            self._block_size,
-        )
-        mtp_out = self._layer(self._embed(all_tok), all_hid, ForwardContext(meta, self._kv_buffers))
-        if not draft_targets:
-            return
-        pick = torch.tensor(
-            [pos for _, pos in draft_targets], dtype=torch.int64, device=self._device
-        )
-        chosen_h = mtp_out.index_select(0, pick)
-        first = self._argmax(chosen_h)
-        for j, (request_id, _) in enumerate(draft_targets):
-            state = self._states.get(request_id)
-            if state is not None:
-                tok1 = first[j]
-                if self._depth > 1:
-                    tok2 = self._step_depth2(chosen_h[j : j + 1], tok1, request_id, bt, j)
-                    state.draft_tokens = (tok1, tok2)
-                else:
-                    state.draft_tokens = (tok1,)
+        with torch.inference_mode():
+            all_hid = torch.cat(rows_hidden, dim=0)
+            all_tok = torch.tensor(rows_toks, dtype=torch.int64, device=self._device)
+            bt = block_tables[active_indices]
+            meta = self._attention.plan(
+                ForwardMode.PREFILL,
+                torch.tensor(q_lens, dtype=torch.int32, device=self._device),
+                torch.tensor(kv_lens, dtype=torch.int32, device=self._device),
+                bt,
+                self._block_size,
+            )
+            mtp_out = self._layer(
+                self._embed(all_tok), all_hid, ForwardContext(meta, self._kv_buffers)
+            )
+            if not draft_targets:
+                return
+            pick = torch.tensor(
+                [pos for _, pos, _ in draft_targets], dtype=torch.int64, device=self._device
+            )
+            chosen_h = mtp_out.index_select(0, pick)
+            first = self._argmax(chosen_h)
+            if self._depth > 1:
+                draft_slots = [slot for _, _, slot in draft_targets]
+                draft_kv_lens = [kv_lens[slot] for slot in draft_slots]
+                rolled = self._rollout_extra_steps(chosen_h, first, draft_kv_lens, bt[draft_slots])
+                for j, (request_id, _, _) in enumerate(draft_targets):
+                    state = self._states.get(request_id)
+                    if state is not None:
+                        state.draft_tokens = rolled[j]
+                return
+            for j, (request_id, _, _) in enumerate(draft_targets):
+                state = self._states.get(request_id)
+                if state is not None:
+                    state.draft_tokens = (first[j],)
 
     def observe_decode_like(
         self,
@@ -386,67 +388,72 @@ class MTPProposer:
 
         if not rows_hidden:
             return
-        all_hid = torch.cat(rows_hidden, dim=0)
-        all_tok = torch.tensor(rows_toks, dtype=torch.int64, device=self._device)
-        bt = block_tables[active_indices]
+        with torch.inference_mode():
+            all_hid = torch.cat(rows_hidden, dim=0)
+            all_tok = torch.tensor(rows_toks, dtype=torch.int64, device=self._device)
+            bt = block_tables[active_indices]
 
-        bucket = self._graph_bucket_for(total_kept, len(active_indices))
-        if (
-            bucket is not None
-            and self._depth == 1
-            and self._graph_hidden is not None
-            and self._graph_tokens is not None
-            and self._graph_argmax is not None
-        ):
-            self._graph_hidden[:total_kept].copy_(all_hid)
-            self._graph_tokens[:total_kept].copy_(all_tok)
-            host_rows = torch.zeros(self._graph_max_requests, dtype=torch.int32)
-            host_lens = torch.zeros(self._graph_max_requests, dtype=torch.int32)
-            host_tbl = torch.zeros(
-                (self._graph_max_requests, self._graph_max_blocks), dtype=torch.int32
+            bucket = self._graph_bucket_for(total_kept, len(active_indices))
+            if (
+                bucket is not None
+                and self._depth == 1
+                and self._graph_hidden is not None
+                and self._graph_tokens is not None
+                and self._graph_argmax is not None
+            ):
+                self._graph_hidden[:total_kept].copy_(all_hid)
+                self._graph_tokens[:total_kept].copy_(all_tok)
+                host_rows = torch.zeros(self._graph_max_requests, dtype=torch.int32)
+                host_lens = torch.zeros(self._graph_max_requests, dtype=torch.int32)
+                host_tbl = torch.zeros(
+                    (self._graph_max_requests, self._graph_max_blocks), dtype=torch.int32
+                )
+                host_rows[: len(q_lens)] = torch.tensor(q_lens, dtype=torch.int32)
+                if bucket > total_kept and len(q_lens) < self._graph_max_requests:
+                    host_rows[len(q_lens)] = bucket - total_kept
+                host_lens[: len(kv_lens)] = torch.tensor(kv_lens, dtype=torch.int32)
+                cols = min(int(bt.shape[1]), self._graph_max_blocks)
+                host_tbl[: len(active_indices), :cols].copy_(bt[:, :cols].cpu())
+                self._attention.update_verify_graph_metadata(
+                    self._graph_meta[bucket], host_rows, host_lens, host_tbl
+                )
+                self._graphs[bucket].replay()
+                self.graph_replays += 1
+                cpu_preds = self._graph_argmax[:total_kept].cpu()
+                all_preds = [int(cpu_preds[i].item()) for i in range(total_kept)]
+                for request_id, pick_idx in last_indices:
+                    state = self._states.get(request_id)
+                    if state is not None:
+                        state.draft_tokens = (all_preds[pick_idx],)
+                return
+
+            mode = ForwardMode.DECODE if all(q == 1 for q in q_lens) else ForwardMode.MIXED
+            meta = self._attention.plan(
+                mode,
+                torch.tensor(q_lens, dtype=torch.int32, device=self._device),
+                torch.tensor(kv_lens, dtype=torch.int32, device=self._device),
+                bt,
+                self._block_size,
             )
-            host_rows[: len(q_lens)] = torch.tensor(q_lens, dtype=torch.int32)
-            if bucket > total_kept and len(q_lens) < self._graph_max_requests:
-                host_rows[len(q_lens)] = bucket - total_kept
-            host_lens[: len(kv_lens)] = torch.tensor(kv_lens, dtype=torch.int32)
-            cols = min(int(bt.shape[1]), self._graph_max_blocks)
-            host_tbl[: len(active_indices), :cols].copy_(bt[:, :cols].cpu())
-            self._attention.update_verify_graph_metadata(
-                self._graph_meta[bucket], host_rows, host_lens, host_tbl
+            mtp_out = self._layer(
+                self._embed(all_tok), all_hid, ForwardContext(meta, self._kv_buffers)
             )
-            self._graphs[bucket].replay()
-            self.graph_replays += 1
-            cpu_preds = self._graph_argmax[:total_kept].cpu()
-            all_preds = [int(cpu_preds[i].item()) for i in range(total_kept)]
-            for request_id, pick_idx in last_indices:
+            pick = torch.tensor(
+                [pos for _, pos in last_indices], dtype=torch.int64, device=self._device
+            )
+            chosen_h = mtp_out.index_select(0, pick)
+            first = self._argmax(chosen_h)
+            if self._depth > 1:
+                rolled = self._rollout_extra_steps(chosen_h, first, kv_lens, bt)
+                for j, (request_id, _) in enumerate(last_indices):
+                    state = self._states.get(request_id)
+                    if state is not None:
+                        state.draft_tokens = rolled[j]
+                return
+            for j, (request_id, _) in enumerate(last_indices):
                 state = self._states.get(request_id)
                 if state is not None:
-                    state.draft_tokens = (all_preds[pick_idx],)
-            return
-
-        mode = ForwardMode.DECODE if all(q == 1 for q in q_lens) else ForwardMode.MIXED
-        meta = self._attention.plan(
-            mode,
-            torch.tensor(q_lens, dtype=torch.int32, device=self._device),
-            torch.tensor(kv_lens, dtype=torch.int32, device=self._device),
-            bt,
-            self._block_size,
-        )
-        mtp_out = self._layer(self._embed(all_tok), all_hid, ForwardContext(meta, self._kv_buffers))
-        pick = torch.tensor(
-            [pos for _, pos in last_indices], dtype=torch.int64, device=self._device
-        )
-        chosen_h = mtp_out.index_select(0, pick)
-        first = self._argmax(chosen_h)
-        for j, (request_id, _) in enumerate(last_indices):
-            state = self._states.get(request_id)
-            if state is not None:
-                tok1 = first[j]
-                if self._depth > 1:
-                    tok2 = self._step_depth2(chosen_h[j : j + 1], tok1, request_id, bt, j)
-                    state.draft_tokens = (tok1, tok2)
-                else:
-                    state.draft_tokens = (tok1,)
+                    state.draft_tokens = (first[j],)
 
     def _graph_bucket_for(self, total_rows: int, active_reqs: int) -> int | None:
         for bucket in self._graph_buckets:
@@ -466,33 +473,59 @@ class MTPProposer:
         cpu_ids = torch.argmax(logits, dim=-1).cpu()
         return [int(cpu_ids[i].item()) for i in range(int(cpu_ids.shape[0]))]
 
-    def _step_depth2(
+    def _rollout_extra_steps(
         self,
-        h_prev: torch.Tensor,
-        tok1: TokenId,
-        request_id: RequestId,
+        chosen_h: torch.Tensor,
+        first_tokens: list[TokenId],
+        start_kv_lens: Sequence[int],
         block_tables: torch.Tensor,
-        req_index: int,
-    ) -> TokenId:
-        """Experimental depth-2 rollout without mutating committed KV cache."""
-        del request_id, block_tables, req_index
-        tok_t = torch.tensor([tok1], dtype=torch.int64, device=self._device)
-        emb = self._embed(tok_t)
-        layer = self._layer
-        if (
-            hasattr(layer, "token_layernorm")
-            and hasattr(layer, "hidden_layernorm")
-            and hasattr(layer, "input_proj")
-            and hasattr(layer, "post_attention_layernorm")
-            and hasattr(layer, "mlp")
-            and hasattr(layer, "final_layernorm")
-        ):
-            mtp = cast("_Depth2Capable", layer)
-            tok_n = mtp.token_layernorm(emb)
-            hid_n = mtp.hidden_layernorm(h_prev)
-            x = mtp.input_proj(torch.cat([hid_n, tok_n], dim=-1))
-            residual = x
-            h = mtp.post_attention_layernorm(residual)
-            out = mtp.final_layernorm(mtp.mlp(h) + residual)
-            return self._argmax(out)[0]
-        return tok1
+    ) -> list[tuple[TokenId, ...]]:
+        """Autoregressively extend MTP drafts up to ``self._depth`` via full attention.
+
+        Speculative K/V writes stay inside already-allocated, uncommitted tail slots of each
+        request's block table (never touching block 0 or out-of-bounds blocks); the subsequent
+        ``observe_decode_like`` overwrites every committed position with true target states.
+        """
+        count = len(first_tokens)
+        drafts: list[list[TokenId]] = [[tok] for tok in first_tokens]
+        if self._depth <= 1 or count == 0:
+            return [tuple(d) for d in drafts]
+        bt_cpu = block_tables.detach().cpu()
+        max_cols = int(bt_cpu.shape[1])
+        cur_h: list[torch.Tensor] = [chosen_h[j : j + 1] for j in range(count)]
+        cur_tok: list[TokenId] = list(first_tokens)
+        active = list(range(count))
+        for step_i in range(1, self._depth):
+            next_active: list[int] = []
+            step_kv_lens: list[int] = []
+            for j in active:
+                next_pos = start_kv_lens[j] + step_i - 1
+                blk_idx = next_pos // self._block_size
+                if blk_idx < max_cols and int(bt_cpu[j, blk_idx].item()) > 0:
+                    next_active.append(j)
+                    step_kv_lens.append(next_pos + 1)
+            if not next_active:
+                break
+            bt_step = block_tables[next_active]
+            tok_t = torch.tensor(
+                [cur_tok[j] for j in next_active], dtype=torch.int64, device=self._device
+            )
+            hid_t = torch.cat([cur_h[j] for j in next_active], dim=0)
+            q_t = torch.ones(len(next_active), dtype=torch.int32, device=self._device)
+            kv_t = torch.tensor(step_kv_lens, dtype=torch.int32, device=self._device)
+            meta = self._attention.plan(
+                ForwardMode.DECODE,
+                q_t,
+                kv_t,
+                bt_step,
+                self._block_size,
+            )
+            next_h = self._layer(self._embed(tok_t), hid_t, ForwardContext(meta, self._kv_buffers))
+            preds = self._argmax(next_h)
+            for k, j in enumerate(next_active):
+                tok = preds[k]
+                drafts[j].append(tok)
+                cur_h[j] = next_h[k : k + 1]
+                cur_tok[j] = tok
+            active = next_active
+        return [tuple(d) for d in drafts]
