@@ -30,7 +30,13 @@ if TYPE_CHECKING:
         HostMemoryConfig,
     )
     from ayaka.configs.model import ModelConfig, RopeScaling, RopeScalingKind
-    from ayaka.configs.model_source import ModelSourceConfig, ModelTrustPolicy, RequestFormat
+    from ayaka.configs.model_source import (
+        SUPPORTED_PACK_CACHE_MODES,
+        ModelSourceConfig,
+        ModelTrustPolicy,
+        PackCacheMode,
+        RequestFormat,
+    )
     from ayaka.configs.scheduler import (
         PreemptionPolicyName,
         SchedulerBackendName,
@@ -80,6 +86,7 @@ __all__ = [
     "SUPPORTED_EXPERT_PIN_MODES",
     "SUPPORTED_EXPERT_WARMUP_MODES",
     "SUPPORTED_HOST_CODECS",
+    "SUPPORTED_PACK_CACHE_MODES",
     "CacheConfig",
     "ConfigMixin",
     "DetokBackend",
@@ -98,6 +105,7 @@ __all__ = [
     "ModelSourceConfig",
     "ModelTrustPolicy",
     "OverlongPolicy",
+    "PackCacheMode",
     "PreemptionPolicyName",
     "RequestFormat",
     "RopeScaling",
@@ -141,7 +149,13 @@ _EXPORTS = {
         "HostMemoryConfig",
     ),
     "model": ("ModelConfig", "RopeScaling", "RopeScalingKind"),
-    "model_source": ("ModelSourceConfig", "ModelTrustPolicy", "RequestFormat"),
+    "model_source": (
+        "SUPPORTED_PACK_CACHE_MODES",
+        "ModelSourceConfig",
+        "ModelTrustPolicy",
+        "PackCacheMode",
+        "RequestFormat",
+    ),
     "scheduler": (
         "PreemptionPolicyName",
         "SchedulerBackendName",

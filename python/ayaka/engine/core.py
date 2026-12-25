@@ -934,10 +934,14 @@ class EngineCore:
         self._metric_collectors = ()
         self._input.compiler.close()
         self._tokenizer.close()
+        mmap_lease = getattr(getattr(runner, "model", None), "_aypk_mmap_lease", None)
         if runner is not None:
             runner_cls = type(runner)
             del runner
             gc.collect()
+            if mmap_lease is not None:
+                with contextlib.suppress(BufferError):
+                    mmap_lease.close()
             runner_cls.clear_device_cache()
 
     def _require_running(self) -> None:

@@ -24,10 +24,22 @@ from __future__ import annotations
 import enum
 import re
 from dataclasses import dataclass
-from typing import cast
+from typing import Final, Literal, cast
 
 from ayaka.configs.base import ConfigMixin
+from ayaka.core.errors import ConfigError
 from ayaka.utils.validation import require_bool, require_text
+
+__all__ = [
+    "SUPPORTED_PACK_CACHE_MODES",
+    "ModelSourceConfig",
+    "ModelTrustPolicy",
+    "PackCacheMode",
+    "RequestFormat",
+]
+
+type PackCacheMode = Literal["off", "auto", "require"]
+SUPPORTED_PACK_CACHE_MODES: Final[tuple[PackCacheMode, ...]] = ("off", "auto", "require")
 
 _HUB_ID = re.compile(r"[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*")
 _COMMIT_SHA = re.compile(r"[0-9a-fA-F]{40}")
@@ -129,12 +141,22 @@ class ModelSourceConfig(ConfigMixin):
     # under us" is costly to debug because nothing recorded that it could.
     reproducible: bool = False
     cache_dir: str = ""
+    pack_cache: PackCacheMode = "off"
 
     def __post_init__(self) -> None:
         require_text(self.model, "model")
         for name in ("revision", "tokenizer", "tokenizer_revision", "cache_dir"):
             if not isinstance(getattr(self, name), str):
                 raise ValueError(f"{name} must be a string")
+        if not isinstance(cast("object", self.pack_cache), str):
+            raise TypeError("pack_cache must be a string")
+        if self.pack_cache not in SUPPORTED_PACK_CACHE_MODES:
+            raise ConfigError(
+                "source.pack_cache",
+                "INVALID_VALUE",
+                f"pack_cache must be one of {list(SUPPORTED_PACK_CACHE_MODES)}, "
+                f"got {self.pack_cache!r}",
+            )
         if not isinstance(cast("object", self.format), RequestFormat):
             raise TypeError("format must be a RequestFormat member")
         if not isinstance(cast("object", self.trust), ModelTrustPolicy):
