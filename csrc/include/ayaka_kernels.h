@@ -948,6 +948,19 @@ AYAKA_API int32_t ayaka_paged_pool_assign_and_copy(
 /* Copies `count` integers with a kernel; either side may be pinned host memory. */
 AYAKA_API int32_t ayaka_copy_i32(const int32_t* src, int32_t* dst, int32_t count, void* stream);
 
+/* Copies rows `ids` of a table in pinned host memory to `out` [rows, row_bytes] on the device. The
+ * kernel reads them over the bus itself, so the ids never travel to the host. id_bytes is 4 or 8,
+ * row_bytes a multiple of 8. Returns -2 if the device cannot address the table. */
+AYAKA_API int32_t ayaka_gather_host_rows(
+    const void* table,
+    const void* ids,
+    void* out,
+    int32_t rows,
+    int32_t row_bytes,
+    int32_t id_bytes,
+    void* stream
+);
+
 /* For every row r with marks[r] != 0: waits until the host has set ready[r], then copies row r of
  * host_rows to `out`. host_rows and ready are pinned, marks and out are on the device; row_bytes is
  * a multiple of 8. The host must set every flag that is waited for, or the stream never ends. */

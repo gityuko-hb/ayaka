@@ -36,6 +36,7 @@ __all__ = [
     "fused_qkv_qknorm_rope_store",
     "fused_rms_norm",
     "fused_silu_and_mul",
+    "gather_host_rows",
     "gdn_commit_factors",
     "gdn_conv_commit",
     "gdn_conv_verify",
@@ -616,6 +617,10 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
             c_vp,
         ]
         lib.ayaka_gdn_commit_factors.restype = c_i32
+
+    if hasattr(lib, "ayaka_gather_host_rows"):
+        lib.ayaka_gather_host_rows.argtypes = [c_vp, c_vp, c_vp, c_i32, c_i32, c_i32, c_vp]
+        lib.ayaka_gather_host_rows.restype = c_i32
 
     if hasattr(lib, "ayaka_gdn_conv_verify"):
         lib.ayaka_gdn_conv_verify.argtypes = [*([c_vp] * 7), *([c_i32] * 5), c_vp]
@@ -1497,6 +1502,32 @@ def gdn_commit_factors(
     )
     if rc != 0:
         raise BackendError(f"ayaka_gdn_commit_factors failed with status {rc}")
+
+
+def gather_host_rows(table: Tensor, ids: Tensor, out: Tensor) -> bool:
+    """Copy the rows ``ids`` of a table in page-locked host memory to ``out`` on the device.
+
+    The kernel reads the ids on the device, so a CUDA graph can replay it. It does not check them.
+    Returns ``False`` if the library predates the kernel or a row is not a multiple of 8 bytes.
+    """
+    lib = _require_lib()
+    row_bytes = int(table.shape[1]) * table.element_size()
+    if not hasattr(lib, "ayaka_gather_host_rows") or row_bytes % 8:
+        return False
+    rc = int(
+        lib.ayaka_gather_host_rows(
+            table.data_ptr(),
+            ids.data_ptr(),
+            out.data_ptr(),
+            int(ids.shape[0]),
+            row_bytes,
+            ids.element_size(),
+            _current_stream_ptr(out),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_gather_host_rows failed with status {rc}")
+    return True
 
 
 def has_gdn_verify() -> bool:
