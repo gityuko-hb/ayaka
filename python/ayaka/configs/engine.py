@@ -18,6 +18,7 @@ building, not an input. Checks that need it happen there.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Final, Literal, cast
 
@@ -25,12 +26,13 @@ from ayaka.configs.base import ConfigMixin
 from ayaka.configs.cache import CacheConfig
 from ayaka.configs.device import DeviceConfig
 from ayaka.configs.host_memory import HostMemoryConfig
+from ayaka.configs.model import RopeScaling
 from ayaka.configs.model_source import ModelSourceConfig
 from ayaka.configs.scheduler import SchedulerConfig
 from ayaka.configs.speculative import SpeculativeConfig
 from ayaka.configs.tokenizer import TokenizerConfig, tokenizer_config_from_source
 from ayaka.core.errors import ConfigError
-from ayaka.utils.validation import require_int
+from ayaka.utils.validation import require_bool, require_int, require_number
 
 __all__ = ["REMOVED_FLAGS", "EngineConfig", "check_removed_flags"]
 
@@ -93,10 +95,35 @@ class EngineConfig(ConfigMixin):
     structured_backend: Literal["llguidance", "xgrammar"] = "llguidance"
     speculative: SpeculativeConfig = field(default_factory=SpeculativeConfig)
     max_model_len: int | None = None
+    rope_scaling: RopeScaling | None = None
+    yarn_factor: float | None = None
+    auto_yarn: bool = False
 
     def __post_init__(self) -> None:
         if self.max_model_len is not None:
             require_int(self.max_model_len, "engine.max_model_len", minimum=1)
+        require_bool(self.auto_yarn, "engine.auto_yarn")
+        rope_scaling = cast("object", self.rope_scaling)
+        if rope_scaling is not None and not isinstance(rope_scaling, RopeScaling):
+            raise TypeError("engine.rope_scaling must be a RopeScaling or None")
+        if self.yarn_factor is not None:
+            factor = require_number(self.yarn_factor, "engine.yarn_factor")
+            if not math.isfinite(factor) or factor < 1.0:
+                raise ConfigError(
+                    "engine.yarn_factor",
+                    "INVALID_RANGE",
+                    f"yarn_factor must be finite and >= 1.0, got {factor}",
+                )
+            object.__setattr__(self, "yarn_factor", float(factor))
+        enabled_rope_modes = sum(
+            (self.rope_scaling is not None, self.yarn_factor is not None, self.auto_yarn)
+        )
+        if enabled_rope_modes > 1:
+            raise ConfigError(
+                "engine.rope_scaling",
+                "ROPE_SCALING_CONFLICT",
+                "set at most one of rope_scaling, yarn_factor, or auto_yarn",
+            )
         if self.structured_backend not in ("llguidance", "xgrammar"):  # pyright: ignore[reportUnnecessaryComparison]
             raise ConfigError(
                 "engine.structured_backend",

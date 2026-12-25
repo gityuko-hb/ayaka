@@ -20,7 +20,7 @@ the sliding window (``sliding_window``) with Qwen2; mixture-of-experts and visio
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from ayaka.configs._hf_model import (
@@ -35,7 +35,7 @@ from ayaka.utils.validation import require_bool, require_int, require_number, re
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-__all__ = ["ModelConfig", "RopeScaling", "RopeScalingKind"]
+__all__ = ["ModelConfig", "RopeScaling", "RopeScalingKind", "recommended_yarn_scaling"]
 
 type RopeScalingKind = Literal["linear", "llama3", "yarn", "proportional"]
 """The rotary scalings Ayaka implements; ``config.json`` calls this ``rope_type``."""
@@ -80,6 +80,8 @@ class RopeScaling(ConfigMixin):
     attention_factor: float | None = None
     truncate: bool = True
     partial_rotary_factor: float = 1.0
+    mscale: float | None = None
+    mscale_all_dim: float | None = None
 
     def __post_init__(self) -> None:
         if self.kind not in _ROPE_KINDS:
@@ -118,6 +120,17 @@ class RopeScaling(ConfigMixin):
                     "must be finite and positive",
                 )
             object.__setattr__(self, "attention_factor", float(value))
+        for opt_name in ("mscale", "mscale_all_dim"):
+            opt_val = getattr(self, opt_name)
+            if opt_val is not None:
+                parsed_opt = require_number(opt_val, f"model.rope_scaling.{opt_name}")
+                if not math.isfinite(parsed_opt) or parsed_opt < 0:
+                    raise ConfigError(
+                        f"model.rope_scaling.{opt_name}",
+                        "INVALID_RANGE",
+                        "must be finite and non-negative",
+                    )
+                object.__setattr__(self, opt_name, float(parsed_opt))
         if self.original_max_position_embeddings is not None:
             require_int(
                 self.original_max_position_embeddings,
@@ -151,15 +164,6 @@ class RopeScaling(ConfigMixin):
                 "ROPE_SCALING_UNSUPPORTED",
                 f"rope scaling {kind!r} is not implemented; supported: {['default', *_ROPE_KINDS]}",
             )
-        unsupported = [
-            name for name in ("mscale", "mscale_all_dim") if raw.get(name) not in (None, 0, 0.0)
-        ]
-        if unsupported:
-            raise ConfigError(
-                "model.rope_scaling",
-                "ROPE_SCALING_UNSUPPORTED",
-                f"{kind} scaling with {unsupported} is not implemented",
-            )
         original = raw.get("original_max_position_embeddings")
         if original is None and kind == "yarn":
             original = max_position_embeddings
@@ -170,6 +174,8 @@ class RopeScaling(ConfigMixin):
 
         attention_factor = raw.get("attention_factor")
         truncate = raw.get("truncate")
+        mscale_raw = raw.get("mscale")
+        mscale_all_raw = raw.get("mscale_all_dim")
         return cls(
             kind=kind,
             factor=number("factor", 1.0),
@@ -181,7 +187,53 @@ class RopeScaling(ConfigMixin):
             attention_factor=cast("float | None", attention_factor),
             truncate=True if truncate is None else bool(truncate),
             partial_rotary_factor=number("partial_rotary_factor", 1.0),
+            mscale=None if mscale_raw in (None, 0, 0.0) else cast("float", mscale_raw),
+            mscale_all_dim=(
+                None if mscale_all_raw in (None, 0, 0.0) else cast("float", mscale_all_raw)
+            ),
         )
+
+    def cache_tag(self) -> str:
+        """Canonical identity string for KV/prefix cache compatibility."""
+        return (
+            f"{self.kind}:f={self.factor!r}:orig={self.original_max_position_embeddings}:"
+            f"lo={self.low_freq_factor!r}:hi={self.high_freq_factor!r}:"
+            f"bf={self.beta_fast!r}:bs={self.beta_slow!r}:af={self.attention_factor!r}:"
+            f"tr={int(self.truncate)}:prf={self.partial_rotary_factor!r}:"
+            f"ms={self.mscale!r}:msa={self.mscale_all_dim!r}"
+        )
+
+
+def recommended_yarn_scaling(
+    original_context: int, target_context: int, *, max_factor: float = 4.0
+) -> RopeScaling | None:
+    """Select verified static YaRN scaling for ``target_context`` over ``original_context``.
+
+    Keeps native RoPE (``None``) through ``original_context``; uses static 2x YaRN up to
+    ``2 * original_context`` and static 4x YaRN up to ``4 * original_context`` (covering
+    524,288 and 1,000,000 / 1,010,000 tokens for 262,144-native Qwen3.6/3.8 models).
+    """
+    require_int(original_context, "original_context", minimum=1)
+    require_int(target_context, "target_context", minimum=1)
+    if target_context <= original_context:
+        return None
+    if target_context <= original_context * 2 and max_factor >= 2.0:
+        factor = 2.0
+    elif target_context <= original_context * 4 and max_factor >= 4.0:
+        factor = 4.0
+    else:
+        max_supported = int(original_context * max_factor)
+        raise ConfigError(
+            "engine.max_model_len",
+            "MAX_MODEL_LEN_EXCEEDS_CONTEXT",
+            f"target context {target_context} exceeds verified YaRN cap {max_supported} "
+            f"(original_context={original_context}, max_factor={max_factor})",
+        )
+    return RopeScaling(
+        kind="yarn",
+        factor=factor,
+        original_max_position_embeddings=original_context,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -412,6 +464,68 @@ class ModelConfig(ConfigMixin):
         if self.sliding_window is None or self.architecture in SLIDING_WINDOW_ARCHITECTURES:
             return self.max_position_embeddings
         return min(self.max_position_embeddings, self.sliding_window)
+
+    @property
+    def original_context_length(self) -> int:
+        """Original native training context before any rotary extension."""
+        if (
+            self.rope_scaling is not None
+            and self.rope_scaling.original_max_position_embeddings is not None
+        ):
+            return self.rope_scaling.original_max_position_embeddings
+        return self.max_position_embeddings
+
+    def rope_cache_signature(self) -> str:
+        """Canonical positional-encoding identity for prefix/KV cache isolation."""
+        base_tag = "none" if self.rope_scaling is None else self.rope_scaling.cache_tag()
+        full_tag = "none" if self.full_rope_scaling is None else self.full_rope_scaling.cache_tag()
+        return (
+            f"theta={self.rope_theta!r};prf={self.partial_rotary_factor!r};"
+            f"ri={int(self.rope_interleave)};mri={int(self.mrope_interleaved)};"
+            f"mrs={self.mrope_section};scale={base_tag};"
+            f"ftheta={self.full_rope_theta!r};fprf={self.full_partial_rotary_factor!r};"
+            f"fscale={full_tag}"
+        )
+
+    def with_rope_extension(
+        self,
+        scaling: RopeScaling,
+        *,
+        max_position_embeddings: int | None = None,
+    ) -> ModelConfig:
+        """Return a copy configured with explicit rotary extension and bounded context cap."""
+        if self.rope_theta is None:
+            raise ConfigError(
+                "engine.rope_scaling",
+                "ROPE_SCALING_WITHOUT_ROPE",
+                f"{self.architecture} has no rotary embedding and cannot apply {scaling.kind}",
+            )
+        original = self.original_context_length
+        resolved_scaling = (
+            replace(scaling, original_max_position_embeddings=original)
+            if scaling.original_max_position_embeddings is None
+            else scaling
+        )
+        base_len = resolved_scaling.original_max_position_embeddings or original
+        cap = int(base_len * resolved_scaling.factor)
+        if max_position_embeddings is None:
+            new_max = max(self.max_position_embeddings, cap)
+        else:
+            require_int(max_position_embeddings, "engine.max_model_len", minimum=1)
+            if max_position_embeddings > cap:
+                raise ConfigError(
+                    "engine.max_model_len",
+                    "MAX_MODEL_LEN_EXCEEDS_CONTEXT",
+                    f"max_model_len={max_position_embeddings} exceeds {resolved_scaling.kind} "
+                    f"extended context cap {cap} (original={base_len}, "
+                    f"factor={resolved_scaling.factor})",
+                )
+            new_max = max_position_embeddings
+        return replace(
+            self,
+            rope_scaling=resolved_scaling,
+            max_position_embeddings=new_max,
+        )
 
     @property
     def kv_group_size(self) -> int:

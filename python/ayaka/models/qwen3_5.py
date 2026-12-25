@@ -103,6 +103,7 @@ class _Qwen35FullAttention(nn.Module):
         self.scale = config.head_dim**-0.5
         self.rotary = rotary
         self.mrope_section = config.mrope_section or (11, 11, 10)
+        self.mrope_interleaved = config.mrope_interleaved
         prefix = f"layers.{layer_id}.attn"
 
         def _q(name: str) -> QuantMethod | None:
@@ -184,7 +185,13 @@ class _Qwen35FullAttention(nn.Module):
         k = self.k_norm(k)
         meta = context.attention_for(self.layer_id)
         if context.mrope_positions is not None:
-            self.rotary.apply_mrope(context.mrope_positions, q, k, self.mrope_section)
+            self.rotary.apply_mrope(
+                context.mrope_positions,
+                q,
+                k,
+                self.mrope_section,
+                interleaved=self.mrope_interleaved,
+            )
         elif context.rope_position_offsets is not None:
             self.rotary(meta.positions + context.rope_position_offsets, q, k)
         else:

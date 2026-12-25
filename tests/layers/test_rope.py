@@ -164,3 +164,91 @@ def test_frequencies_match_transformers(raw: dict[str, object], dim: int) -> Non
 
     torch.testing.assert_close(torch.tensor(ours, dtype=torch.float32), expected, rtol=1e-6, atol=0)
     assert our_factor == pytest.approx(float(factor))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("factor", [2.0, 4.0])
+def test_qwen3_6_3_8_yarn_and_mscale_formulas(factor: float) -> None:
+    """Verify Qwen3.6/3.8 YaRN 2x (512K) & 4x (1M) with partial_rotary_factor=0.25 (dim=64)."""
+    scaling = RopeScaling(
+        kind="yarn",
+        factor=factor,
+        original_max_position_embeddings=262144,
+    )
+    freqs, af = rope_inverse_frequencies(64, 10_000_000.0, scaling)
+    expected, expected_af = _yarn(64, 10_000_000.0, factor, 262144)
+    assert freqs == pytest.approx(expected, rel=1e-12)
+    assert af == pytest.approx(expected_af, rel=1e-12)
+
+    scaling_ms = RopeScaling(
+        kind="yarn",
+        factor=factor,
+        original_max_position_embeddings=262144,
+        mscale=0.707,
+        mscale_all_dim=0.5,
+    )
+    _, af_ms = rope_inverse_frequencies(64, 10_000_000.0, scaling_ms)
+    want_ms = (0.1 * 0.707 * math.log(factor) + 1.0) / (0.1 * 0.5 * math.log(factor) + 1.0)
+    assert af_ms == pytest.approx(want_ms, rel=1e-12)
+
+
+@pytest.mark.unit
+def test_chunked_build_cache_matches_reference_at_boundary() -> None:
+    """Chunked build_cache (>65536 positions) matches direct outer product at 70K positions."""
+    ops = load_backend(["torch"], device="cpu", dtype=DType.FP32)
+    rotary = RotaryEmbedding(
+        64,
+        max_positions=70_000,
+        theta=10_000_000.0,
+        scaling=RopeScaling(kind="yarn", factor=2.0, original_max_position_embeddings=262144),
+        ops=ops,
+    )
+    check_pos = torch.tensor([0, 32767, 32768, 65535, 65536, 69999], dtype=torch.int64)
+    inv = torch.tensor(rotary._inv_freq, dtype=torch.float32)
+    angles = check_pos.float()[:, None] * inv[None, :]
+    torch.testing.assert_close(
+        rotary.cache[check_pos, :32], angles.cos() * rotary.attention_factor, rtol=1e-6, atol=1e-6
+    )
+    torch.testing.assert_close(
+        rotary.cache[check_pos, 32:], angles.sin() * rotary.attention_factor, rtol=1e-6, atol=1e-6
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("factor", "mscale", "mscale_all_dim"),
+    [(2.0, None, None), (4.0, None, None), (4.0, 0.7, 0.5)],
+)
+def test_qwen3_5_yarn_matches_transformers(
+    factor: float, mscale: float | None, mscale_all_dim: float | None
+) -> None:
+    """Compare Qwen3.6/3.8 YaRN 2x/4x (theta=1e7, orig=262144, partial=0.25) vs transformers."""
+    transformers: Any = pytest.importorskip("transformers")
+    rope_utils: Any = pytest.importorskip("transformers.modeling_rope_utils")
+    raw_rope: dict[str, object] = {
+        "rope_type": "yarn",
+        "rope_theta": 10_000_000.0,
+        "factor": factor,
+        "original_max_position_embeddings": 262144,
+        "partial_rotary_factor": 0.25,
+    }
+    if mscale is not None:
+        raw_rope["mscale"] = mscale
+    if mscale_all_dim is not None:
+        raw_rope["mscale_all_dim"] = mscale_all_dim
+    hf_cfg = transformers.Qwen3_5TextConfig(
+        hidden_size=2048,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        head_dim=256,
+        max_position_embeddings=int(262144 * factor),
+        rope_parameters=raw_rope,
+    )
+    expected, expected_af = rope_utils.ROPE_INIT_FUNCTIONS["yarn"](hf_cfg, "cpu")
+    ours, our_af = rope_inverse_frequencies(
+        64,
+        10_000_000.0,
+        RopeScaling.from_hf(raw_rope, max_position_embeddings=int(262144 * factor)),
+    )
+    torch.testing.assert_close(torch.tensor(ours, dtype=torch.float32), expected, rtol=1e-6, atol=0)
+    assert our_af == pytest.approx(float(expected_af), rel=1e-6)

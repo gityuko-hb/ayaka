@@ -104,12 +104,23 @@ def _llama3(base: list[float], scaling: RopeScaling) -> list[float]:
     return scaled
 
 
+def _yarn_mscale(scale: float, mscale: float = 1.0) -> float:
+    if scale <= 1.0:
+        return 1.0
+    return 0.1 * mscale * math.log(scale) + 1.0
+
+
 def _yarn(rotary_dim: int, theta: float, scaling: RopeScaling) -> tuple[list[float], float]:
     trained = _trained_context(scaling)
     factor = scaling.factor
     attention_factor = scaling.attention_factor
     if attention_factor is None:
-        attention_factor = 0.1 * math.log(factor) + 1.0 if factor > 1 else 1.0
+        if scaling.mscale and scaling.mscale_all_dim:
+            attention_factor = _yarn_mscale(factor, scaling.mscale) / _yarn_mscale(
+                factor, scaling.mscale_all_dim
+            )
+        else:
+            attention_factor = _yarn_mscale(factor)
 
     def correction(rotations: float) -> float:
         # The dimension whose wavelength fits ``rotations`` times into the trained context.
@@ -152,6 +163,7 @@ class RotaryEmbedding(nn.Module):
     """
 
     cache: torch.Tensor
+    _inv_freq_cache: torch.Tensor | None
 
     def __init__(
         self,
@@ -179,12 +191,14 @@ class RotaryEmbedding(nn.Module):
             torch.empty(max_positions, rotary_dim, dtype=torch.float32, device=device),
             persistent=False,
         )
+        self._inv_freq_cache = None
         if self.cache.device.type != "meta":
             self.reset_cache()
 
     def reset_cache(self) -> None:
         """Compute the table into the buffer, on whatever device it now lives."""
         inv_freq = torch.tensor(self._inv_freq, dtype=torch.float32, device=self.cache.device)
+        self._inv_freq_cache = inv_freq
         self._ops.build_cache(inv_freq, self.cache, attention_factor=self.attention_factor)
 
     def forward(self, positions: torch.Tensor, q: torch.Tensor, k: torch.Tensor) -> None:
@@ -201,20 +215,46 @@ class RotaryEmbedding(nn.Module):
         q: torch.Tensor,
         k: torch.Tensor,
         section: tuple[int, ...],
+        *,
+        interleaved: bool = True,
     ) -> None:
         """Apply 3D multimodal RoPE (T, H, W axes) in place to ``q`` and ``k``."""
         half = self.rotary_dim // 2
-        inv = torch.tensor(self._inv_freq, dtype=torch.float32, device=q.device)
+        inv = self._inv_freq_cache
+        if inv is None or inv.device != q.device:
+            inv = torch.tensor(self._inv_freq, dtype=torch.float32, device=q.device)
+            self._inv_freq_cache = inv
         angles = positions_3d[..., None].float() * inv
         cos_all = angles.cos() * self.attention_factor
         sin_all = angles.sin() * self.attention_factor
         sec = section if len(section) >= 3 else (half, 0, 0)
-        cos_mix = cos_all[0].clone()
-        sin_mix = sin_all[0].clone()
-        for axis, offset in ((1, 1), (2, 2)):
-            limit = min(sec[axis] * 3, half)
-            cos_mix[:, offset:limit:3] = cos_all[axis, :, offset:limit:3]
-            sin_mix[:, offset:limit:3] = sin_all[axis, :, offset:limit:3]
+        if interleaved:
+            cos_mix = cos_all[0].clone()
+            sin_mix = sin_all[0].clone()
+            for axis, offset in ((1, 1), (2, 2)):
+                limit = min(sec[axis] * 3, half)
+                cos_mix[:, offset:limit:3] = cos_all[axis, :, offset:limit:3]
+                sin_mix[:, offset:limit:3] = sin_all[axis, :, offset:limit:3]
+        else:
+            s0 = min(sec[0], half)
+            s1 = min(sec[1], max(0, half - s0))
+            s2 = max(0, half - s0 - s1)
+            cos_mix = torch.cat(
+                (
+                    cos_all[0, :, :s0],
+                    cos_all[1, :, s0 : s0 + s1],
+                    cos_all[2, :, s0 + s1 : s0 + s1 + s2],
+                ),
+                dim=-1,
+            )
+            sin_mix = torch.cat(
+                (
+                    sin_all[0, :, :s0],
+                    sin_all[1, :, s0 : s0 + s1],
+                    sin_all[2, :, s0 + s1 : s0 + s1 + s2],
+                ),
+                dim=-1,
+            )
         cos_u = cos_mix[:, None, :]
         sin_u = sin_mix[:, None, :]
         for x in (q, k):

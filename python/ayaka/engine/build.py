@@ -45,6 +45,8 @@ from ayaka.engine._plan_helpers import (
     max_running,
     release_cached_device_memory,
     resolve_kv_codec,
+    resolve_serving_model_config,
+    rotary_buffer_bytes,
     should_offload_embed_to_host,
     tokenizer_service,
 )
@@ -166,6 +168,7 @@ class EnginePlan:
     context_tokens: int = 0
     sealkv_fixed_bytes: int = 0
     embed_offloaded: bool = False
+    rotary_bytes: int = 0
 
     @property
     def context(self) -> int:
@@ -383,13 +386,16 @@ def _fingerprints(
 
 def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupProfile | None]:
     """The plan, the ops backend, pre-plan torch bytes, and any loaded start-up profile."""
-    from ayaka.model_loader.loader import describe_model, stored_weights
+    from ayaka.model_loader.loader import describe_model, read_model_config, stored_weights
 
     device = config.device
     found = _open_device(config)
     info, baseline, ops = found.info, found.baseline, found.ops
     initial_runtime_bytes = found.initial_runtime_bytes
-    directory, model = describe_model(config.source, device, ops=ops)
+    raw_model_config = read_model_config(config.source)
+    serving_model_config = resolve_serving_model_config(raw_model_config, config)
+    override = None if serving_model_config == raw_model_config else serving_model_config
+    directory, model = describe_model(config.source, device, ops=ops, config_override=override)
     model_config = model.config
     quant = model.quant_format
     kv_codec, kv_scale = resolve_kv_codec(config)
@@ -460,6 +466,7 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
     else:
         base_weights = stored[0]
     weights = base_weights + (vision_weights if device.vision_load == "eager" else 0)
+    rotary_bytes = rotary_buffer_bytes(model)
     is_sealkv = isinstance(group, KVGroup) and group.spec.is_sealkv
     sealkv_fixed = 0
 
@@ -481,6 +488,7 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
             initial_runtime_bytes=initial_runtime_bytes,
             drafts=drafts,
             sealkv_fixed_bytes=extra_sealkv_fixed,
+            rotary_bytes=rotary_bytes,
         )
 
     try:
@@ -593,6 +601,7 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
         context_tokens=context if config.max_model_len is not None else 0,
         sealkv_fixed_bytes=sealkv_fixed,
         embed_offloaded=embed_offloaded,
+        rotary_bytes=rotary_bytes,
     )
     return plan, ops, found.baseline_reserved, previous
 
@@ -611,6 +620,7 @@ def _disk_prefix_identity(config: EngineConfig, plan: EnginePlan, group: KVGroup
     """Build checkpoint/KV identity for L3 disk records (chunk size matters only for MoE)."""
     parts: list[object] = [
         plan.model_config.fingerprint,
+        plan.model_config.rope_cache_signature(),
         group,
         plan.state_group,
         config.device.dtype.label,
@@ -645,6 +655,7 @@ def _kv_storage(config: EngineConfig, plan: EnginePlan, *, mtp_active: bool) -> 
                 codec=group.spec.codec,
                 block_size=plan.block_size,
                 lookahead=1 if mtp_active else 0,
+                rope_signature=plan.model_config.rope_cache_signature(),
             )
         )
     state_slots: StateSlotPool | None = None
@@ -783,6 +794,9 @@ def build_engine(
 
     device = config.device
     engine_plan, ops, baseline_reserved, cached_profile = _plan(config)
+    has_rope_override = (
+        config.rope_scaling is not None or config.yarn_factor is not None or config.auto_yarn
+    )
     model = load_model(
         config.source,
         device,
@@ -791,6 +805,7 @@ def build_engine(
         offload_dense_mlp_to_cpu=(config.host_memory.mlp_vram_fraction < 1.0),
         offload_embed_to_cpu=engine_plan.embed_offloaded,
         expert_pin_mode=config.host_memory.expert_pin_mode,
+        config_override=engine_plan.model_config if has_rope_override else None,
     )
     configure_weight_offload(model, config, ops=ops, device=device.device)
     model_config = engine_plan.model_config
@@ -920,6 +935,7 @@ def build_engine(
                 sealkv_pool,
                 model_id=(
                     f"{config.source.fingerprint}/{model_config.fingerprint}"
+                    f"/rope:{model_config.rope_cache_signature()}"
                     + (f"/moe-chunk-v2/{moe_chunk}" if moe_chunk else "")
                 ),
                 moe_chunk_tokens=moe_chunk,
