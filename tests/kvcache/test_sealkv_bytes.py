@@ -5,10 +5,11 @@ from __future__ import annotations
 from dataclasses import replace
 
 import pytest
-import torch
 
-from ayaka.core.types import KVLayoutKind
-from ayaka.kvcache.sealkv import (
+torch = pytest.importorskip("torch")
+
+from ayaka.core.types import KVLayoutKind  # noqa: E402
+from ayaka.kvcache.sealkv import (  # noqa: E402
     SEALKV_K4V2_CODEC,
     SEALKV_V2_K4V2_CODEC,
     SealKVPool,
@@ -16,7 +17,7 @@ from ayaka.kvcache.sealkv import (
     sealkv_seal_reference,
     sealkv_unseal_reference,
 )
-from ayaka.utils.dtypes import DType
+from ayaka.utils.dtypes import DType  # noqa: E402
 
 
 @pytest.mark.parametrize(
