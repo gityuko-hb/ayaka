@@ -83,6 +83,7 @@ if TYPE_CHECKING:
     from ayaka.ops.backend import OpsBackend
     from ayaka.scheduler.native import NativeScheduler
     from ayaka.tokenizers.contracts import LoadedTokenizer
+    from ayaka.weights.quant import QuantFormat
 
 __all__ = ["STATS_LOG_INTERVAL", "EnginePlan", "build_engine", "plan_engine"]
 
@@ -262,7 +263,11 @@ def _open_device(config: EngineConfig) -> _Device:
 
 
 def _draft_groups(
-    config: EngineConfig, model_config: ModelConfig, groups: tuple[KVGroup | LatentKVGroup, ...]
+    config: EngineConfig,
+    model_config: ModelConfig,
+    groups: tuple[KVGroup | LatentKVGroup, ...],
+    *,
+    quant: QuantFormat | None = None,
 ) -> tuple[tuple[KVGroup | LatentKVGroup, ...], tuple[DraftCost, ...]]:
     """The KV groups with the drafter's layers, and what the drafter costs the memory plan.
 
@@ -279,9 +284,19 @@ def _draft_groups(
         and len(groups) == 1
         and isinstance(group, KVGroup)
     ):
-        from ayaka.models.mimo import describe_mimo_mtp_bytes
+        from ayaka.models.qwen3_5_mtp import describe_qwen3_5_mtp_bytes, is_qwen3_5_architecture
 
-        mtp_bytes = describe_mimo_mtp_bytes(model_config, dtype=dtype)
+        if is_qwen3_5_architecture(model_config.architecture):
+            mtp_bytes = describe_qwen3_5_mtp_bytes(
+                model_config,
+                dtype=dtype,
+                quant=quant,
+                offload_experts=(config.host_memory.paged_expert_slots > 0),
+            )
+        else:
+            from ayaka.models.mimo import describe_mimo_mtp_bytes
+
+            mtp_bytes = describe_mimo_mtp_bytes(model_config, dtype=dtype)
         widened = KVGroup(
             layer_ids=(*group.layer_ids, model_config.num_layers),
             spec=replace(group.spec, num_layers=group.spec.num_layers + 1),
@@ -415,7 +430,7 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
             f"{model_config.architecture} declared zero KV cache groups",
             context={"groups": 0},
         )
-    groups, draft_costs = _draft_groups(config, model_config, plain_groups)
+    groups, draft_costs = _draft_groups(config, model_config, plain_groups, quant=quant)
     group = groups[0]
     state_group = model.state_spec()
     block_size = group.spec.block_size
@@ -798,6 +813,23 @@ def build_engine(
 
     device = config.device
     engine_plan, ops, baseline_reserved, cached_profile = _plan(config)
+    model_config = engine_plan.model_config
+    group = engine_plan.group
+    groups = engine_plan.groups
+    state_group = engine_plan.state_group
+    context = engine_plan.context
+    plan = engine_plan.budget
+    key = engine_plan.profile_key
+    baseline = engine_plan.baseline_bytes
+    running = engine_plan.max_running
+    blocks = engine_plan.kv_blocks
+    spec_cfg = config.speculative
+    mtp_active = (
+        spec_cfg.enabled
+        and spec_cfg.method == "mtp"
+        and model_config.num_nextn_predict_layers >= 1
+        and "mtp" in plan.loaded_drafts
+    )
     has_rope_override = (
         config.rope_scaling is not None or config.yarn_factor is not None or config.auto_yarn
     )
@@ -811,17 +843,13 @@ def build_engine(
         expert_pin_mode=config.host_memory.expert_pin_mode,
         config_override=engine_plan.model_config if has_rope_override else None,
     )
-    configure_weight_offload(model, config, ops=ops, device=device.device)
-    model_config = engine_plan.model_config
-    group = engine_plan.group
-    groups = engine_plan.groups
-    state_group = engine_plan.state_group
-    context = engine_plan.context
-    plan = engine_plan.budget
-    key = engine_plan.profile_key
-    baseline = engine_plan.baseline_bytes
-    running = engine_plan.max_running
-    blocks = engine_plan.kv_blocks
+    offload = configure_weight_offload(
+        model,
+        config,
+        ops=ops,
+        device=device.device,
+        extra_layers=1 if (mtp_active and model_config.is_moe) else 0,
+    )
     logger.info(
         "memory plan: %d KV blocks fit across %d group(s), %d allocated for up to %d running "
         "requests (%d tokens each at most)",
@@ -830,14 +858,6 @@ def build_engine(
         blocks,
         running,
         engine_plan.max_context_tokens,
-    )
-
-    spec_cfg = config.speculative
-    mtp_active = (
-        spec_cfg.enabled
-        and spec_cfg.method == "mtp"
-        and model_config.num_nextn_predict_layers >= 1
-        and "mtp" in plan.loaded_drafts
     )
     storage = _kv_storage(config, engine_plan, mtp_active=mtp_active)
     kv, pools, state_pool = storage.kv, storage.pools, storage.state_pool
@@ -858,6 +878,8 @@ def build_engine(
             recurrent_verify_supported=bool(
                 state_group is not None and state_group.spec.supports_verify
             ),
+            paged_expert_pool=offload.paged_expert_pool,
+            paged_pool_layer_id=offload.paged_moe_layers,
         )
         proposer, controller, lookahead = (
             speculation.proposer,

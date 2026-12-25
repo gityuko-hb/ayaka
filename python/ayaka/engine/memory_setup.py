@@ -128,6 +128,7 @@ def configure_weight_offload(
     *,
     ops: OpsBackend,
     device: torch.device | str,
+    extra_layers: int = 0,
 ) -> WeightOffloadHandles:
     """Apply opt-in ``PagedExpertPool`` and ``SplitGatedMLP`` weight tiering to ``model``."""
     host_cfg = config.host_memory
@@ -148,7 +149,7 @@ def configure_weight_offload(
             compute_dtype = first.gate.weight.dtype
             paged_pool = PagedExpertPool(
                 slots=host_cfg.paged_expert_slots,
-                num_layers=len(moe_blocks),
+                num_layers=len(moe_blocks) + max(0, extra_layers),
                 num_experts=first.experts.num_experts,
                 hidden_size=first.experts.hidden_size,
                 intermediate_size=first.experts.intermediate_size,
