@@ -170,19 +170,29 @@ def configure_weight_offload(
                     "_expert_down_scale_cache", paged_pool.down_scale, persistent=False
                 )
             per_layer_warm = max(1, host_cfg.paged_expert_slots // len(moe_blocks))
+            do_warmup = host_cfg.expert_warmup == "async"
             for layer_idx, block in enumerate(moe_blocks):
-                block.attach_paged_pool(paged_pool, layer_id=layer_idx)
-                warm_ids = list(range(min(per_layer_warm, block.experts.num_experts)))
-                gu_3d, dn_3d = block.experts.stacked()
-                scales = block.expert_scales()
-                paged_pool.prefetch_layer(layer_idx, warm_ids, gu_3d, dn_3d, scales=scales)
-                paged_pool.wait_layer(layer_idx)
+                block.attach_paged_pool(
+                    paged_pool, layer_id=layer_idx, pin_host=block.experts.page_lock
+                )
+                if do_warmup:
+                    warm_ids = list(range(min(per_layer_warm, block.experts.num_experts)))
+                    gu_3d, dn_3d = block.experts.stacked()
+                    paged_pool.prefetch_layer(
+                        layer_idx,
+                        warm_ids,
+                        gu_3d,
+                        dn_3d,
+                        scales=block.expert_scales(),
+                        host_slab=block.experts.host_slab,
+                    )
             paged_moe_layers = len(moe_blocks)
             _LOG.info(
-                "PagedExpertPool enabled: %d slots (%s) across %d MoE layer(s) "
+                "PagedExpertPool enabled: %d slots (%s, warmup=%s) across %d MoE layer(s) "
                 "(host_compute_max_rows=%d)",
                 host_cfg.paged_expert_slots,
                 "fp8" if is_fp8 else str(compute_dtype),
+                host_cfg.expert_warmup,
                 paged_moe_layers,
                 0 if is_fp8 else host_cfg.expert_host_compute_max_rows,
             )

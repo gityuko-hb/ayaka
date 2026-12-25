@@ -167,6 +167,11 @@ class InputBuilder:
         return block_rows
 
     @property
+    def host_tokens(self) -> torch.Tensor:
+        """Pinned CPU token-id mirror populated by :meth:`stage_decode`."""
+        return self._tokens.host
+
+    @property
     def buffers(self) -> Mapping[str, torch.Tensor]:
         """Every device buffer by name, for tests that check their addresses stay put."""
         buffers = {

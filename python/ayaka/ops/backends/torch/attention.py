@@ -259,37 +259,205 @@ def attend(
         return
     if not isinstance(meta.plan, TorchAttentionPlan):  # graph metadata is always DECODE
         raise BackendError(f"{op}: graph metadata must be a DECODE step", context={"op": op})
-    group = heads // buffers.num_kv_heads
     out.zero_()
     first = 0
     for request, (count, length) in enumerate(
         zip(meta.plan.rows, meta.plan.kv_lengths, strict=True)
     ):
         if length and count:
-            blocks = meta.block_table[request, : -(-length // buffers.block_size)].long()
-            raw_k = keys[blocks].flatten(0, 1)[:length]
-            raw_v = values[blocks].flatten(0, 1)[:length]
-            context_k, context_v = dequantize_kv(raw_k, raw_v, buffers)
-            context_k = context_k.repeat_interleave(group, dim=1).transpose(0, 1)
-            context_v = context_v.repeat_interleave(group, dim=1).transpose(0, 1)
-            query = q[first : first + count].float().transpose(0, 1)
-            k_pos = torch.arange(length, device=q.device)[None, :]
-            q_pos = torch.arange(length - count, length, device=q.device)[:, None]
-            visible = k_pos <= q_pos
-            if window is not None:
-                visible = visible & (k_pos >= (q_pos - window + 1))
-            if sinks is None:
-                result = functional.scaled_dot_product_attention(
-                    query, context_k, context_v, attn_mask=visible, scale=scale
-                )
-            else:
-                scores = torch.matmul(query, context_k.transpose(-2, -1)) * scale
-                scores = scores.masked_fill(~visible[None, :, :], float("-inf"))
-                sink_logits = sinks.float().view(heads, 1, 1).expand(heads, count, 1)
-                weights = torch.softmax(torch.cat([scores, sink_logits], dim=-1), dim=-1)[..., :-1]
-                result = torch.matmul(weights, context_v)
-            out[first : first + count] = result.transpose(0, 1)
+            _attend_prefill_request(
+                q[first : first + count],
+                keys,
+                values,
+                buffers,
+                meta.block_table[request],
+                length=length,
+                out=out[first : first + count],
+                scale=scale,
+                window=window,
+                sinks=sinks,
+            )
         first += count
+
+
+#: Maximum FP32 scratch per tile in bounded-memory KV-tiled causal prefill (32 MiB).
+_PREFILL_TILE_BYTES = 32 * 1024 * 1024
+#: Sequence length above which prefill switches from full gather to KV-tiled online softmax.
+_PREFILL_TILED_THRESHOLD = 1024
+#: Query rows scored against one KV tile at a time in the tiled prefill.
+_PREFILL_TILE_QUERY_ROWS = 512
+
+
+def _attend_prefill_request(
+    q_req: torch.Tensor,
+    keys: torch.Tensor,
+    values: torch.Tensor,
+    buffers: KVBuffers,
+    req_table: torch.Tensor,
+    *,
+    length: int,
+    out: torch.Tensor,
+    scale: float,
+    window: int | None = None,
+    sinks: torch.Tensor | None = None,
+    tile_threshold: int = _PREFILL_TILED_THRESHOLD,
+) -> None:
+    """Exact causal prefill for one request; uses KV-tiled online softmax for long context."""
+    count, heads, _head_dim = q_req.shape
+    block_size = buffers.block_size
+    num_blocks = -(-length // block_size)
+    if length <= tile_threshold and count * length <= tile_threshold * tile_threshold:
+        group = heads // buffers.num_kv_heads
+        blocks = req_table[:num_blocks].long()
+        raw_k = keys[blocks].flatten(0, 1)[:length]
+        raw_v = values[blocks].flatten(0, 1)[:length]
+        context_k, context_v = dequantize_kv(raw_k, raw_v, buffers)
+        context_k = context_k.repeat_interleave(group, dim=1).transpose(0, 1)
+        context_v = context_v.repeat_interleave(group, dim=1).transpose(0, 1)
+        query = q_req.float().transpose(0, 1)
+        k_pos = torch.arange(length, device=q_req.device)[None, :]
+        q_pos = torch.arange(length - count, length, device=q_req.device)[:, None]
+        visible = k_pos <= q_pos
+        if window is not None:
+            visible = visible & (k_pos >= (q_pos - window + 1))
+        if sinks is None:
+            result = functional.scaled_dot_product_attention(
+                query, context_k, context_v, attn_mask=visible, scale=scale
+            )
+        else:
+            scores = torch.matmul(query, context_k.transpose(-2, -1)) * scale
+            scores = scores.masked_fill(~visible[None, :, :], float("-inf"))
+            sink_logits = sinks.float().view(heads, 1, 1).expand(heads, count, 1)
+            weights = torch.softmax(torch.cat([scores, sink_logits], dim=-1), dim=-1)[..., :-1]
+            result = torch.matmul(weights, context_v)
+        out.copy_(result.transpose(0, 1))
+        return
+
+    _attend_prefill_tiled(
+        q_req,
+        keys,
+        values,
+        buffers,
+        req_table,
+        length=length,
+        out=out,
+        scale=scale,
+        window=window,
+        sinks=sinks,
+    )
+
+
+def _attend_prefill_tiled(
+    q_req: torch.Tensor,
+    keys: torch.Tensor,
+    values: torch.Tensor,
+    buffers: KVBuffers,
+    req_table: torch.Tensor,
+    *,
+    length: int,
+    out: torch.Tensor,
+    scale: float,
+    window: int | None = None,
+    sinks: torch.Tensor | None = None,
+    max_tile_bytes: int = _PREFILL_TILE_BYTES,
+) -> None:
+    """Bounded-memory GQA-aware KV-tiled online-softmax causal attention for 128K-1M prefills.
+
+    Never allocates a full ``[count, length]`` attention matrix or expands the entire KV history
+    across query heads. Memory stays ``O(q_tile * kv_tile)`` regardless of sequence length.
+    """
+    count, heads, head_dim = q_req.shape
+    kv_heads = buffers.num_kv_heads
+    group = heads // kv_heads
+    block_size = buffers.block_size
+    num_blocks = -(-length // block_size)
+    q_start_global = length - count
+    min_visible_k = max(0, q_start_global - window + 1) if window is not None else 0
+    first_k_block = min_visible_k // block_size
+
+    # Tiles are cut so that the [heads, q_tile, kv_tile] fp32 scores fit half of max_tile_bytes and
+    # the dequantized K+V of a tile fit the other half. Query rows come first: a KV tile is read and
+    # dequantized once per query tile, so few wide query tiles cost far less than many narrow ones.
+    bytes_per_kv_block = max(1, 2 * block_size * kv_heads * head_dim * 4)
+    q_tile_rows = max(1, min(count, _PREFILL_TILE_QUERY_ROWS))
+    score_bytes_per_block = max(1, heads * q_tile_rows * block_size * 4)
+    if score_bytes_per_block > max_tile_bytes // 2:
+        q_tile_rows = max(1, (max_tile_bytes // 2) // (heads * block_size * 4))
+        score_bytes_per_block = heads * q_tile_rows * block_size * 4
+    kv_tile_blocks = max(
+        1,
+        min(
+            num_blocks - first_k_block,
+            (max_tile_bytes // 2) // bytes_per_kv_block,
+            (max_tile_bytes // 2) // score_bytes_per_block,
+        ),
+    )
+
+    q_full = q_req.float().reshape(count, kv_heads, group, head_dim).permute(1, 2, 0, 3)
+    sink_logits = sinks.float().reshape(kv_heads, group, 1) if sinks is not None else None
+    device = q_req.device
+
+    for q_lo in range(0, count, q_tile_rows):
+        q_hi = min(q_lo + q_tile_rows, count)
+        q_len = q_hi - q_lo
+        # [kv_heads, group * q_len, head_dim]: one batched product per KV head.
+        q_chunk = q_full[:, :, q_lo:q_hi, :].reshape(kv_heads, group * q_len, head_dim) * scale
+        q_min_pos, q_max_pos = q_start_global + q_lo, q_start_global + q_hi - 1
+        q_pos = torch.arange(q_min_pos, q_max_pos + 1, device=device)[:, None]
+        q_min_vis = max(0, q_min_pos - window + 1) if window is not None else 0
+        req_first_blk = q_min_vis // block_size
+        req_last_blk = min(num_blocks, (q_max_pos // block_size) + 1)
+
+        shape = (kv_heads, group, q_len)
+        running_max = torch.full(shape, float("-inf"), dtype=torch.float32, device=device)
+        running_sum = torch.zeros(shape, dtype=torch.float32, device=device)
+        acc = torch.zeros((*shape, head_dim), dtype=torch.float32, device=device)
+
+        for blk_lo in range(req_first_blk, req_last_blk, kv_tile_blocks):
+            blk_hi = min(blk_lo + kv_tile_blocks, req_last_blk)
+            tok_lo = blk_lo * block_size
+            tok_hi = min(blk_hi * block_size, length)
+            tile_len = tok_hi - tok_lo
+            if tile_len <= 0:
+                continue
+            blocks = req_table[blk_lo:blk_hi].long()
+            raw_k = keys[blocks].flatten(0, 1)[:tile_len]
+            raw_v = values[blocks].flatten(0, 1)[:tile_len]
+            k_tile, v_tile = dequantize_kv(raw_k, raw_v, buffers)  # [tile_len, kv_heads, head_dim]
+            scores = torch.bmm(q_chunk, k_tile.permute(1, 2, 0)).view(*shape, tile_len)
+            # Most of a long history is visible to every row of the tile: only the tiles that touch
+            # the causal edge or the start of the window need a mask.
+            if tok_hi - 1 > q_min_pos or (window is not None and tok_lo < q_max_pos - window + 1):
+                k_pos = torch.arange(tok_lo, tok_hi, device=device)[None, :]
+                visible = k_pos <= q_pos
+                if window is not None:
+                    visible = visible & (k_pos >= (q_pos - window + 1))
+                scores = scores.masked_fill(~visible[None, None, :, :], float("-inf"))
+            new_max = torch.maximum(running_max, scores.amax(dim=-1))
+            # A row that has seen nothing yet keeps -inf; shift it by 0 so exp stays finite.
+            shift = torch.nan_to_num(new_max, neginf=0.0)
+            correction = torch.exp(running_max - shift)
+            weights = torch.exp(scores - shift[..., None])
+            tile_out = torch.bmm(
+                weights.view(kv_heads, group * q_len, tile_len), v_tile.permute(1, 0, 2)
+            ).view(*shape, head_dim)
+            acc = acc * correction[..., None] + tile_out
+            running_sum = running_sum * correction + weights.sum(dim=-1)
+            running_max = new_max
+
+        if sink_logits is not None:
+            shift = torch.maximum(running_max, sink_logits)
+            correction = torch.exp(running_max - shift)
+            acc = acc * correction[..., None]
+            running_sum = running_sum * correction + torch.exp(sink_logits - shift)
+
+        seen = running_sum > 0
+        normed = torch.where(
+            seen[..., None],
+            acc / torch.where(seen, running_sum, 1.0)[..., None],
+            0.0,
+        )
+        out[q_lo:q_hi] = normed.permute(2, 0, 1, 3).reshape(q_len, heads, head_dim).to(out.dtype)
 
 
 def _attend_decode(

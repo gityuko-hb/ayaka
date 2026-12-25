@@ -242,6 +242,108 @@ def test_w4a16_checkpoints_load_and_match_reference(
         torch.testing.assert_close(hidden, expected, rtol=1e-4, atol=1e-4)
 
 
+_QWEN35_TINY: dict[str, Any] = {
+    "architectures": ["Qwen3_5ForConditionalGeneration"],
+    "tie_word_embeddings": False,
+    "text_config": {
+        "vocab_size": 64,
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_hidden_layers": 2,
+        "layer_types": ["linear_attention", "full_attention"],
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "attn_output_gate": True,
+        "linear_num_key_heads": 6,
+        "linear_num_value_heads": 6,
+        "linear_key_head_dim": 32,
+        "linear_value_head_dim": 32,
+        "linear_conv_kernel_dim": 4,
+        "hidden_act": "silu",
+        "rms_norm_eps": 1e-6,
+        "max_position_embeddings": 128,
+        "rope_parameters": {
+            "rope_type": "default",
+            "rope_theta": 10000.0,
+            "partial_rotary_factor": 0.5,
+        },
+    },
+}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("packing", ["gptq", "awq"])
+def test_modules_a_packer_left_in_16_bit_are_read_from_the_header(
+    tmp_path: Path, packing: str
+) -> None:
+    """The gates have one output per head, which 4-bit packers skip without a note in the config."""
+
+    def write(name: str, tensors: dict[str, Any], recipe: dict[str, object] | None) -> Any:
+        directory = tmp_path / name
+        directory.mkdir()
+        raw = (
+            dict(_QWEN35_TINY)
+            if recipe is None
+            else {**_QWEN35_TINY, "quantization_config": recipe}
+        )
+        (directory / "config.json").write_text(json.dumps(raw), encoding="utf-8")
+        write_safetensors(
+            directory / "model.safetensors",
+            {
+                key: ("I32", tuple(t.shape), t.contiguous().numpy().tobytes())
+                if t.dtype == torch.int32
+                else tensor_data(t, torch.float32)
+                for key, t in tensors.items()
+            },
+        )
+        return directory
+
+    from ayaka.configs.model import ModelConfig
+    from ayaka.models.qwen3_5 import Qwen3_5ForConditionalGeneration
+    from ayaka.ops.backend import load_backend
+
+    skeleton = Qwen3_5ForConditionalGeneration(
+        ModelConfig.from_hf_config(_QWEN35_TINY),
+        ops=load_backend(["torch"], device="cpu", dtype=DType.FP32),
+        dtype=DType.FP32,
+        device="meta",
+    )
+    gen = torch.Generator().manual_seed(3)
+    stored: dict[str, Any] = {}
+    dense: dict[str, Any] = {}
+    for spec in skeleton.checkpoint_specs():
+        value = torch.randn(spec.shape, generator=gen) * 0.1
+        if spec.name.endswith(("_proj.weight", "in_proj_qkv.weight", "in_proj_z.weight")):
+            parts, value = _quantize_w4_projection(
+                value, packing=packing, group_size=32, symmetric=True, zp_offset=0
+            )
+            stored |= {f"{spec.name.removesuffix('weight')}{k}": v for k, v in parts.items()}
+        else:
+            stored[spec.name] = value
+        dense[spec.name] = value
+    recipe: dict[str, object] = {"quant_method": packing, "bits": 4, "group_size": 32}
+    recipe |= {"sym": True, "checkpoint_format": "gptq_v2"} if packing == "gptq" else {}
+    recipe |= {"version": "gemm", "zero_point": False} if packing == "awq" else {}
+
+    cpu = DeviceConfig(dtype=DType.FP32)
+    packed: Any = load_model(ModelSourceConfig(str(write("packed", stored, recipe))), cpu)
+    plain: Any = load_model(ModelSourceConfig(str(write("dense", dense, None))), cpu)
+
+    gdn = packed.layers[0].attn
+    assert isinstance(gdn.in_proj_qkv.method, W4A16Method)
+    assert gdn.in_proj_a.weight.dtype == gdn.in_proj_b.weight.dtype == torch.float32
+    assert packed.lm_head.weight.dtype == torch.float32
+    linears = {n: m for n, m in packed.named_modules() if hasattr(m, "method")}
+    gdn_names = ("in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj")
+    assert {f"layers.0.attn.{name}" for name in gdn_names} <= set(linears)
+    assert {"layers.1.attn.q_proj", "layers.1.mlp.gate_up_proj", "lm_head"} <= set(linears)
+    for name, module in linears.items():
+        reference = plain.get_submodule(name)
+        x = torch.randn((3, reference.weight.shape[1]), generator=gen)
+        torch.testing.assert_close(module(x), reference(x), rtol=1e-4, atol=1e-4)
+
+
 @pytest.mark.unit
 def test_ayaka_plan_counts_exact_4bit_weight_bytes_and_repack_preserves_size(
     tmp_path: Path,

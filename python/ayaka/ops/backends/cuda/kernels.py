@@ -29,6 +29,10 @@ __all__ = [
     "fp8_host_encode",
     "fused_add_rms_norm",
     "fused_argmax",
+    "fused_gated_rms_norm",
+    "fused_gdn_gate",
+    "fused_moe_route",
+    "fused_moe_weighted_sum",
     "fused_qkv_qknorm_rope_store",
     "fused_rms_norm",
     "fused_silu_and_mul",
@@ -431,6 +435,91 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
             c_vp,
         ]
         lib.ayaka_fused_rms_norm.restype = c_i32
+
+    if hasattr(lib, "ayaka_fused_add_rms_norm_offset"):
+        lib.ayaka_fused_add_rms_norm_offset.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_f32,
+            c_f32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_fused_add_rms_norm_offset.restype = c_i32
+
+    if hasattr(lib, "ayaka_fused_rms_norm_offset"):
+        lib.ayaka_fused_rms_norm_offset.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_f32,
+            c_f32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_fused_rms_norm_offset.restype = c_i32
+
+    if hasattr(lib, "ayaka_fused_gated_rms_norm"):
+        lib.ayaka_fused_gated_rms_norm.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_f32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_fused_gated_rms_norm.restype = c_i32
+
+    if hasattr(lib, "ayaka_fused_gdn_gate"):
+        lib.ayaka_fused_gdn_gate.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_fused_gdn_gate.restype = c_i32
+
+    if hasattr(lib, "ayaka_fused_moe_route"):
+        lib.ayaka_fused_moe_route.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_fused_moe_route.restype = c_i32
+
+    if hasattr(lib, "ayaka_fused_moe_weighted_sum"):
+        lib.ayaka_fused_moe_weighted_sum.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_fused_moe_weighted_sum.restype = c_i32
 
     if hasattr(lib, "ayaka_fused_silu_and_mul"):
         lib.ayaka_fused_silu_and_mul.argtypes = [
@@ -1520,29 +1609,52 @@ def fused_add_rms_norm(
     weight: Tensor,
     *,
     eps: float = 1e-6,
+    weight_offset: float = 0.0,
 ) -> bool:
     """Universal SM 80+ 1-pass residual-add + RMSNorm in place on CUDA."""
     lib = _require_lib()
-    if not hasattr(lib, "ayaka_fused_add_rms_norm"):
+    if weight_offset != 0.0:
+        if not hasattr(lib, "ayaka_fused_add_rms_norm_offset"):
+            return False
+    elif not hasattr(lib, "ayaka_fused_add_rms_norm"):
         return False
-    if not x.is_contiguous() or (residual is not None and not residual.is_contiguous()):
+    if (
+        not x.is_contiguous()
+        or x.dtype != weight.dtype
+        or (residual is not None and (not residual.is_contiguous() or residual.dtype != x.dtype))
+    ):
         return False
     flat_x = x.view(-1, x.shape[-1])
     num_rows, hidden = int(flat_x.shape[0]), int(flat_x.shape[1])
     res_ptr = residual.view(-1, hidden).data_ptr() if residual is not None else 0
     w_c = weight if weight.is_contiguous() else weight.contiguous()
-    rc = int(
-        lib.ayaka_fused_add_rms_norm(
-            ctypes.c_void_p(flat_x.data_ptr()),
-            ctypes.c_void_p(res_ptr),
-            ctypes.c_void_p(w_c.data_ptr()),
-            num_rows,
-            hidden,
-            float(eps),
-            _dtype_code(flat_x),
-            ctypes.c_void_p(_current_stream_ptr(flat_x)),
+    if weight_offset != 0.0:
+        rc = int(
+            lib.ayaka_fused_add_rms_norm_offset(
+                ctypes.c_void_p(flat_x.data_ptr()),
+                ctypes.c_void_p(res_ptr),
+                ctypes.c_void_p(w_c.data_ptr()),
+                num_rows,
+                hidden,
+                float(eps),
+                float(weight_offset),
+                _dtype_code(flat_x),
+                ctypes.c_void_p(_current_stream_ptr(flat_x)),
+            )
         )
-    )
+    else:
+        rc = int(
+            lib.ayaka_fused_add_rms_norm(
+                ctypes.c_void_p(flat_x.data_ptr()),
+                ctypes.c_void_p(res_ptr),
+                ctypes.c_void_p(w_c.data_ptr()),
+                num_rows,
+                hidden,
+                float(eps),
+                _dtype_code(flat_x),
+                ctypes.c_void_p(_current_stream_ptr(flat_x)),
+            )
+        )
     if rc != 0:
         raise BackendError(f"ayaka_fused_add_rms_norm failed with status {rc}")
     return True
@@ -1554,20 +1666,85 @@ def fused_rms_norm(
     out: Tensor,
     *,
     eps: float = 1e-6,
+    weight_offset: float = 0.0,
 ) -> bool:
     """Universal SM 80+ vectorized 1-pass RMSNorm on CUDA."""
     lib = _require_lib()
-    if not hasattr(lib, "ayaka_fused_rms_norm"):
+    if weight_offset != 0.0:
+        if not hasattr(lib, "ayaka_fused_rms_norm_offset"):
+            return False
+    elif not hasattr(lib, "ayaka_fused_rms_norm"):
         return False
-    if not out.is_contiguous():
+    if not out.is_contiguous() or x.dtype != weight.dtype or out.dtype != x.dtype:
         return False
     flat_x = (x if x.is_contiguous() else x.contiguous()).view(-1, x.shape[-1])
     flat_out = out.view(-1, out.shape[-1])
     num_rows, hidden = int(flat_x.shape[0]), int(flat_x.shape[1])
     w_c = weight if weight.is_contiguous() else weight.contiguous()
+    if weight_offset != 0.0:
+        rc = int(
+            lib.ayaka_fused_rms_norm_offset(
+                ctypes.c_void_p(flat_x.data_ptr()),
+                ctypes.c_void_p(w_c.data_ptr()),
+                ctypes.c_void_p(flat_out.data_ptr()),
+                num_rows,
+                hidden,
+                float(eps),
+                float(weight_offset),
+                _dtype_code(flat_x),
+                ctypes.c_void_p(_current_stream_ptr(flat_x)),
+            )
+        )
+    else:
+        rc = int(
+            lib.ayaka_fused_rms_norm(
+                ctypes.c_void_p(flat_x.data_ptr()),
+                ctypes.c_void_p(w_c.data_ptr()),
+                ctypes.c_void_p(flat_out.data_ptr()),
+                num_rows,
+                hidden,
+                float(eps),
+                _dtype_code(flat_x),
+                ctypes.c_void_p(_current_stream_ptr(flat_x)),
+            )
+        )
+    if rc != 0:
+        raise BackendError(f"ayaka_fused_rms_norm failed with status {rc}")
+    return True
+
+
+def fused_gated_rms_norm(
+    x: Tensor,
+    z: Tensor,
+    weight: Tensor,
+    out: Tensor,
+    *,
+    eps: float = 1e-6,
+) -> bool:
+    """Fused RMSNorm(x) * weight * SiLU(z) on CUDA."""
+    lib = _require_lib()
+    if not hasattr(lib, "ayaka_fused_gated_rms_norm"):
+        return False
+    if (
+        x.shape != z.shape
+        or x.shape != out.shape
+        or x.dtype != z.dtype
+        or x.dtype != weight.dtype
+        or x.dtype != out.dtype
+        or weight.ndim != 1
+        or weight.shape[0] != x.shape[-1]
+        or not out.is_contiguous()
+    ):
+        return False
+    flat_x = (x if x.is_contiguous() else x.contiguous()).view(-1, x.shape[-1])
+    flat_z = (z if z.is_contiguous() else z.contiguous()).view(-1, z.shape[-1])
+    flat_out = out.view(-1, out.shape[-1])
+    w_c = weight if weight.is_contiguous() else weight.contiguous()
+    num_rows, hidden = int(flat_x.shape[0]), int(flat_x.shape[1])
     rc = int(
-        lib.ayaka_fused_rms_norm(
+        lib.ayaka_fused_gated_rms_norm(
             ctypes.c_void_p(flat_x.data_ptr()),
+            ctypes.c_void_p(flat_z.data_ptr()),
             ctypes.c_void_p(w_c.data_ptr()),
             ctypes.c_void_p(flat_out.data_ptr()),
             num_rows,
@@ -1578,7 +1755,152 @@ def fused_rms_norm(
         )
     )
     if rc != 0:
-        raise BackendError(f"ayaka_fused_rms_norm failed with status {rc}")
+        raise BackendError(f"ayaka_fused_gated_rms_norm failed with status {rc}")
+    return True
+
+
+def fused_gdn_gate(
+    a: Tensor,
+    b: Tensor,
+    a_log: Tensor,
+    dt_bias: Tensor,
+    g_out: Tensor,
+    beta_out: Tensor,
+) -> bool:
+    """Fused GDN decay gate ``g`` and update rate ``beta`` on CUDA."""
+    lib = _require_lib()
+    torch = require_torch(capability="ops.cuda")
+    if not hasattr(lib, "ayaka_fused_gdn_gate"):
+        return False
+    if (
+        a.ndim != 2
+        or b.shape != a.shape
+        or g_out.shape != a.shape
+        or beta_out.shape != a.shape
+        or a_log.shape != (a.shape[1],)
+        or dt_bias.shape != (a.shape[1],)
+        or a.dtype != b.dtype
+        or a_log.dtype != dt_bias.dtype
+        or g_out.dtype != torch.float32
+        or beta_out.dtype != torch.float32
+        or not g_out.is_contiguous()
+        or not beta_out.is_contiguous()
+    ):
+        return False
+    a_c = a if a.is_contiguous() else a.contiguous()
+    b_c = b if b.is_contiguous() else b.contiguous()
+    al_c = a_log if a_log.is_contiguous() else a_log.contiguous()
+    dt_c = dt_bias if dt_bias.is_contiguous() else dt_bias.contiguous()
+    num_rows, num_heads = int(a_c.shape[0]), int(a_c.shape[1])
+    rc = int(
+        lib.ayaka_fused_gdn_gate(
+            ctypes.c_void_p(a_c.data_ptr()),
+            ctypes.c_void_p(b_c.data_ptr()),
+            ctypes.c_void_p(al_c.data_ptr()),
+            ctypes.c_void_p(dt_c.data_ptr()),
+            ctypes.c_void_p(g_out.data_ptr()),
+            ctypes.c_void_p(beta_out.data_ptr()),
+            num_rows,
+            num_heads,
+            _dtype_code(a_c),
+            _dtype_code(al_c),
+            ctypes.c_void_p(_current_stream_ptr(a_c)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_fused_gdn_gate failed with status {rc}")
+    return True
+
+
+def fused_moe_route(
+    logits: Tensor,
+    weights: Tensor,
+    ids: Tensor,
+    *,
+    renormalize: bool,
+) -> bool:
+    """Fused FP32 softmax + deterministic smallest-ID top-k MoE router on CUDA."""
+    lib = _require_lib()
+    torch = require_torch(capability="ops.cuda")
+    if not hasattr(lib, "ayaka_fused_moe_route"):
+        return False
+    if logits.ndim != 2 or weights.ndim != 2 or ids.ndim != 2:
+        return False
+    num_rows, num_experts = int(logits.shape[0]), int(logits.shape[1])
+    top_k = int(weights.shape[1])
+    if (
+        num_experts <= 0
+        or num_experts > 1024
+        or top_k <= 0
+        or top_k > 16
+        or top_k > num_experts
+        or weights.shape != (num_rows, top_k)
+        or ids.shape != (num_rows, top_k)
+        or weights.dtype != torch.float32
+        or ids.dtype != torch.int32
+        or not weights.is_contiguous()
+        or not ids.is_contiguous()
+    ):
+        return False
+    logits_c = logits if logits.is_contiguous() else logits.contiguous()
+    rc = int(
+        lib.ayaka_fused_moe_route(
+            ctypes.c_void_p(logits_c.data_ptr()),
+            ctypes.c_void_p(weights.data_ptr()),
+            ctypes.c_void_p(ids.data_ptr()),
+            num_rows,
+            num_experts,
+            top_k,
+            int(bool(renormalize)),
+            _dtype_code(logits_c),
+            ctypes.c_void_p(_current_stream_ptr(logits_c)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_fused_moe_route failed with status {rc}")
+    return True
+
+
+def fused_moe_weighted_sum(
+    values: Tensor,
+    weights: Tensor,
+    out: Tensor,
+    *,
+    top_k: int,
+) -> bool:
+    """Fused weighted reduction over ``[num_rows * top_k, hidden]`` expert outputs on CUDA."""
+    lib = _require_lib()
+    torch = require_torch(capability="ops.cuda")
+    if not hasattr(lib, "ayaka_fused_moe_weighted_sum"):
+        return False
+    if values.ndim != 2 or weights.ndim != 2 or out.ndim != 2:
+        return False
+    num_rows, hidden = int(out.shape[0]), int(out.shape[1])
+    if (
+        top_k <= 0
+        or values.shape != (num_rows * top_k, hidden)
+        or weights.shape != (num_rows, top_k)
+        or values.dtype != out.dtype
+        or weights.dtype != torch.float32
+        or not weights.is_contiguous()
+        or not out.is_contiguous()
+    ):
+        return False
+    vals_c = values if values.is_contiguous() else values.contiguous()
+    rc = int(
+        lib.ayaka_fused_moe_weighted_sum(
+            ctypes.c_void_p(vals_c.data_ptr()),
+            ctypes.c_void_p(weights.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            num_rows,
+            top_k,
+            hidden,
+            _dtype_code(vals_c),
+            ctypes.c_void_p(_current_stream_ptr(vals_c)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_fused_moe_weighted_sum failed with status {rc}")
     return True
 
 

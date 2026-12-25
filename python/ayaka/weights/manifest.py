@@ -41,9 +41,15 @@ class WeightManifest(Mapping[str, TensorRef]):
         ayaka.core.errors.ModelLoadError: If two refs have the same name.
     """
 
-    __slots__ = ("_refs", "root")
+    __slots__ = ("_files", "_refs", "root")
 
-    def __init__(self, root: str | Path, refs: Iterable[TensorRef]) -> None:
+    def __init__(
+        self,
+        root: str | Path,
+        refs: Iterable[TensorRef],
+        *,
+        files: Mapping[Path, SafetensorsFile] | None = None,
+    ) -> None:
         self.root = Path(root)
         ordered = sorted(refs, key=lambda ref: (str(ref.path), ref.offset))
         by_name: dict[str, TensorRef] = {}
@@ -59,6 +65,17 @@ class WeightManifest(Mapping[str, TensorRef]):
                 context={"duplicates": dict(clashes)},
             )
         self._refs = by_name
+        self._files: dict[Path, SafetensorsFile] = dict(files) if files is not None else {}
+
+    def open_file(self, path: Path) -> SafetensorsFile:
+        """Return a header-validated :class:`SafetensorsFile` for ``path`` without re-parsing JSON.
+
+        Reuses the handle parsed during :meth:`from_directory` when available and not yet closed.
+        """
+        cached = self._files.pop(path, None)
+        if cached is not None:
+            return cached
+        return SafetensorsFile(path)
 
     @classmethod
     def from_directory(cls, root: str | Path) -> WeightManifest:
@@ -80,13 +97,13 @@ class WeightManifest(Mapping[str, TensorRef]):
         if not directory.is_dir():
             raise ModelLoadError(f"{directory}: not a directory", context={"path": str(directory)})
         index = directory / INDEX_FILENAME
-        refs = _from_index(directory, index) if index.is_file() else _from_shards(directory)
+        refs, files = _from_index(directory, index) if index.is_file() else _from_shards(directory)
         if not refs:
             raise ModelLoadError(
                 f"{directory}: no tensors found; expected *.safetensors files or {INDEX_FILENAME}",
                 context={"path": str(directory)},
             )
-        return cls(directory, refs)
+        return cls(directory, refs, files=files)
 
     @property
     def files(self) -> tuple[Path, ...]:
@@ -111,15 +128,20 @@ class WeightManifest(Mapping[str, TensorRef]):
         return f"WeightManifest({str(self.root)!r}, {len(self)} tensors, {len(self.files)} files)"
 
 
-def _from_shards(directory: Path) -> list[TensorRef]:
+def _from_shards(directory: Path) -> tuple[list[TensorRef], dict[Path, SafetensorsFile]]:
     refs: list[TensorRef] = []
+    files: dict[Path, SafetensorsFile] = {}
     for path in sorted(directory.glob(f"*{_SHARD_SUFFIX}")):
         if path.is_file():
-            refs.extend(SafetensorsFile(path).tensors.values())
-    return refs
+            sf = SafetensorsFile(path)
+            files[path] = sf
+            refs.extend(sf.tensors.values())
+    return refs, files
 
 
-def _from_index(directory: Path, index: Path) -> list[TensorRef]:
+def _from_index(
+    directory: Path, index: Path
+) -> tuple[list[TensorRef], dict[Path, SafetensorsFile]]:
     weight_map = _read_weight_map(index)
     tensors_of: dict[str, set[str]] = defaultdict(set)
     for tensor, shard in weight_map.items():
@@ -134,10 +156,14 @@ def _from_index(directory: Path, index: Path) -> list[TensorRef]:
         )
 
     refs: list[TensorRef] = []
+    files: dict[Path, SafetensorsFile] = {}
     not_in_shard: dict[str, list[str]] = {}
     not_in_index: dict[str, list[str]] = {}
     for shard in sorted(tensors_of):
-        stored = SafetensorsFile(directory / shard).tensors
+        shard_path = directory / shard
+        sf = SafetensorsFile(shard_path)
+        files[shard_path] = sf
+        stored = sf.tensors
         lacking = sorted(tensors_of[shard].difference(stored))
         stray = sorted(set(stored).difference(tensors_of[shard]))
         if lacking:
@@ -159,7 +185,7 @@ def _from_index(directory: Path, index: Path) -> list[TensorRef]:
             ),
             context={"not_in_shard": not_in_shard, "not_in_index": not_in_index},
         )
-    return refs
+    return refs, files
 
 
 def _read_weight_map(index: Path) -> dict[str, str]:
