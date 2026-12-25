@@ -49,6 +49,9 @@ def linear(
         require_like(op, "bias", bias, (out_features,), x.dtype)
     require_like(op, "out", out, (*x.shape[:-1], out_features), x.dtype)
     # Computed in the dtype of the inputs: widening would copy the whole weight.
+    if x.is_cuda and x.ndim == 2 and bias is None and out.is_contiguous():
+        torch.mm(x, weight.t(), out=out)  # the same product without a copy node in a CUDA graph
+        return
     out.copy_(functional.linear(x, weight, bias))
 
 

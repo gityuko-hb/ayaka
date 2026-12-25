@@ -248,10 +248,16 @@ class _SparseMLP(MoEBlock):
             config.hidden_size, 1, bias=False, ops=ops, dtype=dtype, device=device
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return super().forward(x) + torch.sigmoid(self.shared_expert_gate(x)) * self.shared_expert(
-            x
-        )
+    def _shared(self, rows: torch.Tensor) -> torch.Tensor:
+        return torch.sigmoid(self.shared_expert_gate(rows)) * self.shared_expert(rows)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        shared_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        return super().forward(x, shared_fn=shared_fn or self._shared)
 
 
 class _Qwen35Block(nn.Module):

@@ -97,16 +97,24 @@ def test_host_memory_config_wave5_validation() -> None:
         disk_kv_dir="l3_cache",
         disk_kv_max_mb=4096,
         paged_expert_slots=16,
+        paged_expert_lookahead=2,
+        paged_expert_host_threads=3,
         expert_host_compute_max_rows=2,
         mlp_vram_fraction=0.75,
         mlp_stream_chunks=4,
     )
     assert cfg.paged_expert_slots == 16
+    assert cfg.paged_expert_lookahead == 2
+    assert cfg.paged_expert_host_threads == 3
     assert cfg.mlp_vram_fraction == 0.75
     assert cfg.disk_kv_dir == "l3_cache"
 
     with pytest.raises(ConfigError):
         HostMemoryConfig(mlp_vram_fraction=1.5)
+    with pytest.raises(ConfigError, match="paged_expert_slots"):
+        HostMemoryConfig(paged_expert_lookahead=1)
+    with pytest.raises(ConfigError, match="paged_expert_slots"):
+        HostMemoryConfig(paged_expert_host_threads=1)
     with pytest.raises(ConfigError):
         HostMemoryConfig(disk_kv_dir="   ")
 
@@ -194,6 +202,10 @@ def test_cli_flags_and_removed_flags_fail_fast(tmp_path: Path) -> None:
             "--disk-kv-fsync",
             "--paged-expert-slots",
             "16",
+            "--paged-expert-lookahead",
+            "2",
+            "--paged-expert-host-threads",
+            "3",
             "--mlp-vram-fraction",
             "0.75",
             "--scheduler-backend",
@@ -214,6 +226,8 @@ def test_cli_flags_and_removed_flags_fail_fast(tmp_path: Path) -> None:
     assert cfg.host_memory.disk_kv_ttl_seconds == 120.5
     assert cfg.host_memory.disk_kv_fsync
     assert cfg.host_memory.paged_expert_slots == 16
+    assert cfg.host_memory.paged_expert_lookahead == 2
+    assert cfg.host_memory.paged_expert_host_threads == 3
     assert cfg.host_memory.mlp_vram_fraction == 0.75
     assert cfg.scheduler.backend == "rust"
     assert cfg.speculative.enabled is True

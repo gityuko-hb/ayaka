@@ -7,7 +7,7 @@ so ``ayaka.memory`` (L2) never imports ``ayaka.ops`` (L2).
 from __future__ import annotations
 
 import ctypes
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from ayaka.core.errors import BackendError
 from ayaka.utils.native_lib import load_native_kernels
@@ -18,10 +18,22 @@ if TYPE_CHECKING:
     from torch import Tensor
 
 __all__ = [
+    "HOST_EXPERT_ROWS",
+    "NativeStage",
     "alloc_pinned_host",
     "batch_copy_slabs",
+    "copy_i32",
+    "expert_dma_create",
+    "expert_dma_destroy",
+    "expert_dma_set_host",
+    "expert_dma_stats",
     "free_pinned_host",
+    "host_experts_available",
+    "host_experts_create",
+    "host_experts_destroy",
+    "host_experts_run",
     "is_available",
+    "merge_host_rows",
     "paged_pool_assign_and_copy",
     "paged_pool_clear",
     "paged_pool_create",
@@ -29,9 +41,37 @@ __all__ = [
     "paged_pool_get_counters",
     "paged_pool_pull_state",
     "paged_pool_push_state",
+    "paged_replay_create",
+    "paged_replay_destroy",
+    "paged_replay_run",
+    "replay_available",
 ]
 
+#: Rows that one call of :func:`host_experts_run` takes at most.
+HOST_EXPERT_ROWS: Final = 8
+
 _bound_lib_id: int = 0
+
+
+class NativeStage(ctypes.Structure):
+    """``AyakaPagedStage`` of ``csrc/include/ayaka_kernels.h``."""
+
+    _fields_ = [
+        ("layer", ctypes.c_int32),
+        ("rows", ctypes.c_int32),
+        ("top_k", ctypes.c_int32),
+        ("hint_stages", ctypes.c_int32),
+        ("hint_k", ctypes.c_int32),
+        ("reserved", ctypes.c_int32),
+        ("routed", ctypes.c_void_p),
+        ("chosen", ctypes.c_void_p),
+        ("hints", ctypes.c_void_p),
+        ("host_slab", ctypes.c_void_p),
+        ("graph", ctypes.c_void_p),
+        ("x", ctypes.c_void_p),
+        ("values", ctypes.c_void_p),
+        ("ready", ctypes.c_void_p),
+    ]
 
 
 def _load_bound() -> ctypes.CDLL | None:
@@ -113,6 +153,34 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         ]
         lib.ayaka_paged_pool_assign_and_copy.restype = c_i32
 
+    if hasattr(lib, "ayaka_paged_replay_run"):
+        lib.ayaka_copy_i32.argtypes = [c_vp, c_vp, c_i32, c_vp]
+        lib.ayaka_copy_i32.restype = c_i32
+        lib.ayaka_expert_dma_create.argtypes = [c_vp, c_vp, c_i64, c_i64, c_vp]
+        lib.ayaka_expert_dma_create.restype = c_vp
+        lib.ayaka_expert_dma_destroy.argtypes = [c_vp]
+        lib.ayaka_expert_dma_destroy.restype = None
+        lib.ayaka_expert_dma_stats.argtypes = [c_vp, c_vp, c_i32]
+        lib.ayaka_expert_dma_stats.restype = c_i32
+        lib.ayaka_paged_replay_create.argtypes = [c_vp, c_vp, c_i32]
+        lib.ayaka_paged_replay_create.restype = c_vp
+        lib.ayaka_paged_replay_destroy.argtypes = [c_vp]
+        lib.ayaka_paged_replay_destroy.restype = None
+        lib.ayaka_paged_replay_run.argtypes = [c_vp, c_i32, c_vp]
+        lib.ayaka_paged_replay_run.restype = c_i32
+
+    if hasattr(lib, "ayaka_expert_dma_set_host"):
+        lib.ayaka_merge_host_rows.argtypes = [c_vp, c_vp, c_vp, c_vp, c_i32, c_i32, c_vp]
+        lib.ayaka_merge_host_rows.restype = c_i32
+        lib.ayaka_host_experts_create.argtypes = [c_i32, c_i32, c_i64, c_i64, c_i64, c_i64, c_i32]
+        lib.ayaka_host_experts_create.restype = c_vp
+        lib.ayaka_host_experts_destroy.argtypes = [c_vp]
+        lib.ayaka_host_experts_destroy.restype = None
+        lib.ayaka_host_experts_run.argtypes = [c_vp, c_vp, c_i32, c_vp, c_i32, c_vp]
+        lib.ayaka_host_experts_run.restype = c_i32
+        lib.ayaka_expert_dma_set_host.argtypes = [c_vp, c_vp]
+        lib.ayaka_expert_dma_set_host.restype = None
+
 
 def is_available() -> bool:
     """Return ``True`` when the compiled native library is loaded."""
@@ -173,13 +241,13 @@ def batch_copy_slabs(
 
 
 def paged_pool_create(
-    capacity: int, num_layers: int, num_experts: int, ema_decay: float
+    capacity: int, num_layers: int, num_experts: int, half_life: float
 ) -> int | None:
     """Create a native C++ PagedExpertPool controller handle if supported."""
     lib = _require_lib()
     if not hasattr(lib, "ayaka_paged_pool_create"):
         return None
-    handle = lib.ayaka_paged_pool_create(capacity, num_layers, num_experts, float(ema_decay))
+    handle = lib.ayaka_paged_pool_create(capacity, num_layers, num_experts, float(half_life))
     return int(handle) if handle else None
 
 
@@ -200,7 +268,7 @@ def paged_pool_clear(handle: int) -> None:
 def paged_pool_push_state(
     handle: int,
     key_to_slot: Tensor,
-    ema_scores: Tensor,
+    scores: Tensor,
     last_touch: Tensor,
     pinned: Tensor,
     *,
@@ -215,7 +283,7 @@ def paged_pool_push_state(
         lib.ayaka_paged_pool_push_state(
             ctypes.c_void_p(handle),
             ctypes.c_void_p(key_to_slot.data_ptr()),
-            ctypes.c_void_p(ema_scores.data_ptr()),
+            ctypes.c_void_p(scores.data_ptr()),
             ctypes.c_void_p(last_touch.data_ptr()),
             ctypes.c_void_p(pinned.data_ptr()),
             int(step_clock),
@@ -231,10 +299,10 @@ def paged_pool_push_state(
 def paged_pool_pull_state(
     handle: int,
     key_to_slot: Tensor,
-    ema_scores: Tensor,
+    scores: Tensor,
     last_touch: Tensor,
 ) -> tuple[int, int, int, int]:
-    """Pull slot mappings, EMA state, and counters from the native C++ controller."""
+    """Pull slot mappings, scores, and counters from the native C++ controller."""
     lib = _require_lib()
     c_clock = ctypes.c_int64(0)
     c_hits = ctypes.c_int64(0)
@@ -244,7 +312,7 @@ def paged_pool_pull_state(
         lib.ayaka_paged_pool_pull_state(
             ctypes.c_void_p(handle),
             ctypes.c_void_p(key_to_slot.data_ptr()),
-            ctypes.c_void_p(ema_scores.data_ptr()),
+            ctypes.c_void_p(scores.data_ptr()),
             ctypes.c_void_p(last_touch.data_ptr()),
             ctypes.byref(c_clock),
             ctypes.byref(c_hits),
@@ -310,5 +378,164 @@ def paged_pool_assign_and_copy(
             ctypes.c_void_p(src_slab_ptr),
             int(slab_bytes),
             ctypes.c_void_p(stream_ptr),
+        )
+    )
+
+
+def replay_available() -> bool:
+    """Whether the library can replay a step with paged experts (:func:`paged_replay_run`)."""
+    lib = _load_bound()
+    return lib is not None and hasattr(lib, "ayaka_paged_replay_run")
+
+
+def copy_i32(source: Tensor, target: Tensor, *, stream_ptr: int) -> None:
+    """Queue a kernel that copies ``int32`` values; either tensor may be pinned host memory."""
+    rc = int(
+        _require_lib().ayaka_copy_i32(
+            ctypes.c_void_p(source.data_ptr()),
+            ctypes.c_void_p(target.data_ptr()),
+            int(source.numel()),
+            ctypes.c_void_p(stream_ptr),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_copy_i32 failed with status {rc}")
+
+
+def expert_dma_create(
+    pool: int, device_slab: Tensor, *, slab_bytes: int, chunk_bytes: int, stream_ptr: int
+) -> int | None:
+    """The copies into the slots of a native pool, on the stream ``stream_ptr``."""
+    handle = _require_lib().ayaka_expert_dma_create(
+        ctypes.c_void_p(pool),
+        ctypes.c_void_p(device_slab.data_ptr()),
+        int(slab_bytes),
+        int(chunk_bytes),
+        ctypes.c_void_p(stream_ptr),
+    )
+    return int(handle) if handle else None
+
+
+def expert_dma_destroy(handle: int) -> None:
+    """Destroy a handle of :func:`expert_dma_create`; its replays must not run any more."""
+    lib = _load_bound()
+    if lib is not None and handle:
+        lib.ayaka_expert_dma_destroy(ctypes.c_void_p(handle))
+
+
+def expert_dma_stats(handle: int) -> tuple[int, ...]:
+    """The eleven counters that ``ayaka_expert_dma_stats`` documents, in order."""
+    values = (ctypes.c_int64 * 11)()
+    rc = int(_require_lib().ayaka_expert_dma_stats(ctypes.c_void_p(handle), values, 11))
+    if rc != 0:
+        raise BackendError(f"ayaka_expert_dma_stats failed with status {rc}")
+    return tuple(int(value) for value in values)
+
+
+def host_experts_available() -> bool:
+    """Whether the library can evaluate block-FP8 experts on the host during a replay."""
+    lib = _load_bound()
+    return lib is not None and hasattr(lib, "ayaka_expert_dma_set_host")
+
+
+def host_experts_create(
+    hidden_size: int, intermediate_size: int, layout: tuple[int, int, int, int], threads: int
+) -> int | None:
+    """Threads that evaluate block-FP8 experts from their slabs in host memory.
+
+    Args:
+        hidden_size: Width of the stream, a multiple of 128.
+        intermediate_size: Width of one expert, a multiple of 128.
+        layout: Offsets in a slab of the gate-up and down weights and of their scales.
+        threads: Threads that work, the calling one included.
+    """
+    handle = _require_lib().ayaka_host_experts_create(
+        int(hidden_size), int(intermediate_size), *layout, int(threads)
+    )
+    return int(handle) if handle else None
+
+
+def host_experts_destroy(handle: int) -> None:
+    """Join the threads of :func:`host_experts_create`; no replay may use them any more."""
+    lib = _load_bound()
+    if lib is not None and handle:
+        lib.ayaka_host_experts_destroy(ctypes.c_void_p(handle))
+
+
+def host_experts_run(handle: int, slabs: Tensor, rows: Tensor) -> Tensor:
+    """Every expert of ``slabs`` ``[experts, slab_bytes]`` applied to every one of ``rows``.
+
+    Returns:
+        ``[experts, rows, hidden]`` in BF16, like ``rows`` ``[rows, hidden]``.
+    """
+    experts = int(slabs.shape[0])
+    out = rows.new_empty((experts, *rows.shape))
+    pointers = (ctypes.c_void_p * experts)(*(slabs[index].data_ptr() for index in range(experts)))
+    rc = int(
+        _require_lib().ayaka_host_experts_run(
+            ctypes.c_void_p(handle),
+            pointers,
+            experts,
+            ctypes.c_void_p(rows.data_ptr()),
+            int(rows.shape[0]),
+            ctypes.c_void_p(out.data_ptr()),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_host_experts_run failed with status {rc}")
+    return out
+
+
+def expert_dma_set_host(dma: int, host_experts: int | None) -> None:
+    """Let the replays of ``dma`` evaluate missing experts on ``host_experts``."""
+    _require_lib().ayaka_expert_dma_set_host(ctypes.c_void_p(dma), ctypes.c_void_p(host_experts))
+
+
+def merge_host_rows(
+    host_rows: Tensor, ready: Tensor, marks: Tensor, out: Tensor, *, stream_ptr: int
+) -> None:
+    """Queue a kernel that takes the marked rows of ``out`` from pinned memory once they are ready.
+
+    Args:
+        host_rows: Pinned, shaped like ``out``.
+        ready: Pinned ``int32`` flag per row; the host sets it after it has written the row.
+        marks: ``int32`` per row on the device, nonzero for the rows to take.
+        out: ``[rows, width]`` on the device.
+        stream_ptr: The compute stream.
+    """
+    rc = int(
+        _require_lib().ayaka_merge_host_rows(
+            ctypes.c_void_p(host_rows.data_ptr()),
+            ctypes.c_void_p(ready.data_ptr()),
+            ctypes.c_void_p(marks.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            int(out.shape[0]),
+            int(out.shape[1]) * out.element_size(),
+            ctypes.c_void_p(stream_ptr),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_merge_host_rows failed with status {rc}")
+
+
+def paged_replay_create(dma: int, stages: Sequence[NativeStage]) -> int | None:
+    """A native replay of ``stages``; the caller keeps their memory and graphs alive."""
+    array = (NativeStage * len(stages))(*stages)
+    handle = _require_lib().ayaka_paged_replay_create(ctypes.c_void_p(dma), array, len(stages))
+    return int(handle) if handle else None
+
+
+def paged_replay_destroy(handle: int) -> None:
+    """Destroy a handle of :func:`paged_replay_create`."""
+    lib = _load_bound()
+    if lib is not None and handle:
+        lib.ayaka_paged_replay_destroy(ctypes.c_void_p(handle))
+
+
+def paged_replay_run(handle: int, rows: int, *, stream_ptr: int) -> int:
+    """Replay every stage for ``rows`` active rows; return the C status."""
+    return int(
+        _require_lib().ayaka_paged_replay_run(
+            ctypes.c_void_p(handle), int(rows), ctypes.c_void_p(stream_ptr)
         )
     )

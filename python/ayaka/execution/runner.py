@@ -306,9 +306,12 @@ class ModelRunner:
             self._sealkv_manager.release(request_id)
 
     def flush_verify_commits(self) -> None:
-        """Eagerly flush any delayed GDN verify commits into live recurrent state buffers."""
-        if self._verify_scratch is not None and self._verify_scratch.has_any_pending:
-            self._verify_scratch.flush_all(self._model.ops.linear_attention, self._state_buffers)
+        """Flush any delayed GDN verify commits into live recurrent state buffers."""
+        scratch = self._verify_scratch
+        if scratch is None or not scratch.has_any_pending:
+            return
+        if self._graph is None or not self._graph.commit_state():
+            scratch.flush_all(self._model.ops.linear_attention, self._state_buffers)
 
     def draw_for_measurement(self, logits: torch.Tensor) -> None:
         """Sample ``logits`` at the sampler's costliest, for the start-up run's measured peak."""
@@ -396,6 +399,7 @@ class ModelRunner:
             feature_layer_ids=frozenset(self._spec.feature_order),
             sealkv_manager=self._sealkv_manager,
             sealkv_layer_id_to_idx=self._sealkv_layer_id_to_idx,
+            verify_scratch=self._verify_scratch,
         )
         captured = graph.capture()
         self._graph = graph
@@ -583,25 +587,25 @@ class ModelRunner:
             used_proposals=pending.used_proposals,
             disabled=pending.disabled,
         )
-        if (
-            step.mode is ForwardMode.VERIFY
-            and self._verify_scratch is not None
-            and step.state_slots
-        ):
-            row_offset = 0
-            for idx in range(step.num_requests):
-                rows_req = step.rows_per_request[idx]
-                slot = step.state_slots[idx]
-                if slot > 0 and rows_req > 0:
-                    acc_drafts = output.accepted[idx] if idx < len(output.accepted) else 0
-                    # Row 0 is the pending input token; rows 1..acc_drafts are accepted drafts.
-                    commit_len = min(rows_req, acc_drafts + 1)
-                    accepted_rows = tuple(range(row_offset, row_offset + commit_len))
-                    self._verify_scratch.queue_commit(slot, accepted_rows, req_index_in_verify=idx)
-                row_offset += rows_req
+        if step.mode is ForwardMode.VERIFY:
+            self._queue_state_commits(step, output)
         self._notify_proposer(step, output, pending.hidden, from_graph=False)
         observe_step(self._spec.controller, step, output, pending.used_proposals, elapsed)
         return output
+
+    def _queue_state_commits(self, step: StepInput, output: StepOutput) -> None:
+        """Remember which rows of a verify step the recurrent state must still take in."""
+        scratch = self._verify_scratch
+        if scratch is None or not step.state_slots:
+            return
+        row = 0
+        for idx, (slot, rows) in enumerate(
+            zip(step.state_slots, step.rows_per_request, strict=True)
+        ):
+            accepted = output.accepted[idx] if idx < len(output.accepted) else 0
+            # The first row is the pending input token; the accepted drafts follow it.
+            scratch.queue_commit(slot, tuple(range(row, row + min(rows, accepted + 1))))
+            row += rows
 
     def execute(
         self, step: StepInput, drafts: Sequence[Sequence[TokenId]] | None = None
@@ -625,22 +629,20 @@ class ModelRunner:
             pending_disabled=self._spec.pending_disabled,
             vocab=self._vocab,
         )
-        can_use_graph = not (
-            self._verify_scratch is not None
-            and (step.mode is ForwardMode.VERIFY or self._verify_scratch.has_any_pending)
-        )
+        # The graphs know the position of a row from its request's length alone.
+        can_use_graph = not (step.images and self._model.uses_multimodal_decode_offsets())
         ring = self._ensure_ring() if (async_readback or step.prev_token_sources) else None
         try:
             with torch.inference_mode():
                 if (
                     can_use_graph
                     and drafts is None
-                    and not (step.images and self._model.uses_multimodal_decode_offsets())
                     and step.mode is ForwardMode.DECODE
                     and self._graph is not None
                     and self._graph.bucket_for(step)
                     and not self._needs_controls(step)
                 ):
+                    self.flush_verify_commits()
                     masks = self._structural_masks(step)
                     pending_tokens = None
                     drawn_g: list[TokenId] | None = None
@@ -696,6 +698,7 @@ class ModelRunner:
                     and not self._needs_controls(step)
                     and not self._spec.window_masked(step, resolved_drafts)
                 ):
+                    self.flush_verify_commits()
                     if ring is not None:
                         ring.wait_builder_h2d()
                     elif self._ring is not None:
@@ -721,6 +724,7 @@ class ModelRunner:
                         used_proposals=used_proposals,
                         disabled=disabled,
                     )
+                    self._queue_state_commits(step, output)
                     self._notify_proposer(
                         step, output, self._graph.hidden_view(step.num_rows), from_graph=True
                     )

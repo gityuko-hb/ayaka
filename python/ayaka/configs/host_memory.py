@@ -51,6 +51,15 @@ class HostMemoryConfig(ConfigMixin):
             offloads before applying backpressure.
         host_codec: Opt-in host-RAM compression codec (``"raw"``, ``"fp8"``, or
             ``"wht_int4"``). Defaults to lossless ``"raw"``.
+        paged_expert_slots: Device slots that the experts of all MoE layers share; ``0`` keeps every
+            expert on the device.
+        paged_expert_lookahead: MoE layers ahead of which a captured decode step expects experts and
+            copies them to the device; ``0`` copies an expert only once a layer has routed to it.
+            Needs ``paged_expert_slots`` and the native library. It never changes the tokens.
+        paged_expert_host_threads: Host threads that evaluate a missing FP8 expert while the device
+            works on the others, instead of waiting for its copy; ``0`` copies every missing expert.
+            Needs ``paged_expert_slots``, BF16 and the native library. The host rounds differently
+            in the last bit now and then, so greedy tokens may depend on what was on the device.
     """
 
     enabled: bool = False
@@ -66,6 +75,8 @@ class HostMemoryConfig(ConfigMixin):
     disk_kv_ttl_seconds: float | None = None
     disk_kv_fsync: bool = False
     paged_expert_slots: int = 0
+    paged_expert_lookahead: int = 0
+    paged_expert_host_threads: int = 0
     expert_host_compute_max_rows: int = 1
     expert_pin_mode: ExpertPinMode = "auto"
     expert_warmup: ExpertWarmupMode = "async"
@@ -123,6 +134,12 @@ class HostMemoryConfig(ConfigMixin):
         if not isinstance(cast("object", self.disk_kv_fsync), bool):
             raise TypeError("host_memory.disk_kv_fsync must be a bool")
         require_int(self.paged_expert_slots, "host_memory.paged_expert_slots", minimum=0)
+        for name in ("paged_expert_lookahead", "paged_expert_host_threads"):
+            value = require_int(getattr(self, name), f"host_memory.{name}", minimum=0)
+            if value > 0 and self.paged_expert_slots == 0:
+                raise ConfigError(
+                    f"host_memory.{name}", "REQUIRED", f"{name} needs paged_expert_slots > 0"
+                )
         require_int(
             self.expert_host_compute_max_rows,
             "host_memory.expert_host_compute_max_rows",

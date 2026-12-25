@@ -1,10 +1,10 @@
-"""Decode graphs of a model whose experts are paged: cut at every routing, exact on every miss."""
+"""Graphs of a model whose experts are paged: cut at every routing, exact on every miss."""
 
 from __future__ import annotations
 
 import json
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import pytest
 
@@ -17,15 +17,20 @@ from ayaka.configs.host_memory import HostMemoryConfig  # noqa: E402
 from ayaka.configs.model import ModelConfig  # noqa: E402
 from ayaka.configs.model_source import ModelSourceConfig  # noqa: E402
 from ayaka.configs.scheduler import SchedulerConfig  # noqa: E402
+from ayaka.configs.speculative import SpeculativeConfig  # noqa: E402
 from ayaka.core.params import SamplingParams  # noqa: E402
 from ayaka.core.request import GenerateRequest  # noqa: E402
 from ayaka.core.types import RequestId  # noqa: E402
 from ayaka.engine.build import build_engine, plan_engine  # noqa: E402
 from ayaka.layers.embedding.token import TokenEmbedding  # noqa: E402
 from ayaka.layers.ffn.moe import MoEBlock, paged_experts, paged_graph_rows  # noqa: E402
+from ayaka.memory import _native_paged_pool as native_pool  # noqa: E402
 from ayaka.memory.expert_pool import PagedExpertPool  # noqa: E402
 from ayaka.models.qwen3_5 import Qwen3_5MoeForConditionalGeneration  # noqa: E402
 from ayaka.ops.backend import load_backend  # noqa: E402
+from ayaka.ops.backends.torch.linear_attention import verify_graph_safe  # noqa: E402
+from ayaka.speculative.proposer import Proposal  # noqa: E402
+from ayaka.speculative.suffix import SuffixAutomatonProposer  # noqa: E402
 from ayaka.utils.dtypes import DType  # noqa: E402
 from ayaka.utils.split_graph import SplitGraph  # noqa: E402
 from ayaka.weights.quant import read_quant_format  # noqa: E402
@@ -114,9 +119,21 @@ def _request(name: str, prompt_seed: int, max_tokens: int, **sampling: Any) -> G
 
 
 def _generate(
-    checkpoint: Path, *, graphs: bool, slots: int, earlier: int = 0
+    checkpoint: Path,
+    *,
+    graphs: bool,
+    slots: int,
+    earlier: int = 0,
+    lookahead: int = 0,
+    drafts: int = 0,
+    host_threads: int = 0,
+    pageable: bool = False,
 ) -> tuple[dict[str, list[int]], int]:
-    """The tokens of three requests that end at different steps, and the graph replays."""
+    """The tokens of three requests that end at different steps, and the graph replays.
+
+    With ``drafts``, the replays of verify windows of up to that many draft tokens per request.
+    ``pageable`` experts are not page-locked, so the native replay cannot take them.
+    """
     engine = build_engine(
         EngineConfig(
             source=ModelSourceConfig(str(checkpoint), offline=True),
@@ -129,7 +146,20 @@ def _generate(
             ),
             cache=CacheConfig(block_size=16, num_blocks=65, prefix_cache=False),
             scheduler=SchedulerConfig(max_running=8, max_tokens_per_step=64),
-            host_memory=HostMemoryConfig(paged_expert_slots=slots, expert_host_compute_max_rows=0),
+            host_memory=HostMemoryConfig(
+                paged_expert_slots=slots,
+                paged_expert_lookahead=lookahead,
+                paged_expert_host_threads=host_threads,
+                expert_pin_mode="staging" if pageable else "all",
+                expert_host_compute_max_rows=0,
+            ),
+            speculative=SpeculativeConfig(
+                enabled=drafts > 0,
+                method="suffix",
+                controller="fixed",
+                max_draft_tokens=max(1, drafts),
+                fixed_k=drafts,
+            ),
         ),
         tokenizer=tiny_tokenizer(),
     )
@@ -156,6 +186,7 @@ def _generate(
         for seed in range(earlier):  # leaves other experts in the pool
             run([_request(f"earlier-{seed}", 5 + seed, 6)])
         before, replays = pool.stats(), graph.replays if graph is not None else 0
+        native = pool.replay_stats()
         tokens = run(
             [
                 _request("a", 1, 14),
@@ -167,7 +198,18 @@ def _generate(
         if slots < 4 * _EXPERTS:
             assert after.misses > before.misses
             assert after.evictions > before.evictions
-        return tokens, (graph.replays - replays) if graph is not None else 0
+        replays = graph.replays - replays if graph is not None else 0
+        windows = graph.verify_replays if graph is not None else 0
+        done = pool.replay_stats()
+        # One native call per replayed step with the library, and prefetches only on request.
+        library = pool.native_replays and not pageable
+        assert done.runs - native.runs == (replays + windows if library else 0)
+        assert (done.host_experts > 0) == (host_threads > 0 and library)
+        assert (done.prefetched > native.prefetched) == (
+            lookahead > 0 and library and slots < 4 * _EXPERTS
+        )
+        assert done.used + done.wasted <= done.prefetched
+        return tokens, windows if drafts else replays
     finally:
         engine.shutdown()
 
@@ -192,6 +234,85 @@ def test_split_graphs_draw_the_tokens_of_eager_decode(
         tokens, replays = _generate(tmp_path, graphs=True, slots=slots, earlier=earlier)
         assert tokens == eager
         assert replays == 13  # every decode step of the longest request
+
+
+@pytest.mark.gpu
+@pytest.mark.filterwarnings("ignore:.*AnnAssign.*:DeprecationWarning")
+def test_native_replay_and_prefetching_keep_the_tokens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Python between the graphs, one native call, and one that copies expected experts ahead."""
+    pytest.importorskip("triton")
+    if not native_pool.replay_available():
+        pytest.skip("ayaka_cuda_kernels not built")
+    _write_checkpoint(tmp_path, fp8=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(native_pool, "replay_available", lambda: False)
+        expected, replays = _generate(tmp_path, graphs=True, slots=_EXPERTS)
+    assert replays == 13
+    for slots, lookahead in ((_EXPERTS, 0), (_EXPERTS, 1), (_EXPERTS + 3, 3)):
+        tokens, replays = _generate(tmp_path, graphs=True, slots=slots, lookahead=lookahead)
+        assert tokens == expected
+        assert replays == 13
+
+
+@pytest.mark.gpu
+@pytest.mark.filterwarnings("ignore:.*AnnAssign.*:DeprecationWarning")
+def test_pageable_experts_keep_the_tokens_and_say_which_options_are_off(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    pytest.importorskip("triton")
+    _write_checkpoint(tmp_path, fp8=True)
+    expected, _ = _generate(tmp_path, graphs=True, slots=_EXPERTS)
+    assert "need page-locked experts" not in caplog.text
+    tokens, replays = _generate(
+        tmp_path, graphs=True, slots=_EXPERTS, lookahead=1, host_threads=2, pageable=True
+    )
+    assert (tokens, replays) == (expected, 13)
+    assert "need page-locked experts" in caplog.text
+
+
+class _Oracle(SuffixAutomatonProposer):
+    """Drafts the known answer, but every third draft token is wrong."""
+
+    answers: ClassVar[dict[str, list[int]]] = {}
+
+    def __init__(self, **_: Any) -> None:
+        super().__init__()
+        self._done: dict[RequestId, int] = {}
+
+    def on_commit(self, request_id: RequestId, tokens: Any) -> None:
+        self._done[request_id] = self._done.get(request_id, 0) + len(tokens)
+
+    def propose(self, request_id: RequestId, max_k: int) -> Proposal:
+        done = self._done.get(request_id, 0)
+        answer = self.answers[str(request_id)][done : done + max_k]
+        wrong = [t if (done + i) % 3 else (t + 1) % 256 for i, t in enumerate(answer)]
+        return Proposal(tokens=tuple(wrong), confidence=8, source="oracle")
+
+
+@pytest.mark.gpu
+@pytest.mark.filterwarnings("ignore:.*AnnAssign.*:DeprecationWarning")
+def test_captured_verify_windows_keep_the_tokens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows with accepted and refused drafts, over recurrent state and paged experts."""
+    pytest.importorskip("triton")
+    if not (native_pool.replay_available() and verify_graph_safe()):
+        pytest.skip("ayaka_cuda_kernels not built")
+    _write_checkpoint(tmp_path, fp8=True)
+    room = 4 * _EXPERTS
+    expected, _ = _generate(tmp_path, graphs=True, slots=room)
+    monkeypatch.setattr(_Oracle, "answers", expected)
+    monkeypatch.setattr("ayaka.engine.speculation.SuffixAutomatonProposer", _Oracle)
+    eager, windows = _generate(tmp_path, graphs=False, slots=room, drafts=3)
+    assert (eager, windows) == (expected, 0)
+    for slots, host_threads in ((room, 0), (room - 8, 0), (room - 8, 2)):
+        tokens, windows = _generate(
+            tmp_path, graphs=True, slots=slots, drafts=3, host_threads=host_threads
+        )
+        assert tokens == expected
+        assert 0 < windows < 13  # fewer steps than tokens
 
 
 def _paged_block(slots: int, *, host_rows: int = 0) -> MoEBlock:

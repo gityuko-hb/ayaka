@@ -25,7 +25,10 @@ add_library(ayaka_cuda_kernels SHARED
     gemm/lut3_gemm.cu
     ops/fused_qkv_rope_store.cu
     ops/fused_norm_act.cu
+    ops/host_mailbox.cu
     ops/paged_pool_host.cc
+    ops/paged_replay.cc
+    linear_attn/gdn_conv_verify.cu
     linear_attn/gdn_verify_factor.cu
     distributed/custom_allreduce.cu
     cache/pure_cache.cu
@@ -34,17 +37,25 @@ add_library(ayaka_cuda_kernels SHARED
     io/doorbell.cu
     io/hugepage_ring.cu
     cpu/numa_affinity.cc
+    cpu/fp8_rows_avx2.cc
+    cpu/fp8_rows_avx512.cc
+    cpu/host_experts.cc
     cpu/simd_gemm.cc
     cpu/simd_gemm_avx2.cc
     cpu/simd_gemm_avx512.cc
 )
 
 if(MSVC)
-    set_source_files_properties(cpu/simd_gemm_avx2.cc PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-    set_source_files_properties(cpu/simd_gemm_avx512.cc PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+    set_source_files_properties(cpu/simd_gemm_avx2.cc cpu/fp8_rows_avx2.cc
+        PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_source_files_properties(cpu/simd_gemm_avx512.cc cpu/fp8_rows_avx512.cc
+        PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|i[3-6]86")
     set_source_files_properties(cpu/simd_gemm_avx2.cc PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
     set_source_files_properties(cpu/simd_gemm_avx512.cc PROPERTIES COMPILE_OPTIONS "-mavx512f;-mfma")
+    set_source_files_properties(cpu/fp8_rows_avx2.cc PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+    set_source_files_properties(cpu/fp8_rows_avx512.cc
+        PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mfma")
 endif()
 
 target_include_directories(ayaka_cuda_kernels PRIVATE

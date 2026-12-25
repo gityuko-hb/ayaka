@@ -21,6 +21,7 @@ from typing import Any, Final
 import torch
 
 from ayaka.ops.backends.torch.fp8_gemm import device_compute_capability, has_triton
+from ayaka.ops.backends.triton._e4m3 import e4m3_decoder, e4m3_weight
 from ayaka.utils.dtypes import FP8_E4M3_MAX
 
 __all__ = [
@@ -36,21 +37,6 @@ _POWER_OF_TWO_BLOCKS: Final = frozenset({16, 32, 64, 128, 256})
 # Populated lazily by `_kernels()` so importing this module never imports `triton`.
 tl: Any = None
 _decode_weight: Any = None
-
-
-def _decode_e4m3fn(values):
-    # Triton rejects even an E4M3FN pointer on Ampere. Keep native loads on newer GPUs.
-    if values.dtype == tl.uint8:
-        # Align the three mantissa bits with FP16. The exponent bias changes from
-        # 7 to 15, so multiplying by 2**8 also restores subnormals exactly.
-        raw = values.to(tl.int32)
-        magnitude = raw & 0x7F
-        bits = ((raw & 0x80) << 8) | (magnitude << 7)
-        # Both signed encodings with exponent 15 and mantissa 7 denote NaN.
-        bits = tl.where(magnitude == 0x7F, 0x7E00, bits)
-        return bits.to(tl.uint16).to(tl.float16, bitcast=True) * 256.0
-    else:
-        return values
 
 
 def _block_fp8_gemv_kernel(
@@ -336,7 +322,7 @@ def _kernels() -> tuple[Any, Any, Any, Any, Any, Any]:
         capability="ops.triton",
         remedy="install it on Linux or WSL2 with `uv sync --extra cu130 --extra triton`",
     )
-    globals()["_decode_weight"] = triton.jit(_decode_e4m3fn)
+    globals()["_decode_weight"] = e4m3_decoder()
     return (
         triton,
         triton.jit(_block_fp8_gemv_kernel),
@@ -407,8 +393,7 @@ def triton_block_fp8_linear(
     has_bias = bias is not None
     cc = device_compute_capability(flat_x.device)
     has_fp8_tc = cc is not None and cc >= (8, 9)
-    if not has_fp8_tc:
-        weight = weight.view(torch.uint8)
+    weight = e4m3_weight(weight)
 
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message=".*AnnAssign.*", category=DeprecationWarning)
@@ -521,9 +506,7 @@ def triton_w8a16_rowwise_linear(
     if m_dim == 0 or n_dim == 0:
         return
     triton, _, _, _, gemv_kernel, gemm_kernel = _kernels()
-    cc = device_compute_capability(flat_x.device)
-    if cc is None or cc < (8, 9):
-        weight = weight.view(torch.uint8)
+    weight = e4m3_weight(weight)
     s_1d = scale.reshape(n_dim)
     b_ptr = bias if bias is not None else flat_out
     stride_b = 0 if bias is None else bias.stride(0)

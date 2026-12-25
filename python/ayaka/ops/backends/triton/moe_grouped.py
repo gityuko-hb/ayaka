@@ -16,12 +16,16 @@ from typing import Any, Final
 
 import torch
 
+from ayaka.ops.backends.torch.fp8_gemm import device_compute_capability
+from ayaka.ops.backends.triton._e4m3 import e4m3_decoder, e4m3_weight
+
 __all__ = ["TILE_ROWS", "grouped_fp8_moe_rows"]
 
 #: Rows one kernel program multiplies with one expert.
 TILE_ROWS: Final = 32
 
 tl: Any = None
+_decode_weight: Any = None
 
 
 def _grouped_gate_up_silu_kernel(
@@ -58,8 +62,8 @@ def _grouped_gate_up_silu_kernel(
     for b in range(0, blocks):
         col = b * 128 + k
         x = tl.load(x_ptr + token[:, None] * hidden_dim + col[None, :], live[:, None], other=0.0)
-        wg = tl.load(w_gate + col[None, :]).to(x.dtype)
-        wu = tl.load(w_up + col[None, :]).to(x.dtype)
+        wg = _decode_weight(tl.load(w_gate + col[None, :])).to(x.dtype)
+        wu = _decode_weight(tl.load(w_up + col[None, :])).to(x.dtype)
         gate += tl.dot(x, tl.trans(wg)) * tl.load(s_gate + b)
         up += tl.dot(x, tl.trans(wu)) * tl.load(s_up + b)
     act = gate * tl.sigmoid(gate) * up
@@ -97,16 +101,17 @@ def _grouped_down_kernel(
     for b in range(0, blocks):
         col = b * 128 + k
         act = tl.load(act_ptr + row * inner_dim + col[None, :], mask=live[:, None], other=0.0)
-        w = tl.load(w_base + col[None, :]).to(act.dtype)
+        w = _decode_weight(tl.load(w_base + col[None, :])).to(act.dtype)
         acc += tl.dot(act, tl.trans(w)) * tl.load(s_base + b)
     tl.store(out_ptr + row * hidden_dim + n[None, :], acc, mask=live[:, None])
 
 
 @cache
 def _kernels() -> tuple[Any, Any]:
-    global tl
+    global tl, _decode_weight
     triton = import_module("triton")
     tl = import_module("triton.language")
+    _decode_weight = e4m3_decoder()
     return triton.jit(_grouped_gate_up_silu_kernel), triton.jit(_grouped_down_kernel)
 
 
@@ -140,6 +145,7 @@ def grouped_fp8_moe_rows(
     """
     hidden, inner = rows.shape[1], down.shape[2]
     weights = (gate_up, down, gate_up_scale, down_scale)
+    capability = device_compute_capability(rows.device)
     if (
         not rows.is_cuda
         or rows.dtype not in (torch.float16, torch.bfloat16)
@@ -148,7 +154,8 @@ def grouped_fp8_moe_rows(
         or inner % 128
         or not rows.is_contiguous()
         or not all(_inner2d_contiguous(tensor) for tensor in weights)
-        or torch.cuda.get_device_capability(rows.device) < (8, 9)
+        or capability is None
+        or capability < (8, 0)
     ):
         return None
     try:
@@ -160,6 +167,7 @@ def grouped_fp8_moe_rows(
     out = torch.empty((routes, hidden), dtype=rows.dtype, device=rows.device)
     if count == 0:
         return out
+    gate_up, down = e4m3_weight(gate_up), e4m3_weight(down)
     block_n = 64
     with torch.cuda.device(rows.device):
         gate_up_kernel[(count, inner // block_n)](

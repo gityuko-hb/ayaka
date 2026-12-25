@@ -372,6 +372,10 @@ def _fingerprints(
         plain = f"{plain}+vision:{config.device.vision_load}"
     if config.host_memory.paged_expert_slots > 0:
         plain = f"{plain}+paged:{config.host_memory.paged_expert_slots}"
+        if config.host_memory.paged_expert_lookahead > 0:
+            plain = f"{plain}+ahead:{config.host_memory.paged_expert_lookahead}"
+        if config.host_memory.paged_expert_host_threads > 0:
+            plain = f"{plain}+host_experts:{config.host_memory.paged_expert_host_threads}"
     if host_embed:
         plain = f"{plain}+host_embed"
     engine = plain
@@ -957,7 +961,8 @@ def build_engine(
 
             verify_scratch = LinearVerifyScratch(
                 state_group.spec,
-                max_verify_rows=max_rows,
+                # A prefill chunk may be wider than every draft window together.
+                max_verify_rows=min(max_rows, scheduler.max_running * (1 + lookahead)),
                 device=device.device,
                 layer_ids=state_group.layer_ids,
             )
