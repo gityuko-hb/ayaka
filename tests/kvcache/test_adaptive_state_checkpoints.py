@@ -283,3 +283,161 @@ def test_adaptive_checkpoints_bound_the_work_of_an_edit_near_the_end(
         restore = max((b + 1 for b in plan if b < first_changed), default=0)
         recomputed = prompt_blocks - restore
         assert recomputed <= max(ratio * edit, 0) + 2 * 64
+
+
+@pytest.mark.unit
+def test_restart_partial_prefix_reuses_vram_blocks_with_disk_gdn_checkpoint(
+    tmp_path: Path,
+) -> None:
+    """After restart, shorter prefix reuses VRAM KV when its GDN state is on SSD."""
+    from ayaka.core.types import KVLayoutKind
+    from ayaka.kvcache.disk_prefix import DiskPrefix
+    from ayaka.kvcache.disk_store import DiskKVStore
+    from ayaka.kvcache.manager import KVCacheManager
+    from ayaka.kvcache.prefix.hash_cache import HashPrefixCache
+    from ayaka.kvcache.prefix.hashing import ChainRoot
+    from ayaka.kvcache.state_slots import StateSlotPool
+    from ayaka.kvcache.storage.pool import KVPool
+    from ayaka.kvcache.storage.spec import KVGroup, KVSpec
+    from ayaka.utils.dtypes import DType
+
+    model_dir = tmp_path / "model"
+    disk_dir = tmp_path / "disk"
+    model_dir.mkdir()
+    safetensors: Any = pytest.importorskip("safetensors.torch")
+    safetensors.save_file({"w": torch.zeros(1)}, str(model_dir / "model.safetensors"))
+    spec = KVSpec(
+        num_layers=1,
+        num_kv_heads=1,
+        head_dim=4,
+        block_size=4,
+        dtype=DType.FP32,
+        layout=KVLayoutKind.NHD,
+    )
+    group = KVGroup(layer_ids=(0,), spec=spec)
+    prefix = HashPrefixCache(ChainRoot("m", "fp32", "raw", 4))
+    pool = KVPool(group, 32, device="cpu")
+    state_slots = StateSlotPool(4)
+    ckpts = StateCheckpointStore(1024, stride_blocks=4, policy="adaptive")
+    kv = KVCacheManager(
+        (group,),
+        [32],
+        max_requests=2,
+        max_blocks_per_request=32,
+        prefix=prefix,
+        state_slots=state_slots,
+        state_checkpoints=ckpts,
+    )
+    kv.attach_storage((pool,))
+    store = DiskKVStore(disk_dir, max_bytes=16 * 1024 * 1024)
+    disk = DiskPrefix(store, model_dir, "id-1", async_writes=False)
+    kv.attach_disk(disk)
+    ckpts.attach_disk(disk, encoder=lambda obj: bytes(obj), decoder=lambda raw: raw)  # type: ignore[arg-type]
+
+    # 10 blocks (40 tokens); persist KV blocks 0..9 and GDN states at block 3 & 8.
+    tokens_long = list(range(1, 45))
+    digests = prefix.digests(prefix.root(None), tokens_long)
+    for b in range(10):
+        raw_kv = (
+            torch.full((1, 4, 1, 4), float(b + 1)),
+            torch.full((1, 4, 1, 4), float(b + 101)),
+        )
+        disk.write(digests[b], raw_kv)
+    # Persist GDN state for block 3 and block 8 to SSD, leaving RAM empty.
+    assert ckpts.put(digests[3], b"state-blk3", 10, persist=True)
+    assert ckpts.put(digests[8], b"state-blk8", 10, persist=True)
+    ckpts.clear()
+
+    try:
+        # Request 1 (restart): long prompt promotes KV blocks 0..8 into VRAM + GDN state 8 into RAM.
+        m1 = kv.match_and_promote_prefix(tokens_long, None)
+        assert m1 is not None
+        assert m1.num_blocks == 9
+        assert ckpts.contains(digests[8])
+        assert not ckpts.contains(digests[3])
+
+        # Request 2 shares only blocks 0..5 (24 tokens). KV blocks 0..5 are already in VRAM,
+        # while GDN state at block 3 exists ONLY on SSD. Must reuse VRAM KV and restore state 3!
+        tokens_short = [*tokens_long[:24], 999, 998, 997]
+        m2 = kv.match_and_promote_prefix(tokens_short, None)
+        assert m2 is not None
+        assert m2.num_blocks == 4
+        assert m2.num_tokens == 16
+        assert ckpts.contains(digests[3])
+        assert ckpts.stats().disk_restores == 2
+    finally:
+        disk.close()
+
+
+@pytest.mark.unit
+def test_prepare_disk_prefix_prefetches_when_gdn_state_only_on_disk(tmp_path: Path) -> None:
+    """After restart (RAM empty, GDN state on SSD), prepare_disk_prefix must prefetch KV blocks."""
+    from ayaka.core.types import KVLayoutKind
+    from ayaka.kvcache.disk_prefix import DiskPrefix
+    from ayaka.kvcache.disk_store import DiskKVStore
+    from ayaka.kvcache.manager import KVCacheManager
+    from ayaka.kvcache.prefix.hash_cache import HashPrefixCache
+    from ayaka.kvcache.prefix.hashing import ChainRoot
+    from ayaka.kvcache.state_slots import StateSlotPool
+    from ayaka.kvcache.storage.pool import KVPool
+    from ayaka.kvcache.storage.spec import KVGroup, KVSpec
+    from ayaka.utils.dtypes import DType
+
+    model_dir = tmp_path / "model"
+    disk_dir = tmp_path / "disk"
+    model_dir.mkdir()
+    safetensors: Any = pytest.importorskip("safetensors.torch")
+    safetensors.save_file({"w": torch.zeros(1)}, str(model_dir / "model.safetensors"))
+    spec = KVSpec(
+        num_layers=1,
+        num_kv_heads=1,
+        head_dim=4,
+        block_size=4,
+        dtype=DType.FP32,
+        layout=KVLayoutKind.NHD,
+    )
+    group = KVGroup(layer_ids=(0,), spec=spec)
+    prefix = HashPrefixCache(ChainRoot("m", "fp32", "raw", 4))
+    pool = KVPool(group, 32, device="cpu")
+    state_slots = StateSlotPool(4)
+    ckpts = StateCheckpointStore(1024, stride_blocks=4, policy="adaptive")
+    kv = KVCacheManager(
+        (group,),
+        [32],
+        max_requests=2,
+        max_blocks_per_request=32,
+        prefix=prefix,
+        state_slots=state_slots,
+        state_checkpoints=ckpts,
+    )
+    kv.attach_storage((pool,))
+    store = DiskKVStore(disk_dir, max_bytes=16 * 1024 * 1024)
+    disk = DiskPrefix(store, model_dir, "id-1", async_writes=False)
+    kv.attach_disk(disk)
+    ckpts.attach_disk(disk, encoder=lambda obj: bytes(obj), decoder=lambda raw: raw)  # type: ignore[arg-type]
+
+    tokens = list(range(1, 25))
+    digests = prefix.digests(prefix.root(None), tokens)
+    for b in range(5):
+        disk.write(
+            digests[b],
+            (torch.full((1, 4, 1, 4), float(b + 1)), torch.full((1, 4, 1, 4), float(b + 51))),
+        )
+    assert ckpts.put(digests[3], b"state-blk3", 10, persist=True)
+    ckpts.clear()
+
+    try:
+        # Must NOT short-circuit to True with zero prefetch submissions when GDN state is on SSD.
+        calls: list[list[bytes]] = []
+        orig_prefetch = disk.prefetch
+
+        def _spy(ds: Any) -> bool:
+            calls.append(list(ds))
+            return orig_prefetch(ds)
+
+        disk.prefetch = _spy  # type: ignore[method-assign]
+        kv.prepare_disk_prefix(tokens, None)
+        assert len(calls) == 1
+        assert calls[0] == list(digests[:4])
+    finally:
+        disk.close()

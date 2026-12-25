@@ -617,7 +617,7 @@ class KVCacheManager:
                 (
                     k
                     for k in range(limit - 1, match.num_blocks - 1, -1)
-                    if ckpts.contains(digests[k])
+                    if ckpts.has_anywhere(digests[k])
                 ),
                 -1,
             )
@@ -879,7 +879,20 @@ class KVCacheManager:
         bytes_per_block = sum(int(pool.group.spec.bytes_per_block()) for pool in storage)
         idx = start_idx
         while idx < limit:
-            if any(p.free_count < 1 or p.lookup(digests[idx]) is not None for p in self._pools):
+            vram_ids = [p.lookup(digests[idx]) for p in self._pools]
+            if all(bid is not None for bid in vram_ids):
+                for g, (pool, bid) in enumerate(zip(self._pools, vram_ids, strict=True)):
+                    if bid is None:  # pragma: no cover - guarded by all(...)
+                        break
+                    pool.touch(bid)
+                    held.append((pool, bid))
+                    matched[g].append(bid)
+                idx += 1
+                continue
+            if any(
+                p.free_count < 1 or bid is not None
+                for p, bid in zip(self._pools, vram_ids, strict=True)
+            ):
                 break
             # 1. Collect contiguous Host RAM run when host is lossless (or disk misses).
             ram_digests: list[bytes] = []
