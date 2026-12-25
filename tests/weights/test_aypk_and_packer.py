@@ -590,3 +590,32 @@ def test_packing_holds_one_tensor_at_a_time(tmp_path: Path) -> None:
     with AypkFile(tmp_path / "big.ayaka") as packed:
         assert len(packed.tensors) == count
         assert bytes(packed.read("t7")) == bytes(size)
+
+
+@pytest.mark.unit
+def test_corrupt_pack_fallback_rebuilds_via_on_meta(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Corrupt AYPK01 fallback must rebuild via _on_meta so mixed/GPTQ checkpoints still load."""
+    import ayaka.model_loader.loader as loader_mod
+
+    monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
+    ckpt = write_tiny_gpt2(tmp_path / "tiny_gpt2").directory
+    dev = DeviceConfig(device="cpu", dtype=DType.FP32, backends=("torch",))
+    cache_path, _ = aypk_cache_path(ckpt, compute_dtype=DType.FP32)
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    cache_path.write_bytes(b"CORRUPT!" * 16)
+
+    calls = 0
+    orig_on_meta = loader_mod._on_meta
+
+    def _spy_on_meta(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return orig_on_meta(*args, **kwargs)
+
+    monkeypatch.setattr(loader_mod, "_on_meta", _spy_on_meta)
+    model = load_model(ModelSourceConfig(str(ckpt), offline=True, pack_cache="auto"), dev)
+    assert calls == 2
+    del model
+    gc.collect()
