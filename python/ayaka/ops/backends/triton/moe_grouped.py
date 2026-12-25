@@ -110,6 +110,10 @@ def _kernels() -> tuple[Any, Any]:
     return triton.jit(_grouped_gate_up_silu_kernel), triton.jit(_grouped_down_kernel)
 
 
+def _inner2d_contiguous(t: torch.Tensor) -> bool:
+    return t.ndim == 3 and t.stride(2) == 1 and t.stride(1) == t.shape[2]
+
+
 def grouped_fp8_moe_rows(
     rows: torch.Tensor,
     tokens: torch.Tensor,
@@ -142,7 +146,8 @@ def grouped_fp8_moe_rows(
         or gate_up.dtype != torch.float8_e4m3fn
         or hidden % 128
         or inner % 128
-        or not all(tensor.is_contiguous() for tensor in (rows, *weights))
+        or not rows.is_contiguous()
+        or not all(_inner2d_contiguous(tensor) for tensor in weights)
         or torch.cuda.get_device_capability(rows.device) < (8, 9)
     ):
         return None

@@ -20,7 +20,15 @@ if TYPE_CHECKING:
     from ayaka.configs.cache import CacheConfig
     from ayaka.configs.device import DeviceConfig
     from ayaka.configs.engine import REMOVED_FLAGS, EngineConfig, check_removed_flags
-    from ayaka.configs.host_memory import SUPPORTED_HOST_CODECS, HostCodecName, HostMemoryConfig
+    from ayaka.configs.host_memory import (
+        SUPPORTED_EXPERT_PIN_MODES,
+        SUPPORTED_EXPERT_WARMUP_MODES,
+        SUPPORTED_HOST_CODECS,
+        ExpertPinMode,
+        ExpertWarmupMode,
+        HostCodecName,
+        HostMemoryConfig,
+    )
     from ayaka.configs.model import ModelConfig, RopeScaling, RopeScalingKind
     from ayaka.configs.model_source import (
         SUPPORTED_PACK_CACHE_MODES,
@@ -75,6 +83,8 @@ __all__ = [
     "REMOVED_FLAGS",
     "SPECULATIVE_CONTROLLERS",
     "SPECULATIVE_METHODS",
+    "SUPPORTED_EXPERT_PIN_MODES",
+    "SUPPORTED_EXPERT_WARMUP_MODES",
     "SUPPORTED_HOST_CODECS",
     "SUPPORTED_PACK_CACHE_MODES",
     "CacheConfig",
@@ -85,6 +95,8 @@ __all__ = [
     "DeviceConfig",
     "EncodeResult",
     "EngineConfig",
+    "ExpertPinMode",
+    "ExpertWarmupMode",
     "FrozenMapping",
     "HostCodecName",
     "HostMemoryConfig",
@@ -125,7 +137,15 @@ _EXPORTS = {
     "cache": ("CacheConfig",),
     "device": ("DeviceConfig",),
     "engine": ("REMOVED_FLAGS", "EngineConfig", "check_removed_flags"),
-    "host_memory": ("SUPPORTED_HOST_CODECS", "HostCodecName", "HostMemoryConfig"),
+    "host_memory": (
+        "SUPPORTED_EXPERT_PIN_MODES",
+        "SUPPORTED_EXPERT_WARMUP_MODES",
+        "SUPPORTED_HOST_CODECS",
+        "ExpertPinMode",
+        "ExpertWarmupMode",
+        "HostCodecName",
+        "HostMemoryConfig",
+    ),
     "model": ("ModelConfig", "RopeScaling", "RopeScalingKind"),
     "model_source": (
         "SUPPORTED_PACK_CACHE_MODES",

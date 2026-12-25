@@ -26,7 +26,12 @@ from typing import TYPE_CHECKING, Final, TextIO, cast
 from ayaka.configs.cache import CacheConfig
 from ayaka.configs.device import DeviceConfig
 from ayaka.configs.engine import EngineConfig, check_removed_flags
-from ayaka.configs.host_memory import HostCodecName, HostMemoryConfig
+from ayaka.configs.host_memory import (
+    ExpertPinMode,
+    ExpertWarmupMode,
+    HostCodecName,
+    HostMemoryConfig,
+)
 from ayaka.configs.model_source import ModelSourceConfig, PackCacheMode
 from ayaka.configs.scheduler import SchedulerBackendName, SchedulerConfig
 from ayaka.configs.speculative import (
@@ -76,6 +81,7 @@ if TYPE_CHECKING:
 __all__ = ["main"]
 
 _DTYPES: Final = {dtype.label: dtype for dtype in COMPUTE_DTYPES}
+_EMBED_OFFLOAD: Final[dict[str, bool | None]] = {"auto": None, "on": True, "off": False}
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -216,6 +222,7 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
         backends=tuple(name.strip() for name in args.backends.split(",") if name.strip()),
         cuda_graph=args.cuda_graph,
         vision_load=args.vision_load,
+        reprofile=bool(getattr(args, "reprofile", False)),
     )
     if raw_graph_buckets:
         device_cfg = dataclasses.replace(
@@ -269,7 +276,10 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
             disk_kv_ttl_seconds=getattr(args, "disk_kv_ttl_seconds", None),
             disk_kv_fsync=getattr(args, "disk_kv_fsync", False),
             paged_expert_slots=paged_expert_slots,
+            expert_pin_mode=cast("ExpertPinMode", getattr(args, "expert_pin_mode", "auto")),
+            expert_warmup=cast("ExpertWarmupMode", getattr(args, "expert_warmup", "async")),
             mlp_vram_fraction=mlp_vram_fraction,
+            offload_embed_to_host=_EMBED_OFFLOAD[getattr(args, "embed_offload", "auto")],
         ),
         structured_backend=args.structured_backend,
         speculative=speculative,

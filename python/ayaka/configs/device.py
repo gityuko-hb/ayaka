@@ -52,6 +52,8 @@ class DeviceConfig(ConfigMixin):
             replays the smallest bucket that holds it. Validated even when ``cuda_graph`` is off.
         vision_load: When to load a multimodal vision encoder (``"eager"`` at startup or
             ``"lazy"`` only while encoding uncached images).
+        reprofile: Force a fresh GPU start-up measurement even when a matching cached
+            :class:`~ayaka.engine.profile.StartupProfile` exists on disk.
 
     Raises:
         TypeError: If a field has the wrong type (a raw string for ``dtype``, a
@@ -68,6 +70,7 @@ class DeviceConfig(ConfigMixin):
     cuda_graph: bool | None = None
     graph_buckets: tuple[int, ...] = (1, 2, 4, 8, 16, 32)
     vision_load: Literal["eager", "lazy"] = "eager"
+    reprofile: bool = False
 
     def __post_init__(self) -> None:
         require_text(self.device, "device.device")
@@ -102,6 +105,7 @@ class DeviceConfig(ConfigMixin):
                 "INVALID_CHOICE",
                 f"vision_load must be 'eager' or 'lazy', got {self.vision_load!r}",
             )
+        require_bool(self.reprofile, "device.reprofile")
         if self.cuda_graph and self.device_type != "cuda":
             raise ConfigError(
                 "device.cuda_graph",
