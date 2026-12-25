@@ -43,6 +43,10 @@ def _mib(value: int) -> str:
     return f"{value / _MIB:,.0f} MiB"
 
 
+def _kv_dtype_label(codec: str, compute_label: str) -> str:
+    return compute_label if codec == "raw" else codec
+
+
 def plan_report(plan: EnginePlan, model: str) -> dict[str, object]:
     """The plan as JSON-ready data, for ``--output json``."""
     budget = plan.budget
@@ -83,7 +87,7 @@ def plan_report(plan: EnginePlan, model: str) -> dict[str, object]:
             "blocks": plan.kv_blocks,
             "fit_blocks": budget.kv_blocks[0],
             "block_size": plan.block_size,
-            "dtype": spec.dtype.label,
+            "dtype": _kv_dtype_label(spec.codec, spec.dtype.label),
             "bytes_per_token": spec.bytes_per_token(),
         },
         "context": {
@@ -165,7 +169,8 @@ def plan_lines(plan: EnginePlan, model: str) -> list[str]:
             else []
         ),
         f"  KV       {_mib(plan.kv_bytes)} = {plan.kv_blocks - 1:,} blocks of {plan.block_size}"
-        f" tokens ({spec.dtype.label}, {spec.bytes_per_token():,} bytes per token{kv_groups_note};"
+        f" tokens ({_kv_dtype_label(spec.codec, spec.dtype.label)},"
+        f" {spec.bytes_per_token():,} bytes per token{kv_groups_note};"
         f" {budget.kv_blocks[0] - 1:,} would fit)",
         *extra_mem,
         f"  rest     {_mib(max(reserve, 0))} of the usable memory left for the runtime",

@@ -153,6 +153,23 @@ class TestCommand:
         assert "  vision   " in text
         assert "lazy" in text
 
+    def test_fp8_kv_plan_reports_fp8_storage_dtype(self, checkpoint: TinyCheckpoint) -> None:
+        from ayaka.entrypoints.cli._plan import plan_lines, plan_report
+
+        base = plan_engine(dataclasses.replace(tiny_engine_config(checkpoint.directory)))
+        fp8_spec = dataclasses.replace(base.group.spec, codec="fp8_e4m3")
+        fp8_plan = dataclasses.replace(base, group=dataclasses.replace(base.group, spec=fp8_spec))
+
+        rep: dict[str, Any] = plan_report(fp8_plan, "tiny-fp8-kv")
+        assert rep["kv"]["dtype"] == "fp8_e4m3"
+
+        kv_lines = [
+            line for line in plan_lines(fp8_plan, "tiny-fp8-kv") if line.startswith("  KV ")
+        ]
+        assert len(kv_lines) == 1
+        assert "(fp8_e4m3, " in kv_lines[0]
+        assert f"({fp8_spec.dtype.label}, " not in kv_lines[0]
+
     def test_a_plan_that_does_not_fit_exits_5_with_three_ways_out(
         self, checkpoint: TinyCheckpoint, capsys: pytest.CaptureFixture[str]
     ) -> None:
