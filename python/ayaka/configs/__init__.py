@@ -17,7 +17,7 @@ if TYPE_CHECKING:
         freeze_mapping,
         validate_buckets,
     )
-    from ayaka.configs.cache import CacheConfig
+    from ayaka.configs.cache import CacheConfig, KVDtypeMode, StateCheckpointPolicy
     from ayaka.configs.device import DeviceConfig
     from ayaka.configs.engine import REMOVED_FLAGS, EngineConfig, check_removed_flags
     from ayaka.configs.host_memory import (
@@ -100,6 +100,7 @@ __all__ = [
     "FrozenMapping",
     "HostCodecName",
     "HostMemoryConfig",
+    "KVDtypeMode",
     "ModelConfig",
     "ModelSourceConfig",
     "ModelTrustPolicy",
@@ -118,6 +119,7 @@ __all__ = [
     "SpeculativeConfig",
     "SpeculativeController",
     "SpeculativeMethod",
+    "StateCheckpointPolicy",
     "TokenizerConfig",
     "TokenizerMode",
     "TruncationSide",
@@ -134,7 +136,7 @@ _EXPORTS = {
         "freeze_mapping",
         "validate_buckets",
     ),
-    "cache": ("CacheConfig",),
+    "cache": ("CacheConfig", "KVDtypeMode", "StateCheckpointPolicy"),
     "device": ("DeviceConfig",),
     "engine": ("REMOVED_FLAGS", "EngineConfig", "check_removed_flags"),
     "host_memory": (

@@ -323,6 +323,13 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         help="host RAM budget in MiB for recurrent state prefix checkpoints (512)",
     )
     where.add_argument(
+        "--state-checkpoint-policy",
+        choices=("adaptive", "fixed"),
+        default="adaptive",
+        help="recurrent state checkpoint placement: adaptive (sparse distant history, dense "
+        "anchors/tails, budget-capped) or fixed stride (adaptive)",
+    )
+    where.add_argument(
         "--vision-load",
         choices=("eager", "lazy"),
         default="eager",

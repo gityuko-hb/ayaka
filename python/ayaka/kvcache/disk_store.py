@@ -396,7 +396,14 @@ class DiskKVStore:
 
     def contains_block(self, digest: bytes) -> bool:
         """Return True if a KV block for ``digest`` is currently indexed in this store."""
-        key = self._entry_key(DiskEntryKind.KV_BLOCK, digest)
+        return self._contains(DiskEntryKind.KV_BLOCK, digest)
+
+    def contains_state(self, digest: bytes) -> bool:
+        """Return True if a GDN state checkpoint for ``digest`` is indexed in this store."""
+        return self._contains(DiskEntryKind.GDN_STATE, digest)
+
+    def _contains(self, kind: int, digest: bytes) -> bool:
+        key = self._entry_key(kind, digest)
         with self._lock:
             if self._closed or key not in self._lru or key in self._publishing:
                 return False
