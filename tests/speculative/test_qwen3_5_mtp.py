@@ -15,6 +15,7 @@ from ayaka.configs.engine import EngineConfig
 from ayaka.configs.host_memory import HostMemoryConfig
 from ayaka.configs.model import ModelConfig
 from ayaka.configs.model_source import ModelSourceConfig
+from ayaka.configs.scheduler import SchedulerConfig
 from ayaka.configs.speculative import SpeculativeConfig
 from ayaka.core.params import SamplingParams
 from ayaka.core.types import ForwardMode
@@ -39,6 +40,7 @@ from ayaka.models.qwen3_5_mtp import (  # noqa: E402
     load_qwen3_5_mtp_layer,
 )
 from ayaka.ops.backend import load_backend  # noqa: E402
+from ayaka.speculative.mtp import MTPProposer  # noqa: E402
 from ayaka.weights.quant import QuantFormat, read_quant_format  # noqa: E402
 from fp8_support import fp8_data  # noqa: E402
 from gpt2_support import tensor_data  # noqa: E402
@@ -575,3 +577,94 @@ def test_qwen3_5_moe_fp8_paged_mtp_cuda_greedy_parity(
         assert mtp_res.outputs[0].token_ids == expected
         # Verify the MTP proposer stayed live (never disabled itself on step update)!
         assert mtp_llm.engine.runner.proposer is not None
+
+
+@pytest.mark.gpu
+@pytest.mark.filterwarnings("ignore:.*AnnAssign.*:DeprecationWarning")
+@pytest.mark.parametrize(
+    ("moe", "depth", "host_threads"),
+    [(False, 2, 0), (True, 1, 0), (True, 3, 0), (True, 3, 2)],
+)
+def test_captured_draft_chains_draft_what_the_eager_drafter_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moe: bool, depth: int, host_threads: int
+) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
+    patch_tokenizer_loading(monkeypatch)
+    _write_qwen3_5_mtp_checkpoint(tmp_path, moe=moe, fp8=moe, seed=43)
+    config = EngineConfig(
+        source=ModelSourceConfig(str(tmp_path), offline=True),
+        device=DeviceConfig(
+            device="cuda", dtype=DType.BF16, backends=("torch",), graph_buckets=(1, 2)
+        ),
+        cache=CacheConfig(block_size=4, num_blocks=65, prefix_cache=False),
+        scheduler=SchedulerConfig(max_running=2, max_tokens_per_step=32),
+        host_memory=HostMemoryConfig(
+            paged_expert_slots=16 if moe else 0, paged_expert_host_threads=host_threads
+        ),
+        speculative=SpeculativeConfig(
+            enabled=True,
+            method="mtp",
+            controller="fixed",
+            fixed_k=depth,
+            max_draft_tokens=depth,
+            mtp_depth=depth,
+        ),
+    )
+    prompts = [(1, 3, 5, 7, 9, 11, 13), (2, 4, 6, 8)]
+    params = SamplingParams(temperature=0.0, max_tokens=16, ignore_eos=True)
+
+    def drafts(*, captured: bool) -> tuple[list[Any], list[Any], int]:
+        seen: list[Any] = []
+        with monkeypatch.context() as patch:
+            if not captured:
+                patch.setattr(MTPProposer, "capture_graphs", lambda self, **_: 0)
+            with LLM.from_config(config, tokenizer=tiny_tokenizer()) as llm:
+                proposer: Any = llm.engine.runner.proposer
+                observe = proposer.observe_decode_like
+
+                def watch(*args: Any) -> None:
+                    observe(*args)
+                    proposer._settle()
+                    seen.append([proposer._states[r].draft_tokens for r in args[0]])
+
+                proposer.observe_decode_like = watch
+                outputs = llm.generate(prompts, params)
+                assert isinstance(outputs, list)
+                assert llm.engine.runner.proposer is proposer  # it did not disable itself
+                return [o.outputs[0].token_ids for o in outputs], seen, proposer.graph_replays
+
+    tokens, eager, none = drafts(captured=False)
+    assert none == 0
+    same, chained, replays = drafts(captured=True)
+    assert replays == len(chained) > 0
+    assert same == tokens
+    assert chained == eager
+    assert max(len(chain) for step in chained for chain in step) == depth
+
+
+@pytest.mark.gpu
+def test_a_host_resident_embedding_serves_ids_made_in_a_graph() -> None:
+    from ayaka.layers.embedding.token import TokenEmbedding
+    from ayaka.ops.backends.cuda import kernels
+
+    if not torch.cuda.is_available() or not kernels.is_available():
+        pytest.skip("CUDA device and native kernels required")
+    ops = load_backend(["torch"], device="cuda", dtype=DType.BF16)
+    table = TokenEmbedding(
+        500, 64, ops=ops, dtype=torch.bfloat16, device="cuda", host_resident=True
+    )
+    with torch.no_grad():
+        table.weight.copy_(torch.randn(500, 64))
+    assert table.weight.device.type == "cpu"
+    assert table.enable_graph_lookup()
+    ids = torch.zeros(5, dtype=torch.int64, device="cuda")
+    found = torch.zeros((5, 64), dtype=torch.bfloat16, device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    with torch.inference_mode(), torch.cuda.graph(graph):
+        found.copy_(table((ids + 1) % 500))
+    for start in (0, 7, 494):
+        wanted = torch.arange(start, start + 5) % 500
+        ids.copy_((wanted - 1) % 500)
+        graph.replay()
+        assert torch.equal(found.cpu(), table.weight[wanted])

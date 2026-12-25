@@ -9,16 +9,17 @@ import torch
 
 from ayaka.core.types import ForwardMode, RequestId, TokenId
 from ayaka.layers.context import ForwardContext
-from ayaka.layers.ffn.moe import paged_experts
+from ayaka.layers.embedding.token import TokenEmbedding
+from ayaka.layers.ffn.moe import paged_experts, paged_graph_rows
+from ayaka.speculative.mtp_graph import MTPDraftGraphs
 from ayaka.speculative.ngram import LookupProposer
 from ayaka.speculative.proposer import EMPTY_PROPOSAL, Proposal
-from ayaka.utils.gc_control import paused_gc
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping, Sequence
 
     from ayaka.configs.model import ModelConfig
-    from ayaka.ops.attention import AttentionMetadata, AttentionOps
+    from ayaka.ops.attention import AttentionOps
     from ayaka.ops.kvcache import KVBuffers
 
 __all__ = ["MTPEmbedProtocol", "MTPLayerProtocol", "MTPProposer"]
@@ -99,15 +100,10 @@ class MTPProposer:
             else None
         )
         self._states: dict[RequestId, _MTPRequestState] = {}
-        # Optional CUDA graphs for committed verify/decode updates (by padded row bucket).
-        self._graph_buckets: tuple[int, ...] = ()
-        self._graph_meta: dict[int, AttentionMetadata] = {}
-        self._graphs: dict[int, torch.cuda.CUDAGraph] = {}
-        self._graph_hidden: torch.Tensor | None = None
-        self._graph_tokens: torch.Tensor | None = None
-        self._graph_argmax: torch.Tensor | None = None
-        self._graph_max_requests = 0
-        self._graph_max_blocks = 0
+        # The whole draft chain after a verify or decode step, once captured.
+        self._graphs: MTPDraftGraphs | None = None
+        # The requests whose drafts the last chain draws, until somebody asks for them.
+        self._drawing: list[RequestId] = []
         self.graph_replays = 0
 
     def supports(self, model_config: ModelConfig) -> str | None:
@@ -116,57 +112,44 @@ class MTPProposer:
             return f"{model_config.architecture} checkpoint has num_nextn_predict_layers=0"
         return None
 
-    def capture_graphs(
-        self,
-        *,
-        max_requests: int,
-        max_blocks: int,
-        buckets: Sequence[int] = (2, 4, 8, 16),
-        pool: Any = None,
-    ) -> int:
-        """Capture MTP layer + draft head CUDA graphs for fast replay after verify steps."""
-        if self._device.type != "cuda" or not buckets:
+    def capture_graphs(self, *, max_requests: int, max_blocks: int, pool: Any = None) -> int:
+        """Capture the draft chain that follows a verify or decode step.
+
+        Returns:
+            Bytes the graphs took; ``0`` if the chain cannot be captured, and then runs eagerly.
+        """
+        if self._device.type != "cuda":
             return 0
-        if isinstance(self._layer, torch.nn.Module) and paged_experts(self._layer) is not None:
+        module = self._layer if isinstance(self._layer, torch.nn.Module) else None
+        paged = None if module is None else paged_experts(module)
+        row_limit = None if module is None else paged_graph_rows(module)
+        if row_limit == 0:
             return 0
-        usable = tuple(sorted({b for b in buckets if b >= 2}))
-        if not usable:
+        if isinstance(self._embed, TokenEmbedding) and not self._embed.enable_graph_lookup():
             return 0
-        max_b = usable[-1]
         torch.cuda.synchronize(self._device)
         before = torch.cuda.memory_reserved(self._device)
-        self._graph_max_requests = max_requests
-        self._graph_max_blocks = max_blocks
-        self._graph_hidden = torch.zeros(
-            (max_b, self._hidden_size), dtype=self._dtype, device=self._device
+        graphs = MTPDraftGraphs(
+            self._layer,
+            self._embed,
+            self._draft_logits,
+            attention=self._attention,
+            kv_buffers=self._kv_buffers,
+            hidden_size=self._hidden_size,
+            dtype=self._dtype,
+            device=self._device,
+            block_size=self._block_size,
+            depth=self._depth,
+            max_requests=max_requests,
+            max_blocks=max_blocks,
+            paged=paged,
+            row_limit=row_limit,
+            pool=pool or torch.cuda.graph_pool_handle(),
         )
-        self._graph_tokens = torch.zeros(max_b, dtype=torch.int64, device=self._device)
-        self._graph_argmax = torch.zeros(max_b, dtype=torch.int64, device=self._device)
-        graph_pool = pool or torch.cuda.graph_pool_handle()
-        side = torch.cuda.Stream(self._device)
-        zeros_rows = torch.zeros(max_requests, dtype=torch.int32)
-        zeros_len = torch.zeros(max_requests, dtype=torch.int32)
-        zeros_tbl = torch.zeros((max_requests, max_blocks), dtype=torch.int32)
-
-        kept: list[int] = []
-        for bucket in reversed(usable):
-            try:
-                meta = self._attention.verify_graph_metadata(
-                    bucket, max_requests, max_blocks, self._block_size, self._device
-                )
-                self._graph_meta[bucket] = meta
-                self._graphs[bucket] = self._capture_bucket(
-                    bucket, meta, graph_pool, side, zeros_rows, zeros_len, zeros_tbl
-                )
-                kept.append(bucket)
-            except torch.cuda.OutOfMemoryError:
-                self._graph_meta.pop(bucket, None)
-                self._graphs.pop(bucket, None)
-                torch.cuda.empty_cache()
-        self._graph_buckets = tuple(sorted(kept))
+        graphs.capture()
+        self._graphs = graphs
         torch.cuda.synchronize(self._device)
-        after = torch.cuda.memory_reserved(self._device)
-        return max(after - before, 0)
+        return max(torch.cuda.memory_reserved(self._device) - before, 0)
 
     def rebind_kv_buffers(self, kv_buffers: Mapping[int, KVBuffers]) -> None:
         """Read and write the prediction layer's KV in ``kv_buffers`` from now on.
@@ -175,46 +158,9 @@ class MTPProposer:
         start-up are stale. The graphs captured over them are dropped too: drafting runs eagerly
         afterwards, as the target's decode does once its own graphs are dropped.
         """
+        self._settle()
         self._kv_buffers = {self._layer_id: kv_buffers[self._layer_id]}
-        self._graphs.clear()
-        self._graph_meta.clear()
-        self._graph_buckets = ()
-
-    def _capture_bucket(
-        self,
-        bucket: int,
-        meta: AttentionMetadata,
-        graph_pool: Any,
-        side: torch.cuda.Stream,
-        zeros_rows: torch.Tensor,
-        zeros_len: torch.Tensor,
-        zeros_tbl: torch.Tensor,
-    ) -> torch.cuda.CUDAGraph:
-        if self._graph_hidden is None or self._graph_tokens is None or self._graph_argmax is None:
-            raise RuntimeError("MTP graph buffers must be initialized before capture")
-        rows = zeros_rows.clone()
-        rows[0] = bucket
-        self._attention.update_verify_graph_metadata(meta, rows, zeros_len, zeros_tbl)
-        hid = self._graph_hidden[:bucket]
-        tok = self._graph_tokens[:bucket]
-        out_arg = self._graph_argmax[:bucket]
-        ctx = ForwardContext(attention=meta, kv_buffers=self._kv_buffers)
-
-        def body() -> None:
-            mtp_h = self._layer(self._embed(tok), hid, ctx)
-            logits = self._draft_logits(mtp_h)
-            torch.argmax(logits, dim=-1, out=out_arg)
-
-        side.wait_stream(torch.cuda.current_stream(self._device))
-        with torch.inference_mode(), torch.cuda.stream(side):
-            body()
-            body()
-        torch.cuda.current_stream(self._device).wait_stream(side)
-        torch.cuda.synchronize(self._device)
-        graph = torch.cuda.CUDAGraph()
-        with torch.inference_mode(), paused_gc(), torch.cuda.graph(graph, pool=graph_pool):
-            body()
-        return graph
+        self._graphs = None
 
     def on_admit(
         self,
@@ -246,6 +192,7 @@ class MTPProposer:
             look = self._lookup.propose(request_id, max_k)
             if look.confidence >= self._lookup_override and look.tokens:
                 return look
+        self._settle()
         if not state.draft_tokens:
             return EMPTY_PROPOSAL
         toks = state.draft_tokens[:max_k]
@@ -256,6 +203,7 @@ class MTPProposer:
             self._lookup.on_commit(request_id, tokens)
 
     def release(self, request_id: RequestId) -> None:
+        self._settle()
         self._states.pop(request_id, None)
         if self._lookup is not None:
             self._lookup.release(request_id)
@@ -270,6 +218,7 @@ class MTPProposer:
         block_tables: torch.Tensor,
     ) -> None:
         """Advance layer-36 KV for prefill chunk rows and sample draft(s) when chunk ends prompt."""
+        self._settle()
         rows_hidden: list[torch.Tensor] = []
         rows_toks: list[TokenId] = []
         active_indices: list[int] = []
@@ -390,43 +339,18 @@ class MTPProposer:
             return
         with torch.inference_mode():
             all_hid = torch.cat(rows_hidden, dim=0)
-            all_tok = torch.tensor(rows_toks, dtype=torch.int64, device=self._device)
             bt = block_tables[active_indices]
 
-            bucket = self._graph_bucket_for(total_kept, len(active_indices))
-            if (
-                bucket is not None
-                and self._depth == 1
-                and self._graph_hidden is not None
-                and self._graph_tokens is not None
-                and self._graph_argmax is not None
-            ):
-                self._graph_hidden[:total_kept].copy_(all_hid)
-                self._graph_tokens[:total_kept].copy_(all_tok)
-                host_rows = torch.zeros(self._graph_max_requests, dtype=torch.int32)
-                host_lens = torch.zeros(self._graph_max_requests, dtype=torch.int32)
-                host_tbl = torch.zeros(
-                    (self._graph_max_requests, self._graph_max_blocks), dtype=torch.int32
-                )
-                host_rows[: len(q_lens)] = torch.tensor(q_lens, dtype=torch.int32)
-                if bucket > total_kept and len(q_lens) < self._graph_max_requests:
-                    host_rows[len(q_lens)] = bucket - total_kept
-                host_lens[: len(kv_lens)] = torch.tensor(kv_lens, dtype=torch.int32)
-                cols = min(int(bt.shape[1]), self._graph_max_blocks)
-                host_tbl[: len(active_indices), :cols].copy_(bt[:, :cols].cpu())
-                self._attention.update_verify_graph_metadata(
-                    self._graph_meta[bucket], host_rows, host_lens, host_tbl
-                )
-                self._graphs[bucket].replay()
+            graphs = self._graphs
+            shape = None if graphs is None else graphs.shape_for(len(q_lens), total_kept)
+            if graphs is not None and shape is not None:
+                self._settle()
+                graphs.run(shape, all_hid, rows_toks, q_lens, kv_lens, bt.cpu())
+                self._drawing = [request_id for request_id, _ in last_indices]
                 self.graph_replays += 1
-                cpu_preds = self._graph_argmax[:total_kept].cpu()
-                all_preds = [int(cpu_preds[i].item()) for i in range(total_kept)]
-                for request_id, pick_idx in last_indices:
-                    state = self._states.get(request_id)
-                    if state is not None:
-                        state.draft_tokens = (all_preds[pick_idx],)
                 return
 
+            all_tok = torch.tensor(rows_toks, dtype=torch.int64, device=self._device)
             mode = ForwardMode.DECODE if all(q == 1 for q in q_lens) else ForwardMode.MIXED
             meta = self._attention.plan(
                 mode,
@@ -455,13 +379,15 @@ class MTPProposer:
                 if state is not None:
                     state.draft_tokens = (first[j],)
 
-    def _graph_bucket_for(self, total_rows: int, active_reqs: int) -> int | None:
-        for bucket in self._graph_buckets:
-            if bucket >= total_rows and (
-                active_reqs < self._graph_max_requests or bucket == total_rows
-            ):
-                return bucket
-        return None
+    def _settle(self) -> None:
+        """Give every request the drafts of the last captured chain."""
+        drawing, self._drawing = self._drawing, []
+        if self._graphs is None or not drawing:
+            return
+        for request_id, chain in zip(drawing, self._graphs.read(), strict=True):
+            state = self._states.get(request_id)
+            if state is not None:
+                state.draft_tokens = chain
 
     def _draft_logits(self, hidden_rows: torch.Tensor) -> torch.Tensor:
         if self._lm_head_weight is not None:
