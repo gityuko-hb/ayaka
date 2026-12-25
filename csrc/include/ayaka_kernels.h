@@ -924,6 +924,16 @@ AYAKA_API int32_t ayaka_cpu_lut3_linear(
     int32_t num_threads
 );
 
+AYAKA_API int32_t ayaka_mxfp4_gemm(
+    const void* x, const uint8_t* blocks, const uint8_t* scales, void* out,
+    int32_t m, int32_t n, int32_t k, int32_t dtype, void* stream
+);
+
+AYAKA_API int32_t ayaka_lut2_4d_gemm(
+    const void* x, const uint8_t* codes, const void* scales, const void* table,
+    void* out, int32_t m, int32_t n, int32_t k, int32_t group, int32_t dtype, void* stream
+);
+
 AYAKA_API int32_t ayaka_numa_physical_cores(void);
 AYAKA_API int32_t ayaka_pin_current_thread(int32_t logical_core);
 

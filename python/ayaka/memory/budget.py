@@ -39,8 +39,29 @@ __all__ = [
     "MemoryBudget",
     "StateCost",
     "VisionCost",
+    "WeightBudget",
     "plan_budget",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class WeightBudget:
+    """Simultaneously live allocations, in bytes. Keep a negative remainder for diagnostics."""
+
+    total: int
+    kv: int = 0
+    graph: int = 0
+    workspace: int = 0
+    other: int = 0
+
+    def __post_init__(self) -> None:
+        for name in ("total", "kv", "graph", "workspace", "other"):
+            require_int(getattr(self, name), name, minimum=0)
+
+    @property
+    def available(self) -> int:
+        return self.total - self.kv - self.graph - self.workspace - self.other
+
 
 type BudgetOwner = Literal[
     "weights",

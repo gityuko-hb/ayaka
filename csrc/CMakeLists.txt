@@ -23,6 +23,8 @@ add_library(ayaka_cuda_kernels SHARED
     attention/sealkv_paged_ragged.cu
     attention/build_metadata.cu
     gemm/lut3_gemm.cu
+    gemm/lut2_4d_gemm.cu
+    gemm/mxfp4_gemm.cu
     ops/fused_qkv_rope_store.cu
     ops/fused_norm_act.cu
     ops/paged_pool_host.cc
@@ -40,6 +42,13 @@ add_library(ayaka_cuda_kernels SHARED
 )
 
 if(MSVC)
+    # Static cudart requests LIBCMT. Keep one CRT in the DLL. Its C ABI only
+    # lends buffers and returns opaque handles freed by the same DLL.
+    if(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY AND
+       (NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY OR CMAKE_CUDA_RUNTIME_LIBRARY STREQUAL "Static"))
+        set_property(TARGET ayaka_cuda_kernels PROPERTY
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    endif()
     set_source_files_properties(cpu/simd_gemm_avx2.cc PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(cpu/simd_gemm_avx512.cc PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|i[3-6]86")
@@ -61,6 +70,8 @@ set_target_properties(ayaka_cuda_kernels PROPERTIES
 target_compile_options(ayaka_cuda_kernels PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math;-O3>
 )
+# MXFP4 with UE8M0=0 can produce BF16 subnormal weights and results.
+set_source_files_properties(gemm/mxfp4_gemm.cu PROPERTIES COMPILE_OPTIONS "--ftz=false")
 
 if(MSVC)
     target_compile_options(ayaka_cuda_kernels PRIVATE

@@ -39,7 +39,7 @@ __all__ = [
 type ScaleLayout = Literal["tensor", "channel", "block", "group"]
 """How many scales a weight has: one, one per output row, per ``[b0, b1]`` block, or per group."""
 
-type QuantProducer = Literal["fp8", "compressed-tensors", "mxfp4", "awq", "gptq", "lut3"]
+type QuantProducer = Literal["fp8", "compressed-tensors", "mxfp4", "awq", "gptq", "lut3", "lut2"]
 
 _LAYOUTS: Final[tuple[ScaleLayout, ...]] = ("tensor", "channel", "block", "group")
 #: Modules a recipe may leave unquantized: the output head is not a decoder linear layer.
@@ -101,6 +101,13 @@ class QuantFormat:
                 raise ValueError(
                     f"mxfp4 weight_dtype must be fp4_e2m1, got {self.weight_dtype.label}"
                 )
+        elif self.producer == "lut2":
+            if (
+                self.weight_dtype is not DType.INT2
+                or self.group_size is None
+                or self.group_size % 32
+            ):
+                raise ValueError("lut2 needs int2 weights and whole groups of 32")
         elif self.producer == "lut3":
             if self.weight_dtype is not DType.INT3:
                 raise ValueError(f"lut3 weight_dtype must be int3, got {self.weight_dtype.label}")
@@ -132,7 +139,7 @@ class QuantFormat:
     @property
     def name(self) -> str:
         """A short label: ``fp8_e4m3/block-128x128``, ``int4/awq-g128``, ``int3/lut3-g128``."""
-        if self.is_lut3 or self.is_w4a16:
+        if self.is_lut3 or self.is_w4a16 or self.producer == "lut2":
             kind = self.packing or self.producer
             return f"{self.weight_dtype.label}/{kind}-g{self.group_size}"
         if self.block is None:

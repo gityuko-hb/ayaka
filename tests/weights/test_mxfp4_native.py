@@ -1,0 +1,57 @@
+"""Check fused MXFP4 against unfused torch, including exceptional exponents."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from ayaka.ops.backends.cuda.kernels import mxfp4_gemm
+from ayaka.weights.mxfp4 import dequantize_mxfp4, mxfp4_linear, nvfp4_supported
+
+
+@pytest.mark.unit
+def test_mx_signed_zero_overflow_underflow() -> None:
+    blocks = torch.full((3, 1, 16), 0x18, dtype=torch.uint8)
+    scales = torch.tensor([[0], [254], [255]], dtype=torch.uint8)
+    w = dequantize_mxfp4(blocks, scales)
+    assert torch.signbit(w[:, 0]).all()
+    assert w[0, 1].item() == 2.0**-128
+    assert w[2, 1].item() == 2.0**127
+    blocks[2, 0, 0] = 7
+    assert torch.isinf(dequantize_mxfp4(blocks, scales)[2, 0])
+    assert not nvfp4_supported(torch.device("cpu"))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("m", [1, 3, 4, 17])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_mx_fused(m: int, dtype: torch.dtype) -> None:
+    torch.manual_seed(12)
+    blocks = torch.randint(0, 256, (39, 4, 16), device="cuda", dtype=torch.uint8)
+    scales = torch.randint(117, 126, (39, 4), device="cuda", dtype=torch.uint8)
+    x = torch.randn(m, 128, device="cuda", dtype=dtype)
+    y = x.new_empty((m, 39))
+    assert mxfp4_gemm(x, blocks, scales, y)
+    torch.testing.assert_close(y, mxfp4_linear(x, blocks, scales), rtol=0.01, atol=0.015625)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = mxfp4_linear(x, blocks, scales, native=True)
+    for _ in range(2):
+        blocks.random_(0, 256)
+        graph.replay()
+        torch.testing.assert_close(
+            actual, mxfp4_linear(x, blocks, scales), rtol=0.01, atol=0.015625
+        )
+    if torch.cuda.get_device_capability()[0] < 10:
+        assert not nvfp4_supported(x.device)
+
+
+@pytest.mark.gpu
+def test_mx_extremes() -> None:
+    x = torch.ones((1, 32), device="cuda", dtype=torch.bfloat16)
+    b = torch.zeros((5, 1, 16), device="cuda", dtype=torch.uint8)
+    b[:, 0, 0] = torch.tensor([1, 8, 1, 7, 15], device="cuda", dtype=torch.uint8)
+    s = torch.tensor([[0], [255], [255], [254], [254]], device="cuda", dtype=torch.uint8)
+    torch.testing.assert_close(
+        mxfp4_linear(x, b, s, native=True), mxfp4_linear(x, b, s), rtol=0, atol=0
+    )

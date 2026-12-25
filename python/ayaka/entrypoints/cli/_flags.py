@@ -19,6 +19,30 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog=PROG, description="Ayaka: an LLM inference engine.")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", metavar="command")
+    quantize = commands.add_parser(
+        "quantize", help="convert a local SafeTensors checkpoint to a packed Ayaka archive"
+    )
+    quantize.add_argument("model")
+    quantize.add_argument("--output", required=True)
+    quantize.add_argument("--quant", choices=("A16", "A8", "A4", "A3", "A2"))
+    quantize.add_argument(
+        "--fit-vram",
+        metavar="GiB",
+        help="total device budget, including the following simultaneous allocations",
+    )
+    quantize.add_argument(
+        "--calibration", help="SafeTensors of activation rows keyed by weight name"
+    )
+    quantize.add_argument(
+        "--measure-load", action="store_true", help="reload on CUDA and report allocator deltas"
+    )
+    for owner in ("kv", "graph", "workspace", "other"):
+        quantize.add_argument(
+            f"--{owner}-bytes",
+            type=int,
+            default=0,
+            help=f"reserve concurrent {owner} bytes (default 0)",
+        )
 
     _run_parser(commands)
     _serve_parser(commands)
