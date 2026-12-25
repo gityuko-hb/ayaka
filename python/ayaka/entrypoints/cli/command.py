@@ -33,7 +33,7 @@ from ayaka.configs.host_memory import (
     HostMemoryConfig,
 )
 from ayaka.configs.model import RopeScaling
-from ayaka.configs.model_source import ModelSourceConfig
+from ayaka.configs.model_source import ModelSourceConfig, PackCacheMode
 from ayaka.configs.scheduler import SchedulerBackendName, SchedulerConfig
 from ayaka.configs.speculative import (
     SpeculativeConfig,
@@ -114,6 +114,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "serve": _serve,
             "run": _run,
             "plan": _plan,
+            "pack": _pack,
             "info": _info,
             "doctor": _doctor,
             "config": _config_show,
@@ -135,6 +136,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise
         say(f"error: unexpected {type(exc).__name__}: {exc} (run with -v for the traceback)")
         return EXIT_BUG
+
+
+def _pack(args: argparse.Namespace) -> int:
+    from ayaka.model_loader.packer import PackQuantMode, pack_checkpoint
+
+    report = pack_checkpoint(
+        args.model,
+        args.out,
+        compute_dtype=_DTYPES[args.dtype],
+        quant_mode=cast("PackQuantMode", args.quant),
+        fsync=bool(args.fsync),
+    )
+    say(
+        f"packed {report.tensor_count} tensors ({report.total_bytes / (1024 * 1024):.2f} MiB, "
+        f"quant={report.quant_mode}) -> {report.output_path} in {report.elapsed_seconds:.2f}s"
+    )
+    return EXIT_OK
 
 
 def _bench(args: argparse.Namespace) -> int:
@@ -291,7 +309,11 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
     )
     return EngineConfig(
         source=ModelSourceConfig(
-            args.model, revision=args.revision, tokenizer=args.tokenizer, offline=args.offline
+            args.model,
+            revision=args.revision,
+            tokenizer=args.tokenizer,
+            offline=args.offline,
+            pack_cache=cast("PackCacheMode", getattr(args, "pack_cache", "off")),
         ),
         device=device_cfg,
         cache=cache,

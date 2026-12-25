@@ -16,6 +16,21 @@ from typing import TYPE_CHECKING
 from ayaka.utils.lazy_exports import build_lazy_exports
 
 if TYPE_CHECKING:
+    from ayaka.weights.aypk import (
+        AYPK_ALIGNMENT,
+        AYPK_LAYOUT_LUT3,
+        AYPK_LAYOUT_MARLIN_W4,
+        AYPK_LAYOUT_RHT_LUT3,
+        AYPK_LAYOUT_ROW_MAJOR,
+        AYPK_LAYOUT_STACKED_3D,
+        AYPK_MAGIC,
+        AYPK_VERSION,
+        AypkFile,
+        AypkTensorEntry,
+        compute_source_fingerprint,
+        packed_cache_directory,
+        write_aypk,
+    )
     from ayaka.weights.gguf import GGMLType, GGUFFile, GGUFTensor, gguf_hf_config, read_gguf
     from ayaka.weights.manifest import WeightManifest
     from ayaka.weights.mapping import WeightMapping
@@ -33,7 +48,17 @@ if TYPE_CHECKING:
     from ayaka.weights.tensor import TensorRef
 
 __all__ = [
+    "AYPK_ALIGNMENT",
+    "AYPK_LAYOUT_LUT3",
+    "AYPK_LAYOUT_MARLIN_W4",
+    "AYPK_LAYOUT_RHT_LUT3",
+    "AYPK_LAYOUT_ROW_MAJOR",
+    "AYPK_LAYOUT_STACKED_3D",
+    "AYPK_MAGIC",
+    "AYPK_VERSION",
     "FP4_E2M1_LUT",
+    "AypkFile",
+    "AypkTensorEntry",
     "GGMLType",
     "GGUFFile",
     "GGUFTensor",
@@ -47,15 +72,33 @@ __all__ = [
     "TensorSpec",
     "WeightManifest",
     "WeightMapping",
+    "compute_source_fingerprint",
     "dequantize_mxfp4",
     "gguf_hf_config",
     "mxfp4_lut",
+    "packed_cache_directory",
     "qwen3_5_target13_quant_plan",
     "read_gguf",
     "read_quant_format",
+    "write_aypk",
 ]
 
 _EXPORTS = {
+    "aypk": (
+        "AYPK_ALIGNMENT",
+        "AYPK_LAYOUT_LUT3",
+        "AYPK_LAYOUT_MARLIN_W4",
+        "AYPK_LAYOUT_RHT_LUT3",
+        "AYPK_LAYOUT_ROW_MAJOR",
+        "AYPK_LAYOUT_STACKED_3D",
+        "AYPK_MAGIC",
+        "AYPK_VERSION",
+        "AypkFile",
+        "AypkTensorEntry",
+        "compute_source_fingerprint",
+        "packed_cache_directory",
+        "write_aypk",
+    ),
     "gguf": ("GGMLType", "GGUFFile", "GGUFTensor", "gguf_hf_config", "read_gguf"),
     "manifest": ("WeightManifest",),
     "mapping": ("WeightMapping",),

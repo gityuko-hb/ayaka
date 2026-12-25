@@ -25,9 +25,16 @@ def test_the_public_names() -> None:
     package = importlib.import_module("ayaka.model_loader")
 
     assert sorted(package.__all__) == [
+        "PACK_QUANT_MODES",
+        "PackQuantMode",
+        "PackReport",
+        "aypk_cache_path",
         "describe_model",
         "load_model",
+        "load_model_from_aypk",
         "load_weights",
+        "pack_checkpoint",
+        "pack_loaded_model",
         "resolve_source",
     ]
 

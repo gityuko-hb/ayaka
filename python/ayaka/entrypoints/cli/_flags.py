@@ -23,6 +23,7 @@ def build_parser() -> argparse.ArgumentParser:
     _run_parser(commands)
     _serve_parser(commands)
     _plan_parser(commands)
+    _pack_parser(commands)
     _info_parser(commands)
     _doctor_parser(commands)
     _replay_parser(commands)
@@ -84,6 +85,42 @@ def _run_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -
     run.add_argument(
         "-v", "--verbose", action="count", default=0, help="log progress; twice for debug"
     )
+
+
+def _pack_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:  # pyright: ignore[reportPrivateUsage]
+    pack = commands.add_parser(
+        "pack",
+        help="pack a local safetensors checkpoint into a 4 KiB-aligned AYPK01 cache file",
+        description="Convert a local Hugging Face safetensors checkpoint once into a single "
+        "4 KiB-aligned AYPK01 binary cache for fast zero-copy mmap startups.",
+    )
+    pack.add_argument("model", help="local safetensors checkpoint directory")
+    pack.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="output .ayaka file path (default: ~/.cache/ayaka/packed/<sha>.ayaka)",
+    )
+    pack.add_argument(
+        "--dtype",
+        choices=sorted(dtype.label for dtype in COMPUTE_DTYPES),
+        default="bf16",
+        help="target compute dtype stored in the packed cache (bf16)",
+    )
+    pack.add_argument(
+        "--quant",
+        choices=("none", "rht-lut3"),
+        default="none",
+        help="optional offline quantization applied during packing (none, rht-lut3) (none)",
+    )
+    pack.add_argument(
+        "--no-fsync",
+        dest="fsync",
+        action="store_false",
+        help="skip os.fsync before atomic rename (faster on ephemeral disks)",
+    )
+    pack.add_argument("-v", "--verbose", action="count", default=0, help="log more")
 
 
 def _info_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:  # pyright: ignore[reportPrivateUsage]
@@ -314,6 +351,13 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
     where.add_argument("--tokenizer", default="", help="tokenizer directory or repo id")
     where.add_argument(
         "--offline", action="store_true", help="never use the network; read the local cache only"
+    )
+    where.add_argument(
+        "--pack-cache",
+        choices=("off", "auto", "require"),
+        default="off",
+        help="use 4 KiB-aligned AYPK01 local packed cache for zero-copy mmap startup: "
+        "off (safetensors), auto (reuse or pack on first load), require (fail if missing) (off)",
     )
     where.add_argument(
         "--host-kv",
