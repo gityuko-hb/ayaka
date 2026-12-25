@@ -9,7 +9,9 @@ later request with the same prefix can restore them.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+import struct
+import time
+from typing import TYPE_CHECKING, Final, cast
 
 import torch
 
@@ -19,10 +21,98 @@ from ayaka.core.types import ForwardMode
 if TYPE_CHECKING:
     from ayaka.kvcache.state_slots import StateCheckpointStore
     from ayaka.kvcache.storage.pool import RecurrentStatePool
+    from ayaka.kvcache.storage.spec import RecurrentStateSpec
     from ayaka.layers.context import StateCheckpointCapture
     from ayaka.scheduler.step import StepInput
 
-__all__ = ["prepare_prefill_states", "save_prefill_checkpoints"]
+__all__ = [
+    "decode_recurrent_state",
+    "encode_recurrent_state",
+    "prepare_prefill_states",
+    "save_prefill_checkpoints",
+]
+
+_STATE_MAGIC: Final[bytes] = b"AYST01\x00\x00"
+_STATE_HDR: Final[str] = "<8sIIIIIIQQ"
+_STATE_HDR_SIZE: Final[int] = struct.calcsize(_STATE_HDR)
+
+
+def encode_recurrent_state(payload: object) -> bytes:
+    """Serialize a ``(ssm_stack, conv_stack)`` recurrent checkpoint with geometry header."""
+    ssm_raw, conv_raw = cast("tuple[torch.Tensor, torch.Tensor]", payload)
+    ssm = ssm_raw.detach().contiguous().cpu()
+    conv = conv_raw.detach().contiguous().cpu()
+    ssm_bytes = ssm.view(torch.uint8).reshape(-1).numpy().tobytes()
+    conv_bytes = conv.view(torch.uint8).reshape(-1).numpy().tobytes()
+    num_layers = int(ssm.shape[0])
+    num_v_heads = int(ssm.shape[1])
+    key_dim = int(ssm.shape[2])
+    val_dim = int(ssm.shape[3])
+    conv_dim = int(conv.shape[1])
+    conv_k = int(conv.shape[2])
+    header = struct.pack(
+        _STATE_HDR,
+        _STATE_MAGIC,
+        num_layers,
+        num_v_heads,
+        key_dim,
+        val_dim,
+        conv_dim,
+        conv_k,
+        len(ssm_bytes),
+        len(conv_bytes),
+    )
+    return header + ssm_bytes + conv_bytes
+
+
+def decode_recurrent_state(
+    data: bytes, spec: RecurrentStateSpec
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Deserialize and validate a recurrent state checkpoint against ``spec``."""
+    if len(data) < _STATE_HDR_SIZE:
+        return None
+    (
+        magic,
+        num_layers,
+        num_v_heads,
+        key_dim,
+        val_dim,
+        conv_dim,
+        conv_k,
+        ssm_len,
+        conv_len,
+    ) = struct.unpack_from(_STATE_HDR, data, 0)
+    if magic != _STATE_MAGIC:
+        return None
+    if (
+        num_layers != spec.num_layers
+        or num_v_heads != spec.num_v_heads
+        or key_dim != spec.key_head_dim
+        or val_dim != spec.value_head_dim
+        or conv_dim != spec.conv_dim
+        or conv_k != spec.conv_kernel_size
+    ):
+        return None
+    ssm_shape = (num_layers, num_v_heads, key_dim, val_dim)
+    conv_shape = (num_layers, conv_dim, conv_k)
+    expected_ssm = spec.state_dtype.nbytes(num_layers * num_v_heads * key_dim * val_dim)
+    expected_conv = spec.conv_dtype.nbytes(num_layers * conv_dim * conv_k)
+    if (
+        ssm_len != expected_ssm
+        or conv_len != expected_conv
+        or len(data) != _STATE_HDR_SIZE + ssm_len + conv_len
+    ):
+        return None
+    ssm_raw = torch.frombuffer(
+        bytearray(data[_STATE_HDR_SIZE : _STATE_HDR_SIZE + ssm_len]), dtype=torch.uint8
+    )
+    conv_raw = torch.frombuffer(
+        bytearray(data[_STATE_HDR_SIZE + ssm_len : _STATE_HDR_SIZE + ssm_len + conv_len]),
+        dtype=torch.uint8,
+    )
+    ssm = ssm_raw.view(spec.state_dtype.torch_dtype).reshape(ssm_shape).clone()
+    conv = conv_raw.view(spec.conv_dtype.torch_dtype).reshape(conv_shape).clone()
+    return ssm, conv
 
 
 def prepare_prefill_states(
@@ -52,6 +142,7 @@ def prepare_prefill_states(
                 )
             ssm, conv = cast("tuple[torch.Tensor, torch.Tensor]", payload)
             pool.restore_slot(slot, (ssm, conv))
+            checkpoints.record_restored_tokens(step.start_positions[idx])
         elif step.start_positions[idx] == 0:
             pool.zero_slot(slot)
 
@@ -65,10 +156,12 @@ def save_prefill_checkpoints(
     """Persist captured per-layer recurrent states into the bounded checkpoint store."""
     if capture is None or pool is None or checkpoints is None or not capture.snapshots:
         return
+    t0 = time.perf_counter()
     layer_ids = pool.group.layer_ids
     seen: set[bytes] = set()
     for targets in step.state_checkpoint_targets:
-        for _, digest in targets:
+        last_idx = len(targets) - 1
+        for target_idx, (_, digest) in enumerate(targets):
             if digest in seen:
                 continue
             seen.add(digest)
@@ -84,4 +177,7 @@ def save_prefill_checkpoints(
                 ssm_stack.numel() * ssm_stack.element_size()
                 + conv_stack.numel() * conv_stack.element_size()
             )
-            checkpoints.put(digest, (ssm_stack, conv_stack), nbytes)
+            # Prioritize the trailing boundary of each prefill step over transient interior blocks.
+            priority = 1 if target_idx == last_idx else 0
+            checkpoints.put(digest, (ssm_stack, conv_stack), nbytes, priority=priority)
+    checkpoints.record_checkpoint_ms((time.perf_counter() - t0) * 1000.0)

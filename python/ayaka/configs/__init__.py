@@ -17,12 +17,31 @@ if TYPE_CHECKING:
         freeze_mapping,
         validate_buckets,
     )
-    from ayaka.configs.cache import CacheConfig
+    from ayaka.configs.cache import CacheConfig, KVDtypeMode, StateCheckpointPolicy
     from ayaka.configs.device import DeviceConfig
     from ayaka.configs.engine import REMOVED_FLAGS, EngineConfig, check_removed_flags
-    from ayaka.configs.host_memory import SUPPORTED_HOST_CODECS, HostCodecName, HostMemoryConfig
-    from ayaka.configs.model import ModelConfig, RopeScaling, RopeScalingKind
-    from ayaka.configs.model_source import ModelSourceConfig, ModelTrustPolicy, RequestFormat
+    from ayaka.configs.host_memory import (
+        SUPPORTED_EXPERT_PIN_MODES,
+        SUPPORTED_EXPERT_WARMUP_MODES,
+        SUPPORTED_HOST_CODECS,
+        ExpertPinMode,
+        ExpertWarmupMode,
+        HostCodecName,
+        HostMemoryConfig,
+    )
+    from ayaka.configs.model import (
+        ModelConfig,
+        RopeScaling,
+        RopeScalingKind,
+        recommended_yarn_scaling,
+    )
+    from ayaka.configs.model_source import (
+        SUPPORTED_PACK_CACHE_MODES,
+        ModelSourceConfig,
+        ModelTrustPolicy,
+        PackCacheMode,
+        RequestFormat,
+    )
     from ayaka.configs.scheduler import (
         PreemptionPolicyName,
         SchedulerBackendName,
@@ -69,7 +88,10 @@ __all__ = [
     "REMOVED_FLAGS",
     "SPECULATIVE_CONTROLLERS",
     "SPECULATIVE_METHODS",
+    "SUPPORTED_EXPERT_PIN_MODES",
+    "SUPPORTED_EXPERT_WARMUP_MODES",
     "SUPPORTED_HOST_CODECS",
+    "SUPPORTED_PACK_CACHE_MODES",
     "CacheConfig",
     "ConfigMixin",
     "DetokBackend",
@@ -78,13 +100,17 @@ __all__ = [
     "DeviceConfig",
     "EncodeResult",
     "EngineConfig",
+    "ExpertPinMode",
+    "ExpertWarmupMode",
     "FrozenMapping",
     "HostCodecName",
     "HostMemoryConfig",
+    "KVDtypeMode",
     "ModelConfig",
     "ModelSourceConfig",
     "ModelTrustPolicy",
     "OverlongPolicy",
+    "PackCacheMode",
     "PreemptionPolicyName",
     "RequestFormat",
     "RopeScaling",
@@ -98,11 +124,13 @@ __all__ = [
     "SpeculativeConfig",
     "SpeculativeController",
     "SpeculativeMethod",
+    "StateCheckpointPolicy",
     "TokenizerConfig",
     "TokenizerMode",
     "TruncationSide",
     "check_removed_flags",
     "freeze_mapping",
+    "recommended_yarn_scaling",
     "tokenizer_config_from_source",
     "validate_buckets",
 ]
@@ -114,12 +142,26 @@ _EXPORTS = {
         "freeze_mapping",
         "validate_buckets",
     ),
-    "cache": ("CacheConfig",),
+    "cache": ("CacheConfig", "KVDtypeMode", "StateCheckpointPolicy"),
     "device": ("DeviceConfig",),
     "engine": ("REMOVED_FLAGS", "EngineConfig", "check_removed_flags"),
-    "host_memory": ("SUPPORTED_HOST_CODECS", "HostCodecName", "HostMemoryConfig"),
-    "model": ("ModelConfig", "RopeScaling", "RopeScalingKind"),
-    "model_source": ("ModelSourceConfig", "ModelTrustPolicy", "RequestFormat"),
+    "host_memory": (
+        "SUPPORTED_EXPERT_PIN_MODES",
+        "SUPPORTED_EXPERT_WARMUP_MODES",
+        "SUPPORTED_HOST_CODECS",
+        "ExpertPinMode",
+        "ExpertWarmupMode",
+        "HostCodecName",
+        "HostMemoryConfig",
+    ),
+    "model": ("ModelConfig", "RopeScaling", "RopeScalingKind", "recommended_yarn_scaling"),
+    "model_source": (
+        "SUPPORTED_PACK_CACHE_MODES",
+        "ModelSourceConfig",
+        "ModelTrustPolicy",
+        "PackCacheMode",
+        "RequestFormat",
+    ),
     "scheduler": (
         "PreemptionPolicyName",
         "SchedulerBackendName",

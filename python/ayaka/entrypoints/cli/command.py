@@ -21,13 +21,19 @@ from __future__ import annotations
 import dataclasses
 import logging
 import sys
-from typing import TYPE_CHECKING, Final, TextIO, cast
+from typing import TYPE_CHECKING, Any, Final, TextIO, cast
 
-from ayaka.configs.cache import CacheConfig
+from ayaka.configs.cache import CacheConfig, StateCheckpointPolicy
 from ayaka.configs.device import DeviceConfig
 from ayaka.configs.engine import EngineConfig, check_removed_flags
-from ayaka.configs.host_memory import HostCodecName, HostMemoryConfig
-from ayaka.configs.model_source import ModelSourceConfig
+from ayaka.configs.host_memory import (
+    ExpertPinMode,
+    ExpertWarmupMode,
+    HostCodecName,
+    HostMemoryConfig,
+)
+from ayaka.configs.model import RopeScaling
+from ayaka.configs.model_source import ModelSourceConfig, PackCacheMode
 from ayaka.configs.scheduler import SchedulerBackendName, SchedulerConfig
 from ayaka.configs.speculative import (
     SpeculativeConfig,
@@ -76,6 +82,7 @@ if TYPE_CHECKING:
 __all__ = ["main"]
 
 _DTYPES: Final = {dtype.label: dtype for dtype in COMPUTE_DTYPES}
+_EMBED_OFFLOAD: Final[dict[str, bool | None]] = {"auto": None, "on": True, "off": False}
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -107,6 +114,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "serve": _serve,
             "run": _run,
             "plan": _plan,
+            "pack": _pack,
             "info": _info,
             "doctor": _doctor,
             "config": _config_show,
@@ -128,6 +136,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise
         say(f"error: unexpected {type(exc).__name__}: {exc} (run with -v for the traceback)")
         return EXIT_BUG
+
+
+def _pack(args: argparse.Namespace) -> int:
+    from ayaka.model_loader.packer import PackQuantMode, pack_checkpoint
+
+    report = pack_checkpoint(
+        args.model,
+        args.out,
+        compute_dtype=_DTYPES[args.dtype],
+        quant_mode=cast("PackQuantMode", args.quant),
+        fsync=bool(args.fsync),
+    )
+    say(
+        f"packed {report.tensor_count} tensors ({report.total_bytes / (1024 * 1024):.2f} MiB, "
+        f"quant={report.quant_mode}) -> {report.output_path} in {report.elapsed_seconds:.2f}s"
+    )
+    return EXIT_OK
 
 
 def _bench(args: argparse.Namespace) -> int:
@@ -170,6 +195,62 @@ def _run(args: argparse.Namespace) -> int:
         return _print(chunks, sys.stdout)
 
 
+def _parse_rope_scaling_flag(
+    raw: str | None,
+) -> tuple[RopeScaling | None, float | None, bool]:
+    """Parse ``--rope-scaling`` into ``(rope_scaling, yarn_factor, auto_yarn)``."""
+    if raw is None or not raw.strip():
+        return None, None, False
+    spec = raw.strip()
+    lower = spec.lower()
+    if lower in ("auto", "yarn:auto"):
+        return None, None, True
+    if lower.startswith("yarn:"):
+        factor_text = spec.split(":", 1)[1].strip()
+        try:
+            factor = float(factor_text)
+        except ValueError as exc:
+            raise ConfigError(
+                "engine.rope_scaling",
+                "INVALID_ROPE_SCALING",
+                f"invalid --rope-scaling {raw!r}; expected 'yarn:auto', 'yarn:<factor>', or JSON",
+            ) from exc
+        return None, factor, False
+    if spec.startswith("{"):
+        from ayaka.utils.parsing import parse_json_strict
+
+        try:
+            parsed = parse_json_strict(spec)
+        except ValueError as exc:
+            raise ConfigError(
+                "engine.rope_scaling",
+                "INVALID_ROPE_SCALING",
+                f"--rope-scaling JSON is invalid: {exc}",
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise ConfigError(
+                "engine.rope_scaling",
+                "INVALID_ROPE_SCALING",
+                "--rope-scaling JSON must be an object",
+            )
+        parsed_map = cast("dict[str, Any]", parsed)
+        orig = parsed_map.get("original_max_position_embeddings")
+        if orig is None and parsed_map.get("rope_type", parsed_map.get("type")) == "yarn":
+            factor_raw = parsed_map.get("factor")
+            if isinstance(factor_raw, (int, float)) and not isinstance(factor_raw, bool):
+                return None, float(factor_raw), False
+        scaling = RopeScaling.from_hf(
+            parsed_map,
+            max_position_embeddings=int(orig) if isinstance(orig, int) else 1,
+        )
+        return scaling, None, False
+    raise ConfigError(
+        "engine.rope_scaling",
+        "INVALID_ROPE_SCALING",
+        f"invalid --rope-scaling {raw!r}; expected 'yarn:auto', 'yarn:<factor>', or JSON",
+    )
+
+
 def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> EngineConfig:
     """The engine configuration the flags describe; ``run`` runs one request at a time."""
     cache = CacheConfig(
@@ -179,6 +260,9 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
         kv_fp8_scale=args.kv_fp8_scale,
         state_checkpoint_stride=args.state_checkpoint_stride,
         state_checkpoint_max_bytes=args.state_checkpoint_max_mb * 1024 * 1024,
+        state_checkpoint_policy=cast(
+            "StateCheckpointPolicy", getattr(args, "state_checkpoint_policy", "adaptive")
+        ),
     )
     if args.memory_ratio is not None:
         cache = dataclasses.replace(cache, memory_ratio=args.memory_ratio)
@@ -192,12 +276,16 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
     mlp_vram_fraction = float(getattr(args, "mlp_vram_fraction", 1.0))
     scheduler_backend = cast("SchedulerBackendName", getattr(args, "scheduler_backend", "auto"))
     raw_graph_buckets = getattr(args, "graph_buckets", None)
+    rope_scaling, yarn_factor, auto_yarn = _parse_rope_scaling_flag(
+        getattr(args, "rope_scaling", None)
+    )
     device_cfg = DeviceConfig(
         device=args.device,
         dtype=_DTYPES[args.dtype],
         backends=tuple(name.strip() for name in args.backends.split(",") if name.strip()),
         cuda_graph=args.cuda_graph,
         vision_load=args.vision_load,
+        reprofile=bool(getattr(args, "reprofile", False)),
     )
     if raw_graph_buckets:
         device_cfg = dataclasses.replace(
@@ -221,7 +309,11 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
     )
     return EngineConfig(
         source=ModelSourceConfig(
-            args.model, revision=args.revision, tokenizer=args.tokenizer, offline=args.offline
+            args.model,
+            revision=args.revision,
+            tokenizer=args.tokenizer,
+            offline=args.offline,
+            pack_cache=cast("PackCacheMode", getattr(args, "pack_cache", "off")),
         ),
         device=device_cfg,
         cache=cache,
@@ -247,11 +339,17 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
             disk_kv_ttl_seconds=getattr(args, "disk_kv_ttl_seconds", None),
             disk_kv_fsync=getattr(args, "disk_kv_fsync", False),
             paged_expert_slots=paged_expert_slots,
+            expert_pin_mode=cast("ExpertPinMode", getattr(args, "expert_pin_mode", "auto")),
+            expert_warmup=cast("ExpertWarmupMode", getattr(args, "expert_warmup", "async")),
             mlp_vram_fraction=mlp_vram_fraction,
+            offload_embed_to_host=_EMBED_OFFLOAD[getattr(args, "embed_offload", "auto")],
         ),
         structured_backend=args.structured_backend,
         speculative=speculative,
         max_model_len=args.max_model_len,
+        rope_scaling=rope_scaling,
+        yarn_factor=yarn_factor,
+        auto_yarn=auto_yarn,
     )
 
 

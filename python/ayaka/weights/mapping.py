@@ -92,7 +92,7 @@ class WeightMapping:
                 renamed = self._rename(f"{name.removesuffix(stored)}weight")
                 if renamed.endswith(".weight"):
                     return f"{renamed.removesuffix('weight')}{parameter}"
-                return name
+                return self._rename(name)
         return self._rename(name)
 
     def _rename(self, name: str) -> str:

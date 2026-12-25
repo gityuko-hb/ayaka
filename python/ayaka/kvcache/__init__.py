@@ -86,6 +86,7 @@ if TYPE_CHECKING:
     )
     from ayaka.kvcache.state_slots import (
         PADDING_STATE_SLOT,
+        StateCheckpointStats,
         StateCheckpointStore,
         StateSlotPool,
     )
@@ -187,6 +188,7 @@ __all__ = [
     "SparseWindowController",
     "SparseWindowSelection",
     "SphereBlockSummary",
+    "StateCheckpointStats",
     "StateCheckpointStore",
     "StateSlotPool",
     "UnifiedArena",
@@ -288,7 +290,12 @@ _EXPORTS = {
         "build_sphere_index",
         "sphere_score_blocks",
     ),
-    "state_slots": ("PADDING_STATE_SLOT", "StateCheckpointStore", "StateSlotPool"),
+    "state_slots": (
+        "PADDING_STATE_SLOT",
+        "StateCheckpointStats",
+        "StateCheckpointStore",
+        "StateSlotPool",
+    ),
     "state_verify": (
         "LayerFactorBuffers",
         "LinearVerifyScratch",

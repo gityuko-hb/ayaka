@@ -45,6 +45,9 @@ from ayaka.engine._plan_helpers import (
     max_running,
     release_cached_device_memory,
     resolve_kv_codec,
+    resolve_serving_model_config,
+    rotary_buffer_bytes,
+    should_offload_embed_to_host,
     tokenizer_service,
 )
 from ayaka.engine.core import EngineCore
@@ -164,6 +167,8 @@ class EnginePlan:
     displaced_kv_basis: str = ""
     context_tokens: int = 0
     sealkv_fixed_bytes: int = 0
+    embed_offloaded: bool = False
+    rotary_bytes: int = 0
 
     @property
     def context(self) -> int:
@@ -202,7 +207,7 @@ def plan_engine(config: EngineConfig) -> EnginePlan:
         As :func:`build_engine`, except that nothing is loaded; ``CapacityError`` when the plan
         does not fit.
     """
-    plan, _, _ = _plan(config)
+    plan, _, _, _ = _plan(config)
     return plan
 
 
@@ -357,6 +362,7 @@ def _fingerprints(
     quant: str | None,
     kv_codec: str,
     drafts: Sequence[DraftCost],
+    host_embed: bool = False,
 ) -> tuple[str, str]:
     """``(engine, plain)``: the model fingerprints of the start-up profile, with and without the
     drafters and verify windows."""
@@ -366,6 +372,8 @@ def _fingerprints(
         plain = f"{plain}+vision:{config.device.vision_load}"
     if config.host_memory.paged_expert_slots > 0:
         plain = f"{plain}+paged:{config.host_memory.paged_expert_slots}"
+    if host_embed:
+        plain = f"{plain}+host_embed"
     engine = plain
     if drafts:
         engine += "+" + "+".join(cost.name for cost in drafts)
@@ -376,15 +384,18 @@ def _fingerprints(
     return engine, plain
 
 
-def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int]:
-    """The plan, the ops backend it was made for, and the bytes torch held before it."""
-    from ayaka.model_loader.loader import describe_model, stored_weights
+def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupProfile | None]:
+    """The plan, the ops backend, pre-plan torch bytes, and any loaded start-up profile."""
+    from ayaka.model_loader.loader import describe_model, read_model_config, stored_weights
 
     device = config.device
     found = _open_device(config)
     info, baseline, ops = found.info, found.baseline, found.ops
     initial_runtime_bytes = found.initial_runtime_bytes
-    directory, model = describe_model(config.source, device, ops=ops)
+    raw_model_config = read_model_config(config.source)
+    serving_model_config = resolve_serving_model_config(raw_model_config, config)
+    override = None if serving_model_config == raw_model_config else serving_model_config
+    directory, model = describe_model(config.source, device, ops=ops, config_override=override)
     model_config = model.config
     quant = model.quant_format
     kv_codec, kv_scale = resolve_kv_codec(config)
@@ -405,12 +416,14 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int]:
     state_group = model.state_spec()
     block_size = group.spec.block_size
     context, reserve_tokens = _serving_context(config, model_config, groups)
+    embed_offloaded = should_offload_embed_to_host(model, config)
     model_fp, plain_fp = _fingerprints(
         config,
         model_config,
         quant=None if quant is None else quant.name,
         kv_codec=kv_codec,
         drafts=draft_costs,
+        host_embed=embed_offloaded,
     )
 
     def profile_key(fingerprint: str) -> ProfileKey:
@@ -446,12 +459,14 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int]:
     if (
         config.host_memory.paged_expert_slots > 0
         or config.host_memory.mlp_vram_fraction < 1.0
+        or embed_offloaded
         or stored is None
     ):
         base_weights = device_weights_bytes(model, config)
     else:
         base_weights = stored[0]
     weights = base_weights + (vision_weights if device.vision_load == "eager" else 0)
+    rotary_bytes = rotary_buffer_bytes(model)
     is_sealkv = isinstance(group, KVGroup) and group.spec.is_sealkv
     sealkv_fixed = 0
 
@@ -473,6 +488,7 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int]:
             initial_runtime_bytes=initial_runtime_bytes,
             drafts=drafts,
             sealkv_fixed_bytes=extra_sealkv_fixed,
+            rotary_bytes=rotary_bytes,
         )
 
     try:
@@ -584,8 +600,10 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int]:
         displaced_kv_basis=displaced_basis,
         context_tokens=context if config.max_model_len is not None else 0,
         sealkv_fixed_bytes=sealkv_fixed,
+        embed_offloaded=embed_offloaded,
+        rotary_bytes=rotary_bytes,
     )
-    return plan, ops, found.baseline_reserved
+    return plan, ops, found.baseline_reserved, previous
 
 
 @dataclass(frozen=True, slots=True)
@@ -602,7 +620,9 @@ def _disk_prefix_identity(config: EngineConfig, plan: EnginePlan, group: KVGroup
     """Build checkpoint/KV identity for L3 disk records (chunk size matters only for MoE)."""
     parts: list[object] = [
         plan.model_config.fingerprint,
+        plan.model_config.rope_cache_signature(),
         group,
+        plan.state_group,
         config.device.dtype.label,
         plan.quantization,
         config.cache.kv_dtype,
@@ -635,6 +655,7 @@ def _kv_storage(config: EngineConfig, plan: EnginePlan, *, mtp_active: bool) -> 
                 codec=group.spec.codec,
                 block_size=plan.block_size,
                 lookahead=1 if mtp_active else 0,
+                rope_signature=plan.model_config.rope_cache_signature(),
             )
         )
     state_slots: StateSlotPool | None = None
@@ -647,6 +668,8 @@ def _kv_storage(config: EngineConfig, plan: EnginePlan, *, mtp_active: bool) -> 
             state_checkpoints = StateCheckpointStore(
                 config.cache.state_checkpoint_max_bytes,
                 stride_blocks=config.cache.state_checkpoint_stride,
+                policy=config.cache.state_checkpoint_policy,
+                slot_bytes=state_group.spec.bytes_per_slot(),
             )
     kv = KVCacheManager(
         groups,
@@ -685,7 +708,7 @@ def _kv_storage(config: EngineConfig, plan: EnginePlan, *, mtp_active: bool) -> 
             if (
                 len(groups) != 1
                 or not isinstance(group, KVGroup)
-                or state_group is not None
+                or (state_group is not None and state_checkpoints is None)
                 or plan.model_config.has_vision
                 or config.speculative.enabled
                 or kv.group_block_cap(0) is not None
@@ -693,14 +716,27 @@ def _kv_storage(config: EngineConfig, plan: EnginePlan, *, mtp_active: bool) -> 
             ):
                 raise UnsupportedFeatureError(
                     "disk KV requires prefix caching and a single full-attention text KV group "
-                    "without recurrent state or speculation",
+                    "without vision or speculation",
                     context={"features": ("disk_kv",)},
                 )
             disk = configure_disk_kv(config)
             if disk is not None:
                 try:
                     identity = _disk_prefix_identity(config, plan, group)
-                    kv.attach_disk(DiskPrefix(disk, plan.directory, identity))
+                    disk_prefix = DiskPrefix(disk, plan.directory, identity)
+                    kv.attach_disk(disk_prefix)
+                    if state_group is not None and state_checkpoints is not None:
+                        from ayaka.execution.prefill_states import (
+                            decode_recurrent_state,
+                            encode_recurrent_state,
+                        )
+
+                        spec = state_group.spec
+                        state_checkpoints.attach_disk(
+                            disk_prefix,
+                            encoder=encode_recurrent_state,
+                            decoder=lambda raw, _s=spec: decode_recurrent_state(raw, _s),
+                        )
                 except BaseException:
                     if kv.disk_prefix is None:
                         disk.close()
@@ -757,13 +793,19 @@ def build_engine(
     from ayaka.model_loader.loader import load_model
 
     device = config.device
-    engine_plan, ops, baseline_reserved = _plan(config)
+    engine_plan, ops, baseline_reserved, cached_profile = _plan(config)
+    has_rope_override = (
+        config.rope_scaling is not None or config.yarn_factor is not None or config.auto_yarn
+    )
     model = load_model(
         config.source,
         device,
         ops=ops,
         offload_experts_to_cpu=(config.host_memory.paged_expert_slots > 0),
         offload_dense_mlp_to_cpu=(config.host_memory.mlp_vram_fraction < 1.0),
+        offload_embed_to_cpu=engine_plan.embed_offloaded,
+        expert_pin_mode=config.host_memory.expert_pin_mode,
+        config_override=engine_plan.model_config if has_rope_override else None,
     )
     configure_weight_offload(model, config, ops=ops, device=device.device)
     model_config = engine_plan.model_config
@@ -893,6 +935,7 @@ def build_engine(
                 sealkv_pool,
                 model_id=(
                     f"{config.source.fingerprint}/{model_config.fingerprint}"
+                    f"/rope:{model_config.rope_cache_signature()}"
                     + (f"/moe-chunk-v2/{moe_chunk}" if moe_chunk else "")
                 ),
                 moe_chunk_tokens=moe_chunk,
@@ -950,6 +993,7 @@ def build_engine(
                 chunk_tokens=scheduler.token_budget,
                 running=scheduler.max_running,
                 draft_bytes=speculation.draft_bytes,
+                cached_profile=cached_profile,
             )
         registered_collectors: list[tuple[Any, Any]] = []
         for stat_logger in stat_loggers:
