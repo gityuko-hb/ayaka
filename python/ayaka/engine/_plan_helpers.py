@@ -53,7 +53,7 @@ def resolve_kv_codec(config: EngineConfig) -> tuple[str, float]:
     mode = config.cache.kv_dtype
     if mode == "auto":
         return RAW_CODEC, 1.0
-    if mode in ("sealkv_k4v4", "sealkv_k4v2", "sealkv_k2v2"):
+    if mode in ("sealkv_k4v4", "sealkv_k4v2", "sealkv_k2v2", "sealkv_v2_k4v2"):
         if config.device.device_type != "cuda" or config.device.dtype not in (
             DType.BF16,
             DType.FP16,

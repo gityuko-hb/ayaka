@@ -327,7 +327,7 @@ class SealKVSessionManager:
                 ChainRoot(
                     model_id=model_id,
                     dtype=self._spec.dtype.label,
-                    codec=self._spec.codec,
+                    codec=f"{self._spec.codec}/{pool.fingerprint}",
                     block_size=SEALKV_BLOCK_SIZE,
                     sink_blocks=self._spec.sink_blocks,
                     sealkv_seed=self._spec.seed,
