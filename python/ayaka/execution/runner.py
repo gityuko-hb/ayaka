@@ -42,6 +42,7 @@ from ayaka.execution.graph import GraphRunner
 from ayaka.execution.inputs import InputBuilder
 from ayaka.execution.measurement import draw_for_measurement
 from ayaka.execution.multimodal import prepare_multimodal_inputs
+from ayaka.execution.piecewise_graph import PiecewiseDecoder
 from ayaka.execution.pipeline import LaunchedStep, Readback
 from ayaka.execution.prefill_states import prepare_prefill_states, save_prefill_checkpoints
 from ayaka.execution.prompt_logprobs import prompt_logprobs
@@ -146,6 +147,7 @@ class ModelRunner:
         proposer: Proposer | None = None,
         controller: DraftController | None = None,
         max_in_flight: int = 1,
+        piecewise_graph: bool = False,
     ) -> None:
         self._model = model
         self._sampler = Sampler(model.ops.sampling)
@@ -190,6 +192,17 @@ class ModelRunner:
             has_linear_attention=state_pool is not None,
         )
         self._graph: GraphRunner | None = None
+        self.piecewise: PiecewiseDecoder | None = None
+        if piecewise_graph and self._device.type == "cuda":
+            from ayaka.models.llama import LlamaForCausalLM
+            from ayaka.models.qwen2 import Qwen2ForCausalLM
+
+            if (
+                type(model) in (LlamaForCausalLM, Qwen2ForCausalLM)
+                and isinstance(model, LlamaForCausalLM)
+                and len(model.layers)
+            ):
+                self.piecewise = PiecewiseDecoder(model, max_rows, self._device)
         self._vision_cache: OrderedDict[str, torch.Tensor] = OrderedDict()
         self._spec = SpeculationState(
             self._constraints,
@@ -425,6 +438,7 @@ class ModelRunner:
         if self._graph is not None:
             self._graph.release()
             self._graph = None
+        self.piecewise = None
         self._buffers.clear()
         self._latent_buffers.clear()
         self._state_buffers.clear()
@@ -985,19 +999,30 @@ class ModelRunner:
             self._verify_scratch.make_step_view() if self._verify_scratch is not None else None
         )
         sealkv_view = self._build_sealkv_view(step, inputs)
-        hidden = self._model(
-            inputs.token_ids,
-            self._context(
-                inputs,
-                capture,
-                input_embeds=embeds,
-                mrope_positions=mrope_pos,
-                rope_position_offsets=rope_offsets,
-                bidirectional_spans=bidir_spans,
-                sealkv=sealkv_view,
-                linear_verify=verify_view,
-            ),
+        context = self._context(
+            inputs,
+            capture,
+            input_embeds=embeds,
+            mrope_positions=mrope_pos,
+            rope_position_offsets=rope_offsets,
+            bidirectional_spans=bidir_spans,
+            sealkv=sealkv_view,
+            linear_verify=verify_view,
         )
+        if (
+            self.piecewise is not None
+            and step.mode in (ForwardMode.PREFILL, ForwardMode.MIXED)
+            and inputs.token_ids.numel()
+            and context.feature_sink is None
+            and embeds is None
+            and verify_view is None
+            and capture is None
+            and not self._latent_buffers
+            and not self._state_buffers
+        ):
+            hidden = self.piecewise.forward(inputs.token_ids, context)
+        else:
+            hidden = self._model(inputs.token_ids, context)
         if verify_view is not None:
             verify_view.finish_flushes()
         # Seal completed middle blocks immediately after every prefill/mixed chunk so raw ring

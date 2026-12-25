@@ -54,6 +54,7 @@ class DeviceConfig(ConfigMixin):
             ``"lazy"`` only while encoding uncached images).
         reprofile: Force a fresh GPU start-up measurement even when a matching cached
             :class:`~ayaka.engine.profile.StartupProfile` exists on disk.
+        piecewise_graph: Capture dense Llama and Qwen2 prefill/mixed MLP segments on CUDA.
 
     Raises:
         TypeError: If a field has the wrong type (a raw string for ``dtype``, a
@@ -71,9 +72,17 @@ class DeviceConfig(ConfigMixin):
     graph_buckets: tuple[int, ...] = (1, 2, 4, 8, 16, 32)
     vision_load: Literal["eager", "lazy"] = "eager"
     reprofile: bool = False
+    piecewise_graph: bool = False
 
     def __post_init__(self) -> None:
         require_text(self.device, "device.device")
+        require_bool(self.piecewise_graph, "device.piecewise_graph")
+        if self.piecewise_graph and self.device_type != "cuda":
+            raise ConfigError(
+                "device.device",
+                "GRAPH_NEEDS_CUDA",
+                "piecewise graphs require CUDA",
+            )
         if _DEVICE.fullmatch(self.device) is None:
             raise ConfigError(
                 "device.device",
