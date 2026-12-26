@@ -890,6 +890,7 @@ def build_engine(
     storage = _kv_storage(config, engine_plan, mtp_active=mtp_active)
     kv, pools, state_pool = storage.kv, storage.pools, storage.state_pool
     state_checkpoints = storage.state_checkpoints
+    sealkv_manager = None
     try:
         service = tokenizer_service(config, model_config.vocab_size, context, tokenizer)
         speculation = build_speculation(
@@ -967,17 +968,65 @@ def build_engine(
         sealkv_manager = None
         sealkv_layer_ids: tuple[int, ...] = ()
         if isinstance(group, KVGroup) and group.spec.is_sealkv:
+            from ayaka.kvcache.lookahead_index import LookaheadCentroidIndex
             from ayaka.kvcache.sealkv import SealKVPool, SealKVSpec, sealkv_raw_ring_blocks
             from ayaka.kvcache.sealkv_manager import SealKVSessionManager
 
             sealkv_spec = SealKVSpec.from_kv_spec(group.spec)
             raw_cap = sealkv_raw_ring_blocks(sealkv_spec, running, scheduler.token_budget)
+            sealed_cap = max(2, blocks)
             sealkv_pool = SealKVPool(
                 sealkv_spec,
                 num_raw_blocks=raw_cap,
-                num_sealed_blocks=max(2, blocks),
+                num_sealed_blocks=sealed_cap,
                 device=device.device,
             )
+            if device.device_type == "cuda":
+                sealkv_pool.pin_sink_in_l2()
+            centroid_index = LookaheadCentroidIndex(
+                num_layers=sealkv_spec.num_layers,
+                max_blocks=sealed_cap,
+                num_kv_heads=sealkv_spec.num_kv_heads,
+                head_dim=sealkv_spec.head_dim,
+                device=device.device,
+            )
+            arena_log = None
+            pinned_ring = None
+            if config.host_memory.disk_kv_dir is not None:
+                from pathlib import Path
+
+                from ayaka.kvcache.io_link import ARENA_PAGE_BYTES, ArenaSealLog
+                from ayaka.memory.pinned_ring import ZeroBouncePinnedRing
+                from ayaka.utils.math_utils import div_ceil
+
+                arena_root = Path(config.host_memory.disk_kv_dir) / "sealkv_arena"
+                arena_bytes = max(4 * 1024 * 1024, config.host_memory.disk_kv_max_mb * 1024 * 1024)
+                arena_log = ArenaSealLog(
+                    arena_root,
+                    max_bytes=arena_bytes,
+                    enable_doorbell=(device.device_type == "cuda"),
+                )
+                sealed_block_payload = (
+                    sealkv_spec.num_layers
+                    * sealkv_spec.num_kv_heads
+                    * (sealkv_spec.k_record_bytes + sealkv_spec.v_record_bytes)
+                )
+                slot_bytes = (
+                    div_ceil(sealed_block_payload + 32, ARENA_PAGE_BYTES) * ARENA_PAGE_BYTES
+                )
+                pinned_ring = ZeroBouncePinnedRing(
+                    num_slots=16,
+                    slot_bytes=slot_bytes,
+                    register_cuda=(device.device_type == "cuda"),
+                )
+                arena_log.register_pinned_ring(pinned_ring)
+                logger.info(
+                    "SealKV L3 Arena enabled: root=%s backend=%s doorbell=%s hugepages=%s",
+                    arena_root,
+                    arena_log.backend,
+                    arena_log.io_link.has_doorbell,
+                    pinned_ring.used_hugepages,
+                )
             moe_chunk = (
                 max(kv.block_size, scheduler.token_budget // kv.block_size * kv.block_size)
                 if model_config.is_moe
@@ -992,6 +1041,10 @@ def build_engine(
                 ),
                 moe_chunk_tokens=moe_chunk,
                 enable_prefix_cache=config.cache.prefix_cache,
+                arena_log=arena_log,
+                pinned_ring=pinned_ring,
+                centroid_index=centroid_index,
+                auto_spill_to_arena=(arena_log is not None),
             )
             kv.attach_sealkv(
                 sealkv_manager,
@@ -1089,6 +1142,8 @@ def build_engine(
                     registry.unregister(collector)
             raise
     except BaseException:
+        if sealkv_manager is not None:
+            sealkv_manager.close()
         if kv.disk_prefix is not None:
             kv.disk_prefix.close()
         if kv.host_store is not None:

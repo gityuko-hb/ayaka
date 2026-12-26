@@ -16,6 +16,7 @@ from ayaka.utils.native_lib import load_native_kernels
 
 __all__ = [
     "cpu_bf16_gemv",
+    "cpu_fp8_block128_gemv",
     "cpu_lut3_linear",
     "has_native_cpu_simd",
 ]
@@ -32,6 +33,9 @@ def _bind_cpu_simd() -> ctypes.CDLL | None:
     if hasattr(lib, "ayaka_cpu_lut3_linear"):
         lib.ayaka_cpu_lut3_linear.argtypes = [vp, vp, vp, vp, vp, vp, i32, i32, i32, i32, i32]
         lib.ayaka_cpu_lut3_linear.restype = i32
+    if hasattr(lib, "ayaka_cpu_fp8_block128_gemv"):
+        lib.ayaka_cpu_fp8_block128_gemv.argtypes = [vp, vp, vp, vp, vp, i32, i32, i32, i32]
+        lib.ayaka_cpu_fp8_block128_gemv.restype = i32
     return lib
 
 
@@ -138,3 +142,63 @@ def cpu_lut3_linear(
             return out.view(*orig_shape[:-1], n)
 
     raise RuntimeError("Native ayaka_cpu_lut3_linear is unavailable")
+
+
+def cpu_fp8_block128_gemv(
+    x: torch.Tensor,
+    w_fp8: torch.Tensor,
+    scales: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    *,
+    num_threads: int = 0,
+) -> torch.Tensor:
+    """Zero-copy block-128x128 FP8 E4M3FN CPU GEMV/small-batch GEMM returning FP32.
+
+    Streams ``w_fp8`` (``[N, K] float8_e4m3fn``) directly from pinned host RAM through an
+    L1-resident E4M3 LUT on AVX-512F / AVX2+FMA cores without allocating a dequantized matrix.
+    """
+    orig_shape = x.shape
+    x2 = x.reshape(-1, orig_shape[-1])
+    m, k = int(x2.shape[0]), int(x2.shape[1])
+    n = int(w_fp8.shape[0])
+
+    lib = _bind_cpu_simd()
+    if (
+        lib is not None
+        and hasattr(lib, "ayaka_cpu_fp8_block128_gemv")
+        and w_fp8.device.type == "cpu"
+        and w_fp8.dtype == torch.float8_e4m3fn
+    ):
+        x_f32 = x2.to(device="cpu", dtype=torch.float32).contiguous()
+        w_c = w_fp8.contiguous()
+        sc_f32 = scales.to(device="cpu", dtype=torch.float32).contiguous()
+        b_f32 = (
+            bias.to(device="cpu", dtype=torch.float32).contiguous() if bias is not None else None
+        )
+        out = torch.empty((m, n), dtype=torch.float32, device="cpu")
+        rc = int(
+            lib.ayaka_cpu_fp8_block128_gemv(
+                ctypes.c_void_p(x_f32.data_ptr()),
+                ctypes.c_void_p(w_c.data_ptr()),
+                ctypes.c_void_p(sc_f32.data_ptr()),
+                ctypes.c_void_p(b_f32.data_ptr() if b_f32 is not None else 0),
+                ctypes.c_void_p(out.data_ptr()),
+                ctypes.c_int32(m),
+                ctypes.c_int32(n),
+                ctypes.c_int32(k),
+                ctypes.c_int32(num_threads),
+            )
+        )
+        if rc == 0:
+            return out.view(*orig_shape[:-1], n)
+
+    # Portable PyTorch fallback
+    xf = x2.to(device="cpu", dtype=torch.float32)
+    sc_exp = (
+        scales.to(device="cpu", dtype=torch.float32)
+        .repeat_interleave(128, dim=0)
+        .repeat_interleave(128, dim=1)[:n, :k]
+    )
+    wf = w_fp8.to(device="cpu", dtype=torch.float32) * sc_exp
+    bf = bias.to(device="cpu", dtype=torch.float32) if bias is not None else None
+    return functional.linear(xf, wf, bf).view(*orig_shape[:-1], n)

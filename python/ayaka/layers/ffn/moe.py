@@ -172,6 +172,7 @@ class MoEBlock(nn.Module):
             hidden_size, num_experts, bias=False, ops=ops, dtype=dtype, device=device
         )
         self._pool: ExpertPool | PagedExpertPool | None = expert_pool
+        self._next_moe: MoEBlock | None = None
         self._layer_key = object()
         if expert_pool is not None:
             if (
@@ -198,6 +199,10 @@ class MoEBlock(nn.Module):
         """The pool the experts are read from, or ``None`` when they stay on the device."""
         return self._pool
 
+    def set_next_moe_block(self, next_block: MoEBlock | None) -> None:
+        """Link the next MoE layer for cross-layer async DMA prefetching."""
+        self._next_moe = next_block
+
     def _invalidate(self, module: nn.Module, incompatible_keys: object) -> None:
         if self._pool is not None:
             self._pool.clear()
@@ -214,7 +219,10 @@ class MoEBlock(nn.Module):
         if (
             pool.hidden_size != self.experts.hidden_size
             or pool.intermediate_size != self.experts.intermediate_size
-            or pool.gate_up.dtype != self.experts.gate_up_proj.dtype
+            or (
+                not (pool.has_source and pool.fp8)
+                and pool.gate_up.dtype != self.experts.gate_up_proj.dtype
+            )
             or pool.gate_up.device != self.gate.weight.device
         ):
             raise ValueError("paged expert pool layout must match the MoE block")
@@ -263,6 +271,8 @@ class MoEBlock(nn.Module):
 
     def expert_scales(self) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Stacked ``[E, 2I//128, H//128]`` and ``[E, H//128, I//128]`` FP32 block scales if FP8."""
+        if self._pool is not None and getattr(self._pool, "has_source", False):
+            return None
         if self.experts.packed_scales is not None:
             return self.experts.packed_scales
         if self.experts.gate_up_proj.dtype != torch.float8_e4m3fn:
@@ -315,7 +325,7 @@ class MoEBlock(nn.Module):
             )
             ordered = each.float().view(num_rows, top_k, rows.shape[1])
             return (ordered * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
-        return pool.dispatch_exact(
+        out = pool.dispatch_exact(
             self.layer_id,
             rows,
             gate_up,
@@ -328,6 +338,26 @@ class MoEBlock(nn.Module):
             grouped_rows=grouped_rows,
             host_slab=host_slab,
         )
+        next_blk = self._next_moe
+        if (
+            next_blk is not None
+            and rows.is_cuda
+            and rows.shape[0] <= 16
+            and pool.copy_slots >= max(2, self.top_k * 2)
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            nxt_gu, nxt_dn = next_blk.experts.stacked()
+            pool.prefetch_next_layer(
+                next_blk.layer_id,
+                out,
+                next_blk.gate.weight,
+                nxt_gu,
+                nxt_dn,
+                top_k=next_blk.top_k,
+                scales=next_blk.expert_scales(),
+                host_slab=next_blk.experts.host_slab,
+            )
+        return out
 
     def _offload(
         self, pool: ExpertPool, rows: torch.Tensor, weights: torch.Tensor, ids: torch.Tensor

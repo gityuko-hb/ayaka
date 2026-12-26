@@ -146,6 +146,12 @@ def configure_weight_offload(
             first = moe_blocks[0]
             is_fp8 = first.experts.gate_up_proj.dtype == _torch.float8_e4m3fn
             compute_dtype = first.gate.weight.dtype
+            # Keep Split CUDA Graphs active by default for FP8 (graphs require
+            # host_compute_max_rows == 0); enable AVX-512 FP8 CPU cold experts when
+            # CUDA graphs are disabled (--no-cuda-graph).
+            fp8_host_rows = (
+                host_cfg.expert_host_compute_max_rows if config.device.cuda_graph is False else 0
+            )
             paged_pool = PagedExpertPool(
                 slots=host_cfg.paged_expert_slots,
                 num_layers=len(moe_blocks),
@@ -154,7 +160,9 @@ def configure_weight_offload(
                 intermediate_size=first.experts.intermediate_size,
                 dtype=compute_dtype,
                 device=device,
-                host_compute_max_rows=0 if is_fp8 else host_cfg.expert_host_compute_max_rows,
+                host_compute_max_rows=(
+                    fp8_host_rows if is_fp8 else host_cfg.expert_host_compute_max_rows
+                ),
                 fp8=is_fp8,
             )
             model.register_buffer("_expert_gate_up_cache", paged_pool.gate_up, persistent=False)
@@ -175,6 +183,8 @@ def configure_weight_offload(
                 block.attach_paged_pool(
                     paged_pool, layer_id=layer_idx, pin_host=block.experts.page_lock
                 )
+                if layer_idx + 1 < len(moe_blocks):
+                    block.set_next_moe_block(moe_blocks[layer_idx + 1])
                 if do_warmup:
                     warm_ids = list(range(min(per_layer_warm, block.experts.num_experts)))
                     gu_3d, dn_3d = block.experts.stacked()
@@ -194,7 +204,7 @@ def configure_weight_offload(
                 "fp8" if is_fp8 else str(compute_dtype),
                 host_cfg.expert_warmup,
                 paged_moe_layers,
-                0 if is_fp8 else host_cfg.expert_host_compute_max_rows,
+                paged_pool.host_compute_max_rows,
             )
 
     if host_cfg.mlp_vram_fraction < 1.0:

@@ -194,6 +194,68 @@ void lut3_linear_rows_avx2(
     }
 }
 
+static inline __m256 load_fp8x8_as_f32(const uint8_t* p, const float* lut) {
+    __m128i raw = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p));
+    __m256i idx = _mm256_cvtepu8_epi32(raw);
+    return _mm256_i32gather_ps(lut, idx, 4);
+}
+
+void fp8_block128_gemv_rows_avx2(
+    const float* x,
+    const uint8_t* w_fp8,
+    const float* scales,
+    const float* bias,
+    float* out,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t n_begin,
+    int32_t n_end
+) {
+    const float* lut = fp8_e4m3_lut();
+    const int32_t k_blocks = (K + 127) / 128;
+
+    for (int32_t n = n_begin; n < n_end; ++n) {
+        const uint8_t* w_row = w_fp8 + static_cast<int64_t>(n) * K;
+        const float* sc_row = scales + static_cast<int64_t>(n / 128) * k_blocks;
+        const float b = bias ? bias[n] : 0.0f;
+
+        for (int32_t m = 0; m < M; ++m) {
+            const float* xm = x + static_cast<int64_t>(m) * K;
+            __m256 total = _mm256_setzero_ps();
+            float s_rem = 0.0f;
+            for (int32_t kb = 0; kb < k_blocks; ++kb) {
+                const int32_t k_start = kb * 128;
+                const int32_t k_end = (k_start + 128 < K) ? (k_start + 128) : K;
+                const int32_t k_vec16 = k_start + ((k_end - k_start) & ~15);
+                const int32_t k_vec8 = k_start + ((k_end - k_start) & ~7);
+                __m256 g0 = _mm256_setzero_ps();
+                __m256 g1 = _mm256_setzero_ps();
+                int32_t k = k_start;
+                for (; k < k_vec16; k += 16) {
+                    __m256 w0 = load_fp8x8_as_f32(w_row + k, lut);
+                    __m256 w1 = load_fp8x8_as_f32(w_row + k + 8, lut);
+                    g0 = _mm256_fmadd_ps(_mm256_loadu_ps(xm + k), w0, g0);
+                    g1 = _mm256_fmadd_ps(_mm256_loadu_ps(xm + k + 8), w1, g1);
+                }
+                for (; k < k_vec8; k += 8) {
+                    __m256 w0 = load_fp8x8_as_f32(w_row + k, lut);
+                    g0 = _mm256_fmadd_ps(_mm256_loadu_ps(xm + k), w0, g0);
+                }
+                total = _mm256_fmadd_ps(_mm256_add_ps(g0, g1), _mm256_set1_ps(sc_row[kb]), total);
+                if (k < k_end) {
+                    float rem = 0.0f;
+                    for (; k < k_end; ++k) {
+                        rem += xm[k] * lut[w_row[k]];
+                    }
+                    s_rem += rem * sc_row[kb];
+                }
+            }
+            out[static_cast<int64_t>(m) * N + n] = hsum256_ps(total) + s_rem + b;
+        }
+    }
+}
+
 }  // namespace ayaka_cpu
 
 #endif

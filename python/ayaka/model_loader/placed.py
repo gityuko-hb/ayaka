@@ -80,14 +80,21 @@ class PlacedWeights:
         parameters: dict[str, torch.Tensor] = dict(model.named_parameters())
         if tuple(placement.units) != model.weight_units():
             raise ModelLoadError("the weight placement was planned for another model")
+        quant = model.quant_format
+        self._fp8_experts = bool(
+            quant is not None and quant.producer == "fp8" and quant.block == (128, 128)
+        )
+        store_tensors = _store_tensor_specs(
+            self._modules, parameters, fp8_experts=self._fp8_experts
+        )
         in_files = {
             part.parameter
             for access in (WeightAccess.BLOCK, WeightAccess.ROUTED)
             for unit, _ in placement.select(access, WeightTier.FILE)
             for part in unit.slices
         }
-        files = {name: _file_rows(model, name, parameters[name], bound) for name in in_files}
-        self.store = WeightStore(placement, parameters, files)
+        files = {name: _file_rows(model, name, store_tensors[name], bound) for name in in_files}
+        self.store = WeightStore(placement, store_tensors, files)
         self._allocate(parameters)
         self._pool = self._build_pool(parameters)
         model.weight_store = self.store
@@ -139,9 +146,14 @@ class PlacedWeights:
             num_experts=experts,
             hidden_size=hidden,
             intermediate_size=inner,
-            dtype=parameters[units[0][0].slices[0].parameter].dtype,
+            dtype=(
+                self._model.compute_dtype.torch_dtype
+                if self._fp8_experts
+                else parameters[units[0][0].slices[0].parameter].dtype
+            ),
             device=self._target,
             use_pure_cache=False,
+            fp8=self._fp8_experts,
             contiguous=True,
         )
         for key, memory in pool.attach_source(_StoredExperts(self.store, names), owned).items():
@@ -180,12 +192,19 @@ class PlacedWeights:
             blocks = [module for module in self._modules.values() if isinstance(module, MoEBlock)]
             for layer, block in enumerate(blocks):
                 block.attach_paged_pool(pool, layer_id=layer)
+                if layer + 1 < len(blocks):
+                    block.set_next_moe_block(blocks[layer + 1])
             for name, buffer in (
                 ("_expert_gate_up_cache", pool.gate_up),
                 ("_expert_down_cache", pool.down),
                 ("_expert_slot_table_cache", pool.slot_table),
             ):
                 model.register_buffer(name, buffer, persistent=False)
+            if pool.gate_up_scale is not None and pool.down_scale is not None:
+                model.register_buffer(
+                    "_expert_gate_up_scale_cache", pool.gate_up_scale, persistent=False
+                )
+                model.register_buffer("_expert_down_scale_cache", pool.down_scale, persistent=False)
         logger.info(
             "weights placed: %d bytes on %s with %d of staging, %d in host RAM, %d in the file",
             self._placement.device_bytes,
@@ -196,11 +215,54 @@ class PlacedWeights:
         )
 
 
+def _store_tensor_specs(
+    modules: Mapping[str, nn.Module],
+    parameters: Mapping[str, torch.Tensor],
+    *,
+    fp8_experts: bool,
+) -> dict[str, torch.Tensor]:
+    """Meta tensor specs passed to ``WeightStore`` (adds FP8 expert weight & scale layouts)."""
+    specs: dict[str, torch.Tensor] = dict(parameters)
+    if not fp8_experts:
+        return specs
+    for prefix, module in modules.items():
+        if not isinstance(module, MoEBlock):
+            continue
+        num_e = module.experts.num_experts
+        hidden = module.experts.hidden_size
+        inner = module.experts.intermediate_size
+        if hidden % 128 or inner % 128:
+            continue
+        gu_name = f"{prefix}.experts.gate_up_proj"
+        dn_name = f"{prefix}.experts.down_proj"
+        specs[gu_name] = torch.empty(
+            (num_e * 2 * inner, hidden), dtype=torch.float8_e4m3fn, device="meta"
+        )
+        specs[dn_name] = torch.empty(
+            (num_e * hidden, inner), dtype=torch.float8_e4m3fn, device="meta"
+        )
+        specs[f"{prefix}.experts.gate_up_scale"] = torch.empty(
+            (num_e * (2 * inner // 128), hidden // 128), dtype=torch.float32, device="meta"
+        )
+        specs[f"{prefix}.experts.down_scale"] = torch.empty(
+            (num_e * (hidden // 128), inner // 128), dtype=torch.float32, device="meta"
+        )
+    return specs
+
+
 def _file_rows(
     model: CausalLM, name: str, parameter: torch.Tensor, bound: Mapping[str, TensorRef]
 ) -> tuple[FileRows, ...]:
     """Where the checkpoint stores the rows of ``name``: whole, or in the parts it is fused from."""
-    parts = model.stored_parts(name) or ((name, int(parameter.shape[0])),)
+    if name.endswith((".experts.gate_up_scale", ".experts.down_scale")):
+        weight_name = name.removesuffix("_scale") + "_proj"
+        weight_parts = model.stored_parts(weight_name)
+        if weight_parts:
+            parts = tuple((f"{part}_scale", rows // 128) for part, rows in weight_parts)
+        else:
+            parts = ((f"{weight_name}_scale", int(parameter.shape[0])),)
+    else:
+        parts = model.stored_parts(name) or ((name, int(parameter.shape[0])),)
     ranges: list[FileRows] = []
     start = 0
     for part, rows in parts:

@@ -193,6 +193,135 @@ void lut3_linear_rows_avx512(
     }
 }
 
+static inline __m512 load_fp8x16_as_f32(const uint8_t* p, const float* lut) {
+    __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+    __m512i idx = _mm512_cvtepu8_epi32(raw);
+    return _mm512_i32gather_ps(idx, lut, 4);
+}
+
+void fp8_block128_gemv_rows_avx512(
+    const float* x,
+    const uint8_t* w_fp8,
+    const float* scales,
+    const float* bias,
+    float* out,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t n_begin,
+    int32_t n_end
+) {
+    const float* lut = fp8_e4m3_lut();
+    const int32_t k_blocks = (K + 127) / 128;
+
+    for (int32_t n = n_begin; n < n_end; ++n) {
+        const uint8_t* w_row = w_fp8 + static_cast<int64_t>(n) * K;
+        const float* sc_row = scales + static_cast<int64_t>(n / 128) * k_blocks;
+        const float b = bias ? bias[n] : 0.0f;
+
+        int32_t m = 0;
+        // 4-row M-tiling: stream each 1-byte FP8 weight cache line once across 4 rows.
+        for (; m + 3 < M; m += 4) {
+            const float* x0 = x + static_cast<int64_t>(m + 0) * K;
+            const float* x1 = x + static_cast<int64_t>(m + 1) * K;
+            const float* x2 = x + static_cast<int64_t>(m + 2) * K;
+            const float* x3 = x + static_cast<int64_t>(m + 3) * K;
+            __m512 t0 = _mm512_setzero_ps();
+            __m512 t1 = _mm512_setzero_ps();
+            __m512 t2 = _mm512_setzero_ps();
+            __m512 t3 = _mm512_setzero_ps();
+            float s_rem0 = 0.0f, s_rem1 = 0.0f, s_rem2 = 0.0f, s_rem3 = 0.0f;
+
+            for (int32_t kb = 0; kb < k_blocks; ++kb) {
+                const int32_t k_start = kb * 128;
+                const int32_t k_end = (k_start + 128 < K) ? (k_start + 128) : K;
+                const int32_t k_vec32 = k_start + ((k_end - k_start) & ~31);
+                const int32_t k_vec16 = k_start + ((k_end - k_start) & ~15);
+                const __m512 sc = _mm512_set1_ps(sc_row[kb]);
+                __m512 g0 = _mm512_setzero_ps();
+                __m512 g1 = _mm512_setzero_ps();
+                __m512 g2 = _mm512_setzero_ps();
+                __m512 g3 = _mm512_setzero_ps();
+                int32_t k = k_start;
+                for (; k < k_vec32; k += 32) {
+                    __m512 w0 = load_fp8x16_as_f32(w_row + k, lut);
+                    __m512 w1 = load_fp8x16_as_f32(w_row + k + 16, lut);
+                    g0 = _mm512_fmadd_ps(_mm512_loadu_ps(x0 + k), w0, g0);
+                    g0 = _mm512_fmadd_ps(_mm512_loadu_ps(x0 + k + 16), w1, g0);
+                    g1 = _mm512_fmadd_ps(_mm512_loadu_ps(x1 + k), w0, g1);
+                    g1 = _mm512_fmadd_ps(_mm512_loadu_ps(x1 + k + 16), w1, g1);
+                    g2 = _mm512_fmadd_ps(_mm512_loadu_ps(x2 + k), w0, g2);
+                    g2 = _mm512_fmadd_ps(_mm512_loadu_ps(x2 + k + 16), w1, g2);
+                    g3 = _mm512_fmadd_ps(_mm512_loadu_ps(x3 + k), w0, g3);
+                    g3 = _mm512_fmadd_ps(_mm512_loadu_ps(x3 + k + 16), w1, g3);
+                }
+                for (; k < k_vec16; k += 16) {
+                    __m512 w0 = load_fp8x16_as_f32(w_row + k, lut);
+                    g0 = _mm512_fmadd_ps(_mm512_loadu_ps(x0 + k), w0, g0);
+                    g1 = _mm512_fmadd_ps(_mm512_loadu_ps(x1 + k), w0, g1);
+                    g2 = _mm512_fmadd_ps(_mm512_loadu_ps(x2 + k), w0, g2);
+                    g3 = _mm512_fmadd_ps(_mm512_loadu_ps(x3 + k), w0, g3);
+                }
+                t0 = _mm512_fmadd_ps(g0, sc, t0);
+                t1 = _mm512_fmadd_ps(g1, sc, t1);
+                t2 = _mm512_fmadd_ps(g2, sc, t2);
+                t3 = _mm512_fmadd_ps(g3, sc, t3);
+                if (k < k_end) {
+                    float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+                    for (; k < k_end; ++k) {
+                        const float wv = lut[w_row[k]];
+                        r0 += x0[k] * wv;
+                        r1 += x1[k] * wv;
+                        r2 += x2[k] * wv;
+                        r3 += x3[k] * wv;
+                    }
+                    s_rem0 += r0 * sc_row[kb];
+                    s_rem1 += r1 * sc_row[kb];
+                    s_rem2 += r2 * sc_row[kb];
+                    s_rem3 += r3 * sc_row[kb];
+                }
+            }
+            out[static_cast<int64_t>(m + 0) * N + n] = _mm512_reduce_add_ps(t0) + s_rem0 + b;
+            out[static_cast<int64_t>(m + 1) * N + n] = _mm512_reduce_add_ps(t1) + s_rem1 + b;
+            out[static_cast<int64_t>(m + 2) * N + n] = _mm512_reduce_add_ps(t2) + s_rem2 + b;
+            out[static_cast<int64_t>(m + 3) * N + n] = _mm512_reduce_add_ps(t3) + s_rem3 + b;
+        }
+        for (; m < M; ++m) {
+            const float* xm = x + static_cast<int64_t>(m) * K;
+            __m512 total = _mm512_setzero_ps();
+            float s_rem = 0.0f;
+            for (int32_t kb = 0; kb < k_blocks; ++kb) {
+                const int32_t k_start = kb * 128;
+                const int32_t k_end = (k_start + 128 < K) ? (k_start + 128) : K;
+                const int32_t k_vec32 = k_start + ((k_end - k_start) & ~31);
+                const int32_t k_vec16 = k_start + ((k_end - k_start) & ~15);
+                __m512 g0 = _mm512_setzero_ps();
+                __m512 g1 = _mm512_setzero_ps();
+                int32_t k = k_start;
+                for (; k < k_vec32; k += 32) {
+                    __m512 w0 = load_fp8x16_as_f32(w_row + k, lut);
+                    __m512 w1 = load_fp8x16_as_f32(w_row + k + 16, lut);
+                    g0 = _mm512_fmadd_ps(_mm512_loadu_ps(xm + k), w0, g0);
+                    g1 = _mm512_fmadd_ps(_mm512_loadu_ps(xm + k + 16), w1, g1);
+                }
+                for (; k < k_vec16; k += 16) {
+                    __m512 w0 = load_fp8x16_as_f32(w_row + k, lut);
+                    g0 = _mm512_fmadd_ps(_mm512_loadu_ps(xm + k), w0, g0);
+                }
+                total = _mm512_fmadd_ps(_mm512_add_ps(g0, g1), _mm512_set1_ps(sc_row[kb]), total);
+                if (k < k_end) {
+                    float rem = 0.0f;
+                    for (; k < k_end; ++k) {
+                        rem += xm[k] * lut[w_row[k]];
+                    }
+                    s_rem += rem * sc_row[kb];
+                }
+            }
+            out[static_cast<int64_t>(m) * N + n] = _mm512_reduce_add_ps(total) + s_rem + b;
+        }
+    }
+}
+
 }  // namespace ayaka_cpu
 
 #endif

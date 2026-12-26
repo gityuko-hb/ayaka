@@ -12,7 +12,11 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 import torch
 from torch.nn import functional
 
-from ayaka.memory.cpu_simd import cpu_bf16_gemv, has_native_cpu_simd
+from ayaka.memory.cpu_simd import (
+    cpu_bf16_gemv,
+    cpu_fp8_block128_gemv,
+    has_native_cpu_simd,
+)
 from ayaka.memory.pure_cache import PureCache, PureCacheKind, PureCacheStepResult
 from ayaka.memory.staging import StagingRing
 from ayaka.utils.validation import require_int
@@ -405,6 +409,7 @@ class PagedExpertPool:
         ema_decay: float = 0.92,
         host_compute_max_rows: int = 0,
         use_pure_cache: bool = True,
+        pure_cache_routing: bool = False,
         fp8: bool = False,
         contiguous: bool = False,
     ) -> None:
@@ -413,6 +418,7 @@ class PagedExpertPool:
         self.num_experts = require_int(num_experts, "num_experts", minimum=1)
         self.hidden_size = require_int(hidden_size, "hidden_size", minimum=1)
         self.intermediate_size = require_int(intermediate_size, "intermediate_size", minimum=1)
+        self._pure_cache_routing = bool(pure_cache_routing)
         self.host_compute_max_rows = require_int(
             host_compute_max_rows, "host_compute_max_rows", minimum=0
         )
@@ -667,8 +673,8 @@ class PagedExpertPool:
         Returns:
             The bytes of each owned expert's slot, for the caller to fill.
         """
-        if self._slab is None or self.fp8:
-            raise ValueError("a source needs a contiguous pool of unquantized experts")
+        if self._slab is None:
+            raise ValueError("a source needs a contiguous pool of experts")
         if self._source is not None or self._key_to_slot:
             raise RuntimeError("the pool already holds experts")
         if len(set(owned)) != len(owned) or len(owned) >= self.capacity:
@@ -1253,7 +1259,8 @@ class PagedExpertPool:
         """
         self._ensure_python_state()
         self._validate_layer(layer_idx)
-        self._validate_host(gate_up_host, down_host, scales)
+        if self._source is None:
+            self._validate_host(gate_up_host, down_host, scales)
         can_batch_slab = (
             host_slab is not None and self._slab is not None and self._device.type == "cuda"
         )
@@ -1263,7 +1270,7 @@ class PagedExpertPool:
         if any(not 0 <= eid < self.num_experts for eid in unique_ids):
             raise ValueError("expert_id out of range")
         protect = {(layer_idx, e) for e in unique_ids}
-        if len(protect | self._pinned) > self.capacity:
+        if not self._fits(protect):
             raise RuntimeError("insufficient unpinned expert slots")
         if not async_dma and self._device.type == "cuda":
             self.wait_layer(layer_idx)
@@ -1353,6 +1360,40 @@ class PagedExpertPool:
             down_host,
             pin=False,
             async_dma=True,
+            scales=scales,
+            host_slab=host_slab,
+        )
+
+    def prefetch_next_layer(
+        self,
+        next_layer_idx: int,
+        hidden_l: torch.Tensor,
+        next_router_weight: torch.Tensor,
+        gate_up_host: torch.Tensor,
+        down_host: torch.Tensor,
+        *,
+        top_k: int,
+        prefetch_extra: int = 2,
+        scales: tuple[torch.Tensor, torch.Tensor] | None = None,
+        host_slab: torch.Tensor | None = None,
+    ) -> int:
+        """Predict Layer ``L + 1`` routed experts via ``gate_{L+1}(h_L)`` and prefetch on DMA."""
+        if self.copy_slots < max(2, top_k * 2) or not 0 <= next_layer_idx < self.num_layers:
+            return 0
+        with torch.no_grad():
+            logits = torch.matmul(hidden_l.to(next_router_weight.dtype), next_router_weight.t())
+            k_sel = min(self.num_experts, top_k + max(0, prefetch_extra))
+            _, top_ids = torch.topk(logits, k=k_sel, dim=-1)
+            raw_ids = cast("list[int]", top_ids.reshape(-1).detach().cpu().numpy().tolist())
+            predicted = sorted({int(x) for x in raw_ids})
+        max_prefetch = max(0, self.copy_slots - top_k)
+        if not predicted or max_prefetch <= 0:
+            return 0
+        return self.prefetch_layer(
+            next_layer_idx,
+            predicted[:max_prefetch],
+            gate_up_host,
+            down_host,
             scales=scales,
             host_slab=host_slab,
         )
@@ -1578,23 +1619,35 @@ class PagedExpertPool:
             )
         return _weighted_expert_sum(values, weights, num_rows, top_k, rows.dtype)
 
-    def _compute_cold_on_host(
+    def _compute_cold_on_host_from_cpu(
         self,
-        rows_gpu: torch.Tensor,
+        x_cpu: torch.Tensor,
+        out_dtype: torch.dtype,
+        out_device: torch.device,
         gate_up_host: torch.Tensor,
         down_host: torch.Tensor,
         expert_id: int,
+        *,
+        scales: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """Evaluate a cold expert directly on host pinned RAM (saves 20+ MB PCIe transfer)."""
-        x_cpu = rows_gpu.detach().to("cpu", non_blocking=False)
+        """Evaluate a cold expert on host RAM from an already-transferred CPU activation."""
         w_gu = gate_up_host[expert_id]
         w_dn = down_host[expert_id]
         inner = self.intermediate_size
-        if w_gu.dtype == torch.bfloat16 and w_dn.dtype == torch.bfloat16 and has_native_cpu_simd():
+        if w_gu.dtype == torch.float8_e4m3fn and w_dn.dtype == torch.float8_e4m3fn:
+            if scales is None:
+                raise RuntimeError("FP8 cold host expert execution requires block scales")
+            # Zero-copy AVX-512F / AVX2 block-128x128 FP8 GEMV directly from pinned host RAM
+            hidden = cpu_fp8_block128_gemv(x_cpu, w_gu, scales[0][expert_id])
+            act = functional.silu(hidden[..., :inner]) * hidden[..., inner:]
+            out_cpu = cpu_fp8_block128_gemv(act, w_dn, scales[1][expert_id]).to(out_dtype)
+        elif (
+            w_gu.dtype == torch.bfloat16 and w_dn.dtype == torch.bfloat16 and has_native_cpu_simd()
+        ):
             # Wave P3: Zero-copy AVX-512/AVX2 BF16 GEMV directly from pinned host RAM
             hidden = cpu_bf16_gemv(x_cpu, w_gu)
             act = functional.silu(hidden[..., :inner]) * hidden[..., inner:]
-            out_cpu = cpu_bf16_gemv(act, w_dn).to(rows_gpu.dtype)
+            out_cpu = cpu_bf16_gemv(act, w_dn).to(out_dtype)
         else:
             use_f32 = x_cpu.dtype in (torch.float16, torch.bfloat16)
             xh = x_cpu.float() if use_f32 else x_cpu
@@ -1602,9 +1655,110 @@ class PagedExpertPool:
             dn_w = w_dn.float() if use_f32 else w_dn
             hidden = functional.linear(xh, gu_w)
             act = functional.silu(hidden[..., :inner]) * hidden[..., inner:]
-            out_cpu = functional.linear(act, dn_w).to(rows_gpu.dtype)
+            out_cpu = functional.linear(act, dn_w).to(out_dtype)
         self.host_compute_calls += 1
-        return out_cpu.to(rows_gpu.device, non_blocking=True)
+        return out_cpu.to(out_device, non_blocking=True)
+
+    def _compute_cold_on_host(
+        self,
+        rows_gpu: torch.Tensor,
+        gate_up_host: torch.Tensor,
+        down_host: torch.Tensor,
+        expert_id: int,
+        *,
+        scales: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        """Evaluate a cold expert directly on host pinned RAM (saves 20+ MB PCIe transfer)."""
+        x_cpu = rows_gpu.detach().to("cpu", non_blocking=False)
+        return self._compute_cold_on_host_from_cpu(
+            x_cpu,
+            rows_gpu.dtype,
+            rows_gpu.device,
+            gate_up_host,
+            down_host,
+            expert_id,
+            scales=scales,
+        )
+
+    def _dispatch_with_pure_cache(
+        self,
+        layer_idx: int,
+        rows: torch.Tensor,
+        gate_up_host: torch.Tensor,
+        down_host: torch.Tensor,
+        weights: torch.Tensor,
+        ids: torch.Tensor,
+        expert_rows_fn: Callable[
+            [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor
+        ],
+        *,
+        scales: tuple[torch.Tensor, torch.Tensor] | None = None,
+        indexed_rows: _IndexedRows | None = None,
+        host_slab: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """GPU-resident S3-FIFO PureCache routing path (0 Python dict/heapq overhead on hits)."""
+        self.wait_layer(layer_idx)
+        num_rows, top_k = ids.shape
+        flat_ids = ids.reshape(-1)
+        res = self.route_with_pure_cache(layer_idx, flat_ids)
+        slots = res.slots.to(torch.int32)
+        hit_mask = res.is_hit.to(torch.bool)
+        if not bool(hit_mask.all().item()):
+            miss_mask = ~hit_mask
+            miss_eids = cast("list[int]", flat_ids[miss_mask].detach().cpu().numpy().tolist())
+            miss_slots = cast("list[int]", slots[miss_mask].detach().cpu().numpy().tolist())
+            seen: set[int] = set()
+            copy_slots: list[int] = []
+            copy_eids: list[int] = []
+            for eid, slot in zip(miss_eids, miss_slots, strict=True):
+                if slot <= 0 or slot in seen:
+                    continue
+                seen.add(slot)
+                copy_slots.append(slot)
+                copy_eids.append(eid)
+            can_batch_slab = (
+                host_slab is not None and self._slab is not None and self._device.type == "cuda"
+            )
+            if can_batch_slab and host_slab is not None and copy_slots:
+                self._copy_slots_from_slab(copy_slots, copy_eids, host_slab, on_dma_stream=False)
+            else:
+                for slot, eid in zip(copy_slots, copy_eids, strict=True):
+                    self._copy_into_slot(
+                        slot,
+                        layer_idx,
+                        eid,
+                        gate_up_host,
+                        down_host,
+                        on_dma_stream=False,
+                        scales=scales,
+                        update_slot_table=False,
+                    )
+            self._misses += len(copy_slots)
+            self._hits += max(0, int(res.is_hit.sum().item()))
+            if int(res.num_evicted.item()) > 0:
+                self._evictions += int(res.num_evicted.item())
+        else:
+            self._hits += int(flat_ids.numel())
+
+        values: torch.Tensor | None = None
+        if indexed_rows is not None and rows.is_cuda:
+            tok_ids = torch.arange(
+                num_rows, dtype=torch.int32, device=rows.device
+            ).repeat_interleave(top_k)
+            values = indexed_rows(
+                rows,
+                tok_ids,
+                self.gate_up,
+                self.down,
+                slots,
+                gate_up_scale=self.gate_up_scale,
+                down_scale=self.down_scale,
+            )
+        if values is None:
+            values = expert_rows_fn(
+                rows.repeat_interleave(top_k, dim=0), self.gate_up, self.down, slots
+            )
+        return _weighted_expert_sum(values, weights, num_rows, top_k, rows.dtype)
 
     def dispatch_exact(
         self,
@@ -1630,6 +1784,27 @@ class PagedExpertPool:
         self._validate_layer(layer_idx)
         if self._source is None:
             self._validate_host(gate_up_host, down_host, scales)
+        if (
+            self._pure_cache_routing
+            and self._pure_cache is not None
+            and not self._owned
+            and not self._pinned
+            and self._source is None
+            and self.host_compute_max_rows == 0
+            and ids.numel() <= self.capacity
+        ):
+            return self._dispatch_with_pure_cache(
+                layer_idx,
+                rows,
+                gate_up_host,
+                down_host,
+                weights,
+                ids,
+                expert_rows_fn,
+                scales=scales,
+                indexed_rows=indexed_rows,
+                host_slab=host_slab,
+            )
         can_batch_slab = (
             host_slab is not None and self._slab is not None and self._device.type == "cuda"
         )
@@ -1656,9 +1831,10 @@ class PagedExpertPool:
                 self._touch(key, scan=scan)
                 hits.append(expert_id)
             elif (
-                not self.fp8
-                and self.host_compute_max_rows > 0
+                self.host_compute_max_rows > 0
                 and len(pos_list) <= self.host_compute_max_rows
+                and self._source is None
+                and (not self.fp8 or scales is not None)
             ):
                 cold_host.append(expert_id)
                 self._misses += 1
@@ -1867,6 +2043,30 @@ class PagedExpertPool:
             and unpinned_cap >= 2
             and host_dma_capable
         )
+        # Pre-stage tiny activation rows for CPU cold experts BEFORE launching GPU hits/DMA,
+        # so CPU AVX-512 GEMV overlaps directly with asynchronous GPU hit compute & H2D DMA.
+        cold_prepared: list[tuple[int, list[int], torch.Tensor]] = []
+        if cold_host:
+            rows_cpu = rows.detach().to("cpu", non_blocking=False)
+            for eid in cold_host:
+                pos_list = positions[eid]
+                tok_indices = [p // top_k for p in pos_list]
+                cold_prepared.append((eid, pos_list, rows_cpu[tok_indices]))
+
+        def _run_cold_host_overlapped() -> None:
+            for eid, pos_list, x_cpu in cold_prepared:
+                idx_t = torch.tensor(pos_list, dtype=torch.long, device=rows.device)
+                vals = self._compute_cold_on_host_from_cpu(
+                    x_cpu,
+                    rows.dtype,
+                    rows.device,
+                    gate_up_host,
+                    down_host,
+                    eid,
+                    scales=scales,
+                )
+                each.index_copy_(0, idx_t, vals)
+
         # Keep a single token's routes in one batch whenever they fit. Splitting
         # hits from misses changes a top-2 BMM into two GEMVs with different
         # FP16 rounding. Stage on the compute stream before reading any slot.
@@ -1912,6 +2112,10 @@ class PagedExpertPool:
                 _run_gpu_group(hits)
                 prev_done.record(compute_stream)
 
+            # Overlap CPU AVX-512 cold-expert compute while GPU executes hits & miss_chunks[0] DMA!
+            if cold_prepared:
+                _run_cold_host_overlapped()
+
             for idx, group in enumerate(miss_chunks):
                 if ready_ev is not None:
                     compute_stream.wait_event(ready_ev)
@@ -1932,13 +2136,9 @@ class PagedExpertPool:
             if hits:
                 _run_gpu_group(hits)
 
-            for eid in cold_host:
-                pos_list = positions[eid]
-                idx_t = torch.tensor(pos_list, dtype=torch.long, device=rows.device)
-                vals = self._compute_cold_on_host(
-                    rows[idx_t // top_k], gate_up_host, down_host, eid
-                )
-                each.index_copy_(0, idx_t, vals)
+            # GPU hit kernels execute asynchronously while CPU computes cold_host via AVX-512!
+            if cold_prepared:
+                _run_cold_host_overlapped()
 
             if gpu_misses:
                 batch_cap = max(1, unpinned_cap)
@@ -1946,15 +2146,6 @@ class PagedExpertPool:
                     protect = {(layer_idx, e) for e in group}
                     _stage_miss_chunk(group, protect=protect, on_dma=False)
                     _run_gpu_group(group)
-
-        if use_async_dma and cold_host:
-            for eid in cold_host:
-                pos_list = positions[eid]
-                idx_t = torch.tensor(pos_list, dtype=torch.long, device=rows.device)
-                vals = self._compute_cold_on_host(
-                    rows[idx_t // top_k], gate_up_host, down_host, eid
-                )
-                each.index_copy_(0, idx_t, vals)
 
         return _weighted_expert_sum(each, weights, num_rows, top_k, rows.dtype)
 

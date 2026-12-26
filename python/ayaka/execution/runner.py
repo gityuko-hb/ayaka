@@ -430,7 +430,9 @@ class ModelRunner:
         self._state_buffers.clear()
         self._state_pool = None
         self._state_checkpoints = None
-        self._sealkv_manager = None
+        if self._sealkv_manager is not None:
+            self._sealkv_manager.close()
+            self._sealkv_manager = None
         self._verify_scratch = None
         self._slot_by_request.clear()
         self._vision_cache.clear()
@@ -831,12 +833,11 @@ class ModelRunner:
 
     def launchable(self, step: StepInput) -> bool:
         """Whether :meth:`launch` can run ``step``: a plain decode step of requests that may
-        run ahead, without images or recurrent state."""
+        run ahead, without images (hybrid GDN ``state_slots`` are safe in FIFO decode order)."""
         if not (
             step.mode is ForwardMode.DECODE
             and step.num_rows == step.num_requests
             and not step.images
-            and not step.state_slots
             and self._verify_scratch is None
             and all(self.can_run_ahead(request_id) for request_id in step.request_ids)
         ):

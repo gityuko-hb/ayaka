@@ -247,8 +247,35 @@ class _SparseMLP(MoEBlock):
         self.shared_expert_gate = Linear(
             config.hidden_size, 1, bias=False, ops=ops, dtype=dtype, device=device
         )
+        self._shared_stream: torch.cuda.Stream | None = None
+
+    def _get_shared_stream(self, device: torch.device) -> torch.cuda.Stream:
+        stream = self._shared_stream
+        if stream is None or stream.device != device:
+            stream = torch.cuda.Stream(device=device)
+            self._shared_stream = stream
+        return stream
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Overlap shared_expert on an auxiliary CUDA stream in parallel with routed MoE
+        # when capturing a non-split CUDA Graph (0 launch overhead) or when routed experts
+        # use an offloaded pool (hides shared_expert behind PCIe DMA / host routing).
+        pool = self._pool
+        in_split_graph = pool is not None and getattr(pool, "graph_split", None) is not None
+        if (
+            x.is_cuda
+            and not in_split_graph
+            and (pool is not None or torch.cuda.is_current_stream_capturing())
+        ):
+            main_stream = torch.cuda.current_stream(x.device)
+            aux_stream = self._get_shared_stream(x.device)
+            aux_stream.wait_stream(main_stream)
+            with torch.cuda.stream(aux_stream):
+                shared_out = torch.sigmoid(self.shared_expert_gate(x)) * self.shared_expert(x)
+            routed_out = super().forward(x)
+            main_stream.wait_stream(aux_stream)
+            shared_out.record_stream(main_stream)
+            return routed_out + shared_out
         return super().forward(x) + torch.sigmoid(self.shared_expert_gate(x)) * self.shared_expert(
             x
         )
@@ -790,6 +817,24 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):  # no
                 raise ModelLoadError(f"unexpected scale tensor {name} for unquantized MoE model")
             self._write_rows(weight_name, 0, tensor.reshape(count * rows, cols))
             return
+        if self.weight_store is not None:
+            store_name = (
+                (
+                    weight_name.removesuffix("_proj") + "_scale"
+                    if weight_name.endswith("_proj")
+                    else name
+                )
+                if is_scale
+                else weight_name
+            )
+            if self.weight_store.holds(store_name):
+                flat = (
+                    tensor.reshape(count * expected_s[1], expected_s[2])
+                    if is_scale
+                    else tensor.reshape(count * rows, cols)
+                )
+                self.weight_store.write_rows(store_name, 0, flat)
+                return
         owner = self.get_submodule(weight_name.rsplit(".", 1)[0])
         if hasattr(owner, "gate_up_scale"):
             if is_scale:
@@ -828,6 +873,14 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):  # no
         if target is None:
             raise ModelLoadError(f"unknown expert projection {weight_name}")
         fused, start, rows = target
+        if self.weight_store is not None:
+            is_scale = name != weight_name
+            store_name = fused.removesuffix("_proj") + "_scale" if is_scale else fused
+            if self.weight_store.holds(store_name):
+                self.weight_store.write_rows(
+                    store_name, start // 128 if is_scale else start, tensor
+                )
+                return
         owner = self.get_submodule(fused.rsplit(".", 1)[0])
         if hasattr(owner, "gate_up_scale"):
             if name != weight_name:

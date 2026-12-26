@@ -17,7 +17,7 @@ Importing this module does not import torch.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from ayaka.core.types import KVLayoutKind
 from ayaka.utils.torch_utils import require_torch, resolve_device
@@ -25,6 +25,8 @@ from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
     from torch import Tensor
+
+    from ayaka.memory.expert_pool import PagedExpertPool
 
 __all__ = [
     "CrossLayerMoEPrefetcher",
@@ -44,7 +46,11 @@ class LookaheadPrediction:
 
 
 class LookaheadCentroidIndex:
-    """Zero-retrain INT8 block centroid index resident in VRAM for 2-layer lookahead prefetch."""
+    """Zero-retrain INT8 block centroid index resident in VRAM for 2-layer lookahead prefetch.
+
+    Includes MFlashKV-style per-layer adaptive cache bonus so prefetch scoring dynamically
+    favors blocks already resident in GPU cache when I/O misses exceed the per-step target.
+    """
 
     def __init__(
         self,
@@ -54,6 +60,7 @@ class LookaheadCentroidIndex:
         num_kv_heads: int,
         head_dim: int,
         device: Any = "cpu",
+        initial_cache_bonus: float = 0.0,
     ) -> None:
         self.num_layers = require_int(num_layers, "num_layers", minimum=1)
         self.max_blocks = require_int(max_blocks, "max_blocks", minimum=2)
@@ -68,10 +75,34 @@ class LookaheadCentroidIndex:
         self._scales_fp16: Tensor = torch.zeros(
             (num_layers, max_blocks, num_kv_heads), dtype=torch.float16, device=dev
         )
+        self._layer_bonus: list[float] = [max(0.0, float(initial_cache_bonus))] * num_layers
 
     @property
     def nbytes(self) -> int:
         return int(self._centroids_i8.nbytes + self._scales_fp16.nbytes)
+
+    def layer_bonus(self, layer_id: int) -> float:
+        """Return the current adaptive cache-residency score bonus for ``layer_id``."""
+        return self._layer_bonus[layer_id]
+
+    def update_adaptive_bonus(
+        self,
+        layer_id: int,
+        observed_misses: int,
+        target_misses: int,
+        *,
+        step: float = 0.05,
+        max_bonus: float = 2.0,
+    ) -> float:
+        """Adjust ``layer_id``'s cache bonus to keep I/O read misses within ``target_misses``."""
+        cur = self._layer_bonus[layer_id]
+        if observed_misses > target_misses:
+            overshoot = (observed_misses - target_misses) / max(1, target_misses)
+            cur = min(max_bonus, cur + step * min(4.0, 1.0 + overshoot))
+        elif observed_misses < target_misses and cur > 0.0:
+            cur = max(0.0, cur - step * 0.5)
+        self._layer_bonus[layer_id] = cur
+        return cur
 
     def update_from_raw_blocks(
         self,
@@ -80,21 +111,37 @@ class LookaheadCentroidIndex:
         raw_k: Tensor,
         *,
         layout: KVLayoutKind = KVLayoutKind.NHD,
+        dst_block_ids: Tensor | None = None,
     ) -> None:
-        """Compute symmetric INT8 block-mean centroids from raw K blocks on-device (0 sync)."""
+        """Compute symmetric INT8 block-mean centroids from raw K blocks on-device (0 sync).
+
+        When ``dst_block_ids`` is given (e.g. sealed block IDs written during sealing), the
+        computed centroids are stored at ``dst_block_ids`` instead of ``block_ids``.
+        """
         torch = require_torch(capability="lookahead")
-        ids = block_ids.to(device=self._device, dtype=torch.long).reshape(-1)
-        if ids.numel() == 0:
+        src_ids = block_ids.to(device=self._device, dtype=torch.long).reshape(-1)
+        if src_ids.numel() == 0:
             return
-        k_sel = raw_k.index_select(0, ids).float()
+        dst_ids = (
+            src_ids
+            if dst_block_ids is None
+            else dst_block_ids.to(device=self._device, dtype=torch.long).reshape(-1)
+        )
+        valid = (dst_ids >= 0) & (dst_ids < self.max_blocks)
+        if not bool(valid.all()):
+            src_ids = src_ids[valid]
+            dst_ids = dst_ids[valid]
+            if src_ids.numel() == 0:
+                return
+        k_sel = raw_k.to(device=self._device).index_select(0, src_ids).float()
         # NHD: [N, block_size, H_kv, D] -> mean over dim 1
         # HND: [N, H_kv, block_size, D] -> mean over dim 2
         mean_k = k_sel.mean(dim=1) if layout is KVLayoutKind.NHD else k_sel.mean(dim=2)
         amax = mean_k.abs().amax(dim=-1).clamp(min=1e-6)  # [N, H_kv]
         scale = amax / 127.0
         q_i8 = (mean_k / scale.unsqueeze(-1)).round().clamp(-127.0, 127.0).to(torch.int8)
-        self._centroids_i8[layer_id, ids] = q_i8
-        self._scales_fp16[layer_id, ids] = scale.to(torch.float16)
+        self._centroids_i8[layer_id, dst_ids] = q_i8
+        self._scales_fp16[layer_id, dst_ids] = scale.to(torch.float16)
 
     def predict_top_k_cold(
         self,
@@ -107,8 +154,10 @@ class LookaheadCentroidIndex:
         sink_blocks: int = 8,
         window_blocks: int = 16,
         cofetch_next: bool = True,
+        resident_mask: Tensor | None = None,
+        cache_bonus: float | None = None,
     ) -> LookaheadPrediction:
-        """Score INT8 centroids for ``layer_id`` and return Top-K cold block indices.
+        """Score INT8 centroids for ``layer_id`` on-device (0 sync) and return Top-K cold blocks.
 
         ``q_approx`` has shape ``[batch, num_heads, head_dim]`` (projected from ``h_{L-2}``).
         Only middle blocks strictly outside ``[0, sink_blocks)`` and
@@ -116,6 +165,7 @@ class LookaheadCentroidIndex:
         """
         torch = require_torch(capability="lookahead")
         require_int(top_k, "top_k", minimum=1)
+        dev = self._device
         batch, num_heads, head_dim = (
             int(q_approx.shape[0]),
             int(q_approx.shape[1]),
@@ -123,65 +173,92 @@ class LookaheadCentroidIndex:
         )
         group_size = num_heads // self.num_kv_heads
         # Average query heads per KV head group for ultra-fast GQA centroid scoring
-        q_kv = q_approx.float().reshape(batch, self.num_kv_heads, group_size, head_dim).mean(dim=2)
+        q_kv = (
+            q_approx.to(device=dev, dtype=torch.float32)
+            .reshape(batch, self.num_kv_heads, group_size, head_dim)
+            .mean(dim=2)
+        )
         max_cols = int(block_table.shape[1])
         max_out = top_k * (2 if cofetch_next else 1)
-        out_idx = torch.full((batch, max_out), -1, dtype=torch.int32, device=self._device)
-        out_cnt = torch.zeros((batch,), dtype=torch.int32, device=self._device)
+        out_idx = torch.full((batch, max_out), -1, dtype=torch.int32, device=dev)
+        out_cnt = torch.zeros((batch,), dtype=torch.int32, device=dev)
+        if batch == 0 or max_cols == 0:
+            return LookaheadPrediction(cold_block_indices=out_idx, cold_counts=out_cnt)
+
+        bt_dev = block_table.to(device=dev, dtype=torch.long)
+        nblks_dev = kv_num_blocks.to(device=dev, dtype=torch.long).clamp(max=max_cols)
+        cold_hi = (nblks_dev - window_blocks).clamp(min=sink_blocks)  # [B]
+        cols = torch.arange(max_cols, device=dev, dtype=torch.long).unsqueeze(0)  # [1, C]
+        phys = bt_dev.abs()
+        valid = (
+            (cols >= sink_blocks)
+            & (cols < cold_hi.unsqueeze(1))
+            & (phys > 0)
+            & (phys < self.max_blocks)
+        )
+        safe_phys = torch.where(valid, phys, 0)
 
         c_layer = self._centroids_i8[layer_id]  # [max_blocks, H_kv, D]
         s_layer = self._scales_fp16[layer_id].float()  # [max_blocks, H_kv]
-        bt_arr = block_table.detach().cpu()
-        nblks_arr = kv_num_blocks.detach().cpu()
-        bt_cpu = [[int(bt_arr[r, c].item()) for c in range(max_cols)] for r in range(batch)]
-        nblks_cpu = [int(nblks_arr[r].item()) for r in range(batch)]
+        # Vectorized gather + dequant + dot product across [B, C, H_kv, D] with 0 CPU sync.
+        c_sub = c_layer[safe_phys].float() * s_layer[safe_phys].unsqueeze(-1)
+        scores = torch.einsum("bnhd,bhd->bn", c_sub, q_kv)  # [B, C]
+        eff_bonus = self._layer_bonus[layer_id] if cache_bonus is None else float(cache_bonus)
+        if resident_mask is not None and eff_bonus != 0.0:
+            scores = scores + eff_bonus * resident_mask.to(device=dev, dtype=torch.float32)
+        scores = scores.masked_fill(~valid, float("-inf"))
 
-        for b in range(batch):
-            total_b = min(int(nblks_cpu[b]), max_cols)
-            cold_hi = max(sink_blocks, total_b - window_blocks)
-            if cold_hi <= sink_blocks:
-                continue
-            row_bt = bt_cpu[b]
-            cold_logical = list(range(sink_blocks, cold_hi))
-            phys_ids = [abs(int(row_bt[idx])) for idx in cold_logical]
-            valid_pairs = [
-                (idx, pid)
-                for idx, pid in zip(cold_logical, phys_ids, strict=True)
-                if 0 < pid < self.max_blocks
-            ]
-            if not valid_pairs:
-                continue
-            pids_t = torch.tensor(
-                [p for _, p in valid_pairs], dtype=torch.long, device=self._device
-            )
-            c_sub = c_layer.index_select(0, pids_t).float() * s_layer.index_select(
-                0, pids_t
-            ).unsqueeze(-1)
-            # [num_cold, H_kv, D] dot [H_kv, D] -> [num_cold]
-            scores = torch.einsum("nhd,hd->n", c_sub, q_kv[b])
-            k_eff = min(top_k, len(valid_pairs))
-            top_pos = torch.topk(scores, k=k_eff, largest=True).indices.detach().cpu().tolist()
-            selected: list[int] = []
-            seen: set[int] = set()
-            for pos in top_pos:
-                l_idx = valid_pairs[int(pos)][0]
-                if l_idx not in seen:
-                    seen.add(l_idx)
-                    selected.append(l_idx)
-                if cofetch_next and (l_idx + 1) < cold_hi and (l_idx + 1) not in seen:
-                    seen.add(l_idx + 1)
-                    selected.append(l_idx + 1)
-            sel_n = min(len(selected), max_out)
-            if sel_n > 0:
-                out_idx[b, :sel_n] = torch.tensor(
-                    selected[:sel_n], dtype=torch.int32, device=self._device
-                )
-                out_cnt[b] = sel_n
+        k_eff = min(top_k, max_cols)
+        top_vals, top_pos = torch.topk(scores, k=k_eff, dim=-1, largest=True)
+        top_valid = torch.isfinite(top_vals)  # [B, k_eff]
+        primary = torch.where(top_valid, top_pos.to(torch.int32), -1)  # [B, k_eff]
+
+        if not cofetch_next:
+            out_idx[:, :k_eff] = primary
+            out_cnt = top_valid.sum(dim=-1, dtype=torch.int32)
+            return LookaheadPrediction(cold_block_indices=out_idx, cold_counts=out_cnt)
+
+        # Interleave [l_idx, l_idx + 1] for successor co-fetch completely on-device.
+        nxt_pos = top_pos + 1
+        nxt_in_range = top_valid & (nxt_pos < cold_hi.unsqueeze(1))
+        # Deduplicate successor against primary picks and earlier successors on-device.
+        cand = torch.stack([primary, torch.where(nxt_in_range, nxt_pos.to(torch.int32), -1)], dim=2)
+        cand = cand.reshape(batch, 2 * k_eff)  # [B, 2*k_eff]
+        cand_valid = cand >= 0
+        # Mark first occurrence of each candidate index per row: eq_prev[b, i, j] for j < i.
+        n_cand = cand.shape[1]
+        c_idx = torch.arange(n_cand, device=dev)
+        earlier = c_idx[:, None] > c_idx[None, :]  # [n_cand, n_cand]
+        dup = ((cand.unsqueeze(2) == cand.unsqueeze(1)) & earlier.unsqueeze(0)).any(dim=2)
+        keep = cand_valid & ~dup
+        # Compact kept entries to the front of each row via stable sort on (~keep).
+        order = torch.argsort((~keep).to(torch.int8), dim=-1, stable=True)
+        compacted = torch.gather(cand, 1, order)
+        compacted_valid = torch.gather(keep, 1, order)
+        compacted = torch.where(compacted_valid, compacted, -1)
+        out_idx[:, :n_cand] = compacted
+        out_cnt = compacted_valid.sum(dim=-1, dtype=torch.int32)
         return LookaheadPrediction(cold_block_indices=out_idx, cold_counts=out_cnt)
 
 
 class CrossLayerMoEPrefetcher:
     """Zero-retrain cross-layer MoE router predictor (``gate_{L+1}(h_L)``)."""
+
+    @staticmethod
+    def predict_next_layer_expert_ids(
+        hidden_l: Tensor,
+        next_router_weight: Tensor,
+        *,
+        top_k: int,
+        prefetch_extra: int = 2,
+    ) -> Tensor:
+        """Predict top ``top_k + prefetch_extra`` expert IDs on-device (0 host sync)."""
+        torch = require_torch(capability="lookahead")
+        with torch.no_grad():
+            logits = torch.matmul(hidden_l.to(next_router_weight.dtype), next_router_weight.t())
+            k_sel = min(int(next_router_weight.shape[0]), top_k + max(0, prefetch_extra))
+            _, top_ids = torch.topk(logits, k=k_sel, dim=-1)
+            return top_ids.to(torch.int32)
 
     @staticmethod
     def predict_next_layer_experts(
@@ -192,12 +269,41 @@ class CrossLayerMoEPrefetcher:
         prefetch_extra: int = 2,
     ) -> list[int]:
         """Predict distinct expert IDs likely needed at Layer ``L + 1`` from ``h_L``."""
-        torch = require_torch(capability="lookahead")
-        with torch.no_grad():
-            logits = torch.matmul(hidden_l.to(next_router_weight.dtype), next_router_weight.t())
-            k_sel = min(int(next_router_weight.shape[0]), top_k + max(0, prefetch_extra))
-            _, top_ids = torch.topk(logits, k=k_sel, dim=-1)
-            return sorted({int(x) for x in top_ids.reshape(-1).detach().cpu().tolist()})
+        top_ids = CrossLayerMoEPrefetcher.predict_next_layer_expert_ids(
+            hidden_l,
+            next_router_weight,
+            top_k=top_k,
+            prefetch_extra=prefetch_extra,
+        )
+        raw_ids = cast("list[int]", top_ids.reshape(-1).detach().cpu().numpy().tolist())
+        return sorted({int(x) for x in raw_ids})
+
+    @staticmethod
+    def schedule_next_layer_prefetch(
+        pool: PagedExpertPool,
+        next_layer_idx: int,
+        hidden_l: Tensor,
+        next_router_weight: Tensor,
+        gate_up_host: Tensor,
+        down_host: Tensor,
+        *,
+        top_k: int,
+        prefetch_extra: int = 2,
+        scales: tuple[Tensor, Tensor] | None = None,
+        host_slab: Tensor | None = None,
+    ) -> int:
+        """Predict Layer ``L + 1`` experts from ``h_L`` and launch async DMA prefetch."""
+        return pool.prefetch_next_layer(
+            next_layer_idx,
+            hidden_l,
+            next_router_weight,
+            gate_up_host,
+            down_host,
+            top_k=top_k,
+            prefetch_extra=prefetch_extra,
+            scales=scales,
+            host_slab=host_slab,
+        )
 
 
 @dataclass(frozen=True, slots=True)

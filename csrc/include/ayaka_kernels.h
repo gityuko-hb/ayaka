@@ -924,6 +924,25 @@ AYAKA_API int32_t ayaka_cpu_lut3_linear(
     int32_t num_threads
 );
 
+/* AVX-512F / AVX2+FMA zero-copy block-128x128 FP8 E4M3FN CPU GEMV/small-batch GEMM.
+ * x:      [M, K] float32 contiguous
+ * w_fp8:  [N, K] uint8_t (IEEE FP8 E4M3FN) contiguous (read directly from host RAM)
+ * scales: [(N+127)/128, (K+127)/128] float32 block-128x128 scales
+ * bias:   optional [N] float32 (or NULL)
+ * out:    [M, N] float32 contiguous
+ */
+AYAKA_API int32_t ayaka_cpu_fp8_block128_gemv(
+    const float* x,
+    const uint8_t* w_fp8,
+    const float* scales,
+    const float* bias,
+    float* out,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t num_threads
+);
+
 AYAKA_API int32_t ayaka_numa_physical_cores(void);
 AYAKA_API int32_t ayaka_pin_current_thread(int32_t logical_core);
 

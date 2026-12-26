@@ -15,8 +15,10 @@
 #include <string.h>
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -109,6 +111,41 @@ static inline float bf16_to_f32_scalar(uint16_t b) {
     float f;
     memcpy(&f, &u, sizeof(f));
     return f;
+}
+
+void fp8_block128_gemv_rows_scalar(
+    const float* x,
+    const uint8_t* w_fp8,
+    const float* scales,
+    const float* bias,
+    float* out,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t n_begin,
+    int32_t n_end
+) {
+    const float* lut = ayaka_cpu::fp8_e4m3_lut();
+    const int32_t k_blocks = (K + 127) / 128;
+    for (int32_t n = n_begin; n < n_end; ++n) {
+        const uint8_t* w_row = w_fp8 + static_cast<int64_t>(n) * K;
+        const float* sc_row = scales + static_cast<int64_t>(n / 128) * k_blocks;
+        const float b = bias ? bias[n] : 0.0f;
+        for (int32_t m = 0; m < M; ++m) {
+            const float* xm = x + static_cast<int64_t>(m) * K;
+            float total = b;
+            for (int32_t kb = 0; kb < k_blocks; ++kb) {
+                const int32_t k_start = kb * 128;
+                const int32_t k_end = std::min(K, k_start + 128);
+                float grp = 0.0f;
+                for (int32_t k = k_start; k < k_end; ++k) {
+                    grp += xm[k] * lut[w_row[k]];
+                }
+                total += grp * sc_row[kb];
+            }
+            out[static_cast<int64_t>(m) * N + n] = total;
+        }
+    }
 }
 
 void bf16_gemv_rows_scalar(
@@ -392,4 +429,67 @@ AYAKA_API int32_t ayaka_cpu_lut3_linear(
     return 0;
 }
 
+AYAKA_API int32_t ayaka_cpu_fp8_block128_gemv(
+    const float* x,
+    const uint8_t* w_fp8,
+    const float* scales,
+    const float* bias,
+    float* out,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t num_threads
+) {
+    if (!x || !w_fp8 || !scales || !out || M <= 0 || N <= 0 || K <= 0) {
+        return -1;
+    }
+    const int32_t level = ayaka_cpu_simd_level();
+    auto work = [=](int32_t n_begin, int32_t n_end) {
+#if defined(__x86_64__) || defined(_M_X64)
+        if (level >= 2) {
+            ayaka_cpu::fp8_block128_gemv_rows_avx512(
+                x, w_fp8, scales, bias, out, M, N, K, n_begin, n_end);
+            return;
+        }
+#endif
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+        if (level >= 1) {
+            ayaka_cpu::fp8_block128_gemv_rows_avx2(
+                x, w_fp8, scales, bias, out, M, N, K, n_begin, n_end);
+            return;
+        }
+#endif
+        fp8_block128_gemv_rows_scalar(x, w_fp8, scales, bias, out, M, N, K, n_begin, n_end);
+    };
+    get_pool().run(num_threads, N, work);
+    return 0;
+}
+
 }  // extern "C"
+
+namespace ayaka_cpu {
+
+const float* fp8_e4m3_lut() {
+    static const struct InitLut {
+        float table[256];
+        InitLut() {
+            for (int i = 0; i < 256; ++i) {
+                const int sign = (i >> 7) & 1;
+                const int exp = (i >> 3) & 0xF;
+                const int mant = i & 0x7;
+                float val = 0.0f;
+                if (exp == 15 && mant == 7) {
+                    val = std::numeric_limits<float>::quiet_NaN();
+                } else if (exp == 0) {
+                    val = std::ldexp(static_cast<float>(mant), -9);
+                } else {
+                    val = std::ldexp(static_cast<float>(8 + mant), exp - 10);
+                }
+                table[i] = sign ? -val : val;
+            }
+        }
+    } kLut;
+    return kLut.table;
+}
+
+}  // namespace ayaka_cpu
