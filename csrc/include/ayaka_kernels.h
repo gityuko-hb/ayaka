@@ -121,7 +121,21 @@ AYAKA_API int32_t ayaka_reshape_and_cache(
     void* stream
 );
 
-/* Fused CUDA-Graph-safe SphereIndex centroid scoring + top-k + 1-hop co-fetch.
+/* Signed SphereIndex. Centers in original coordinates, optional FP16
+ * [pool,2] radii. Positive IDs index raw, negative IDs index sealed by
+ * magnitude. Zero is padding. top_k includes successors. Counts of -1
+ * signal full attention, -2 invalid metadata. Output indices are logical. */
+AYAKA_API int32_t ayaka_sphere_select_signed(
+    const void* queries, const void* raw, const void* sealed,
+    const void* raw_radii, const void* sealed_radii, const int32_t* table,
+    const int32_t* lengths, int32_t* indices, int32_t* counts,
+    int32_t batch, int32_t width, int32_t dim, int32_t top_k,
+    int32_t sink, int32_t local, int32_t capacity, int32_t dtype,
+    int32_t raw_size, int32_t sealed_size, int32_t rope_dim,
+    int32_t cofetch, float beta, void* stream
+);
+
+/* Legacy positive-only CUDA-Graph-safe SphereIndex centroid scoring + top-k + 1-hop co-fetch.
  * queries:       [batch, dim] float32 (or BF16/FP16 via dtype)
  * centroids:     [num_pool_blocks, dim] in same dtype
  * block_table:   [batch, max_blocks] int32 physical block IDs

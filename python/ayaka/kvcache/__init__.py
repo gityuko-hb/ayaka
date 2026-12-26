@@ -84,6 +84,7 @@ if TYPE_CHECKING:
         apply_successor_cofetch,
         build_sphere_index,
         sphere_score_blocks,
+        sphere_upper_bounds,
     )
     from ayaka.kvcache.state_slots import (
         PADDING_STATE_SLOT,
@@ -216,6 +217,7 @@ __all__ = [
     "sealkv_unseal_reference",
     "snapshot_bytes_per_token",
     "sphere_score_blocks",
+    "sphere_upper_bounds",
 ]
 
 _EXPORTS = {
@@ -292,6 +294,7 @@ _EXPORTS = {
         "apply_successor_cofetch",
         "build_sphere_index",
         "sphere_score_blocks",
+        "sphere_upper_bounds",
     ),
     "state_slots": (
         "PADDING_STATE_SLOT",

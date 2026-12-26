@@ -1047,6 +1047,7 @@ class SealKVPool:
         self._spec = spec
         self._num_raw_blocks = num_raw_blocks
         self._num_sealed_blocks = num_sealed_blocks
+        self._sphere_blocks = 0
 
         raw_dtype = spec.dtype.torch_dtype
         if spec.layout is KVLayoutKind.NHD:
@@ -1425,6 +1426,88 @@ class SealKVPool:
         buf.raw_k[dst_ids] = rec_k
         buf.raw_v[dst_ids] = rec_v
 
+    def enable_sphere(self, blocks: int) -> None:
+        """Opt in before graph capture. Keep raw sink and window pages unconditionally."""
+        self._sphere_blocks = require_int(blocks, "sphere_blocks", minimum=0)
+
+    def _rank_sealed(
+        self,
+        buf: SealKVBuffers,
+        q: Tensor,
+        table: Tensor,
+        lengths: Tensor,
+        owners: Tensor | None = None,
+    ) -> Tensor:
+        """Select logical sealed pages per query. Always keep raw pages and physical positions.
+
+        Rebuild point summaries from live records so promotion and RDMA cannot leave
+        stale summaries. Head means are used only for ranking. The radius covers
+        the whole head (rope_dim=0). Fall back to full for oversized scratch.
+        """
+        from ayaka.ops.backends.cuda import kernels
+
+        torch = require_torch(capability="sealkv")
+        rows, _, dim = q.shape
+        batch, width = table.shape
+        cap = self._sphere_blocks
+        if (
+            not cap
+            or width <= cap
+            or width * 5 > 49152
+            or not rows
+            or batch * width * self._spec.num_kv_heads * dim * 16 > 2**21
+            or rows * width > 2**22
+            or not kernels.has_signed_sphere()
+        ):
+            return table if owners is None else table.index_select(0, owners)
+        flat = table.reshape(-1)
+        records = buf.sealed_k.index_select(0, (-flat).clamp_min(0))
+        keys = _unpack_records(records, buf.signs, dim, buf.k_bits, self._tables[buf.k_bits]).mean(
+            2
+        )
+        rotated = walsh_hadamard_transform(keys.mean(1) * buf.signs)
+        scale = rotated.abs().amax(-1, keepdim=True) / 7
+        scale = torch.where(scale > 0, scale, 1.0)
+        center = (
+            walsh_hadamard_transform((rotated / scale).round().clamp(-7, 7) * scale) * buf.signs
+        )
+        radius = (keys - center[:, None]).square().sum(-1).amax(1).sqrt()
+        half = radius.half()
+        upper = torch.where(
+            half.float() < radius, torch.nextafter(half, torch.full_like(half, float("inf"))), half
+        )
+        radii = torch.stack((torch.zeros_like(upper), upper), dim=-1)
+        # Compact temporary summary rows use negative IDs starting at -1.
+        ids = -torch.arange(1, flat.numel() + 1, dtype=torch.int32, device=q.device).reshape_as(
+            table
+        )
+        ids = torch.where(table < 0, ids, 0)
+        if owners is not None:
+            ids = ids.index_select(0, owners)
+            table = table.index_select(0, owners)
+        padded = torch.cat((center.new_zeros((1, dim)), center))
+        margins = torch.cat((radii.new_zeros((1, 2)), radii))
+        selected = table.new_empty((rows, cap))
+        counts = table.new_empty(rows)
+        nblocks = ((lengths + 15) // 16).clamp(0, width).int()
+        kernels.sphere_topk_cofetch(
+            q.float().mean(1),
+            padded,
+            ids,
+            nblocks,
+            selected,
+            counts,
+            top_k=cap,
+            sink_blocks=0,
+            local_blocks=0,
+            sealed_centroids=padded,
+            sealed_radii=margins,
+        )
+        # Scatter padding to a separate sentinel column. Never overwrite position zero.
+        mask = torch.zeros((rows, width + 1), device=q.device, dtype=torch.bool)
+        mask.scatter_(1, selected.long() + 1, True)
+        return torch.where(mask[:, 1:] | (table >= 0) | (counts[:, None] < 0), table, 0)
+
     def decode_attend(
         self,
         layer_id: int,
@@ -1459,6 +1542,8 @@ class SealKVPool:
                     if sinks is not None and sinks.dtype != torch.float32
                     else (sinks.contiguous() if sinks is not None else None)
                 )
+                if self._sphere_blocks:
+                    bt = self._rank_sealed(buf, q_c, bt, lens)
                 po, pm, pl = partial_o, partial_m, partial_l
                 if num_splits > 1 and (po is None or pm is None or pl is None):
                     batch, heads, dim = int(q_c.shape[0]), int(q_c.shape[1]), int(q_c.shape[2])
@@ -1554,7 +1639,8 @@ class SealKVPool:
                 raw_k = buf.raw_k if nhd else buf.raw_k.permute(0, 2, 1, 3)
                 raw_v = buf.raw_v if nhd else buf.raw_v.permute(0, 2, 1, 3)
                 if (
-                    sinks_f32 is None
+                    not self._sphere_blocks
+                    and sinks_f32 is None
                     and window is None
                     and q_c.dtype in (torch.float16, torch.bfloat16)
                     and q_c.dtype == raw_k.dtype
@@ -1613,6 +1699,14 @@ class SealKVPool:
                         sinks=sinks_f32,
                     )
                     return
+                if (
+                    self._sphere_blocks
+                    and bt.size(1) > self._sphere_blocks
+                    and q_c.size(0) * bt.size(1) <= 2**22
+                ):
+                    lens = torch.minimum(lens.index_select(0, req_row), pos + 1)
+                    bt = self._rank_sealed(buf, q_c, bt, lens, req_row)
+                    req_row = torch.arange(q_c.size(0), device=q_c.device, dtype=torch.int32)
                 cuda_kernels.sealkv_paged_ragged_attention(
                     q_c,
                     buf.raw_k,

@@ -55,6 +55,7 @@ class DeviceConfig(ConfigMixin):
         reprofile: Force a fresh GPU start-up measurement even when a matching cached
             :class:`~ayaka.engine.profile.StartupProfile` exists on disk.
         piecewise_graph: Capture dense Llama and Qwen2 prefill/mixed MLP segments on CUDA.
+        sphere_blocks: Optional sparse sealed-block budget per query on CUDA (0 disables).
 
     Raises:
         TypeError: If a field has the wrong type (a raw string for ``dtype``, a
@@ -73,6 +74,7 @@ class DeviceConfig(ConfigMixin):
     vision_load: Literal["eager", "lazy"] = "eager"
     reprofile: bool = False
     piecewise_graph: bool = False
+    sphere_blocks: int = 0
 
     def __post_init__(self) -> None:
         require_text(self.device, "device.device")
@@ -82,6 +84,14 @@ class DeviceConfig(ConfigMixin):
                 "device.device",
                 "GRAPH_NEEDS_CUDA",
                 "piecewise graphs require CUDA",
+            )
+        if type(self.sphere_blocks) is not int or self.sphere_blocks < 0:
+            raise ValueError("sphere_blocks must be a nonnegative integer")
+        if self.sphere_blocks and self.device_type != "cuda":
+            raise ConfigError(
+                "device.device",
+                "GRAPH_NEEDS_CUDA",
+                "sparse attention requires CUDA",
             )
         if _DEVICE.fullmatch(self.device) is None:
             raise ConfigError(

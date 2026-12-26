@@ -148,6 +148,7 @@ class ModelRunner:
         controller: DraftController | None = None,
         max_in_flight: int = 1,
         piecewise_graph: bool = False,
+        sphere_blocks: int = 0,
     ) -> None:
         self._model = model
         self._sampler = Sampler(model.ops.sampling)
@@ -203,6 +204,10 @@ class ModelRunner:
                 and len(model.layers)
             ):
                 self.piecewise = PiecewiseDecoder(model, max_rows, self._device)
+        if sphere_blocks:
+            if self._sealkv_manager is None:
+                raise ValueError("SphereIndex requires SealKV")
+            self._sealkv_manager.pool.enable_sphere(sphere_blocks)
         self._vision_cache: OrderedDict[str, torch.Tensor] = OrderedDict()
         self._spec = SpeculationState(
             self._constraints,

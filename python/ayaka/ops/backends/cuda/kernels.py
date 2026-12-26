@@ -39,6 +39,7 @@ __all__ = [
     "gdn_commit_factors",
     "gdn_verify_factor",
     "has_sealkv_pairs",
+    "has_signed_sphere",
     "is_available",
     "lut2_gemm",
     "lut3_linear",
@@ -147,6 +148,9 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         c_vp,
     ]
     lib.ayaka_sphere_topk_cofetch.restype = c_i32
+    if hasattr(lib, "ayaka_sphere_select_signed"):
+        lib.ayaka_sphere_select_signed.argtypes = [c_vp] * 9 + [c_i32] * 12 + [ctypes.c_float, c_vp]
+        lib.ayaka_sphere_select_signed.restype = c_i32
 
     lib.ayaka_paged_decode_splitkv.argtypes = [
         c_vp,
@@ -650,6 +654,11 @@ def has_sealkv_pairs() -> bool:
     )
 
 
+def has_signed_sphere() -> bool:
+    lib = _load_library()
+    return lib is not None and hasattr(lib, "ayaka_sphere_select_signed")
+
+
 def is_available() -> bool:
     """Return ``True`` when the compiled native CUDA kernel library can be loaded."""
     return _load_library() is not None
@@ -837,38 +846,99 @@ def sphere_topk_cofetch(
     top_k: int,
     sink_blocks: int,
     local_blocks: int,
+    sealed_centroids: Tensor | None = None,
+    radii: Tensor | None = None,
+    sealed_radii: Tensor | None = None,
+    rope_dim: int = 0,
+    beta: float = 0.10,
+    cofetch: bool = True,
 ) -> None:
-    """CUDA-Graph-safe centroid scoring + top-k + 1-hop co-fetch into static buffers."""
+    """Rank recovered centers plus beta times the split radius margin.
+
+    Positive IDs address raw rows and negatives address sealed rows. Zero
+    means padding. The sparse budget includes successors. A count of -1
+    requests full attention, -2 denotes invalid metadata. Never prune using
+    this ranking score. Radii may be omitted for point summaries.
+    """
     lib = _require_lib()
     torch = require_torch(capability="ops.cuda")
-    q_c = queries.contiguous()
-    c_c = centroids.contiguous()
-    bt_c = block_table.to(dtype=torch.int32).contiguous()
-    nb_c = kv_num_blocks.to(dtype=torch.int32).contiguous()
-    batch, max_blocks = int(bt_c.shape[0]), int(bt_c.shape[1])
-    dim = int(q_c.shape[-1])
-    max_selected = int(out_indices.shape[1])
-    rc = int(
-        lib.ayaka_sphere_topk_cofetch(
-            ctypes.c_void_p(q_c.data_ptr()),
-            ctypes.c_void_p(c_c.data_ptr()),
-            ctypes.c_void_p(bt_c.data_ptr()),
-            ctypes.c_void_p(nb_c.data_ptr()),
-            ctypes.c_void_p(out_indices.data_ptr()),
-            ctypes.c_void_p(out_counts.data_ptr()),
-            batch,
-            max_blocks,
-            dim,
-            int(top_k),
-            int(sink_blocks),
-            int(local_blocks),
-            max_selected,
-            _dtype_code(q_c),
-            ctypes.c_void_p(_current_stream_ptr(q_c)),
-        )
+    if not hasattr(lib, "ayaka_sphere_select_signed"):
+        raise BackendError("signed SphereIndex requires rebuilding the CUDA library")
+    if queries.ndim != 2 or not queries.is_cuda or block_table.ndim != 2:
+        raise ValueError("expected CUDA queries [batch,D] and table [batch,width]")
+    batch, dim = queries.shape
+    if (
+        min(top_k, sink_blocks, local_blocks, rope_dim) < 0
+        or rope_dim > dim
+        or not 0 <= beta < float("inf")
+    ):
+        raise ValueError("invalid SphereIndex parameters")
+    if (
+        block_table.size(0) != batch
+        or kv_num_blocks.shape != (batch,)
+        or out_counts.shape != (batch,)
+        or out_indices.ndim != 2
+        or out_indices.size(0) != batch
+    ):
+        raise ValueError("inconsistent SphereIndex batch")
+    for tensor in (block_table, kv_num_blocks, out_indices, out_counts):
+        if (
+            tensor.dtype != torch.int32
+            or not tensor.is_contiguous()
+            or tensor.device != queries.device
+        ):
+            raise ValueError("expected contiguous int32 table and outputs on query device")
+    for pool, radius in ((centroids, radii), (sealed_centroids, sealed_radii)):
+        if pool is None:
+            if radius is not None:
+                raise ValueError("radii require centroids")
+            continue
+        if (
+            pool.device != queries.device
+            or pool.dtype != queries.dtype
+            or pool.ndim != 2
+            or pool.size(1) != dim
+            or not pool.is_contiguous()
+        ):
+            raise ValueError("expected contiguous recovered centroids matching queries")
+        if radius is not None and (
+            radius.device != queries.device
+            or radius.dtype != torch.float16
+            or radius.shape != (pool.size(0), 2)
+            or not radius.is_contiguous()
+        ):
+            raise ValueError("expected contiguous FP16 radii [pool,2]")
+    q = queries.contiguous()
+    buffers = (
+        q,
+        centroids,
+        sealed_centroids,
+        radii,
+        sealed_radii,
+        block_table,
+        kv_num_blocks,
+        out_indices,
+        out_counts,
+    )
+    rc = lib.ayaka_sphere_select_signed(
+        *(None if t is None else ctypes.c_void_p(t.data_ptr()) for t in buffers),
+        batch,
+        block_table.size(1),
+        dim,
+        top_k,
+        sink_blocks,
+        local_blocks,
+        out_indices.size(1),
+        _dtype_code(q),
+        centroids.size(0),
+        0 if sealed_centroids is None else sealed_centroids.size(0),
+        rope_dim,
+        int(cofetch),
+        beta,
+        ctypes.c_void_p(_current_stream_ptr(q)),
     )
     if rc != 0:
-        raise BackendError(f"ayaka_sphere_topk_cofetch failed with status {rc}")
+        raise BackendError(f"ayaka_sphere_select_signed failed with status {rc}")
 
 
 def paged_decode_splitkv(

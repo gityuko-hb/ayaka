@@ -297,6 +297,12 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         help="capture dense Llama and Qwen2 prefill MLPs on CUDA",
     )
     where.add_argument(
+        "--sphere-blocks",
+        type=int,
+        default=0,
+        help="optional sparse sealed-block budget per query (0 disables)",
+    )
+    where.add_argument(
         "--graph-buckets",
         default=None,
         metavar="LIST",
