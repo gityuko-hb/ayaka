@@ -21,9 +21,11 @@ from ayaka.core.params import SamplingParams  # noqa: E402
 from ayaka.core.request import GenerateRequest  # noqa: E402
 from ayaka.core.types import RequestId  # noqa: E402
 from ayaka.engine.build import build_engine, plan_engine  # noqa: E402
+from ayaka.engine.weight_placement import place_weights  # noqa: E402
 from ayaka.layers.embedding.token import TokenEmbedding  # noqa: E402
 from ayaka.layers.ffn.moe import MoEBlock, paged_experts, paged_graph_rows  # noqa: E402
 from ayaka.memory.expert_pool import PagedExpertPool  # noqa: E402
+from ayaka.memory.placement import WeightAccess  # noqa: E402
 from ayaka.models.qwen3_5 import Qwen3_5MoeForConditionalGeneration  # noqa: E402
 from ayaka.ops.backend import load_backend  # noqa: E402
 from ayaka.utils.dtypes import DType  # noqa: E402
@@ -33,6 +35,8 @@ from tiny_model import tiny_tokenizer  # noqa: E402
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from ayaka.memory.placement import WeightPlacement
 
 _EXPERTS = 8
 _TOP_K = 2
@@ -192,6 +196,72 @@ def test_split_graphs_draw_the_tokens_of_eager_decode(
         tokens, replays = _generate(tmp_path, graphs=True, slots=slots, earlier=earlier)
         assert tokens == eager
         assert replays == 13  # every decode step of the longest request
+
+
+@pytest.mark.gpu
+@pytest.mark.filterwarnings("ignore:.*AnnAssign.*:DeprecationWarning")
+@pytest.mark.parametrize("in_file", [False, True])
+def test_split_graphs_read_placed_experts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, in_file: bool
+) -> None:
+    """The device owns 6 of 32 experts; the others are in RAM, or some of them in the file."""
+    pytest.importorskip("triton")
+    _write_checkpoint(tmp_path, fp8=False)
+    planned: list[WeightPlacement] = []
+
+    def small_device(config: EngineConfig, units: Any, **_: int) -> WeightPlacement:
+        experts = [unit for unit in units if unit.access is WeightAccess.ROUTED]
+        always = sum(unit.nbytes for unit in units if unit.access is WeightAccess.ALWAYS)
+        table = sum(unit.nbytes for unit in units if unit.access is WeightAccess.ROWS)
+        size = experts[0].slab_bytes
+        # Sixteen slots for copies and the zero slot come before the six the device owns.
+        device = always + (17 + 6) * size + 4 * len(experts)
+        host = 32 * size + table + 10 * size if in_file else 1 << 40
+        placement = place_weights(config, units, device_bytes=device, host_bytes=host)
+        planned.append(placement)
+        return placement
+
+    monkeypatch.setattr("ayaka.engine.build.place_weights", small_device)
+
+    def generate(*, graphs: bool) -> tuple[dict[str, list[int]], int]:
+        engine = build_engine(
+            EngineConfig(
+                source=ModelSourceConfig(str(tmp_path), offline=True),
+                device=DeviceConfig(
+                    device="cuda", dtype=DType.BF16, backends=("torch",), cuda_graph=graphs
+                ),
+                cache=CacheConfig(block_size=16, prefix_cache=False),
+                scheduler=SchedulerConfig(max_running=1, max_tokens_per_step=64),
+                host_memory=HostMemoryConfig(
+                    weight_placement="auto", weight_file_tier=in_file, weight_ram_keep_mb=0
+                ),
+            ),
+            tokenizer=tiny_tokenizer(),
+        )
+        try:
+            tokens: dict[str, list[int]] = {}
+            for name, seed, count in (("a", 1, 14), ("b", 2, 9)):
+                engine.add_request(_request(name, seed, count))
+                while engine.has_unfinished:
+                    for output in engine.step():
+                        assert output.error is None
+                        if output.finished:
+                            tokens[name] = list(output.outputs[0].token_ids)
+            pool = paged_experts(engine.runner.model)
+            assert pool is not None
+            stats = pool.stats()
+            assert stats.owned_slots == 6
+            assert min(stats.owned_hits, stats.misses, stats.evictions) > 0
+            graph = engine.runner.graph
+            return tokens, 0 if graph is None else graph.replays
+        finally:
+            engine.shutdown()
+
+    eager, _ = generate(graphs=False)
+    replayed, replays = generate(graphs=True)
+    assert replayed == eager
+    assert replays == 13 + 8  # every decode step of both requests
+    assert all(bool(placement.file_bytes) == in_file for placement in planned)
 
 
 def _paged_block(slots: int, *, host_rows: int = 0) -> MoEBlock:

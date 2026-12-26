@@ -37,10 +37,11 @@ from ayaka.configs.scheduler import SchedulerConfig
 from ayaka.core.params import SamplingParams
 from ayaka.core.request import GenerateRequest
 from ayaka.core.types import RequestId
-from ayaka.engine.build import build_engine, plan_engine
+from ayaka.engine import build
 from ayaka.engine.weight_placement import measured_ranking
 from ayaka.entrypoints.cli._plan import plan_lines, plan_report
 from ayaka.layers.ffn.moe import paged_experts
+from ayaka.model_loader import loader
 from ayaka.utils.dtypes import DType
 from ayaka.utils.host_info import host_available_bytes
 
@@ -68,23 +69,65 @@ def _prompt_ids(tokenizer: Any, count: int, seed: int) -> tuple[int, ...]:
 
 
 class _Logits:
-    """Counts NaN and infinity in every logit of the run, and keeps the logits when asked to."""
+    """Counts NaN and infinity in every logit of the run, and keeps the last ``keep`` rows.
 
-    def __init__(self, model: Any) -> None:
+    A decode step replayed as a CUDA graph runs no Python. So this has to be on the model before
+    its graphs are captured, and does everything with operators on the device: they are captured
+    with the step and run again in every replay.
+    """
+
+    def __init__(self, model: Any, keep: int) -> None:
         self._bad = torch.zeros((), dtype=torch.int64, device="cuda")
+        self._calls = torch.zeros(1, dtype=torch.int64, device="cuda")
+        self._rows: torch.Tensor | None = None
+        self._keep = keep
         self._compute = model.compute_logits
-        self.kept: list[torch.Tensor] | None = None
         model.compute_logits = self
 
     def __call__(self, hidden: torch.Tensor) -> torch.Tensor:
         logits = self._compute(hidden)
         self._bad += (~torch.isfinite(logits)).sum()
-        if self.kept is not None:
-            self.kept.append(logits.float().cpu())
+        if self._keep:
+            if self._rows is None:
+                self._rows = torch.zeros(
+                    (self._keep, logits.shape[-1]), dtype=logits.dtype, device=logits.device
+                )
+            self._rows.index_copy_(0, self._calls % self._keep, logits[-1:])
+        self._calls += 1
         return logits
 
     def bad(self) -> int:
         return int(self._bad.item())
+
+    def calls(self) -> int:
+        """How many rows of logits were computed, replayed steps included."""
+        return int(self._calls.item())
+
+    def last(self, count: int) -> torch.Tensor:
+        """The last ``count`` rows, oldest first."""
+        if self._rows is None or count > self._keep:
+            raise RuntimeError(f"{count} rows of logits were not kept")
+        end = self.calls()
+        order = torch.arange(end - count, end, device=self._rows.device) % self._keep
+        return self._rows[order].float().cpu()
+
+
+def _build(config: EngineConfig, keep: int) -> tuple[Any, _Logits]:
+    """The engine, with the check of the logits on its model from before the first step."""
+    probes: list[_Logits] = []
+    load = loader.load_model
+
+    def load_and_watch(*args: Any, **kwargs: Any) -> Any:
+        loaded = load(*args, **kwargs)
+        probes.append(_Logits(getattr(loaded, "model", loaded), keep))
+        return loaded
+
+    loader.load_model = load_and_watch
+    try:
+        engine = build.build_engine(config)
+    finally:
+        loader.load_model = load
+    return engine, probes[0]
 
 
 def _counters(model: Any) -> dict[str, float]:
@@ -173,7 +216,11 @@ def _config(args: argparse.Namespace) -> EngineConfig:
     return EngineConfig(
         source=ModelSourceConfig(args.model, offline=True),
         device=DeviceConfig(
-            device="cuda", dtype=DType.BF16, backends=("torch",), vision_load="lazy"
+            device="cuda",
+            dtype=DType.BF16,
+            backends=("torch",),
+            vision_load="lazy",
+            cuda_graph=False if args.no_cuda_graph else None,
         ),
         cache=CacheConfig(memory_ratio=args.memory_ratio, prefix_cache=False),
         scheduler=SchedulerConfig(max_running=1, max_tokens_per_step=args.chunk),
@@ -198,6 +245,7 @@ def _parse(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-model-len", type=int, default=4096)
     parser.add_argument("--memory-ratio", type=float, default=0.90)
     parser.add_argument("--file-tier", action="store_true")
+    parser.add_argument("--no-cuda-graph", action="store_true", help="decode eagerly")
     parser.add_argument("--ram-keep-mb", type=int, default=4096)
     parser.add_argument("--expert-ranking", metavar="FILE", help="which experts the GPU owns")
     parser.add_argument(
@@ -219,7 +267,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.expect_revision and revision != args.expect_revision:
         raise SystemExit(f"{args.model} is revision {revision}, not {args.expect_revision}")
     config = _config(args)
-    plan = plan_engine(config)
+    plan = build.plan_engine(config)
     print("\n".join(plan_lines(plan, args.model)), flush=True)
     head = subprocess.run(
         ["git", "rev-parse", "HEAD"],  # noqa: S607
@@ -242,11 +290,11 @@ def main(argv: list[str] | None = None) -> None:
         args.output.write_text(json.dumps(report, indent=1, default=str), encoding="utf-8")
 
     started = time.perf_counter()
-    engine = build_engine(config)
+    longest = max(int(run.partition("+")[2]) for run in args.runs.split(","))
+    engine, logits = _build(config, longest if args.save_logits else 0)
     report["start_seconds"] = time.perf_counter() - started
     print(f"started in {report['start_seconds']:.1f} s", flush=True)
     try:
-        logits = _Logits(engine.runner.model)
         for run in args.runs.split(","):
             prompt_tokens, _, output_tokens = run.partition("+")
             prompt = _prompt_ids(engine.tokenizer.tokenizer, int(prompt_tokens), args.seed)
@@ -270,12 +318,13 @@ def main(argv: list[str] | None = None) -> None:
             for index in range(0, len(requests), args.repeats):
                 recorded = requests[index]
                 prompt = report["prompt_ids"][recorded["name"].partition("#")[0]]
-                logits.kept = []
+                calls = logits.calls()
                 again = _serve(engine, "logits", prompt, recorded["output_tokens"])
                 same = again["output_ids"] == recorded["output_ids"]
                 # A prefill in chunks computes logits for its last row only, once per request.
-                rows = torch.cat(logits.kept)[-recorded["output_tokens"] :]
-                logits.kept = None
+                if logits.calls() - calls != recorded["output_tokens"]:
+                    raise RuntimeError(f"{logits.calls() - calls} rows of logits, one per token")
+                rows = logits.last(recorded["output_tokens"])
                 torch.save(rows, args.output.with_suffix(f".{index}.pt"))
                 print(f"saved logits of {recorded['name']}; same tokens: {same}", flush=True)
         if not args.no_cancel:

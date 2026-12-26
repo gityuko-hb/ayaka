@@ -692,6 +692,11 @@ class PagedExpertPool:
         self._free_slots = list(range(self.capacity, len(self._owned), -1))
 
     @property
+    def copy_slots(self) -> int:
+        """Slots that hold copies: all of them, unless some own their expert."""
+        return self.capacity - len(self._owned)
+
+    @property
     def has_source(self) -> bool:
         """Whether experts are read from a source instead of host tensors given to each call."""
         return self._source is not None
@@ -1399,11 +1404,14 @@ class PagedExpertPool:
         self.wait_layer(layer_idx)
         keys = [(layer_idx, expert_id) for expert_id in routed]
         protect = set(keys)
-        if len(protect | self._pinned) > self.capacity:
+        if not self._fits(protect):
             raise RuntimeError("insufficient unpinned expert slots")
         missing: list[tuple[int, int]] = []
         for key in dict.fromkeys(keys):
             slot = self._key_to_slot.get(key)
+            if self._source is not None:
+                self._uses[key] = self._uses.get(key, 0) + 1
+                self.owned_hits += key in self._owned
             if slot is None:
                 missing.append(key)
                 continue
@@ -1415,16 +1423,20 @@ class PagedExpertPool:
                     torch.cuda.current_stream(self._device).wait_event(pending)
         for key in missing:
             slot = self._select_victim_slot(protect=protect, update_slot_table=False)
-            self._copy_into_slot(
-                slot,
-                layer_idx,
-                key[1],
-                gate_up_host,
-                down_host,
-                on_dma_stream=False,
-                scales=scales,
-                update_slot_table=False,
-            )
+            try:
+                self._copy_into_slot(
+                    slot,
+                    layer_idx,
+                    key[1],
+                    gate_up_host,
+                    down_host,
+                    on_dma_stream=False,
+                    scales=scales,
+                    update_slot_table=False,
+                )
+            except BaseException:
+                self._free_slots.append(slot)
+                raise
             self._key_to_slot[key] = slot
             self._slot_to_key[slot] = key
             self._touch(key)
@@ -1456,7 +1468,8 @@ class PagedExpertPool:
         same graphs serve every routing. A padding row uses the zero-filled slot 0.
         """
         self._validate_layer(layer_idx)
-        self._validate_host(gate_up_host, down_host, scales)
+        if self._source is None:
+            self._validate_host(gate_up_host, down_host, scales)
         use_cpp_fast_path = (
             host_slab is not None
             and self._slab is not None

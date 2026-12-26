@@ -51,15 +51,13 @@ UNMEASURED_RUNTIME_BYTES: Final = 768 * _MIB
 def placement_config(config: EngineConfig) -> EngineConfig:
     """``config`` with what a placement decides filled in; unchanged when it places no weights.
 
-    Steps run eagerly, because a captured graph cannot wait for a copy from the host. One request
-    runs at a time unless the configuration says more: every weight copied for a step is memory
-    the cache of a second request would take.
+    One request runs at a time unless the configuration says more: every weight copied for a step
+    is memory the cache of a second request would take.
     """
     if not config.host_memory.places_weights:
         return config
     return replace(
         config,
-        device=replace(config.device, cuda_graph=False),
         scheduler=replace(config.scheduler, max_running=config.scheduler.max_running or 1),
     )
 
@@ -120,7 +118,15 @@ def place_weights(
     source = config.host_memory.expert_ranking
     ranking = None if source is None else read_ranking(Path(source), units)
     try:
-        return plan_placement(units, limits, ranking=ranking)
+        placement = plan_placement(units, limits, ranking=ranking)
+        if config.device.cuda_graph is True and placement.staging.block_buffers:
+            raise ConfigError(
+                "device.cuda_graph",
+                "GRAPH_INCOMPATIBLE",
+                "a dense layer that is copied to the device during a step cannot be captured in "
+                "a CUDA graph; pass --no-cuda-graph",
+            )
+        return placement
     except CapacityError as exc:
         movable = any(unit.access in (WeightAccess.BLOCK, WeightAccess.ROUTED) for unit in units)
         if exc.context.get("tier") != "host" or limits.file_tier or not movable:

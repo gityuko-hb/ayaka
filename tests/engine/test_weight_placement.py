@@ -85,7 +85,6 @@ def test_manual_offload_and_a_placement_do_not_combine(fields: Any, clash: str) 
     ("fields", "clash"),
     [
         ({"device": DeviceConfig(device="cpu")}, "needs a GPU"),
-        ({"device": DeviceConfig(device="cuda", cuda_graph=True)}, "cuda_graph"),
         ({"speculative": SpeculativeConfig(enabled=True)}, "speculative"),
         ({"source": ModelSourceConfig("model", pack_cache="auto")}, "pack_cache"),
     ],
@@ -106,9 +105,17 @@ def test_a_configuration_without_a_placement_is_left_alone() -> None:
     assert config.device.uses_cuda_graph
 
 
-def test_a_placement_runs_eagerly_and_one_request_unless_told_more() -> None:
+def test_a_captured_graph_cannot_wait_for_a_dense_layer() -> None:
+    graphs = _config(device=DeviceConfig(device="cuda", dtype=DType.BF16, cuda_graph=True))
+    limits = {"device_bytes": 150 * MIB, "host_bytes": 1_000 * MIB}
+    assert place_weights(graphs, _units(experts=64), **limits).staging.routed_slots
+    with pytest.raises(ConfigError, match="no-cuda-graph"):
+        place_weights(graphs, _units(blocks=64), **limits)
+    assert place_weights(_config(), _units(blocks=64), **limits).staging.block_buffers == 2
+
+
+def test_a_placement_runs_one_request_unless_told_more() -> None:
     config = placement_config(_config())
-    assert not config.device.uses_cuda_graph
     assert config.scheduler.max_running == 1
     assert placement_config(config) == config
     more = _config(scheduler=SchedulerConfig(max_running=3))
