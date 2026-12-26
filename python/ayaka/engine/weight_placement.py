@@ -78,8 +78,12 @@ def placement_units(model: CausalLM) -> tuple[WeightUnit, ...]:
     return model.weight_units()
 
 
-def host_room_bytes(config: EngineConfig) -> int:
+def host_room_bytes(config: EngineConfig, *, taken: int = 0) -> int:
     """Host RAM that weights may take now, after ``weight_ram_keep_mb``.
+
+    Args:
+        config: The configuration, which says how much RAM to keep.
+        taken: Bytes of the kept RAM that the rest of the machine may already use.
 
     Raises:
         CapacityError: If the host does not say how much memory is free.
@@ -90,7 +94,7 @@ def host_room_bytes(config: EngineConfig) -> int:
             "cannot read the free host RAM; without it weights cannot be placed there",
             context={"what": "host RAM", "tier": "host"},
         )
-    return max(0, room - config.host_memory.weight_ram_keep_mb * _MIB)
+    return max(0, room + taken - config.host_memory.weight_ram_keep_mb * _MIB)
 
 
 def place_weights(
@@ -183,10 +187,15 @@ def measured_ranking(model: CausalLM) -> dict[str, int]:
 def check_host_room(config: EngineConfig, placement: WeightPlacement) -> None:
     """Read the free host RAM again, just before the weights are allocated.
 
+    A plan with a file tier fills the RAM to the last byte, and the free RAM of a running machine
+    is never the same twice. So the rest of the machine may have taken an eighth of what
+    ``weight_ram_keep_mb`` leaves for it since the plan was made.
+
     Raises:
-        CapacityError: If the RAM the plan counted on is gone.
+        CapacityError: If more than that of the RAM the plan counted on is gone.
     """
-    have, need = host_room_bytes(config), placement.host_total_bytes
+    taken = config.host_memory.weight_ram_keep_mb * _MIB // 8
+    have, need = host_room_bytes(config, taken=taken), placement.host_total_bytes
     if need > have:
         raise CapacityError(
             f"host RAM for the weights: the plan needs {need} bytes, but only {have} are left "
