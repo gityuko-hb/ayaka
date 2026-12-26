@@ -1,0 +1,100 @@
+"""Tests for vectorized CUDA FP8 block-128x128 GEMV (M=1..4) and indexed MoE kernels."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+from torch.nn import functional
+
+from ayaka.ops.backends.cuda import kernels
+from ayaka.ops.backends.triton.fp8_block import triton_block_fp8_linear
+from ayaka.ops.backends.triton.moe_offload import triton_indexed_moe_rows
+
+
+@pytest.mark.unit
+def test_cuda_fp8_wrappers_return_false_on_cpu_tensors() -> None:
+    x = torch.randn(1, 128, dtype=torch.bfloat16)
+    w = torch.zeros(128, 128, dtype=torch.float8_e4m3fn)
+    s = torch.ones(1, 1, dtype=torch.float32)
+    out = torch.empty(1, 128, dtype=torch.bfloat16)
+    assert kernels.fp8_block128_gemv(x, w, s, None, out) is False
+
+    gu = torch.zeros(2, 256, 128, dtype=torch.float8_e4m3fn)
+    dn = torch.zeros(2, 128, 128, dtype=torch.float8_e4m3fn)
+    gus = torch.ones(2, 2, 1, dtype=torch.float32)
+    dns = torch.ones(2, 1, 1, dtype=torch.float32)
+    act = torch.empty(2, 128, dtype=torch.bfloat16)
+    moe_out = torch.empty(2, 128, dtype=torch.bfloat16)
+    assert (
+        kernels.fp8_indexed_moe(
+            x,
+            torch.zeros(2, dtype=torch.int32),
+            gu,
+            dn,
+            torch.tensor([1, 0], dtype=torch.int32),
+            gus,
+            dns,
+            act,
+            moe_out,
+        )
+        is False
+    )
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("m_dim", [1, 2, 3, 4])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_cuda_fp8_block128_gemv_matches_fp32_reference(
+    m_dim: int, dtype: torch.dtype, with_bias: bool
+) -> None:
+    if not torch.cuda.is_available() or not kernels.is_available():
+        pytest.skip("CUDA or native library unavailable")
+    torch.manual_seed(17 + m_dim)
+    x = torch.randn(m_dim, 512, dtype=dtype, device="cuda")
+    w = (torch.randn(384, 512, device="cuda") * 0.4).to(torch.float8_e4m3fn)
+    s = torch.rand(3, 4, dtype=torch.float32, device="cuda") * 0.3 + 0.05
+    bias = torch.randn(384, dtype=dtype, device="cuda") * 0.1 if with_bias else None
+    out = torch.empty(m_dim, 384, dtype=dtype, device="cuda")
+
+    assert kernels.fp8_block128_gemv(x, w, s, bias, out) is True
+    w_ref = w.float() * s.repeat_interleave(128, 0).repeat_interleave(128, 1)
+    ref = functional.linear(x.float(), w_ref, None if bias is None else bias.float()).to(dtype)
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+
+    via_linear = torch.empty_like(out)
+    triton_block_fp8_linear(x, w, s, bias, via_linear, block=(128, 128))
+    torch.testing.assert_close(via_linear, out, atol=0.0, rtol=0.0)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("id_dtype", [torch.int32, torch.int64])
+def test_cuda_fp8_indexed_moe_matches_reference_and_skips_slot_zero(
+    id_dtype: torch.dtype,
+) -> None:
+    if not torch.cuda.is_available() or not kernels.is_available():
+        pytest.skip("CUDA or native library unavailable")
+    torch.manual_seed(29)
+    rows = torch.randn(2, 256, dtype=torch.bfloat16, device="cuda")
+    tok_ids = torch.tensor([0, 0, 1, 1], dtype=id_dtype, device="cuda")
+    slots = torch.tensor([1, 0, 2, 0], dtype=id_dtype, device="cuda")
+    gu = (torch.randn(4, 512, 256, device="cuda") * 0.25).to(torch.float8_e4m3fn)
+    dn = (torch.randn(4, 256, 256, device="cuda") * 0.25).to(torch.float8_e4m3fn)
+    # Fill slot 0 with non-zero junk to prove the kernel truly skips reading slot 0.
+    gu[0].fill_(1.0)
+    dn[0].fill_(1.0)
+    gus = torch.rand(4, 4, 2, dtype=torch.float32, device="cuda") * 0.2 + 0.05
+    dns = torch.rand(4, 2, 2, dtype=torch.float32, device="cuda") * 0.2 + 0.05
+
+    out = triton_indexed_moe_rows(rows, tok_ids, gu, dn, slots, gate_up_scale=gus, down_scale=dns)
+    assert out is not None
+    assert out[1].abs().max().item() == 0.0
+    assert out[3].abs().max().item() == 0.0
+
+    for route, tok, slot in ((0, 0, 1), (2, 1, 2)):
+        gu_w = gu[slot].float() * gus[slot].repeat_interleave(128, 0).repeat_interleave(128, 1)
+        dn_w = dn[slot].float() * dns[slot].repeat_interleave(128, 0).repeat_interleave(128, 1)
+        hidden = functional.linear(rows[tok : tok + 1].float(), gu_w)
+        act = (functional.silu(hidden[:, :256]) * hidden[:, 256:]).to(torch.bfloat16).float()
+        ref = functional.linear(act, dn_w).to(torch.bfloat16).squeeze(0)
+        torch.testing.assert_close(out[route], ref, atol=2e-2, rtol=2e-2)

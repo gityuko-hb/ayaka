@@ -223,14 +223,23 @@ class MoEBlock(nn.Module):
 
         With ``pin_host`` the experts are packed into one page-locked slab, so a miss is a single
         device copy. Without it they stay pageable and the pool stages each miss through its ring.
+        A pool with a source of its own takes nothing from the block.
         """
         if (
             pool.hidden_size != self.experts.hidden_size
             or pool.intermediate_size != self.experts.intermediate_size
-            or pool.gate_up.dtype != self.experts.gate_up_proj.dtype
+            or (
+                not (pool.has_source and pool.fp8)
+                and pool.gate_up.dtype != self.experts.gate_up_proj.dtype
+            )
             or pool.gate_up.device != self.gate.weight.device
         ):
             raise ValueError("paged expert pool layout must match the MoE block")
+        if pool.has_source:
+            # The pool's slots and its source own the experts; this block has none to move.
+            self._pool = pool
+            self.layer_id = layer_id
+            return
         with torch.no_grad():
             if self.experts.gate_up_proj.device.type != "cpu":
                 gu_host, _ = empty_host_tensor(
@@ -271,6 +280,8 @@ class MoEBlock(nn.Module):
 
     def expert_scales(self) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Stacked ``[E, 2I//128, H//128]`` and ``[E, H//128, I//128]`` FP32 block scales if FP8."""
+        if self._pool is not None and getattr(self._pool, "has_source", False):
+            return None
         if self.experts.packed_scales is not None:
             return self.experts.packed_scales
         if self.experts.gate_up_proj.dtype != torch.float8_e4m3fn:
@@ -433,16 +444,20 @@ def paged_experts(model: nn.Module) -> PagedExpertPool | None:
 def paged_graph_rows(model: nn.Module) -> int | None:
     """The most rows a captured decode step of ``model`` may have, or ``None`` for no limit.
 
-    With paged experts, the experts of every row of a layer must fit the pool together. ``0``
-    means that no step can be captured: a cold expert may run on the CPU, or the kernel that
-    reads FP8 experts in place is missing.
+    With paged experts, the experts of every row of a layer must fit the pool together, beside
+    those that own their slot. ``0`` means that no step can be captured: a dense layer is copied
+    to the device while the step runs, a cold expert may run on the CPU, or the kernel that reads
+    FP8 experts in place is missing.
     """
+    from ayaka.layers.ffn.streamed import StreamedGatedMLP
     from ayaka.ops.backends.triton.moe_offload import indexed_moe_available
 
+    if any(isinstance(module, StreamedGatedMLP) for module in model.modules()):
+        return 0
     pool = paged_experts(model)
     if pool is None:
         return None
     if pool.host_compute_max_rows > 0 or (pool.fp8 and not indexed_moe_available(pool.device)):
         return 0
     top_k = max(m.top_k for m in model.modules() if isinstance(m, MoEBlock))
-    return pool.capacity // top_k
+    return pool.copy_slots // top_k

@@ -19,6 +19,30 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog=PROG, description="Ayaka: an LLM inference engine.")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", metavar="command")
+    quantize = commands.add_parser(
+        "quantize", help="convert a local SafeTensors checkpoint to a packed Ayaka archive"
+    )
+    quantize.add_argument("model")
+    quantize.add_argument("--output", required=True)
+    quantize.add_argument("--quant", choices=("A16", "A8", "A4", "A3", "A2"))
+    quantize.add_argument(
+        "--fit-vram",
+        metavar="GiB",
+        help="total device budget, including the following simultaneous allocations",
+    )
+    quantize.add_argument(
+        "--calibration", help="SafeTensors of activation rows keyed by weight name"
+    )
+    quantize.add_argument(
+        "--measure-load", action="store_true", help="reload on CUDA and report allocator deltas"
+    )
+    for owner in ("kv", "graph", "workspace", "other"):
+        quantize.add_argument(
+            f"--{owner}-bytes",
+            type=int,
+            default=0,
+            help=f"reserve concurrent {owner} bytes (default 0)",
+        )
 
     _run_parser(commands)
     _serve_parser(commands)
@@ -268,6 +292,17 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         "a GPU, --no-cuda-graph runs every step eagerly",
     )
     where.add_argument(
+        "--piecewise-graph",
+        action="store_true",
+        help="capture dense Llama and Qwen2 prefill MLPs on CUDA",
+    )
+    where.add_argument(
+        "--sphere-blocks",
+        type=int,
+        default=0,
+        help="optional sparse sealed-block budget per query (0 disables)",
+    )
+    where.add_argument(
         "--graph-buckets",
         default=None,
         metavar="LIST",
@@ -295,10 +330,10 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
     )
     where.add_argument(
         "--kv-dtype",
-        choices=("auto", "fp8", "sealkv_k4v4", "sealkv_k4v2", "sealkv_k2v2"),
+        choices=("auto", "fp8", "sealkv_k4v4", "sealkv_k4v2", "sealkv_k2v2", "sealkv_v2_k4v2"),
         default="auto",
         help="KV cache storage dtype: auto (compute dtype), fp8 (float8_e4m3fn), or "
-        "SealKV 4/2-bit codecs (sealkv_k4v4, sealkv_k4v2, sealkv_k2v2)",
+        "SealKV codecs (sealkv_k4v4, sealkv_k4v2, sealkv_k2v2, sealkv_v2_k4v2)",
     )
     where.add_argument(
         "--kv-fp8-scale",
@@ -460,6 +495,43 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         default=1.0,
         metavar="F",
         help="fraction of dense GatedMLP channels kept in VRAM via SplitGatedMLP, in [0, 1] (1.0)",
+    )
+    where.add_argument(
+        "--weight-placement",
+        choices=("off", "auto"),
+        default="off",
+        help="auto plans one owner for every weight, GPU, host RAM or checkpoint file, from the "
+        "memory this machine has, and copies dense layers and experts to the GPU for each step; "
+        "16- and 32-bit checkpoints and FP8 ones with 128x128 blocks, one GPU. Replaces "
+        "--paged-expert-slots, --mlp-vram-fraction and --embed-offload (off)",
+    )
+    where.add_argument(
+        "--weight-file-tier",
+        action="store_true",
+        help="with --weight-placement auto, leave weights that do not fit the RAM in the "
+        "checkpoint file and read them when a step needs them",
+    )
+    where.add_argument(
+        "--weight-ram-keep-mb",
+        type=int,
+        default=4096,
+        metavar="MB",
+        help="host RAM in MiB that --weight-placement auto leaves free (4096)",
+    )
+    where.add_argument(
+        "--expert-ranking",
+        default=None,
+        metavar="FILE",
+        help="with --weight-placement auto, a JSON object of expert names and numbers: the GPU "
+        "owns the experts with the highest ones (default: an even share of every layer)",
+    )
+    where.add_argument(
+        "--mlp-host-rows",
+        default="0",
+        metavar="N",
+        help="with --weight-placement auto, run the dense layers held in host RAM on the CPU in "
+        "steps of at most N rows instead of copying them to the GPU; auto measures the machine "
+        "and picks N. Tokens can differ slightly from the GPU's (0)",
     )
     where.add_argument(
         "--embed-offload",

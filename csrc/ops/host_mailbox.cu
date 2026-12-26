@@ -40,7 +40,6 @@ __global__ void gather_host_rows_kernel(
         out[row * words + i] = source[i];
     }
 }
-
 __global__ void merge_host_rows_kernel(
     const volatile uint64_t* __restrict__ host_rows,
     const volatile int32_t* __restrict__ ready,
@@ -115,7 +114,6 @@ AYAKA_API int32_t ayaka_gather_host_rows(
     }
     return cudaGetLastError() == cudaSuccess ? 0 : -3;
 }
-
 AYAKA_API int32_t ayaka_merge_host_rows(
     const void* host_rows,
     const int32_t* ready,

@@ -6,7 +6,7 @@ from typing import Final
 
 import torch
 
-__all__ = ["FP4_E2M1_LUT", "dequantize_mxfp4", "mxfp4_lut"]
+__all__ = ["FP4_E2M1_LUT", "dequantize_mxfp4", "mxfp4_linear", "mxfp4_lut", "nvfp4_supported"]
 
 #: Ordered 4-bit E2M1 value lookup table matching OpenAI gpt-oss / Hugging Face MXFP4 encoding.
 FP4_E2M1_LUT: Final[tuple[float, ...]] = (
@@ -64,6 +64,8 @@ def dequantize_mxfp4(
             f"{tuple(scales.shape)}"
         )
 
+    if blocks.ndim < 2 or blocks.size(-1) != 16 or scales.device != blocks.device:
+        raise ValueError("expected MXFP4 blocks of 16 bytes with colocated scales")
     lut = mxfp4_lut(blocks.device, dtype)
     *prefix, groups, bytes_per_group = blocks.shape
     rows_total = scales.numel()
@@ -75,3 +77,53 @@ def dequantize_mxfp4(
     out[:, 1::2] = lut[(flat_blocks >> 4).to(torch.int64)]
     torch.ldexp(out, flat_scales, out=out)
     return out.reshape(*prefix, groups * bytes_per_group * 2)
+
+
+def nvfp4_supported(device: torch.device) -> bool:
+    """Architecture gate only. NVFP4 requires a separate E4M3 block-16 kernel."""
+    return (
+        device.type == "cuda"
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability(device)[0] >= 10
+    )
+
+
+def mxfp4_linear(
+    x: torch.Tensor, blocks: torch.Tensor, scales: torch.Tensor, *, native: bool = False
+) -> torch.Tensor:
+    """Fused W4A16 for a projection or fixed-shape routed projections."""
+    if (
+        blocks.ndim < 3
+        or blocks.shape[-1] != 16
+        or scales.shape != blocks.shape[:-1]
+        or x.ndim < 1
+        or x.size(-1) != 32 * blocks.size(-2)
+        or x.device != blocks.device
+        or x.device != scales.device
+        or blocks.dtype != torch.uint8
+        or scales.dtype != torch.uint8
+    ):
+        raise ValueError("invalid MXFP4 projection shape or dtype")
+    if blocks.ndim > 3:
+        if blocks.shape[:-3] != x.shape[:-1]:
+            raise ValueError("routed MXFP4 projection batch mismatch")
+        if not x.numel():
+            return x.new_empty((*x.shape[:-1], blocks.size(-3)))
+        # The number of routed rows is a graph bucket constant.
+        rows = x.reshape(-1, 1, x.size(-1))
+        weights = blocks.reshape(-1, *blocks.shape[-3:])
+        exponents = scales.reshape(-1, *scales.shape[-2:])
+        return torch.cat(
+            [
+                mxfp4_linear(rows[i], weights[i], exponents[i], native=native)
+                for i in range(rows.size(0))
+            ]
+        ).reshape(*x.shape[:-1], blocks.size(-3))
+    if native and x.is_cuda and x.dtype in (torch.bfloat16, torch.float16):
+        from ayaka.ops.backends.cuda.kernels import mxfp4_gemm
+
+        flat = x.reshape(-1, x.size(-1)).contiguous()
+        out = x.new_empty((flat.size(0), blocks.size(0)))
+        if mxfp4_gemm(flat, blocks.contiguous(), scales.contiguous(), out):
+            return out.reshape(*x.shape[:-1], blocks.size(0))
+    return torch.nn.functional.linear(x, dequantize_mxfp4(blocks, scales, dtype=x.dtype))

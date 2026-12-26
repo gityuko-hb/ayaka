@@ -31,6 +31,7 @@ from ayaka.configs.host_memory import (
     ExpertWarmupMode,
     HostCodecName,
     HostMemoryConfig,
+    WeightPlacementMode,
 )
 from ayaka.configs.model import RopeScaling
 from ayaka.configs.model_source import ModelSourceConfig, PackCacheMode
@@ -111,6 +112,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         init_logger("ayaka", level=logging.INFO)
     try:
         handler = {
+            "quantize": _quantize,
             "serve": _serve,
             "run": _run,
             "plan": _plan,
@@ -155,6 +157,70 @@ def _pack(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _quantize(args: argparse.Namespace) -> int:
+    from decimal import Decimal, InvalidOperation
+    from pathlib import Path
+
+    from ayaka.layers.quantization.checkpoint import (
+        measure_cuda_load,
+        quantize_checkpoint,
+        read_checkpoint,
+    )
+    from ayaka.memory.budget import WeightBudget
+
+    try:
+        budget = None
+        if args.fit_vram is not None:
+            amount = Decimal(args.fit_vram)
+            if not amount.is_finite() or amount <= 0 or amount > 2**33:
+                raise ValueError("invalid VRAM budget in GiB")
+            budget = WeightBudget(
+                int(amount * (1 << 30)),
+                args.kv_bytes,
+                args.graph_bytes,
+                args.workspace_bytes,
+                args.other_bytes,
+            )
+        elif any((args.kv_bytes, args.graph_bytes, args.workspace_bytes, args.other_bytes)):
+            raise ValueError("reserved bytes require --fit-vram")
+        if not args.quant and budget is None:
+            raise ValueError("provide --quant or --fit-vram")
+        samples = read_checkpoint(Path(args.calibration)) if args.calibration else None
+        report = quantize_checkpoint(
+            read_checkpoint(Path(args.model)),
+            Path(args.output),
+            quant=args.quant,
+            budget=budget,
+            calibration=samples,
+            fit_cuda_arena=args.measure_load and budget is not None,
+        )
+    except (InvalidOperation, ValueError, OSError, RuntimeError, AssertionError) as exc:
+        say(f"quantize failed ({exc})")
+        return EXIT_USAGE
+    say(
+        f"QuantPlan v{report.plan.version} file={report.file_bytes} "
+        f"resident_payload={report.resident_bytes} "
+        f"peak_load_payload={report.peak_load_bytes} unique_weights={report.unique_weights} "
+        f"bpw={report.bpw:.6f}"
+    )
+    if args.measure_load:
+        try:
+            resident, peak = measure_cuda_load(Path(args.output))
+        except (RuntimeError, AssertionError, ValueError) as exc:
+            say(f"archive written, CUDA measurement failed ({exc})")
+            return EXIT_USAGE
+        say(f"cuda_allocated={resident} cuda_peak_load={peak}")
+        if budget and peak > budget.available:
+            say(f"archive written, CUDA peak exceeds budget by {peak - budget.available} bytes")
+            return EXIT_USAGE
+    if budget:
+        say(
+            f"weights budget={budget.available} reserved={budget.total - budget.available} "
+            f"calibration={'activations' if samples else 'weight error proxy'}"
+        )
+    return EXIT_OK
+
+
 def _bench(args: argparse.Namespace) -> int:
     from ayaka.entrypoints.bench.command import bench_command
 
@@ -193,6 +259,20 @@ def _run(args: argparse.Namespace) -> int:
             else llm.stream(prompt, sampling)
         )
         return _print(chunks, sys.stdout)
+
+
+def _parse_rows_flag(raw: str) -> int | None:
+    """``--mlp-host-rows``: a count, or ``None`` for ``auto``."""
+    if raw.strip() == "auto":
+        return None
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ConfigError(
+            "host_memory.mlp_host_rows",
+            "INVALID_VALUE",
+            f"--mlp-host-rows takes a number of rows or 'auto', got {raw!r}",
+        ) from exc
 
 
 def _parse_rope_scaling_flag(
@@ -284,6 +364,8 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
         dtype=_DTYPES[args.dtype],
         backends=tuple(name.strip() for name in args.backends.split(",") if name.strip()),
         cuda_graph=args.cuda_graph,
+        piecewise_graph=args.piecewise_graph,
+        sphere_blocks=args.sphere_blocks,
         vision_load=args.vision_load,
         reprofile=bool(getattr(args, "reprofile", False)),
     )
@@ -345,6 +427,11 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
             paged_expert_host_threads=int(getattr(args, "paged_expert_host_threads", 0)),
             mlp_vram_fraction=mlp_vram_fraction,
             offload_embed_to_host=_EMBED_OFFLOAD[getattr(args, "embed_offload", "auto")],
+            weight_placement=cast("WeightPlacementMode", getattr(args, "weight_placement", "off")),
+            weight_file_tier=bool(getattr(args, "weight_file_tier", False)),
+            weight_ram_keep_mb=int(getattr(args, "weight_ram_keep_mb", 4096)),
+            expert_ranking=getattr(args, "expert_ranking", None),
+            mlp_host_rows=_parse_rows_flag(str(getattr(args, "mlp_host_rows", "0"))),
         ),
         structured_backend=args.structured_backend,
         speculative=speculative,

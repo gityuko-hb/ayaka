@@ -25,8 +25,10 @@ if TYPE_CHECKING:
 __all__ = [
     "abi_version",
     "build_decode_metadata_gpu",
+    "fp8_block128_gemv",
     "fp8_host_decode",
     "fp8_host_encode",
+    "fp8_indexed_moe",
     "fused_add_rms_norm",
     "fused_argmax",
     "fused_gated_rms_norm",
@@ -42,8 +44,12 @@ __all__ = [
     "gdn_conv_verify",
     "gdn_verify_factor",
     "has_gdn_verify",
+    "has_sealkv_pairs",
+    "has_signed_sphere",
     "is_available",
+    "lut2_gemm",
     "lut3_linear",
+    "mxfp4_gemm",
     "paged_decode_splitkv",
     "paged_ragged_attention",
     "reshape_and_cache",
@@ -148,6 +154,9 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         c_vp,
     ]
     lib.ayaka_sphere_topk_cofetch.restype = c_i32
+    if hasattr(lib, "ayaka_sphere_select_signed"):
+        lib.ayaka_sphere_select_signed.argtypes = [c_vp] * 9 + [c_i32] * 12 + [ctypes.c_float, c_vp]
+        lib.ayaka_sphere_select_signed.restype = c_i32
 
     lib.ayaka_paged_decode_splitkv.argtypes = [
         c_vp,
@@ -536,6 +545,49 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         ]
         lib.ayaka_fused_silu_and_mul.restype = c_i32
 
+    if hasattr(lib, "ayaka_fp8_block128_gemv"):
+        lib.ayaka_fp8_block128_gemv.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i64,
+            c_i64,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_fp8_block128_gemv.restype = c_i32
+
+    if hasattr(lib, "ayaka_fp8_indexed_moe"):
+        lib.ayaka_fp8_indexed_moe.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i64,
+            c_i64,
+            c_i64,
+            c_i64,
+            c_i64,
+            c_i64,
+            c_i64,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_fp8_indexed_moe.restype = c_i32
+
     if hasattr(lib, "ayaka_fused_argmax"):
         lib.ayaka_fused_argmax.argtypes = [
             c_vp,
@@ -553,6 +605,12 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         lib.ayaka_reset_l2_persist_window.argtypes = [c_vp]
         lib.ayaka_reset_l2_persist_window.restype = c_i32
 
+    if hasattr(lib, "ayaka_mxfp4_gemm"):
+        lib.ayaka_mxfp4_gemm.argtypes = [c_vp] * 4 + [c_i32] * 4 + [c_vp]
+        lib.ayaka_mxfp4_gemm.restype = c_i32
+    if hasattr(lib, "ayaka_lut2_4d_gemm"):
+        lib.ayaka_lut2_4d_gemm.argtypes = [c_vp] * 5 + [c_i32] * 5 + [c_vp]
+        lib.ayaka_lut2_4d_gemm.restype = c_i32
     if hasattr(lib, "ayaka_lut3_linear"):
         lib.ayaka_lut3_linear.argtypes = [
             c_vp,
@@ -621,7 +679,6 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
     if hasattr(lib, "ayaka_gather_host_rows"):
         lib.ayaka_gather_host_rows.argtypes = [c_vp, c_vp, c_vp, c_i32, c_i32, c_i32, c_vp]
         lib.ayaka_gather_host_rows.restype = c_i32
-
     if hasattr(lib, "ayaka_gdn_conv_verify"):
         lib.ayaka_gdn_conv_verify.argtypes = [*([c_vp] * 7), *([c_i32] * 5), c_vp]
         lib.ayaka_gdn_conv_verify.restype = c_i32
@@ -640,11 +697,24 @@ def _load_library() -> ctypes.CDLL | None:
         try:
             lib = ctypes.CDLL(str(candidate))
             _bind_signatures(lib)
-        except OSError:
+        except (OSError, AttributeError):
             continue
         _lib_cache = lib
         return lib
     return None
+
+
+def has_sealkv_pairs() -> bool:
+    """Only use tagged pair formats with libraries that implement them."""
+    lib = _load_library()
+    return (
+        lib is not None and hasattr(lib, "ayaka_sealkv_pair_v2") and lib.ayaka_sealkv_pair_v2() == 1
+    )
+
+
+def has_signed_sphere() -> bool:
+    lib = _load_library()
+    return lib is not None and hasattr(lib, "ayaka_sphere_select_signed")
 
 
 def is_available() -> bool:
@@ -834,38 +904,99 @@ def sphere_topk_cofetch(
     top_k: int,
     sink_blocks: int,
     local_blocks: int,
+    sealed_centroids: Tensor | None = None,
+    radii: Tensor | None = None,
+    sealed_radii: Tensor | None = None,
+    rope_dim: int = 0,
+    beta: float = 0.10,
+    cofetch: bool = True,
 ) -> None:
-    """CUDA-Graph-safe centroid scoring + top-k + 1-hop co-fetch into static buffers."""
+    """Rank recovered centers plus beta times the split radius margin.
+
+    Positive IDs address raw rows and negatives address sealed rows. Zero
+    means padding. The sparse budget includes successors. A count of -1
+    requests full attention, -2 denotes invalid metadata. Never prune using
+    this ranking score. Radii may be omitted for point summaries.
+    """
     lib = _require_lib()
     torch = require_torch(capability="ops.cuda")
-    q_c = queries.contiguous()
-    c_c = centroids.contiguous()
-    bt_c = block_table.to(dtype=torch.int32).contiguous()
-    nb_c = kv_num_blocks.to(dtype=torch.int32).contiguous()
-    batch, max_blocks = int(bt_c.shape[0]), int(bt_c.shape[1])
-    dim = int(q_c.shape[-1])
-    max_selected = int(out_indices.shape[1])
-    rc = int(
-        lib.ayaka_sphere_topk_cofetch(
-            ctypes.c_void_p(q_c.data_ptr()),
-            ctypes.c_void_p(c_c.data_ptr()),
-            ctypes.c_void_p(bt_c.data_ptr()),
-            ctypes.c_void_p(nb_c.data_ptr()),
-            ctypes.c_void_p(out_indices.data_ptr()),
-            ctypes.c_void_p(out_counts.data_ptr()),
-            batch,
-            max_blocks,
-            dim,
-            int(top_k),
-            int(sink_blocks),
-            int(local_blocks),
-            max_selected,
-            _dtype_code(q_c),
-            ctypes.c_void_p(_current_stream_ptr(q_c)),
-        )
+    if not hasattr(lib, "ayaka_sphere_select_signed"):
+        raise BackendError("signed SphereIndex requires rebuilding the CUDA library")
+    if queries.ndim != 2 or not queries.is_cuda or block_table.ndim != 2:
+        raise ValueError("expected CUDA queries [batch,D] and table [batch,width]")
+    batch, dim = queries.shape
+    if (
+        min(top_k, sink_blocks, local_blocks, rope_dim) < 0
+        or rope_dim > dim
+        or not 0 <= beta < float("inf")
+    ):
+        raise ValueError("invalid SphereIndex parameters")
+    if (
+        block_table.size(0) != batch
+        or kv_num_blocks.shape != (batch,)
+        or out_counts.shape != (batch,)
+        or out_indices.ndim != 2
+        or out_indices.size(0) != batch
+    ):
+        raise ValueError("inconsistent SphereIndex batch")
+    for tensor in (block_table, kv_num_blocks, out_indices, out_counts):
+        if (
+            tensor.dtype != torch.int32
+            or not tensor.is_contiguous()
+            or tensor.device != queries.device
+        ):
+            raise ValueError("expected contiguous int32 table and outputs on query device")
+    for pool, radius in ((centroids, radii), (sealed_centroids, sealed_radii)):
+        if pool is None:
+            if radius is not None:
+                raise ValueError("radii require centroids")
+            continue
+        if (
+            pool.device != queries.device
+            or pool.dtype != queries.dtype
+            or pool.ndim != 2
+            or pool.size(1) != dim
+            or not pool.is_contiguous()
+        ):
+            raise ValueError("expected contiguous recovered centroids matching queries")
+        if radius is not None and (
+            radius.device != queries.device
+            or radius.dtype != torch.float16
+            or radius.shape != (pool.size(0), 2)
+            or not radius.is_contiguous()
+        ):
+            raise ValueError("expected contiguous FP16 radii [pool,2]")
+    q = queries.contiguous()
+    buffers = (
+        q,
+        centroids,
+        sealed_centroids,
+        radii,
+        sealed_radii,
+        block_table,
+        kv_num_blocks,
+        out_indices,
+        out_counts,
+    )
+    rc = lib.ayaka_sphere_select_signed(
+        *(None if t is None else ctypes.c_void_p(t.data_ptr()) for t in buffers),
+        batch,
+        block_table.size(1),
+        dim,
+        top_k,
+        sink_blocks,
+        local_blocks,
+        out_indices.size(1),
+        _dtype_code(q),
+        centroids.size(0),
+        0 if sealed_centroids is None else sealed_centroids.size(0),
+        rope_dim,
+        int(cofetch),
+        beta,
+        ctypes.c_void_p(_current_stream_ptr(q)),
     )
     if rc != 0:
-        raise BackendError(f"ayaka_sphere_topk_cofetch failed with status {rc}")
+        raise BackendError(f"ayaka_sphere_select_signed failed with status {rc}")
 
 
 def paged_decode_splitkv(
@@ -1355,6 +1486,84 @@ def sealkv_paged_ragged_attention(
         raise BackendError(f"ayaka_sealkv_paged_ragged_attention failed with status {rc}")
 
 
+def mxfp4_gemm(x: Tensor, blocks: Tensor, scales: Tensor, out: Tensor) -> bool:
+    """Fused E2M1 plus UE8M0 load. Return False when fallback is needed."""
+    lib = _load_library()
+    torch = require_torch(capability="ops.cuda")
+    if (
+        lib is None
+        or not hasattr(lib, "ayaka_mxfp4_gemm")
+        or not x.is_cuda
+        or torch.cuda.get_device_capability(x.device)[0] < 8
+        or x.data_ptr() % 16
+    ):
+        return False
+    if x.ndim != 2 or blocks.ndim != 3 or x.size(1) % 32:
+        raise ValueError("invalid MXFP4 matrices")
+    m, k = x.shape
+    n = blocks.size(0)
+    args = (x, blocks, scales, out)
+    if (
+        blocks.shape != (n, k // 32, 16)
+        or blocks.dtype != torch.uint8
+        or scales.shape != (n, k // 32)
+        or scales.dtype != torch.uint8
+        or out.shape != (m, n)
+        or x.dtype not in (torch.bfloat16, torch.float16)
+        or out.dtype != x.dtype
+        or any(a.device != x.device or not a.is_contiguous() for a in args)
+    ):
+        raise ValueError("invalid MXFP4 tensors")
+    with torch.cuda.device(x.device):
+        rc = lib.ayaka_mxfp4_gemm(
+            *(a.data_ptr() for a in args), m, n, k, _dtype_code(x), _current_stream_ptr(x)
+        )
+    if rc:
+        raise BackendError(f"MXFP4 GEMM failed with status {rc}")
+    return True
+
+
+def lut2_gemm(
+    x: Tensor, codes: Tensor, scales: Tensor, book: Tensor, out: Tensor, group: int
+) -> bool:
+    """Launch optional SM80 LUT2-4D, returning False for unsupported systems."""
+    lib = _load_library()
+    torch = require_torch(capability="ops.cuda")
+    if (
+        lib is None
+        or not hasattr(lib, "ayaka_lut2_4d_gemm")
+        or not x.is_cuda
+        or torch.cuda.get_device_capability(x.device)[0] < 8
+        or x.data_ptr() % 16
+    ):
+        return False
+    if x.ndim != 2 or codes.ndim != 2 or group <= 0 or group % 32 or x.size(1) % group:
+        raise ValueError("invalid LUT2 group or matrix")
+    m, k = x.shape
+    n = codes.size(0)
+    args = (x, codes, scales, book, out)
+    if (
+        codes.shape != (n, k // 4)
+        or codes.dtype != torch.uint8
+        or scales.shape != (n, k // group)
+        or out.shape != (m, n)
+        or book.shape != (256, 4)
+        or book.dtype != torch.bfloat16
+        or x.dtype not in (torch.bfloat16, torch.float16)
+        or scales.dtype != x.dtype
+        or out.dtype != x.dtype
+        or any(a.device != x.device or not a.is_contiguous() for a in args)
+    ):
+        raise ValueError("invalid LUT2 tensors")
+    with torch.cuda.device(x.device):
+        rc = lib.ayaka_lut2_4d_gemm(
+            *(a.data_ptr() for a in args), m, n, k, group, _dtype_code(x), _current_stream_ptr(x)
+        )
+    if rc:
+        raise BackendError(f"LUT2-4D GEMM failed with status {rc}")
+    return True
+
+
 def lut3_linear(
     x: Tensor,
     qweight: Tensor,
@@ -1528,8 +1737,6 @@ def gather_host_rows(table: Tensor, ids: Tensor, out: Tensor) -> bool:
     if rc != 0:
         raise BackendError(f"ayaka_gather_host_rows failed with status {rc}")
     return True
-
-
 def has_gdn_verify() -> bool:
     """Whether the library has every kernel of a GDN verify window and of its delayed commit."""
     lib = _require_lib()
@@ -2107,6 +2314,129 @@ def set_l2_persist_window(tensor: Tensor, *, hit_ratio: float = 0.75) -> bool:
             ctypes.c_uint64(tensor.nbytes),
             float(hit_ratio),
             ctypes.c_void_p(_current_stream_ptr(tensor)),
+        )
+    )
+    return rc == 0
+
+
+def fp8_block128_gemv(
+    x: Tensor,
+    weight: Tensor,
+    scale: Tensor,
+    bias: Tensor | None,
+    out: Tensor,
+) -> bool:
+    """Vectorized ``uint4`` CUDA FP8 block-128x128 GEMV for ``M=1..4`` BF16/FP16 decode."""
+    lib = _load_library()
+    if lib is None or not hasattr(lib, "ayaka_fp8_block128_gemv"):
+        return False
+    if (
+        not x.is_cuda
+        or not weight.is_cuda
+        or not scale.is_cuda
+        or not out.is_cuda
+        or not x.is_contiguous()
+        or not weight.is_contiguous()
+        or not out.is_contiguous()
+        or (bias is not None and not bias.is_contiguous())
+    ):
+        return False
+    m_dim = int(x.shape[0])
+    n_dim, k_dim = int(weight.shape[0]), int(weight.shape[1])
+    if m_dim < 1 or m_dim > 4 or k_dim <= 0 or (k_dim & 127) != 0 or n_dim <= 0:
+        return False
+    dtype_code = _dtype_code(x)
+    if dtype_code not in (_DTYPE_BF16, _DTYPE_FP16) or _dtype_code(out) != dtype_code:
+        return False
+    if bias is not None and _dtype_code(bias) != dtype_code:
+        return False
+    rc = int(
+        lib.ayaka_fp8_block128_gemv(
+            ctypes.c_void_p(x.data_ptr()),
+            ctypes.c_void_p(weight.data_ptr()),
+            ctypes.c_void_p(scale.data_ptr()),
+            ctypes.c_void_p(0 if bias is None else bias.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            m_dim,
+            n_dim,
+            k_dim,
+            int(scale.stride(0)),
+            int(scale.stride(1)),
+            dtype_code,
+            ctypes.c_void_p(_current_stream_ptr(x)),
+        )
+    )
+    return rc == 0
+
+
+def fp8_indexed_moe(
+    rows: Tensor,
+    token_ids: Tensor,
+    gate_up: Tensor,
+    down: Tensor,
+    slots: Tensor,
+    gate_up_scale: Tensor,
+    down_scale: Tensor,
+    act: Tensor,
+    out: Tensor,
+) -> bool:
+    """Vectorized ``uint4`` CUDA indexed FP8 block-128x128 MoE decode with ``slot == 0`` skip."""
+    lib = _load_library()
+    if lib is None or not hasattr(lib, "ayaka_fp8_indexed_moe"):
+        return False
+    torch = require_torch(capability="cuda_kernels")
+    if (
+        not rows.is_cuda
+        or rows.stride(1) != 1
+        or not act.is_contiguous()
+        or not out.is_contiguous()
+        or gate_up_scale.dtype != torch.float32
+        or down_scale.dtype != torch.float32
+        or gate_up_scale.stride(2) != 1
+        or down_scale.stride(2) != 1
+    ):
+        return False
+    dtype_code = _dtype_code(rows)
+    if dtype_code not in (_DTYPE_BF16, _DTYPE_FP16):
+        return False
+    num_routes = int(slots.numel())
+    hidden = int(rows.shape[1])
+    inner = int(down.shape[2])
+    if num_routes <= 0 or (hidden & 127) != 0 or (inner & 127) != 0:
+        return False
+    tok32 = (
+        token_ids
+        if (token_ids.dtype == torch.int32 and token_ids.is_contiguous())
+        else token_ids.to(torch.int32).contiguous()
+    )
+    slots32 = (
+        slots
+        if (slots.dtype == torch.int32 and slots.is_contiguous())
+        else slots.to(torch.int32).contiguous()
+    )
+    rc = int(
+        lib.ayaka_fp8_indexed_moe(
+            ctypes.c_void_p(rows.data_ptr()),
+            ctypes.c_void_p(gate_up.data_ptr()),
+            ctypes.c_void_p(gate_up_scale.data_ptr()),
+            ctypes.c_void_p(down.data_ptr()),
+            ctypes.c_void_p(down_scale.data_ptr()),
+            ctypes.c_void_p(tok32.data_ptr()),
+            ctypes.c_void_p(slots32.data_ptr()),
+            ctypes.c_void_p(act.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            num_routes,
+            hidden,
+            inner,
+            int(rows.stride(0)),
+            int(gate_up.stride(0)),
+            int(gate_up_scale.stride(0)),
+            int(gate_up_scale.stride(1)),
+            int(down.stride(0)),
+            int(down_scale.stride(0)),
+            int(down_scale.stride(1)),
+            dtype_code,
+            ctypes.c_void_p(_current_stream_ptr(rows)),
         )
     )
     return rc == 0

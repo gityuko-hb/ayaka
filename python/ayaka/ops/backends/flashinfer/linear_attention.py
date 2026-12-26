@@ -18,12 +18,12 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from ayaka.core.errors import BackendError
-from ayaka.ops.backends.flashinfer._triton_linear import (
+from ayaka.ops.backends.torch import linear_attention as reference
+from ayaka.ops.backends.torch._checks import require_index_tensor
+from ayaka.ops.backends.triton.linear_attention import (
     launch_causal_conv1d_decode,
     launch_delta_decode,
 )
-from ayaka.ops.backends.torch import linear_attention as reference
-from ayaka.ops.backends.torch._checks import require_index_tensor
 from ayaka.utils.import_utils import require_module
 
 if TYPE_CHECKING:

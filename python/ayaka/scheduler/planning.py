@@ -50,8 +50,10 @@ def check_context(request: TokenizedRequest, limit: int | None) -> None:
         )
 
 
-def check_kv_capacity(request: TokenizedRequest, kv: KVCacheManager) -> None:
-    """Admission check: the prompt fits the KV one request can hold on this machine.
+def check_kv_capacity(
+    request: TokenizedRequest, kv: KVCacheManager, *, reserve_output: bool = False
+) -> None:
+    """Admission check: the prompt (and output when ``reserve_output=True``) fits KV capacity.
 
     Read from fixed sizes only: :meth:`KVCacheManager.stats` walks the free queue to count cached
     blocks, which costs milliseconds on a large pool, on the engine thread, for every request.
@@ -64,6 +66,16 @@ def check_kv_capacity(request: TokenizedRequest, kv: KVCacheManager) -> None:
             f"cache this engine can give one request (block table row: "
             f"{kv.max_tokens_per_request}, pool: {pool_tokens}); shorten the prompt or "
             "give the cache more memory"
+        )
+    total = request.max_total_length
+    if reserve_output and total is not None and total > capacity:
+        pool_tokens = min(kv.stats().usable_blocks) * kv.block_size
+        raise InvalidRequestError(
+            f"prompt ({request.prompt_length} tokens) plus max_tokens "
+            f"({request.sampling.max_tokens}) = {total} tokens exceeds the {capacity} tokens "
+            f"of KV cache this engine can give one request (block table row: "
+            f"{kv.max_tokens_per_request}, pool: {pool_tokens}); shorten the prompt, reduce "
+            "max_tokens, or give the cache more memory"
         )
 
 

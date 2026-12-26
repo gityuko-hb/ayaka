@@ -20,13 +20,7 @@ from ayaka.layers.quantization.lut3 import (
 )
 from ayaka.layers.quantization.method import Unquantized
 from ayaka.layers.quantization.w4a16 import W4A16Method
-from ayaka.memory.placement import (
-    PlacementInputs,
-    PlacementTier,
-    TensorWeightSpec,
-    WeightRole,
-    plan_placement,
-)
+from ayaka.memory.placement import WeightRole
 from ayaka.models.qwen3_5 import Qwen3_5ForConditionalGeneration
 from ayaka.ops.backend import load_backend
 from ayaka.ops.backends.torch.linear import dequantize_lut3
@@ -143,37 +137,8 @@ def test_qwen35_quantizable_with_target13_plan_and_host_embedding() -> None:
 
 
 @pytest.mark.unit
-def test_placement_planner_and_online_roofline_switcher() -> None:
+def test_online_roofline_switcher() -> None:
     gb = 1024**3
-    specs = (
-        TensorWeightSpec("embed_tokens", WeightRole.EMBED, int(2.54 * gb)),
-        TensorWeightSpec("gdn_gates", WeightRole.GDN_GATE, int(0.06 * gb)),
-        TensorWeightSpec("lm_head", WeightRole.LM_HEAD, int(1.03 * gb)),
-        TensorWeightSpec("gdn_attn", WeightRole.GDN_PROJ, int(4.50 * gb)),
-        TensorWeightSpec("ffn_down", WeightRole.FFN_DOWN, int(2.60 * gb), tileable=True),
-        TensorWeightSpec("ffn_gate_up", WeightRole.FFN_GATE_UP, int(4.10 * gb), tileable=True),
-    )
-    # Fits cleanly inside 13 GiB VRAM weight budget when embed_tokens is host-resident
-    resident = plan_placement(
-        specs,
-        PlacementInputs(vram_weight_budget_bytes=13 * gb, pinned_host_budget_bytes=28 * gb),
-    )
-    assert resident.is_fully_resident
-    assert resident.host_embedding
-    assert resident.assignments[0].tier is PlacementTier.PINNED_HOST
-
-    # Tighter 9 GiB budget splits tileable FFN cleanly without spilling GDN gates or lm_head
-    spilled = plan_placement(
-        specs,
-        PlacementInputs(vram_weight_budget_bytes=9 * gb, pinned_host_budget_bytes=28 * gb),
-    )
-    assert not spilled.is_fully_resident
-    assert spilled.spilled_dense_bytes > 0
-    by_name = {a.name: a for a in spilled.assignments}
-    assert by_name["gdn_gates"].tier is PlacementTier.VRAM
-    assert by_name["lm_head"].tier is PlacementTier.VRAM
-    assert by_name["ffn_gate_up"].tier is PlacementTier.SPLIT_CPU_GPU
-
     # Online Roofline switcher: B* ~ 7.5 for 4.25 bpw on Gen5 (52.8 GB/s, F_cpu=1.5 TF)
     prof = HardwareProfile(
         bw_pcie_bps=52.8e9,

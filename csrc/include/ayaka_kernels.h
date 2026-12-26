@@ -121,7 +121,21 @@ AYAKA_API int32_t ayaka_reshape_and_cache(
     void* stream
 );
 
-/* Fused CUDA-Graph-safe SphereIndex centroid scoring + top-k + 1-hop co-fetch.
+/* Signed SphereIndex. Centers in original coordinates, optional FP16
+ * [pool,2] radii. Positive IDs index raw, negative IDs index sealed by
+ * magnitude. Zero is padding. top_k includes successors. Counts of -1
+ * signal full attention, -2 invalid metadata. Output indices are logical. */
+AYAKA_API int32_t ayaka_sphere_select_signed(
+    const void* queries, const void* raw, const void* sealed,
+    const void* raw_radii, const void* sealed_radii, const int32_t* table,
+    const int32_t* lengths, int32_t* indices, int32_t* counts,
+    int32_t batch, int32_t width, int32_t dim, int32_t top_k,
+    int32_t sink, int32_t local, int32_t capacity, int32_t dtype,
+    int32_t raw_size, int32_t sealed_size, int32_t rope_dim,
+    int32_t cofetch, float beta, void* stream
+);
+
+/* Legacy positive-only CUDA-Graph-safe SphereIndex centroid scoring + top-k + 1-hop co-fetch.
  * queries:       [batch, dim] float32 (or BF16/FP16 via dtype)
  * centroids:     [num_pool_blocks, dim] in same dtype
  * block_table:   [batch, max_blocks] int32 physical block IDs
@@ -960,7 +974,6 @@ AYAKA_API int32_t ayaka_gather_host_rows(
     int32_t id_bytes,
     void* stream
 );
-
 /* For every row r with marks[r] != 0: waits until the host has set ready[r], then copies row r of
  * host_rows to `out`. host_rows and ready are pinned, marks and out are on the device; row_bytes is
  * a multiple of 8. The host must set every flag that is waited for, or the stream never ends. */
@@ -1065,6 +1078,56 @@ AYAKA_API int32_t ayaka_cpu_lut3_linear(
     int32_t K,
     int32_t group_size,
     int32_t num_threads
+);
+
+AYAKA_API int32_t ayaka_mxfp4_gemm(
+    const void* x, const uint8_t* blocks, const uint8_t* scales, void* out,
+    int32_t m, int32_t n, int32_t k, int32_t dtype, void* stream
+);
+
+AYAKA_API int32_t ayaka_lut2_4d_gemm(
+    const void* x, const uint8_t* codes, const void* scales, const void* table,
+    void* out, int32_t m, int32_t n, int32_t k, int32_t group, int32_t dtype, void* stream
+);
+
+/* Vectorized uint4 FP8 block-128x128 GEMV (M=1..4, BF16/FP16) and indexed paged MoE (with slot=0 skip). */
+AYAKA_API int32_t ayaka_fp8_block128_gemv(
+    const void* x,
+    const void* w,
+    const float* scale,
+    const void* bias,
+    void* out,
+    int32_t m_dim,
+    int32_t n_dim,
+    int32_t k_dim,
+    int64_t stride_sn,
+    int64_t stride_sk,
+    int32_t dtype_code,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_fp8_indexed_moe(
+    const void* x,
+    const void* gate_up,
+    const float* gate_up_scale,
+    const void* down,
+    const float* down_scale,
+    const int32_t* token_ids,
+    const int32_t* slot_ids,
+    void* act_buf,
+    void* out,
+    int32_t num_routes,
+    int32_t hidden,
+    int32_t inner,
+    int64_t xs0,
+    int64_t gu_ws0,
+    int64_t gu_ss0,
+    int64_t gu_ss1,
+    int64_t dn_ws0,
+    int64_t dn_ss0,
+    int64_t dn_ss1,
+    int32_t dtype_code,
+    void* stream
 );
 
 AYAKA_API int32_t ayaka_numa_physical_cores(void);

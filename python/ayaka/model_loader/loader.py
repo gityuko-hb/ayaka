@@ -49,6 +49,7 @@ from ayaka.model_loader.packer import (
     pack_loaded_model,
     pack_quant_tag,
 )
+from ayaka.model_loader.placed import PlacedWeights
 from ayaka.model_loader.source import resolve_source
 from ayaka.models.registry import resolve_model
 from ayaka.ops.backend import load_backend
@@ -69,6 +70,7 @@ if TYPE_CHECKING:
     from ayaka.configs.host_memory import ExpertPinMode
     from ayaka.configs.model_source import ModelSourceConfig
     from ayaka.layers.ffn.moe import StackedExperts
+    from ayaka.memory.placement import WeightPlacement
     from ayaka.models.base import CausalLM
     from ayaka.models.qwen3_5 import Qwen3_5ForConditionalGeneration
     from ayaka.ops.backend import OpsBackend
@@ -340,6 +342,7 @@ def load_model(
     expert_pin_mode: ExpertPinMode = "auto",
     max_workers: int | None = None,
     config_override: ModelConfig | None = None,
+    placement: WeightPlacement | None = None,
 ) -> CausalLM:
     """Build the model a source describes and load its weights.
 
@@ -356,6 +359,8 @@ def load_model(
         ops: The ops backend the model calls. Pass the one the rest of the engine uses so
             the model, the KV layout and the attention plan agree; ``None`` builds it from
             ``device.backends``.
+        placement: Which memory owns each weight, planned from this model's units. It takes the
+            place of the ``offload_*`` arguments and of the packed cache.
 
     Returns:
         The model, with every parameter materialised on the device and filled.
@@ -446,7 +451,14 @@ def load_model(
                 context={"path": str(pack_path)},
             )
 
-    if not loaded_from_pack:
+    if placement is not None and not placement.is_resident:
+        bound, manifest = _bind(model, directory)
+        placed = PlacedWeights(model, placement, bound, target)
+        model.tie_weights()
+        model.initialize_buffers()
+        _stream(model, bound, manifest=manifest, max_workers=max_workers)
+        placed.install()
+    elif not loaded_from_pack:
         bound, manifest = _bind(model, directory)
         _materialize_model(
             model,
