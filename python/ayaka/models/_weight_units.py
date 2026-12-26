@@ -120,9 +120,9 @@ def _fp8_expert_units(
                 WeightSlice(gus_name, expert * gus_rows, gus_rows, gus_rows * gus_cols * 4),
                 WeightSlice(dns_name, expert * dns_rows, dns_rows, dns_rows * dns_cols * 4),
             )
-            units.append(
-                WeightUnit(f"{name}.experts.{expert}", WeightAccess.ROUTED, slices, layer, expert)
-            )
+            # The model's own parameters would hold the expert in the type it computes in.
+            unit = f"{name}.experts.{expert}"
+            units.append(WeightUnit(unit, WeightAccess.ROUTED, slices, layer, expert, pooled=True))
     return units
 
 

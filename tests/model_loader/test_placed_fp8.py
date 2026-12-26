@@ -17,13 +17,18 @@ from ayaka.configs.model_source import ModelSourceConfig  # noqa: E402
 from ayaka.core.errors import ConfigError  # noqa: E402
 from ayaka.engine.weight_placement import placement_units  # noqa: E402
 from ayaka.layers.ffn.moe import paged_experts  # noqa: E402
-from ayaka.memory.placement import WeightAccess, WeightTier  # noqa: E402
+from ayaka.memory.placement import (  # noqa: E402
+    PlacementLimits,
+    WeightAccess,
+    WeightTier,
+    plan_placement,
+)
 from ayaka.model_loader.loader import describe_model, load_model  # noqa: E402
 from ayaka.models.registry import resolve_model  # noqa: E402
 from ayaka.ops.backend import load_backend  # noqa: E402
 from ayaka.utils.dtypes import DType  # noqa: E402
 from ayaka.weights.quant import read_quant_format  # noqa: E402
-from fp8_support import fp8_data  # noqa: E402
+from fp8_support import HF_FP8_BLOCK, fp8_data  # noqa: E402
 from gpt2_support import tensor_data  # noqa: E402
 from placement_support import place, run_prompt, tiny_config  # noqa: E402
 from safetensors_files import write_safetensors  # noqa: E402
@@ -41,8 +46,6 @@ CONFIGS = {
 }
 #: The resident model computes in the model's type, the pool in FP8; BF16 rounds them apart.
 TOLERANCE = {"cpu": 2e-5, "cuda": 1e-1}
-#: The allocator rounds each tensor up to 512 bytes, and the rotary table is not planned.
-ROUNDING = 512 * 128 + 4096
 
 on_every_device = pytest.mark.parametrize(
     "device",
@@ -59,7 +62,7 @@ on_every_device = pytest.mark.parametrize(
 )
 
 
-def _raw(block: int = 128) -> dict[str, Any]:
+def _raw() -> dict[str, Any]:
     raw: dict[str, Any] = tiny_config(
         "hybrid_moe",
         hidden_size=128,
@@ -69,7 +72,7 @@ def _raw(block: int = 128) -> dict[str, Any]:
     gates = [f"model.language_model.layers.{layer}.mlp.gate" for layer in range(8)]
     raw["quantization_config"] = {
         "quant_method": "fp8",
-        "weight_block_size": [block, block],
+        "weight_block_size": [128, 128],
         "modules_to_not_convert": ["lm_head", *gates],
     }
     return raw
@@ -145,23 +148,29 @@ def test_the_logits_do_not_depend_on_where_the_experts_are(
 
 @pytest.mark.gpu
 @pytest.mark.filterwarnings("ignore:.*AnnAssign.*:DeprecationWarning")
-def test_the_device_holds_what_the_plan_says(tmp_path: Path) -> None:
+@pytest.mark.parametrize("fits", [False, True])
+def test_the_device_holds_what_the_plan_says(tmp_path: Path, fits: bool) -> None:
+    """Also when every expert fits: the resident model would hold them in BF16, twice as large."""
     source = _write(tmp_path)
     _, meta = describe_model(source, CONFIGS["cuda"])
-    placement = place(meta, resident=0.4, routed_slots=3)
-    assert _held(source, placement) - placement.device_total_bytes <= ROUNDING
+    if fits:
+        limits = PlacementLimits(device_bytes=1 << 30, host_bytes=1 << 30, routed_slots=3)
+        placement = plan_placement(meta.weight_units(), limits)
+        assert not placement.select(WeightAccess.ROUTED, WeightTier.HOST, WeightTier.FILE)
+    else:
+        placement = place(meta, resident=0.4, routed_slots=3)
+    assert _held(source, placement) - placement.device_total_bytes < 512
 
 
 def _held(source: ModelSourceConfig, placement: WeightPlacement) -> int:
-    """Device memory that the model takes when it is loaded on ``placement``."""
+    """Bytes that a model loaded on ``placement`` asks the device for, without its rotary table."""
     gc.collect()
     torch.cuda.synchronize()
-    torch.cuda.empty_cache()
-    before = torch.cuda.memory_allocated()
+    before = torch.cuda.memory_stats()["requested_bytes.all.current"]
     model = load_model(source, CONFIGS["cuda"], placement=placement)
-    held = torch.cuda.memory_allocated() - before
+    held = torch.cuda.memory_stats()["requested_bytes.all.current"] - before
     assert paged_experts(model) is not None
-    return held
+    return held - model.get_buffer("rotary.cache").nbytes
 
 
 @pytest.mark.unit
@@ -175,5 +184,7 @@ def test_an_expert_unit_holds_its_weights_and_scales() -> None:
 
 @pytest.mark.unit
 def test_another_block_size_is_refused() -> None:
+    raw: dict[str, Any] = tiny_config("llama")
+    raw["quantization_config"] = HF_FP8_BLOCK
     with pytest.raises(ConfigError, match="128x128 FP8"):
-        placement_units(_on_meta(_raw(block=64), DType.BF16))
+        placement_units(_on_meta(raw, DType.BF16))
