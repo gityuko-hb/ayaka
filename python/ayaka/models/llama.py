@@ -258,6 +258,13 @@ class LlamaForCausalLM(CausalLM):
             return ((f"{base}gate_proj.{suffix}", rows), (f"{base}up_proj.{suffix}", rows))
         return ()
 
+    def decoder_blocks(self) -> tuple[_Block, ...]:
+        """Typed sequential blocks for segment capture."""
+        blocks = tuple(layer for layer in self.layers if isinstance(layer, _Block))
+        if len(blocks) != len(self.layers):
+            raise ValueError("unexpected decoder block")
+        return blocks
+
     def forward(self, token_ids: torch.Tensor, context: ForwardContext) -> torch.Tensor:
         """Embed the tokens, run the blocks and normalise; positions only rotate q and k.
 

@@ -292,6 +292,11 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         "a GPU, --no-cuda-graph runs every step eagerly",
     )
     where.add_argument(
+        "--piecewise-graph",
+        action="store_true",
+        help="capture dense Llama and Qwen2 prefill MLPs on CUDA",
+    )
+    where.add_argument(
         "--graph-buckets",
         default=None,
         metavar="LIST",
