@@ -44,6 +44,12 @@ if TYPE_CHECKING:
         Qwen3_5ForConditionalGeneration,
         Qwen3_5MoeForConditionalGeneration,
     )
+    from ayaka.models.qwen3_5_mtp import (
+        Qwen3_5MTPLayer,
+        describe_qwen3_5_mtp_bytes,
+        is_qwen3_5_architecture,
+        load_qwen3_5_mtp_layer,
+    )
     from ayaka.models.qwen3_moe import Qwen3MoeForCausalLM
     from ayaka.models.registry import register_model, resolve_model
 
@@ -67,12 +73,16 @@ __all__ = [
     "Qwen3ForCausalLM",
     "Qwen3MoeForCausalLM",
     "Qwen3_5ForConditionalGeneration",
+    "Qwen3_5MTPLayer",
     "Qwen3_5MoeForConditionalGeneration",
     "describe_dflash_bytes",
     "describe_dflash_kv_bytes_per_token",
     "describe_mimo_mtp_bytes",
+    "describe_qwen3_5_mtp_bytes",
+    "is_qwen3_5_architecture",
     "load_dflash_draft_model",
     "load_mimo_mtp_layer",
+    "load_qwen3_5_mtp_layer",
     "register_model",
     "resolve_model",
 ]
@@ -104,6 +114,12 @@ _EXPORTS = {
     "qwen2": ("Qwen2ForCausalLM",),
     "qwen3": ("Qwen3ForCausalLM",),
     "qwen3_5": ("Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration"),
+    "qwen3_5_mtp": (
+        "Qwen3_5MTPLayer",
+        "describe_qwen3_5_mtp_bytes",
+        "is_qwen3_5_architecture",
+        "load_qwen3_5_mtp_layer",
+    ),
     "qwen3_moe": ("Qwen3MoeForCausalLM",),
     "registry": ("register_model", "resolve_model"),
 }

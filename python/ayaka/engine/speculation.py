@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from ayaka.engine.build import EnginePlan
     from ayaka.kvcache.storage.pool import KVPool, LatentKVPool
     from ayaka.kvcache.storage.spec import KVGroup, LatentKVGroup
+    from ayaka.memory.expert_pool import PagedExpertPool
     from ayaka.models.base import CausalLM
     from ayaka.ops.backend import OpsBackend
     from ayaka.speculative.policy import DraftController
@@ -65,6 +66,8 @@ def build_speculation(
     source: ModelSourceConfig,
     has_recurrent_state: bool = False,
     recurrent_verify_supported: bool = False,
+    paged_expert_pool: PagedExpertPool | None = None,
+    paged_pool_layer_id: int | None = None,
 ) -> SpeculativeSetup:
     """The proposer and controller ``spec_cfg`` asks for, or none, with the reason logged.
 
@@ -99,26 +102,58 @@ def build_speculation(
                 and hasattr(model, "rotary")
                 and hasattr(model, "embed_tokens")
             ):
-                from ayaka.models.mimo import load_mimo_mtp_layer
-                from ayaka.speculative.mtp import MTPProposer
+                import torch
 
-                mtp_layer = load_mimo_mtp_layer(
-                    engine_plan.directory,
-                    engine_plan.model_config,
-                    rotary=model.rotary,  # type: ignore[attr-defined]  # MiMo/Qwen2/Llama share rotary
-                    ops=ops,
-                    dtype=device.dtype,
-                    device=device.device,
-                    layer_id=engine_plan.model_config.num_layers,
-                    mtp_index=0,
+                from ayaka.models.qwen3_5_mtp import (
+                    is_qwen3_5_architecture,
+                    load_qwen3_5_mtp_layer,
                 )
-                draft_bytes = sum(p.numel() * p.element_size() for p in mtp_layer.parameters())
+                from ayaka.speculative.mtp import MTPProposer
+                from ayaka.weights.quant import QuantFormat
+
+                mtp_layer: torch.nn.Module
+                if is_qwen3_5_architecture(engine_plan.model_config.architecture):
+                    raw_quant = getattr(model, "quant_format", None)
+                    model_quant = raw_quant if isinstance(raw_quant, QuantFormat) else None
+                    mtp_layer = load_qwen3_5_mtp_layer(
+                        engine_plan.directory,
+                        engine_plan.model_config,
+                        rotary=model.rotary,  # type: ignore[attr-defined]  # Qwen3.5 shares rotary
+                        ops=ops,
+                        dtype=device.dtype,
+                        device=device.device,
+                        layer_id=engine_plan.model_config.num_layers,
+                        mtp_index=0,
+                        quant=model_quant,
+                        offload_experts_to_cpu=(paged_expert_pool is not None),
+                        paged_pool=paged_expert_pool,
+                        paged_pool_layer_id=paged_pool_layer_id,
+                    )
+                else:
+                    from ayaka.models.mimo import load_mimo_mtp_layer
+
+                    mtp_layer = load_mimo_mtp_layer(
+                        engine_plan.directory,
+                        engine_plan.model_config,
+                        rotary=model.rotary,  # type: ignore[attr-defined]  # MiMo/Qwen2/Llama share rotary
+                        ops=ops,
+                        dtype=device.dtype,
+                        device=device.device,
+                        layer_id=engine_plan.model_config.num_layers,
+                        mtp_index=0,
+                    )
+                target_dev = torch.device(device.device).type
+                draft_bytes = sum(
+                    p.numel() * p.element_size()
+                    for p in mtp_layer.parameters()
+                    if p.device.type == target_dev
+                )
                 kv_bufs = {lid: pool.buffers(lid) for lid in group.layer_ids}
                 lm_head_mod = getattr(model, "lm_head", None)
                 lm_head_w = getattr(lm_head_mod, "weight", None)
                 proposer = MTPProposer(
                     mtp_layer,
-                    model.embed_tokens,  # type: ignore[attr-defined]  # Llama/Qwen2/MiMo embed_tokens
+                    model.embed_tokens,  # type: ignore[attr-defined]  # Llama/Qwen2/MiMo/Qwen3.5 embed_tokens
                     model.compute_logits,
                     attention=ops.attention,
                     kv_buffers=kv_bufs,
@@ -133,6 +168,8 @@ def build_speculation(
                     lookup_override_match=spec_cfg.lookup_override_match,
                     lm_head_weight=lm_head_w,
                 )
+                if spec_cfg.lookup_override_match == 0:
+                    lookahead = min(spec_cfg.max_draft_tokens, max(1, spec_cfg.mtp_depth))
             elif any(name == "mtp" for name, _ in engine_plan.budget.skipped):
                 logger.warning("speculative mtp disabled: insufficient memory in budget")
             else:

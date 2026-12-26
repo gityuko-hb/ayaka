@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import weakref
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from torch import nn
@@ -50,12 +51,49 @@ class TokenEmbedding(nn.Module):
             requires_grad=False,
         )
         self._ops = ops.embedding
+        self._device_reads = False
+
+    def enable_graph_lookup(self) -> bool:
+        """Let kernels read the table, so that a CUDA graph can look up ids made on the device.
+
+        A table in host memory is page-locked for that, where it is.
+
+        Returns:
+            Whether lookups can be captured. ``False`` leaves the table as it was.
+        """
+        if not self.host_resident or self._device_reads:
+            return True
+        from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+        table = self.weight
+        row_bytes = self.hidden_size * table.element_size()
+        if not cuda_kernels.is_available() or row_bytes % 8 or not table.is_contiguous():
+            return False
+        if not table.is_pinned():
+            torch.cuda.init()
+            runtime = cast("Any", torch.cuda).cudart()
+            address = table.data_ptr()
+            if int(runtime.cudaHostRegister(address, table.nbytes, 0)) != 0:
+                return False
+            # Not at exit: the CUDA runtime may be gone by then, and the process frees it anyway.
+            weakref.finalize(table, runtime.cudaHostUnregister, address).atexit = False
+        self._device_reads = True
+        return True
 
     def forward(self, token_ids: torch.Tensor) -> torch.Tensor:
         """Return the rows for ``token_ids`` of shape ``[...]`` as ``[..., hidden_size]``.
 
         Every id must be in ``[0, vocab_size)``; the op does not check it.
         """
+        if self._device_reads and token_ids.is_cuda:
+            from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+            flat = token_ids.reshape(-1)
+            rows = torch.empty(
+                (flat.shape[0], self.hidden_size), dtype=self.weight.dtype, device=flat.device
+            )
+            if cuda_kernels.gather_host_rows(self.weight, flat, rows):
+                return rows.view(*token_ids.shape, self.hidden_size)
         if self.host_resident:
             from ayaka.layers.embedding.host import HostLookupTable
 
