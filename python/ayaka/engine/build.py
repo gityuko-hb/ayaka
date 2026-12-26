@@ -32,10 +32,15 @@ from __future__ import annotations
 
 import contextlib
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, Literal
 
-from ayaka.core.errors import CapacityError, ConfigError, ModelLoadError
+from ayaka.core.errors import (
+    CapacityError,
+    ConfigError,
+    ModelLoadError,
+    UnsupportedFeatureError,
+)
 from ayaka.device.capabilities import device_capabilities
 from ayaka.engine._plan_helpers import (
     compute_budget,
@@ -55,12 +60,21 @@ from ayaka.engine.input import InputProcessor
 from ayaka.engine.output import OutputProcessor
 from ayaka.engine.profile import ProfileKey, load_profile
 from ayaka.engine.startup import startup_run
+from ayaka.engine.weight_placement import (
+    UNMEASURED_RUNTIME_BYTES,
+    check_host_room,
+    host_room_bytes,
+    place_weights,
+    placement_config,
+    placement_units,
+)
 from ayaka.kvcache.manager import KVCacheManager
 from ayaka.kvcache.prefix.hash_cache import HashPrefixCache
 from ayaka.kvcache.prefix.hashing import ChainRoot
 from ayaka.kvcache.state_slots import StateCheckpointStore, StateSlotPool
 from ayaka.kvcache.storage.spec import KVGroup, KVSpec, LatentKVGroup, RecurrentStateGroup
 from ayaka.memory.budget import DraftCost
+from ayaka.memory.placement import WeightAccess
 from ayaka.metrics.loggers import LoggingStatLogger, PrometheusStatLogger
 from ayaka.metrics.manager import StatLoggerManager
 from ayaka.ops.kvcache import RAW_CODEC
@@ -79,6 +93,7 @@ if TYPE_CHECKING:
     from ayaka.engine.recorder import SessionRecorder
     from ayaka.kvcache.storage.pool import KVPool, LatentKVPool, RecurrentStatePool
     from ayaka.memory.budget import BudgetPlan
+    from ayaka.memory.placement import WeightPlacement
     from ayaka.metrics.loggers import StatLogger
     from ayaka.ops.backend import OpsBackend
     from ayaka.scheduler.native import NativeScheduler
@@ -130,6 +145,9 @@ class EnginePlan:
             cache are; empty when no drafter is loaded.
         context_tokens: The longest sequence the engine serves when ``max_model_len`` caps the
             model's; 0 serves the model's whole context. Read :attr:`context`.
+        placement: Which memory owns each weight, with ``host_memory.weight_placement="auto"``;
+            ``weights_bytes`` then counts what the device holds, staging buffers included.
+        host_room_bytes: Host RAM the placement could take when it was planned.
     """
 
     directory: Path
@@ -169,6 +187,8 @@ class EnginePlan:
     sealkv_fixed_bytes: int = 0
     embed_offloaded: bool = False
     rotary_bytes: int = 0
+    placement: WeightPlacement | None = field(default=None, repr=False)
+    host_room_bytes: int = 0
 
     @property
     def context(self) -> int:
@@ -374,6 +394,9 @@ def _fingerprints(
         plain = f"{plain}+paged:{config.host_memory.paged_expert_slots}"
     if host_embed:
         plain = f"{plain}+host_embed"
+    if config.host_memory.places_weights:
+        # What a start-up measures depends on how weights are copied, not on how many are owned.
+        plain = f"{plain}+placed:file{int(config.host_memory.weight_file_tier)}"
     engine = plain
     if drafts:
         engine += "+" + "+".join(cost.name for cost in drafts)
@@ -388,6 +411,7 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
     """The plan, the ops backend, pre-plan torch bytes, and any loaded start-up profile."""
     from ayaka.model_loader.loader import describe_model, read_model_config, stored_weights
 
+    config = placement_config(config)
     device = config.device
     found = _open_device(config)
     info, baseline, ops = found.info, found.baseline, found.ops
@@ -416,6 +440,11 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
     state_group = model.state_spec()
     block_size = group.spec.block_size
     context, reserve_tokens = _serving_context(config, model_config, groups)
+    placing = config.host_memory.places_weights
+    if placing and config.cache.num_blocks is None:
+        # The cache takes what the running requests need; the rest of the device is for weights.
+        needed = (config.scheduler.max_running or 1) * div_ceil(reserve_tokens, block_size)
+        config = replace(config, cache=replace(config.cache, num_blocks=1 + needed))
     embed_offloaded = should_offload_embed_to_host(model, config)
     model_fp, plain_fp = _fingerprints(
         config,
@@ -456,7 +485,13 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
         )
     stored = stored_weights(config.source)
     vision_weights = model.vision_weight_bytes()
-    if (
+    units = placement_units(model) if placing else ()
+    movable_bytes = sum(unit.nbytes for unit in units if unit.access is not WeightAccess.ALWAYS)
+    if placing:
+        base_weights = sum(unit.nbytes for unit in units) - movable_bytes
+        if previous is None:
+            initial_runtime_bytes = max(initial_runtime_bytes, UNMEASURED_RUNTIME_BYTES)
+    elif (
         config.host_memory.paged_expert_slots > 0
         or config.host_memory.mlp_vram_fraction < 1.0
         or embed_offloaded
@@ -489,7 +524,11 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
             drafts=drafts,
             sealkv_fixed_bytes=extra_sealkv_fixed,
             rotary_bytes=rotary_bytes,
+            movable_bytes=movable_bytes,
         )
+
+    placement: WeightPlacement | None = None
+    host_room = 0
 
     try:
         if is_sealkv and isinstance(group, KVGroup):
@@ -519,6 +558,15 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
                     )
         else:
             budget = budget_for(groups, previous, draft_costs)
+        if placing:
+            host_room = host_room_bytes(config)
+            placement = place_weights(
+                config,
+                units,
+                device_bytes=base_weights + budget.expert_bytes,
+                host_bytes=host_room,
+            )
+            weights += placement.device_total_bytes - base_weights
     except CapacityError as exc:
         # The facts a reader needs to choose a fix: what one token of KV and the weights cost.
         bytes_per_token = sum(g.spec.bytes_per_token() for g in groups)
@@ -602,6 +650,8 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
         sealkv_fixed_bytes=sealkv_fixed,
         embed_offloaded=embed_offloaded,
         rotary_bytes=rotary_bytes,
+        placement=placement,
+        host_room_bytes=host_room,
     )
     return plan, ops, found.baseline_reserved, previous
 
@@ -639,7 +689,6 @@ def _kv_storage(config: EngineConfig, plan: EnginePlan, *, mtp_active: bool) -> 
     Raises:
         UnsupportedFeatureError: If the host tier is asked for a latent (MLA) KV cache.
     """
-    from ayaka.core.errors import UnsupportedFeatureError
     from ayaka.engine.memory_setup import configure_disk_kv, configure_host_kv
     from ayaka.kvcache.storage.pool import KVPool, LatentKVPool, RecurrentStatePool
 
@@ -792,8 +841,15 @@ def build_engine(
     from ayaka.execution.runner import ModelRunner
     from ayaka.model_loader.loader import load_model
 
+    config = placement_config(config)
     device = config.device
     engine_plan, ops, baseline_reserved, cached_profile = _plan(config)
+    if engine_plan.placement is not None:
+        check_host_room(config, engine_plan.placement)
+        raise UnsupportedFeatureError(
+            "weight_placement='auto' can be planned, but this build cannot load it yet",
+            context={"features": ("weight_placement",)},
+        )
     has_rope_override = (
         config.rope_scaling is not None or config.yarn_factor is not None or config.auto_yarn
     )

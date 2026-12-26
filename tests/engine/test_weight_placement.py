@@ -1,0 +1,215 @@
+"""The memory a placement is planned with, what it does not combine with, and how it is shown."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, Final
+
+import pytest
+
+from ayaka.configs.cache import CacheConfig
+from ayaka.configs.device import DeviceConfig
+from ayaka.configs.engine import EngineConfig
+from ayaka.configs.host_memory import HostMemoryConfig
+from ayaka.configs.model_source import ModelSourceConfig
+from ayaka.configs.scheduler import SchedulerConfig
+from ayaka.configs.speculative import SpeculativeConfig
+from ayaka.core.errors import CapacityError, ConfigError
+from ayaka.core.types import KVLayoutKind
+from ayaka.engine import weight_placement
+from ayaka.engine._plan_helpers import compute_budget
+from ayaka.engine.weight_placement import (
+    check_host_room,
+    host_room_bytes,
+    place_weights,
+    placement_config,
+)
+from ayaka.entrypoints.cli import _plan
+from ayaka.entrypoints.cli._plan import shortfall_lines, shortfall_of
+from ayaka.kvcache.storage.spec import KVGroup, KVSpec
+from ayaka.memory.placement import WeightAccess, WeightSlice, WeightUnit
+from ayaka.utils import host_info
+from ayaka.utils.dtypes import DType
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+pytestmark = pytest.mark.unit
+
+MIB: Final = 2**20
+PLACED: Final = HostMemoryConfig(weight_placement="auto")
+
+
+def _config(**fields: Any) -> EngineConfig:
+    defaults: dict[str, Any] = {
+        "source": ModelSourceConfig("model"),
+        "device": DeviceConfig(device="cuda", dtype=DType.BF16),
+        "host_memory": PLACED,
+    }
+    return EngineConfig(**(defaults | fields))
+
+
+def _units(experts: int = 0, blocks: int = 0, size: int = 6 * MIB) -> list[WeightUnit]:
+    def unit(access: WeightAccess, name: str, nbytes: int, layer: int, index: int) -> WeightUnit:
+        return WeightUnit(name, access, (WeightSlice(name, 0, 1, nbytes),), layer, index)
+
+    return [
+        unit(WeightAccess.ALWAYS, "head", 10 * MIB, 0, 0),
+        *(unit(WeightAccess.BLOCK, f"mlp.{i}", size, i, 0) for i in range(blocks)),
+        *(unit(WeightAccess.ROUTED, f"e.{i}", size, i % 4, i // 4) for i in range(experts)),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("fields", "clash"),
+    [
+        ({"paged_expert_slots": 8}, "paged_expert_slots"),
+        ({"mlp_vram_fraction": 0.5}, "mlp_vram_fraction"),
+        ({"offload_embed_to_host": True}, "offload_embed_to_host"),
+        ({"enabled": True}, "host KV"),
+    ],
+)
+def test_manual_offload_and_a_placement_do_not_combine(fields: Any, clash: str) -> None:
+    with pytest.raises(ConfigError, match=clash):
+        HostMemoryConfig(weight_placement="auto", **fields)
+    HostMemoryConfig(**fields)
+
+
+@pytest.mark.parametrize(
+    ("fields", "clash"),
+    [
+        ({"device": DeviceConfig(device="cpu")}, "needs a GPU"),
+        ({"device": DeviceConfig(device="cuda", cuda_graph=True)}, "cuda_graph"),
+        ({"speculative": SpeculativeConfig(enabled=True)}, "speculative"),
+        ({"source": ModelSourceConfig("model", pack_cache="auto")}, "pack_cache"),
+    ],
+)
+def test_what_a_placement_cannot_run_with_is_refused(fields: Any, clash: str) -> None:
+    with pytest.raises(ConfigError, match=clash):
+        _config(**fields)
+
+
+def test_the_file_tier_needs_a_placement() -> None:
+    with pytest.raises(ConfigError, match="weight_placement"):
+        HostMemoryConfig(weight_file_tier=True)
+
+
+def test_a_configuration_without_a_placement_is_left_alone() -> None:
+    config = _config(host_memory=HostMemoryConfig())
+    assert placement_config(config) is config
+    assert config.device.uses_cuda_graph
+
+
+def test_a_placement_runs_eagerly_and_one_request_unless_told_more() -> None:
+    config = placement_config(_config())
+    assert not config.device.uses_cuda_graph
+    assert config.scheduler.max_running == 1
+    assert placement_config(config) == config
+    more = _config(scheduler=SchedulerConfig(max_running=3))
+    assert placement_config(more).scheduler.max_running == 3
+
+
+def test_the_budget_gives_weights_what_the_cache_floor_leaves() -> None:
+    spec = KVSpec(
+        num_layers=2,
+        num_kv_heads=2,
+        head_dim=32,
+        block_size=16,
+        dtype=DType.BF16,
+        layout=KVLayoutKind.NHD,
+    )
+    group = KVGroup((0, 1), spec)
+    config = _config(
+        cache=CacheConfig(num_blocks=9, memory_ratio=0.5), scheduler=SchedulerConfig(max_running=1)
+    )
+
+    def movable(limit: int) -> Any:
+        return compute_budget(
+            config, (group,), None, 10 * MIB, 200 * MIB, 128, None, movable_bytes=limit
+        )
+
+    kv = 9 * spec.bytes_per_block() + spec.fixed_bytes()
+    assert movable(1_000 * MIB).expert_bytes == 100 * MIB - 10 * MIB - kv
+    assert movable(MIB).expert_bytes == MIB
+    assert movable(0).expert_bytes == 0
+    assert movable(1_000 * MIB).kv_blocks == (9,)
+
+
+def test_the_error_says_how_to_allow_the_file() -> None:
+    limits = {"device_bytes": 150 * MIB, "host_bytes": 170 * MIB}
+    with pytest.raises(CapacityError, match="--weight-file-tier"):
+        place_weights(_config(), _units(experts=64), **limits)
+    allowed = _config(host_memory=replace(PLACED, weight_file_tier=True))
+    plan = place_weights(allowed, _units(experts=64), **limits)
+    assert plan.file_bytes > 0
+    # A longer device shortfall is not something the file can help with.
+    with pytest.raises(CapacityError, match="device memory") as caught:
+        place_weights(_config(), _units(experts=64), device_bytes=MIB, host_bytes=170 * MIB)
+    assert "--weight-file-tier" not in str(caught.value)
+
+
+def test_the_room_is_read_again_before_the_load(monkeypatch: pytest.MonkeyPatch) -> None:
+    free = 1_000 * MIB
+    monkeypatch.setattr(weight_placement, "host_headroom_bytes", lambda: free)
+    config = _config(host_memory=replace(PLACED, weight_ram_keep_mb=100))
+    assert host_room_bytes(config) == 900 * MIB
+    plan = place_weights(
+        config, _units(experts=64), device_bytes=150 * MIB, host_bytes=host_room_bytes(config)
+    )
+    check_host_room(config, plan)
+    free = plan.host_total_bytes + 100 * MIB
+    check_host_room(config, plan)
+    free -= 1
+    with pytest.raises(CapacityError, match=r"short 1$"):
+        check_host_room(config, plan)
+    monkeypatch.setattr(weight_placement, "host_headroom_bytes", lambda: None)
+    with pytest.raises(CapacityError, match="cannot read the free host RAM"):
+        host_room_bytes(config)
+
+
+def test_a_container_that_read_a_checkpoint_still_has_room(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pages of a file count against a container's limit, but the kernel gives them back."""
+    (tmp_path / "meminfo").write_text("MemTotal: 64 kB\nMemAvailable: 50 kB\n")
+    monkeypatch.setattr(host_info, "_MEMINFO", tmp_path / "meminfo")
+    monkeypatch.setattr(host_info, "_CGROUP_V2", tmp_path)
+    monkeypatch.setattr(host_info, "_CGROUP_V1_MEM", tmp_path / "v1")
+    assert host_info.host_headroom_bytes() == 50 * 1024  # no limit is known
+    (tmp_path / "memory.max").write_text("40960\n")
+    (tmp_path / "memory.current").write_text("36864\n")
+    assert host_info.host_headroom_bytes() == 4096
+    (tmp_path / "memory.stat").write_text("anon 4096\ninactive_file 20480\nactive_file 12288\n")
+    assert host_info.host_headroom_bytes() == 36864
+    (tmp_path / "memory.max").write_text("max\n")
+    assert host_info.host_headroom_bytes() == 50 * 1024
+
+
+def test_the_plan_shows_the_owners_and_the_copies() -> None:
+    config = _config(host_memory=replace(PLACED, weight_file_tier=True))
+    units = _units(experts=64, blocks=2)
+    placement = place_weights(config, units, device_bytes=180 * MIB, host_bytes=200 * MIB)
+    plan: Any = SimpleNamespace(
+        host_room_bytes=200 * MIB, model_config=SimpleNamespace(experts_per_token=2)
+    )
+    report: Any = _plan._placement_report(plan, placement)
+    experts = report["units"]["experts"]
+    assert sum(experts.values()) == 64
+    assert min(experts.values()) > 0
+    assert report["units"]["dense_layers"] == {"device": 2, "host": 0, "file": 0}
+    assert report["most_bytes_per_token"]["to_device"] == 4 * 2 * 6 * MIB
+    assert report["staging"]["device_bytes"] == 16 * 6 * MIB
+    text = "\n".join(_plan._placement_lines(plan, placement))
+    assert "64 experts:" in text
+    assert "16 expert slots of 6 MiB" in text
+    assert "at most 48 MiB to the GPU per decoded token" in text
+
+
+def test_a_host_shortfall_is_answered_with_host_remedies() -> None:
+    error = CapacityError(
+        "short", context={"what": "host RAM", "tier": "host", "need": 3, "have": 1, "short": 2}
+    )
+    text = "\n".join(shortfall_lines(shortfall_of(error)))
+    assert "--weight-file-tier" in text
+    assert "--weight-ram-keep-mb" in text
