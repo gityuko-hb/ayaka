@@ -173,7 +173,11 @@ def _config(args: argparse.Namespace) -> EngineConfig:
     return EngineConfig(
         source=ModelSourceConfig(args.model, offline=True),
         device=DeviceConfig(
-            device="cuda", dtype=DType.BF16, backends=("torch",), vision_load="lazy"
+            device="cuda",
+            dtype=DType.BF16,
+            backends=("torch",),
+            vision_load="lazy",
+            cuda_graph=False if args.no_cuda_graph else None,
         ),
         cache=CacheConfig(memory_ratio=args.memory_ratio, prefix_cache=False),
         scheduler=SchedulerConfig(max_running=1, max_tokens_per_step=args.chunk),
@@ -198,6 +202,7 @@ def _parse(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-model-len", type=int, default=4096)
     parser.add_argument("--memory-ratio", type=float, default=0.90)
     parser.add_argument("--file-tier", action="store_true")
+    parser.add_argument("--no-cuda-graph", action="store_true", help="decode eagerly")
     parser.add_argument("--ram-keep-mb", type=int, default=4096)
     parser.add_argument("--expert-ranking", metavar="FILE", help="which experts the GPU owns")
     parser.add_argument(

@@ -381,16 +381,20 @@ def paged_experts(model: nn.Module) -> PagedExpertPool | None:
 def paged_graph_rows(model: nn.Module) -> int | None:
     """The most rows a captured decode step of ``model`` may have, or ``None`` for no limit.
 
-    With paged experts, the experts of every row of a layer must fit the pool together. ``0``
-    means that no step can be captured: a cold expert may run on the CPU, or the kernel that
-    reads FP8 experts in place is missing.
+    With paged experts, the experts of every row of a layer must fit the pool together, beside
+    those that own their slot. ``0`` means that no step can be captured: a dense layer is copied
+    to the device while the step runs, a cold expert may run on the CPU, or the kernel that reads
+    FP8 experts in place is missing.
     """
+    from ayaka.layers.ffn.streamed import StreamedGatedMLP
     from ayaka.ops.backends.triton.moe_offload import indexed_moe_available
 
+    if any(isinstance(module, StreamedGatedMLP) for module in model.modules()):
+        return 0
     pool = paged_experts(model)
     if pool is None:
         return None
     if pool.host_compute_max_rows > 0 or (pool.fp8 and not indexed_moe_available(pool.device)):
         return 0
     top_k = max(m.top_k for m in model.modules() if isinstance(m, MoEBlock))
-    return pool.capacity // top_k
+    return pool.copy_slots // top_k

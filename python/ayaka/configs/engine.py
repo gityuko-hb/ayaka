@@ -216,7 +216,6 @@ class EngineConfig(ConfigMixin):
         """Refuse what copying weights during a step does not work with yet."""
         unsupported = {
             f"device {self.device.device!r} (it needs a GPU)": self.device.device_type != "cuda",
-            "device.cuda_graph=True": self.device.cuda_graph is True,
             "speculative decoding": self.speculative.enabled,
             f"source.pack_cache={self.source.pack_cache!r}": self.source.pack_cache != "off",
         }
