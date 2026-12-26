@@ -69,7 +69,7 @@ if TYPE_CHECKING:
     from ayaka.core.types import KVLayoutKind
     from ayaka.layers.context import ForwardContext
     from ayaka.layers.quantization.method import QuantMethod
-    from ayaka.memory.placement import WeightRole
+    from ayaka.memory.placement import WeightRole, WeightUnit
     from ayaka.ops.backend import OpsBackend
     from ayaka.weights.mapping import WeightMapping
     from ayaka.weights.quant import QuantFormat
@@ -160,6 +160,21 @@ class CausalLM(nn.Module, ABC):
     def weight_roles(self) -> dict[str, WeightRole]:
         """Declare semantic :class:`WeightRole` per module for placement planning."""
         return {}
+
+    def weight_units(self) -> tuple[WeightUnit, ...]:
+        """Every parameter of the model as units to place, with how a step reads each.
+
+        The units come from the kinds of module the model is built of, so a model made of the
+        shared layers declares nothing itself; see :mod:`ayaka.models._weight_units`. A model
+        overrides :meth:`every_token_modules` for a module whose use its kind does not tell.
+        """
+        from ayaka.models._weight_units import module_weight_units
+
+        return module_weight_units(self)
+
+    def every_token_modules(self) -> frozenset[str]:
+        """Names of gated MLPs that stay where the attention is, such as a shared expert's."""
+        return frozenset()
 
     def mtp_layers(self) -> tuple[nn.Module, ...]:
         """Return speculative multi-token-prediction layers owned by this model, if any."""

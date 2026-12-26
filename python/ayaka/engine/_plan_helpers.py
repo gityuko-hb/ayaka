@@ -13,7 +13,7 @@ from ayaka.core.errors import (
     ConfigError,
     ModelLoadError,
 )
-from ayaka.memory.budget import BudgetInputs, KVCost, StateCost, plan_budget
+from ayaka.memory.budget import BudgetInputs, ExpertCost, KVCost, StateCost, plan_budget
 from ayaka.ops.kvcache import FP8_E4M3_CODEC, RAW_CODEC
 from ayaka.tokenizers.service import TokenizerService
 from ayaka.utils.dtypes import DType
@@ -164,8 +164,12 @@ def compute_budget(
     drafts: tuple[DraftCost, ...] = (),
     sealkv_fixed_bytes: int = 0,
     rotary_bytes: int = 0,
+    movable_bytes: int = 0,
 ) -> BudgetPlan:
     """Compute the engine's memory budget from free memory, weights, and KV/state geometry.
+
+    ``movable_bytes`` are weights that need not be on the device, on top of ``weights``. The plan
+    gives them what the cache's floor leaves, counted in ``expert_bytes``.
 
     ``drafts`` are the speculative draft sources the plan should load when they fit: their
     weights and per-token cache come out of the memory the KV cache would otherwise take.
@@ -213,6 +217,11 @@ def compute_budget(
                 previous.graph_bytes if previous and config.device.uses_cuda_graph else 0
             ),
             drafts=drafts,
+            expert=(
+                ExpertCost(bytes_per_slot=1, min_slots=0, max_slots=movable_bytes)
+                if movable_bytes > 0
+                else None
+            ),
         )
     )
 

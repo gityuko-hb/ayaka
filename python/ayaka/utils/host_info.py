@@ -26,6 +26,7 @@ __all__ = [
     "CgroupMemory",
     "cgroup_memory",
     "host_available_bytes",
+    "host_headroom_bytes",
     "host_ram_bytes",
     "host_total_ram_bytes",
     "memory_pressure",
@@ -119,6 +120,36 @@ def cgroup_memory() -> CgroupMemory:
     if limit is not None or current is not None:
         return CgroupMemory(limit, current, "cgroup-v1")
     return CgroupMemory()
+
+
+def _cgroup_page_cache_bytes(flavour: str) -> int:
+    """File pages the container is charged for, which the kernel drops before it kills anything."""
+    path = (_CGROUP_V1_MEM if flavour == "cgroup-v1" else _CGROUP_V2) / "memory.stat"
+    try:
+        lines = path.read_text(encoding="ascii").splitlines()
+    except OSError:
+        return 0
+    total = 0
+    for line in lines:
+        key, _, value = line.partition(" ")
+        if key in ("inactive_file", "active_file") and value.strip().isdigit():
+            total += int(value)
+    return total
+
+
+def host_headroom_bytes() -> int | None:
+    """What this process can still allocate: available RAM, or what its container leaves if less.
+
+    A container that has just read a checkpoint is charged for the pages of the file. They count
+    as room here, as they do in ``MemAvailable``. ``None`` when the host does not say.
+    """
+    rooms = [host_available_bytes()]
+    group = cgroup_memory()
+    if group.limit_bytes is not None and group.current_bytes is not None:
+        held = max(0, group.current_bytes - _cgroup_page_cache_bytes(group.flavour))
+        rooms.append(max(0, group.limit_bytes - held))
+    known = [room for room in rooms if room is not None]
+    return min(known) if known else None
 
 
 def host_total_ram_bytes() -> int | None:

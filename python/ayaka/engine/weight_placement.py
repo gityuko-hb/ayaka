@@ -1,0 +1,133 @@
+"""Where the weights of an engine live: the memory this machine has, given to the planner.
+
+:func:`~ayaka.memory.placement.plan_placement` decides from integers. This module collects them:
+the units the model declares, the device memory the budget leaves for weights, and the host RAM
+that is really free. ``ayaka plan`` and a start-up get their placement here, from the same code.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from typing import TYPE_CHECKING, Final
+
+from ayaka.core.errors import CapacityError, ConfigError
+from ayaka.memory.placement import PlacementLimits, WeightAccess, plan_placement
+from ayaka.utils.host_info import host_headroom_bytes
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from ayaka.configs.engine import EngineConfig
+    from ayaka.memory.placement import WeightPlacement, WeightUnit
+    from ayaka.models.base import CausalLM
+
+__all__ = [
+    "UNMEASURED_RUNTIME_BYTES",
+    "check_host_room",
+    "host_room_bytes",
+    "place_weights",
+    "placement_config",
+    "placement_units",
+]
+
+_MIB: Final = 2**20
+#: Device memory kept for what a start-up allocates late, until a profile has measured it.
+UNMEASURED_RUNTIME_BYTES: Final = 768 * _MIB
+
+
+def placement_config(config: EngineConfig) -> EngineConfig:
+    """``config`` with what a placement decides filled in; unchanged when it places no weights.
+
+    Steps run eagerly, because a captured graph cannot wait for a copy from the host. One request
+    runs at a time unless the configuration says more: every weight copied for a step is memory
+    the cache of a second request would take.
+    """
+    if not config.host_memory.places_weights:
+        return config
+    return replace(
+        config,
+        device=replace(config.device, cuda_graph=False),
+        scheduler=replace(config.scheduler, max_running=config.scheduler.max_running or 1),
+    )
+
+
+def placement_units(model: CausalLM) -> tuple[WeightUnit, ...]:
+    """The units of ``model``, once it is known that they can be placed.
+
+    Raises:
+        ConfigError: If the checkpoint is quantized: its scales are not part of a unit.
+    """
+    if model.quant_format is not None:
+        raise ConfigError(
+            "host_memory.weight_placement",
+            "PLACEMENT_UNSUPPORTED",
+            f"weight_placement='auto' places 16- and 32-bit weights only; this checkpoint is "
+            f"{model.quant_format.name}",
+        )
+    return model.weight_units()
+
+
+def host_room_bytes(config: EngineConfig) -> int:
+    """Host RAM that weights may take now, after ``weight_ram_keep_mb``.
+
+    Raises:
+        CapacityError: If the host does not say how much memory is free.
+    """
+    room = host_headroom_bytes()
+    if room is None:
+        raise CapacityError(
+            "cannot read the free host RAM; without it weights cannot be placed there",
+            context={"what": "host RAM", "tier": "host"},
+        )
+    return max(0, room - config.host_memory.weight_ram_keep_mb * _MIB)
+
+
+def place_weights(
+    config: EngineConfig,
+    units: Sequence[WeightUnit],
+    *,
+    device_bytes: int,
+    host_bytes: int,
+) -> WeightPlacement:
+    """Plan an owner for every unit. ``device_bytes`` is what the budget leaves for weights.
+
+    Raises:
+        CapacityError: If the units do not fit; the message says which memory is short and, when
+            the file tier would help, how to allow it.
+    """
+    limits = PlacementLimits(
+        device_bytes=device_bytes,
+        host_bytes=host_bytes,
+        file_tier=config.host_memory.weight_file_tier,
+    )
+    try:
+        return plan_placement(units, limits)
+    except CapacityError as exc:
+        movable = any(unit.access in (WeightAccess.BLOCK, WeightAccess.ROUTED) for unit in units)
+        if exc.context.get("tier") != "host" or limits.file_tier or not movable:
+            raise
+        raise CapacityError(
+            f"{exc.message}; --weight-file-tier leaves what does not fit in the checkpoint file",
+            context=exc.context,
+        ) from exc
+
+
+def check_host_room(config: EngineConfig, placement: WeightPlacement) -> None:
+    """Read the free host RAM again, just before the weights are allocated.
+
+    Raises:
+        CapacityError: If the RAM the plan counted on is gone.
+    """
+    have, need = host_room_bytes(config), placement.host_total_bytes
+    if need > have:
+        raise CapacityError(
+            f"host RAM for the weights: the plan needs {need} bytes, but only {have} are left "
+            f"now, short {need - have}",
+            context={
+                "what": "host RAM for the weights",
+                "tier": "host",
+                "need": need,
+                "have": have,
+                "short": need - have,
+            },
+        )
