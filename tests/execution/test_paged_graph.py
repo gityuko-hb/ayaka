@@ -242,6 +242,69 @@ def test_split_graphs_draw_the_tokens_of_eager_decode(
 
 @pytest.mark.gpu
 @pytest.mark.filterwarnings("ignore:.*AnnAssign.*:DeprecationWarning")
+def test_placed_fp8_experts_run_missing_on_host_in_native_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Placed FP8 experts owned by RAM run on CPU host threads inside native C++ PagedReplay."""
+    pytest.importorskip("triton")
+    if not native_pool.replay_available():
+        pytest.skip("ayaka_cuda_kernels not built")
+    _write_checkpoint(tmp_path, fp8=True)
+
+    def small_device(config: EngineConfig, units: Any, **_: int) -> WeightPlacement:
+        experts = [unit for unit in units if unit.access is WeightAccess.ROUTED]
+        always = sum(unit.nbytes for unit in units if unit.access is WeightAccess.ALWAYS)
+        size = experts[0].slab_bytes
+        device = always + (17 + 6) * size + 4 * len(experts)
+        return place_weights(config, units, device_bytes=device, host_bytes=1 << 40)
+
+    monkeypatch.setattr("ayaka.engine.build.place_weights", small_device)
+
+    def generate(*, host_threads: int) -> tuple[dict[str, list[int]], int, int]:
+        engine = build_engine(
+            EngineConfig(
+                source=ModelSourceConfig(str(tmp_path), offline=True),
+                device=DeviceConfig(
+                    device="cuda", dtype=DType.BF16, backends=("torch",), cuda_graph=True
+                ),
+                cache=CacheConfig(block_size=16, prefix_cache=False),
+                scheduler=SchedulerConfig(max_running=1, max_tokens_per_step=64),
+                host_memory=HostMemoryConfig(
+                    weight_placement="auto",
+                    weight_ram_keep_mb=0,
+                    paged_expert_host_threads=host_threads,
+                ),
+            ),
+            tokenizer=tiny_tokenizer(),
+        )
+        try:
+            tokens: dict[str, list[int]] = {}
+            for name, seed, count in (("a", 1, 14), ("b", 2, 9)):
+                engine.add_request(_request(name, seed, count))
+                while engine.has_unfinished:
+                    for output in engine.step():
+                        assert output.error is None
+                        if output.finished:
+                            tokens[name] = list(output.outputs[0].token_ids)
+            pool = paged_experts(engine.runner.model)
+            assert pool is not None
+            replay = pool.replay_stats()
+            graph = engine.runner.graph
+            return tokens, 0 if graph is None else graph.replays, replay.host_experts
+        finally:
+            engine.shutdown()
+
+    gpu_copy_tokens, copy_replays, copy_host = generate(host_threads=0)
+    host_cpu_tokens, host_replays, host_experts = generate(host_threads=2)
+    assert copy_replays == 13 + 8
+    assert copy_host == 0
+    assert host_replays == 13 + 8
+    assert host_experts > 0
+    assert host_cpu_tokens == gpu_copy_tokens
+
+
+@pytest.mark.gpu
+@pytest.mark.filterwarnings("ignore:.*AnnAssign.*:DeprecationWarning")
 def test_native_replay_and_prefetching_keep_the_tokens(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

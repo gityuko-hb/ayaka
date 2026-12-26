@@ -71,6 +71,7 @@ class NativeStage(ctypes.Structure):
         ("x", ctypes.c_void_p),
         ("values", ctypes.c_void_p),
         ("ready", ctypes.c_void_p),
+        ("host_slabs", ctypes.c_void_p),
     ]
 
 

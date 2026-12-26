@@ -142,7 +142,17 @@ def _counters(model: Any) -> dict[str, float]:
             "expert_hits": stats.hits,
             "expert_hits_owned": stats.owned_hits,
             "expert_misses": stats.misses,
+            "expert_host_calls": stats.host_compute_calls,
         }
+        if hasattr(pool, "replay_stats"):
+            replay = pool.replay_stats()
+            counters |= {
+                "replay_runs": replay.runs,
+                "replay_host_experts": replay.host_experts,
+                "replay_wait_seconds": replay.wait_seconds,
+                "replay_compute_seconds": replay.compute_seconds,
+                "replay_host_seconds": replay.host_seconds,
+            }
     stage = getattr(model, "_weight_stage_cache", None)
     if stage is not None:
         counters["layer_buffers"] = int(stage.shape[0])
@@ -230,6 +240,7 @@ def _config(args: argparse.Namespace) -> EngineConfig:
             weight_ram_keep_mb=args.ram_keep_mb,
             expert_ranking=args.expert_ranking,
             mlp_host_rows=None if args.mlp_host_rows == "auto" else int(args.mlp_host_rows),
+            paged_expert_host_threads=args.host_threads,
         ),
         max_model_len=args.max_model_len,
     )
@@ -252,6 +263,12 @@ def _parse(argv: list[str] | None = None) -> argparse.Namespace:
         "--save-ranking", type=Path, metavar="FILE", help="write how often each expert was used"
     )
     parser.add_argument("--mlp-host-rows", default="0", metavar="N", help="a count, or auto")
+    parser.add_argument(
+        "--host-threads",
+        type=int,
+        default=0,
+        help="CPU threads evaluating missing RAM-owned FP8 experts in CUDA graphs",
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--no-cancel", action="store_true", help="skip the cancelled request")
     parser.add_argument(

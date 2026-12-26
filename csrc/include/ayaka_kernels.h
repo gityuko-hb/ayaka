@@ -1029,6 +1029,8 @@ typedef struct AyakaPagedStage {
                                NULL if the host evaluates none */
     uint16_t* values;       /* [rows, top_k, hidden] BF16 outputs of marked routes */
     int32_t* ready;         /* [rows, top_k] set to 1 once the output is there */
+    const void* const* host_slabs; /* optional [E] per-expert RAM pointers (placed weights);
+                                      NULL when contiguous host_slab is used */
 } AyakaPagedStage;
 
 /* The copies into the slots of `pool`, on their own stream. Prefetches go in chunks. */
