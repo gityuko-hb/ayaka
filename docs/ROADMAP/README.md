@@ -142,6 +142,7 @@ Foundation -> GPU execution -> Serving & hardening (0.1.0) -> Models & Quantizat
 ## Index
 
 - [EXECUTION_GRAPH.md](EXECUTION_GRAPH.md) — Master sequential queue & cross-milestone DAG across all **86 steps**
+- [WEIGHT_PLACEMENT.md](WEIGHT_PLACEMENT.md) — Weights in GPU, RAM and file for models larger than the device (M09, M11)
 - [decisions.md](decisions.md) — Complete settled & open decision log
 - [01-completed.md](01-completed.md) — Completed milestones (foundation through models and quantization)
 - Milestone Execution Files:
