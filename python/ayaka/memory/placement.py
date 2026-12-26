@@ -130,7 +130,7 @@ def _aligned(nbytes: int) -> int:
 
 
 def _pinned_bytes(nbytes: int) -> int:
-    """What the host allocator takes for one page-locked buffer: the next power of two."""
+    """What the host allocator takes for one page-locked ring: the next power of two."""
     return 0 if nbytes == 0 else 1 << (nbytes - 1).bit_length()
 
 
@@ -181,8 +181,8 @@ class StagingPlan:
 
     @property
     def pinned_bytes(self) -> int:
-        """Host memory the page-locked side takes: one buffer per block, one ring for experts."""
-        return self.block_buffers * _pinned_bytes(self.block_bytes) + _pinned_bytes(
+        """Host memory of the page-locked rings, one for blocks and one for experts."""
+        return _pinned_bytes(self.block_buffers * self.block_bytes) + _pinned_bytes(
             self.routed_slots * self.routed_bytes
         )
 
@@ -220,8 +220,10 @@ class WeightPlacement:
 
     @property
     def is_resident(self) -> bool:
-        """Whether the device owns every unit, so that nothing is ever copied."""
-        return all(tier is WeightTier.DEVICE for tier in self.tiers)
+        """Whether the model runs as if it had no placement: all on the device, nothing staged."""
+        return not self.staging.device_bytes and all(
+            tier is WeightTier.DEVICE for tier in self.tiers
+        )
 
     @property
     def device_total_bytes(self) -> int:

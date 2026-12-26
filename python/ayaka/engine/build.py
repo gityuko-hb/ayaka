@@ -35,12 +35,7 @@ import logging
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, Literal
 
-from ayaka.core.errors import (
-    CapacityError,
-    ConfigError,
-    ModelLoadError,
-    UnsupportedFeatureError,
-)
+from ayaka.core.errors import CapacityError, ConfigError, ModelLoadError
 from ayaka.device.capabilities import device_capabilities
 from ayaka.engine._plan_helpers import (
     compute_budget,
@@ -689,6 +684,7 @@ def _kv_storage(config: EngineConfig, plan: EnginePlan, *, mtp_active: bool) -> 
     Raises:
         UnsupportedFeatureError: If the host tier is asked for a latent (MLA) KV cache.
     """
+    from ayaka.core.errors import UnsupportedFeatureError
     from ayaka.engine.memory_setup import configure_disk_kv, configure_host_kv
     from ayaka.kvcache.storage.pool import KVPool, LatentKVPool, RecurrentStatePool
 
@@ -846,10 +842,6 @@ def build_engine(
     engine_plan, ops, baseline_reserved, cached_profile = _plan(config)
     if engine_plan.placement is not None:
         check_host_room(config, engine_plan.placement)
-        raise UnsupportedFeatureError(
-            "weight_placement='auto' can be planned, but this build cannot load it yet",
-            context={"features": ("weight_placement",)},
-        )
     has_rope_override = (
         config.rope_scaling is not None or config.yarn_factor is not None or config.auto_yarn
     )
@@ -862,6 +854,7 @@ def build_engine(
         offload_embed_to_cpu=engine_plan.embed_offloaded,
         expert_pin_mode=config.host_memory.expert_pin_mode,
         config_override=engine_plan.model_config if has_rope_override else None,
+        placement=engine_plan.placement,
     )
     configure_weight_offload(model, config, ops=ops, device=device.device)
     model_config = engine_plan.model_config
