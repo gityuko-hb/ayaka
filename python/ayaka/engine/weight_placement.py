@@ -7,6 +7,7 @@ that is really free. ``ayaka plan`` and a start-up get their placement here, fro
 
 from __future__ import annotations
 
+import logging
 from dataclasses import replace
 from typing import TYPE_CHECKING, Final
 
@@ -20,17 +21,24 @@ if TYPE_CHECKING:
     from ayaka.configs.engine import EngineConfig
     from ayaka.memory.placement import WeightPlacement, WeightUnit
     from ayaka.models.base import CausalLM
+    from ayaka.scheduler.roofline import HardwareProfile
 
 __all__ = [
     "UNMEASURED_RUNTIME_BYTES",
     "check_host_room",
+    "choose_host_rows",
     "host_room_bytes",
+    "host_rows_for",
     "place_weights",
     "placement_config",
     "placement_units",
 ]
 
+logger = logging.getLogger(__name__)
+
 _MIB: Final = 2**20
+#: Rows beyond which the CPU is never tried: a prompt chunk always pays for its copy.
+_MOST_HOST_ROWS: Final = 64
 #: Device memory kept for what a start-up allocates late, until a profile has measured it.
 UNMEASURED_RUNTIME_BYTES: Final = 768 * _MIB
 
@@ -140,3 +148,56 @@ def check_host_room(config: EngineConfig, placement: WeightPlacement) -> None:
                 "short": need - have,
             },
         )
+
+
+def host_rows_for(profile: HardwareProfile, layer_bytes: int) -> int:
+    """Most rows of a 16-bit layer of ``layer_bytes`` that the CPU runs faster than it is copied."""
+    from ayaka.scheduler.roofline import OnlineRooflineSwitcher, SpilledSegment
+
+    segment = SpilledSegment(nbytes=layer_bytes, bits=16.0, num_sync_points=2)
+    rows = 0
+    for count in range(1, _MOST_HOST_ROWS + 1):
+        costs = OnlineRooflineSwitcher(profile).decide(segment, effective_rows=count)
+        if costs.est_cpu_s >= costs.est_stream_s:
+            break
+        rows = count
+    return rows
+
+
+def choose_host_rows(model: CausalLM, config: EngineConfig) -> int:
+    """Set how many rows the dense layers in host RAM run on the CPU, and return the number.
+
+    ``mlp_host_rows=None`` measures this machine on the first such layer.
+    """
+    from ayaka.layers.ffn.streamed import StreamedGatedMLP
+
+    layers = [
+        module
+        for module in model.modules()
+        if isinstance(module, StreamedGatedMLP) and module.host_weights is not None
+    ]
+    rows = config.host_memory.mlp_host_rows
+    if not layers:
+        return 0
+    if rows is None:
+        from ayaka.engine.hardware_probe import measure_hardware
+        from ayaka.utils.torch_memory import empty_host_tensor
+
+        weights = layers[0].host_weights or ()
+        matrix = max(weights, key=lambda tensor: tensor.nbytes)
+        staged, _ = empty_host_tensor(
+            min(matrix.nbytes, 64 * _MIB), "uint8", pinned=True, allow_pageable=True
+        )
+        profile = measure_hardware(matrix, staged, config.device.device)
+        rows = host_rows_for(profile, sum(tensor.nbytes for tensor in weights))
+        logger.info(
+            "measured this machine: %.1f GB/s to the device, %.1f GB/s read by the CPU's products,"
+            " %.0f GFLOP/s; dense layers in host RAM run on the CPU up to %d rows",
+            profile.pcie_bytes_per_second / 1e9,
+            profile.host_bytes_per_second / 1e9,
+            profile.cpu_flops_per_second / 1e9,
+            rows,
+        )
+    for layer in layers:
+        layer.host_rows = rows
+    return rows

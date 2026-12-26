@@ -261,6 +261,20 @@ def _run(args: argparse.Namespace) -> int:
         return _print(chunks, sys.stdout)
 
 
+def _parse_rows_flag(raw: str) -> int | None:
+    """``--mlp-host-rows``: a count, or ``None`` for ``auto``."""
+    if raw.strip() == "auto":
+        return None
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ConfigError(
+            "host_memory.mlp_host_rows",
+            "INVALID_VALUE",
+            f"--mlp-host-rows takes a number of rows or 'auto', got {raw!r}",
+        ) from exc
+
+
 def _parse_rope_scaling_flag(
     raw: str | None,
 ) -> tuple[RopeScaling | None, float | None, bool]:
@@ -414,6 +428,7 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
             weight_placement=cast("WeightPlacementMode", getattr(args, "weight_placement", "off")),
             weight_file_tier=bool(getattr(args, "weight_file_tier", False)),
             weight_ram_keep_mb=int(getattr(args, "weight_ram_keep_mb", 4096)),
+            mlp_host_rows=_parse_rows_flag(str(getattr(args, "mlp_host_rows", "0"))),
         ),
         structured_backend=args.structured_backend,
         speculative=speculative,

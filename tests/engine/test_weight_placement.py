@@ -22,13 +22,16 @@ from ayaka.engine._plan_helpers import compute_budget
 from ayaka.engine.weight_placement import (
     check_host_room,
     host_room_bytes,
+    host_rows_for,
     place_weights,
     placement_config,
 )
 from ayaka.entrypoints.cli import _plan
 from ayaka.entrypoints.cli._plan import shortfall_lines, shortfall_of
+from ayaka.entrypoints.cli.command import _parse_rows_flag
 from ayaka.kvcache.storage.spec import KVGroup, KVSpec
 from ayaka.memory.placement import WeightAccess, WeightSlice, WeightUnit
+from ayaka.scheduler.roofline import HardwareProfile
 from ayaka.utils import host_info
 from ayaka.utils.dtypes import DType
 
@@ -232,3 +235,35 @@ def test_a_host_shortfall_is_answered_with_host_remedies() -> None:
     text = "\n".join(shortfall_lines(shortfall_of(error)))
     assert "--weight-file-tier" in text
     assert "--weight-ram-keep-mb" in text
+
+
+def _rates(link: float, memory: float, flops: float) -> HardwareProfile:
+    return HardwareProfile(link, memory, memory, flops, 0.0)
+
+
+@pytest.mark.parametrize(
+    ("profile", "rows"),
+    [
+        # The copy takes 44.6 ms; the CPU needs 17.8 ms to read the layer and 2.14 ms per row.
+        (_rates(12e9, 30e9, 250e9), 20),
+        (_rates(12e9, 30e9, 10e9), 0),  # it reads fast but multiplies slowly
+        (_rates(50e9, 30e9, 1e15), 0),  # the link is faster than the CPU can even read
+        (_rates(1e9, 30e9, 1e15), 64),
+    ],
+)
+def test_the_cpu_takes_the_rows_it_is_faster_at(profile: HardwareProfile, rows: int) -> None:
+    assert host_rows_for(profile, 510 * MIB) == rows
+
+
+@pytest.mark.parametrize(("raw", "rows"), [("0", 0), ("3", 3), ("auto", None)])
+def test_the_rows_flag_takes_a_count_or_auto(raw: str, rows: int | None) -> None:
+    assert _parse_rows_flag(raw) == rows
+
+
+def test_rows_for_the_cpu_are_checked() -> None:
+    with pytest.raises(ConfigError, match="mlp-host-rows"):
+        _parse_rows_flag("many")
+    with pytest.raises(ConfigError, match="weight_placement"):
+        HostMemoryConfig(mlp_host_rows=1)
+    with pytest.raises(ConfigError, match="weight_placement"):
+        HostMemoryConfig(mlp_host_rows=None)
