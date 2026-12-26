@@ -35,7 +35,7 @@ routed ones. A test fails when the planner or the runtime names an architecture.
 | **P2** | Experts with one owner, copies in a few slots, ranking by measured use | Qwen3.5-35B-A3B BF16 | done; experts on the CPU are in #295 |
 | **P3** | Sliding and global attention of a wide dense model | Muse Glimmer 1.5-30B | not started |
 | **P4** | Lookup tables read from the file by row, sparse attention | Qwen4-35B-A3B | the file tier for experts and dense layers is done; the rest is not started |
-| **P5** | Quantized units (MXFP4, FP8, INT4): scales belong to the unit | tiny FP8 checkpoints | FP8 experts with 128x128 blocks and the embedding; the rest is not started |
+| **P5** | Quantized units (MXFP4, FP8, INT4): scales belong to the unit | Qwen3.5-35B-A3B FP8 | FP8 experts with 128x128 blocks and the embedding; the rest is not started |
 | **P6** | Moving units between tiers while serving | DeepSeek-V4.1, Mistral 5 Flash | not started |
 
 What the planner already says about later models, in BF16 and before any code for them exists: a dense layer of Muse
@@ -116,11 +116,17 @@ last column is the least RAM the machine had available, of 53 GiB.
 | [Seppia](https://github.com/sfumato-ai/seppia) 0.8.5, FP8 | 1.43 s (1.43 to 1.52) | 2.5 s (2.4 to 2.6) | 67.0 tok/s (62.9 to 71.6) | 58.5 tok/s (49.9 to 66.0) | 19 GiB |
 | [Strata](https://github.com/Niko1221/Strata) 0.1.94, GGUF Q8_0 | 3.11 s (3.09 to 3.31) | 6.0 s (5.9 to 6.1) | 50.1 tok/s (46.5 to 53.3) | 45.8 tok/s (40.7 to 47.7) | 17 GiB |
 | Ayaka, FP8, `--paged-expert-slots 5400` | 1.17 s (1.09 to 1.51) | 5.9 s (5.5 to 6.2) | 29.6 tok/s (28.7 to 30.4) | 23.0 tok/s (22.3 to 25.9) | 18 GiB |
+| Ayaka, FP8, `--weight-placement auto`, no ranking | 1.58 s (1.50 to 1.59) | 8.5 s (7.9 to 8.8) | 13.2 tok/s (12.5 to 13.4) | 12.8 tok/s (12.6 to 13.0) | 35 GiB |
+| the same, `--expert-ranking` from other text | 1.32 s (1.17 to 1.48) | 7.1 s (6.4 to 7.2) | 22.8 tok/s (21.5 to 24.6) | 19.2 tok/s (17.3 to 21.4) | 35 GiB |
 | Seppia 0.8.5, BF16 | 4.06 s (4.02 to 4.06) | 8.1 s (8.1 to 8.1) | 24.9 tok/s (24.0 to 27.2) | 23.9 tok/s (22.0 to 24.1) | 3 GiB |
 | Ayaka, BF16, `--weight-placement auto`, no ranking | 4.65 s (4.52 to 4.70) | 20.1 s (19.8 to 20.3) | 5.8 tok/s (5.7 to 5.8) | 5.7 tok/s (5.7 to 5.8) | 4 GiB |
 
 Q8_0 and FP8 are different weights, so those rows compare speed at a similar size and say nothing about quality. The
 others used up to 22,002 MiB of the GPU; Ayaka keeps 10% free. Neither of them runs Qwen3.5-27B.
+
+Paged experts are faster than a placement when the RAM holds every expert. They keep what was used last in all 5,400
+slots, and a placement gives its slots away once and has 16 for copies. What the placement saves is RAM, because it
+holds no weight twice. Both gave the same 128 tokens for all six prompts.
 Seppia chooses how it spills experts from the memory that is free: in BF16 it used its hybrid mode here, and an earlier
 start without that mode decoded at 10.6 and 9.4 tok/s.
 
