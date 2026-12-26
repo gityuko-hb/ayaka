@@ -35,7 +35,7 @@ routed ones. A test fails when the planner or the runtime names an architecture.
 | **P2** | Experts with one owner, copies in a few slots, ranking by measured use | Qwen3.5-35B-A3B BF16 | done; experts on the CPU are in #295 |
 | **P3** | Sliding and global attention of a wide dense model | Muse Glimmer 1.5-30B | not started |
 | **P4** | Lookup tables read from the file by row, sparse attention | Qwen4-35B-A3B | the file tier for experts and dense layers is done; the rest is not started |
-| **P5** | Quantized units (MXFP4, FP8, INT4): scales belong to the unit | Mistral 5 Nano | not started |
+| **P5** | Quantized units (MXFP4, FP8, INT4): scales belong to the unit | tiny FP8 checkpoints | FP8 experts with 128x128 blocks and the embedding; the rest is not started |
 | **P6** | Moving units between tiers while serving | DeepSeek-V4.1, Mistral 5 Flash | not started |
 
 What the planner already says about later models, in BF16 and before any code for them exists: a dense layer of Muse

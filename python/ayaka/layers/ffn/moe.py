@@ -214,7 +214,10 @@ class MoEBlock(nn.Module):
         if (
             pool.hidden_size != self.experts.hidden_size
             or pool.intermediate_size != self.experts.intermediate_size
-            or pool.gate_up.dtype != self.experts.gate_up_proj.dtype
+            or (
+                not (pool.has_source and pool.fp8)
+                and pool.gate_up.dtype != self.experts.gate_up_proj.dtype
+            )
             or pool.gate_up.device != self.gate.weight.device
         ):
             raise ValueError("paged expert pool layout must match the MoE block")
@@ -263,6 +266,8 @@ class MoEBlock(nn.Module):
 
     def expert_scales(self) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Stacked ``[E, 2I//128, H//128]`` and ``[E, H//128, I//128]`` FP32 block scales if FP8."""
+        if self._pool is not None and getattr(self._pool, "has_source", False):
+            return None
         if self.experts.packed_scales is not None:
             return self.experts.packed_scales
         if self.experts.gate_up_proj.dtype != torch.float8_e4m3fn:

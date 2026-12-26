@@ -36,15 +36,22 @@ __all__ = ["module_weight_units"]
 def module_weight_units(model: CausalLM) -> tuple[WeightUnit, ...]:
     """Units that cover every parameter of ``model`` exactly once, a tied one included once.
 
-    The weights of a quantized checkpoint keep their scales in parameters of their own and are
-    not split into experts or blocks: they are all ``ALWAYS``.
+    Unquantized models split experts (``ROUTED``), dense MLPs (``BLOCK``), and untied embeddings
+    (``ROWS``). Block-128x128 FP8 checkpoints also split ``ROUTED`` experts (bundling each
+    expert's FP8 weights and FP32 block scales into one contiguous slab) and untied ``ROWS``
+    embeddings; other quantized recipes keep every parameter ``ALWAYS``.
     """
     parameters: dict[str, torch.Tensor] = dict(model.named_parameters())
     units: list[WeightUnit] = []
-    if model.quant_format is None:
+    quant = model.quant_format
+    if quant is None:
         modules = list(cast("Iterable[tuple[str, nn.Module]]", model.named_modules()))
         units += _expert_units(modules, parameters)
         units += _block_units(modules, parameters, model.every_token_modules())
+        units += _table_units(model, modules, parameters)
+    elif quant.producer == "fp8" and quant.block == (128, 128):
+        modules = list(cast("Iterable[tuple[str, nn.Module]]", model.named_modules()))
+        units += _fp8_expert_units(modules, parameters)
         units += _table_units(model, modules, parameters)
     covered = {part.parameter for unit in units for part in unit.slices}
     units += [
@@ -78,6 +85,43 @@ def _expert_units(
                 WeightUnit(
                     f"{name}.experts.{expert}", WeightAccess.ROUTED, tuple(slices), layer, expert
                 )
+            )
+    return units
+
+
+def _fp8_expert_units(
+    modules: Iterable[tuple[str, nn.Module]], parameters: dict[str, torch.Tensor]
+) -> list[WeightUnit]:
+    """Emit block-128x128 FP8 ``ROUTED`` units matching ``PagedExpertPool``'s 4-slice slab."""
+    units: list[WeightUnit] = []
+    blocks = [(name, module) for name, module in modules if isinstance(module, MoEBlock)]
+    for layer, (name, block) in enumerate(blocks):
+        num_e = block.experts.num_experts
+        hidden = block.experts.hidden_size
+        inner = block.experts.intermediate_size
+        if hidden % 128 or inner % 128:
+            continue
+        gu_name = f"{name}.experts.gate_up_proj"
+        dn_name = f"{name}.experts.down_proj"
+        gus_name = f"{name}.experts.gate_up_scale"
+        dns_name = f"{name}.experts.down_scale"
+        if gu_name not in parameters or dn_name not in parameters:
+            continue
+        gu_rows = 2 * inner
+        dn_rows = hidden
+        gus_rows = gu_rows // 128
+        gus_cols = hidden // 128
+        dns_rows = dn_rows // 128
+        dns_cols = inner // 128
+        for expert in range(num_e):
+            slices = (
+                WeightSlice(gu_name, expert * gu_rows, gu_rows, gu_rows * hidden),
+                WeightSlice(dn_name, expert * dn_rows, dn_rows, dn_rows * inner),
+                WeightSlice(gus_name, expert * gus_rows, gus_rows, gus_rows * gus_cols * 4),
+                WeightSlice(dns_name, expert * dns_rows, dns_rows, dns_rows * dns_cols * 4),
+            )
+            units.append(
+                WeightUnit(f"{name}.experts.{expert}", WeightAccess.ROUTED, slices, layer, expert)
             )
     return units
 
