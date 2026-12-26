@@ -111,6 +111,8 @@ def compare(reference: torch.Tensor, output: list[int], saved: torch.Tensor | No
         "median_reference_margin": round(statistics.median(margins), 4),
     }
     if saved is not None:
+        if saved.shape != reference.shape:
+            raise ValueError(f"saved logits are {saved.shape}, the reference {reference.shape}")
         log_p = torch.log_softmax(reference.double(), dim=-1)
         log_q = torch.log_softmax(saved.double(), dim=-1)
         divergence = (log_p.exp() * (log_p - log_q)).sum(dim=-1)

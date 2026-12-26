@@ -485,7 +485,7 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         default="off",
         help="auto plans one owner for every weight, GPU, host RAM or checkpoint file, from the "
         "memory this machine has, and copies dense layers and experts to the GPU for each step; "
-        "16- and 32-bit checkpoints, eager, one GPU. Replaces --paged-expert-slots, "
+        "16- and 32-bit checkpoints, one GPU. Replaces --paged-expert-slots, "
         "--mlp-vram-fraction and --embed-offload (off)",
     )
     where.add_argument(
