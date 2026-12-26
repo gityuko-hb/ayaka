@@ -220,7 +220,7 @@ def startup_run(
         )
 
     captured = ()
-    paged = config.host_memory.paged_expert_slots > 0
+    paged = config.host_memory.paged_expert_slots > 0 or config.host_memory.places_weights
     limit = paged_graph_rows(runner.model) if paged else None
     if limit is not None:
         buckets = tuple(bucket for bucket in buckets if bucket <= limit)
@@ -232,7 +232,7 @@ def startup_run(
                 "CUDA graphs cannot be used with this paged expert configuration; "
                 "pass --no-cuda-graph",
             )
-        logger.info("CUDA Graph disabled for dynamic paged expert transfers")
+        logger.info("CUDA graphs are off: the host has to act inside the layers of a step")
     elif config.device.uses_cuda_graph and buckets:
         windows = verify_buckets(config, runner, running) if limit is None else ()
         captured = tuple(
