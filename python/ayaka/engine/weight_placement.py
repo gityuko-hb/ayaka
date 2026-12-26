@@ -65,15 +65,19 @@ def placement_config(config: EngineConfig) -> EngineConfig:
 def placement_units(model: CausalLM) -> tuple[WeightUnit, ...]:
     """The units of ``model``, once it is known that they can be placed.
 
+    Supports unquantized 16/32-bit checkpoints and block-128x128 FP8 checkpoints (whose
+    expert scales travel inside each ``ROUTED`` unit's slab).
+
     Raises:
-        ConfigError: If the checkpoint is quantized: its scales are not part of a unit.
+        ConfigError: If the checkpoint uses an unsupported quantization recipe.
     """
-    if model.quant_format is not None:
+    quant = model.quant_format
+    if quant is not None and not (quant.producer == "fp8" and quant.block == (128, 128)):
         raise ConfigError(
             "host_memory.weight_placement",
             "PLACEMENT_UNSUPPORTED",
-            f"weight_placement='auto' places 16- and 32-bit weights only; this checkpoint is "
-            f"{model.quant_format.name}",
+            f"weight_placement='auto' places 16/32-bit and block-128x128 FP8 weights only; "
+            f"this checkpoint is {quant.name}",
         )
     return model.weight_units()
 
