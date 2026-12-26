@@ -25,6 +25,7 @@ add_library(ayaka_cuda_kernels SHARED
     gemm/lut3_gemm.cu
     gemm/lut2_4d_gemm.cu
     gemm/mxfp4_gemm.cu
+    gemm/fp8_block_gemv.cu
     ops/fused_qkv_rope_store.cu
     ops/fused_norm_act.cu
     ops/paged_pool_host.cc
