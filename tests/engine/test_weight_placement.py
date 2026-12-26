@@ -158,7 +158,8 @@ def test_the_room_is_read_again_before_the_load(monkeypatch: pytest.MonkeyPatch)
         config, _units(experts=64), device_bytes=150 * MIB, host_bytes=host_room_bytes(config)
     )
     check_host_room(config, plan)
-    free = plan.host_total_bytes + 100 * MIB
+    # The rest of the machine may use an eighth of the 100 MiB that are kept for it.
+    free = plan.host_total_bytes + 100 * MIB - 100 * MIB // 8
     check_host_room(config, plan)
     free -= 1
     with pytest.raises(CapacityError, match=r"short 1$"):
@@ -166,6 +167,24 @@ def test_the_room_is_read_again_before_the_load(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(weight_placement, "host_headroom_bytes", lambda: None)
     with pytest.raises(CapacityError, match="cannot read the free host RAM"):
         host_room_bytes(config)
+
+
+def test_a_plan_that_fills_the_ram_survives_a_small_change_of_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    free = 270 * MIB
+    monkeypatch.setattr(weight_placement, "host_headroom_bytes", lambda: free)
+    config = _config(host_memory=replace(PLACED, weight_file_tier=True, weight_ram_keep_mb=100))
+    plan = place_weights(
+        config, _units(experts=64), device_bytes=150 * MIB, host_bytes=host_room_bytes(config)
+    )
+    assert plan.file_bytes > 0
+    free -= 2 * MIB
+    assert plan.host_total_bytes > host_room_bytes(config)
+    check_host_room(config, plan)
+    free = 80 * MIB  # less than what has to stay free: an eighth of it is no room for weights
+    with pytest.raises(CapacityError, match=r"only 0 are left"):
+        check_host_room(config, plan)
 
 
 def test_a_container_that_read_a_checkpoint_still_has_room(

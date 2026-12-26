@@ -209,6 +209,7 @@ class MoEBlock(nn.Module):
 
         With ``pin_host`` the experts are packed into one page-locked slab, so a miss is a single
         device copy. Without it they stay pageable and the pool stages each miss through its ring.
+        A pool with a source of its own takes nothing from the block.
         """
         if (
             pool.hidden_size != self.experts.hidden_size
@@ -217,6 +218,11 @@ class MoEBlock(nn.Module):
             or pool.gate_up.device != self.gate.weight.device
         ):
             raise ValueError("paged expert pool layout must match the MoE block")
+        if pool.has_source:
+            # The pool's slots and its source own the experts; this block has none to move.
+            self._pool = pool
+            self.layer_id = layer_id
+            return
         with torch.no_grad():
             if self.experts.gate_up_proj.device.type != "cpu":
                 gu_host, _ = empty_host_tensor(
