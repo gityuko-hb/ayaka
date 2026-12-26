@@ -667,8 +667,8 @@ class PagedExpertPool:
         Returns:
             The bytes of each owned expert's slot, for the caller to fill.
         """
-        if self._slab is None or self.fp8:
-            raise ValueError("a source needs a contiguous pool of unquantized experts")
+        if self._slab is None:
+            raise ValueError("a source needs a contiguous pool of experts")
         if self._source is not None or self._key_to_slot:
             raise RuntimeError("the pool already holds experts")
         if len(set(owned)) != len(owned) or len(owned) >= self.capacity:

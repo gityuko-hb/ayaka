@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 from collections import Counter
+from dataclasses import replace
 from typing import Final
 
 import pytest
@@ -254,3 +255,13 @@ def test_slices_are_laid_out_at_aligned_offsets() -> None:
         "e", WeightAccess.ROUTED, (WeightSlice("a", 0, 1, 20), WeightSlice("b", 0, 1, 16))
     )
     assert (unit.nbytes, unit.offsets, unit.slab_bytes) == (36, (0, 32), 48)
+
+
+def test_experts_that_need_the_pool_get_it_even_when_everything_fits() -> None:
+    limits = PlacementLimits(device_bytes=1024 * 1024 * MIB, host_bytes=64 * 1024 * MIB)
+    assert plan_placement(QWEN35_35B, limits).is_resident
+    packed = [replace(unit, pooled=unit.access is WeightAccess.ROUTED) for unit in QWEN35_35B]
+    placement = plan_placement(packed, limits)
+    assert not placement.is_resident
+    assert placement.staging.routed_slots == limits.routed_slots
+    assert not placement.select(WeightAccess.ROUTED, WeightTier.HOST, WeightTier.FILE)

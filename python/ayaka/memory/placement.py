@@ -99,6 +99,8 @@ class WeightUnit:
         slices: The parameter rows it covers.
         layer: Position of its module among the modules of the same access, from 0.
         index: Position within that module: the expert's number, else 0.
+        pooled: Whether only a slot of the expert pool holds it in ``nbytes``; a module's own
+            parameter would hold it unpacked and larger.
     """
 
     name: str
@@ -106,6 +108,7 @@ class WeightUnit:
     slices: tuple[WeightSlice, ...]
     layer: int = 0
     index: int = 0
+    pooled: bool = False
 
     @property
     def nbytes(self) -> int:
@@ -266,6 +269,9 @@ def plan_placement(
     and then, with ``limits.file_tier``, stays in the file. Lookup tables are read by row on the
     host, so they are the first to leave the device and never go to the file.
 
+    Units that need the expert pool (:attr:`WeightUnit.pooled`) are planned the second way even
+    when everything fits.
+
     One staging buffer replaces two when the second one does not fit.
 
     Raises:
@@ -273,7 +279,7 @@ def plan_placement(
             and ``short`` in bytes.
     """
     resident = sum(unit.nbytes for unit in units)
-    if resident <= limits.device_bytes:
+    if resident <= limits.device_bytes and not any(unit.pooled for unit in units):
         return WeightPlacement(
             units=tuple(units),
             tiers=(WeightTier.DEVICE,) * len(units),
@@ -339,7 +345,9 @@ def _place(
     pool_bytes = (limits.routed_slots + 1) * slot_bytes + len(routed) * _SLOT_ENTRY_BYTES
     block_total = sum(units[at].nbytes for at in blocks)
     routed_total = sum(units[at].nbytes for at in routed)
-    pooled = bool(routed) and used + block_total + routed_total > limits.device_bytes
+    pooled = any(units[at].pooled for at in routed) or (
+        bool(routed) and used + block_total + routed_total > limits.device_bytes
+    )
     reserved = pool_bytes if pooled else 0
 
     if used + reserved + block_total <= limits.device_bytes:

@@ -790,6 +790,24 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):  # no
                 raise ModelLoadError(f"unexpected scale tensor {name} for unquantized MoE model")
             self._write_rows(weight_name, 0, tensor.reshape(count * rows, cols))
             return
+        if self.weight_store is not None:
+            store_name = (
+                (
+                    weight_name.removesuffix("_proj") + "_scale"
+                    if weight_name.endswith("_proj")
+                    else name
+                )
+                if is_scale
+                else weight_name
+            )
+            if self.weight_store.holds(store_name):
+                flat = (
+                    tensor.reshape(count * expected_s[1], expected_s[2])
+                    if is_scale
+                    else tensor.reshape(count * rows, cols)
+                )
+                self.weight_store.write_rows(store_name, 0, flat)
+                return
         owner = self.get_submodule(weight_name.rsplit(".", 1)[0])
         if hasattr(owner, "gate_up_scale"):
             if is_scale:
@@ -828,6 +846,14 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):  # no
         if target is None:
             raise ModelLoadError(f"unknown expert projection {weight_name}")
         fused, start, rows = target
+        if self.weight_store is not None:
+            is_scale = name != weight_name
+            store_name = fused.removesuffix("_proj") + "_scale" if is_scale else fused
+            if self.weight_store.holds(store_name):
+                self.weight_store.write_rows(
+                    store_name, start // 128 if is_scale else start, tensor
+                )
+                return
         owner = self.get_submodule(fused.rsplit(".", 1)[0])
         if hasattr(owner, "gate_up_scale"):
             if name != weight_name:
