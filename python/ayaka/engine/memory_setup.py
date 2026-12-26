@@ -226,6 +226,25 @@ def configure_weight_offload(
                 lookahead,
                 host_threads,
             )
+    elif host_cfg.places_weights and host_cfg.paged_expert_host_threads > 0:
+        from ayaka.layers.ffn.moe import paged_experts
+
+        placed_pool = paged_experts(model)
+        if placed_pool is not None:
+            host_threads = host_cfg.paged_expert_host_threads
+            if not placed_pool.use_host_experts(host_threads):
+                _LOG.warning(
+                    "paged_expert_host_threads=%d has no effect on placed weights: it needs FP8 "
+                    "experts, bf16 and the native library (csrc/build_kernels.py)",
+                    host_threads,
+                )
+            else:
+                _LOG.info(
+                    "Placed FP8 PagedExpertPool enabled in-graph CPU host experts "
+                    "(host_threads=%d, owned_slots=%d)",
+                    host_threads,
+                    placed_pool.stats().owned_slots,
+                )
 
     if host_cfg.mlp_vram_fraction < 1.0:
         from ayaka.layers.ffn.dense import GatedMLP, SplitGatedMLP

@@ -763,6 +763,11 @@ class PagedExpertPool:
                 evictions=evictions,
                 host_compute_calls=host_calls,
                 uploaded_bytes=(misses + copies) * self.bytes_per_slot,
+                staged_copies=self.staged_copies,
+                owned_slots=len(self._owned),
+                owned_hits=(
+                    hits if self._owned and self._host_experts is not None else self.owned_hits
+                ),
             )
         return PagedExpertStats(
             capacity=self.capacity,
@@ -941,6 +946,8 @@ class PagedExpertPool:
         for (l_idx, e_idx), tc in self._last_touch.items():
             touch[l_idx * num_exp + e_idx] = tc
         for l_idx, e_idx in self._pinned:
+            pinned_buf[l_idx * num_exp + e_idx] = 1
+        for l_idx, e_idx in self._owned:
             pinned_buf[l_idx * num_exp + e_idx] = 1
         from ayaka.memory import _native_paged_pool as native_pool
 
@@ -1618,10 +1625,27 @@ class PagedExpertPool:
         )
         if use_cpp_fast_path and host_slab is not None:
             _validate_host_slab(host_slab, self.num_experts, self._slab_bytes)
+        placed_ptrs: torch.Tensor | None = None
+        placed_owners: tuple[torch.Tensor, ...] = ()
+        if (
+            host_slab is None
+            and self._source is not None
+            and self._host_experts is not None
+            and self._expert_dma is not None
+            and self._slab is not None
+            and self._cpp_pool is not None
+            and rows.dtype == torch.bfloat16
+            and self._device.type == "cuda"
+        ):
+            layer_ptrs_fn = getattr(self._source, "host_layer_ptrs", None)
+            if layer_ptrs_fn is not None:
+                resolved = layer_ptrs_fn(layer_idx, self.num_experts, self._owned)
+                if resolved is not None:
+                    placed_ptrs, placed_owners = resolved
         num_rows, top_k = ids.shape
         routes = num_rows * top_k
         routed = torch.empty(routes, dtype=torch.int32, pin_memory=True)
-        native = use_cpp_fast_path and self._expert_dma is not None
+        native = (use_cpp_fast_path or placed_ptrs is not None) and self._expert_dma is not None
         host_routes: HostRoutes | None = None
         if native and self._host_experts is not None and rows.dtype == torch.bfloat16:
             host_routes = self._routes_for_host(num_rows, top_k)
@@ -1631,17 +1655,26 @@ class PagedExpertPool:
         )
         routed_view, chosen_view = routed.numpy(), chosen.numpy()
         stage_data: PagedStage | None = None
-        if native and host_slab is not None:
+        if native and (host_slab is not None or placed_ptrs is not None):
             if host_routes is not None:  # before the ids: the host reads them once those are there
                 self._copy_ids(rows.view(torch.int32), host_routes.rows.view(torch.int32))
             self._copy_ids(ids.reshape(-1), routed)
             hints: torch.Tensor | None = None
-            if hint_fn is not None:
+            if hint_fn is not None and host_slab is not None:
                 hinted = hint_fn(rows)
                 hints = torch.empty(hinted.shape, dtype=torch.int32, pin_memory=True)
                 self._copy_ids(hinted, hints)
             stage_data = PagedStage(
-                layer_idx, num_rows, top_k, routed, chosen, hints, host_slab, host_routes
+                layer_idx,
+                num_rows,
+                top_k,
+                routed,
+                chosen,
+                hints,
+                host_slab,
+                host_routes,
+                host_slabs=placed_ptrs,
+                host_slab_owners=placed_owners,
             )
         else:
             routed.copy_(ids.reshape(-1), non_blocking=True)

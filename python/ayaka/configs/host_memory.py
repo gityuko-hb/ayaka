@@ -163,12 +163,24 @@ class HostMemoryConfig(ConfigMixin):
         if not isinstance(cast("object", self.disk_kv_fsync), bool):
             raise TypeError("host_memory.disk_kv_fsync must be a bool")
         require_int(self.paged_expert_slots, "host_memory.paged_expert_slots", minimum=0)
-        for name in ("paged_expert_lookahead", "paged_expert_host_threads"):
-            value = require_int(getattr(self, name), f"host_memory.{name}", minimum=0)
-            if value > 0 and self.paged_expert_slots == 0:
-                raise ConfigError(
-                    f"host_memory.{name}", "REQUIRED", f"{name} needs paged_expert_slots > 0"
-                )
+        lookahead = require_int(
+            self.paged_expert_lookahead, "host_memory.paged_expert_lookahead", minimum=0
+        )
+        if lookahead > 0 and self.paged_expert_slots == 0:
+            raise ConfigError(
+                "host_memory.paged_expert_lookahead",
+                "REQUIRED",
+                "paged_expert_lookahead needs paged_expert_slots > 0",
+            )
+        host_threads = require_int(
+            self.paged_expert_host_threads, "host_memory.paged_expert_host_threads", minimum=0
+        )
+        if host_threads > 0 and self.paged_expert_slots == 0 and not self.places_weights:
+            raise ConfigError(
+                "host_memory.paged_expert_host_threads",
+                "REQUIRED",
+                "paged_expert_host_threads needs paged_expert_slots > 0 or weight_placement='auto'",
+            )
         require_int(
             self.expert_host_compute_max_rows,
             "host_memory.expert_host_compute_max_rows",

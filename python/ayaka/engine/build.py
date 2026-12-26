@@ -412,6 +412,8 @@ def _fingerprints(
     if config.host_memory.places_weights:
         # What a start-up measures depends on how weights are copied, not on how many are owned.
         plain = f"{plain}+placed:file{int(config.host_memory.weight_file_tier)}"
+        if config.host_memory.paged_expert_host_threads > 0:
+            plain = f"{plain}+host_experts:{config.host_memory.paged_expert_host_threads}"
     engine = plain
     if drafts:
         engine += "+" + "+".join(cost.name for cost in drafts)

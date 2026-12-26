@@ -61,8 +61,10 @@ class PagedStage:
     routed: torch.Tensor
     chosen: torch.Tensor
     hints: torch.Tensor | None
-    host_slab: torch.Tensor
+    host_slab: torch.Tensor | None
     host: HostRoutes | None = None
+    host_slabs: torch.Tensor | None = None
+    host_slab_owners: tuple[torch.Tensor, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,9 +159,10 @@ def _native_stage(stage: PagedStage, graph: torch.cuda.CUDAGraph) -> native.Nati
         routed=stage.routed.data_ptr(),
         chosen=stage.chosen.data_ptr(),
         hints=None if hints is None else hints.data_ptr(),
-        host_slab=stage.host_slab.data_ptr(),
+        host_slab=None if stage.host_slab is None else stage.host_slab.data_ptr(),
         graph=graph.raw_cuda_graph_exec(),
         x=None if host is None else host.rows.data_ptr(),
         values=None if host is None else host.values.data_ptr(),
         ready=None if host is None else host.ready.data_ptr(),
+        host_slabs=None if stage.host_slabs is None else stage.host_slabs.data_ptr(),
     )

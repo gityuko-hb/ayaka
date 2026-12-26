@@ -51,6 +51,23 @@ class _StoredExperts:
     def read_expert(self, layer_idx: int, expert_id: int, memory: torch.Tensor) -> None:
         self._store.read_into(self._names[layer_idx, expert_id], memory)
 
+    def host_layer_ptrs(
+        self, layer_idx: int, num_experts: int, owned: Mapping[tuple[int, int], int]
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]] | None:
+        """Per-expert RAM slab pointers for ``layer_idx``, or ``None`` if any expert is in file."""
+        ptrs = torch.zeros(num_experts, dtype=torch.int64)
+        owners: list[torch.Tensor] = []
+        for eid in range(num_experts):
+            key = (layer_idx, eid)
+            if key in owned:
+                continue
+            slab = self._store.host_slab(self._names[key])
+            if slab is None:
+                return None
+            ptrs[eid] = slab.data_ptr()
+            owners.append(slab)
+        return ptrs, tuple(owners)
+
 
 class PlacedWeights:
     """A model on the meta device, and the memory of its weights as ``placement`` divides it.

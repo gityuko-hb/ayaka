@@ -220,6 +220,11 @@ class WeightStore:
         owned, tier = self._units[unit]
         return self._slices(owned, self._slabs[unit]) if tier is WeightTier.HOST else None
 
+    def host_slab(self, unit: str) -> torch.Tensor | None:
+        """Contiguous ``uint8`` slab of a RAM-owned unit, or ``None`` for another owner."""
+        _, tier = self._units[unit]
+        return self._slabs[unit] if tier is WeightTier.HOST else None
+
     def write_rows(self, parameter: str, start: int, tensor: torch.Tensor) -> None:
         """Copy rows ``start`` onwards of ``parameter`` to the memory of the units they belong to.
 

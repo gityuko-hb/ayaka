@@ -69,6 +69,18 @@ inline void cpu_relax() {
 #endif
 }
 
+inline const uint8_t* expert_slab(
+    const AyakaPagedStage& stage, int32_t expert, int64_t slab_bytes
+) {
+    if (stage.host_slab != nullptr) {
+        return reinterpret_cast<const uint8_t*>(stage.host_slab) +
+               static_cast<int64_t>(expert) * slab_bytes;
+    }
+    return stage.host_slabs != nullptr
+               ? reinterpret_cast<const uint8_t*>(stage.host_slabs[expert])
+               : nullptr;
+}
+
 // The graph writes ids >= 0 over the -1 the host left there.
 inline bool all_written(const volatile int32_t* ids, int32_t count) {
     for (int32_t i = count - 1; i >= 0; --i) {
@@ -249,6 +261,9 @@ struct PagedReplay {
     // evaluated takes only the slot of one that is used less.
     bool start(const Wanted& item, bool hinted) {
         const AyakaPagedStage& target = stages[item.stage];
+        if (target.host_slab == nullptr) {
+            return false;
+        }
         const int32_t key = target.layer * pool->num_experts + item.expert;
         if (pool->key_to_slot[key] != 0) {
             return false;
@@ -462,14 +477,19 @@ struct PagedReplay {
         }
         if (host) {
             for (const int32_t expert : missing) {
+                if (expert_slab(stage, expert, dma->slab_bytes) == nullptr) {
+                    return kInvalid;
+                }
                 p.touch(base + expert);
                 p.misses += 1;
                 on_host.push_back(expert);
-                const auto same = [index, expert](const Wanted& w) {
-                    return w.stage == index && w.expert == expert;
-                };
-                if (std::none_of(later.begin(), later.end(), same)) {
-                    later.push_back({index, expert});
+                if (stage.host_slab != nullptr) {
+                    const auto same = [index, expert](const Wanted& w) {
+                        return w.stage == index && w.expert == expert;
+                    };
+                    if (std::none_of(later.begin(), later.end(), same)) {
+                        later.push_back({index, expert});
+                    }
                 }
             }
             while (later.size() > kLater) {
@@ -583,20 +603,20 @@ struct PagedReplay {
     void plan_host(AyakaPagedStage& stage, int32_t active) {
         const int32_t hidden = dma->host->layout().hidden;
         const int32_t total = stage.rows * stage.top_k;
-        const auto* slab = reinterpret_cast<const uint8_t*>(stage.host_slab);
         for (int64_t i = 0; i < static_cast<int64_t>(active / stage.top_k) * hidden; ++i) {
             const uint32_t bits = static_cast<uint32_t>(stage.x[i]) << 16;
             memcpy(&wide[static_cast<size_t>(i)], &bits, sizeof(bits));
         }
         jobs.clear();
         for (const int32_t expert : on_host) {
+            const uint8_t* ptr = expert_slab(stage, expert, dma->slab_bytes);
             int32_t rows_of_job = ayaka::kMaxExpertRows;
             for (int32_t r = 0; r < active; ++r) {
                 if (stage.routed[r] != expert) {
                     continue;
                 }
                 if (rows_of_job == ayaka::kMaxExpertRows) {
-                    jobs.push_back({slab + static_cast<int64_t>(expert) * dma->slab_bytes, 0, {}, {}});
+                    jobs.push_back({ptr, 0, {}, {}});
                     rows_of_job = 0;
                 }
                 ayaka::ExpertJob& job = jobs.back();
@@ -756,8 +776,9 @@ AYAKA_API void* ayaka_paged_replay_create(
         const AyakaPagedStage& s = stages[i];
         const bool has_hints = s.hint_stages > 0 && s.hint_k > 0;
         if (s.layer < 0 || s.layer >= owner->pool->num_layers || s.rows <= 0 || s.top_k <= 0 ||
-            !s.routed || !s.chosen || !s.host_slab || !s.graph || s.hint_stages < 0 ||
-            s.hint_k < 0 || (has_hints && !s.hints) || (s.x && (!s.values || !s.ready))) {
+            !s.routed || !s.chosen || (!s.host_slab && !(s.host_slabs && s.x)) || !s.graph ||
+            s.hint_stages < 0 || s.hint_k < 0 || (has_hints && !s.hints) ||
+            (s.x && (!s.values || !s.ready))) {
             return nullptr;
         }
     }
