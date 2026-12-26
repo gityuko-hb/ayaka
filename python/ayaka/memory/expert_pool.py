@@ -14,12 +14,13 @@ from torch.nn import functional
 
 from ayaka.memory.cpu_simd import cpu_bf16_gemv, has_native_cpu_simd
 from ayaka.memory.pure_cache import PureCache, PureCacheKind, PureCacheStepResult
+from ayaka.memory.staging import StagingRing
 from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
-__all__ = ["ExpertPool", "PagedExpertPool", "PagedExpertStats"]
+__all__ = ["ExpertPool", "ExpertSource", "PagedExpertPool", "PagedExpertStats"]
 
 #: Routes up to which the experts' weights are gathered into one batched product.
 _GATHER_MAX_ROUTES: Final = 32
@@ -155,6 +156,14 @@ def _alloc_exact_pinned_slab(rows: int, slab_bytes: int) -> torch.Tensor:
 
     slab, _ = empty_host_tensor((rows, slab_bytes), torch.uint8, pinned=True, allow_pageable=True)
     return slab
+
+
+class ExpertSource(Protocol):
+    """Where the experts live that a pool has no slot of their own for."""
+
+    def read_expert(self, layer_idx: int, expert_id: int, memory: torch.Tensor) -> None:
+        """Copy one expert to ``memory``, a ``uint8`` vector laid out like a slot of the pool."""
+        ...
 
 
 class _IndexedRows(Protocol):
@@ -361,6 +370,8 @@ class PagedExpertStats:
     host_compute_calls: int
     uploaded_bytes: int
     staged_copies: int = 0
+    owned_slots: int = 0
+    owned_hits: int = 0
 
     @property
     def hit_rate(self) -> float:
@@ -376,6 +387,9 @@ class PagedExpertPool:
     never read out of bounds even if an expert is absent from VRAM. Physical slots ``1..slots``
     live at fixed device addresses for the lifetime of the pool, and ``slot_table[layer, expert]``
     is updated in place between graph replays.
+
+    With :meth:`attach_source` the pool stops being a cache of a full copy in host RAM. Some slots
+    then own their experts for good, and the others hold copies of experts read from the source.
     """
 
     def __init__(
@@ -392,6 +406,7 @@ class PagedExpertPool:
         host_compute_max_rows: int = 0,
         use_pure_cache: bool = True,
         fp8: bool = False,
+        contiguous: bool = False,
     ) -> None:
         self.capacity = require_int(slots, "slots", minimum=1)
         self.num_layers = require_int(num_layers, "num_layers", minimum=1)
@@ -417,7 +432,7 @@ class PagedExpertPool:
         )
         self._slab_bytes = self._layout[0]
         # Slot 0 is the zero-filled padding/miss sentinel; usable slots are 1..capacity.
-        if dev.type == "cuda":
+        if dev.type == "cuda" or contiguous:
             self._slab: torch.Tensor | None = torch.zeros(
                 (self.capacity + 1, self._slab_bytes), dtype=torch.uint8, device=dev
             )
@@ -487,6 +502,12 @@ class PagedExpertPool:
         self._last_touch: dict[tuple[int, int], int] = {}
         self._evict_heap: list[tuple[float, int, tuple[int, int]]] = []
         self._slot_table_dirty = False
+
+        # Experts that live in a slot and nowhere else, and where all the others are read from.
+        self._owned: dict[tuple[int, int], int] = {}
+        self._source: ExpertSource | None = None
+        self._ring: StagingRing | None = None
+        self.owned_hits = 0
 
         # Native C++ slot/eviction controller used on CUDA SplitGraph fast paths.
         self._cpp_pool: int | None = None
@@ -628,7 +649,52 @@ class PagedExpertPool:
             host_compute_calls=self.host_compute_calls,
             uploaded_bytes=(self._misses + self.prefetches) * self.bytes_per_slot,
             staged_copies=self.staged_copies,
+            owned_slots=len(self._owned),
+            owned_hits=self.owned_hits,
         )
+
+    def attach_source(
+        self, source: ExpertSource, owned: Sequence[tuple[int, int]]
+    ) -> dict[tuple[int, int], torch.Tensor]:
+        """Give a slot to each ``(layer, expert)`` of ``owned``; read the rest from ``source``.
+
+        An owned expert is never evicted, since its slot is the only place that has it. The other
+        ``capacity - len(owned)`` slots hold copies. Call it once, before the first dispatch, on a
+        pool with a contiguous slab.
+
+        Returns:
+            The bytes of each owned expert's slot, for the caller to fill.
+        """
+        if self._slab is None or self.fp8:
+            raise ValueError("a source needs a contiguous pool of unquantized experts")
+        if self._source is not None or self._key_to_slot:
+            raise RuntimeError("the pool already holds experts")
+        if len(set(owned)) != len(owned) or len(owned) >= self.capacity:
+            raise ValueError("owned experts must be distinct and leave a slot for copies")
+        self._source = source
+        self._owned = {key: slot for slot, key in enumerate(owned, start=1)}
+        self._restore_owned()
+        if self._device.type == "cuda":
+            self._ring = StagingRing(self.capacity - len(owned), self._slab_bytes)
+        slab = self._slab
+        return {key: slab[slot] for key, slot in self._owned.items()}
+
+    def _restore_owned(self) -> None:
+        """Put the owned experts back in the tables, with the other slots free."""
+        self._key_to_slot.update(self._owned)
+        self._slot_to_key.update((slot, key) for key, slot in self._owned.items())
+        self._free_slots = list(range(self.capacity, len(self._owned), -1))
+
+    @property
+    def has_source(self) -> bool:
+        """Whether experts are read from a source instead of host tensors given to each call."""
+        return self._source is not None
+
+    def _fits(self, keys: set[tuple[int, int]]) -> bool:
+        """Whether ``keys`` can be resident together, next to the pinned and owned experts."""
+        if self._owned:
+            keys = {key for key in keys if key not in self._owned}
+        return len(keys | self._pinned) <= self.capacity - len(self._owned)
 
     @property
     def pure_cache(self) -> PureCache | None:
@@ -823,7 +889,9 @@ class PagedExpertPool:
             self._pure_cache.reset()
         self._step_clock = 0
         self._hits = self._misses = self.prefetches = self._evictions = self.host_compute_calls = 0
-        self.staged_copies = 0
+        self.staged_copies = self.owned_hits = 0
+        if self._owned:
+            self._restore_owned()
 
     def _validate_layer(self, layer_idx: int) -> None:
         if not 0 <= layer_idx < self.num_layers:
@@ -838,6 +906,8 @@ class PagedExpertPool:
         the experts decode uses keep their slots, and stores a negative stamp, so that among equal
         scores the most recent use is evicted first.
         """
+        if key in self._owned:
+            return  # never a victim, so nothing to rank
         self._step_clock += 1
         score = self._ema_scores.get(key, 0.0)
         if not scan:
@@ -851,7 +921,9 @@ class PagedExpertPool:
 
     def _compact_heap(self) -> None:
         self._evict_heap = [
-            (self._ema_scores.get(k, 0.0), self._last_touch.get(k, 0), k) for k in self._key_to_slot
+            (self._ema_scores.get(k, 0.0), self._last_touch.get(k, 0), k)
+            for k in self._key_to_slot
+            if k not in self._owned
         ]
         heapq.heapify(self._evict_heap)
 
@@ -887,7 +959,9 @@ class PagedExpertPool:
             # Fallback scan in case heap lacked an untouched entry.
             victim_rank: tuple[float, int] | None = None
             for key in key_to_slot:
-                if key in pinned or (protect is not None and key in protect):
+                if key in pinned or key in self._owned:
+                    continue
+                if protect is not None and key in protect:
                     continue
                 rank = (ema_scores.get(key, 0.0), last_touch.get(key, 0))
                 if victim_rank is None or rank < victim_rank:
@@ -1017,6 +1091,10 @@ class PagedExpertPool:
         scales: tuple[torch.Tensor, torch.Tensor] | None = None,
         update_slot_table: bool = True,
     ) -> None:
+        if self._source is not None:
+            self._copy_from_source(slot, layer_idx, expert_id, on_dma_stream=on_dma_stream)
+            self._slot_table_dirty = True
+            return
         needs_staging = (
             self._device.type == "cuda"
             and not (gate_up_host.is_pinned() and down_host.is_pinned())
@@ -1082,6 +1160,40 @@ class PagedExpertPool:
             self.slot_table[layer_idx, expert_id] = slot
         else:
             self._slot_table_dirty = True
+
+    def _copy_from_source(
+        self, slot: int, layer_idx: int, expert_id: int, *, on_dma_stream: bool
+    ) -> None:
+        """Queue the copy of an expert the pool does not own into ``slot``."""
+        source, slab, ring = self._source, self._slab, self._ring
+        if source is None or slab is None:
+            raise RuntimeError("the pool has no expert source")
+        if ring is None:  # the pool is in host memory
+            source.read_expert(layer_idx, expert_id, slab[slot])
+            return
+        index, staged = ring.acquire()
+        source.read_expert(layer_idx, expert_id, staged)
+        pending = self._slot_dma_events.pop(slot, None)
+        stream: Any = self._dma_stream
+        if not on_dma_stream or stream is None:
+            stream = torch.cuda.current_stream(self._device)
+            if pending is not None:
+                stream.wait_event(pending)
+        with torch.cuda.stream(stream):
+            slab[slot].copy_(staged, non_blocking=True)
+        ring.submitted(index, stream)
+        self.staged_copies += 1
+
+    def _discard(self, keys: Sequence[tuple[int, int]], slot: int | None) -> None:
+        """Forget copies that a failed read left half done, and free their slots."""
+        for key in keys:
+            lost = self._key_to_slot.pop(key)
+            self._slot_to_key.pop(lost, None)
+            self._free_slots.append(lost)
+        if slot is not None:
+            self._free_slots.append(slot)
+        if self._dma_stream is not None:
+            self._dma_stream.synchronize()
 
     def _validate_host(
         self,
@@ -1497,7 +1609,8 @@ class PagedExpertPool:
         """
         self._ensure_python_state()
         self._validate_layer(layer_idx)
-        self._validate_host(gate_up_host, down_host, scales)
+        if self._source is None:
+            self._validate_host(gate_up_host, down_host, scales)
         can_batch_slab = (
             host_slab is not None and self._slab is not None and self._device.type == "cuda"
         )
@@ -1534,6 +1647,8 @@ class PagedExpertPool:
                 gpu_misses.append(expert_id)
 
         self._hits += len(hits)
+        if self._owned:
+            self.owned_hits += sum((layer_idx, expert_id) in self._owned for expert_id in hits)
         # Choose kernel/execution path once per layer call so hits vs async DMA miss chunks
         # never switch kernels mid-layer and drift numerically across cache states.
         layer_avg_per_expert = ids.numel() / max(len(positions), 1)
@@ -1648,12 +1763,20 @@ class PagedExpertPool:
             chunk = min(self.capacity, _GATHER_MAX_ROUTES)
             for start in range(0, slot_t.numel(), chunk):
                 sub_idx = idx_t[start : start + chunk]
-                vals = expert_rows_fn(
-                    rows[sub_idx // top_k],
-                    self.gate_up,
-                    self.down,
-                    slot_t[start : start + chunk],
-                )
+                sub_slot = slot_t[start : start + chunk]
+                if self._source is not None and sub_idx.numel() == 1:
+                    # A batch of one runs as a matrix-vector product, which rounds differently.
+                    # Which experts end up alone depends on what the pool holds, so compute the
+                    # route twice: the result then does not depend on the state of the pool.
+                    pair = expert_rows_fn(
+                        rows[(sub_idx // top_k).expand(2)],
+                        self.gate_up,
+                        self.down,
+                        sub_slot.expand(2),
+                    )
+                    each.index_copy_(0, sub_idx, pair[:1])
+                    continue
+                vals = expert_rows_fn(rows[sub_idx // top_k], self.gate_up, self.down, sub_slot)
                 each.index_copy_(0, sub_idx, vals)
 
         def _stage_miss_chunk(
@@ -1665,21 +1788,27 @@ class PagedExpertPool:
         ) -> Any:
             staged_slots: list[int] = []
             staged_eids: list[int] = []
+            staged_keys: list[tuple[int, int]] = []
             for eid in chunk_ids:
                 key = (layer_idx, eid)
                 if key not in self._key_to_slot:
                     slot = self._select_victim_slot(protect=protect, update_slot_table=False)
                     if not can_batch_slab:
-                        self._copy_into_slot(
-                            slot,
-                            layer_idx,
-                            eid,
-                            gate_up_host,
-                            down_host,
-                            on_dma_stream=on_dma,
-                            scales=scales,
-                            update_slot_table=False,
-                        )
+                        try:
+                            self._copy_into_slot(
+                                slot,
+                                layer_idx,
+                                eid,
+                                gate_up_host,
+                                down_host,
+                                on_dma_stream=on_dma,
+                                scales=scales,
+                                update_slot_table=False,
+                            )
+                        except BaseException:
+                            self._discard(staged_keys, slot)
+                            raise
+                        staged_keys.append(key)
                     else:
                         staged_slots.append(slot)
                         staged_eids.append(eid)
@@ -1701,9 +1830,11 @@ class PagedExpertPool:
                 return ev
             return None
 
-        unpinned_cap = self.capacity - len(self._pinned)
-        host_dma_capable = (gate_up_host.is_pinned() and down_host.is_pinned()) or (
-            rows.is_cuda and self._ensure_staging_ring()
+        unpinned_cap = self.capacity - len(self._pinned) - len(self._owned)
+        host_dma_capable = (
+            self._source is not None
+            or (gate_up_host.is_pinned() and down_host.is_pinned())
+            or (rows.is_cuda and self._ensure_staging_ring())
         )
         use_async_dma = (
             self._dma_stream is not None
@@ -1723,7 +1854,7 @@ class PagedExpertPool:
             and not self.fp8
             and not cold_host
             and top_k <= 32
-            and len(route_protect | self._pinned) <= self.capacity
+            and self._fits(route_protect)
         ):
             _stage_miss_chunk(gpu_misses, protect=route_protect, on_dma=False)
             _run_gpu_group(list(positions))
@@ -1736,7 +1867,7 @@ class PagedExpertPool:
             hit_keys = {(layer_idx, e) for e in hits}
             miss0_keys = {(layer_idx, e) for e in miss_chunks[0]}
             hit_protect: set[tuple[int, int]] = (
-                hit_keys if len(hit_keys | miss0_keys | self._pinned) <= self.capacity else set()
+                hit_keys if self._fits(hit_keys | miss0_keys) else set()
             )
             if hits and not hit_protect:
                 _run_gpu_group(hits)

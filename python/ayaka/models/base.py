@@ -70,6 +70,7 @@ if TYPE_CHECKING:
     from ayaka.layers.context import ForwardContext
     from ayaka.layers.quantization.method import QuantMethod
     from ayaka.memory.placement import WeightRole, WeightUnit
+    from ayaka.memory.weight_store import WeightStore
     from ayaka.ops.backend import OpsBackend
     from ayaka.weights.mapping import WeightMapping
     from ayaka.weights.quant import QuantFormat
@@ -150,6 +151,8 @@ class CausalLM(nn.Module, ABC):
         self.quant_plan: QuantPlan = effective_plan
         self.quant_method: QuantMethod = quant_method(self.quant_format)
         self._parts: dict[str, tuple[str, int, int, int]] | None = None
+        #: Owns the weights that a placement keeps off the device; ``None`` when there are none.
+        self.weight_store: WeightStore | None = None
 
     def quant_method_for(self, module_name: str) -> QuantMethod:
         """Resolve the per-module :class:`QuantMethod` from :attr:`quant_plan`."""
@@ -432,7 +435,7 @@ class CausalLM(nn.Module, ABC):
                     f"the checkpoint tensor is {list(tensor.shape)}",
                     context={"parameter": fused, "part": name},
                 )
-            parameter[start : start + rows].copy_(tensor)
+            self._write_rows(fused, start, tensor)
             return
         parameter = self.get_parameter(name)
         if self._is_stored_transposed(name):
@@ -443,7 +446,19 @@ class CausalLM(nn.Module, ABC):
                 f"is {list(tensor.shape)}",
                 context={"parameter": name},
             )
-        parameter.copy_(tensor)
+        self._write_rows(name, 0, tensor)
+
+    def _write_rows(self, name: str, start: int, tensor: torch.Tensor) -> None:
+        """Copy rows ``start`` onwards of parameter ``name`` to the memory that owns them."""
+        store = self.weight_store
+        if store is not None and store.holds(name):
+            store.write_rows(name, start, tensor)
+            return
+        parameter = self.get_parameter(name)
+        if parameter.ndim == 0:
+            parameter.copy_(tensor)
+        else:
+            parameter[start : start + int(tensor.shape[0])].copy_(tensor)
 
     def _load_quantized(
         self,

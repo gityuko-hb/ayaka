@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 from ayaka.core.errors import ConfigError
 from ayaka.engine.profile import (
+    WEIGHT_CACHE_BUFFERS,
     ProfileKey,
     StartupProfile,
     StartupReport,
@@ -36,16 +37,6 @@ __all__ = ["sampled_rows", "startup_run", "verify_buckets"]
 
 logger = logging.getLogger(__name__)
 
-_EXPERT_CACHE_BUFFERS = frozenset(
-    {
-        "_expert_gate_up_cache",
-        "_expert_down_cache",
-        "_expert_gate_up_scale_cache",
-        "_expert_down_scale_cache",
-        "_expert_slot_table_cache",
-    }
-)
-
 
 def _live_device_weights_bytes(runner: ModelRunner, device: Device, fallback: int) -> int:
     """Actual parameter + resident vision + expert-cache bytes allocated on ``device``."""
@@ -60,7 +51,7 @@ def _live_device_weights_bytes(runner: ModelRunner, device: Device, fallback: in
         total += sum(
             buf.nbytes
             for name, buf in model.named_buffers()
-            if name in _EXPERT_CACHE_BUFFERS and buf.device.type == dev_type
+            if name in WEIGHT_CACHE_BUFFERS and buf.device.type == dev_type
         )
     return int(total)
 

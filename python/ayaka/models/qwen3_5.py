@@ -788,8 +788,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):  # no
         if self.quant_format is None:
             if is_scale:
                 raise ModelLoadError(f"unexpected scale tensor {name} for unquantized MoE model")
-            parameter = self.get_parameter(weight_name)
-            parameter.copy_(tensor.reshape(count * rows, cols))
+            self._write_rows(weight_name, 0, tensor.reshape(count * rows, cols))
             return
         owner = self.get_submodule(weight_name.rsplit(".", 1)[0])
         if hasattr(owner, "gate_up_scale"):

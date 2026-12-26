@@ -21,6 +21,12 @@ from ayaka.core.types import ForwardMode
 from ayaka.kvcache.storage.pool import KVPool, LatentKVPool, RecurrentStatePool
 from ayaka.kvcache.storage.spec import LatentKVGroup
 from ayaka.layers.context import ForwardContext
+from ayaka.memory.placement import (
+    PlacementLimits,
+    WeightAccess,
+    WeightTier,
+    plan_placement,
+)
 from ayaka.models.registry import resolve_model
 from ayaka.ops.backend import load_backend
 from ayaka.ops.linear_attention import LinearAttentionMetadata
@@ -31,10 +37,12 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
     from pathlib import Path
 
+    from ayaka.memory.placement import WeightPlacement
     from ayaka.models.base import CausalLM
 
 __all__ = [
     "ARCHITECTURES",
+    "place",
     "projection_shard",
     "random_state",
     "run_prompt",
@@ -278,3 +286,48 @@ def run_prompt(
             logits.append(model.compute_logits(model(ids[start:end], context)))
         start = end
     return torch.cat(logits)
+
+
+def place(
+    model: CausalLM,
+    *,
+    resident: float = 0.0,
+    in_file: float = 0.0,
+    block_buffers: int = 2,
+    routed_slots: int = 2,
+) -> WeightPlacement:
+    """A placement that leaves about ``resident`` of the movable weights on the device.
+
+    ``in_file`` of what is left has no room in the RAM either and stays in the checkpoint file.
+    """
+    units = model.weight_units()
+    kinds = {
+        access: [unit for unit in units if unit.access is access]
+        for access in (WeightAccess.BLOCK, WeightAccess.ROUTED)
+    }
+    always = sum(unit.nbytes for unit in units if unit.access is WeightAccess.ALWAYS)
+    overhead = 0
+    if blocks := kinds[WeightAccess.BLOCK]:
+        overhead += block_buffers * max(unit.slab_bytes for unit in blocks)
+    if experts := kinds[WeightAccess.ROUTED]:
+        overhead += (routed_slots + 1) * experts[0].slab_bytes + 4 * len(experts)
+    movable = sum(unit.nbytes for group in kinds.values() for unit in group)
+    # Short of the whole model, which would need no buffers at all.
+    device = min(always + overhead + int(resident * movable), always + movable - 1)
+
+    def plan(host: int, *, file_tier: bool) -> WeightPlacement:
+        limits = PlacementLimits(
+            device,
+            host,
+            file_tier=file_tier,
+            block_buffers=block_buffers,
+            routed_slots=routed_slots,
+        )
+        return plan_placement(units, limits)
+
+    everything = plan(1 << 40, file_tier=False)
+    if not in_file:
+        return everything
+    table = sum(unit.nbytes for unit, _ in everything.select(WeightAccess.ROWS, WeightTier.HOST))
+    kept = int((1 - in_file) * (everything.host_bytes - table))
+    return plan(everything.staging.pinned_bytes + table + kept, file_tier=True)
