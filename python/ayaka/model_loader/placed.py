@@ -171,7 +171,10 @@ class PlacedWeights:
                 mlp = self._modules[name]
                 if not isinstance(mlp, GatedMLP):
                     raise ModelLoadError(f"{name} is not a gated MLP and cannot be streamed")
-                setattr(self._modules[parent], child, StreamedGatedMLP(mlp, stager, position))
+                layer = StreamedGatedMLP(
+                    mlp, stager, position, host_weights=self.store.host_views(name)
+                )
+                setattr(self._modules[parent], child, layer)
         pool = self._pool
         if pool is not None:
             blocks = [module for module in self._modules.values() if isinstance(module, MoEBlock)]

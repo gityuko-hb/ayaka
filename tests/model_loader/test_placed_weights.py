@@ -142,6 +142,21 @@ def test_the_number_of_buffers_does_not_grow_with_the_layers(tmp_path: Path, lay
     assert torch.equal(run_prompt(model, TOKENS, [9, 3]), expected)
 
 
+def test_few_rows_can_run_where_the_weights_are(tmp_path: Path) -> None:
+    directory = write_random_checkpoint(tmp_path, "llama")
+    expected = run_prompt(_resident(directory), TOKENS, [9, 1, 1, 1])
+    model, _ = _load(directory, resident=0.0, in_file=0.4)
+    layers = [m for m in model.modules() if isinstance(m, StreamedGatedMLP)]
+    in_ram = [layer for layer in layers if layer.host_weights is not None]
+    assert 0 < len(in_ram) < len(layers)
+    for layer in layers:
+        layer.host_rows = 1
+    # On a CPU both sides are the same kernel, so even this path is exact here.
+    assert torch.equal(run_prompt(model, TOKENS, [9, 1, 1, 1]), expected)
+    assert [layer.host_steps for layer in in_ram] == [3] * len(in_ram)
+    assert all(layer.host_steps == 0 for layer in layers if layer.host_weights is None)
+
+
 def test_a_table_in_ram_is_read_by_row(tmp_path: Path) -> None:
     model, placement = _load(write_random_checkpoint(tmp_path, "qwen3_moe"))
     assert placement.select(WeightAccess.ROWS, WeightTier.HOST)
