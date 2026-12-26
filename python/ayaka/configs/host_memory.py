@@ -63,6 +63,10 @@ class HostMemoryConfig(ConfigMixin):
         weight_file_tier: Whether ``"auto"`` may leave weights that do not fit the RAM in the
             checkpoint file and read them when a step needs them.
         weight_ram_keep_mb: Host RAM in MiB that ``"auto"`` leaves for the rest of the machine.
+        mlp_host_rows: With ``"auto"``, most rows of a step whose dense layers in host RAM run on
+            the CPU instead of being copied to the device. ``0`` never does; ``None`` measures
+            the machine at start-up and picks the count up to which the CPU is faster. Tokens can
+            differ from those of the device, because the CPU rounds its products differently.
     """
 
     enabled: bool = False
@@ -87,6 +91,7 @@ class HostMemoryConfig(ConfigMixin):
     weight_placement: WeightPlacementMode = "off"
     weight_file_tier: bool = False
     weight_ram_keep_mb: int = 4096
+    mlp_host_rows: int | None = 0
 
     @property
     def places_weights(self) -> bool:
@@ -192,7 +197,15 @@ class HostMemoryConfig(ConfigMixin):
         if not isinstance(cast("object", self.weight_file_tier), bool):
             raise TypeError("host_memory.weight_file_tier must be a bool")
         require_int(self.weight_ram_keep_mb, "host_memory.weight_ram_keep_mb", minimum=0)
+        if self.mlp_host_rows is not None:
+            require_int(self.mlp_host_rows, "host_memory.mlp_host_rows", minimum=0)
         if not self.places_weights:
+            if self.mlp_host_rows != 0:
+                raise ConfigError(
+                    "host_memory.mlp_host_rows",
+                    "NEEDS_WEIGHT_PLACEMENT",
+                    "mlp_host_rows needs weight_placement='auto', which keeps layers in host RAM",
+                )
             if self.weight_file_tier:
                 raise ConfigError(
                     "host_memory.weight_file_tier",

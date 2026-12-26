@@ -58,6 +58,7 @@ from ayaka.engine.startup import startup_run
 from ayaka.engine.weight_placement import (
     UNMEASURED_RUNTIME_BYTES,
     check_host_room,
+    choose_host_rows,
     host_room_bytes,
     place_weights,
     placement_config,
@@ -857,6 +858,8 @@ def build_engine(
         placement=engine_plan.placement,
     )
     configure_weight_offload(model, config, ops=ops, device=device.device)
+    if engine_plan.placement is not None:
+        choose_host_rows(model, config)
     model_config = engine_plan.model_config
     group = engine_plan.group
     groups = engine_plan.groups

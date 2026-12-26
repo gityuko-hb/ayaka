@@ -467,6 +467,14 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         help="host RAM in MiB that --weight-placement auto leaves free (4096)",
     )
     where.add_argument(
+        "--mlp-host-rows",
+        default="0",
+        metavar="N",
+        help="with --weight-placement auto, run the dense layers held in host RAM on the CPU in "
+        "steps of at most N rows instead of copying them to the GPU; auto measures the machine "
+        "and picks N. Tokens can differ slightly from the GPU's (0)",
+    )
+    where.add_argument(
         "--embed-offload",
         choices=("auto", "on", "off"),
         default="auto",
