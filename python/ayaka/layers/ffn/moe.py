@@ -310,6 +310,25 @@ class MoEBlock(nn.Module):
 
             indexed_rows, grouped_rows = triton_indexed_moe_rows, grouped_fp8_moe_rows
         host_slab = self.experts.host_slab
+        if (
+            pool.mono_capture is not None
+            and rows.is_cuda
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            return pool.dispatch_monolithic(
+                self.layer_id,
+                rows,
+                gate_up,
+                down,
+                weights,
+                ids,
+                self._moe.expert_rows,
+                scales=self.expert_scales(),
+                indexed_rows=indexed_rows,
+                host_slab=host_slab,
+                shared_fn=shared_fn,
+                has_hints=bool(self._hint_blocks),
+            )
         if pool.graph_split is not None:
             return pool.dispatch_split(
                 self.layer_id,

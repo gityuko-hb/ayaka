@@ -141,6 +141,7 @@ AYAKA_API int32_t ayaka_paged_pool_push_state(
     pool->evictions = evictions;
     pool->occupied_count = occ;
     pool->pinned_count = pin_cnt;
+    pool->slot_version += 1;
     pool->forget_replay();
     pool->compact_heap();
     return 0;

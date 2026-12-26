@@ -1068,6 +1068,109 @@ AYAKA_API void ayaka_paged_replay_destroy(void* handle);
  */
 AYAKA_API int32_t ayaka_paged_replay_run(void* handle, int32_t rows, void* compute_stream);
 
+/* Shared pinned control header for monolithic 1-graph paged expert replay (32 bytes). */
+typedef struct AyakaMonoHeader {
+    int32_t step_seq;     /* monotonically increasing step id (>= 1), written by host before launch */
+    int32_t active_rows;  /* active rows in this step (<= captured rows) */
+    int32_t done_seq;     /* written to step_seq by ayaka_mono_step_done at end of graph */
+    int32_t pad0;
+    int64_t step_hits;    /* total GPU hit routes accumulated across all stages in this step */
+    int64_t step_misses;  /* total GPU miss routes accumulated across all stages in this step */
+} AyakaMonoHeader;
+
+/* One MoE layer inside a single monolithic CUDA graph (ayaka_mono_replay_run). */
+typedef struct AyakaMonoStage {
+    int32_t layer;
+    int32_t rows;
+    int32_t top_k;
+    int32_t mode;          /* 0 = DMA-on-miss, 1 = host-compute-on-miss */
+    int32_t* doorbell;     /* pinned scalar: GPU writes step_seq only when miss_count > 0 */
+    int32_t* routed;       /* pinned [rows * top_k]: GPU writes routed ids only on miss */
+    int32_t* chosen;       /* pinned [rows * top_k]: host writes final slots in mode 0 */
+    int32_t* updates;      /* pinned [1 + 4 * rows * top_k]: (key, slot) updates in mode 0 */
+    int32_t* ready;        /* pinned [rows * top_k]: host writes step_seq once ready */
+    const uint16_t* x;     /* shared pinned [rows, hidden] BF16 input (mode 1) */
+    uint16_t* values;      /* shared pinned [rows * top_k, hidden] BF16 output (mode 1) */
+    const void* host_slab; /* optional contiguous [E, slab_bytes] pinned host slab */
+    const void* const* host_slabs; /* optional [E] per-expert RAM pointers (placed weights) */
+} AyakaMonoStage;
+
+/* In-graph GPU slot lookup for one MoE layer. On 100% hit: writes slots_gpu/marks_gpu, sets
+ * *d_has_miss = 0, and returns with zero PCIe writes and zero host wake. On miss: copies routed
+ * ids (and x_gpu if non-NULL) to pinned mailbox and rings *pinned_doorbell = hdr->step_seq. */
+AYAKA_API int32_t ayaka_mono_stage_route(
+    const int32_t* d_key_to_slot,
+    const void* ids_gpu,
+    const void* x_gpu,
+    int32_t* slots_gpu,
+    int32_t* marks_gpu,
+    int32_t* d_has_miss,
+    int64_t* d_step_counters,
+    int32_t* d_gpu_hits,
+    void* hdr_pinned,
+    int32_t* pinned_doorbell,
+    int32_t* pinned_routed,
+    void* pinned_x,
+    int32_t layer_base,
+    int32_t num_experts,
+    int32_t max_rows,
+    int32_t top_k,
+    int32_t id_bytes,
+    int32_t row_bytes,
+    void* stream
+);
+
+/* In-graph DMA-miss waiter (mode 0). Returns immediately when *d_has_miss == 0; otherwise waits
+ * for *pinned_ready == hdr->step_seq, loads slots_gpu from pinned_chosen, and applies slot table
+ * updates to d_key_to_slot on device. */
+AYAKA_API int32_t ayaka_mono_wait_dma(
+    int32_t* d_key_to_slot,
+    int32_t* slots_gpu,
+    const int32_t* d_has_miss,
+    void* hdr_pinned,
+    const int32_t* pinned_ready,
+    const int32_t* pinned_chosen,
+    const int32_t* pinned_updates,
+    int32_t total_routes,
+    void* stream
+);
+
+/* In-graph host-compute merger (mode 1). Returns immediately when *d_has_miss == 0; otherwise
+ * waits for pinned_ready[r] == hdr->step_seq on marked routes and copies pinned values to out. */
+AYAKA_API int32_t ayaka_mono_merge_host_rows(
+    const void* host_rows_pinned,
+    const int32_t* ready_pinned,
+    const int32_t* marks_gpu,
+    const int32_t* d_has_miss,
+    void* hdr_pinned,
+    void* out_gpu,
+    int32_t rows,
+    int32_t row_bytes,
+    void* stream
+);
+
+/* Flushes d_step_counters into hdr_pinned and signals hdr_pinned->done_seq = step_seq. */
+AYAKA_API int32_t ayaka_mono_step_done(void* hdr_pinned, int64_t* d_step_counters, void* stream);
+
+AYAKA_API void* ayaka_mono_replay_create(
+    void* dma,
+    void* graph_exec,
+    void* hdr_pinned,
+    int32_t* d_key_to_slot,
+    int32_t* d_gpu_hits,
+    int32_t* h_gpu_hits_pinned,
+    const AyakaMonoStage* stages,
+    int32_t num_stages
+);
+AYAKA_API void ayaka_mono_replay_destroy(void* handle);
+AYAKA_API int32_t ayaka_mono_replay_run(void* handle, int32_t rows, void* compute_stream);
+AYAKA_API int32_t ayaka_mono_absorb_hits(
+    void* pool_handle,
+    int32_t* d_gpu_hits,
+    int32_t* h_gpu_hits_pinned,
+    void* stream
+);
+
 AYAKA_API int32_t ayaka_cpu_lut3_linear(
     const float* x,
     const int32_t* qweight,

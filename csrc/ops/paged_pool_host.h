@@ -70,6 +70,7 @@ struct PagedPoolHost {
     int64_t evictions;
     int32_t occupied_count;
     int32_t pinned_count;
+    uint64_t slot_version;
 
     PagedPoolHost(int32_t cap, int32_t layers, int32_t experts, double half_life)
         : capacity(cap),
@@ -98,7 +99,8 @@ struct PagedPoolHost {
           misses(0),
           evictions(0),
           occupied_count(0),
-          pinned_count(0) {
+          pinned_count(0),
+          slot_version(1) {
         free_slots.reserve(cap);
         for (int32_t s = cap; s >= 1; --s) {
             free_slots.push_back(s);
@@ -125,6 +127,7 @@ struct PagedPoolHost {
         evictions = 0;
         occupied_count = 0;
         pinned_count = 0;
+        slot_version += 1;
         prefetches = 0;
         prefetch_used = 0;
         prefetch_late = 0;
@@ -180,7 +183,12 @@ struct PagedPoolHost {
     // A free slot, or the slot of the lowest ranked expert `keep` does not hold back; -1 if none.
     // With `candidate`, -1 also if every such expert ranks at least as high as that one.
     template <class Keep>
-    int32_t select_victim_slot(Keep keep, int32_t candidate = -1) {
+    int32_t select_victim_slot(
+        Keep keep, int32_t candidate = -1, int32_t* evicted_key_out = nullptr
+    ) {
+        if (evicted_key_out != nullptr) {
+            *evicted_key_out = -1;
+        }
         if (!free_slots.empty()) {
             int32_t slot = free_slots.back();
             free_slots.pop_back();
@@ -246,6 +254,10 @@ struct PagedPoolHost {
         slot_to_key[slot] = -1;
         occupied_count -= 1;
         evictions += 1;
+        slot_version += 1;
+        if (evicted_key_out != nullptr) {
+            *evicted_key_out = victim_key;
+        }
         if (prefetched[victim_key] != 0) {
             prefetched[victim_key] = 0;
             prefetch_wasted += 1;
@@ -257,6 +269,7 @@ struct PagedPoolHost {
         key_to_slot[key] = slot;
         slot_to_key[slot] = key;
         occupied_count += 1;
+        slot_version += 1;
     }
 
     uint32_t next_gen() {

@@ -117,6 +117,41 @@ struct ExpertDma {
     int64_t compute_ns = 0;    // spent on them
     int64_t admitted = 0;      // of these, copied to the device afterwards
 
+    struct PendingAdmit {
+        int32_t key;
+        int32_t slot;
+        int64_t batch;
+    };
+    std::deque<PendingAdmit> pending_admits;
+
+    bool publish_finished_admits(bool flush_all = false) {
+        if (pending_admits.empty()) {
+            return true;
+        }
+        if (flush_all) {
+            if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                return false;
+            }
+            finished = queued;
+        } else if (!reap()) {
+            return false;
+        }
+        PagedPoolHost& p = *pool;
+        while (!pending_admits.empty() && (flush_all || pending_admits.front().batch <= finished)) {
+            const PendingAdmit item = pending_admits.front();
+            pending_admits.pop_front();
+            if (p.key_to_slot[item.key] == 0) {
+                p.place(item.key, item.slot);
+                p.rank(item.key);
+                p.slot_batch[item.slot] = item.batch;
+                admitted += 1;
+            } else {
+                p.free_slots.push_back(item.slot);
+            }
+        }
+        return true;
+    }
+
     bool create_events() {
         for (cudaEvent_t& event : ring) {
             if (cudaEventCreateWithFlags(&event, cudaEventDisableTiming) != cudaSuccess) {
@@ -717,6 +752,404 @@ struct PagedReplay {
     }
 };
 
+inline const uint8_t* mono_expert_slab(
+    const AyakaMonoStage& stage, int32_t expert, int64_t slab_bytes
+) {
+    if (stage.host_slab != nullptr) {
+        return reinterpret_cast<const uint8_t*>(stage.host_slab) +
+               static_cast<int64_t>(expert) * slab_bytes;
+    }
+    return stage.host_slabs != nullptr
+               ? reinterpret_cast<const uint8_t*>(stage.host_slabs[expert])
+               : nullptr;
+}
+
+constexpr uint32_t kMonoQueryEvery = 4096;
+
+// One monolithic CUDA graph for an entire decode/verify step: 0 host syncs on hit, doorbell on miss.
+struct MonolithicReplay {
+    ExpertDma* dma;
+    PagedPoolHost* pool;
+    cudaGraphExec_t graph;
+    volatile AyakaMonoHeader* hdr;
+    int32_t* d_key_to_slot;
+    int32_t* d_gpu_hits;
+    int32_t* h_gpu_hits;
+    std::vector<AyakaMonoStage> stages;
+
+    int32_t step_seq = 0;
+    uint64_t synced_version = 0;
+    bool failed = false;
+    bool any_host_mode = false;
+    bool hits_absorbed_this_step = false;
+
+    std::vector<int32_t> prev_gpu_hits;
+    std::vector<int32_t> missing;
+    std::vector<int32_t> on_host;
+    std::deque<Wanted> later;
+    std::vector<ayaka::ExpertJob> jobs;
+    std::vector<float> wide;
+
+    bool absorb_gpu_hits_on_dma() {
+        if (d_gpu_hits == nullptr || h_gpu_hits == nullptr) {
+            return true;
+        }
+        PagedPoolHost& p = *pool;
+        const size_t total = p.key_to_slot.size();
+        if (prev_gpu_hits.size() != total) {
+            prev_gpu_hits.assign(total, 0);
+        }
+        if (cudaMemcpyAsync(
+                h_gpu_hits, d_gpu_hits, total * sizeof(int32_t), cudaMemcpyDeviceToHost, dma->stream
+            ) != cudaSuccess ||
+            cudaStreamSynchronize(dma->stream) != cudaSuccess) {
+            return false;
+        }
+        for (size_t k = 0; k < total; ++k) {
+            const int32_t cur = h_gpu_hits[k];
+            if (cur != prev_gpu_hits[k]) {
+                if (cur > 0) {
+                    p.touch(static_cast<int32_t>(k));
+                }
+                prev_gpu_hits[k] = cur;
+            }
+        }
+        hits_absorbed_this_step = true;
+        return true;
+    }
+
+    void reserve_host(ayaka::HostExperts& host) {
+        int32_t routes = 0;
+        int32_t most_rows = 0;
+        for (const AyakaMonoStage& stage : stages) {
+            if (stage.mode == 1) {
+                routes = std::max(routes, stage.rows * stage.top_k);
+                most_rows = std::max(most_rows, stage.rows);
+            }
+        }
+        if (routes > 0) {
+            jobs.reserve(static_cast<size_t>(routes));
+            wide.resize(static_cast<size_t>(most_rows) * host.layout().hidden);
+            host.reserve(routes);
+        }
+    }
+
+    int32_t handle_miss_host(int32_t index, int32_t active_rows) {
+        const Clock::time_point start = Clock::now();
+        AyakaMonoStage& stage = stages[index];
+        PagedPoolHost& p = *pool;
+        const int32_t base = stage.layer * p.num_experts;
+        const int32_t active = std::min(active_rows, stage.rows) * stage.top_k;
+        const int32_t total = stage.rows * stage.top_k;
+        const uint32_t gen = p.next_gen();
+        on_host.clear();
+        for (int32_t r = 0; r < active; ++r) {
+            const int32_t expert = stage.routed[r];
+            if (expert < 0 || expert >= p.num_experts) {
+                return kBadExpert;
+            }
+            const int32_t key = base + expert;
+            if (p.key_to_slot[key] != 0) {
+                continue;
+            }
+            if (p.protect_stamp[key] == gen) {
+                continue;
+            }
+            p.protect_stamp[key] = gen;
+            if (mono_expert_slab(stage, expert, dma->slab_bytes) == nullptr) {
+                return kInvalid;
+            }
+            p.touch(key);
+            on_host.push_back(expert);
+            if (stage.host_slab != nullptr) {
+                const auto same = [index, expert](const Wanted& w) {
+                    return w.stage == index && w.expert == expert;
+                };
+                if (std::none_of(later.begin(), later.end(), same)) {
+                    later.push_back({index, expert});
+                }
+            }
+        }
+        while (later.size() > kLater) {
+            later.pop_front();
+        }
+        if (!on_host.empty()) {
+            const int32_t hidden = dma->host->layout().hidden;
+            const int32_t eff_rows = active / stage.top_k;
+            for (int64_t i = 0; i < static_cast<int64_t>(eff_rows) * hidden; ++i) {
+                const uint32_t bits = static_cast<uint32_t>(stage.x[i]) << 16;
+                memcpy(&wide[static_cast<size_t>(i)], &bits, sizeof(bits));
+            }
+            jobs.clear();
+            for (const int32_t expert : on_host) {
+                const uint8_t* ptr = mono_expert_slab(stage, expert, dma->slab_bytes);
+                int32_t rows_of_job = ayaka::kMaxExpertRows;
+                for (int32_t r = 0; r < active; ++r) {
+                    if (stage.routed[r] != expert) {
+                        continue;
+                    }
+                    if (rows_of_job == ayaka::kMaxExpertRows) {
+                        jobs.push_back({ptr, 0, {}, {}});
+                        rows_of_job = 0;
+                    }
+                    ayaka::ExpertJob& job = jobs.back();
+                    job.x[rows_of_job] = wide.data() + static_cast<int64_t>(r / stage.top_k) * hidden;
+                    job.out[rows_of_job] = stage.values + static_cast<int64_t>(r) * hidden;
+                    rows_of_job += 1;
+                    job.rows = rows_of_job;
+                }
+            }
+            dma->host->run(jobs.data(), static_cast<int32_t>(jobs.size()), nullptr, nullptr);
+            dma->host_experts += static_cast<int64_t>(on_host.size());
+        }
+        std::atomic_thread_fence(std::memory_order_release);
+        volatile int32_t* ready = stage.ready;
+        for (int32_t r = 0; r < total; ++r) {
+            ready[r] = step_seq;
+        }
+        dma->compute_ns += ns_since(start);
+        return 0;
+    }
+
+    int32_t handle_miss_dma(int32_t index, int32_t active_rows) {
+        const Clock::time_point start = Clock::now();
+        AyakaMonoStage& stage = stages[index];
+        PagedPoolHost& p = *pool;
+        const int32_t base = stage.layer * p.num_experts;
+        const int32_t active = std::min(active_rows, stage.rows) * stage.top_k;
+        const int32_t total = stage.rows * stage.top_k;
+        const uint32_t gen = p.next_gen();
+        missing.clear();
+        int32_t unpinned = 0;
+        for (int32_t r = 0; r < active; ++r) {
+            const int32_t expert = stage.routed[r];
+            if (expert < 0 || expert >= p.num_experts) {
+                return kBadExpert;
+            }
+            const int32_t key = base + expert;
+            if (p.protect_stamp[key] == gen) {
+                continue;
+            }
+            p.protect_stamp[key] = gen;
+            unpinned += p.pinned[key] == 0 ? 1 : 0;
+            if (p.key_to_slot[key] == 0) {
+                missing.push_back(expert);
+            } else {
+                p.touch(key);
+            }
+        }
+        if (unpinned + p.pinned_count > p.capacity) {
+            return kNoSlots;
+        }
+        if (!missing.empty() && !hits_absorbed_this_step) {
+            if (!absorb_gpu_hits_on_dma()) {
+                return kCopyFailed;
+            }
+        }
+        int32_t num_pairs = 0;
+        for (const int32_t expert : missing) {
+            const uint8_t* src = mono_expert_slab(stage, expert, dma->slab_bytes);
+            if (src == nullptr) {
+                return kInvalid;
+            }
+            int32_t evicted_key = -1;
+            const int32_t slot = p.select_victim_slot(
+                [&p, gen](int32_t k) { return p.protect_stamp[k] == gen; }, -1, &evicted_key
+            );
+            if (slot <= 0) {
+                return kNoSlots;
+            }
+            if (!dma->copy(slot, src, 0, dma->slab_bytes)) {
+                p.free_slots.push_back(slot);
+                return kCopyFailed;
+            }
+            if (evicted_key >= 0) {
+                stage.updates[1 + 2 * num_pairs] = evicted_key;
+                stage.updates[2 + 2 * num_pairs] = 0;
+                num_pairs += 1;
+            }
+            const int32_t key = base + expert;
+            p.place(key, slot);
+            p.touch(key);
+            stage.updates[1 + 2 * num_pairs] = key;
+            stage.updates[2 + 2 * num_pairs] = slot;
+            num_pairs += 1;
+        }
+        if (!missing.empty()) {
+            dma->stalls += 1;
+            if (cudaStreamSynchronize(dma->stream) != cudaSuccess) {
+                return kCopyFailed;
+            }
+        }
+        stage.updates[0] = num_pairs;
+        for (int32_t r = 0; r < active; ++r) {
+            stage.chosen[r] = p.key_to_slot[base + stage.routed[r]];
+        }
+        std::fill(stage.chosen + active, stage.chosen + total, 0);
+        synced_version = p.slot_version;
+        std::atomic_thread_fence(std::memory_order_release);
+        volatile int32_t* ready = stage.ready;
+        ready[0] = step_seq;
+        dma->host_ns += ns_since(start);
+        return 0;
+    }
+
+    bool copy_later_after_step() {
+        if (!dma->publish_finished_admits()) {
+            return false;
+        }
+        if (!later.empty() && !hits_absorbed_this_step) {
+            if (!absorb_gpu_hits_on_dma()) {
+                return false;
+            }
+        }
+        PagedPoolHost& p = *pool;
+        int32_t copied = 0;
+        // Keep at most kLastCopies background DMA copies in flight without stalling compute_stream.
+        while (copied < kLastCopies &&
+               dma->pending_admits.size() < static_cast<size_t>(kLastCopies) && !later.empty()) {
+            const Wanted item = later.front();
+            later.pop_front();
+            const AyakaMonoStage& target = stages[item.stage];
+            if (target.host_slab == nullptr) {
+                continue;
+            }
+            const int32_t key = target.layer * p.num_experts + item.expert;
+            if (p.key_to_slot[key] != 0) {
+                continue;
+            }
+            bool already_pending = false;
+            for (const ExpertDma::PendingAdmit& pend : dma->pending_admits) {
+                if (pend.key == key) {
+                    already_pending = true;
+                    break;
+                }
+            }
+            if (already_pending) {
+                continue;
+            }
+            const int32_t slot = p.select_victim_slot([](int32_t) { return false; }, key);
+            if (slot <= 0) {
+                continue;
+            }
+            const uint8_t* src = reinterpret_cast<const uint8_t*>(target.host_slab) +
+                                 static_cast<int64_t>(item.expert) * dma->slab_bytes;
+            if (!dma->copy(slot, src, 0, dma->slab_bytes) || !dma->end_batch()) {
+                p.free_slots.push_back(slot);
+                return false;
+            }
+            dma->pending_admits.push_back({key, slot, dma->queued});
+            copied += 1;
+        }
+        return true;
+    }
+
+    int32_t run(int32_t active_rows, cudaStream_t compute) {
+        if (failed) {
+            cudaStreamSynchronize(compute);
+            cudaStreamSynchronize(dma->stream);
+            failed = false;
+        }
+        if (!dma->publish_finished_admits()) {
+            return kCopyFailed;
+        }
+        hits_absorbed_this_step = false;
+        PagedPoolHost& p = *pool;
+        if (synced_version != p.slot_version) {
+            const size_t nbytes = p.key_to_slot.size() * sizeof(int32_t);
+            if (cudaMemcpyAsync(
+                    d_key_to_slot, p.key_to_slot.data(), nbytes, cudaMemcpyHostToDevice, compute
+                ) != cudaSuccess) {
+                return kCopyFailed;
+            }
+            synced_version = p.slot_version;
+        }
+
+        step_seq += 1;
+        if (step_seq <= 0) {
+            step_seq = 1;
+        }
+        hdr->active_rows = active_rows;
+        std::atomic_thread_fence(std::memory_order_release);
+        hdr->step_seq = step_seq;
+
+        ayaka::HostExperts* host = any_host_mode ? dma->host : nullptr;
+        if (host != nullptr) {
+            reserve_host(*host);
+            host->enter();
+        }
+
+        const Clock::time_point launch_start = Clock::now();
+        if (cudaGraphLaunch(graph, compute) != cudaSuccess) {
+            if (host != nullptr) {
+                host->leave();
+            }
+            failed = true;
+            return kLaunchFailed;
+        }
+#ifdef _WIN32
+        cudaStreamQuery(compute);
+#endif
+        dma->host_ns += ns_since(launch_start);
+
+        const int32_t count = static_cast<int32_t>(stages.size());
+        int32_t next_stage = 0;
+        uint32_t spins = 0;
+        int32_t rc = 0;
+        const Clock::time_point wait_start = Clock::now();
+        while (true) {
+            bool handled = false;
+            for (int32_t s = next_stage; s < count; ++s) {
+                const volatile int32_t* db = stages[s].doorbell;
+                if (*db == step_seq) {
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    rc = stages[s].mode == 1 ? handle_miss_host(s, active_rows)
+                                             : handle_miss_dma(s, active_rows);
+                    if (rc != 0) {
+                        break;
+                    }
+                    next_stage = s + 1;
+                    handled = true;
+                    break;
+                }
+            }
+            if (rc != 0) {
+                break;
+            }
+            if (handled) {
+                continue;
+            }
+            if (hdr->done_seq == step_seq) {
+                std::atomic_thread_fence(std::memory_order_acquire);
+                break;
+            }
+            if ((++spins & (kMonoQueryEvery - 1)) == 0) {
+                const cudaError_t state = cudaStreamQuery(compute);
+                if (state != cudaErrorNotReady && state != cudaSuccess) {
+                    rc = kStreamFailed;
+                    break;
+                }
+            }
+            cpu_relax();
+        }
+        dma->wait_ns += ns_since(wait_start);
+
+        if (host != nullptr) {
+            host->leave();
+        }
+        if (rc == 0) {
+            p.hits += hdr->step_hits;
+            p.misses += hdr->step_misses;
+            if (!later.empty() && !copy_later_after_step()) {
+                rc = kCopyFailed;
+            }
+        }
+        dma->runs += 1;
+        failed = rc != 0;
+        return rc;
+    }
+};
+
 }  // namespace
 
 extern "C" {
@@ -818,6 +1251,97 @@ AYAKA_API int32_t ayaka_expert_dma_stats(void* handle, int64_t* out, int32_t cou
     };
     const int32_t available = static_cast<int32_t>(sizeof(values) / sizeof(values[0]));
     std::copy(values, values + std::min(count, available), out);
+    return 0;
+}
+
+AYAKA_API void* ayaka_mono_replay_create(
+    void* dma,
+    void* graph_exec,
+    void* hdr_pinned,
+    int32_t* d_key_to_slot,
+    int32_t* d_gpu_hits,
+    int32_t* h_gpu_hits_pinned,
+    const AyakaMonoStage* stages,
+    int32_t num_stages
+) {
+    if (!dma || !graph_exec || !hdr_pinned || !d_key_to_slot || !stages || num_stages <= 0) {
+        return nullptr;
+    }
+    auto* owner = reinterpret_cast<ExpertDma*>(dma);
+    bool any_host = false;
+    for (int32_t i = 0; i < num_stages; ++i) {
+        const AyakaMonoStage& s = stages[i];
+        if (s.layer < 0 || s.layer >= owner->pool->num_layers || s.rows <= 0 || s.top_k <= 0 ||
+            !s.doorbell || !s.routed || !s.ready || (!s.host_slab && !s.host_slabs)) {
+            return nullptr;
+        }
+        if (s.mode == 0 && (!s.chosen || !s.updates)) {
+            return nullptr;
+        }
+        if (s.mode == 1) {
+            if (!s.x || !s.values || owner->host == nullptr) {
+                return nullptr;
+            }
+            any_host = true;
+        }
+    }
+    auto* replay = new (std::nothrow) MonolithicReplay{};
+    if (replay == nullptr) {
+        return nullptr;
+    }
+    replay->dma = owner;
+    replay->pool = owner->pool;
+    replay->graph = reinterpret_cast<cudaGraphExec_t>(graph_exec);
+    replay->hdr = reinterpret_cast<volatile AyakaMonoHeader*>(hdr_pinned);
+    replay->d_key_to_slot = d_key_to_slot;
+    replay->d_gpu_hits = d_gpu_hits;
+    replay->h_gpu_hits = h_gpu_hits_pinned;
+    replay->any_host_mode = any_host;
+    replay->stages.assign(stages, stages + num_stages);
+    return replay;
+}
+
+AYAKA_API void ayaka_mono_replay_destroy(void* handle) {
+    delete reinterpret_cast<MonolithicReplay*>(handle);
+}
+
+AYAKA_API int32_t ayaka_mono_replay_run(void* handle, int32_t rows, void* compute_stream) {
+    if (!handle || rows < 0) {
+        return kInvalid;
+    }
+    return reinterpret_cast<MonolithicReplay*>(handle)->run(
+        rows, reinterpret_cast<cudaStream_t>(compute_stream)
+    );
+}
+
+AYAKA_API int32_t ayaka_mono_absorb_hits(
+    void* dma_handle,
+    int32_t* d_gpu_hits,
+    int32_t* h_gpu_hits_pinned,
+    void* stream
+) {
+    if (!dma_handle || !d_gpu_hits || !h_gpu_hits_pinned) {
+        return kInvalid;
+    }
+    auto* dma = reinterpret_cast<ExpertDma*>(dma_handle);
+    if (!dma->publish_finished_admits(/*flush_all=*/true)) {
+        return kCopyFailed;
+    }
+    PagedPoolHost* p = dma->pool;
+    const size_t total = p->key_to_slot.size();
+    const auto st = reinterpret_cast<cudaStream_t>(stream);
+    if (cudaMemcpyAsync(
+            h_gpu_hits_pinned, d_gpu_hits, total * sizeof(int32_t), cudaMemcpyDeviceToHost, st
+        ) != cudaSuccess ||
+        cudaMemsetAsync(d_gpu_hits, 0, total * sizeof(int32_t), st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+        return kCopyFailed;
+    }
+    for (size_t k = 0; k < total; ++k) {
+        if (h_gpu_hits_pinned[k] > 0) {
+            p->touch(static_cast<int32_t>(k));
+        }
+    }
     return 0;
 }
 
