@@ -38,6 +38,7 @@ __all__ = [
     "fused_silu_and_mul",
     "gdn_commit_factors",
     "gdn_verify_factor",
+    "has_sealkv_pairs",
     "is_available",
     "lut3_linear",
     "paged_decode_splitkv",
@@ -626,11 +627,19 @@ def _load_library() -> ctypes.CDLL | None:
         try:
             lib = ctypes.CDLL(str(candidate))
             _bind_signatures(lib)
-        except OSError:
+        except (OSError, AttributeError):
             continue
         _lib_cache = lib
         return lib
     return None
+
+
+def has_sealkv_pairs() -> bool:
+    """Only use tagged pair formats with libraries that implement them."""
+    lib = _load_library()
+    return (
+        lib is not None and hasattr(lib, "ayaka_sealkv_pair_v2") and lib.ayaka_sealkv_pair_v2() == 1
+    )
 
 
 def is_available() -> bool:

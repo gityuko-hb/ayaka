@@ -7,6 +7,7 @@
 #include "ayaka_dtype.cuh"
 #include "ayaka_kernels.h"
 #include "ayaka_sealkv.cuh"
+#include "ayaka_pairs.cuh"
 
 namespace {
 
@@ -99,7 +100,7 @@ __device__ __forceinline__ void load_mean_chunk_r(
 
 // Fused ragged PagedAttention for PREFILL, VERIFY, and MIXED steps over mixed Raw + Sealed VRAM blocks.
 // Allows attending directly over prefix-cached sealed BMS blocks without ever unsealing them!
-template <int HEAD_DIM, int BLOCK_W, int CHUNKS, int K_BITS, int V_BITS, int G_TILE>
+template <int HEAD_DIM, int BLOCK_W, int CHUNKS, int KFormat, int VFormat, int G_TILE>
 __global__ void sealkv_paged_ragged_kernel(
     const void* __restrict__ q,
     const void* __restrict__ raw_k,
@@ -121,6 +122,8 @@ __global__ void sealkv_paged_ragged_kernel(
     float scale,
     int32_t window_size
 ) {
+    constexpr int K_BITS = KFormat % 100;
+    constexpr int V_BITS = VFormat % 100;
     constexpr int R = BLOCK_W / 32;
     const float inv_sqrt_block = rsqrtf(static_cast<float>(BLOCK_W));
     const int32_t k_blk_bytes = block_total_bytes(HEAD_DIM, K_BITS);
@@ -140,6 +143,8 @@ __global__ void sealkv_paged_ragged_kernel(
     int tid = threadIdx.x;
     int warp_id = tid >> 5;
     int lane = tid & 31;
+    const uint32_t pair_k = octant32[lane];
+    const uint32_t pair_v = free16[lane & 15];
 
     int req = request_of_row[row];
     int kv_len = kv_lengths[req];
@@ -162,12 +167,12 @@ __global__ void sealkv_paged_ragged_kernel(
 
     __shared__ float smem_lm4[16];
     __shared__ float smem_lm2[4];
-    if constexpr (K_BITS == 4 || V_BITS == 4) {
+    if constexpr (KFormat == 4 || VFormat == 4) {
         if (tid < 16) {
             smem_lm4[tid] = kLloydMax4[tid];
         }
     }
-    if constexpr (K_BITS == 2 || V_BITS == 2) {
+    if constexpr (KFormat == 2 || VFormat == 2) {
         if (tid < 4) {
             smem_lm2[tid] = kLloydMax2[tid];
         }
@@ -284,7 +289,9 @@ __global__ void sealkv_paged_ragged_kernel(
                 #pragma unroll
                 for (int c = 0; c < CHUNKS; ++c) {
                     float z_k[R];
-                    if constexpr (K_BITS == 4) {
+                    if constexpr (KFormat >= 100) {
+                        load_pairs<K_BITS>(row_codes, pair_k, c * BLOCK_W + lane * R, z_k);
+                    } else if constexpr (K_BITS == 4) {
                         load_lm4_chunk_r<BLOCK_W, R>(row_codes, smem_lm4, c, lane, z_k);
                     } else {
                         load_lm2_chunk_r<BLOCK_W, R>(row_codes, smem_lm2, c, lane, z_k);
@@ -342,7 +349,9 @@ __global__ void sealkv_paged_ragged_kernel(
                 #pragma unroll
                 for (int c = 0; c < CHUNKS; ++c) {
                     float z_v[R];
-                    if constexpr (V_BITS == 4) {
+                    if constexpr (VFormat >= 100) {
+                        load_pairs<V_BITS>(row_codes, pair_v, c * BLOCK_W + lane * R, z_v);
+                    } else if constexpr (V_BITS == 4) {
                         load_lm4_chunk_r<BLOCK_W, R>(row_codes, smem_lm4, c, lane, z_v);
                     } else {
                         load_lm2_chunk_r<BLOCK_W, R>(row_codes, smem_lm2, c, lane, z_v);
@@ -629,6 +638,14 @@ int32_t dispatch_ragged_bits(
     }
     if (k_bits == 4 && v_bits == 2) {
         dispatch_ragged_gtile<HEAD_DIM, BLOCK_W, CHUNKS, 4, 2>(
+            q, raw_k, raw_v, sealed_k, sealed_v, signs, block_table, kv_lengths,
+            request_of_row, row_positions, sinks, out, total_rows, num_heads,
+            num_kv_heads, max_blocks, raw_layout, dtype, scale, window_size, cu_stream
+        );
+        return 0;
+    }
+    if (k_bits == 104 && v_bits == 102) {
+        dispatch_ragged_gtile<HEAD_DIM, BLOCK_W, CHUNKS, 104, 102>(
             q, raw_k, raw_v, sealed_k, sealed_v, signs, block_table, kv_lengths,
             request_of_row, row_positions, sinks, out, total_rows, num_heads,
             num_kv_heads, max_blocks, raw_layout, dtype, scale, window_size, cu_stream

@@ -12,6 +12,7 @@ from ayaka.kvcache.sealkv import (
     SEALKV_K4V2_CODEC,
     SEALKV_K4V4_CODEC,
     SEALKV_RDMA_PAGE_ALIGN,
+    SEALKV_V2_K4V2_CODEC,
     SealKVPool,
     SealKVSpec,
     SealKVUnsealPlan,
@@ -104,7 +105,9 @@ def test_cuda_sealkv_seal_unseal_matches_torch_reference(
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("codec", [SEALKV_K4V4_CODEC, SEALKV_K4V2_CODEC, SEALKV_K2V2_CODEC])
+@pytest.mark.parametrize(
+    "codec", [SEALKV_K4V4_CODEC, SEALKV_K4V2_CODEC, SEALKV_K2V2_CODEC, SEALKV_V2_K4V2_CODEC]
+)
 @pytest.mark.parametrize("head_dim", [64, 128, 192, 256])
 @pytest.mark.parametrize("num_splits", [1, 4])
 def test_cuda_sealkv_fused_decode_matches_reference(
@@ -192,7 +195,8 @@ def test_cuda_sealkv_fused_decode_matches_reference(
 
 
 @pytest.mark.gpu
-def test_cuda_sealkv_rdma_slab_and_cuda_graph_replay() -> None:
+@pytest.mark.parametrize("codec", [SEALKV_K4V2_CODEC, SEALKV_V2_K4V2_CODEC])
+def test_cuda_sealkv_rdma_slab_and_cuda_graph_replay(codec: str) -> None:
     torch, _kernels = _require_cuda_sealkv()
     torch.manual_seed(2026)
 
@@ -201,7 +205,7 @@ def test_cuda_sealkv_rdma_slab_and_cuda_graph_replay() -> None:
         num_kv_heads=8,
         head_dim=128,
         dtype=DType.BF16,
-        codec=SEALKV_K4V2_CODEC,
+        codec=codec,
     )
     pool = SealKVPool(spec, num_raw_blocks=16, num_sealed_blocks=16, device="cuda")
     buf = pool.buffers(0)
@@ -277,7 +281,9 @@ def test_cuda_sealkv_rdma_slab_and_cuda_graph_replay() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("codec", [SEALKV_K4V4_CODEC, SEALKV_K4V2_CODEC, SEALKV_K2V2_CODEC])
+@pytest.mark.parametrize(
+    "codec", [SEALKV_K4V4_CODEC, SEALKV_K4V2_CODEC, SEALKV_K2V2_CODEC, SEALKV_V2_K4V2_CODEC]
+)
 @pytest.mark.parametrize("head_dim", [64, 128, 192, 256])
 @pytest.mark.parametrize("gqa_ratio", [1, 2, 4])
 def test_cuda_sealkv_ragged_attention_matches_reference(
@@ -391,7 +397,7 @@ def test_cuda_sealkv_session_manager_end_to_end() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("codec", [SEALKV_K4V4_CODEC, SEALKV_K2V2_CODEC])
+@pytest.mark.parametrize("codec", [SEALKV_K4V4_CODEC, SEALKV_K2V2_CODEC, SEALKV_V2_K4V2_CODEC])
 @pytest.mark.parametrize("layout", [KVLayoutKind.NHD, KVLayoutKind.HND])
 @pytest.mark.parametrize("dtype", [DType.BF16, DType.FP16])
 def test_cuda_sealkv_long_chunk_decodes_each_sealed_block_once(

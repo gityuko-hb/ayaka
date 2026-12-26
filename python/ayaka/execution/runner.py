@@ -338,7 +338,9 @@ class ModelRunner:
             from ayaka.ops.backends.cuda import kernels
 
             log = logging.getLogger(__name__)
-            if kernels.is_available():
+            if kernels.is_available() and (
+                not self._sealkv_manager.spec.paired or kernels.has_sealkv_pairs()
+            ):
                 log.info("SealKV CUDA Graph using native kernels for buckets %s", buckets)
             elif self._device.type == "cuda":
                 if allow_eager_fallback:

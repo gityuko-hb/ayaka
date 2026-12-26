@@ -6,6 +6,8 @@
 #include "ayaka_dtype.cuh"
 #include "ayaka_kernels.h"
 #include "ayaka_sealkv.cuh"
+#include "ayaka_pairs.cuh"
+#include <type_traits>
 
 namespace {
 
@@ -13,7 +15,7 @@ using namespace ayaka::sealkv;
 
 constexpr int kSealWarpsPerBlock = 2;  // Max SMEM = 2 * 16 * 256 * 4 = 32 KiB (< 48 KiB on all SMs)
 
-template <int HEAD_DIM, int BLOCK_W, int CHUNKS, int LAYOUT, int BITS>
+template <int HEAD_DIM, int BLOCK_W, int CHUNKS, int LAYOUT, int Format>
 __global__ void sealkv_seal_blocks_kernel(
     const void* __restrict__ raw_cache,
     const float* __restrict__ signs,
@@ -26,6 +28,7 @@ __global__ void sealkv_seal_blocks_kernel(
     int64_t raw_layer_stride_elems,
     int64_t sealed_layer_stride_bytes
 ) {
+    constexpr int BITS = Format % 100;
     constexpr int R = BLOCK_W / 32;
     const float inv_sqrt_block = rsqrtf(static_cast<float>(BLOCK_W));
     const int32_t blk_bytes = block_total_bytes(HEAD_DIM, BITS);
@@ -110,7 +113,7 @@ __global__ void sealkv_seal_blocks_kernel(
     float m_raw = (amax > 0.0f) ? fminf(amax / 7.0f, 65504.0f) : 0.0f;
     uint16_t m_bits = __half_as_ushort(__float2half(m_raw));
     float m_hat = __half2float(__ushort_as_half(m_bits));
-    float inv_m = (m_hat > 0.0f) ? (1.0f / fmaxf(m_hat, 1e-7f)) : 0.0f;
+    float inv_m = (m_hat > 0.0f) ? __frcp_rn(fmaxf(m_hat, 1e-7f)) : 0.0f;
 
     // Quantize mean record to INT4 offset-binary (u in [0..15]) and reconstruct mu_hat.
     float mu_hat[CHUNKS][R];
@@ -154,15 +157,18 @@ __global__ void sealkv_seal_blocks_kernel(
             for (int j = 0; j < R; ++j) {
                 float diff = smem_rot[warp_in_cta][t][chunk_off + j] - mu_hat[c][j];
                 e[c][j] = diff;
-                local_sq += diff * diff;
+                // Match the separate FP32 multiply and add in the reference.
+                local_sq = __fadd_rn(local_sq, __fmul_rn(diff, diff));
             }
         }
         float sq_sum = warp_reduce_sum(local_sq);
-        float rho = sqrtf(sq_sum * (1.0f / static_cast<float>(HEAD_DIM)));
+        float rho = __fsqrt_rn(sq_sum * (1.0f / static_cast<float>(HEAD_DIM)));
         float a_raw = (rho > 0.0f) ? fminf(rho, 65504.0f) : 0.0f;
         uint16_t a_bits = __half_as_ushort(__float2half(a_raw));
         float a_hat = __half2float(__ushort_as_half(a_bits));
-        float inv_a = (a_hat > 0.0f) ? (1.0f / fmaxf(a_hat, 1e-7f)) : 0.0f;
+        // rcp.approx can flip a Lloyd-Max bin at a threshold (even at a
+        // distance of one FP32 ULP). Keep fast math elsewhere in the kernel.
+        float inv_a = (a_hat > 0.0f) ? __frcp_rn(fmaxf(a_hat, 1e-7f)) : 0.0f;
 
         if (lane == 0) {
             out_rec[scales_off + t * 2 + 0] = static_cast<uint8_t>(a_bits & 0xFFu);
@@ -170,7 +176,26 @@ __global__ void sealkv_seal_blocks_kernel(
         }
 
         uint8_t* row_codes = out_rec + t * row_code_bytes;
-        if constexpr (BITS == 4) {
+        if constexpr (Format >= 100) {
+            #pragma unroll
+            for (int c = 0; c < CHUNKS; ++c) {
+                int first = c * BLOCK_W + lane * R;
+                uint32_t word = 0;
+                #pragma unroll
+                for (int j = 0; j < R; j += 2) {
+                    uint32_t code = nearest_pair<BITS>(e[c][j] * inv_a, e[c][j+1] * inv_a);
+                    word |= code << (j * BITS);
+                }
+                if constexpr (BITS == 2 && R == 2) {
+                    int next = __shfl_xor_sync(0xffffffffu, word, 1);
+                    if (!(lane & 1)) row_codes[first / 4] = word | (next << 4);
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < R * BITS / 8; j++)
+                        row_codes[first * BITS / 8 + j] = word >> (8 * j);
+                }
+            }
+        } else if constexpr (BITS == 4) {
             #pragma unroll
             for (int c = 0; c < CHUNKS; ++c) {
                 int out_byte_base = c * (BLOCK_W / 2) + lane * (R / 2);
@@ -214,7 +239,7 @@ __global__ void sealkv_seal_blocks_kernel(
     }
 }
 
-template <int HEAD_DIM, int BLOCK_W, int CHUNKS, int LAYOUT, int BITS>
+template <int HEAD_DIM, int BLOCK_W, int CHUNKS, int LAYOUT, int Format>
 __global__ void sealkv_unseal_blocks_kernel(
     const uint8_t* __restrict__ sealed_cache,
     const float* __restrict__ signs,
@@ -225,6 +250,7 @@ __global__ void sealkv_unseal_blocks_kernel(
     int32_t num_kv_heads,
     int32_t dtype
 ) {
+    constexpr int BITS = Format % 100;
     constexpr int R = BLOCK_W / 32;
     constexpr int kUnsealWarps = 4;
     const float inv_sqrt_block = rsqrtf(static_cast<float>(BLOCK_W));
@@ -250,6 +276,7 @@ __global__ void sealkv_unseal_blocks_kernel(
         return;
     }
 
+    const uint32_t pairs = BITS == 4 ? octant32[lane] : free16[lane & 15];
     float lut4_reg = kLloydMax4[lane & 15];
     float lut2_reg = kLloydMax2[lane & 3];
 
@@ -287,7 +314,12 @@ __global__ void sealkv_unseal_blocks_kernel(
         #pragma unroll
         for (int c = 0; c < CHUNKS; ++c) {
             float v[R];
-            if constexpr (BITS == 4) {
+            if constexpr (Format >= 100) {
+                load_pairs<BITS>(row_codes, pairs, c * BLOCK_W + lane * R, v);
+                #pragma unroll
+                for (int j = 0; j < R; ++j)
+                    v[j] = __fadd_rn(__fmul_rn(a_hat, v[j]), mu_hat[c][j]);
+            } else if constexpr (BITS == 4) {
                 int in_byte_base = c * (BLOCK_W / 2) + lane * (R / 2);
                 #pragma unroll
                 for (int k = 0; k < R / 2; ++k) {
@@ -470,6 +502,9 @@ void dispatch_unseal_layout(
 
 extern "C" {
 
+// Capability probe. Older libraries must never decode pair records as scalars.
+AYAKA_API int32_t ayaka_sealkv_pair_v2() { return 1; }
+
 AYAKA_API int32_t ayaka_sealkv_block_bytes(int32_t head_dim, int32_t bits) {
     if ((head_dim != 64 && head_dim != 128 && head_dim != 192 && head_dim != 256) ||
         (bits != 2 && bits != 4)) {
@@ -504,46 +539,39 @@ AYAKA_API int32_t ayaka_sealkv_seal_blocks_batched(
     if (num_kv_heads <= 0 || (layout != AYAKA_LAYOUT_NHD && layout != AYAKA_LAYOUT_HND)) {
         return -2;
     }
-    if (bits != 4 && bits != 2) {
+    if (bits != 4 && bits != 2 && bits != 104 && bits != 102) {
         return -2;
     }
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
 
-    if (bits == 4) {
+    auto dispatch = [&](auto tag) -> int32_t {
+        constexpr int format = decltype(tag)::value;
         switch (head_dim) {
             case 64:
-                dispatch_seal_layout<64, 64, 1, 4>(raw_cache, signs, src_block_ids, dst_block_ids, sealed_cache, num_layers, num_seal, num_kv_heads, layout, dtype, raw_layer_stride_elems, sealed_layer_stride_bytes, cu_stream);
+                dispatch_seal_layout<64, 64, 1, format>(raw_cache, signs, src_block_ids, dst_block_ids, sealed_cache, num_layers, num_seal, num_kv_heads, layout, dtype, raw_layer_stride_elems, sealed_layer_stride_bytes, cu_stream);
                 break;
             case 128:
-                dispatch_seal_layout<128, 128, 1, 4>(raw_cache, signs, src_block_ids, dst_block_ids, sealed_cache, num_layers, num_seal, num_kv_heads, layout, dtype, raw_layer_stride_elems, sealed_layer_stride_bytes, cu_stream);
+                dispatch_seal_layout<128, 128, 1, format>(raw_cache, signs, src_block_ids, dst_block_ids, sealed_cache, num_layers, num_seal, num_kv_heads, layout, dtype, raw_layer_stride_elems, sealed_layer_stride_bytes, cu_stream);
                 break;
             case 192:
-                dispatch_seal_layout<192, 64, 3, 4>(raw_cache, signs, src_block_ids, dst_block_ids, sealed_cache, num_layers, num_seal, num_kv_heads, layout, dtype, raw_layer_stride_elems, sealed_layer_stride_bytes, cu_stream);
+                dispatch_seal_layout<192, 64, 3, format>(raw_cache, signs, src_block_ids, dst_block_ids, sealed_cache, num_layers, num_seal, num_kv_heads, layout, dtype, raw_layer_stride_elems, sealed_layer_stride_bytes, cu_stream);
                 break;
             case 256:
-                dispatch_seal_layout<256, 256, 1, 4>(raw_cache, signs, src_block_ids, dst_block_ids, sealed_cache, num_layers, num_seal, num_kv_heads, layout, dtype, raw_layer_stride_elems, sealed_layer_stride_bytes, cu_stream);
+                dispatch_seal_layout<256, 256, 1, format>(raw_cache, signs, src_block_ids, dst_block_ids, sealed_cache, num_layers, num_seal, num_kv_heads, layout, dtype, raw_layer_stride_elems, sealed_layer_stride_bytes, cu_stream);
                 break;
             default:
                 return -2;
         }
-    } else {
-        switch (head_dim) {
-            case 64:
-                dispatch_seal_layout<64, 64, 1, 2>(raw_cache, signs, src_block_ids, dst_block_ids, sealed_cache, num_layers, num_seal, num_kv_heads, layout, dtype, raw_layer_stride_elems, sealed_layer_stride_bytes, cu_stream);
-                break;
-            case 128:
-                dispatch_seal_layout<128, 128, 1, 2>(raw_cache, signs, src_block_ids, dst_block_ids, sealed_cache, num_layers, num_seal, num_kv_heads, layout, dtype, raw_layer_stride_elems, sealed_layer_stride_bytes, cu_stream);
-                break;
-            case 192:
-                dispatch_seal_layout<192, 64, 3, 2>(raw_cache, signs, src_block_ids, dst_block_ids, sealed_cache, num_layers, num_seal, num_kv_heads, layout, dtype, raw_layer_stride_elems, sealed_layer_stride_bytes, cu_stream);
-                break;
-            case 256:
-                dispatch_seal_layout<256, 256, 1, 2>(raw_cache, signs, src_block_ids, dst_block_ids, sealed_cache, num_layers, num_seal, num_kv_heads, layout, dtype, raw_layer_stride_elems, sealed_layer_stride_bytes, cu_stream);
-                break;
-            default:
-                return -2;
-        }
+        return 0;
+    };
+    int status;
+    switch (bits) {
+        case 104: status = dispatch(std::integral_constant<int, 104>{}); break;
+        case 102: status = dispatch(std::integral_constant<int, 102>{}); break;
+        case 4: status = dispatch(std::integral_constant<int, 4>{}); break;
+        default: status = dispatch(std::integral_constant<int, 2>{}); break;
     }
+    if (status) return status;
     return (cudaGetLastError() == cudaSuccess) ? 0 : -3;
 }
 
@@ -591,46 +619,39 @@ AYAKA_API int32_t ayaka_sealkv_unseal_blocks(
     if (num_kv_heads <= 0 || (layout != AYAKA_LAYOUT_NHD && layout != AYAKA_LAYOUT_HND)) {
         return -2;
     }
-    if (bits != 4 && bits != 2) {
+    if (bits != 4 && bits != 2 && bits != 104 && bits != 102) {
         return -2;
     }
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
 
-    if (bits == 4) {
+    auto dispatch = [&](auto tag) -> int32_t {
+        constexpr int format = decltype(tag)::value;
         switch (head_dim) {
             case 64:
-                dispatch_unseal_layout<64, 64, 1, 4>(sealed_cache, signs, src_block_ids, dst_block_ids, raw_cache, num_unseal, num_kv_heads, layout, dtype, cu_stream);
+                dispatch_unseal_layout<64, 64, 1, format>(sealed_cache, signs, src_block_ids, dst_block_ids, raw_cache, num_unseal, num_kv_heads, layout, dtype, cu_stream);
                 break;
             case 128:
-                dispatch_unseal_layout<128, 128, 1, 4>(sealed_cache, signs, src_block_ids, dst_block_ids, raw_cache, num_unseal, num_kv_heads, layout, dtype, cu_stream);
+                dispatch_unseal_layout<128, 128, 1, format>(sealed_cache, signs, src_block_ids, dst_block_ids, raw_cache, num_unseal, num_kv_heads, layout, dtype, cu_stream);
                 break;
             case 192:
-                dispatch_unseal_layout<192, 64, 3, 4>(sealed_cache, signs, src_block_ids, dst_block_ids, raw_cache, num_unseal, num_kv_heads, layout, dtype, cu_stream);
+                dispatch_unseal_layout<192, 64, 3, format>(sealed_cache, signs, src_block_ids, dst_block_ids, raw_cache, num_unseal, num_kv_heads, layout, dtype, cu_stream);
                 break;
             case 256:
-                dispatch_unseal_layout<256, 256, 1, 4>(sealed_cache, signs, src_block_ids, dst_block_ids, raw_cache, num_unseal, num_kv_heads, layout, dtype, cu_stream);
+                dispatch_unseal_layout<256, 256, 1, format>(sealed_cache, signs, src_block_ids, dst_block_ids, raw_cache, num_unseal, num_kv_heads, layout, dtype, cu_stream);
                 break;
             default:
                 return -2;
         }
-    } else {
-        switch (head_dim) {
-            case 64:
-                dispatch_unseal_layout<64, 64, 1, 2>(sealed_cache, signs, src_block_ids, dst_block_ids, raw_cache, num_unseal, num_kv_heads, layout, dtype, cu_stream);
-                break;
-            case 128:
-                dispatch_unseal_layout<128, 128, 1, 2>(sealed_cache, signs, src_block_ids, dst_block_ids, raw_cache, num_unseal, num_kv_heads, layout, dtype, cu_stream);
-                break;
-            case 192:
-                dispatch_unseal_layout<192, 64, 3, 2>(sealed_cache, signs, src_block_ids, dst_block_ids, raw_cache, num_unseal, num_kv_heads, layout, dtype, cu_stream);
-                break;
-            case 256:
-                dispatch_unseal_layout<256, 256, 1, 2>(sealed_cache, signs, src_block_ids, dst_block_ids, raw_cache, num_unseal, num_kv_heads, layout, dtype, cu_stream);
-                break;
-            default:
-                return -2;
-        }
+        return 0;
+    };
+    int status;
+    switch (bits) {
+        case 104: status = dispatch(std::integral_constant<int, 104>{}); break;
+        case 102: status = dispatch(std::integral_constant<int, 102>{}); break;
+        case 4: status = dispatch(std::integral_constant<int, 4>{}); break;
+        default: status = dispatch(std::integral_constant<int, 2>{}); break;
     }
+    if (status) return status;
     return (cudaGetLastError() == cudaSuccess) ? 0 : -3;
 }
 

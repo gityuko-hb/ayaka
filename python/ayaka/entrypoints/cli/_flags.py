@@ -295,10 +295,10 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
     )
     where.add_argument(
         "--kv-dtype",
-        choices=("auto", "fp8", "sealkv_k4v4", "sealkv_k4v2", "sealkv_k2v2"),
+        choices=("auto", "fp8", "sealkv_k4v4", "sealkv_k4v2", "sealkv_k2v2", "sealkv_v2_k4v2"),
         default="auto",
         help="KV cache storage dtype: auto (compute dtype), fp8 (float8_e4m3fn), or "
-        "SealKV 4/2-bit codecs (sealkv_k4v4, sealkv_k4v2, sealkv_k2v2)",
+        "SealKV codecs (sealkv_k4v4, sealkv_k4v2, sealkv_k2v2, sealkv_v2_k4v2)",
     )
     where.add_argument(
         "--kv-fp8-scale",
