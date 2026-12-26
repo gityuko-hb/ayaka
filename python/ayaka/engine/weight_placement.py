@@ -8,12 +8,15 @@ that is really free. ``ayaka plan`` and a start-up get their placement here, fro
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import replace
-from typing import TYPE_CHECKING, Final
+from pathlib import Path
+from typing import TYPE_CHECKING, Final, cast
 
 from ayaka.core.errors import CapacityError, ConfigError
 from ayaka.memory.placement import PlacementLimits, WeightAccess, plan_placement
 from ayaka.utils.host_info import host_headroom_bytes
+from ayaka.utils.parsing import parse_json_strict
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -29,9 +32,11 @@ __all__ = [
     "choose_host_rows",
     "host_room_bytes",
     "host_rows_for",
+    "measured_ranking",
     "place_weights",
     "placement_config",
     "placement_units",
+    "read_ranking",
 ]
 
 logger = logging.getLogger(__name__)
@@ -108,8 +113,10 @@ def place_weights(
         host_bytes=host_bytes,
         file_tier=config.host_memory.weight_file_tier,
     )
+    source = config.host_memory.expert_ranking
+    ranking = None if source is None else read_ranking(Path(source), units)
     try:
-        return plan_placement(units, limits)
+        return plan_placement(units, limits, ranking=ranking)
     except CapacityError as exc:
         movable = any(unit.access in (WeightAccess.BLOCK, WeightAccess.ROUTED) for unit in units)
         if exc.context.get("tier") != "host" or limits.file_tier or not movable:
@@ -118,6 +125,53 @@ def place_weights(
             f"{exc.message}; --weight-file-tier leaves what does not fit in the checkpoint file",
             context=exc.context,
         ) from exc
+
+
+def read_ranking(path: Path, units: Sequence[WeightUnit]) -> dict[str, float]:
+    """The numbers of an ``expert_ranking`` file; experts it leaves out rank last.
+
+    Raises:
+        ConfigError: If the file is not a JSON object of finite numbers, or it names something
+            that is not an expert of this model.
+    """
+
+    def refuse(reason: str) -> ConfigError:
+        return ConfigError("host_memory.expert_ranking", "INVALID_RANKING", f"{path}: {reason}")
+
+    try:
+        document = parse_json_strict(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise refuse(f"cannot read the ranking: {exc}") from exc
+    if not isinstance(document, dict):
+        raise refuse("the ranking must be a JSON object of expert names and numbers")
+    experts = {unit.name for unit in units if unit.access is WeightAccess.ROUTED}
+    ranking: dict[str, float] = {}
+    for name, value in cast("dict[str, object]", document).items():
+        if name not in experts:
+            raise refuse(f"{name!r} is not an expert of this model")
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int | float)
+            or not math.isfinite(value)
+        ):
+            raise refuse(f"the number of {name!r} must be finite, got {value!r}")
+        ranking[name] = float(value)
+    return ranking
+
+
+def measured_ranking(model: CausalLM) -> dict[str, int]:
+    """How many decode steps used each expert so far, in the form ``expert_ranking`` reads."""
+    from ayaka.layers.ffn.moe import paged_experts
+
+    pool, store = paged_experts(model), model.weight_store
+    if pool is None or store is None:
+        return {}
+    uses = pool.uses()
+    return {
+        unit.name: uses[unit.layer, unit.index]
+        for unit in store.routed_units()
+        if (unit.layer, unit.index) in uses
+    }
 
 
 def check_host_room(config: EngineConfig, placement: WeightPlacement) -> None:

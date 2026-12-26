@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Final
@@ -25,12 +26,13 @@ from ayaka.engine.weight_placement import (
     host_rows_for,
     place_weights,
     placement_config,
+    read_ranking,
 )
 from ayaka.entrypoints.cli import _plan
 from ayaka.entrypoints.cli._plan import shortfall_lines, shortfall_of
 from ayaka.entrypoints.cli.command import _parse_rows_flag
 from ayaka.kvcache.storage.spec import KVGroup, KVSpec
-from ayaka.memory.placement import WeightAccess, WeightSlice, WeightUnit
+from ayaka.memory.placement import WeightAccess, WeightSlice, WeightTier, WeightUnit
 from ayaka.scheduler.roofline import HardwareProfile
 from ayaka.utils import host_info
 from ayaka.utils.dtypes import DType
@@ -248,3 +250,37 @@ def test_rows_for_the_cpu_are_checked() -> None:
         HostMemoryConfig(mlp_host_rows=1)
     with pytest.raises(ConfigError, match="weight_placement"):
         HostMemoryConfig(mlp_host_rows=None)
+
+
+def test_a_ranking_file_decides_which_experts_the_device_owns(tmp_path: Path) -> None:
+    path = tmp_path / "ranking.json"
+    wanted = {"e.63": 9, "e.62": 8.5, "e.40": 1}
+    path.write_text(json.dumps(wanted))
+    config = _config(host_memory=replace(PLACED, expert_ranking=str(path)))
+    limits = {"device_bytes": 150 * MIB, "host_bytes": 1_000 * MIB}
+    plan = place_weights(config, _units(experts=64), **limits)
+    owned = {unit.name for unit, _ in plan.select(WeightAccess.ROUTED, WeightTier.DEVICE)}
+    assert wanted.keys() <= owned
+    unranked = place_weights(_config(), _units(experts=64), **limits)
+    assert "e.63" not in {
+        unit.name for unit, _ in unranked.select(WeightAccess.ROUTED, WeightTier.DEVICE)
+    }
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("[1]", "JSON object"),
+        ('{"head": 1}', "'head' is not an expert"),
+        ('{"e.1": "often"}', "must be finite"),
+        ('{"e.1": true}', "must be finite"),
+        ("{", "cannot read"),
+    ],
+)
+def test_a_wrong_ranking_is_refused(tmp_path: Path, text: str, message: str) -> None:
+    path = tmp_path / "ranking.json"
+    path.write_text(text)
+    with pytest.raises(ConfigError, match=message):
+        read_ranking(path, _units(experts=4))
+    with pytest.raises(ConfigError, match="cannot read"):
+        read_ranking(tmp_path / "absent.json", _units(experts=4))

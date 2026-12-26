@@ -38,6 +38,7 @@ from ayaka.core.params import SamplingParams
 from ayaka.core.request import GenerateRequest
 from ayaka.core.types import RequestId
 from ayaka.engine.build import build_engine, plan_engine
+from ayaka.engine.weight_placement import measured_ranking
 from ayaka.entrypoints.cli._plan import plan_lines, plan_report
 from ayaka.layers.ffn.moe import paged_experts
 from ayaka.utils.dtypes import DType
@@ -180,6 +181,7 @@ def _config(args: argparse.Namespace) -> EngineConfig:
             weight_placement="auto",
             weight_file_tier=args.file_tier,
             weight_ram_keep_mb=args.ram_keep_mb,
+            expert_ranking=args.expert_ranking,
             mlp_host_rows=None if args.mlp_host_rows == "auto" else int(args.mlp_host_rows),
         ),
         max_model_len=args.max_model_len,
@@ -197,6 +199,10 @@ def _parse(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--memory-ratio", type=float, default=0.90)
     parser.add_argument("--file-tier", action="store_true")
     parser.add_argument("--ram-keep-mb", type=int, default=4096)
+    parser.add_argument("--expert-ranking", metavar="FILE", help="which experts the GPU owns")
+    parser.add_argument(
+        "--save-ranking", type=Path, metavar="FILE", help="write how often each expert was used"
+    )
     parser.add_argument("--mlp-host-rows", default="0", metavar="N", help="a count, or auto")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--no-cancel", action="store_true", help="skip the cancelled request")
@@ -280,6 +286,9 @@ def main(argv: list[str] | None = None) -> None:
             again = _serve(engine, "after-cancel", prompt, first["output_tokens"])
             report["same_after_cancel"] = again["output_ids"] == first["output_ids"]
             print(f"same tokens after a cancelled request: {report['same_after_cancel']}")
+        if args.save_ranking is not None:
+            ranking = measured_ranking(engine.runner.model)
+            args.save_ranking.write_text(json.dumps(ranking, indent=0), encoding="utf-8")
         report["non_finite_logits"] = logits.bad()
         report["host"] = {"rss_bytes": _status("VmRSS"), "peak_rss_bytes": _status("VmHWM")}
         free, total = torch.cuda.mem_get_info()
