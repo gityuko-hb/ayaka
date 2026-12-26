@@ -67,6 +67,9 @@ class HostMemoryConfig(ConfigMixin):
             the CPU instead of being copied to the device. ``0`` never does; ``None`` measures
             the machine at start-up and picks the count up to which the CPU is faster. Tokens can
             differ from those of the device, because the CPU rounds its products differently.
+        expert_ranking: With ``"auto"``, a JSON file that maps the names of expert units to
+            numbers. The device owns the experts with the highest ones. ``None`` spreads the
+            device's share evenly over the layers.
     """
 
     enabled: bool = False
@@ -92,6 +95,7 @@ class HostMemoryConfig(ConfigMixin):
     weight_file_tier: bool = False
     weight_ram_keep_mb: int = 4096
     mlp_host_rows: int | None = 0
+    expert_ranking: str | None = None
 
     @property
     def places_weights(self) -> bool:
@@ -199,7 +203,17 @@ class HostMemoryConfig(ConfigMixin):
         require_int(self.weight_ram_keep_mb, "host_memory.weight_ram_keep_mb", minimum=0)
         if self.mlp_host_rows is not None:
             require_int(self.mlp_host_rows, "host_memory.mlp_host_rows", minimum=0)
+        if self.expert_ranking is not None and not self.expert_ranking.strip():
+            raise ConfigError(
+                "host_memory.expert_ranking", "INVALID_VALUE", "expert_ranking must not be empty"
+            )
         if not self.places_weights:
+            if self.expert_ranking is not None:
+                raise ConfigError(
+                    "host_memory.expert_ranking",
+                    "NEEDS_WEIGHT_PLACEMENT",
+                    "expert_ranking needs weight_placement='auto', which chooses the experts",
+                )
             if self.mlp_host_rows != 0:
                 raise ConfigError(
                     "host_memory.mlp_host_rows",

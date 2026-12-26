@@ -508,6 +508,8 @@ class PagedExpertPool:
         self._source: ExpertSource | None = None
         self._ring: StagingRing | None = None
         self.owned_hits = 0
+        #: Steps that asked for an expert, prompt chunks aside: they ask for nearly all of them.
+        self._uses: dict[tuple[int, int], int] = {}
 
         # Native C++ slot/eviction controller used on CUDA SplitGraph fast paths.
         self._cpp_pool: int | None = None
@@ -678,6 +680,10 @@ class PagedExpertPool:
             self._ring = StagingRing(self.capacity - len(owned), self._slab_bytes)
         slab = self._slab
         return {key: slab[slot] for key, slot in self._owned.items()}
+
+    def uses(self) -> dict[tuple[int, int], int]:
+        """How many decode steps asked for each ``(layer, expert)``; only with a source."""
+        return dict(self._uses)
 
     def _restore_owned(self) -> None:
         """Put the owned experts back in the tables, with the other slots free."""
@@ -1647,6 +1653,10 @@ class PagedExpertPool:
                 gpu_misses.append(expert_id)
 
         self._hits += len(hits)
+        if self._source is not None and not scan:
+            for expert_id in positions:
+                key = (layer_idx, expert_id)
+                self._uses[key] = self._uses.get(key, 0) + 1
         if self._owned:
             self.owned_hits += sum((layer_idx, expert_id) in self._owned for expert_id in hits)
         # Choose kernel/execution path once per layer call so hits vs async DMA miss chunks

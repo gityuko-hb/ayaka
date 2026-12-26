@@ -23,6 +23,7 @@ import ayaka  # noqa: E402
 from ayaka.configs.device import DeviceConfig  # noqa: E402
 from ayaka.configs.model_source import ModelSourceConfig  # noqa: E402
 from ayaka.core.errors import EngineError, ModelLoadError  # noqa: E402
+from ayaka.engine.weight_placement import measured_ranking  # noqa: E402
 from ayaka.layers.embedding.token import TokenEmbedding  # noqa: E402
 from ayaka.layers.ffn.moe import paged_experts  # noqa: E402
 from ayaka.layers.ffn.streamed import StreamedGatedMLP  # noqa: E402
@@ -206,6 +207,18 @@ def test_a_file_that_changed_after_the_load_is_refused(tmp_path: Path) -> None:
         os.utime(shard, ns=(1, 1))
     with pytest.raises(EngineError, match="changed after it was opened"):
         run_prompt(model, TOKENS, [12])
+
+
+def test_the_uses_of_a_run_rank_the_experts_of_the_next(tmp_path: Path) -> None:
+    directory = write_random_checkpoint(tmp_path, "hybrid_moe")
+    model, _ = _load(directory)
+    assert measured_ranking(model) == {}
+    run_prompt(model, TOKENS, [1] * 12)
+    ranking = measured_ranking(model)
+    # Twelve steps of one row send it to two experts in each of four layers.
+    assert sum(ranking.values()) == 12 * 4 * 2
+    units = {unit.name for unit in model.weight_store.routed_units()}
+    assert ranking.keys() <= units
 
 
 def test_clearing_the_pool_keeps_the_experts_it_owns(tmp_path: Path) -> None:
