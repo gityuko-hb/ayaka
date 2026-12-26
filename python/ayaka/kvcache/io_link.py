@@ -351,6 +351,11 @@ class UnifiedIoLink:
             self._doorbell_host[0] = seq
 
     def _worker_loop(self) -> None:
+        from ayaka.device.numa import physical_core_count, pin_current_thread
+
+        # Pin the dedicated NVMe I/O poller thread to the last physical core to minimize jitter.
+        with contextlib.suppress(Exception):
+            pin_current_thread(max(0, physical_core_count() - 1))
         high_streak = 0
         while not self._closed:
             job = None
@@ -439,11 +444,18 @@ class ArenaSealLog:
         *,
         max_bytes: int = 256 * 1024 * 1024,
         queue_depth: int = 256,
+        enable_doorbell: bool = False,
     ) -> None:
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.arena_file = self.root / "ayaka_flashcore_arena.bin"
-        self._link = UnifiedIoLink(self.arena_file, total_bytes=max_bytes, queue_depth=queue_depth)
+        self._link = UnifiedIoLink(
+            self.arena_file,
+            total_bytes=max_bytes,
+            queue_depth=queue_depth,
+            enable_doorbell=enable_doorbell,
+        )
+        self._doorbell_seq = 0
         self._total_pages = self._link.total_bytes // ARENA_PAGE_BYTES
         self._cursor_page = 0
         # digest16 -> (start_page, num_pages, payload_len)
@@ -464,6 +476,74 @@ class ArenaSealLog:
     @property
     def io_link(self) -> UnifiedIoLink:
         return self._link
+
+    def register_pinned_ring(self, ring: ZeroBouncePinnedRing) -> bool:
+        """Register ``ring`` with the underlying IoRing/io_uring handle for zero-bounce DMA."""
+        return self._link.register_pinned_ring(ring)
+
+    def read_batch_into_pinned_ring(
+        self,
+        digests: Sequence[bytes],
+        ring: ZeroBouncePinnedRing,
+        *,
+        start_slot: int = 0,
+        signal_doorbell: bool = False,
+    ) -> tuple[list[tuple[int, int, int] | None], int]:
+        """Batch-read content-addressed pages directly into ``ring`` slots (0 bounce memcpy).
+
+        Returns ``(slots_info, doorbell_seq)`` where each entry is
+        ``(slot_index, payload_offset_in_slot, payload_len)`` or ``None`` on miss.
+        """
+        results: list[tuple[int, int, int] | None] = [None] * len(digests)
+        staged: list[tuple[int, bytes, int, int]] = []
+        items: list[IoBatchItem] = []
+        slot_cursor = start_slot
+
+        with self._lock:
+            for idx, digest in enumerate(digests):
+                key = digest[:16]
+                entry = self._index.get(key)
+                if entry is None:
+                    self._read_misses += 1
+                    continue
+                if slot_cursor >= ring.num_slots:
+                    break
+                start_page, num_pages, _plen = entry
+                nbytes = num_pages * ARENA_PAGE_BYTES
+                if nbytes > ring.slot_bytes:
+                    raise ValueError(
+                        f"Arena entry ({nbytes} B) exceeds pinned ring slot_bytes "
+                        f"({ring.slot_bytes} B)"
+                    )
+                self._read_hits += 1
+                slot_idx = slot_cursor
+                slot_cursor += 1
+                slot_ptr = ring.slot_host_ptr(slot_idx)
+                staged.append((idx, key, slot_idx, slot_ptr))
+                items.append(
+                    IoBatchItem(
+                        arena_offset=start_page * ARENA_PAGE_BYTES,
+                        host_ptr=slot_ptr,
+                        nbytes=nbytes,
+                        op=IO_OP_READ,
+                        prio=IO_PRIO_HIGH,
+                    )
+                )
+
+        if items:
+            self._link.submit_batch_sync(items, coalesce=False)
+            for idx, key, slot_idx, slot_ptr in staged:
+                hdr_bytes = ctypes.string_at(slot_ptr, _LOG_HDR_SIZE)
+                magic, stored_key, plen, _flags = struct.unpack(_LOG_HDR_FMT, hdr_bytes)
+                if magic == _LOG_MAGIC and stored_key == key:
+                    results[idx] = (slot_idx, _LOG_HDR_SIZE, plen)
+
+        seq = 0
+        if signal_doorbell and self._link.has_doorbell:
+            self._doorbell_seq += 1
+            seq = self._doorbell_seq
+            self._link.host_signal_doorbell(seq)
+        return results, seq
 
     def stats(self) -> ArenaSealStats:
         with self._lock:
