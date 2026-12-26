@@ -111,6 +111,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         init_logger("ayaka", level=logging.INFO)
     try:
         handler = {
+            "quantize": _quantize,
             "serve": _serve,
             "run": _run,
             "plan": _plan,
@@ -152,6 +153,70 @@ def _pack(args: argparse.Namespace) -> int:
         f"packed {report.tensor_count} tensors ({report.total_bytes / (1024 * 1024):.2f} MiB, "
         f"quant={report.quant_mode}) -> {report.output_path} in {report.elapsed_seconds:.2f}s"
     )
+    return EXIT_OK
+
+
+def _quantize(args: argparse.Namespace) -> int:
+    from decimal import Decimal, InvalidOperation
+    from pathlib import Path
+
+    from ayaka.layers.quantization.checkpoint import (
+        measure_cuda_load,
+        quantize_checkpoint,
+        read_checkpoint,
+    )
+    from ayaka.memory.budget import WeightBudget
+
+    try:
+        budget = None
+        if args.fit_vram is not None:
+            amount = Decimal(args.fit_vram)
+            if not amount.is_finite() or amount <= 0 or amount > 2**33:
+                raise ValueError("invalid VRAM budget in GiB")
+            budget = WeightBudget(
+                int(amount * (1 << 30)),
+                args.kv_bytes,
+                args.graph_bytes,
+                args.workspace_bytes,
+                args.other_bytes,
+            )
+        elif any((args.kv_bytes, args.graph_bytes, args.workspace_bytes, args.other_bytes)):
+            raise ValueError("reserved bytes require --fit-vram")
+        if not args.quant and budget is None:
+            raise ValueError("provide --quant or --fit-vram")
+        samples = read_checkpoint(Path(args.calibration)) if args.calibration else None
+        report = quantize_checkpoint(
+            read_checkpoint(Path(args.model)),
+            Path(args.output),
+            quant=args.quant,
+            budget=budget,
+            calibration=samples,
+            fit_cuda_arena=args.measure_load and budget is not None,
+        )
+    except (InvalidOperation, ValueError, OSError, RuntimeError, AssertionError) as exc:
+        say(f"quantize failed ({exc})")
+        return EXIT_USAGE
+    say(
+        f"QuantPlan v{report.plan.version} file={report.file_bytes} "
+        f"resident_payload={report.resident_bytes} "
+        f"peak_load_payload={report.peak_load_bytes} unique_weights={report.unique_weights} "
+        f"bpw={report.bpw:.6f}"
+    )
+    if args.measure_load:
+        try:
+            resident, peak = measure_cuda_load(Path(args.output))
+        except (RuntimeError, AssertionError, ValueError) as exc:
+            say(f"archive written, CUDA measurement failed ({exc})")
+            return EXIT_USAGE
+        say(f"cuda_allocated={resident} cuda_peak_load={peak}")
+        if budget and peak > budget.available:
+            say(f"archive written, CUDA peak exceeds budget by {peak - budget.available} bytes")
+            return EXIT_USAGE
+    if budget:
+        say(
+            f"weights budget={budget.available} reserved={budget.total - budget.available} "
+            f"calibration={'activations' if samples else 'weight error proxy'}"
+        )
     return EXIT_OK
 
 

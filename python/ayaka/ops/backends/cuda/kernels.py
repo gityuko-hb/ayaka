@@ -40,7 +40,9 @@ __all__ = [
     "gdn_verify_factor",
     "has_sealkv_pairs",
     "is_available",
+    "lut2_gemm",
     "lut3_linear",
+    "mxfp4_gemm",
     "paged_decode_splitkv",
     "paged_ragged_attention",
     "reshape_and_cache",
@@ -550,6 +552,12 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         lib.ayaka_reset_l2_persist_window.argtypes = [c_vp]
         lib.ayaka_reset_l2_persist_window.restype = c_i32
 
+    if hasattr(lib, "ayaka_mxfp4_gemm"):
+        lib.ayaka_mxfp4_gemm.argtypes = [c_vp] * 4 + [c_i32] * 4 + [c_vp]
+        lib.ayaka_mxfp4_gemm.restype = c_i32
+    if hasattr(lib, "ayaka_lut2_4d_gemm"):
+        lib.ayaka_lut2_4d_gemm.argtypes = [c_vp] * 5 + [c_i32] * 5 + [c_vp]
+        lib.ayaka_lut2_4d_gemm.restype = c_i32
     if hasattr(lib, "ayaka_lut3_linear"):
         lib.ayaka_lut3_linear.argtypes = [
             c_vp,
@@ -1348,6 +1356,84 @@ def sealkv_paged_ragged_attention(
     )
     if rc != 0:
         raise BackendError(f"ayaka_sealkv_paged_ragged_attention failed with status {rc}")
+
+
+def mxfp4_gemm(x: Tensor, blocks: Tensor, scales: Tensor, out: Tensor) -> bool:
+    """Fused E2M1 plus UE8M0 load. Return False when fallback is needed."""
+    lib = _load_library()
+    torch = require_torch(capability="ops.cuda")
+    if (
+        lib is None
+        or not hasattr(lib, "ayaka_mxfp4_gemm")
+        or not x.is_cuda
+        or torch.cuda.get_device_capability(x.device)[0] < 8
+        or x.data_ptr() % 16
+    ):
+        return False
+    if x.ndim != 2 or blocks.ndim != 3 or x.size(1) % 32:
+        raise ValueError("invalid MXFP4 matrices")
+    m, k = x.shape
+    n = blocks.size(0)
+    args = (x, blocks, scales, out)
+    if (
+        blocks.shape != (n, k // 32, 16)
+        or blocks.dtype != torch.uint8
+        or scales.shape != (n, k // 32)
+        or scales.dtype != torch.uint8
+        or out.shape != (m, n)
+        or x.dtype not in (torch.bfloat16, torch.float16)
+        or out.dtype != x.dtype
+        or any(a.device != x.device or not a.is_contiguous() for a in args)
+    ):
+        raise ValueError("invalid MXFP4 tensors")
+    with torch.cuda.device(x.device):
+        rc = lib.ayaka_mxfp4_gemm(
+            *(a.data_ptr() for a in args), m, n, k, _dtype_code(x), _current_stream_ptr(x)
+        )
+    if rc:
+        raise BackendError(f"MXFP4 GEMM failed with status {rc}")
+    return True
+
+
+def lut2_gemm(
+    x: Tensor, codes: Tensor, scales: Tensor, book: Tensor, out: Tensor, group: int
+) -> bool:
+    """Launch optional SM80 LUT2-4D, returning False for unsupported systems."""
+    lib = _load_library()
+    torch = require_torch(capability="ops.cuda")
+    if (
+        lib is None
+        or not hasattr(lib, "ayaka_lut2_4d_gemm")
+        or not x.is_cuda
+        or torch.cuda.get_device_capability(x.device)[0] < 8
+        or x.data_ptr() % 16
+    ):
+        return False
+    if x.ndim != 2 or codes.ndim != 2 or group <= 0 or group % 32 or x.size(1) % group:
+        raise ValueError("invalid LUT2 group or matrix")
+    m, k = x.shape
+    n = codes.size(0)
+    args = (x, codes, scales, book, out)
+    if (
+        codes.shape != (n, k // 4)
+        or codes.dtype != torch.uint8
+        or scales.shape != (n, k // group)
+        or out.shape != (m, n)
+        or book.shape != (256, 4)
+        or book.dtype != torch.bfloat16
+        or x.dtype not in (torch.bfloat16, torch.float16)
+        or scales.dtype != x.dtype
+        or out.dtype != x.dtype
+        or any(a.device != x.device or not a.is_contiguous() for a in args)
+    ):
+        raise ValueError("invalid LUT2 tensors")
+    with torch.cuda.device(x.device):
+        rc = lib.ayaka_lut2_4d_gemm(
+            *(a.data_ptr() for a in args), m, n, k, group, _dtype_code(x), _current_stream_ptr(x)
+        )
+    if rc:
+        raise BackendError(f"LUT2-4D GEMM failed with status {rc}")
+    return True
 
 
 def lut3_linear(
