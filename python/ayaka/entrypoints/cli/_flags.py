@@ -502,6 +502,13 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         help="host RAM in MiB that --weight-placement auto leaves free (4096)",
     )
     where.add_argument(
+        "--expert-ranking",
+        default=None,
+        metavar="FILE",
+        help="with --weight-placement auto, a JSON object of expert names and numbers: the GPU "
+        "owns the experts with the highest ones (default: an even share of every layer)",
+    )
+    where.add_argument(
         "--mlp-host-rows",
         default="0",
         metavar="N",

@@ -189,6 +189,10 @@ class WeightStore:
                     )
             self._ranges[name] = tuple(pieces)
 
+    def routed_units(self) -> tuple[WeightUnit, ...]:
+        """The experts, wherever they are."""
+        return tuple(unit for unit, _ in self._units.values() if unit.access is WeightAccess.ROUTED)
+
     def holds(self, parameter: str) -> bool:
         """Whether the rows of ``parameter`` are written through the store."""
         return parameter in self._rows
