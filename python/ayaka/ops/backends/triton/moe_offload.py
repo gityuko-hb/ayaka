@@ -184,6 +184,18 @@ def triton_indexed_moe_rows(
 
     act = torch.empty((num_routes, inner), dtype=rows.dtype, device=rows.device)
     out = torch.empty((num_routes, hidden), dtype=rows.dtype, device=rows.device)
+    if (
+        is_fp8
+        and gate_up_scale is not None
+        and down_scale is not None
+        and rows.dtype in (torch.bfloat16, torch.float16)
+    ):
+        from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+        if cuda_kernels.fp8_indexed_moe(
+            rows, token_ids, gate_up, down, slots, gate_up_scale, down_scale, act, out
+        ):
+            return out
     gu_s = gate_up_scale if gate_up_scale is not None else rows
     dn_s = down_scale if down_scale is not None else rows
     gu_ss0 = gu_s.stride(0) if gate_up_scale is not None else 0

@@ -948,6 +948,46 @@ AYAKA_API int32_t ayaka_lut2_4d_gemm(
     void* out, int32_t m, int32_t n, int32_t k, int32_t group, int32_t dtype, void* stream
 );
 
+/* Vectorized uint4 FP8 block-128x128 GEMV (M=1..4, BF16/FP16) and indexed paged MoE (with slot=0 skip). */
+AYAKA_API int32_t ayaka_fp8_block128_gemv(
+    const void* x,
+    const void* w,
+    const float* scale,
+    const void* bias,
+    void* out,
+    int32_t m_dim,
+    int32_t n_dim,
+    int32_t k_dim,
+    int64_t stride_sn,
+    int64_t stride_sk,
+    int32_t dtype_code,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_fp8_indexed_moe(
+    const void* x,
+    const void* gate_up,
+    const float* gate_up_scale,
+    const void* down,
+    const float* down_scale,
+    const int32_t* token_ids,
+    const int32_t* slot_ids,
+    void* act_buf,
+    void* out,
+    int32_t num_routes,
+    int32_t hidden,
+    int32_t inner,
+    int64_t xs0,
+    int64_t gu_ws0,
+    int64_t gu_ss0,
+    int64_t gu_ss1,
+    int64_t dn_ws0,
+    int64_t dn_ss0,
+    int64_t dn_ss1,
+    int32_t dtype_code,
+    void* stream
+);
+
 AYAKA_API int32_t ayaka_numa_physical_cores(void);
 AYAKA_API int32_t ayaka_pin_current_thread(int32_t logical_core);
 
