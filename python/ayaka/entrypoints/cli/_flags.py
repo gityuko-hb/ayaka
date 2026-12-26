@@ -445,6 +445,28 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         help="fraction of dense GatedMLP channels kept in VRAM via SplitGatedMLP, in [0, 1] (1.0)",
     )
     where.add_argument(
+        "--weight-placement",
+        choices=("off", "auto"),
+        default="off",
+        help="auto plans one owner for every weight, GPU, host RAM or checkpoint file, from the "
+        "memory this machine has, and copies dense layers and experts to the GPU for each step; "
+        "16- and 32-bit checkpoints, eager, one GPU. Replaces --paged-expert-slots, "
+        "--mlp-vram-fraction and --embed-offload (off)",
+    )
+    where.add_argument(
+        "--weight-file-tier",
+        action="store_true",
+        help="with --weight-placement auto, leave weights that do not fit the RAM in the "
+        "checkpoint file and read them when a step needs them",
+    )
+    where.add_argument(
+        "--weight-ram-keep-mb",
+        type=int,
+        default=4096,
+        metavar="MB",
+        help="host RAM in MiB that --weight-placement auto leaves free (4096)",
+    )
+    where.add_argument(
         "--embed-offload",
         choices=("auto", "on", "off"),
         default="auto",

@@ -221,6 +221,14 @@ class DeepseekV2ForCausalLM(CausalLM):
         if self.config.tie_word_embeddings:
             self.lm_head.tie_weights(self.embed_tokens)
 
+    def every_token_modules(self) -> frozenset[str]:
+        """The shared experts: every token passes through them, as through the router."""
+        return frozenset(
+            f"layers.{layer}.mlp.shared"
+            for layer in range(self.config.num_layers)
+            if layer not in self.config.dense_layers
+        )
+
     def stored_parts(self, name: str) -> tuple[tuple[str, int], ...]:
         if ".routed.experts." in name:
             mapped = name.replace(".mlp.routed.experts.", ".mlp.experts.")

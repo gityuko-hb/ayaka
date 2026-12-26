@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from ayaka.core.errors import CapacityError
     from ayaka.engine.build import EnginePlan
     from ayaka.entrypoints.cli.connect.tools import ToolRecord
+    from ayaka.memory.placement import WeightPlacement
 
 __all__ = [
     "PlanShortfall",
@@ -101,8 +102,88 @@ def plan_report(plan: EnginePlan, model: str) -> dict[str, object]:
         "chunk_tokens": plan.chunk_tokens,
         "ops": dict(plan.providers),
         "profiled": plan.profiled,
+        "placement": None if plan.placement is None else _placement_report(plan, plan.placement),
         "speed": None,
     }
+
+
+def _placement_report(plan: EnginePlan, placement: WeightPlacement) -> dict[str, object]:
+    """What each memory owns, what is copied per token, and the RAM the plan could take."""
+    from ayaka.memory.placement import WeightAccess, WeightTier
+
+    staging = placement.staging
+    routed = plan.model_config.experts_per_token
+    return {
+        "device_bytes": placement.device_bytes,
+        "host_bytes": placement.host_bytes,
+        "file_bytes": placement.file_bytes,
+        "host_room_bytes": plan.host_room_bytes,
+        "staging": {
+            "layer_buffers": staging.block_buffers,
+            "layer_buffer_bytes": staging.block_bytes,
+            "expert_slots": staging.routed_slots,
+            "expert_slot_bytes": staging.routed_bytes,
+            "device_bytes": staging.device_bytes,
+            "pinned_bytes": staging.pinned_bytes,
+        },
+        "units": {
+            kind: {tier.value: len(placement.select(access, tier)) for tier in WeightTier}
+            for kind, access in (
+                ("dense_layers", WeightAccess.BLOCK),
+                ("experts", WeightAccess.ROUTED),
+                ("lookup_tables", WeightAccess.ROWS),
+            )
+        },
+        "most_bytes_per_token": {
+            "to_device": placement.step_bytes(
+                WeightTier.HOST, WeightTier.FILE, routed_per_layer=routed
+            ),
+            "from_file": placement.step_bytes(WeightTier.FILE, routed_per_layer=routed),
+        },
+    }
+
+
+def _placement_lines(plan: EnginePlan, placement: WeightPlacement) -> list[str]:
+    from ayaka.memory.placement import WeightAccess, WeightTier
+
+    staging = placement.staging
+    parts: list[str] = []
+    for label, access in (
+        ("dense layers", WeightAccess.BLOCK),
+        ("experts", WeightAccess.ROUTED),
+        ("lookup tables", WeightAccess.ROWS),
+    ):
+        if total := len(placement.select(access)):
+            counts = [
+                f"{len(owned):,} {where}"
+                for tier, where in (
+                    (WeightTier.DEVICE, "on the GPU"),
+                    (WeightTier.HOST, "in RAM"),
+                    (WeightTier.FILE, "in the file"),
+                )
+                if (owned := placement.select(access, tier))
+            ]
+            noun = label if total != 1 else label.removesuffix("s")
+            parts.append(f"{total:,} {noun}: {', '.join(counts)}")
+    buffers: list[str] = []
+    if staging.block_buffers:
+        buffers.append(f"{staging.block_buffers} layer buffers of {_mib(staging.block_bytes)}")
+    if staging.routed_slots:
+        buffers.append(f"{staging.routed_slots} expert slots of {_mib(staging.routed_bytes)}")
+    routed = plan.model_config.experts_per_token
+    copied = placement.step_bytes(WeightTier.HOST, WeightTier.FILE, routed_per_layer=routed)
+    read = placement.step_bytes(WeightTier.FILE, routed_per_layer=routed)
+    return [
+        f"placement  {parts[0] if parts else 'every weight is on the GPU'}",
+        *(f"           {part}" for part in parts[1:]),
+        f"  GPU      {_mib(placement.device_bytes)} of weights, "
+        f"{_mib(staging.device_bytes)} of staging ({', '.join(buffers) or 'none needed'})",
+        f"  RAM      {_mib(placement.host_bytes)} of weights, {_mib(staging.pinned_bytes)} "
+        f"page-locked; {_mib(plan.host_room_bytes)} may be used",
+        f"  file     {_mib(placement.file_bytes)} of weights read when a step needs them",
+        f"  copies   at most {_mib(copied)} to the GPU per decoded token, "
+        f"{_mib(read)} of it from the file",
+    ]
 
 
 def plan_lines(plan: EnginePlan, model: str) -> list[str]:
@@ -173,6 +254,7 @@ def plan_lines(plan: EnginePlan, model: str) -> list[str]:
         f" {spec.bytes_per_token():,} bytes per token{kv_groups_note};"
         f" {budget.kv_blocks[0] - 1:,} would fit)",
         *extra_mem,
+        *(_placement_lines(plan, plan.placement) if plan.placement is not None else []),
         f"  rest     {_mib(max(reserve, 0))} of the usable memory left for the runtime",
         f"context    up to {plan.max_context_tokens:,} tokens per request "
         f"(the model allows {context:,}; the limit is {limit})",
@@ -250,6 +332,7 @@ class PlanShortfall:
     weights_bytes: int | None
     reserve_tokens: int | None
     model_context: int | None
+    in_host_ram: bool = False
 
 
 def shortfall_of(error: CapacityError) -> PlanShortfall:
@@ -269,6 +352,7 @@ def shortfall_of(error: CapacityError) -> PlanShortfall:
         weights_bytes=number("weights_bytes"),
         reserve_tokens=number("kv_reserve_tokens"),
         model_context=number("model_context"),
+        in_host_ram=context.get("tier") == "host",
     )
 
 
@@ -278,6 +362,14 @@ def shortfall_lines(shortfall: PlanShortfall) -> list[str]:
         f"verdict    DOES NOT FIT: {shortfall.what} needs {_mib(shortfall.need)}, "
         f"{_mib(shortfall.have)} is available, {_mib(shortfall.short)} short",
     ]
+    if shortfall.in_host_ram:
+        return [
+            *lines,
+            "  fix      leave weights in the checkpoint file: --weight-file-tier (each use is a "
+            "disk read)",
+            "  fix      more host RAM: a smaller --weight-ram-keep-mb, or close what else uses it",
+            "  fix      more weights on the GPU: --memory-ratio closer to 1, or a shorter context",
+        ]
     per_token = shortfall.bytes_per_token
     reserve = shortfall.reserve_tokens
     if per_token and reserve:

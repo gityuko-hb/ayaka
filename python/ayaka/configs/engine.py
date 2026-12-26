@@ -209,6 +209,23 @@ class EngineConfig(ConfigMixin):
                 "SEALKV_WITH_HOST_KV",
                 "SealKV host tiering requires CUDA, prefix caching and --host-kv-codec raw",
             )
+        if self.host_memory.places_weights:
+            self._check_weight_placement()
+
+    def _check_weight_placement(self) -> None:
+        """Refuse what copying weights during a step does not work with yet."""
+        unsupported = {
+            f"device {self.device.device!r} (it needs a GPU)": self.device.device_type != "cuda",
+            "device.cuda_graph=True": self.device.cuda_graph is True,
+            "speculative decoding": self.speculative.enabled,
+            f"source.pack_cache={self.source.pack_cache!r}": self.source.pack_cache != "off",
+        }
+        if clashes := [name for name, is_set in unsupported.items() if is_set]:
+            raise ConfigError(
+                "host_memory.weight_placement",
+                "PLACEMENT_UNSUPPORTED",
+                f"weight_placement='auto' does not combine with {', '.join(clashes)}",
+            )
 
     @property
     def tokenizer_config(self) -> TokenizerConfig:

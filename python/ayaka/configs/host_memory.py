@@ -13,15 +13,18 @@ __all__ = [
     "SUPPORTED_EXPERT_PIN_MODES",
     "SUPPORTED_EXPERT_WARMUP_MODES",
     "SUPPORTED_HOST_CODECS",
+    "SUPPORTED_WEIGHT_PLACEMENTS",
     "ExpertPinMode",
     "ExpertWarmupMode",
     "HostCodecName",
     "HostMemoryConfig",
+    "WeightPlacementMode",
 ]
 
 type HostCodecName = Literal["raw", "fp8", "wht_int4"]
 type ExpertPinMode = Literal["auto", "staging", "all"]
 type ExpertWarmupMode = Literal["async", "lazy", "none"]
+type WeightPlacementMode = Literal["off", "auto"]
 
 #: Supported host-RAM KV codec names.
 SUPPORTED_HOST_CODECS: Final[tuple[HostCodecName, ...]] = ("raw", "fp8", "wht_int4")
@@ -29,6 +32,8 @@ SUPPORTED_HOST_CODECS: Final[tuple[HostCodecName, ...]] = ("raw", "fp8", "wht_in
 SUPPORTED_EXPERT_PIN_MODES: Final[tuple[ExpertPinMode, ...]] = ("auto", "staging", "all")
 #: Supported startup warm-up modes for PagedExpertPool.
 SUPPORTED_EXPERT_WARMUP_MODES: Final[tuple[ExpertWarmupMode, ...]] = ("async", "lazy", "none")
+#: Supported ways to decide which memory owns each weight.
+SUPPORTED_WEIGHT_PLACEMENTS: Final[tuple[WeightPlacementMode, ...]] = ("off", "auto")
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +56,13 @@ class HostMemoryConfig(ConfigMixin):
             offloads before applying backpressure.
         host_codec: Opt-in host-RAM compression codec (``"raw"``, ``"fp8"``, or
             ``"wht_int4"``). Defaults to lossless ``"raw"``.
+        weight_placement: ``"auto"`` plans one owner for every weight, device, host RAM or
+            checkpoint file, from the memory this machine has
+            (:func:`~ayaka.memory.placement.plan_placement`). ``"off"`` keeps all weights on the
+            device unless ``paged_expert_slots`` or ``mlp_vram_fraction`` say otherwise.
+        weight_file_tier: Whether ``"auto"`` may leave weights that do not fit the RAM in the
+            checkpoint file and read them when a step needs them.
+        weight_ram_keep_mb: Host RAM in MiB that ``"auto"`` leaves for the rest of the machine.
     """
 
     enabled: bool = False
@@ -72,6 +84,14 @@ class HostMemoryConfig(ConfigMixin):
     mlp_vram_fraction: float = 1.0
     mlp_stream_chunks: int = 2
     offload_embed_to_host: bool | None = None
+    weight_placement: WeightPlacementMode = "off"
+    weight_file_tier: bool = False
+    weight_ram_keep_mb: int = 4096
+
+    @property
+    def places_weights(self) -> bool:
+        """Whether a plan decides which memory owns each weight."""
+        return self.weight_placement == "auto"
 
     def __post_init__(self) -> None:
         if not isinstance(cast("object", self.enabled), bool):
@@ -159,3 +179,38 @@ class HostMemoryConfig(ConfigMixin):
             cast("object", self.offload_embed_to_host), bool
         ):
             raise TypeError("host_memory.offload_embed_to_host must be a bool or None")
+        self._check_weight_placement()
+
+    def _check_weight_placement(self) -> None:
+        if self.weight_placement not in SUPPORTED_WEIGHT_PLACEMENTS:
+            raise ConfigError(
+                "host_memory.weight_placement",
+                "INVALID_VALUE",
+                f"weight_placement must be one of {list(SUPPORTED_WEIGHT_PLACEMENTS)}, "
+                f"got {self.weight_placement!r}",
+            )
+        if not isinstance(cast("object", self.weight_file_tier), bool):
+            raise TypeError("host_memory.weight_file_tier must be a bool")
+        require_int(self.weight_ram_keep_mb, "host_memory.weight_ram_keep_mb", minimum=0)
+        if not self.places_weights:
+            if self.weight_file_tier:
+                raise ConfigError(
+                    "host_memory.weight_file_tier",
+                    "NEEDS_WEIGHT_PLACEMENT",
+                    "weight_file_tier needs weight_placement='auto', which decides what stays in "
+                    "the file",
+                )
+            return
+        manual = {
+            "paged_expert_slots": self.paged_expert_slots > 0,
+            "mlp_vram_fraction": self.mlp_vram_fraction < 1.0,
+            "offload_embed_to_host": self.offload_embed_to_host is not None,
+            "enabled (host KV)": self.enabled,
+        }
+        if clashes := [name for name, is_set in manual.items() if is_set]:
+            raise ConfigError(
+                "host_memory.weight_placement",
+                "PLACEMENT_CONFLICT",
+                "weight_placement='auto' decides where the weights live and plans the host RAM; "
+                f"unset {', '.join(clashes)}",
+            )

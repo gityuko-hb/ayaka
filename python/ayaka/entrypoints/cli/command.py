@@ -31,6 +31,7 @@ from ayaka.configs.host_memory import (
     ExpertWarmupMode,
     HostCodecName,
     HostMemoryConfig,
+    WeightPlacementMode,
 )
 from ayaka.configs.model import RopeScaling
 from ayaka.configs.model_source import ModelSourceConfig, PackCacheMode
@@ -343,6 +344,9 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
             expert_warmup=cast("ExpertWarmupMode", getattr(args, "expert_warmup", "async")),
             mlp_vram_fraction=mlp_vram_fraction,
             offload_embed_to_host=_EMBED_OFFLOAD[getattr(args, "embed_offload", "auto")],
+            weight_placement=cast("WeightPlacementMode", getattr(args, "weight_placement", "off")),
+            weight_file_tier=bool(getattr(args, "weight_file_tier", False)),
+            weight_ram_keep_mb=int(getattr(args, "weight_ram_keep_mb", 4096)),
         ),
         structured_backend=args.structured_backend,
         speculative=speculative,
