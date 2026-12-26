@@ -108,7 +108,8 @@ class InputBuilder:
         rows, requests = max_rows, table.max_requests
         max_blocks = table.max_blocks_per_request
         self._tokens = _Mirrored((rows,), torch.int64, target)
-        self._rows_per_request = _Mirrored((requests,), torch.int32, target)
+        # The per-request layout has one more entry: the padding request of a verify graph.
+        self._rows_per_request = _Mirrored((requests + 1,), torch.int32, target)
         self._kv_lengths = _Mirrored((requests,), torch.int32, target)
         self._batch_rows = _Mirrored((requests,), torch.int64, target)
         self._mirrors = tuple(
@@ -118,8 +119,8 @@ class InputBuilder:
             torch.zeros((requests, max_blocks), dtype=torch.int32, device=target)
             for _ in range(self._num_groups)
         )
-        self._state_slots = _Mirrored((requests,), torch.int32, target)
-        self._cu_seqlens = _Mirrored((requests + 1,), torch.int32, target)
+        self._state_slots = _Mirrored((requests + 1,), torch.int32, target)
+        self._cu_seqlens = _Mirrored((requests + 2,), torch.int32, target)
         self._logit_rows = _Mirrored((rows,), torch.int64, target)
         self._seeds = _Mirrored((rows,), torch.int64, target)
         self._positions = _Mirrored((rows,), torch.int64, target)
@@ -384,6 +385,38 @@ class InputBuilder:
             rows_per_request=self._rows_per_request.device[:bucket],
         )
 
+    def graph_verify_linear_metadata(self, bucket: int) -> LinearAttentionMetadata:
+        """Fixed device-buffer views for captured verify windows of ``bucket`` rows.
+
+        They hold every request a step can have and one padding request, whose rows are zero in
+        an unpadded step. The buffers are left with a step that is all padding.
+        """
+        self._stage_window_layout((), (), bucket)
+        requests = self._max_requests + 1
+        return LinearAttentionMetadata(
+            is_prefill=False,
+            cu_seqlens=self._cu_seqlens.device,
+            state_slots=self._state_slots.device,
+            rows_per_request=self._rows_per_request.device[:requests],
+            is_verify=True,
+        )
+
+    def _stage_window_layout(
+        self, state_slots: Sequence[int], rows_per_request: Sequence[int], bucket: int
+    ) -> None:
+        """Write the state slot and the rows of each window; padding fills up the ``bucket``."""
+        count = len(rows_per_request)
+        slots, rows = self._state_slots.array, self._rows_per_request.array
+        slots[:count], slots[count:] = state_slots, 0
+        rows[:count], rows[count:] = rows_per_request, 0
+        rows[count] = bucket - sum(rows_per_request)
+        self._cu_seqlens.array[0] = 0
+        np.cumsum(rows, dtype=np.int32, out=self._cu_seqlens.array[1:])
+        requests = self._max_requests + 1
+        self._state_slots.push(requests)
+        self._rows_per_request.push(requests)
+        self._cu_seqlens.push(requests + 1)
+
     def stage_verify(
         self,
         step: StepInput,
@@ -424,6 +457,11 @@ class InputBuilder:
             offset = end
         self._tokens.array[offset:bucket] = 0
         self._tokens.push(bucket)
+
+        if self._has_linear_attention:
+            self._stage_window_layout(
+                step.state_slots or (0,) * count, step.rows_per_request, bucket
+            )
 
         rows_arr = self._verify_rows.numpy()
         rows_arr[:count] = step.rows_per_request

@@ -31,11 +31,19 @@ if TYPE_CHECKING:
 
 __all__ = [
     "causal_conv1d",
+    "causal_conv1d_commit",
+    "causal_conv1d_verify",
     "gated_delta_commit_factors",
     "gated_delta_rule",
     "gated_delta_verify_factor",
     "kda_recurrence",
+    "verify_graph_safe",
 ]
+
+# A verify step runs in the native kernels of Ayaka, or in the reference without them.
+causal_conv1d_commit = reference.causal_conv1d_commit
+causal_conv1d_verify = reference.causal_conv1d_verify
+verify_graph_safe = reference.verify_graph_safe
 
 
 def _flashinfer() -> Any:

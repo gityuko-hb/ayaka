@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     )
     from ayaka.execution.runner import ModelRunner
     from ayaka.execution.staged import ModelInputs, StagedDecode, StagedVerify
+    from ayaka.execution.state_commit import StateCommitGraph
 
 __all__ = [
     "CapturedBucket",
@@ -45,6 +46,7 @@ __all__ = [
     "RingStaging",
     "StagedDecode",
     "StagedVerify",
+    "StateCommitGraph",
     "chain_sampled_tokens",
 ]
 
@@ -62,6 +64,7 @@ _EXPORTS = {
     "piecewise_graph": ("PiecewiseBucketStats", "PiecewiseGraphRunner", "PiecewiseSegment"),
     "runner": ("ModelRunner",),
     "staged": ("ModelInputs", "StagedDecode", "StagedVerify"),
+    "state_commit": ("StateCommitGraph",),
 }
 
 __getattr__, __dir__ = build_lazy_exports(__name__, _EXPORTS, globals())

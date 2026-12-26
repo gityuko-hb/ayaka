@@ -254,7 +254,7 @@ def test_native_controller_returns_what_a_prompt_chunk_recorded(
         pool.dispatch_exact(
             0, torch.zeros(len(ids), 4), gate_up, down, weights, routes, lambda rows, *_: rows
         )
-    scores, stamps = dict(pool._ema_scores), dict(pool._last_touch)
+    scores, stamps = dict(pool._scores), dict(pool._last_touch)
     assert max(stamps.values()) < 0 < max(scores.values())
 
     held: list[Any] = []
@@ -273,4 +273,4 @@ def test_native_controller_returns_what_a_prompt_chunk_recorded(
     pool._ensure_cpp_state()
     pool._ensure_python_state()
     monkeypatch.setattr(pool, "_cpp_pool", None)
-    assert (pool._ema_scores, pool._last_touch) == (scores, stamps)
+    assert (pool._scores, pool._last_touch) == (scores, stamps)

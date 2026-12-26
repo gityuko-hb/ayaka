@@ -99,15 +99,8 @@ class LinearVerifyStepView(Protocol):
         """Return preallocated ``(stash_u, stash_k, stash_g_cum, stash_g)`` for ``layer_id``."""
         ...
 
-    def record_conv_inputs(
-        self,
-        layer_id: int,
-        prev_conv: Tensor,
-        mixed_raw: Tensor,
-        cu_seqlens: Tensor,
-        state_slots: Tensor,
-    ) -> None:
-        """Record pre-verify conv ring state and inputs so delayed commit updates conv_state."""
+    def conv_inputs(self, layer_id: int) -> Tensor:
+        """Return the preallocated ``[max_rows, conv_dim]`` conv input buffer for ``layer_id``."""
         ...
 
 
@@ -199,6 +192,42 @@ class LinearAttentionOps(Protocol):
 
         Same contract as :meth:`gated_delta_rule`, except ``g`` has shape
         ``[N, num_v_heads, key_head_dim]``.
+        """
+        ...
+
+    def causal_conv1d_verify(
+        self,
+        x: Tensor,
+        weight: Tensor,
+        conv_state: Tensor,
+        state_slots: Tensor,
+        cu_seqlens: Tensor,
+        *,
+        stash_x: Tensor,
+        out: Tensor,
+    ) -> None:
+        """Apply :meth:`causal_conv1d` to speculative windows without updating ``conv_state``.
+
+        The inputs are kept in ``stash_x`` ``[max_rows, conv_dim]`` by row, for
+        :meth:`causal_conv1d_commit`.
+        """
+        ...
+
+    def causal_conv1d_commit(
+        self,
+        conv_state: Tensor,
+        state_slots: Tensor,
+        accepted_counts: Tensor,
+        accepted_rows: Tensor,
+        stash_x: Tensor,
+    ) -> None:
+        """Shift rows ``accepted_rows[r, :accepted_counts[r]]`` of ``stash_x`` into the state."""
+        ...
+
+    def verify_graph_safe(self) -> bool:
+        """Whether the verify and commit ops can be captured in a CUDA graph.
+
+        They then read the layout of the step on the device instead of on the host.
         """
         ...
 

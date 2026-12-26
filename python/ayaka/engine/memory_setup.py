@@ -136,7 +136,7 @@ def configure_weight_offload(
     split_mlp_layers = 0
 
     if host_cfg.paged_expert_slots > 0:
-        from ayaka.layers.ffn.moe import MoEBlock
+        from ayaka.layers.ffn.moe import MoEBlock, link_expert_hints
         from ayaka.memory.expert_pool import PagedExpertPool
 
         moe_blocks = [m for m in model.modules() if isinstance(m, MoEBlock)]
@@ -186,15 +186,44 @@ def configure_weight_offload(
                         scales=block.expert_scales(),
                         host_slab=block.experts.host_slab,
                     )
+            lookahead = host_cfg.paged_expert_lookahead
+            host_threads = host_cfg.paged_expert_host_threads
+            if (lookahead > 0 or host_threads > 0) and any(
+                block.experts.host_slab is None for block in moe_blocks
+            ):
+                _LOG.warning(
+                    "paged_expert_lookahead=%d and paged_expert_host_threads=%d have no effect: "
+                    "they need page-locked experts (expert_pin_mode='all')",
+                    lookahead,
+                    host_threads,
+                )
+                lookahead = host_threads = 0
+            if lookahead > 0 and not paged_pool.native_replays:
+                _LOG.warning(
+                    "paged_expert_lookahead=%d has no effect: the native library "
+                    "(csrc/build_kernels.py) is not built, so experts are copied on demand",
+                    lookahead,
+                )
+                lookahead = 0
+            link_expert_hints(moe_blocks, lookahead)
+            if host_threads > 0 and not paged_pool.use_host_experts(host_threads):
+                _LOG.warning(
+                    "paged_expert_host_threads=%d has no effect: it needs FP8 experts, bf16 and "
+                    "the native library (csrc/build_kernels.py), so missing experts are copied",
+                    host_threads,
+                )
+                host_threads = 0
             paged_moe_layers = len(moe_blocks)
             _LOG.info(
                 "PagedExpertPool enabled: %d slots (%s, warmup=%s) across %d MoE layer(s) "
-                "(host_compute_max_rows=%d)",
+                "(host_compute_max_rows=%d, lookahead=%d, host_threads=%d)",
                 host_cfg.paged_expert_slots,
                 "fp8" if is_fp8 else str(compute_dtype),
                 host_cfg.expert_warmup,
                 paged_moe_layers,
                 0 if is_fp8 else host_cfg.expert_host_compute_max_rows,
+                lookahead,
+                host_threads,
             )
 
     if host_cfg.mlp_vram_fraction < 1.0:

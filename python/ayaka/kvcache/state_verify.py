@@ -1,17 +1,17 @@
-"""Preallocated fp32 factor-buffer scratch for zero-mutation GDN speculative verification.
+"""Preallocated scratch for zero-mutation GDN speculative verification.
 
 Stores only ``(u, k, G_cum, g)`` per verified token across all linear-attention layers instead
 of full ``[HV, K, V]`` state snapshots — ~63.75x smaller VRAM footprint (e.g. 18.1 MiB vs
-1.125 GiB for D=8 on Qwen3.8-27B's 48 GDN layers). Supports SpecLA-style delayed commit where
-accepted rows are committed on the next step's prologue.
+1.125 GiB for D=8 on Qwen3.8-27B's 48 GDN layers) — and the token's convolution inputs. Supports
+SpecLA-style delayed commit where accepted rows are committed before the next step.
 
 Importing this module does not import torch.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, cast
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from ayaka.utils.torch_utils import require_torch
 from ayaka.utils.validation import require_int
@@ -34,26 +34,6 @@ __all__ = [
 ]
 
 
-def _conv_tail_from_verify(
-    prev_conv: Tensor,
-    req_x: Tensor,
-    accepted_len: int,
-    kernel_size: int,
-) -> Tensor:
-    """Construct exact ``[conv_dim, K]`` conv ring buffer after ``accepted_len`` rows."""
-    torch = require_torch()
-    if accepted_len >= kernel_size:
-        return (
-            req_x[accepted_len - kernel_size : accepted_len]
-            .transpose(0, 1)
-            .to(prev_conv.dtype)
-            .contiguous()
-        )
-    take_prev = kernel_size - accepted_len
-    tail_x = req_x[:accepted_len].transpose(0, 1).to(prev_conv.dtype)
-    return torch.cat([prev_conv[:, -take_prev:], tail_x], dim=-1).contiguous()
-
-
 def factor_bytes_per_token(spec: RecurrentStateSpec) -> int:
     """Total fp32 bytes stashed per verified token across all linear-attention layers.
 
@@ -70,16 +50,13 @@ def snapshot_bytes_per_token(spec: RecurrentStateSpec) -> int:
 
 @dataclass(frozen=True, slots=True)
 class LayerFactorBuffers:
-    """Per-layer fp32 factor-buffer views indexed by flat verified row ``[0..max_rows)``."""
+    """Per-layer buffers indexed by flat verified row ``[0..max_rows)``."""
 
     stash_u: Tensor  # [max_rows, HV, V] fp32
     stash_k: Tensor  # [max_rows, HV, K] fp32
     stash_g_cum: Tensor  # [max_rows, HV] fp32
     stash_g: Tensor  # [max_rows, HV] fp32
-
-
-def _empty_conv_tails() -> dict[int, Tensor]:
-    return {}
+    stash_x: Tensor  # [max_rows, conv_dim] in the dtype of the conv state
 
 
 @dataclass(slots=True)
@@ -88,12 +65,10 @@ class PendingGDNCommit:
 
     state_slot: int
     accepted_rows: tuple[int, ...]
-    conv_tail: Tensor | None = None
-    conv_tails_by_layer: dict[int, Tensor] = field(default_factory=_empty_conv_tails)
 
 
 class LinearVerifyScratch:
-    """Preallocated device factor buffers and delayed-commit ledger for hybrid GDN verify."""
+    """Preallocated device buffers and delayed-commit ledger for hybrid GDN verify."""
 
     def __init__(
         self,
@@ -137,12 +112,15 @@ class LinearVerifyScratch:
                     dtype=torch.float32,
                     device=dev,
                 ),
+                stash_x=torch.empty(
+                    (max_verify_rows, spec.conv_dim),
+                    dtype=spec.conv_dtype.torch_dtype,
+                    device=dev,
+                ),
             )
             for _ in range(spec.num_layers)
         )
         self._pending: dict[int, PendingGDNCommit] = {}
-        # Latest verify step's conv inputs per layer_id for exact delayed conv_state advance.
-        self._last_conv: dict[int, tuple[Tensor, Tensor, tuple[int, ...], tuple[int, ...]]] = {}
 
     @property
     def device(self) -> object:
@@ -152,7 +130,8 @@ class LinearVerifyScratch:
     @property
     def total_bytes(self) -> int:
         """Exact VRAM/RAM bytes allocated by this scratch buffer."""
-        return self.max_verify_rows * factor_bytes_per_token(self.spec)
+        conv_inputs = self.spec.conv_dtype.nbytes(self.spec.num_layers * self.spec.conv_dim)
+        return self.max_verify_rows * (factor_bytes_per_token(self.spec) + conv_inputs)
 
     @property
     def compression_ratio_vs_snapshot(self) -> float:
@@ -172,57 +151,47 @@ class LinearVerifyScratch:
         """Return preallocated factor buffers for decoder ``layer_id``."""
         return self._layers[self._layer_id_to_idx[layer_id]]
 
-    def record_conv_inputs(
+    @property
+    def pending(self) -> tuple[PendingGDNCommit, ...]:
+        """The commits that are not applied yet."""
+        return tuple(self._pending.values())
+
+    def queue_commit(self, state_slot: int, accepted_rows: tuple[int, ...]) -> None:
+        """Queue a delayed commit for ``state_slot`` (applied before the next step runs)."""
+        if state_slot > 0 and accepted_rows:
+            self._pending[state_slot] = PendingGDNCommit(state_slot, accepted_rows)
+
+    def commit_layer(
         self,
         layer_id: int,
-        prev_conv: Tensor,
-        mixed_raw: Tensor,
-        cu_seqlens: Tensor,
-        state_slots: Tensor,
+        ops: LinearAttentionOps,
+        state: RecurrentStateBuffers,
+        slots: Tensor,
+        counts: Tensor,
+        rows: Tensor,
     ) -> None:
-        """Capture pre-verify conv ring buffers and inputs for ``layer_id``."""
-        cu = tuple(int(x) for x in cast("list[int]", cu_seqlens.detach().cpu().tolist()))  # pyright: ignore[reportUnknownMemberType]
-        slots = tuple(int(x) for x in cast("list[int]", state_slots.detach().cpu().tolist()))  # pyright: ignore[reportUnknownMemberType]
-        self._last_conv[layer_id] = (prev_conv.detach(), mixed_raw.detach().clone(), cu, slots)
-
-    def queue_commit(
-        self,
-        state_slot: int,
-        accepted_rows: tuple[int, ...],
-        *,
-        conv_tail: Tensor | None = None,
-        req_index_in_verify: int | None = None,
-    ) -> None:
-        """Queue a delayed commit for ``state_slot`` (applied before the next verify/decode)."""
-        if state_slot <= 0 or not accepted_rows:
-            return
-        conv_tails_by_layer: dict[int, Tensor] = {}
-        accepted_len = len(accepted_rows)
-        for layer_id, (prev_conv, mixed_raw, cu, slots) in self._last_conv.items():
-            req_idx = req_index_in_verify
-            if req_idx is None:
-                for idx, s in enumerate(slots):
-                    if s == state_slot:
-                        req_idx = idx
-                        break
-            if req_idx is None or req_idx >= len(slots) or slots[req_idx] != state_slot:
-                continue
-            start = cu[req_idx]
-            stop = cu[req_idx + 1]
-            req_x = mixed_raw[start:stop]
-            conv_tails_by_layer[layer_id] = _conv_tail_from_verify(
-                prev_conv[req_idx], req_x, accepted_len, self.spec.conv_kernel_size
-            )
-        self._pending[state_slot] = PendingGDNCommit(
-            state_slot=state_slot,
-            accepted_rows=accepted_rows,
-            conv_tail=conv_tail,
-            conv_tails_by_layer=conv_tails_by_layer,
+        """Commit ``rows[r, :counts[r]]`` of the last verify step into the state ``slots[r]``."""
+        buffers = self.layer_by_id(layer_id)
+        ops.gated_delta_commit_factors(
+            state.ssm_state,
+            slots,
+            counts,
+            rows,
+            buffers.stash_u,
+            buffers.stash_k,
+            buffers.stash_g_cum,
+            buffers.stash_g,
+            mode="replay",
         )
+        ops.causal_conv1d_commit(state.conv_state, slots, counts, rows, buffers.stash_x)
 
     def pop_pending(self, state_slot: int) -> PendingGDNCommit | None:
         """Pop and return any pending delayed commit for ``state_slot``."""
         return self._pending.pop(state_slot, None)
+
+    def discard_all(self) -> None:
+        """Drop every pending commit: the caller has applied them."""
+        self._pending.clear()
 
     def discard_slot(self, state_slot: int) -> None:
         """Drop any unapplied delayed commit for a finished or aborted ``state_slot``."""
@@ -234,10 +203,11 @@ class LinearVerifyScratch:
 
     def make_step_view(self) -> LinearVerifyStepAdapter:
         """Build a per-step adapter carrying any pending delayed commits into forward."""
-        return LinearVerifyStepAdapter(
-            scratch=self,
-            commits=tuple(self._pending.values()),
-        )
+        return LinearVerifyStepAdapter(scratch=self, commits=self.pending)
+
+    def make_graph_view(self) -> LinearVerifyStepAdapter:
+        """Build the adapter of a captured step, before which every commit is applied."""
+        return LinearVerifyStepAdapter(scratch=self, commits=())
 
     def flush_all(
         self,
@@ -298,36 +268,16 @@ class LinearVerifyStepAdapter:
             or self._rows_t is None
         ):
             return
-        fb = self._scratch.layer_by_id(layer_id)
-        ops.gated_delta_commit_factors(
-            state.ssm_state,
-            self._slots_t,
-            self._counts_t,
-            self._rows_t,
-            fb.stash_u,
-            fb.stash_k,
-            fb.stash_g_cum,
-            fb.stash_g,
-            mode="replay",
+        self._scratch.commit_layer(
+            layer_id, ops, state, self._slots_t, self._counts_t, self._rows_t
         )
-        for commit in self._commits:
-            tail = commit.conv_tails_by_layer.get(layer_id)
-            if tail is not None:
-                state.conv_state[commit.state_slot].copy_(tail)
 
     def factor_buffers(self, layer_id: int) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         fb = self._scratch.layer_by_id(layer_id)
         return fb.stash_u, fb.stash_k, fb.stash_g_cum, fb.stash_g
 
-    def record_conv_inputs(
-        self,
-        layer_id: int,
-        prev_conv: Tensor,
-        mixed_raw: Tensor,
-        cu_seqlens: Tensor,
-        state_slots: Tensor,
-    ) -> None:
-        self._scratch.record_conv_inputs(layer_id, prev_conv, mixed_raw, cu_seqlens, state_slots)
+    def conv_inputs(self, layer_id: int) -> Tensor:
+        return self._scratch.layer_by_id(layer_id).stash_x
 
     def finish_flushes(self) -> None:
         """Clear every commit that was flushed during this forward pass."""

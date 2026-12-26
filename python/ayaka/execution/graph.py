@@ -23,15 +23,20 @@ costs one launch.
 
 With paged experts (``--paged-expert-slots``) a decode step is several graphs: each ends where a
 layer has routed its rows, the host stages the experts that are not on the device, and the next
-graph starts with them (:class:`~ayaka.utils.split_graph.SplitGraph`).
+graph starts with them (:class:`~ayaka.utils.split_graph.SplitGraph`). With the native library the
+host side of a whole step is one call (:class:`~ayaka.memory.paged_replay.PagedReplay`).
 
-Only plain decode steps replay: one row per request, no draft rows. Prefill and
-verify steps run eagerly (``ModelRunner`` decides), and so does a step with a row that
-needs more than a token mask: bias, penalties, logprobs, allowed ids, ``min_tokens``. The
-mask is the structural mask of an output constraint, computed on the host before the replay
-(it depends on the token the last step drew); the graph only applies it. Every op family the
-graph calls must come from a backend that declares it graph-safe; ``load_backend`` checks that
-when it is built with ``cuda_graph=True``.
+Two kinds of step replay: a plain decode step, one row per request, and a verify step, whose draft
+windows are laid out in a bucket of rows (:meth:`GraphRunner.run_verify`). A verify step of a model
+with recurrent state leaves that state as it is; a small graph of its own commits the accepted rows
+before the next step (:class:`~ayaka.execution.state_commit.StateCommitGraph`).
+
+Prefill steps run eagerly (``ModelRunner`` decides), and so does a step with a row that needs more
+than a token mask: bias, penalties, logprobs, allowed ids, ``min_tokens``. The mask is the
+structural mask of an output constraint, computed on the host before the replay (it depends on the
+token the last step drew); the graph only applies it. Every op family the graph calls must come
+from a backend that declares it graph-safe; ``load_backend`` checks that when it is built with
+``cuda_graph=True``.
 
 This module imports torch. Import it through ``ayaka.execution``, which loads it on first use.
 """
@@ -47,6 +52,7 @@ import torch
 
 from ayaka.core.errors import ConfigError, EngineError
 from ayaka.core.types import ForwardMode
+from ayaka.execution.state_commit import StateCommitGraph
 from ayaka.layers.context import FeatureSink, ForwardContext
 from ayaka.layers.embedding.token import TokenEmbedding
 from ayaka.layers.ffn.moe import paged_experts
@@ -66,6 +72,7 @@ if TYPE_CHECKING:
     from ayaka.execution.inputs import InputBuilder
     from ayaka.execution.staged import StagedDecode, StagedVerify
     from ayaka.kvcache.sealkv_manager import SealKVGraphBuffers, SealKVSessionManager
+    from ayaka.kvcache.state_verify import LinearVerifyScratch
     from ayaka.models.base import CausalLM
     from ayaka.ops.attention import AttentionMetadata
     from ayaka.ops.kvcache import KVBuffers, LatentKVBuffers
@@ -105,6 +112,10 @@ class GraphRunner:
         builder: The runner's input builder, whose fixed buffers the graphs read and write.
         kv_buffers: The cache tensors of each layer, by layer id.
         buckets: Requests per graph, ascending; each at most the builder's capacity.
+        verify_buckets: Rows per verify graph. None is captured for a step that has no captured
+            form: latent or compressed KV, several KV groups, or recurrent state without
+            ``verify_scratch`` or without the native kernels.
+        verify_scratch: Where a verify step keeps the changes to the recurrent state.
 
     Raises:
         ConfigError: ``GRAPH_NEEDS_GRAPH_SAFE_OPS`` if the ops were not loaded for graphs,
@@ -128,6 +139,7 @@ class GraphRunner:
         feature_layer_ids: frozenset[int] = frozenset(),
         sealkv_manager: SealKVSessionManager | None = None,
         sealkv_layer_id_to_idx: Mapping[int, int] | None = None,
+        verify_scratch: LinearVerifyScratch | None = None,
     ) -> None:
         if not model.ops.graph_safe:
             raise ConfigError(
@@ -160,16 +172,17 @@ class GraphRunner:
                 f"no bucket of {list(buckets)} fits the {capacity} requests a step can hold",
             )
         # A verify window is captured for one KV group of paged KV only: the staged verify step
-        # carries one block table, and a recurrent state or a latent cache has no verify kernel.
-        # Paged experts are staged between the graphs of a decode step only.
-        # Such models still verify draft windows eagerly (or refuse speculation, see
-        # ``speculative.proposer``).
+        # carries one block table, and a latent cache has no verify kernel. Recurrent state needs
+        # the native kernels, which read the windows on the device. Other models still verify draft
+        # windows eagerly (or refuse speculation, see ``speculative.proposer``).
+        state_capturable = not state_map or (
+            verify_scratch is not None and model.ops.linear_attention.verify_graph_safe()
+        )
         verify_capturable = (
             builder.num_groups == 1
             and not latent_map
-            and not state_map
+            and state_capturable
             and sealkv_manager is None
-            and paged_experts(model) is None
         )
         verify_usable = tuple(
             sorted({bucket for bucket in verify_buckets if 2 <= bucket <= builder.max_rows})
@@ -194,7 +207,9 @@ class GraphRunner:
         # Paged experts: the host stages the routed ones between the graphs of a step.
         self._paged = paged_experts(model)
         # (bucket, greedy) for VERIFY steps
-        self._verify_graphs: dict[tuple[int, bool], torch.cuda.CUDAGraph] = {}
+        self._verify_graphs: dict[tuple[int, bool], torch.cuda.CUDAGraph | SplitGraph] = {}
+        self._verify_scratch = verify_scratch if state_map else None
+        self._commit_graph: StateCommitGraph | None = None
         self._pool: Any = None
         max_cap = max([*usable, *verify_usable])
         hidden_size = model.config.hidden_size
@@ -289,6 +304,7 @@ class GraphRunner:
         self._meta.clear()
         self._verify_graphs.clear()
         self._verify_meta.clear()
+        self._commit_graph = None
         self._kv_buffers.clear()
         self._latent_kv_buffers.clear()
         self._state_buffers.clear()
@@ -382,6 +398,16 @@ class GraphRunner:
                     self._verify_graphs[vbucket, greedy] = self._capture_verify(
                         vbucket, greedy, vmeta
                     )
+                if self._verify_scratch is not None and self._commit_graph is None:
+                    self._commit_graph = StateCommitGraph(
+                        self._verify_scratch,
+                        self._model.ops.linear_attention,
+                        self._state_buffers,
+                        max_requests=builder.max_requests,
+                        max_rows=vbucket,
+                        device=self._device,
+                        pool=self._pool,
+                    )
                 torch.cuda.synchronize(self._device)
                 after = torch.cuda.memory_reserved(self._device)
                 kept_verify.append(vbucket)
@@ -411,9 +437,16 @@ class GraphRunner:
     def _capture_verify(self, bucket: int, greedy: bool, meta: AttentionMetadata) -> Any:
         tokens, batch, sampled = self._builder.graph_views(bucket)
         batch = replace(batch, all_greedy=greedy)
+        self._reset_verify_inputs(bucket)
+        scratch = self._verify_scratch
         context = ForwardContext(
             attention=meta,
             kv_buffers=self._kv_buffers,
+            state_buffers=self._state_buffers,
+            linear_attention=(
+                None if scratch is None else self._builder.graph_verify_linear_metadata(bucket)
+            ),
+            linear_verify=None if scratch is None else scratch.make_graph_view(),
             feature_sink=self._feature_sink,
             input_embeds=self._graph_embeds[:bucket] if self._graph_embeds is not None else None,
         )
@@ -425,12 +458,7 @@ class GraphRunner:
             logits = self._model.compute_logits(hidden)
             self._sampler.sample(logits, batch, sampled, None)
 
-        self._reset_verify_inputs(bucket)
-        self._warm_up(body)
-        graph = torch.cuda.CUDAGraph()
-        with torch.inference_mode(), paused_gc(), torch.cuda.graph(graph, pool=self._pool):
-            body()
-        return graph
+        return self._capture_body(body, bucket)
 
     def _reset_verify_inputs(self, bucket: int) -> None:
         builder = self._builder
@@ -495,6 +523,12 @@ class GraphRunner:
             self._sampler.sample(logits, batch, sampled, controls)
 
         self._reset_inputs(bucket)
+        return self._capture_body(body, bucket)
+
+    def _capture_body(
+        self, body: Callable[[], None], rows: int
+    ) -> torch.cuda.CUDAGraph | SplitGraph:
+        """Capture ``body``, a step of ``rows`` rows, cut where paged experts are staged."""
         if self._paged is None:
             self._warm_up(body)
             graph = torch.cuda.CUDAGraph()
@@ -503,13 +537,14 @@ class GraphRunner:
             return graph
         steps = SplitGraph(self._pool)
         self._paged.graph_split = steps.split
-        self._paged.graph_rows = bucket
+        self._paged.graph_rows = rows
         try:
             self._warm_up(body)
             with torch.inference_mode():
                 steps.capture(body)
         finally:
             self._paged.graph_split = None
+        steps.fuse(self._paged.native_replay)
         return steps
 
     def _warm_up(self, body: Callable[[], None]) -> None:
@@ -646,9 +681,15 @@ class GraphRunner:
         )
         if self._graph_embeds is not None:
             self._stage_host_embeds(staged.num_rows, bucket, gpu_chained=False)
+        if self._paged is not None:
+            self._paged.graph_rows = staged.num_rows
         self._verify_graphs[bucket, staged.all_greedy].replay()
         self.verify_replays += 1
         return staged
+
+    def commit_state(self) -> bool:
+        """Queue the accepted rows of the last verify step; ``False`` if the caller must do it."""
+        return self._commit_graph is not None and self._commit_graph.replay()
 
     def run_verify(
         self, step: StepInput, drafts: Sequence[Sequence[TokenId]]

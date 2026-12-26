@@ -234,7 +234,11 @@ def startup_run(
             )
         logger.info("CUDA graphs are off: the host has to act inside the layers of a step")
     elif config.device.uses_cuda_graph and buckets:
-        windows = verify_buckets(config, runner, running) if limit is None else ()
+        windows = tuple(
+            rows
+            for rows in verify_buckets(config, runner, running)
+            if limit is None or rows <= limit
+        )
         captured = tuple(
             runner.capture_graphs(
                 buckets,

@@ -222,21 +222,16 @@ class _BaseDeltaAttention(nn.Module):
             )
         elif lin_meta.is_verify and not self.per_channel_decay and linear_verify is not None:
             # Zero-mutation speculative verify: preserve live conv_state and ssm_state,
-            # stashing only compact fp32 (u, k, G_cum, g) factors for delayed commit.
-            slot_idx = lin_meta.state_slots.long()
-            prev_conv = state.conv_state[slot_idx].clone()
-            self._linear_attn.causal_conv1d(
+            # stashing only compact fp32 (u, k, G_cum, g) factors and the conv inputs for
+            # delayed commit.
+            self._linear_attn.causal_conv1d_verify(
                 mixed_raw,
                 self.conv1d_weight,
                 state.conv_state,
                 lin_meta.state_slots,
                 lin_meta.cu_seqlens,
-                is_prefill=True,
+                stash_x=linear_verify.conv_inputs(self.layer_id),
                 out=conv_out,
-            )
-            state.conv_state[slot_idx] = prev_conv
-            linear_verify.record_conv_inputs(
-                self.layer_id, prev_conv, mixed_raw, lin_meta.cu_seqlens, lin_meta.state_slots
             )
             q, k, v = self._split_qkv(conv_out, rows)
             stash_u, stash_k, stash_g_cum, stash_g = linear_verify.factor_buffers(self.layer_id)
