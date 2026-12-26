@@ -62,6 +62,9 @@ One NVIDIA L4 (22.5 GiB) on Colab with 53 GiB of RAM, 12 CPU threads and a disk 
 checkpoints, the `torch` backend, prefill chunk 1,024, one greedy request. Median (lowest to highest) of six runs over
 two starts; the tokens were the same in all six.
 
+These runs predate #297, which computes the gated delta prefill in chunks. The first token is faster since; the
+comparison with other engines below has it.
+
 | Checkpoint | Prompt + output | Time to first token | Decode | Peak reserved |
 | --- | --- | --- | --- | --- |
 | Qwen3.5-27B, 55.6 GB, `--mlp-host-rows auto` | 128 + 16 | 2.82 s (2.82 to 6.44) | 1.05 tok/s (1.04 to 1.06) | 20,066 MiB |
@@ -103,24 +106,34 @@ the GPU gave the same tokens until the 24th of 64, with a KL mean of 4.7e-4 up t
 
 ## Next To Other Engines
 
-The same machine and prompt token ids, 64 tokens out, no speculation, three runs each. Ayaka is behind.
+The same machine, one engine at a time, and the same prompt token ids: 512 and 3,968 tokens of three texts
+(documentation, Python, CUDA C++), greedy, no speculation, no reuse of a prefix. FP8 and Q8_0 answered with 128 tokens
+and ran in two starts, BF16 with 64 tokens in one. Median (lowest to highest) of the first time a text was served. The
+last column is the least RAM the machine had available, of 53 GiB.
 
-| Qwen3.5-35B-A3B | First token, 512 in | First token, 3,968 in | Decode, 512 in | Decode, 3,968 in |
-| --- | --- | --- | --- | --- |
-| [Seppia](https://github.com/sfumato-ai/seppia) 0.8.5, BF16 | 2.8 s | 8.0 s | 10.6 tok/s | 9.4 tok/s |
-| Ayaka, BF16, no ranking (two runs) | 6.1 to 6.5 s | 36.8 to 37.3 s | 5.8 to 5.9 tok/s | 5.8 tok/s |
-| Seppia 0.8.5, FP8 | 1.1 to 1.5 s | 2.2 to 2.5 s | 62 to 68 tok/s | 61 to 67 tok/s |
-| [Strata](https://github.com/Niko1221/Strata) 0.1.94, GGUF Q8_0 | 2.9 to 3.3 s | 5.6 to 5.9 s | 49 to 53 tok/s | 48 tok/s |
-| Ayaka, FP8, `--paged-expert-slots 5400`, first run | 6.3 s | 23.9 s | 22 tok/s | 21 tok/s |
+| Qwen3.5-35B-A3B | First token, 512 in | First token, 3,968 in | Decode, 512 in | Decode, 3,968 in | RAM left |
+| --- | --- | --- | --- | --- | --- |
+| [Seppia](https://github.com/sfumato-ai/seppia) 0.8.5, FP8 | 1.43 s (1.43 to 1.52) | 2.5 s (2.4 to 2.6) | 67.0 tok/s (62.9 to 71.6) | 58.5 tok/s (49.9 to 66.0) | 19 GiB |
+| [Strata](https://github.com/Niko1221/Strata) 0.1.94, GGUF Q8_0 | 3.11 s (3.09 to 3.31) | 6.0 s (5.9 to 6.1) | 50.1 tok/s (46.5 to 53.3) | 45.8 tok/s (40.7 to 47.7) | 17 GiB |
+| Ayaka, FP8, `--paged-expert-slots 5400` | 1.17 s (1.09 to 1.51) | 5.9 s (5.5 to 6.2) | 29.6 tok/s (28.7 to 30.4) | 23.0 tok/s (22.3 to 25.9) | 18 GiB |
+| Seppia 0.8.5, BF16 | 4.06 s (4.02 to 4.06) | 8.1 s (8.1 to 8.1) | 24.9 tok/s (24.0 to 27.2) | 23.9 tok/s (22.0 to 24.1) | 3 GiB |
+| Ayaka, BF16, `--weight-placement auto`, no ranking | 4.65 s (4.52 to 4.70) | 20.1 s (19.8 to 20.3) | 5.8 tok/s (5.7 to 5.8) | 5.7 tok/s (5.7 to 5.8) | 4 GiB |
 
 Q8_0 and FP8 are different weights, so those rows compare speed at a similar size and say nothing about quality. The
-others used up to 21,986 MiB of the GPU; Ayaka keeps 10% free. Neither of them runs Qwen3.5-27B.
+others used up to 22,002 MiB of the GPU; Ayaka keeps 10% free. Neither of them runs Qwen3.5-27B.
+Seppia chooses how it spills experts from the memory that is free: in BF16 it used its hybrid mode here, and an earlier
+start without that mode decoded at 10.6 and 9.4 tok/s.
+
+After 512 tokens Ayaka's first FP8 token comes before both others. After 3,968 it is level with Strata and takes 2.4
+times as long as Seppia's. **Decode is behind everywhere**: 44% and 39% of Seppia's speed in FP8, about a quarter of it
+in BF16.
 
 What this points to, in order:
 
-1. **Prefill.** The `torch` backend computes the gated delta rule with one Python step per token. How much of the time
-   that is has not been measured on its own.
+1. **Decode.** In FP8 a token costs about 25 ms plus 0.27 ms for every expert copied, fitted over 24 answers. So even
+   without a copy it would stop near 40 tok/s, and both parts have to shrink. In a model of the same shape with 8 layers
+   and no copies, the host spent 86% of a replayed step waiting for the GPU, so most of the first part is GPU work.
 2. **Experts on the CPU.** Strata runs missing experts there when a step has few rows, and Seppia plans the same for
    FP8. #295 covers it for Ayaka.
-3. **The 50 ms of a decode step outside its copies.** In a model of the same shape with 8 layers and no copies, the host
-   spent 86% of a replayed step waiting for the GPU, so what is left there is mostly GPU work.
+3. **The first token of a long prompt.** #297 took most of the time out of the gated delta rule. Where the rest goes has
+   not been measured.
