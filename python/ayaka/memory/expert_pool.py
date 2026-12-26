@@ -14,9 +14,17 @@ import torch
 from torch.nn import functional
 
 from ayaka.memory.cpu_simd import cpu_bf16_gemv, has_native_cpu_simd
-from ayaka.memory.paged_replay import HostRoutes, PagedReplay, PagedReplayStats, PagedStage
+from ayaka.memory.paged_replay import (
+    HostRoutes,
+    MonolithicReplay,
+    MonoStage,
+    PagedReplay,
+    PagedReplayStats,
+    PagedStage,
+)
 from ayaka.memory.pure_cache import PureCache, PureCacheKind, PureCacheStepResult
 from ayaka.memory.staging import StagingRing
+from ayaka.utils.gc_control import paused_gc
 from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
@@ -569,6 +577,22 @@ class PagedExpertPool:
         self._slot_dma_events: dict[int, Any] = {}
         #: Set while decode graphs are captured: runs host work between two graphs of a step.
         self.graph_split: _Split | None = None
+        #: Set while capturing a single monolithic CUDA graph (0 host syncs on hit).
+        self.mono_capture: list[MonoStage] | None = None
+        self._mono_hdr: torch.Tensor | None = None
+        self._mono_counters: torch.Tensor | None = None
+        self._mono_has_miss: torch.Tensor | None = None
+        self._mono_gpu_hits: torch.Tensor | None = (
+            torch.zeros(self.num_layers * self.num_experts, dtype=torch.int32, device=dev)
+            if dev.type == "cuda"
+            else None
+        )
+        self._mono_gpu_hits_host: torch.Tensor | None = (
+            torch.zeros(self.num_layers * self.num_experts, dtype=torch.int32, pin_memory=True)
+            if dev.type == "cuda"
+            else None
+        )
+        self._mono_warmed = False
         #: Rows of the decode step being replayed; the rows after them are padding.
         self.graph_rows = 0
         self._routed_event: Any = torch.cuda.Event() if dev.type == "cuda" else None
@@ -974,8 +998,21 @@ class PagedExpertPool:
         if not self._cpp_active or self._cpp_pool is None:
             return
         self._settle_replay_copies()
-        k2s_t, scores_t, touch_t, _ = self._ensure_sync_buffers()
         from ayaka.memory import _native_paged_pool as native_pool
+
+        if (
+            self._expert_dma is not None
+            and self._mono_gpu_hits is not None
+            and self._mono_gpu_hits_host is not None
+            and self._device.type == "cuda"
+        ):
+            native_pool.mono_absorb_hits(
+                self._expert_dma,
+                self._mono_gpu_hits,
+                self._mono_gpu_hits_host,
+                stream_ptr=int(torch.cuda.current_stream(self._device).cuda_stream),
+            )
+        k2s_t, scores_t, touch_t, _ = self._ensure_sync_buffers()
 
         clock, hits, misses, evictions = native_pool.paged_pool_pull_state(
             self._cpp_pool, k2s_t, scores_t, touch_t
@@ -1816,6 +1853,294 @@ class PagedExpertPool:
 
         return run
 
+    def supports_monolithic(self) -> bool:
+        """Whether this pool can capture a decode/verify step as one monolithic CUDA graph."""
+        if (
+            self._device.type != "cuda"
+            or self._expert_dma is None
+            or self._slab is None
+            or self._cpp_pool is None
+        ):
+            return False
+        from ayaka.memory import _native_paged_pool as native_pool
+
+        if not native_pool.mono_replay_available():
+            return False
+        if self._source is not None:
+            layer_ptrs_fn = getattr(self._source, "host_layer_ptrs", None)
+            if layer_ptrs_fn is None:
+                return False
+            for layer_idx in range(self.num_layers):
+                if layer_ptrs_fn(layer_idx, self.num_experts, self._owned) is None:
+                    return False
+        return True
+
+    def _warmup_monolithic_kernels(self) -> None:
+        """Load the monolithic CUDA kernels once outside graph capture with 0 active rows."""
+        if self._mono_warmed:
+            return
+        from ayaka.memory import _native_paged_pool as native_pool
+
+        dev = self._device
+        stream_ptr = int(torch.cuda.current_stream(dev).cuda_stream)
+        hdr = torch.zeros(8, dtype=torch.int32, pin_memory=True)
+        counters = torch.zeros(2, dtype=torch.int64, device=dev)
+        has_miss = torch.zeros(1, dtype=torch.int32, device=dev)
+        db = torch.zeros(1, dtype=torch.int32, pin_memory=True)
+        routed = torch.zeros(1, dtype=torch.int32, pin_memory=True)
+        ready = torch.zeros(1, dtype=torch.int32, pin_memory=True)
+        chosen = torch.zeros(1, dtype=torch.int32, pin_memory=True)
+        updates = torch.zeros(5, dtype=torch.int32, pin_memory=True)
+        slots = torch.zeros(1, dtype=torch.int32, device=dev)
+        marks = torch.zeros(1, dtype=torch.int32, device=dev)
+        x_gpu = torch.zeros((1, self.hidden_size), dtype=torch.bfloat16, device=dev)
+        x_pin = torch.zeros((1, self.hidden_size), dtype=torch.bfloat16, pin_memory=True)
+        out_gpu = torch.zeros((1, self.hidden_size), dtype=torch.bfloat16, device=dev)
+        val_pin = torch.zeros((1, self.hidden_size), dtype=torch.bfloat16, pin_memory=True)
+        for dtype in (torch.int32, torch.int64):
+            ids = torch.zeros(1, dtype=dtype, device=dev)
+            native_pool.mono_stage_route(
+                self.slot_table,
+                ids,
+                x_gpu,
+                slots,
+                marks,
+                has_miss,
+                counters,
+                self._mono_gpu_hits,
+                hdr,
+                db,
+                routed,
+                x_pin,
+                layer_base=0,
+                num_experts=self.num_experts,
+                max_rows=1,
+                top_k=1,
+                stream_ptr=stream_ptr,
+            )
+        native_pool.mono_wait_dma(
+            self.slot_table,
+            slots,
+            has_miss,
+            hdr,
+            ready,
+            chosen,
+            updates,
+            total_routes=1,
+            stream_ptr=stream_ptr,
+        )
+        native_pool.mono_merge_host_rows(
+            val_pin, ready, marks, has_miss, hdr, out_gpu, stream_ptr=stream_ptr
+        )
+        native_pool.mono_step_done(hdr, counters, stream_ptr=stream_ptr)
+        torch.cuda.synchronize(dev)
+        self._mono_warmed = True
+
+    def capture_monolithic(
+        self, body: Callable[[], None], *, rows: int, pool: Any
+    ) -> _MonolithicGraphHandle | None:
+        """Capture ``body`` as one CUDA graph with zero host sync on hit; ``None`` to fall back."""
+        if not self.supports_monolithic() or self._expert_dma is None:
+            return None
+        from ayaka.memory import _native_paged_pool as native_pool
+
+        self._warmup_monolithic_kernels()
+        dev = self._device
+        hdr = torch.zeros(8, dtype=torch.int32, pin_memory=True)
+        counters = torch.zeros(2, dtype=torch.int64, device=dev)
+        has_miss = torch.zeros(1, dtype=torch.int32, device=dev)
+        stages: list[MonoStage] = []
+        self.mono_capture = stages
+        self._mono_hdr = hdr
+        self._mono_counters = counters
+        self._mono_has_miss = has_miss
+        self.graph_rows = rows
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with torch.inference_mode(), paused_gc(), torch.cuda.graph(graph, pool=pool):
+                body()
+                native_pool.mono_step_done(
+                    hdr,
+                    counters,
+                    stream_ptr=int(torch.cuda.current_stream(dev).cuda_stream),
+                )
+        except _MonolithicUnsupportedError:
+            return None
+        finally:
+            self.mono_capture = None
+            self._mono_hdr = None
+            self._mono_counters = None
+            self._mono_has_miss = None
+        if not stages:
+            return None
+        replay = MonolithicReplay(
+            self._expert_dma,
+            graph,
+            hdr,
+            self.slot_table,
+            counters,
+            self._mono_gpu_hits,
+            self._mono_gpu_hits_host,
+            stages,
+        )
+
+        def run() -> None:
+            self._ensure_cpp_state()
+            self._settle_python_copies()
+            self._replay_copies = True
+            replay.run(self.graph_rows, torch.cuda.current_stream(self._device))
+
+        return _MonolithicGraphHandle(run)
+
+    def dispatch_monolithic(
+        self,
+        layer_idx: int,
+        rows: torch.Tensor,
+        gate_up_host: torch.Tensor,
+        down_host: torch.Tensor,
+        weights: torch.Tensor,
+        ids: torch.Tensor,
+        expert_rows_fn: Callable[
+            [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor
+        ],
+        *,
+        scales: tuple[torch.Tensor, torch.Tensor] | None = None,
+        indexed_rows: _IndexedRows | None = None,
+        host_slab: torch.Tensor | None = None,
+        shared_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        has_hints: bool = False,
+    ) -> torch.Tensor:
+        """Record one MoE layer inside a single monolithic CUDA graph (zero sync on hit)."""
+        if (
+            has_hints
+            or self.mono_capture is None
+            or self._mono_hdr is None
+            or self._mono_counters is None
+            or self._mono_has_miss is None
+        ):
+            raise _MonolithicUnsupportedError
+        self._validate_layer(layer_idx)
+        if self._source is None:
+            self._validate_host(gate_up_host, down_host, scales)
+        placed_ptrs: torch.Tensor | None = None
+        placed_owners: tuple[torch.Tensor, ...] = ()
+        if host_slab is not None:
+            _validate_host_slab(host_slab, self.num_experts, self._slab_bytes)
+        elif self._source is not None:
+            layer_ptrs_fn = getattr(self._source, "host_layer_ptrs", None)
+            if layer_ptrs_fn is None:
+                raise _MonolithicUnsupportedError
+            resolved = layer_ptrs_fn(layer_idx, self.num_experts, self._owned)
+            if resolved is None:
+                raise _MonolithicUnsupportedError
+            placed_ptrs, placed_owners = resolved
+        else:
+            raise _MonolithicUnsupportedError
+
+        from ayaka.memory import _native_paged_pool as native_pool
+
+        num_rows, top_k = ids.shape
+        routes = num_rows * top_k
+        dev = self._device
+        stream_ptr = int(torch.cuda.current_stream(dev).cuda_stream)
+        host_mode = self._host_experts is not None and self.fp8 and rows.dtype == torch.bfloat16
+        host_routes = self._routes_for_host(num_rows, top_k) if host_mode else None
+
+        doorbell = torch.zeros(1, dtype=torch.int32, pin_memory=True)
+        routed = torch.zeros(routes, dtype=torch.int32, pin_memory=True)
+        ready = torch.zeros(routes, dtype=torch.int32, pin_memory=True)
+        chosen = None if host_mode else torch.zeros(routes, dtype=torch.int32, pin_memory=True)
+        updates = (
+            None if host_mode else torch.zeros(1 + 4 * routes, dtype=torch.int32, pin_memory=True)
+        )
+        slots = torch.empty(routes, dtype=torch.int32, device=dev)
+        marks = torch.empty(routes, dtype=torch.int32, device=dev)
+
+        native_pool.mono_stage_route(
+            self.slot_table,
+            ids.reshape(-1),
+            rows if host_mode else None,
+            slots,
+            marks,
+            self._mono_has_miss,
+            self._mono_counters,
+            self._mono_gpu_hits,
+            self._mono_hdr,
+            doorbell,
+            routed,
+            None if host_routes is None else host_routes.rows,
+            layer_base=layer_idx * self.num_experts,
+            num_experts=self.num_experts,
+            max_rows=num_rows,
+            top_k=top_k,
+            stream_ptr=stream_ptr,
+        )
+        shared = None if shared_fn is None else shared_fn(rows)
+        if not host_mode and chosen is not None and updates is not None:
+            native_pool.mono_wait_dma(
+                self.slot_table,
+                slots,
+                self._mono_has_miss,
+                self._mono_hdr,
+                ready,
+                chosen,
+                updates,
+                total_routes=routes,
+                stream_ptr=stream_ptr,
+            )
+
+        values: torch.Tensor | None = None
+        if indexed_rows is not None:
+            tok_key = (num_rows, top_k)
+            tok_ids = self._tok_ids_cache.get(tok_key)
+            if tok_ids is None:
+                base_rows = torch.arange(num_rows, dtype=torch.int32, device=dev)
+                tok_ids = base_rows.repeat_interleave(top_k)
+            values = indexed_rows(
+                rows,
+                tok_ids,
+                self.gate_up,
+                self.down,
+                slots,
+                gate_up_scale=self.gate_up_scale,
+                down_scale=self.down_scale,
+            )
+        if values is None:
+            if self.fp8:
+                raise RuntimeError("captured FP8 experts need the indexed Triton kernel")
+            values = expert_rows_fn(
+                rows.repeat_interleave(top_k, dim=0), self.gate_up, self.down, slots
+            )
+        if host_mode and host_routes is not None:
+            native_pool.mono_merge_host_rows(
+                host_routes.values,
+                ready,
+                marks,
+                self._mono_has_miss,
+                self._mono_hdr,
+                values,
+                stream_ptr=stream_ptr,
+            )
+        self.mono_capture.append(
+            MonoStage(
+                layer=layer_idx,
+                rows=num_rows,
+                top_k=top_k,
+                mode=1 if host_mode else 0,
+                doorbell=doorbell,
+                routed=routed,
+                ready=ready,
+                chosen=chosen,
+                updates=updates,
+                host=host_routes,
+                host_slab=host_slab,
+                host_slabs=placed_ptrs,
+                host_slab_owners=placed_owners,
+            )
+        )
+        out = _weighted_expert_sum(values, weights, num_rows, top_k, rows.dtype)
+        return out if shared is None else out + shared
+
     def _compute_cold_on_host(
         self,
         rows_gpu: torch.Tensor,
@@ -2256,3 +2581,19 @@ def _weighted_expert_sum(
                 return out
     ordered = values.float().view(num_rows, top_k, values.shape[-1])
     return (ordered * weights.unsqueeze(-1)).sum(dim=1).to(out_dtype)
+
+
+class _MonolithicUnsupportedError(Exception):
+    """Internal signal to fall back from monolithic 1-graph capture to SplitGraph."""
+
+
+class _MonolithicGraphHandle:
+    """GraphRunner-compatible handle for a single monolithic CUDA graph with paged experts."""
+
+    def __init__(self, runner: Callable[[], None]) -> None:
+        self._runner = runner
+        self.num_graphs = 1
+        self.fused = True
+
+    def replay(self) -> None:
+        self._runner()

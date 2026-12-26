@@ -525,16 +525,20 @@ class GraphRunner:
         self._reset_inputs(bucket)
         return self._capture_body(body, bucket)
 
-    def _capture_body(
-        self, body: Callable[[], None], rows: int
-    ) -> torch.cuda.CUDAGraph | SplitGraph:
-        """Capture ``body``, a step of ``rows`` rows, cut where paged experts are staged."""
+    def _capture_body(self, body: Callable[[], None], rows: int) -> Any:
+        """Capture ``body``, a step of ``rows`` rows, as one graph or split at paged experts."""
         if self._paged is None:
             self._warm_up(body)
             graph = torch.cuda.CUDAGraph()
             with torch.inference_mode(), paused_gc(), torch.cuda.graph(graph, pool=self._pool):
                 body()
             return graph
+        if self._paged.supports_monolithic():
+            self._paged.graph_rows = rows
+            self._warm_up(body)
+            mono = self._paged.capture_monolithic(body, rows=rows, pool=self._pool)
+            if mono is not None:
+                return mono
         steps = SplitGraph(self._pool)
         self._paged.graph_split = steps.split
         self._paged.graph_rows = rows

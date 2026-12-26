@@ -689,3 +689,67 @@ def test_host_embed_offload_matches_gpu_embed_in_paged_graphs(tmp_path: Path) ->
             eng.shutdown()
 
     assert _run_tokens(None) == _run_tokens(False)
+
+
+@pytest.mark.gpu
+@pytest.mark.filterwarnings("ignore:.*AnnAssign.*:DeprecationWarning")
+@pytest.mark.parametrize("host_threads", [0, 2])
+def test_monolithic_paged_graph_captures_one_graph_and_zero_stalls_on_hit(
+    tmp_path: Path, host_threads: int
+) -> None:
+    """Monolithic replay captures 1 CUDA graph (not N+1 splits) and has 0 misses once warm."""
+    pytest.importorskip("triton")
+    if not native_pool.mono_replay_available():
+        pytest.skip("ayaka_cuda_kernels monolithic replay not built")
+    _write_checkpoint(tmp_path, fp8=True)
+    eager, _ = _generate(tmp_path, graphs=False, slots=4 * _EXPERTS)
+    engine = build_engine(
+        EngineConfig(
+            source=ModelSourceConfig(str(tmp_path), offline=True),
+            device=DeviceConfig(
+                device="cuda", dtype=DType.BF16, backends=("torch",), cuda_graph=True
+            ),
+            cache=CacheConfig(block_size=16, prefix_cache=False),
+            scheduler=SchedulerConfig(max_running=1, max_tokens_per_step=64),
+            host_memory=HostMemoryConfig(
+                paged_expert_slots=4 * _EXPERTS,
+                paged_expert_host_threads=host_threads,
+            ),
+        ),
+        tokenizer=tiny_tokenizer(),
+    )
+    try:
+        graph_runner = engine.runner.graph
+        assert graph_runner is not None
+        captured = list(graph_runner._graphs.values())
+        assert captured
+        assert all(
+            getattr(g, "num_graphs", 0) == 1 and getattr(g, "fused", False) for g in captured
+        )
+        pool = paged_experts(engine.runner.model)
+        assert pool is not None
+
+        def run_once(req_name: str) -> tuple[list[int], int, int]:
+            engine.add_request(_request(req_name, 1, 14), stream=True)
+            tokens: list[int] = []
+            st0 = None
+            while engine.has_unfinished:
+                for out in engine.step():
+                    assert out.error is None
+                    if out.outputs and out.outputs[0].token_ids:
+                        if st0 is None:
+                            st0 = pool.stats()
+                        tokens.extend(int(t) for t in out.outputs[0].token_ids)
+            st1 = pool.stats()
+            assert st0 is not None
+            return tokens, st1.hits - st0.hits, st1.misses - st0.misses
+
+        first_tokens, _, _ = run_once("warm")
+        second_tokens, hits2, misses2 = run_once("hot")
+        assert first_tokens == eager["a"]
+        assert second_tokens == eager["a"]
+        assert hits2 > 0
+        if host_threads == 0:
+            assert misses2 == 0
+    finally:
+        engine.shutdown()

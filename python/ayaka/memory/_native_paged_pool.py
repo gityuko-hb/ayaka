@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "HOST_EXPERT_ROWS",
+    "NativeMonoStage",
     "NativeStage",
     "alloc_pinned_host",
     "batch_copy_slabs",
@@ -34,6 +35,15 @@ __all__ = [
     "host_experts_run",
     "is_available",
     "merge_host_rows",
+    "mono_absorb_hits",
+    "mono_merge_host_rows",
+    "mono_replay_available",
+    "mono_replay_create",
+    "mono_replay_destroy",
+    "mono_replay_run",
+    "mono_stage_route",
+    "mono_step_done",
+    "mono_wait_dma",
     "paged_pool_assign_and_copy",
     "paged_pool_clear",
     "paged_pool_create",
@@ -71,6 +81,26 @@ class NativeStage(ctypes.Structure):
         ("x", ctypes.c_void_p),
         ("values", ctypes.c_void_p),
         ("ready", ctypes.c_void_p),
+        ("host_slabs", ctypes.c_void_p),
+    ]
+
+
+class NativeMonoStage(ctypes.Structure):
+    """``AyakaMonoStage`` of ``csrc/include/ayaka_kernels.h``."""
+
+    _fields_ = [
+        ("layer", ctypes.c_int32),
+        ("rows", ctypes.c_int32),
+        ("top_k", ctypes.c_int32),
+        ("mode", ctypes.c_int32),
+        ("doorbell", ctypes.c_void_p),
+        ("routed", ctypes.c_void_p),
+        ("chosen", ctypes.c_void_p),
+        ("updates", ctypes.c_void_p),
+        ("ready", ctypes.c_void_p),
+        ("x", ctypes.c_void_p),
+        ("values", ctypes.c_void_p),
+        ("host_slab", ctypes.c_void_p),
         ("host_slabs", ctypes.c_void_p),
     ]
 
@@ -181,6 +211,29 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         lib.ayaka_host_experts_run.restype = c_i32
         lib.ayaka_expert_dma_set_host.argtypes = [c_vp, c_vp]
         lib.ayaka_expert_dma_set_host.restype = None
+
+    if hasattr(lib, "ayaka_mono_replay_run"):
+        lib.ayaka_mono_stage_route.argtypes = [
+            *([c_vp] * 12),
+            *([c_i32] * 6),
+            c_vp,
+        ]
+        lib.ayaka_mono_stage_route.restype = c_i32
+        lib.ayaka_mono_wait_dma.argtypes = [*([c_vp] * 7), c_i32, c_vp]
+        lib.ayaka_mono_wait_dma.restype = c_i32
+        lib.ayaka_mono_merge_host_rows.argtypes = [*([c_vp] * 6), c_i32, c_i32, c_vp]
+        lib.ayaka_mono_merge_host_rows.restype = c_i32
+        lib.ayaka_mono_step_done.argtypes = [c_vp, c_vp, c_vp]
+        lib.ayaka_mono_step_done.restype = c_i32
+        lib.ayaka_mono_replay_create.argtypes = [*([c_vp] * 7), c_i32]
+        lib.ayaka_mono_replay_create.restype = c_vp
+        lib.ayaka_mono_replay_destroy.argtypes = [c_vp]
+        lib.ayaka_mono_replay_destroy.restype = None
+        lib.ayaka_mono_replay_run.argtypes = [c_vp, c_i32, c_vp]
+        lib.ayaka_mono_replay_run.restype = c_i32
+        if hasattr(lib, "ayaka_mono_absorb_hits"):
+            lib.ayaka_mono_absorb_hits.argtypes = [c_vp, c_vp, c_vp, c_vp]
+            lib.ayaka_mono_absorb_hits.restype = c_i32
 
 
 def is_available() -> bool:
@@ -540,3 +593,188 @@ def paged_replay_run(handle: int, rows: int, *, stream_ptr: int) -> int:
             ctypes.c_void_p(handle), int(rows), ctypes.c_void_p(stream_ptr)
         )
     )
+
+
+def mono_replay_available() -> bool:
+    """Whether the library supports monolithic 1-CUDA-graph paged replay."""
+    lib = _load_bound()
+    return lib is not None and hasattr(lib, "ayaka_mono_replay_run")
+
+
+def mono_stage_route(
+    d_key_to_slot: Tensor,
+    ids_gpu: Tensor,
+    x_gpu: Tensor | None,
+    slots_gpu: Tensor,
+    marks_gpu: Tensor,
+    d_has_miss: Tensor,
+    d_step_counters: Tensor,
+    d_gpu_hits: Tensor | None,
+    hdr_pinned: Tensor,
+    pinned_doorbell: Tensor,
+    pinned_routed: Tensor,
+    pinned_x: Tensor | None,
+    *,
+    layer_base: int,
+    num_experts: int,
+    max_rows: int,
+    top_k: int,
+    stream_ptr: int,
+) -> None:
+    """Queue in-graph GPU slot lookup that signals host only on cache miss."""
+    row_bytes = 0 if x_gpu is None else int(x_gpu.shape[1]) * x_gpu.element_size()
+    rc = int(
+        _require_lib().ayaka_mono_stage_route(
+            ctypes.c_void_p(d_key_to_slot.data_ptr()),
+            ctypes.c_void_p(ids_gpu.data_ptr()),
+            ctypes.c_void_p(0 if x_gpu is None else x_gpu.data_ptr()),
+            ctypes.c_void_p(slots_gpu.data_ptr()),
+            ctypes.c_void_p(marks_gpu.data_ptr()),
+            ctypes.c_void_p(d_has_miss.data_ptr()),
+            ctypes.c_void_p(d_step_counters.data_ptr()),
+            ctypes.c_void_p(0 if d_gpu_hits is None else d_gpu_hits.data_ptr()),
+            ctypes.c_void_p(hdr_pinned.data_ptr()),
+            ctypes.c_void_p(pinned_doorbell.data_ptr()),
+            ctypes.c_void_p(pinned_routed.data_ptr()),
+            ctypes.c_void_p(0 if pinned_x is None else pinned_x.data_ptr()),
+            int(layer_base),
+            int(num_experts),
+            int(max_rows),
+            int(top_k),
+            int(ids_gpu.element_size()),
+            int(row_bytes),
+            ctypes.c_void_p(stream_ptr),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_mono_stage_route failed with status {rc}")
+
+
+def mono_wait_dma(
+    d_key_to_slot: Tensor,
+    slots_gpu: Tensor,
+    d_has_miss: Tensor,
+    hdr_pinned: Tensor,
+    pinned_ready: Tensor,
+    pinned_chosen: Tensor,
+    pinned_updates: Tensor,
+    *,
+    total_routes: int,
+    stream_ptr: int,
+) -> None:
+    """Queue in-graph DMA miss waiter; no-op when ``*d_has_miss == 0``."""
+    rc = int(
+        _require_lib().ayaka_mono_wait_dma(
+            ctypes.c_void_p(d_key_to_slot.data_ptr()),
+            ctypes.c_void_p(slots_gpu.data_ptr()),
+            ctypes.c_void_p(d_has_miss.data_ptr()),
+            ctypes.c_void_p(hdr_pinned.data_ptr()),
+            ctypes.c_void_p(pinned_ready.data_ptr()),
+            ctypes.c_void_p(pinned_chosen.data_ptr()),
+            ctypes.c_void_p(pinned_updates.data_ptr()),
+            int(total_routes),
+            ctypes.c_void_p(stream_ptr),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_mono_wait_dma failed with status {rc}")
+
+
+def mono_merge_host_rows(
+    host_rows_pinned: Tensor,
+    ready_pinned: Tensor,
+    marks_gpu: Tensor,
+    d_has_miss: Tensor,
+    hdr_pinned: Tensor,
+    out_gpu: Tensor,
+    *,
+    stream_ptr: int,
+) -> None:
+    """Queue in-graph host-compute merger; no-op when ``*d_has_miss == 0``."""
+    rc = int(
+        _require_lib().ayaka_mono_merge_host_rows(
+            ctypes.c_void_p(host_rows_pinned.data_ptr()),
+            ctypes.c_void_p(ready_pinned.data_ptr()),
+            ctypes.c_void_p(marks_gpu.data_ptr()),
+            ctypes.c_void_p(d_has_miss.data_ptr()),
+            ctypes.c_void_p(hdr_pinned.data_ptr()),
+            ctypes.c_void_p(out_gpu.data_ptr()),
+            int(out_gpu.shape[0]),
+            int(out_gpu.shape[1]) * out_gpu.element_size(),
+            ctypes.c_void_p(stream_ptr),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_mono_merge_host_rows failed with status {rc}")
+
+
+def mono_step_done(hdr_pinned: Tensor, d_step_counters: Tensor, *, stream_ptr: int) -> None:
+    """Queue end-of-graph counter flush and step completion signal."""
+    rc = int(
+        _require_lib().ayaka_mono_step_done(
+            ctypes.c_void_p(hdr_pinned.data_ptr()),
+            ctypes.c_void_p(d_step_counters.data_ptr()),
+            ctypes.c_void_p(stream_ptr),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_mono_step_done failed with status {rc}")
+
+
+def mono_replay_create(
+    dma: int,
+    graph_exec: int,
+    hdr_pinned: Tensor,
+    d_key_to_slot: Tensor,
+    d_gpu_hits: Tensor | None,
+    h_gpu_hits_pinned: Tensor | None,
+    stages: Sequence[NativeMonoStage],
+) -> int | None:
+    """Create a monolithic 1-CUDA-graph replay controller."""
+    array = (NativeMonoStage * len(stages))(*stages)
+    handle = _require_lib().ayaka_mono_replay_create(
+        ctypes.c_void_p(dma),
+        ctypes.c_void_p(graph_exec),
+        ctypes.c_void_p(hdr_pinned.data_ptr()),
+        ctypes.c_void_p(d_key_to_slot.data_ptr()),
+        ctypes.c_void_p(0 if d_gpu_hits is None else d_gpu_hits.data_ptr()),
+        ctypes.c_void_p(0 if h_gpu_hits_pinned is None else h_gpu_hits_pinned.data_ptr()),
+        array,
+        len(stages),
+    )
+    return int(handle) if handle else None
+
+
+def mono_replay_destroy(handle: int) -> None:
+    """Destroy a handle of :func:`mono_replay_create`."""
+    lib = _load_bound()
+    if lib is not None and handle:
+        lib.ayaka_mono_replay_destroy(ctypes.c_void_p(handle))
+
+
+def mono_replay_run(handle: int, rows: int, *, stream_ptr: int) -> int:
+    """Launch the single monolithic graph and handle only missed stages on host."""
+    return int(
+        _require_lib().ayaka_mono_replay_run(
+            ctypes.c_void_p(handle), int(rows), ctypes.c_void_p(stream_ptr)
+        )
+    )
+
+
+def mono_absorb_hits(
+    dma: int, d_gpu_hits: Tensor, h_gpu_hits_pinned: Tensor, *, stream_ptr: int
+) -> None:
+    """Flush pending DMA admits and absorb GPU hit counts into host frequency scores."""
+    lib = _load_bound()
+    if lib is None or not hasattr(lib, "ayaka_mono_absorb_hits"):
+        return
+    rc = int(
+        lib.ayaka_mono_absorb_hits(
+            ctypes.c_void_p(dma),
+            ctypes.c_void_p(d_gpu_hits.data_ptr()),
+            ctypes.c_void_p(h_gpu_hits_pinned.data_ptr()),
+            ctypes.c_void_p(stream_ptr),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_mono_absorb_hits failed with status {rc}")

@@ -18,7 +18,14 @@ if TYPE_CHECKING:
 
     import torch
 
-__all__ = ["HostRoutes", "PagedReplay", "PagedReplayStats", "PagedStage"]
+__all__ = [
+    "HostRoutes",
+    "MonoStage",
+    "MonolithicReplay",
+    "PagedReplay",
+    "PagedReplayStats",
+    "PagedStage",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +152,99 @@ class PagedReplay:
             raise RuntimeError("insufficient unpinned expert slots")
         if status != 0:
             raise RuntimeError(f"native replay of paged experts failed with status {status}")
+
+
+@dataclass(frozen=True, slots=True)
+class MonoStage:
+    """One MoE layer inside a monolithic 1-CUDA-graph paged replay."""
+
+    layer: int
+    rows: int
+    top_k: int
+    mode: int
+    doorbell: torch.Tensor
+    routed: torch.Tensor
+    ready: torch.Tensor
+    chosen: torch.Tensor | None = None
+    updates: torch.Tensor | None = None
+    host: HostRoutes | None = None
+    host_slab: torch.Tensor | None = None
+    host_slabs: torch.Tensor | None = None
+    host_slab_owners: tuple[torch.Tensor, ...] = ()
+
+
+class MonolithicReplay:
+    """Replays an entire decode/verify step as one CUDA graph with zero host sync on cache hit."""
+
+    def __init__(
+        self,
+        dma: int,
+        graph: torch.cuda.CUDAGraph,
+        hdr_pinned: torch.Tensor,
+        d_key_to_slot: torch.Tensor,
+        d_step_counters: torch.Tensor,
+        d_gpu_hits: torch.Tensor | None,
+        h_gpu_hits_pinned: torch.Tensor | None,
+        stages: Sequence[MonoStage],
+    ) -> None:
+        self._owners = (
+            graph,
+            hdr_pinned,
+            d_key_to_slot,
+            d_step_counters,
+            d_gpu_hits,
+            h_gpu_hits_pinned,
+            tuple(stages),
+        )
+        self._handle = native.mono_replay_create(
+            dma,
+            graph.raw_cuda_graph_exec(),
+            hdr_pinned,
+            d_key_to_slot,
+            d_gpu_hits,
+            h_gpu_hits_pinned,
+            [_native_mono_stage(stage) for stage in stages],
+        )
+        if self._handle is None:
+            raise RuntimeError("the monolithic replay refused the captured step")
+
+    def __del__(self) -> None:
+        handle = getattr(self, "_handle", None)
+        if handle:
+            self._handle = None
+            with contextlib.suppress(Exception):
+                native.mono_replay_destroy(handle)
+
+    def run(self, rows: int, stream: torch.cuda.Stream) -> None:
+        """Launch the single captured graph and service only missed layers on host."""
+        if self._handle is None:
+            raise RuntimeError("the monolithic replay was released")
+        status = native.mono_replay_run(self._handle, rows, stream_ptr=int(stream.cuda_stream))
+        if status == -2:
+            raise ValueError("a routed expert id is outside the layer")
+        if status == -3:
+            raise RuntimeError("insufficient unpinned expert slots")
+        if status != 0:
+            raise RuntimeError(f"monolithic replay of paged experts failed with status {status}")
+
+
+def _native_mono_stage(stage: MonoStage) -> native.NativeMonoStage:
+    host = stage.host
+    return native.NativeMonoStage(
+        layer=stage.layer,
+        rows=stage.rows,
+        top_k=stage.top_k,
+        mode=stage.mode,
+        doorbell=stage.doorbell.data_ptr(),
+        routed=stage.routed.data_ptr(),
+        chosen=None if stage.chosen is None else stage.chosen.data_ptr(),
+        updates=None if stage.updates is None else stage.updates.data_ptr(),
+        ready=stage.ready.data_ptr(),
+        x=None if host is None else host.rows.data_ptr(),
+        values=None if host is None else host.values.data_ptr(),
+        host_slab=None if stage.host_slab is None else stage.host_slab.data_ptr(),
+        host_slabs=None if stage.host_slabs is None else stage.host_slabs.data_ptr(),
+    )
 
 
 def _native_stage(stage: PagedStage, graph: torch.cuda.CUDAGraph) -> native.NativeStage:

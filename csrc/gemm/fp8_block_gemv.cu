@@ -102,6 +102,48 @@ __device__ __forceinline__ float dot16_fp8(const uint4 w16, const uint4 x_lo, co
     return acc;
 }
 
+// 1 row per warp with 2 warps/block: maximizes SM occupancy for small/medium N (n_dim <= 2048).
+template <typename ActT, int WARPS_PER_BLOCK>
+__global__ void fp8_block128_gemv_1row_kernel(
+    const ActT* __restrict__ x,
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ s,
+    const ActT* __restrict__ bias,
+    ActT* __restrict__ out,
+    int32_t n_dim,
+    int32_t k_dim,
+    int64_t stride_sn,
+    int64_t stride_sk
+) {
+    const int32_t warp = threadIdx.x >> 5;
+    const int32_t lane = threadIdx.x & 31;
+    const int32_t row = blockIdx.x * WARPS_PER_BLOCK + warp;
+    if (row >= n_dim) {
+        return;
+    }
+    const float* s_row = s + static_cast<int64_t>(row >> 7) * stride_sn;
+    const uint8_t* w_row = w + static_cast<int64_t>(row) * k_dim;
+
+    float acc = 0.0f;
+    for (int32_t k = lane * 16; k < k_dim; k += 512) {
+        const uint4 x_lo = *reinterpret_cast<const uint4*>(x + k);
+        const uint4 x_hi = *reinterpret_cast<const uint4*>(x + k + 8);
+        const uint4 w16 = *reinterpret_cast<const uint4*>(w_row + k);
+        const float sc = s_row[static_cast<int64_t>(k >> 7) * stride_sk];
+        acc = fmaf(dot16_fp8<ActT>(w16, x_lo, x_hi), sc, acc);
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, offset);
+    }
+    if (lane == 0) {
+        if (bias != nullptr) {
+            acc += to_float(bias[row]);
+        }
+        out[row] = from_float<ActT>(acc);
+    }
+}
+
 // 2 rows per warp: amortizes activation loads across 2 adjacent rows in the same 128-row scale block.
 template <typename ActT, int WARPS_PER_BLOCK>
 __global__ void fp8_block128_gemv_2row_kernel(
@@ -368,10 +410,18 @@ int32_t launch_fp8_block128_gemv(
     const auto* bp = reinterpret_cast<const ActT*>(bias);
     auto* op = reinterpret_cast<ActT*>(out);
     if (m_dim == 1) {
-        const int32_t blocks = (n_dim + kWarps * 2 - 1) / (kWarps * 2);
-        fp8_block128_gemv_2row_kernel<ActT, kWarps><<<blocks, kWarps * 32, 0, st>>>(
-            xp, wp, scale, bp, op, n_dim, k_dim, stride_sn, stride_sk
-        );
+        if (n_dim <= 2048) {
+            constexpr int kSmallWarps = 2;
+            const int32_t blocks = (n_dim + kSmallWarps - 1) / kSmallWarps;
+            fp8_block128_gemv_1row_kernel<ActT, kSmallWarps><<<blocks, kSmallWarps * 32, 0, st>>>(
+                xp, wp, scale, bp, op, n_dim, k_dim, stride_sn, stride_sk
+            );
+        } else {
+            const int32_t blocks = (n_dim + kWarps * 2 - 1) / (kWarps * 2);
+            fp8_block128_gemv_2row_kernel<ActT, kWarps><<<blocks, kWarps * 32, 0, st>>>(
+                xp, wp, scale, bp, op, n_dim, k_dim, stride_sn, stride_sk
+            );
+        }
     } else {
         const int32_t blocks = (n_dim + kWarps - 1) / kWarps;
         if (m_dim == 2) {
