@@ -14,6 +14,7 @@ from ayaka.ops.backends.torch._checks import (
     require_index_tensor,
     require_like,
 )
+from ayaka.ops.backends.torch.fp8_gemm import has_triton
 
 if TYPE_CHECKING:
     from ayaka.ops.linear_attention import GDNCommitMode
@@ -104,11 +105,18 @@ def causal_conv1d(
     b_fp32 = bias.float() if bias is not None else None
     if not is_prefill:
         # Single-row decode: CUDA-graph safe (fixed-shape tensor ops, zero host sync).
-        slots = state_slots.long()
-        if rows != slots.shape[0]:
+        if rows != state_slots.shape[0]:
             raise BackendError(
-                f"{op}: decode requires 1 row per slot ({slots.shape[0]}), got {rows}"
+                f"{op}: decode requires 1 row per slot ({state_slots.shape[0]}), got {rows}"
             )
+        if x.is_cuda and kernel_size >= 1 and has_triton():
+            from ayaka.ops.backends.triton.linear_attention import launch_causal_conv1d_decode
+
+            launch_causal_conv1d_decode(
+                x, w2, bias, conv_state, state_slots, out, conv_dim, kernel_size
+            )
+            return
+        slots = state_slots.long()
         prev = conv_state[slots]  # [B, C, K]
         updated = torch.cat([prev[:, :, 1:], x.to(conv_state.dtype).unsqueeze(-1)], dim=-1)
         conv_state.index_copy_(0, slots, updated)
@@ -222,6 +230,98 @@ def validate_delta_inputs(
     return rows, num_k_heads, num_v_heads, k_dim, v_dim
 
 
+_GDN_CHUNK_SIZE = 64
+
+
+def _gdn_prefill_chunked(
+    q_seq: torch.Tensor,
+    k_seq: torch.Tensor,
+    v_seq: torch.Tensor,
+    g_seq: torch.Tensor,
+    beta_seq: torch.Tensor,
+    state: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact parallel chunked WY-representation Gated Delta Rule prefill (fp32).
+
+    Replaces the O(L) Python token loop with ceil(L / 64) batched matrix multiplications
+    and triangular solves, producing mathematically identical outputs and final state.
+    Inputs: ``q_seq, k_seq: [L, HV, K]``, ``v_seq: [L, HV, V]``,
+    ``g_seq, beta_seq: [L, HV]``, ``state: [HV, K, V]``.
+    """
+    seq_len, hv, k_dim = q_seq.shape
+    v_dim = v_seq.shape[-1]
+    device = q_seq.device
+    chunk_size = _GDN_CHUNK_SIZE
+    num_chunks = (seq_len + chunk_size - 1) // chunk_size
+    padded_len = num_chunks * chunk_size
+    pad = padded_len - seq_len
+
+    # Pad tail with zeros (g=0, beta=0, k=0, v=0, q=0 => state is invariant across padding).
+    if pad > 0:
+        q_p = functional.pad(q_seq, (0, 0, 0, 0, 0, pad))
+        k_p = functional.pad(k_seq, (0, 0, 0, 0, 0, pad))
+        v_p = functional.pad(v_seq, (0, 0, 0, 0, 0, pad))
+        g_p = functional.pad(g_seq, (0, 0, 0, pad))
+        b_p = functional.pad(beta_seq, (0, 0, 0, pad))
+    else:
+        q_p, k_p, v_p, g_p, b_p = q_seq, k_seq, v_seq, g_seq, beta_seq
+
+    # Reshape to [num_chunks, HV, C, D]
+    q_c = q_p.view(num_chunks, chunk_size, hv, k_dim).transpose(1, 2)
+    k_c = k_p.view(num_chunks, chunk_size, hv, k_dim).transpose(1, 2)
+    v_c = v_p.view(num_chunks, chunk_size, hv, v_dim).transpose(1, 2)
+    g_c = g_p.view(num_chunks, chunk_size, hv).transpose(1, 2)  # [M, HV, C]
+    b_c = b_p.view(num_chunks, chunk_size, hv).transpose(1, 2)  # [M, HV, C]
+
+    g_cum = torch.cumsum(g_c, dim=-1)  # [M, HV, C]
+    g_diff = g_cum.unsqueeze(-1) - g_cum.unsqueeze(-2)  # [M, HV, C, C]
+
+    idx = torch.arange(chunk_size, device=device)
+    strict_lower = idx[:, None] > idx[None, :]
+    incl_lower = idx[:, None] >= idx[None, :]
+
+    # Zero upper triangle before exp() so masked entries never overflow into NaN.
+    decay_strict = torch.exp(g_diff.masked_fill(~strict_lower, 0.0)) * strict_lower
+    decay_incl = torch.exp(g_diff.masked_fill(~incl_lower, 0.0)) * incl_lower
+
+    # Unit lower-triangular M = I + L with L_{t,j} = 1_{t>j} * beta_t * exp(G_t - G_j) * (k_t.k_j).
+    kk = torch.matmul(k_c, k_c.transpose(-1, -2))  # [M, HV, C, C]
+    eye = torch.eye(chunk_size, dtype=torch.float32, device=device)
+    mat_m = eye + (b_c.unsqueeze(-1) * decay_strict * kk)
+
+    exp_g_cum = torch.exp(g_cum)  # [M, HV, C]
+    rhs_w = (b_c * exp_g_cum).unsqueeze(-1) * k_c  # [M, HV, C, K]
+    rhs_u0 = b_c.unsqueeze(-1) * v_c  # [M, HV, C, V]
+
+    # Solve M @ [W, U0] = [rhs_w, rhs_u0] across all chunks in parallel.
+    rhs_both = torch.cat([rhs_w, rhs_u0], dim=-1)  # [M, HV, C, K + V]
+    sol_both = cast(
+        "torch.Tensor",
+        torch.linalg.solve_triangular(  # pyright: ignore[reportUnknownMemberType] -- PyTorch stub omits return type for linalg.solve_triangular
+            mat_m, rhs_both, upper=False, unitriangular=True
+        ),
+    )
+    w_all = sol_both[..., :k_dim]  # [M, HV, C, K]
+    u0_all = sol_both[..., k_dim:]  # [M, HV, C, V]
+
+    # Precompute intra-chunk attention P = tril(exp(G_t - G_j)) * (Q @ K^T) and scaled Q/K.
+    p_all = decay_incl * torch.matmul(q_c, k_c.transpose(-1, -2))  # [M, HV, C, C]
+    q_scaled = exp_g_cum.unsqueeze(-1) * q_c  # [M, HV, C, K]
+    g_last = g_cum[..., -1:]  # [M, HV, 1]
+    k_to_end = torch.exp(g_last - g_cum).unsqueeze(-1) * k_c  # [M, HV, C, K]
+    chunk_decay = torch.exp(g_last).unsqueeze(-1)  # [M, HV, 1, 1]
+
+    y_chunks = torch.empty((num_chunks, hv, chunk_size, v_dim), dtype=torch.float32, device=device)
+    cur_state = state  # [HV, K, V]
+    for m in range(num_chunks):
+        u_m = u0_all[m] - torch.matmul(w_all[m], cur_state)  # [HV, C, V]
+        y_chunks[m] = torch.matmul(q_scaled[m], cur_state) + torch.matmul(p_all[m], u_m)
+        cur_state = chunk_decay[m] * cur_state + torch.matmul(k_to_end[m].transpose(-1, -2), u_m)
+
+    y_out = y_chunks.transpose(1, 2).reshape(padded_len, hv, v_dim)[:seq_len]
+    return y_out, cur_state
+
+
 def _delta_recurrence_impl(
     op: str,
     q: torch.Tensor,
@@ -239,12 +339,39 @@ def _delta_recurrence_impl(
     out: torch.Tensor,
     per_channel_g: bool,
 ) -> None:
-    rows, num_k_heads, num_v_heads, k_dim, _ = validate_delta_inputs(
+    rows, num_k_heads, num_v_heads, k_dim, v_dim = validate_delta_inputs(
         op, q, k, v, g, beta, ssm_state, state_slots, out, per_channel_g=per_channel_g
     )
     if rows == 0:
         return
     q_scale = (k_dim**-0.5) if scale is None else scale
+    if not is_prefill:
+        if rows != state_slots.shape[0]:
+            raise BackendError(
+                f"{op}: decode requires 1 row per slot ({state_slots.shape[0]}), got {rows}"
+            )
+        if q.is_cuda and ssm_state.dtype == torch.float32 and has_triton():
+            from ayaka.ops.backends.triton.linear_attention import launch_delta_decode
+
+            launch_delta_decode(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                ssm_state,
+                state_slots,
+                out,
+                num_k_heads=num_k_heads,
+                num_v_heads=num_v_heads,
+                k_dim=k_dim,
+                v_dim=v_dim,
+                scale=float(q_scale),
+                use_qk_l2norm=use_qk_l2norm,
+                per_channel_g=per_channel_g,
+            )
+            return
+
     qf = q.float()
     kf = k.float()
     if use_qk_l2norm:
@@ -257,15 +384,14 @@ def _delta_recurrence_impl(
         kf = kf.repeat_interleave(repeat, dim=1)
     vf = v.float()
     bf = beta.float()
-    decay_all = torch.exp(g.float())
-    decay_all = decay_all.unsqueeze(-1) if per_channel_g else decay_all.unsqueeze(-1).unsqueeze(-1)
+    gf = g.float()
 
     if not is_prefill:
+        decay_all = torch.exp(gf)
+        decay_all = (
+            decay_all.unsqueeze(-1) if per_channel_g else decay_all.unsqueeze(-1).unsqueeze(-1)
+        )
         slots = state_slots.long()
-        if rows != slots.shape[0]:
-            raise BackendError(
-                f"{op}: decode requires 1 row per slot ({slots.shape[0]}), got {rows}"
-            )
         state = ssm_state[slots].float()
         y_t, next_state = _delta_step(qf, kf, vf, decay_all, bf, state)
         ssm_state.index_copy_(0, slots, next_state.to(ssm_state.dtype))
@@ -280,15 +406,42 @@ def _delta_recurrence_impl(
         raise BackendError(
             f"{op}: cu_seqlens length ({len(offsets)}) must equal len(state_slots) + 1"
         )
+    decay_all: torch.Tensor | None = None
     for req_idx, slot in enumerate(slots_list):
         start = int(offsets[req_idx])
         stop = int(offsets[req_idx + 1])
-        if stop <= start:
+        seq_len = stop - start
+        if seq_len <= 0:
             continue
         if slot == 0:
             out[start:stop].zero_()
             continue
         state = ssm_state[slot].float()  # [HV, K, V]
+        if not per_channel_g and seq_len >= 8:
+            # Fast exact chunked WY prefill for scalar-per-head GDN.
+            # When g <= 0 everywhere (standard GDN), all intra-chunk decay terms are in (0, 1]
+            # and never overflow; for positive g, keep total chunk growth bounded.
+            g_slice = gf[start:stop]
+            if (
+                float(g_slice.max().item()) <= 0.0
+                or float(g_slice.abs().max().item()) * _GDN_CHUNK_SIZE <= 40.0
+            ):
+                y_seq, state = _gdn_prefill_chunked(
+                    qf[start:stop],
+                    kf[start:stop],
+                    vf[start:stop],
+                    g_slice,
+                    bf[start:stop],
+                    state,
+                )
+                out[start:stop].copy_(y_seq.to(out.dtype))
+                ssm_state[slot].copy_(state.to(ssm_state.dtype))
+                continue
+        if decay_all is None:
+            decay_all = torch.exp(gf)
+            decay_all = (
+                decay_all.unsqueeze(-1) if per_channel_g else decay_all.unsqueeze(-1).unsqueeze(-1)
+            )
         for t in range(start, stop):
             y_t, state = _delta_step(
                 qf[t].unsqueeze(0),
