@@ -38,6 +38,7 @@ if TYPE_CHECKING:
 
     from torch import Tensor
 
+    from ayaka.kvcache.lookahead_index import LookaheadCentroidIndex
     from ayaka.kvcache.storage.pool import KVPool
     from ayaka.kvcache.storage.spec import KVGroup, KVSpec
 
@@ -1111,6 +1112,16 @@ class SealKVPool:
             )
             for bits in {spec.k_bits, spec.v_bits}
         }
+        self._centroid_index: LookaheadCentroidIndex | None = None
+
+    @property
+    def centroid_index(self) -> LookaheadCentroidIndex | None:
+        """Optional GPU-resident INT8 centroid index updated automatically on block sealing."""
+        return self._centroid_index
+
+    def attach_centroid_index(self, index: LookaheadCentroidIndex | None) -> None:
+        """Attach a :class:`LookaheadCentroidIndex` populated once when raw blocks are sealed."""
+        self._centroid_index = index
 
     @property
     def spec(self) -> SealKVSpec:
@@ -1302,6 +1313,15 @@ class SealKVPool:
                     bits=self._spec.native_format(self._spec.v_bits),
                 )
                 if ok_k and ok_v:
+                    if self._centroid_index is not None:
+                        for layer_id in range(self._spec.num_layers):
+                            self._centroid_index.update_from_raw_blocks(
+                                layer_id,
+                                src_raw_block_ids,
+                                self._raw_k[layer_id],
+                                layout=self._spec.layout,
+                                dst_block_ids=dst_sealed_block_ids,
+                            )
                     return
         for layer_id in range(self._spec.num_layers):
             self.seal_blocks(layer_id, src_raw_block_ids, dst_sealed_block_ids)
@@ -1345,6 +1365,14 @@ class SealKVPool:
                     layout=buf.layout,
                     bits=self._spec.native_format(buf.v_bits),
                 )
+                if self._centroid_index is not None:
+                    self._centroid_index.update_from_raw_blocks(
+                        layer_id,
+                        src_raw_block_ids,
+                        buf.raw_k,
+                        layout=buf.layout,
+                        dst_block_ids=dst_sealed_block_ids,
+                    )
                 return
 
         src_ids = src_raw_block_ids.long()
@@ -1360,6 +1388,14 @@ class SealKVPool:
         buf.sealed_v[dst_ids] = sealkv_seal_reference(
             raw_v_sel, buf.signs, bits=buf.v_bits, codec=buf.codec
         )
+        if self._centroid_index is not None:
+            self._centroid_index.update_from_raw_blocks(
+                layer_id,
+                src_raw_block_ids,
+                buf.raw_k,
+                layout=buf.layout,
+                dst_block_ids=dst_sealed_block_ids,
+            )
 
     def unseal_blocks(
         self,

@@ -37,6 +37,7 @@ from ayaka.kvcache.sealkv import (
     SealKVPool,
     SealKVSpec,
     SealKVUnsealPlan,
+    sealkv_cold_smem_attention,
 )
 from ayaka.utils.math_utils import div_ceil
 from ayaka.utils.torch_utils import require_torch
@@ -49,7 +50,9 @@ if TYPE_CHECKING:
     from ayaka.kvcache.disk_prefix import DiskPrefix
     from ayaka.kvcache.host_store import HostKVStore
     from ayaka.kvcache.io_link import ArenaSealLog
+    from ayaka.kvcache.lookahead_index import LookaheadCentroidIndex
     from ayaka.kvcache.storage.pool import KVPool
+    from ayaka.memory.pinned_ring import ZeroBouncePinnedRing
 
 __all__ = [
     "SealKVAdmitResult",
@@ -314,11 +317,20 @@ class SealKVSessionManager:
         model_id: str,
         enable_prefix_cache: bool = True,
         arena_log: ArenaSealLog | None = None,
+        pinned_ring: ZeroBouncePinnedRing | None = None,
+        centroid_index: LookaheadCentroidIndex | None = None,
+        auto_spill_to_arena: bool = False,
         moe_chunk_tokens: int = 0,
     ) -> None:
         self._pool = pool
         self._spec: SealKVSpec = pool.spec
         self._arena_log = arena_log
+        self._pinned_ring = pinned_ring
+        self._auto_spill_to_arena = bool(auto_spill_to_arena)
+        if centroid_index is not None:
+            self._pool.attach_centroid_index(centroid_index)
+        if self._arena_log is not None and self._pinned_ring is not None:
+            self._arena_log.register_pinned_ring(self._pinned_ring)
         # BlockPool includes padding block 0 (usable IDs are 1..num_blocks-1)
         self._raw_blocks = BlockPool(pool.num_raw_blocks)
         self._sealed_blocks = BlockPool(pool.num_sealed_blocks)
@@ -369,6 +381,132 @@ class SealKVSessionManager:
     def arena_log(self) -> ArenaSealLog | None:
         """Optional L3 Seal-Once BLAKE2b Immutable NVMe Arena Log."""
         return self._arena_log
+
+    @property
+    def pinned_ring(self) -> ZeroBouncePinnedRing | None:
+        """Optional HugePage ZeroBouncePinnedRing for zero-copy UVA cold attention."""
+        return self._pinned_ring
+
+    @property
+    def centroid_index(self) -> LookaheadCentroidIndex | None:
+        """Optional GPU-resident INT8 block centroid index populated at seal time."""
+        return self._pool.centroid_index
+
+    def close(self) -> None:
+        """Release owned L3 Arena and HugePage pinned ring resources."""
+        if self._pinned_ring is not None:
+            self._pinned_ring.close()
+            self._pinned_ring = None
+        if self._arena_log is not None:
+            self._arena_log.close()
+            self._arena_log = None
+
+    def attend_cold_from_arena(
+        self,
+        layer_id: int,
+        q: Tensor,
+        digests: Sequence[bytes],
+        *,
+        scale: float,
+        hot_o: Tensor | None = None,
+        hot_m: Tensor | None = None,
+        hot_l: Tensor | None = None,
+        out: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Zero-HBM cold attention: Arena -> HugePage Pinned Ring -> Doorbell -> SMEM attention.
+
+        Reads content-addressed sealed blocks for ``digests`` from ``arena_log`` directly into
+        ``pinned_ring`` (zero host bounce memcpy), synchronizes with the zero-spin doorbell when
+        enabled on CUDA, and runs :func:`sealkv_cold_smem_attention` directly over the pinned UVA
+        slices without allocating GPU HBM for the cold KV blocks.
+        """
+        torch = require_torch(capability="sealkv")
+        if self._arena_log is None:
+            raise RuntimeError("attend_cold_from_arena requires an attached ArenaSealLog")
+        if int(q.shape[0]) != 1:
+            raise ValueError(
+                f"attend_cold_from_arena expects single-row query [1, H, D], got {list(q.shape)}"
+            )
+        buf = self._pool.buffers(layer_id)
+        num_layers = self._spec.num_layers
+        k_layer_bytes = self._spec.num_kv_heads * self._spec.k_record_bytes
+        v_layer_bytes = self._spec.num_kv_heads * self._spec.v_record_bytes
+        k_all_layers = num_layers * k_layer_bytes
+        v_all_layers = num_layers * v_layer_bytes
+        expected_payload = k_all_layers + v_all_layers
+
+        if self._pinned_ring is None:
+            from ayaka.memory.pinned_ring import ZeroBouncePinnedRing
+
+            slot_bytes = div_ceil(expected_payload + 32, 4096) * 4096
+            ring = ZeroBouncePinnedRing(
+                num_slots=max(4, len(digests)),
+                slot_bytes=slot_bytes,
+                register_cuda=(q.device.type == "cuda"),
+            )
+            self._pinned_ring = ring
+            self._arena_log.register_pinned_ring(ring)
+
+        ring = self._pinned_ring
+        use_doorbell = q.device.type == "cuda" and self._arena_log.io_link.has_doorbell
+        slot_entries, doorbell_seq = self._arena_log.read_batch_into_pinned_ring(
+            digests, ring, signal_doorbell=use_doorbell
+        )
+        if use_doorbell and doorbell_seq > 0:
+            stream_ptr = int(torch.cuda.current_stream(q.device).cuda_stream)
+            self._arena_log.io_link.stream_wait_doorbell(stream_ptr, doorbell_seq)
+
+        found = [
+            entry for entry in slot_entries if entry is not None and entry[2] == expected_payload
+        ]
+        if not found:
+            out_t = out if out is not None else torch.empty_like(q)
+            out_m = torch.full(
+                (1, int(q.shape[1])), float("-inf"), dtype=torch.float32, device=q.device
+            )
+            out_l = torch.zeros((1, int(q.shape[1])), dtype=torch.float32, device=q.device)
+            if hot_o is not None and hot_m is not None and hot_l is not None:
+                out_t.copy_(hot_o.to(out_t.dtype))
+                out_m.copy_(hot_m)
+                out_l.copy_(hot_l)
+            else:
+                out_t.zero_()
+            return out_t, out_m, out_l
+
+        n_found = len(found)
+        k_stride = div_ceil(k_layer_bytes, 16) * 16
+        v_stride = div_ceil(v_layer_bytes, 16) * 16
+        pin_mem = q.device.type == "cuda"
+        cold_k = torch.zeros((n_found, k_stride), dtype=torch.uint8, pin_memory=pin_mem)
+        cold_v = torch.zeros((n_found, v_stride), dtype=torch.uint8, pin_memory=pin_mem)
+        ring_buf = ring.buffer
+        k_layer_off = layer_id * k_layer_bytes
+        v_layer_off = k_all_layers + layer_id * v_layer_bytes
+        for i, (slot_idx, payload_off, _plen) in enumerate(found):
+            base = slot_idx * ring.slot_bytes + payload_off
+            cold_k[i, :k_layer_bytes].copy_(
+                ring_buf[base + k_layer_off : base + k_layer_off + k_layer_bytes]
+            )
+            cold_v[i, :v_layer_bytes].copy_(
+                ring_buf[base + v_layer_off : base + v_layer_off + v_layer_bytes]
+            )
+
+        offsets = torch.tensor([0, n_found], dtype=torch.int32, device=q.device)
+        return sealkv_cold_smem_attention(
+            q,
+            cold_k,
+            cold_v,
+            offsets,
+            buf.signs,
+            num_kv_heads=self._spec.num_kv_heads,
+            k_bits=self._spec.k_bits,
+            v_bits=self._spec.v_bits,
+            scale=scale,
+            hot_o=hot_o,
+            hot_m=hot_m,
+            hot_l=hot_l,
+            out=out,
+        )
 
     def spill_sealed_block_to_arena(self, digest: bytes, sealed_block_id: int) -> bool:
         """Persist one committed sealed block across all layers into L3 Arena (Seal-Once)."""
@@ -1584,6 +1722,8 @@ class SealKVSessionManager:
             if self._prefix is not None and idx < len(digests):
                 self._sealed_blocks.register(sealed_id, digests[idx])
                 req.registered_blocks.add(idx)
+                if self._auto_spill_to_arena and self._arena_log is not None:
+                    self.spill_sealed_block_to_arena(digests[idx], sealed_id)
             self._raw_blocks.free(raw_id)
 
         self._sealed_transitions += len(to_seal_logical)
