@@ -120,17 +120,24 @@ def test_copied_experts_equal_owned_ones(routed: tuple[Path, Any], options: Any)
     assert bool(reads.file_reads) == bool(placement.file_bytes)
 
 
+def _requested() -> int:
+    """Bytes of the live tensors on the device.
+
+    ``memory_allocated`` counts whole blocks, and a cached one may be up to 1 MiB larger than the
+    tensor it is reused for, depending on the tests before.
+    """
+    return torch.cuda.memory_stats()["requested_bytes.all.current"]
+
+
 def test_the_device_holds_what_the_plan_says(routed: tuple[Path, Any]) -> None:
     directory, _ = routed
     gc.collect()  # what earlier tests left must not be freed between the two readings
     torch.cuda.synchronize()
-    before = torch.cuda.memory_allocated()
+    before = _requested()
     model, placement = _load(directory, resident=0.4, routed_slots=8)
-    held = torch.cuda.memory_allocated() - before
+    held = _requested() - before
     rotary = sum(b.nbytes for n, b in model.named_buffers() if "rotary" in n or "cache" in n)
     pool = paged_experts(model)
     assert pool is not None
     rotary -= pool.gate_up.nbytes + pool.down.nbytes + pool.slot_table.nbytes
-    # The allocator rounds each tensor up to 512 bytes.
-    tensors = len(list(model.parameters())) + 8
-    assert 0 <= held - placement.device_total_bytes - rotary <= 512 * tensors
+    assert 0 <= held - placement.device_total_bytes - rotary < 512
