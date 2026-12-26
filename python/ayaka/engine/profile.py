@@ -67,6 +67,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "PROFILE_VERSION",
+    "WEIGHT_CACHE_BUFFERS",
     "ProfileKey",
     "Reconciliation",
     "StartupProfile",
@@ -84,6 +85,17 @@ logger = logging.getLogger(__name__)
 
 #: Bumped when the meaning of a field changes, so an old file is measured again, not misread.
 PROFILE_VERSION: Final = 2
+#: Buffers of a model that hold device copies of weights: the ledger counts them as weights.
+WEIGHT_CACHE_BUFFERS: Final = frozenset(
+    {
+        "_expert_gate_up_cache",
+        "_expert_down_cache",
+        "_expert_gate_up_scale_cache",
+        "_expert_down_scale_cache",
+        "_expert_slot_table_cache",
+        "_weight_stage_cache",
+    }
+)
 _CACHE_VARIABLE: Final = "AYAKA_CACHE_DIR"
 
 
@@ -445,16 +457,7 @@ def measure_startup(
     ) + (model.vision_weight_bytes() if model.vision_loaded() else 0)
     target = device.torch_device
     weights += sum(
-        buf.nbytes
-        for name, buf in model.named_buffers()
-        if name
-        in (
-            "_expert_gate_up_cache",
-            "_expert_down_cache",
-            "_expert_gate_up_scale_cache",
-            "_expert_down_scale_cache",
-            "_expert_slot_table_cache",
-        )
+        buf.nbytes for name, buf in model.named_buffers() if name in WEIGHT_CACHE_BUFFERS
     )
     attention = model.ops.attention
 

@@ -19,6 +19,7 @@ from ayaka.kvcache.sealkv import (
     SEALKV_K4V2_CODEC,
     SEALKV_K4V4_CODEC,
     SEALKV_RDMA_PAGE_ALIGN,
+    SEALKV_V2_K4V2_CODEC,
     SealKVPool,
     SealKVSpec,
     _tensor_attention,
@@ -257,7 +258,8 @@ def test_sealkv_cpu_reference_determinism_bms_quality_and_rdma_slab() -> None:
 
 
 @pytest.mark.unit
-def test_sealkv_session_manager_lifecycle_prefix_reuse_and_rdma_handoff() -> None:
+@pytest.mark.parametrize("codec", [SEALKV_K4V2_CODEC, SEALKV_V2_K4V2_CODEC])
+def test_sealkv_session_manager_lifecycle_prefix_reuse_and_rdma_handoff(codec: str) -> None:
     torch = pytest.importorskip("torch")
     torch.manual_seed(77)
 
@@ -266,7 +268,7 @@ def test_sealkv_session_manager_lifecycle_prefix_reuse_and_rdma_handoff() -> Non
         num_kv_heads=2,
         head_dim=64,
         dtype=DType.FP32,
-        codec=SEALKV_K4V2_CODEC,
+        codec=codec,
         sink_blocks=2,
         window_blocks=2,
     )

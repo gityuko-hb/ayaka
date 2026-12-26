@@ -18,7 +18,7 @@ from ayaka.layers.rope import RotaryEmbedding
 from ayaka.models.base import CausalLM
 from ayaka.ops.kvcache import RAW_CODEC
 from ayaka.weights.mapping import WeightMapping
-from ayaka.weights.mxfp4 import dequantize_mxfp4, mxfp4_lut
+from ayaka.weights.mxfp4 import dequantize_mxfp4, mxfp4_linear, mxfp4_lut
 
 if TYPE_CHECKING:
     from ayaka.configs.model import ModelConfig
@@ -86,6 +86,7 @@ class _GptOssExperts(nn.Module):
         self.num_experts = num_experts
         self.alpha = alpha
         self.limit = limit
+        self.native_mxfp4 = False
         self.mxfp4 = mxfp4
         self.compute_dtype = dtype
 
@@ -151,6 +152,16 @@ class _GptOssExperts(nn.Module):
 
     def _gate_up_linear(self, x: torch.Tensor, expert_idx: int | torch.Tensor) -> torch.Tensor:
         if self.mxfp4:
+            if self.native_mxfp4 and x.is_cuda:
+                return (
+                    mxfp4_linear(
+                        x,
+                        self.gate_up_proj_blocks[expert_idx],
+                        self.gate_up_proj_scales[expert_idx],
+                        native=True,
+                    )
+                    + self.gate_up_proj_bias[expert_idx]
+                )
             w = dequantize_mxfp4(
                 self.gate_up_proj_blocks[expert_idx],
                 self.gate_up_proj_scales[expert_idx],
@@ -168,6 +179,16 @@ class _GptOssExperts(nn.Module):
 
     def _down_linear(self, x: torch.Tensor, expert_idx: int | torch.Tensor) -> torch.Tensor:
         if self.mxfp4:
+            if self.native_mxfp4 and x.is_cuda:
+                return (
+                    mxfp4_linear(
+                        x,
+                        self.down_proj_blocks[expert_idx],
+                        self.down_proj_scales[expert_idx],
+                        native=True,
+                    )
+                    + self.down_proj_bias[expert_idx]
+                )
             w = dequantize_mxfp4(
                 self.down_proj_blocks[expert_idx],
                 self.down_proj_scales[expert_idx],
@@ -397,6 +418,12 @@ class GptOssForCausalLM(CausalLM):
             else _ROTARY_BUFFERS
         )
         return WeightMapping(renames=cls.checkpoint_renames, ignore=ignore)
+
+    def enable_native_mxfp4(self, enabled: bool = True) -> None:
+        """Choose fused expert projections before capturing graphs."""
+        for module in self.modules():
+            if isinstance(module, _GptOssExperts):
+                module.native_mxfp4 = enabled
 
     def tie_weights(self) -> None:
         if self.config.tie_word_embeddings:

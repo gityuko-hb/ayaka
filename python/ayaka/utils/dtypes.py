@@ -60,6 +60,7 @@ class DType(enum.Enum):
     UINT8 = ("uint8", 8, False, "uint8", "U8", None)
     INT4 = ("int4", 4, True, None, "I4", None)
     INT3 = ("int3", 3, True, None, "I3", None)
+    INT2 = ("int2", 2, True, None, "I2", None)
 
     # Boolean Type
     BOOL = ("bool", 8, False, "bool", "BOOL", None)

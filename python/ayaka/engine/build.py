@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from ayaka.core.errors import CapacityError, ConfigError, ModelLoadError
@@ -55,12 +55,22 @@ from ayaka.engine.input import InputProcessor
 from ayaka.engine.output import OutputProcessor
 from ayaka.engine.profile import ProfileKey, load_profile
 from ayaka.engine.startup import startup_run
+from ayaka.engine.weight_placement import (
+    UNMEASURED_RUNTIME_BYTES,
+    check_host_room,
+    choose_host_rows,
+    host_room_bytes,
+    place_weights,
+    placement_config,
+    placement_units,
+)
 from ayaka.kvcache.manager import KVCacheManager
 from ayaka.kvcache.prefix.hash_cache import HashPrefixCache
 from ayaka.kvcache.prefix.hashing import ChainRoot
 from ayaka.kvcache.state_slots import StateCheckpointStore, StateSlotPool
 from ayaka.kvcache.storage.spec import KVGroup, KVSpec, LatentKVGroup, RecurrentStateGroup
 from ayaka.memory.budget import DraftCost
+from ayaka.memory.placement import WeightAccess
 from ayaka.metrics.loggers import LoggingStatLogger, PrometheusStatLogger
 from ayaka.metrics.manager import StatLoggerManager
 from ayaka.ops.kvcache import RAW_CODEC
@@ -79,6 +89,7 @@ if TYPE_CHECKING:
     from ayaka.engine.recorder import SessionRecorder
     from ayaka.kvcache.storage.pool import KVPool, LatentKVPool, RecurrentStatePool
     from ayaka.memory.budget import BudgetPlan
+    from ayaka.memory.placement import WeightPlacement
     from ayaka.metrics.loggers import StatLogger
     from ayaka.ops.backend import OpsBackend
     from ayaka.scheduler.native import NativeScheduler
@@ -130,6 +141,9 @@ class EnginePlan:
             cache are; empty when no drafter is loaded.
         context_tokens: The longest sequence the engine serves when ``max_model_len`` caps the
             model's; 0 serves the model's whole context. Read :attr:`context`.
+        placement: Which memory owns each weight, with ``host_memory.weight_placement="auto"``;
+            ``weights_bytes`` then counts what the device holds, staging buffers included.
+        host_room_bytes: Host RAM the placement could take when it was planned.
     """
 
     directory: Path
@@ -169,6 +183,8 @@ class EnginePlan:
     sealkv_fixed_bytes: int = 0
     embed_offloaded: bool = False
     rotary_bytes: int = 0
+    placement: WeightPlacement | None = field(default=None, repr=False)
+    host_room_bytes: int = 0
 
     @property
     def context(self) -> int:
@@ -378,6 +394,9 @@ def _fingerprints(
             plain = f"{plain}+host_experts:{config.host_memory.paged_expert_host_threads}"
     if host_embed:
         plain = f"{plain}+host_embed"
+    if config.host_memory.places_weights:
+        # What a start-up measures depends on how weights are copied, not on how many are owned.
+        plain = f"{plain}+placed:file{int(config.host_memory.weight_file_tier)}"
     engine = plain
     if drafts:
         engine += "+" + "+".join(cost.name for cost in drafts)
@@ -392,6 +411,7 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
     """The plan, the ops backend, pre-plan torch bytes, and any loaded start-up profile."""
     from ayaka.model_loader.loader import describe_model, read_model_config, stored_weights
 
+    config = placement_config(config)
     device = config.device
     found = _open_device(config)
     info, baseline, ops = found.info, found.baseline, found.ops
@@ -420,6 +440,11 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
     state_group = model.state_spec()
     block_size = group.spec.block_size
     context, reserve_tokens = _serving_context(config, model_config, groups)
+    placing = config.host_memory.places_weights
+    if placing and config.cache.num_blocks is None:
+        # The cache takes what the running requests need; the rest of the device is for weights.
+        needed = (config.scheduler.max_running or 1) * div_ceil(reserve_tokens, block_size)
+        config = replace(config, cache=replace(config.cache, num_blocks=1 + needed))
     embed_offloaded = should_offload_embed_to_host(model, config)
     model_fp, plain_fp = _fingerprints(
         config,
@@ -460,7 +485,13 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
         )
     stored = stored_weights(config.source)
     vision_weights = model.vision_weight_bytes()
-    if (
+    units = placement_units(model) if placing else ()
+    movable_bytes = sum(unit.nbytes for unit in units if unit.access is not WeightAccess.ALWAYS)
+    if placing:
+        base_weights = sum(unit.nbytes for unit in units) - movable_bytes
+        if previous is None:
+            initial_runtime_bytes = max(initial_runtime_bytes, UNMEASURED_RUNTIME_BYTES)
+    elif (
         config.host_memory.paged_expert_slots > 0
         or config.host_memory.mlp_vram_fraction < 1.0
         or embed_offloaded
@@ -493,7 +524,11 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
             drafts=drafts,
             sealkv_fixed_bytes=extra_sealkv_fixed,
             rotary_bytes=rotary_bytes,
+            movable_bytes=movable_bytes,
         )
+
+    placement: WeightPlacement | None = None
+    host_room = 0
 
     try:
         if is_sealkv and isinstance(group, KVGroup):
@@ -523,6 +558,15 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
                     )
         else:
             budget = budget_for(groups, previous, draft_costs)
+        if placing:
+            host_room = host_room_bytes(config)
+            placement = place_weights(
+                config,
+                units,
+                device_bytes=base_weights + budget.expert_bytes,
+                host_bytes=host_room,
+            )
+            weights += placement.device_total_bytes - base_weights
     except CapacityError as exc:
         # The facts a reader needs to choose a fix: what one token of KV and the weights cost.
         bytes_per_token = sum(g.spec.bytes_per_token() for g in groups)
@@ -606,6 +650,8 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
         sealkv_fixed_bytes=sealkv_fixed,
         embed_offloaded=embed_offloaded,
         rotary_bytes=rotary_bytes,
+        placement=placement,
+        host_room_bytes=host_room,
     )
     return plan, ops, found.baseline_reserved, previous
 
@@ -796,8 +842,11 @@ def build_engine(
     from ayaka.execution.runner import ModelRunner
     from ayaka.model_loader.loader import load_model
 
+    config = placement_config(config)
     device = config.device
     engine_plan, ops, baseline_reserved, cached_profile = _plan(config)
+    if engine_plan.placement is not None:
+        check_host_room(config, engine_plan.placement)
     has_rope_override = (
         config.rope_scaling is not None or config.yarn_factor is not None or config.auto_yarn
     )
@@ -810,8 +859,11 @@ def build_engine(
         offload_embed_to_cpu=engine_plan.embed_offloaded,
         expert_pin_mode=config.host_memory.expert_pin_mode,
         config_override=engine_plan.model_config if has_rope_override else None,
+        placement=engine_plan.placement,
     )
     configure_weight_offload(model, config, ops=ops, device=device.device)
+    if engine_plan.placement is not None:
+        choose_host_rows(model, config)
     model_config = engine_plan.model_config
     group = engine_plan.group
     groups = engine_plan.groups
@@ -842,6 +894,7 @@ def build_engine(
     storage = _kv_storage(config, engine_plan, mtp_active=mtp_active)
     kv, pools, state_pool = storage.kv, storage.pools, storage.state_pool
     state_checkpoints = storage.state_checkpoints
+    sealkv_manager = None
     try:
         service = tokenizer_service(config, model_config.vocab_size, context, tokenizer)
         speculation = build_speculation(
@@ -919,17 +972,64 @@ def build_engine(
         sealkv_manager = None
         sealkv_layer_ids: tuple[int, ...] = ()
         if isinstance(group, KVGroup) and group.spec.is_sealkv:
+            from ayaka.kvcache.lookahead_index import LookaheadCentroidIndex
             from ayaka.kvcache.sealkv import SealKVPool, SealKVSpec, sealkv_raw_ring_blocks
             from ayaka.kvcache.sealkv_manager import SealKVSessionManager
 
             sealkv_spec = SealKVSpec.from_kv_spec(group.spec)
             raw_cap = sealkv_raw_ring_blocks(sealkv_spec, running, scheduler.token_budget)
+            sealed_cap = max(2, blocks)
             sealkv_pool = SealKVPool(
                 sealkv_spec,
                 num_raw_blocks=raw_cap,
-                num_sealed_blocks=max(2, blocks),
+                num_sealed_blocks=sealed_cap,
                 device=device.device,
             )
+            if device.device_type == "cuda":
+                sealkv_pool.pin_sink_in_l2()
+            centroid_index = LookaheadCentroidIndex(
+                num_layers=sealkv_spec.num_layers,
+                max_blocks=sealed_cap,
+                num_kv_heads=sealkv_spec.num_kv_heads,
+                head_dim=sealkv_spec.head_dim,
+                device=device.device,
+            )
+            arena_log = None
+            pinned_ring = None
+            if config.host_memory.disk_kv_dir is not None:
+                from pathlib import Path
+
+                from ayaka.kvcache.io_link import ARENA_PAGE_BYTES, ArenaSealLog
+                from ayaka.memory.pinned_ring import ZeroBouncePinnedRing
+
+                arena_root = Path(config.host_memory.disk_kv_dir) / "sealkv_arena"
+                arena_bytes = max(4 * 1024 * 1024, config.host_memory.disk_kv_max_mb * 1024 * 1024)
+                arena_log = ArenaSealLog(
+                    arena_root,
+                    max_bytes=arena_bytes,
+                    enable_doorbell=(device.device_type == "cuda"),
+                )
+                sealed_block_payload = (
+                    sealkv_spec.num_layers
+                    * sealkv_spec.num_kv_heads
+                    * (sealkv_spec.k_record_bytes + sealkv_spec.v_record_bytes)
+                )
+                slot_bytes = (
+                    div_ceil(sealed_block_payload + 32, ARENA_PAGE_BYTES) * ARENA_PAGE_BYTES
+                )
+                pinned_ring = ZeroBouncePinnedRing(
+                    num_slots=16,
+                    slot_bytes=slot_bytes,
+                    register_cuda=(device.device_type == "cuda"),
+                )
+                arena_log.register_pinned_ring(pinned_ring)
+                logger.info(
+                    "SealKV L3 Arena enabled: root=%s backend=%s doorbell=%s hugepages=%s",
+                    arena_root,
+                    arena_log.backend,
+                    arena_log.io_link.has_doorbell,
+                    pinned_ring.used_hugepages,
+                )
             moe_chunk = (
                 max(kv.block_size, scheduler.token_budget // kv.block_size * kv.block_size)
                 if model_config.is_moe
@@ -944,6 +1044,10 @@ def build_engine(
                 ),
                 moe_chunk_tokens=moe_chunk,
                 enable_prefix_cache=config.cache.prefix_cache,
+                arena_log=arena_log,
+                pinned_ring=pinned_ring,
+                centroid_index=centroid_index,
+                auto_spill_to_arena=(arena_log is not None),
             )
             kv.attach_sealkv(
                 sealkv_manager,
@@ -977,6 +1081,8 @@ def build_engine(
             state_checkpoints=state_checkpoints,
             sealkv_manager=sealkv_manager,
             sealkv_layer_ids=sealkv_layer_ids,
+            piecewise_graph=device.piecewise_graph,
+            sphere_blocks=device.sphere_blocks,
             verify_scratch=verify_scratch,
             release_vision_after_prefill=(device.vision_load == "lazy"),
             speculative=spec_cfg,
@@ -1042,6 +1148,8 @@ def build_engine(
                     registry.unregister(collector)
             raise
     except BaseException:
+        if sealkv_manager is not None:
+            sealkv_manager.close()
         if kv.disk_prefix is not None:
             kv.disk_prefix.close()
         if kv.host_store is not None:

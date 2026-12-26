@@ -7,6 +7,7 @@
 #include "ayaka_dtype.cuh"
 #include "ayaka_kernels.h"
 #include "ayaka_sealkv.cuh"
+#include "ayaka_pairs.cuh"
 
 namespace {
 
@@ -15,39 +16,45 @@ using namespace ayaka::sealkv;
 constexpr int kDecodeWarps = 4;
 constexpr int kDecodeThreads = kDecodeWarps * 32;
 
-// Decode R elements of a single chunk directly from packed 4-bit codes with coalesced loads.
+// Decode R elements of a single chunk directly from packed 4-bit codes via register-shuffle LUT
+// (zero SMEM, zero bank conflicts on all SMs).
 template <int BLOCK_W, int R>
 __device__ __forceinline__ void load_lm4_chunk(
     const uint8_t* __restrict__ row_codes,
-    const float* __restrict__ smem_lm4,
+    float lut4_reg,
     int c,
     int lane,
     float (&z)[R]
 ) {
     if constexpr (R == 2) {
         uint8_t p = row_codes[c * (BLOCK_W / 2) + lane];
-        z[0] = smem_lm4[p & 0x0Fu];
-        z[1] = smem_lm4[(p >> 4) & 0x0Fu];
+        z[0] = dequantize_lm4(lut4_reg, p & 0x0Fu);
+        z[1] = dequantize_lm4(lut4_reg, (p >> 4) & 0x0Fu);
     } else if constexpr (R == 4) {
         uint16_t p = reinterpret_cast<const uint16_t*>(row_codes + c * (BLOCK_W / 2))[lane];
-        z[0] = smem_lm4[p & 0x0Fu];
-        z[1] = smem_lm4[(p >> 4) & 0x0Fu];
-        z[2] = smem_lm4[(p >> 8) & 0x0Fu];
-        z[3] = smem_lm4[(p >> 12) & 0x0Fu];
+        z[0] = dequantize_lm4(lut4_reg, p & 0x0Fu);
+        z[1] = dequantize_lm4(lut4_reg, (p >> 4) & 0x0Fu);
+        z[2] = dequantize_lm4(lut4_reg, (p >> 8) & 0x0Fu);
+        z[3] = dequantize_lm4(lut4_reg, (p >> 12) & 0x0Fu);
     } else {
         uint32_t p = reinterpret_cast<const uint32_t*>(row_codes + c * (BLOCK_W / 2))[lane];
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            z[j] = smem_lm4[(p >> (j * 4)) & 0x0Fu];
+            z[j] = dequantize_lm4(lut4_reg, (p >> (j * 4)) & 0x0Fu);
         }
     }
 }
 
-// Decode R elements of a single chunk directly from packed 2-bit codes with coalesced loads.
+// Decode R elements of a single chunk directly from packed 2-bit codes via branchless ALU select
+// (zero SMEM, zero shuffle).
+__device__ __forceinline__ float decode_lm2_alu(uint32_t code) {
+    float mag = (((code ^ (code >> 1)) & 1u) != 0u) ? 0.4527800f : 1.5104176f;
+    return ((code & 2u) != 0u) ? mag : -mag;
+}
+
 template <int BLOCK_W, int R>
 __device__ __forceinline__ void load_lm2_chunk(
     const uint8_t* __restrict__ row_codes,
-    const float* __restrict__ smem_lm2,
     int c,
     int lane,
     float (&z)[R]
@@ -55,19 +62,19 @@ __device__ __forceinline__ void load_lm2_chunk(
     if constexpr (R == 2) {
         uint8_t p = row_codes[c * (BLOCK_W / 4) + (lane >> 1)];
         int shift = (lane & 1) * 4;
-        z[0] = smem_lm2[(p >> shift) & 0x03u];
-        z[1] = smem_lm2[(p >> (shift + 2)) & 0x03u];
+        z[0] = decode_lm2_alu((p >> shift) & 0x03u);
+        z[1] = decode_lm2_alu((p >> (shift + 2)) & 0x03u);
     } else if constexpr (R == 4) {
         uint8_t p = row_codes[c * (BLOCK_W / 4) + lane];
-        z[0] = smem_lm2[p & 0x03u];
-        z[1] = smem_lm2[(p >> 2) & 0x03u];
-        z[2] = smem_lm2[(p >> 4) & 0x03u];
-        z[3] = smem_lm2[(p >> 6) & 0x03u];
+        z[0] = decode_lm2_alu(p & 0x03u);
+        z[1] = decode_lm2_alu((p >> 2) & 0x03u);
+        z[2] = decode_lm2_alu((p >> 4) & 0x03u);
+        z[3] = decode_lm2_alu((p >> 6) & 0x03u);
     } else {
         uint16_t p = reinterpret_cast<const uint16_t*>(row_codes + c * (BLOCK_W / 4))[lane];
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            z[j] = smem_lm2[(p >> (j * 2)) & 0x03u];
+            z[j] = decode_lm2_alu((p >> (j * 2)) & 0x03u);
         }
     }
 }
@@ -100,7 +107,7 @@ __device__ __forceinline__ void load_mean_chunk(
     }
 }
 
-template <int HEAD_DIM, int BLOCK_W, int CHUNKS, int K_BITS, int V_BITS, int G_TILE, bool WRITE_FINAL>
+template <int HEAD_DIM, int BLOCK_W, int CHUNKS, int KFormat, int VFormat, int G_TILE, bool WRITE_FINAL>
 __global__ void sealkv_paged_decode_stage1_kernel(
     const void* __restrict__ q,
     const void* __restrict__ raw_k,
@@ -124,6 +131,8 @@ __global__ void sealkv_paged_decode_stage1_kernel(
     float scale,
     int32_t window_size
 ) {
+    constexpr int K_BITS = KFormat % 100;
+    constexpr int V_BITS = VFormat % 100;
     constexpr int R = BLOCK_W / 32;
     const float inv_sqrt_block = rsqrtf(static_cast<float>(BLOCK_W));
     const int32_t k_blk_bytes = block_total_bytes(HEAD_DIM, K_BITS);
@@ -144,6 +153,8 @@ __global__ void sealkv_paged_decode_stage1_kernel(
     int tid = threadIdx.x;
     int warp_id = tid >> 5;
     int lane = tid & 31;
+    const uint32_t pair_k = octant32[lane];
+    const uint32_t pair_v = free16[lane & 15];
 
     int kv_len = kv_lengths[b];
     if (kv_len <= 0) {
@@ -172,22 +183,12 @@ __global__ void sealkv_paged_decode_stage1_kernel(
         return;
     }
 
-    // 80-byte zero-bank-conflict SMEM Lloyd-Max LUTs (banks 0..15 / 0..3 -> 0 bank conflicts on ALL SMs).
-    __shared__ float smem_lm4[16];
-    __shared__ float smem_lm2[4];
-    if constexpr (K_BITS == 4 || V_BITS == 4) {
-        if (tid < 16) {
-            smem_lm4[tid] = kLloydMax4[tid];
-        }
-    }
-    if constexpr (K_BITS == 2 || V_BITS == 2) {
-        if (tid < 4) {
-            smem_lm2[tid] = kLloydMax2[tid];
-        }
-    }
+    // Register-resident 4-bit Lloyd-Max LUT (0 bytes SMEM, 0 bank conflicts).
+    const float lut4_reg = (lane < 16) ? kLloydMax4[lane] : 0.0f;
+    // Shared unrotated scaled queries (eliminates per-token FWHT on raw sink/window K blocks).
+    __shared__ float smem_q_raw[G_TILE][HEAD_DIM];
     // Stage block scores in SMEM to prevent register spills across G_TILE query heads.
     __shared__ float smem_scores[kDecodeWarps][G_TILE][kBlockSize];
-    __syncthreads();
 
     int win_start = (window_size > 0 && kv_len > window_size) ? (kv_len - window_size) : 0;
     int first_blk = win_start / kBlockSize;
@@ -200,10 +201,29 @@ __global__ void sealkv_paged_decode_stage1_kernel(
         blk_end = last_blk + 1;
     }
 
+    // Fast exit for idle splits when kv_len is shorter than num_splits blocks.
+    if (blk_start >= blk_end) {
+        if constexpr (!WRITE_FINAL) {
+            #pragma unroll
+            for (int g = 0; g < G_TILE; ++g) {
+                int64_t p_idx = (static_cast<int64_t>(b) * num_heads + (h_base + g)) * num_splits + split_id;
+                if (tid == 0) {
+                    partial_m[p_idx] = -FLT_MAX;
+                    partial_l[p_idx] = 0.0f;
+                }
+                float* po = partial_o + p_idx * HEAD_DIM;
+                for (int d = tid; d < HEAD_DIM; d += kDecodeThreads) {
+                    po[d] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
+
     int group_size = num_heads / num_kv_heads;
     int kv_h = h_base / group_size;
 
-    // Load G_TILE query heads ONCE into the unified rotated frame (eliminates q_raw & o_raw completely!).
+    // Load G_TILE query heads ONCE into both smem_q_raw (for zero-FWHT raw blocks) and q_rot.
     float q_rot[G_TILE][CHUNKS][R];
     #pragma unroll
     for (int g = 0; g < G_TILE; ++g) {
@@ -214,7 +234,11 @@ __global__ void sealkv_paged_decode_stage1_kernel(
             #pragma unroll
             for (int j = 0; j < R; ++j) {
                 int col = chunk_off + j;
-                q_rot[g][c][j] = ayaka::load_as_f32(q, q_base + col, dtype) * scale * signs[col];
+                float q_scaled = ayaka::load_as_f32(q, q_base + col, dtype) * scale;
+                if (warp_id == 0) {
+                    smem_q_raw[g][col] = q_scaled;
+                }
+                q_rot[g][c][j] = q_scaled * signs[col];
             }
             fwht_warp_block<R>(q_rot[g][c], lane);
             #pragma unroll
@@ -223,6 +247,7 @@ __global__ void sealkv_paged_decode_stage1_kernel(
             }
         }
     }
+    __syncthreads();
 
     float m_w[G_TILE];
     float l_w[G_TILE];
@@ -311,10 +336,12 @@ __global__ void sealkv_paged_decode_stage1_kernel(
                 #pragma unroll
                 for (int c = 0; c < CHUNKS; ++c) {
                     float z_k[R];
-                    if constexpr (K_BITS == 4) {
-                        load_lm4_chunk<BLOCK_W, R>(row_codes, smem_lm4, c, lane, z_k);
+                    if constexpr (KFormat >= 100) {
+                        load_pairs<K_BITS>(row_codes, pair_k, c * BLOCK_W + lane * R, z_k);
+                    } else if constexpr (K_BITS == 4) {
+                        load_lm4_chunk<BLOCK_W, R>(row_codes, lut4_reg, c, lane, z_k);
                     } else {
-                        load_lm2_chunk<BLOCK_W, R>(row_codes, smem_lm2, c, lane, z_k);
+                        load_lm2_chunk<BLOCK_W, R>(row_codes, c, lane, z_k);
                     }
                     #pragma unroll
                     for (int g = 0; g < G_TILE; ++g) {
@@ -335,7 +362,11 @@ __global__ void sealkv_paged_decode_stage1_kernel(
             }
             __syncwarp();
 
-            // 3. Single block-level online softmax rescale per head.
+            // 3. Single block-level online softmax rescale + warp-parallel exp (1 SFU op per head!).
+            const __half* v_scales = reinterpret_cast<const __half*>(v_rec + v_scales_off);
+            float a_v_lane = (lane >= tok_lo && lane < tok_hi) ? __half2float(v_scales[lane]) : 0.0f;
+            float wa_lane[G_TILE];
+            float p_blk_sum[G_TILE];
             #pragma unroll
             for (int g = 0; g < G_TILE; ++g) {
                 float new_m = fmaxf(m_w[g], m_blk[g]);
@@ -349,34 +380,32 @@ __global__ void sealkv_paged_decode_stage1_kernel(
                 }
                 l_w[g] *= alpha;
                 m_w[g] = new_m;
+                float w_l = (lane >= tok_lo && lane < tok_hi)
+                    ? __expf(smem_scores[warp_id][g][lane] - new_m)
+                    : 0.0f;
+                p_blk_sum[g] = warp_reduce_sum(w_l);
+                l_w[g] += p_blk_sum[g];
+                wa_lane[g] = w_l * a_v_lane;
             }
 
             // 4. Accumulate compressed V residuals (decoded ONCE per token for all G_TILE heads!) + rank-1 BMS V-mean.
-            const __half* v_scales = reinterpret_cast<const __half*>(v_rec + v_scales_off);
-            float p_blk_sum[G_TILE];
-            #pragma unroll
-            for (int g = 0; g < G_TILE; ++g) {
-                p_blk_sum[g] = 0.0f;
-            }
-
             #pragma unroll 1
             for (int t = tok_lo; t < tok_hi; ++t) {
-                float a_v = __half2float(v_scales[t]);
                 float wa[G_TILE];
                 #pragma unroll
                 for (int g = 0; g < G_TILE; ++g) {
-                    float w = __expf(smem_scores[warp_id][g][t] - m_w[g]);
-                    p_blk_sum[g] += w;
-                    wa[g] = w * a_v;
+                    wa[g] = __shfl_sync(0xFFFFFFFFu, wa_lane[g], t);
                 }
                 const uint8_t* row_codes = v_rec + t * v_row_bytes;
                 #pragma unroll
                 for (int c = 0; c < CHUNKS; ++c) {
                     float z_v[R];
-                    if constexpr (V_BITS == 4) {
-                        load_lm4_chunk<BLOCK_W, R>(row_codes, smem_lm4, c, lane, z_v);
+                    if constexpr (VFormat >= 100) {
+                        load_pairs<V_BITS>(row_codes, pair_v, c * BLOCK_W + lane * R, z_v);
+                    } else if constexpr (V_BITS == 4) {
+                        load_lm4_chunk<BLOCK_W, R>(row_codes, lut4_reg, c, lane, z_v);
                     } else {
-                        load_lm2_chunk<BLOCK_W, R>(row_codes, smem_lm2, c, lane, z_v);
+                        load_lm2_chunk<BLOCK_W, R>(row_codes, c, lane, z_v);
                     }
                     #pragma unroll
                     for (int g = 0; g < G_TILE; ++g) {
@@ -386,11 +415,6 @@ __global__ void sealkv_paged_decode_stage1_kernel(
                         }
                     }
                 }
-            }
-
-            #pragma unroll
-            for (int g = 0; g < G_TILE; ++g) {
-                l_w[g] += p_blk_sum[g];
             }
 
             float mv_hat = __half2float(*reinterpret_cast<const __half*>(v_rec + v_mean_scale_off));
@@ -411,7 +435,7 @@ __global__ void sealkv_paged_decode_stage1_kernel(
             }
         } else {
             // === COLD PATH: Raw BF16/FP16/FP32 Sink or Recent-Window block ===
-            // Rotate loaded K and V ONCE into the unified rotated frame, shared across all G_TILE heads.
+            // Zero FWHT for raw K (dot directly with smem_q_raw); ONE FWHT per 16-token block for V!
             int64_t phys_raw = static_cast<int64_t>(entry);
             for (int t = tok_lo; t < tok_hi; ++t) {
                 int64_t kv_base = (raw_layout == AYAKA_LAYOUT_NHD)
@@ -424,23 +448,17 @@ __global__ void sealkv_paged_decode_stage1_kernel(
                 }
                 #pragma unroll
                 for (int c = 0; c < CHUNKS; ++c) {
-                    float k_rot[R];
                     int chunk_off = c * BLOCK_W + lane * R;
+                    float k_val[R];
                     #pragma unroll
                     for (int j = 0; j < R; ++j) {
-                        int col = chunk_off + j;
-                        k_rot[j] = ayaka::load_as_f32(raw_k, kv_base + col, dtype) * signs[col];
-                    }
-                    fwht_warp_block<R>(k_rot, lane);
-                    #pragma unroll
-                    for (int j = 0; j < R; ++j) {
-                        k_rot[j] *= inv_sqrt_block;
+                        k_val[j] = ayaka::load_as_f32(raw_k, kv_base + chunk_off + j, dtype);
                     }
                     #pragma unroll
                     for (int g = 0; g < G_TILE; ++g) {
                         #pragma unroll
                         for (int j = 0; j < R; ++j) {
-                            dots[g] += q_rot[g][c][j] * k_rot[j];
+                            dots[g] += smem_q_raw[g][chunk_off + j] * k_val[j];
                         }
                     }
                 }
@@ -455,6 +473,7 @@ __global__ void sealkv_paged_decode_stage1_kernel(
             }
             __syncwarp();
 
+            float w_lane[G_TILE];
             #pragma unroll
             for (int g = 0; g < G_TILE; ++g) {
                 float new_m = fmaxf(m_w[g], m_blk[g]);
@@ -468,39 +487,53 @@ __global__ void sealkv_paged_decode_stage1_kernel(
                 }
                 l_w[g] *= alpha;
                 m_w[g] = new_m;
+                float w_l = (lane >= tok_lo && lane < tok_hi)
+                    ? __expf(smem_scores[warp_id][g][lane] - new_m)
+                    : 0.0f;
+                w_lane[g] = w_l;
+                l_w[g] += warp_reduce_sum(w_l);
             }
 
-            for (int t = tok_lo; t < tok_hi; ++t) {
-                int64_t kv_base = (raw_layout == AYAKA_LAYOUT_NHD)
-                    ? (((phys_raw * kBlockSize + t) * num_kv_heads + kv_h) * HEAD_DIM)
-                    : (((phys_raw * num_kv_heads + kv_h) * kBlockSize + t) * HEAD_DIM);
-                float ws[G_TILE];
+            // Accumulate weighted raw V across the block per chunk, then rotate ONCE by linearity of RHT!
+            #pragma unroll
+            for (int c = 0; c < CHUNKS; ++c) {
+                int chunk_off = c * BLOCK_W + lane * R;
+                float v_acc[G_TILE][R];
                 #pragma unroll
                 for (int g = 0; g < G_TILE; ++g) {
-                    float w = __expf(smem_scores[warp_id][g][t] - m_w[g]);
-                    ws[g] = w;
-                    l_w[g] += w;
-                }
-                #pragma unroll
-                for (int c = 0; c < CHUNKS; ++c) {
-                    float v_rot[R];
-                    int chunk_off = c * BLOCK_W + lane * R;
                     #pragma unroll
                     for (int j = 0; j < R; ++j) {
-                        int col = chunk_off + j;
-                        v_rot[j] = ayaka::load_as_f32(raw_v, kv_base + col, dtype) * signs[col];
+                        v_acc[g][j] = 0.0f;
                     }
-                    fwht_warp_block<R>(v_rot, lane);
+                }
+                for (int t = tok_lo; t < tok_hi; ++t) {
+                    int64_t kv_base = (raw_layout == AYAKA_LAYOUT_NHD)
+                        ? (((phys_raw * kBlockSize + t) * num_kv_heads + kv_h) * HEAD_DIM)
+                        : (((phys_raw * num_kv_heads + kv_h) * kBlockSize + t) * HEAD_DIM);
+                    float v_val[R];
                     #pragma unroll
                     for (int j = 0; j < R; ++j) {
-                        v_rot[j] *= inv_sqrt_block;
+                        v_val[j] = ayaka::load_as_f32(raw_v, kv_base + chunk_off + j, dtype);
                     }
                     #pragma unroll
                     for (int g = 0; g < G_TILE; ++g) {
+                        float w = __shfl_sync(0xFFFFFFFFu, w_lane[g], t);
                         #pragma unroll
                         for (int j = 0; j < R; ++j) {
-                            o_rot[g][c][j] += ws[g] * v_rot[j];
+                            v_acc[g][j] += w * v_val[j];
                         }
+                    }
+                }
+                #pragma unroll
+                for (int g = 0; g < G_TILE; ++g) {
+                    #pragma unroll
+                    for (int j = 0; j < R; ++j) {
+                        v_acc[g][j] *= signs[chunk_off + j];
+                    }
+                    fwht_warp_block<R>(v_acc[g], lane);
+                    #pragma unroll
+                    for (int j = 0; j < R; ++j) {
+                        o_rot[g][c][j] += v_acc[g][j] * inv_sqrt_block;
                     }
                 }
             }
@@ -750,6 +783,14 @@ void dispatch_gtile(
             );
             return;
         }
+        if ((group_size % 3) == 0) {
+            launch_sealkv_splitkv<HEAD_DIM, BLOCK_W, CHUNKS, K_BITS, V_BITS, 3>(
+                q, raw_k, raw_v, sealed_k, sealed_v, signs, block_table, kv_lengths, sinks,
+                partial_o, partial_m, partial_l, out, batch, num_heads, num_kv_heads,
+                max_blocks, num_splits, raw_layout, dtype, scale, window_size, cu_stream
+            );
+            return;
+        }
     }
     if ((group_size % 2) == 0) {
         launch_sealkv_splitkv<HEAD_DIM, BLOCK_W, CHUNKS, K_BITS, V_BITS, 2>(
@@ -804,6 +845,14 @@ int32_t dispatch_bits(
     }
     if (k_bits == 4 && v_bits == 2) {
         dispatch_gtile<HEAD_DIM, BLOCK_W, CHUNKS, 4, 2>(
+            q, raw_k, raw_v, sealed_k, sealed_v, signs, block_table, kv_lengths, sinks,
+            partial_o, partial_m, partial_l, out, batch, num_heads, num_kv_heads,
+            max_blocks, num_splits, raw_layout, dtype, scale, window_size, cu_stream
+        );
+        return 0;
+    }
+    if (k_bits == 104 && v_bits == 102) {
+        dispatch_gtile<HEAD_DIM, BLOCK_W, CHUNKS, 104, 102>(
             q, raw_k, raw_v, sealed_k, sealed_v, signs, block_table, kv_lengths, sinks,
             partial_o, partial_m, partial_l, out, batch, num_heads, num_kv_heads,
             max_blocks, num_splits, raw_layout, dtype, scale, window_size, cu_stream

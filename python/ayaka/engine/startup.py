@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 from ayaka.core.errors import ConfigError
 from ayaka.engine.profile import (
+    WEIGHT_CACHE_BUFFERS,
     ProfileKey,
     StartupProfile,
     StartupReport,
@@ -36,16 +37,6 @@ __all__ = ["sampled_rows", "startup_run", "verify_buckets"]
 
 logger = logging.getLogger(__name__)
 
-_EXPERT_CACHE_BUFFERS = frozenset(
-    {
-        "_expert_gate_up_cache",
-        "_expert_down_cache",
-        "_expert_gate_up_scale_cache",
-        "_expert_down_scale_cache",
-        "_expert_slot_table_cache",
-    }
-)
-
 
 def _live_device_weights_bytes(runner: ModelRunner, device: Device, fallback: int) -> int:
     """Actual parameter + resident vision + expert-cache bytes allocated on ``device``."""
@@ -60,7 +51,7 @@ def _live_device_weights_bytes(runner: ModelRunner, device: Device, fallback: in
         total += sum(
             buf.nbytes
             for name, buf in model.named_buffers()
-            if name in _EXPERT_CACHE_BUFFERS and buf.device.type == dev_type
+            if name in WEIGHT_CACHE_BUFFERS and buf.device.type == dev_type
         )
     return int(total)
 
@@ -229,7 +220,7 @@ def startup_run(
         )
 
     captured = ()
-    paged = config.host_memory.paged_expert_slots > 0
+    paged = config.host_memory.paged_expert_slots > 0 or config.host_memory.places_weights
     limit = paged_graph_rows(runner.model) if paged else None
     if limit is not None:
         buckets = tuple(bucket for bucket in buckets if bucket <= limit)
@@ -241,7 +232,7 @@ def startup_run(
                 "CUDA graphs cannot be used with this paged expert configuration; "
                 "pass --no-cuda-graph",
             )
-        logger.info("CUDA Graph disabled for dynamic paged expert transfers")
+        logger.info("CUDA graphs are off: the host has to act inside the layers of a step")
     elif config.device.uses_cuda_graph and buckets:
         windows = tuple(
             rows

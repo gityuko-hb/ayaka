@@ -1,15 +1,10 @@
-"""Piecewise CUDA Graphs with shared memory pools for ``DECODE``, ``VERIFY``, and ``MIXED`` steps.
-
-Captures stable-geometry model segments (RMSNorm, QKV projection, RoPE, FFN/MLP,
-LM head, branchless sampling) into CUDA graphs sharing a single memory pool
-(``torch.cuda.graph_pool_handle()``), while executing variable-length ragged
-attention eagerly between segments for ``MIXED`` / chunked prefill steps.
-"""
+"""Shared-pool CUDA Graph segments with live hooks for ragged attention."""
 
 from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -20,8 +15,12 @@ from ayaka.utils.gc_control import paused_gc
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
+    from ayaka.layers.context import ForwardContext
+    from ayaka.models.llama import LlamaForCausalLM
+
 __all__ = [
     "PiecewiseBucketStats",
+    "PiecewiseDecoder",
     "PiecewiseGraphRunner",
     "PiecewiseSegment",
 ]
@@ -58,9 +57,8 @@ class _CapturedPiecewise:
 class PiecewiseGraphRunner:
     """Manages shared-pool full and piecewise CUDA Graphs across token/batch buckets.
 
-    All buckets are captured largest-first into ONE shared CUDA graph memory pool
-    so smaller buckets reuse the private scratchpad memory of the largest bucket,
-    cutting graph VRAM overhead by ~40-50% on memory-constrained GPUs (e.g. 4 GB).
+    Buckets captured on demand reuse transient allocations on a single stream.
+    Callers must keep live inter-segment outputs outside that scratch pool.
     """
 
     def __init__(self, *, device: torch.device | str) -> None:
@@ -71,7 +69,10 @@ class PiecewiseGraphRunner:
                 "GRAPH_NEEDS_CUDA",
                 f"PiecewiseGraphRunner requires a CUDA device, got {self._device}",
             )
-        self._pool: Any = torch.cuda.graph_pool_handle()
+        with torch.cuda.device(self._device):
+            self._scratch = torch.cuda.MemPool()
+            self._capture_stream = torch.cuda.Stream(device=self._device)
+        self._pool: Any = self._scratch.id
         self._full_graphs: dict[tuple[str, int], Any] = {}
         self._piecewise_graphs: dict[tuple[str, int], _CapturedPiecewise] = {}
         self._stats: list[PiecewiseBucketStats] = []
@@ -164,19 +165,22 @@ class PiecewiseGraphRunner:
         before = torch.cuda.memory_reserved(self._device)
         t0 = time.perf_counter()
 
-        # Warm up every segment + interleaved attention hook eagerly
-        for _ in range(_WARMUP_STEPS):
-            for idx, seg in enumerate(segments):
-                seg.fn()
-                if idx < len(between_hooks):
-                    between_hooks[idx]()
+        # Prime the same allocator pool and stream used by the actual captures.
+        # Hooks stay outside the pool because their outputs can outlive a segment.
+        with torch.cuda.stream(self._capture_stream):
+            for _ in range(_WARMUP_STEPS):
+                for idx, seg in enumerate(segments):
+                    with torch.cuda.use_mem_pool(self._scratch, device=self._capture_stream.device):
+                        seg.fn()
+                    if idx < len(between_hooks):
+                        between_hooks[idx]()
         torch.cuda.synchronize(self._device)
 
         captured: list[Any] = []
         with paused_gc():
             for seg in segments:
                 g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g, pool=self._pool):
+                with torch.cuda.graph(g, pool=self._pool, stream=self._capture_stream):
                     seg.fn()
                 captured.append(g)
         torch.cuda.synchronize(self._device)
@@ -219,3 +223,68 @@ class PiecewiseGraphRunner:
             graph.replay()
             if idx < len(between_hooks):
                 between_hooks[idx]()
+
+
+class PiecewiseDecoder:
+    """Dense Llama-family execution. All KV writes and sampling stay outside capture.
+
+    Only the live prefix is passed to attention. Persistent activation buffers
+    live outside the private graph pool. Warmup and capture never touch KV.
+    """
+
+    def __init__(self, model: LlamaForCausalLM, max_rows: int, device: torch.device) -> None:
+        self.model = model
+        self.blocks = model.decoder_blocks()
+        self.runner = PiecewiseGraphRunner(device=device)
+        self.tokens = torch.zeros(max_rows, dtype=torch.long, device=device)
+        self.hidden = torch.zeros(
+            (max_rows, model.config.hidden_size),
+            dtype=model.compute_dtype.torch_dtype,
+            device=device,
+        )
+        self.residual = torch.zeros_like(self.hidden)
+        self.replays = 0
+
+    def _capture(self, bucket: int) -> None:
+        h = self.hidden[:bucket]
+        r = self.residual[:bucket]
+        layers = self.blocks
+
+        def start() -> None:
+            r.copy_(self.model.embed_tokens(self.tokens[:bucket]))
+            h.copy_(layers[0].input_layernorm(r))
+
+        def after(index: int) -> None:
+            block = layers[index]
+            block.post_attention_layernorm.fused_add(h, r)
+            h.copy_(block.mlp(h))
+            if index + 1 < len(layers):
+                layers[index + 1].input_layernorm.fused_add(h, r)
+            else:
+                self.model.norm.fused_add(h, r)
+
+        segments = [PiecewiseSegment("embed", start)]
+        segments.extend(PiecewiseSegment(f"mlp.{i}", partial(after, i)) for i in range(len(layers)))
+        self.runner.capture_piecewise("mixed", bucket, segments)
+
+    def forward(self, ids: torch.Tensor, context: ForwardContext) -> torch.Tensor:
+        n = ids.numel()
+        if n == 0:
+            return self.hidden[:0].clone()
+        if n > self.tokens.numel():
+            return self.model(ids, context)
+        bucket = min(1 << (n - 1).bit_length(), self.tokens.numel())
+        if not self.runner.has_piecewise("mixed", bucket):
+            self._capture(bucket)
+        self.tokens[:n].copy_(ids)
+        self.tokens[n:bucket].zero_()
+
+        def attention(index: int) -> None:
+            active = self.hidden[:n]
+            active.copy_(self.blocks[index].attn(active, context))
+
+        self.runner.replay_piecewise(
+            "mixed", bucket, tuple(partial(attention, i) for i in range(len(self.model.layers)))
+        )
+        self.replays += 1
+        return self.hidden[:n].clone()

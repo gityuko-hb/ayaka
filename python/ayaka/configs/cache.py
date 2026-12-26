@@ -22,13 +22,22 @@ from ayaka.utils.validation import require_bool, require_int, require_number
 
 __all__ = ["CacheConfig", "KVDtypeMode", "StateCheckpointPolicy"]
 
-type KVDtypeMode = Literal["auto", "fp8", "sealkv_k4v4", "sealkv_k4v2", "sealkv_k2v2"]
+type KVDtypeMode = Literal[
+    "auto", "fp8", "sealkv_k4v4", "sealkv_k4v2", "sealkv_k2v2", "sealkv_v2_k4v2"
+]
 """KV cache storage dtype policy: ``"auto"``, ``"fp8"``, or SealKV 4/2-bit codecs."""
 
 type StateCheckpointPolicy = Literal["fixed", "adaptive"]
 """Recurrent state checkpoint placement policy: ``"fixed"`` stride or ``"adaptive"``."""
 
-_KV_DTYPE_MODES: Final = ("auto", "fp8", "sealkv_k4v4", "sealkv_k4v2", "sealkv_k2v2")
+_KV_DTYPE_MODES: Final = (
+    "auto",
+    "fp8",
+    "sealkv_k4v4",
+    "sealkv_k4v2",
+    "sealkv_k2v2",
+    "sealkv_v2_k4v2",
+)
 _STATE_CHECKPOINT_POLICIES: Final = ("fixed", "adaptive")
 
 
