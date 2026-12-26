@@ -1,0 +1,159 @@
+"""The gated delta prefill in chunks, and a decode step on a GPU, against a token loop in FP64."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+torch: Any = pytest.importorskip("torch")
+
+from ayaka.ops.backends.torch import linear_attention  # noqa: E402
+from ayaka.ops.backends.torch.linear_attention import (  # noqa: E402
+    causal_conv1d,
+    gated_delta_rule,
+)
+
+KEY_HEADS, VALUE_HEADS, DIM = 4, 8, 32
+
+
+def _inputs(rows: int, *, dtype: Any, device: str, seed: int) -> tuple[Any, Any, Any, Any]:
+    """Queries, keys, values and learning rates of ``rows`` tokens."""
+    torch.manual_seed(seed)
+    q, k = (torch.randn(rows, KEY_HEADS, DIM, dtype=dtype, device=device) for _ in range(2))
+    v = torch.randn(rows, VALUE_HEADS, DIM, dtype=dtype, device=device)
+    return q, k, v, torch.sigmoid(torch.randn(rows, VALUE_HEADS, device=device))
+
+
+def _token_loop(
+    inputs: tuple[Any, Any, Any, Any], g: Any, state: Any, rows: slice = slice(None)
+) -> tuple[Any, Any]:
+    """The recurrence over ``rows`` one token at a time: the outputs and the last state."""
+    q, k, v, beta, g = (t[rows].double().cpu() for t in (*inputs, g))
+    state = state.double().cpu()
+    repeat = VALUE_HEADS // KEY_HEADS
+    q = q * torch.rsqrt((q * q).sum(-1, keepdim=True) + 1e-6) * DIM**-0.5
+    k = k * torch.rsqrt((k * k).sum(-1, keepdim=True) + 1e-6)
+    q, k = q.repeat_interleave(repeat, dim=1), k.repeat_interleave(repeat, dim=1)
+    out = []
+    for t in range(q.shape[0]):
+        state = state * torch.exp(g[t])[:, None, None]
+        error = v[t] - torch.einsum("hk,hkv->hv", k[t], state)
+        state = state + beta[t][:, None, None] * torch.einsum("hk,hv->hkv", k[t], error)
+        out.append(torch.einsum("hk,hkv->hv", q[t], state))
+    return torch.stack(out), state
+
+
+def _run(inputs: Any, g: Any, state: Any, slots: list[int], offsets: list[int] | None) -> Any:
+    q, k, v, beta = inputs
+    out = torch.empty_like(v)
+    gated_delta_rule(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        state,
+        torch.tensor(slots, dtype=torch.int32, device=q.device),
+        torch.tensor(offsets or [], dtype=torch.int32, device=q.device),
+        is_prefill=offsets is not None,
+        scale=None,
+        use_qk_l2norm=True,
+        out=out,
+    )
+    return out
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("rows", [8, 64, 95, 193])
+@pytest.mark.parametrize("sharpest", [0.01, 8.0, 60.0])
+def test_a_chunked_prefill_equals_the_token_loop(rows: int, sharpest: float) -> None:
+    inputs = _inputs(rows, dtype=torch.float32, device="cpu", seed=rows)
+    g = -torch.rand(rows, VALUE_HEADS) * sharpest
+    state = torch.randn(3, VALUE_HEADS, DIM, DIM) * 0.25
+    expected, last = _token_loop(inputs, g, state[2])
+    untouched = state[1].clone()
+    out = _run(inputs, g, state, [2], [0, rows])
+    torch.testing.assert_close(out.double(), expected, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(state[2].double(), last, atol=2e-5, rtol=2e-5)
+    assert torch.equal(state[1], untouched)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("growth", "chunked"), [(0.5, True), (0.7, False)])
+def test_a_growing_state_is_chunked_only_while_it_cannot_overflow(
+    monkeypatch: pytest.MonkeyPatch, growth: float, chunked: bool
+) -> None:
+    calls: list[int] = []
+    original = linear_attention._gdn_prefill_chunked
+
+    def counted(*args: Any) -> Any:
+        calls.append(int(args[0].shape[0]))
+        return original(*args)
+
+    monkeypatch.setattr(linear_attention, "_gdn_prefill_chunked", counted)
+    inputs = _inputs(96, dtype=torch.float32, device="cpu", seed=5)
+    g = (torch.rand(96, VALUE_HEADS) * 2 - 1) * growth
+    g[0, 0] = growth
+    state = torch.randn(2, VALUE_HEADS, DIM, DIM) * 0.1
+    expected, last = _token_loop(inputs, g, state[1])
+    out = _run(inputs, g, state, [1], [0, 96])
+    assert bool(calls) == chunked
+    torch.testing.assert_close(out.double(), expected, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(state[1].double(), last, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.unit
+def test_requests_of_one_step_keep_their_own_state() -> None:
+    inputs = _inputs(80, dtype=torch.float32, device="cpu", seed=9)
+    g = -torch.rand(80, VALUE_HEADS)
+    state = torch.randn(4, VALUE_HEADS, DIM, DIM) * 0.1
+    start = state.clone()
+    out = _run(inputs, g, state, [3, 0, 1], [0, 70, 75, 80])  # chunked, padding, token loop
+    for slot, begin, end in ((3, 0, 70), (1, 75, 80)):
+        expected, last = _token_loop(inputs, g, start[slot], slice(begin, end))
+        torch.testing.assert_close(out[begin:end].double(), expected, atol=2e-5, rtol=2e-5)
+        torch.testing.assert_close(state[slot].double(), last, atol=2e-5, rtol=2e-5)
+    assert not out[70:75].any()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("rows", [257, 1024])
+def test_a_chunked_prefill_on_a_gpu_equals_the_token_loop(rows: int) -> None:
+    inputs = _inputs(rows, dtype=torch.bfloat16, device="cuda", seed=7)
+    g = -torch.rand(rows, VALUE_HEADS, device="cuda") * 2.0
+    state = torch.randn(2, VALUE_HEADS, DIM, DIM, device="cuda") * 0.1
+    expected, last = _token_loop(inputs, g, state[1])
+    out = _run(inputs, g, state, [1], [0, rows])
+    # The output is rounded to BF16; the state stays in FP32.
+    torch.testing.assert_close(out.double().cpu(), expected, atol=4e-3, rtol=4e-3)
+    torch.testing.assert_close(state[1].double().cpu(), last, atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.gpu
+@pytest.mark.filterwarnings("ignore:.*AnnAssign.*:DeprecationWarning")
+def test_a_decode_step_of_the_torch_backend_on_a_gpu() -> None:
+    pytest.importorskip("triton")
+    inputs = _inputs(2, dtype=torch.bfloat16, device="cuda", seed=61)
+    g = -torch.rand(2, VALUE_HEADS, device="cuda") * 0.5
+    state = torch.randn(3, VALUE_HEADS, DIM, DIM, device="cuda") * 0.1
+    start = state.clone()
+    out = _run(inputs, g, state, [1, 2], None)
+    for row in range(2):
+        expected, last = _token_loop(inputs, g, start[row + 1], slice(row, row + 1))
+        actual = out[row : row + 1].double().cpu()
+        torch.testing.assert_close(actual, expected, atol=4e-3, rtol=4e-3)
+        torch.testing.assert_close(state[row + 1].double().cpu(), last, atol=2e-5, rtol=2e-5)
+
+    channels, width = 256, 4
+    x = torch.randn(2, channels, dtype=torch.bfloat16, device="cuda")
+    weight = torch.randn(channels, width, dtype=torch.bfloat16, device="cuda")
+    conv_state = torch.randn(3, channels, width, dtype=torch.bfloat16, device="cuda")
+    shifted = torch.cat([conv_state[1:, :, 1:], x.unsqueeze(-1)], dim=-1)
+    out = torch.empty_like(x)
+    none = torch.empty(0, dtype=torch.int32, device="cuda")
+    slots = torch.tensor([1, 2], dtype=torch.int32, device="cuda")
+    causal_conv1d(x, weight, conv_state, slots, none, is_prefill=False, out=out)
+    expected = torch.nn.functional.silu((shifted.double() * weight.double()).sum(-1))
+    torch.testing.assert_close(out.double(), expected, atol=2e-2, rtol=2e-2)
+    assert torch.equal(conv_state[1:], shifted)
