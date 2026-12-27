@@ -627,6 +627,9 @@ class Qwen3_5ForConditionalGeneration(CausalLM):  # noqa: N801 -- matches Huggin
     def compute_logits(self, hidden_rows: torch.Tensor) -> torch.Tensor:
         return self.lm_head(hidden_rows)
 
+    def plain_head_weight(self) -> torch.Tensor | None:
+        return self.lm_head.plain_weight()
+
     def has_vision_tower(self) -> bool:
         return self._vision.has_tower
 

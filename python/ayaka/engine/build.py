@@ -43,6 +43,7 @@ from ayaka.engine._plan_helpers import (
     free_device_bytes,
     library_versions,
     max_running,
+    pruned_head_bytes,
     release_cached_device_memory,
     resolve_kv_codec,
     resolve_serving_model_config,
@@ -518,6 +519,7 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
     else:
         base_weights = stored[0]
     weights = base_weights + (vision_weights if device.vision_load == "eager" else 0)
+    weights += pruned_head_bytes(model, config)
     rotary_bytes = rotary_buffer_bytes(model)
     is_sealkv = isinstance(group, KVGroup) and group.spec.is_sealkv
     sealkv_fixed = 0
@@ -897,6 +899,8 @@ def build_engine(
         config_override=engine_plan.model_config if has_rope_override else None,
         placement=engine_plan.placement,
     )
+    if device.pruned_head:
+        model.build_pruned_head()
     offload = configure_weight_offload(
         model,
         config,

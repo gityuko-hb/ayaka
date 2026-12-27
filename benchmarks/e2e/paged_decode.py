@@ -108,6 +108,7 @@ def _config(args: argparse.Namespace) -> EngineConfig:
             backends=tuple(args.backends.split(",")),
             cuda_graph=True,
             graph_buckets=(1,),
+            pruned_head=args.pruned_head,
         ),
         cache=CacheConfig(
             memory_ratio=args.memory_ratio,
@@ -147,6 +148,7 @@ def main() -> None:
     parser.add_argument("--expert-pin-mode", choices=("auto", "staging", "all"), default="all")
     parser.add_argument("--drafts", type=int, default=0, help="tokens the prediction layer drafts")
     parser.add_argument("--draft-vocab", type=int, default=0, help="rows of the draft head, 0: all")
+    parser.add_argument("--pruned-head", action="store_true", help="index the output head")
     parser.add_argument("--kv-dtype", default="auto")
     parser.add_argument("--chunk", type=int, default=2048, help="prompt tokens per step")
     parser.add_argument("--memory-ratio", type=float, default=0.95)
