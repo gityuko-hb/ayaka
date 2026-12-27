@@ -1737,6 +1737,8 @@ def gather_host_rows(table: Tensor, ids: Tensor, out: Tensor) -> bool:
     if rc != 0:
         raise BackendError(f"ayaka_gather_host_rows failed with status {rc}")
     return True
+
+
 def has_gdn_verify() -> bool:
     """Whether the library has every kernel of a GDN verify window and of its delayed commit."""
     lib = _require_lib()

@@ -40,6 +40,12 @@ from ayaka.execution.drafts import (
 )
 from ayaka.execution.graph import GraphRunner
 from ayaka.execution.inputs import InputBuilder
+from ayaka.execution.layer_grouped_prefill import (
+    LayerGroup,
+    LayerGroupedPrefillPlan,
+    plan_layer_grouped_prefill,
+    run_layer_grouped_prefill,
+)
 from ayaka.execution.measurement import draw_for_measurement
 from ayaka.execution.multimodal import prepare_multimodal_inputs
 from ayaka.execution.piecewise_graph import PiecewiseDecoder
@@ -60,7 +66,7 @@ from ayaka.utils.torch_memory import empty_cache
 from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping, Sequence
+    from collections.abc import Callable, Collection, Mapping, Sequence
 
     import numpy as np
     from numpy.typing import NDArray
@@ -195,6 +201,7 @@ class ModelRunner:
         self._graph: GraphRunner | None = None
         self.piecewise: PiecewiseDecoder | None = None
         if piecewise_graph and self._device.type == "cuda":
+            from ayaka.layers.ffn.moe import paged_experts
             from ayaka.models.llama import LlamaForCausalLM
             from ayaka.models.qwen2 import Qwen2ForCausalLM
             from ayaka.models.qwen3 import Qwen3ForCausalLM
@@ -203,16 +210,22 @@ class ModelRunner:
                 Qwen3_5MoeForConditionalGeneration,
             )
 
-            if isinstance(
-                model,
-                (
-                    LlamaForCausalLM,
-                    Qwen2ForCausalLM,
-                    Qwen3ForCausalLM,
-                    Qwen3_5ForConditionalGeneration,
-                    Qwen3_5MoeForConditionalGeneration,
-                ),
-            ) and len(model.layers):
+            # Never capture PiecewiseDecoder when experts are paged off-GPU: PagedExpertPool
+            # host staging inside a piecewise MLP graph segment would fail CUDA Graph capture.
+            if (
+                isinstance(
+                    model,
+                    (
+                        LlamaForCausalLM,
+                        Qwen2ForCausalLM,
+                        Qwen3ForCausalLM,
+                        Qwen3_5ForConditionalGeneration,
+                        Qwen3_5MoeForConditionalGeneration,
+                    ),
+                )
+                and len(model.layers)
+                and paged_experts(model) is None
+            ):
                 self.piecewise = PiecewiseDecoder(model, max_rows, self._device)
         if sphere_blocks:
             if self._sealkv_manager is None:
@@ -970,6 +983,53 @@ class ModelRunner:
             logprobs=tuple(None if entry is None else (entry,) for entry in launched.logprobs)
             if any(entry is not None for entry in launched.logprobs)
             else (),
+        )
+
+    def plan_layer_grouped_prefill(
+        self,
+        prompt_tokens: int,
+        *,
+        vram_kv_blocks_total: int,
+        block_size: int = 16,
+    ) -> LayerGroupedPrefillPlan:
+        """Compute a :class:`LayerGroupedPrefillPlan` for this runner's model & KV layout."""
+        layers = getattr(self._model, "layers", ())
+        paged_ids = (
+            tuple(sorted(self._sealkv_layer_id_to_idx))
+            if self._sealkv_layer_id_to_idx
+            else tuple(sorted(self._buffers))
+        )
+        return plan_layer_grouped_prefill(
+            len(layers),
+            paged_layer_ids=paged_ids,
+            prompt_tokens=prompt_tokens,
+            vram_kv_blocks_total=vram_kv_blocks_total,
+            block_size=block_size,
+        )
+
+    def run_layer_grouped_prefill(
+        self,
+        token_ids: torch.Tensor,
+        *,
+        chunk_size: int,
+        plan: LayerGroupedPrefillPlan,
+        make_context: Callable[[int, int, int], ForwardContext],
+        on_group_start: Callable[[LayerGroup], None] | None = None,
+        on_group_complete: Callable[[LayerGroup], None] | None = None,
+        stash_on_host: bool = True,
+        max_pinned_stash_mb: int = 512,
+    ) -> torch.Tensor:
+        """Run layer-grouped prefill on ``self._model`` with reusable async host stash."""
+        return run_layer_grouped_prefill(
+            self._model,
+            token_ids,
+            chunk_size=chunk_size,
+            plan=plan,
+            make_context=make_context,
+            on_group_start=on_group_start,
+            on_group_complete=on_group_complete,
+            stash_on_host=stash_on_host,
+            max_pinned_stash_mb=max_pinned_stash_mb,
         )
 
     def _forward(
