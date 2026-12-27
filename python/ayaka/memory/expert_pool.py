@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from itertools import batched
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
+import numpy as np
 import torch
 from torch.nn import functional
 
@@ -28,7 +29,9 @@ from ayaka.utils.gc_control import paused_gc
 from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Collection, Iterator, Sequence
+
+    from numpy.typing import NDArray
 
 __all__ = ["ExpertPool", "ExpertSource", "PagedExpertPool", "PagedExpertStats"]
 
@@ -159,8 +162,6 @@ def _alloc_exact_pinned_slab(rows: int, slab_bytes: int) -> torch.Tensor:
     if total_bytes > 0 and native_pool.is_available():
         ptr = native_pool.alloc_pinned_host(total_bytes)
         if ptr:
-            import numpy as np
-
             buf = _PinnedHostBuffer(ptr, total_bytes)
             arr = np.asarray(buf, dtype=np.uint8)
             tensor: torch.Tensor = cast("Any", torch).from_numpy(arr)
@@ -953,7 +954,13 @@ class PagedExpertPool:
             self._layer_events.clear()
             self._slot_dma_events.clear()
 
+    def _flat_index(self, keys: Collection[tuple[int, int]]) -> NDArray[np.int64]:
+        """Where each ``(layer, expert)`` of ``keys`` is in the tables of the native pool."""
+        width = self.num_experts
+        return np.fromiter((layer * width + expert for layer, expert in keys), np.int64, len(keys))
+
     def _ensure_cpp_state(self) -> None:
+        """Hand the tables to the native pool, before the first decode step after a prompt chunk."""
         if self._cpp_active or self._cpp_pool is None:
             return
         self._settle_python_copies()
@@ -962,17 +969,12 @@ class PagedExpertPool:
         scores.zero_()
         touch.zero_()
         pinned_buf.zero_()
-        num_exp = self.num_experts
-        for (l_idx, e_idx), s_idx in self._key_to_slot.items():
-            k2s[l_idx * num_exp + e_idx] = s_idx
-        for (l_idx, e_idx), sc in self._scores.items():
-            scores[l_idx * num_exp + e_idx] = sc
-        for (l_idx, e_idx), tc in self._last_touch.items():
-            touch[l_idx * num_exp + e_idx] = tc
-        for l_idx, e_idx in self._pinned:
-            pinned_buf[l_idx * num_exp + e_idx] = 1
-        for l_idx, e_idx in self._owned:
-            pinned_buf[l_idx * num_exp + e_idx] = 1
+        # One write per table: setting ten thousand elements of a tensor one by one takes 0.1 s.
+        k2s.numpy()[self._flat_index(self._key_to_slot)] = list(self._key_to_slot.values())
+        scores.numpy()[self._flat_index(self._scores)] = list(self._scores.values())
+        touch.numpy()[self._flat_index(self._last_touch)] = list(self._last_touch.values())
+        pinned_buf.numpy()[self._flat_index(self._pinned)] = 1
+        pinned_buf.numpy()[self._flat_index(self._owned)] = 1
         from ayaka.memory import _native_paged_pool as native_pool
 
         native_pool.paged_pool_push_state(

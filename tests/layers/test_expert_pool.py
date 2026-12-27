@@ -274,3 +274,56 @@ def test_native_controller_returns_what_a_prompt_chunk_recorded(
     pool._ensure_python_state()
     monkeypatch.setattr(pool, "_cpp_pool", None)
     assert (pool._scores, pool._last_touch) == (scores, stamps)
+
+
+@pytest.mark.unit
+def test_native_controller_receives_every_table_and_no_stale_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ayaka.memory import _native_paged_pool as native
+
+    class Source:
+        def read_expert(self, layer_idx: int, expert_id: int, memory: Any) -> None:
+            raise AssertionError("nothing is read while the tables are handed over")
+
+    layers, experts = 3, 5
+    pool = PagedExpertPool(
+        6, layers, experts, 4, 8, dtype=torch.float32, device="cpu", contiguous=True
+    )
+    pool.attach_source(Source(), owned=[(2, 4), (0, 1)])
+    pushed: list[tuple[list[Any], dict[str, int]]] = []
+
+    def push(_handle: Any, *state: Any, **counters: int) -> None:
+        pushed.append(([table.clone() for table in state], counters))
+
+    monkeypatch.setattr(native, "paged_pool_push_state", push)
+
+    def hand_over() -> None:
+        monkeypatch.setattr(pool, "_cpp_pool", 1)
+        pool._ensure_cpp_state()
+        monkeypatch.setattr(pool, "_cpp_pool", None)
+        pool._cpp_active = False
+        tables, counters = pushed[-1]
+        wanted = (
+            pool._key_to_slot,
+            pool._scores,
+            pool._last_touch,
+            dict.fromkeys(pool._pinned | pool._owned.keys(), 1),
+        )
+        for table, entries in zip(tables, wanted, strict=True):
+            expected = [entries.get((la, ex), 0) for la in range(layers) for ex in range(experts)]
+            assert table.tolist() == expected
+        assert counters["step_clock"] == pool._step_clock
+
+    pool._key_to_slot |= {(1, 0): 3, (2, 3): 5}
+    pool._pinned.add((1, 0))
+    pool._touch((1, 0))
+    pool._touch((2, 3), scan=True)
+    pool._touch((0, 4))  # used, then evicted: a score without a slot
+    assert min(pool._last_touch.values()) < 0 < max(pool._scores.values())
+    hand_over()
+
+    # The buffers are used again: what left the pool must not be there the second time.
+    del pool._key_to_slot[1, 0], pool._scores[1, 0], pool._last_touch[1, 0]
+    pool._pinned.clear()
+    hand_over()
