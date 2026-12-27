@@ -484,13 +484,9 @@ class MoEBlock(nn.Module):
                 lambda: self._offload(pool, rows, weights, ids),
             ).view(x.shape)
         gate_up, down = self.experts.stacked()
-
-        def _routed_vram() -> torch.Tensor:
-            out = torch.empty_like(rows)
-            self._moe.experts(rows, gate_up, down, weights, ids, out)
-            return out
-
-        return self._run_with_shared_stream(rows, shared_fn, _routed_vram).view(x.shape)
+        out = torch.empty_like(rows)
+        self._moe.experts(rows, gate_up, down, weights, ids, out)
+        return (out if shared_fn is None else out + shared_fn(rows)).view(x.shape)
 
 
 def link_expert_hints(blocks: Sequence[MoEBlock], layers: int) -> None:
