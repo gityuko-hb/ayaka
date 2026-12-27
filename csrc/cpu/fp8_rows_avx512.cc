@@ -93,6 +93,85 @@ void fp8_rows_avx512(
     }
 }
 
+namespace {
+
+template <int M>
+void channel_rows_of(
+    const uint8_t* w,
+    const float* scales,
+    int32_t columns,
+    int32_t begin,
+    int32_t end,
+    const float* const* x,
+    float* const* out
+) {
+    const int32_t vec32 = columns & ~31;
+    for (int32_t n = begin; n < end; ++n) {
+        const uint8_t* row = w + static_cast<int64_t>(n) * columns;
+        const float factor = scales[n] * 256.0f;
+        __m512 even[M];
+        __m512 odd[M];
+        for (int m = 0; m < M; ++m) {
+            even[m] = _mm512_setzero_ps();
+            odd[m] = _mm512_setzero_ps();
+        }
+        int32_t k = 0;
+        for (; k < vec32; k += 32) {
+            _mm_prefetch(reinterpret_cast<const char*>(row + k + 512), _MM_HINT_T0);
+            __m512 lo, hi;
+            decode(row + k, lo, hi);
+            for (int m = 0; m < M; ++m) {
+                even[m] = _mm512_fmadd_ps(lo, _mm512_loadu_ps(x[m] + k), even[m]);
+                odd[m] = _mm512_fmadd_ps(hi, _mm512_loadu_ps(x[m] + k + 16), odd[m]);
+            }
+        }
+        for (int m = 0; m < M; ++m) {
+            float total = _mm512_reduce_add_ps(_mm512_add_ps(even[m], odd[m])) * factor;
+            if (k < columns) {
+                float tail = 0.0f;
+                for (int32_t j = k; j < columns; ++j) {
+                    const uint8_t v = row[j];
+                    const int32_t exp = (v >> 3) & 15;
+                    const int32_t man = v & 7;
+                    float val = exp == 0 ? static_cast<float>(man) * (1.0f / 512.0f)
+                                         : static_cast<float>(8 + man) *
+                                               (exp >= 10 ? static_cast<float>(1 << (exp - 10))
+                                                          : 1.0f / static_cast<float>(1 << (10 - exp)));
+                    if (v & 0x80u) {
+                        val = -val;
+                    }
+                    tail += val * x[m][j];
+                }
+                total += tail * scales[n];
+            }
+            out[m][n] = total;
+        }
+    }
+}
+
+}  // namespace
+
+void fp8_channel_rows_avx512(
+    const HostRowParams& params,
+    int32_t begin,
+    int32_t end,
+    const float* const* x,
+    float* const* out,
+    int32_t rows
+) {
+    const auto* scales = reinterpret_cast<const float*>(params.scales);
+    for (; rows >= 4; rows -= 4, x += 4, out += 4) {
+        channel_rows_of<4>(params.w, scales, params.columns, begin, end, x, out);
+    }
+    if (rows == 3) {
+        channel_rows_of<3>(params.w, scales, params.columns, begin, end, x, out);
+    } else if (rows == 2) {
+        channel_rows_of<2>(params.w, scales, params.columns, begin, end, x, out);
+    } else if (rows == 1) {
+        channel_rows_of<1>(params.w, scales, params.columns, begin, end, x, out);
+    }
+}
+
 }  // namespace ayaka
 
 #endif
