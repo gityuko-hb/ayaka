@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import pytest
-import torch
 
 from ayaka.kvcache._hadamard import walsh_hadamard_transform
 from ayaka.kvcache.sealkv import (
@@ -20,6 +20,8 @@ from ayaka.kvcache.sealkv import (
     sealkv_superpage_payload_bytes,
 )
 from ayaka.utils.dtypes import DType
+
+torch: Any = pytest.importorskip("torch")
 
 
 @pytest.mark.unit
@@ -191,10 +193,9 @@ def test_sphere_select_tiled_scales_to_1m_tokens_and_respects_bonus(width: int) 
     q_rot = torch.ones((1, idx_heads, head_dim), dtype=torch.float32, device="cuda")
     kv_num_blocks = torch.tensor([width], dtype=torch.int32, device="cuda")
 
-    num_tiles = (width + 2047) // 2048
-    tile_k = min(top_k, min(256, max(1, 8192 // num_tiles)))
-    scratch_s = torch.empty((1, num_tiles * tile_k), dtype=torch.float32, device="cuda")
-    scratch_i = torch.empty((1, num_tiles * tile_k), dtype=torch.int32, device="cuda")
+    need_scratch = cuda_kernels.sphere_tiled_scratch_elems(1, width, top_k)
+    scratch_s = torch.empty((need_scratch,), dtype=torch.float32, device="cuda")
+    scratch_i = torch.empty((need_scratch,), dtype=torch.int32, device="cuda")
     out_idx = torch.empty((1, capacity), dtype=torch.int32, device="cuda")
     out_cnt = torch.empty((1,), dtype=torch.int32, device="cuda")
 
@@ -341,3 +342,90 @@ def test_sealkv_pool_decode_attend_uses_persistent_tiled_sphere() -> None:
     assert torch.isfinite(out).all()
     # Quick sanity: q_rot matches walsh_hadamard_transform scale
     _ = walsh_hadamard_transform(q.float() * pool._signs.float())
+
+    # Verify per_kv_head=False uses strictly less persistent index VRAM (no full-pool shadow copy!)
+    spec_gqa = SealKVSpec(
+        num_layers=2,
+        num_kv_heads=8,
+        head_dim=128,
+        dtype=DType.BF16,
+        codec=SEALKV_K4V2_CODEC,
+        sink_blocks=1,
+        window_blocks=1,
+    )
+    pool_per_h = SealKVPool(spec_gqa, num_raw_blocks=16, num_sealed_blocks=64, device="cuda")
+    pool_per_h.enable_sphere(8, per_kv_head=True, rope_dim=64)
+    pool_collapsed = SealKVPool(spec_gqa, num_raw_blocks=16, num_sealed_blocks=64, device="cuda")
+    pool_collapsed.enable_sphere(8, per_kv_head=False, rope_dim=64)
+    assert pool_collapsed._index_full_centroids_q4 is None
+    assert pool_collapsed.index_nbytes == pool_per_h.index_nbytes // 8
+
+    # Seal on collapsed pool (transient scratch) and run decode_attend with partial rope_dim=64
+    pool_collapsed._raw_k[:, 1:12].normal_(0.0, 0.3)
+    pool_collapsed._raw_v[:, 1:12].normal_(0.0, 0.3)
+    ids = torch.arange(2, 11, dtype=torch.int32, device="cuda")
+    pool_collapsed.seal_blocks_all_layers(ids, ids)
+    assert pool_collapsed._index_populated
+    bt_c = torch.tensor([[1, *(-ids).tolist(), 11]], dtype=torch.int32, device="cuda")
+    kv_len_c = torch.tensor([11 * SEALKV_BLOCK_SIZE], dtype=torch.int32, device="cuda")
+    q_c = torch.randn((1, 16, 128), dtype=torch.bfloat16, device="cuda")
+    out_c = torch.empty_like(q_c)
+    pool_collapsed.decode_attend(0, q_c, bt_c, kv_len_c, out_c, scale=1.0 / math.sqrt(128))
+    torch.cuda.synchronize()
+    assert torch.isfinite(out_c).all()
+
+
+@pytest.mark.gpu
+def test_tiled_sphere_partial_rope_norm_uses_pre_rht_subspaces() -> None:
+    """Verify Cauchy-Schwarz margin uses pre-RHT ||q_rope|| and ||q_nope||, not rotated q_rot."""
+    from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+    if not torch.cuda.is_available() or not cuda_kernels.is_available():
+        pytest.skip("CUDA or native library unavailable")
+
+    idx_heads, head_dim, rope_dim = 2, 256, 64
+    centroids_q4 = torch.full((8, idx_heads, head_dim // 2), 0x88, dtype=torch.uint8, device="cuda")
+    meta_fp16 = torch.zeros((8, idx_heads, 4), dtype=torch.float16, device="cuda")
+    # Block 1 has huge r_rope=10, r_nope=0; Block 2 has r_rope=0, r_nope=10 (zero centroids).
+    meta_fp16[1, :, 1] = 10.0
+    meta_fp16[2, :, 2] = 10.0
+
+    # Query has energy ONLY in nope subspace [64:256] (pre-RHT ||q_rope||=0, ||q_nope||=10)!
+    # Under the old bug, FWHT smeared energy across all 256 dims so block 1 got huge score;
+    # with pre-RHT norms, block 2 MUST strictly beat block 1!
+    q_orig = torch.zeros((1, idx_heads, head_dim), dtype=torch.float32, device="cuda")
+    q_orig[0, :, rope_dim:] = 1.0
+    q_rope_norm = q_orig[..., :rope_dim].square().sum(dim=-1).sqrt().contiguous()
+    q_nope_norm = q_orig[..., rope_dim:].square().sum(dim=-1).sqrt().contiguous()
+    q_rot = walsh_hadamard_transform(q_orig).contiguous()
+
+    bt = torch.tensor([[-1, -2]], dtype=torch.int32, device="cuda")
+    kv_num = torch.tensor([2], dtype=torch.int32, device="cuda")
+    need = cuda_kernels.sphere_tiled_scratch_elems(1, 2, 1)
+    sc = torch.empty((need,), dtype=torch.float32, device="cuda")
+    si = torch.empty((need,), dtype=torch.int32, device="cuda")
+    out_i = torch.empty((1, 1), dtype=torch.int32, device="cuda")
+    out_c = torch.empty((1,), dtype=torch.int32, device="cuda")
+
+    cuda_kernels.sphere_select_tiled(
+        q_rot,
+        centroids_q4,
+        meta_fp16,
+        bt,
+        kv_num,
+        sc,
+        si,
+        out_i,
+        out_c,
+        top_k=1,
+        sink_blocks=0,
+        local_blocks=0,
+        rope_dim=rope_dim,
+        cofetch=False,
+        beta=1.0,
+        q_rope_norm=q_rope_norm,
+        q_nope_norm=q_nope_norm,
+    )
+    torch.cuda.synchronize()
+    assert int(out_c[0].item()) == 1
+    assert int(out_i[0, 0].item()) == 1  # logical block 1 (phys -2, r_nope=10) wins!

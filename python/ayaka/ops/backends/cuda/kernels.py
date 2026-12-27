@@ -74,6 +74,7 @@ __all__ = [
     "sphere_index_collapse_heads",
     "sphere_reselect_in_cache",
     "sphere_select_tiled",
+    "sphere_tiled_scratch_elems",
     "sphere_topk_cofetch",
     "symm_allreduce_1shot",
     "wht_int4_decode",
@@ -171,10 +172,10 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         lib.ayaka_sphere_select_signed.argtypes = [c_vp] * 9 + [c_i32] * 12 + [ctypes.c_float, c_vp]
         lib.ayaka_sphere_select_signed.restype = c_i32
     if hasattr(lib, "ayaka_sphere_select_tiled"):
-        lib.ayaka_sphere_select_tiled.argtypes = [c_vp] * 11 + [c_i32] * 12 + [c_f32, c_f32, c_vp]
+        lib.ayaka_sphere_select_tiled.argtypes = [c_vp] * 13 + [c_i32] * 12 + [c_f32, c_f32, c_vp]
         lib.ayaka_sphere_select_tiled.restype = c_i32
     if hasattr(lib, "ayaka_sphere_reselect_in_cache"):
-        lib.ayaka_sphere_reselect_in_cache.argtypes = [c_vp] * 15 + [c_i32] * 10 + [c_f32, c_vp]
+        lib.ayaka_sphere_reselect_in_cache.argtypes = [c_vp] * 17 + [c_i32] * 10 + [c_f32, c_vp]
         lib.ayaka_sphere_reselect_in_cache.restype = c_i32
 
     lib.ayaka_paged_decode_splitkv.argtypes = [
@@ -291,13 +292,13 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
 
         if hasattr(lib, "ayaka_sealkv_seal_blocks_batched_indexed"):
             lib.ayaka_sealkv_seal_blocks_batched_indexed.argtypes = (
-                [c_vp] * 7 + [c_i32] * 8 + [c_i64] * 4 + [c_vp]
+                [c_vp] * 8 + [c_i32] * 8 + [c_i64] * 4 + [c_vp]
             )
             lib.ayaka_sealkv_seal_blocks_batched_indexed.restype = c_i32
 
         if hasattr(lib, "ayaka_sphere_index_collapse_heads"):
             lib.ayaka_sphere_index_collapse_heads.argtypes = (
-                [c_vp] * 5 + [c_i32] * 4 + [c_i64] * 4 + [c_vp]
+                [c_vp] * 5 + [c_i32] * 5 + [c_i64] * 4 + [c_vp]
             )
             lib.ayaka_sphere_index_collapse_heads.restype = c_i32
 
@@ -1348,6 +1349,7 @@ def sealkv_seal_blocks_batched_indexed(
     layout: KVLayoutKind,
     bits: int,
     rope_dim: int = 0,
+    index_dst_ids: Tensor | None = None,
 ) -> bool:
     """Seal blocks across all layers and emit persistent INT4 SphereIndex in one CUDA launch."""
     lib = _require_lib()
@@ -1362,6 +1364,11 @@ def sealkv_seal_blocks_batched_indexed(
     layout_code = _LAYOUT_NHD if layout is KVLayoutKind.NHD else _LAYOUT_HND
     raw_layer_stride = int(raw_cache.stride(0))
     sealed_layer_stride = int(sealed_cache.stride(0))
+    idx_dst_ptr = (
+        ctypes.c_void_p(index_dst_ids.data_ptr())
+        if index_dst_ids is not None
+        else ctypes.c_void_p(0)
+    )
     idx_c_ptr = (
         ctypes.c_void_p(index_centroids_q4.data_ptr())
         if index_centroids_q4 is not None
@@ -1380,6 +1387,7 @@ def sealkv_seal_blocks_batched_indexed(
             ctypes.c_void_p(signs.data_ptr()),
             ctypes.c_void_p(src_block_ids.data_ptr()),
             ctypes.c_void_p(dst_block_ids.data_ptr()),
+            idx_dst_ptr,
             ctypes.c_void_p(sealed_cache.data_ptr()),
             idx_c_ptr,
             idx_m_ptr,
@@ -1409,6 +1417,8 @@ def sphere_index_collapse_heads(
     block_ids: Tensor,
     dst_centroids_q4: Tensor,
     dst_meta_fp16: Tensor,
+    *,
+    src_uses_item_index: bool = False,
 ) -> None:
     """Collapse per-KV-head persistent SphereIndex into 1 head-averaged centroid + max radii."""
     lib = _require_lib()
@@ -1429,6 +1439,7 @@ def sphere_index_collapse_heads(
             num_blocks,
             num_kv_heads,
             head_dim,
+            1 if src_uses_item_index else 0,
             int(src_centroids_q4.stride(0)),
             int(src_meta_fp16.stride(0)),
             int(dst_centroids_q4.stride(0)),
@@ -1522,6 +1533,17 @@ def sealkv_superpage_unpack(
         raise BackendError(f"ayaka_sealkv_superpage_unpack failed with status {rc}")
 
 
+def sphere_tiled_scratch_elems(batch: int, width: int, top_k: int) -> int:
+    """Minimum scratch element count (scores & indices) required by ``sphere_select_tiled``."""
+    num_tiles = max(1, (width + 255) // 256)
+    if width > 0 and num_tiles * 256 <= 8192:
+        tile_k = 256
+    else:
+        max_per_tile = max(1, 8192 // num_tiles)
+        tile_k = min(top_k, min(256, max_per_tile)) if top_k > 0 else 1
+    return max(1, batch * num_tiles * tile_k)
+
+
 def sphere_select_tiled(
     q_rot: Tensor,
     index_centroids_q4: Tensor,
@@ -1542,8 +1564,10 @@ def sphere_select_tiled(
     tau_max: float = 1.25,
     is_resident: Tensor | None = None,
     d_alpha: Tensor | None = None,
+    q_rope_norm: Tensor | None = None,
+    q_nope_norm: Tensor | None = None,
 ) -> None:
-    """2-stage tiled streaming SphereIndex Top-K scaling to 1M-4M+ tokens with fixed SMEM."""
+    """2-stage coalesced Radix-Select SphereIndex Top-K scaling to 1M-4M+ tokens."""
     lib = _require_lib()
     batch = int(q_rot.shape[0])
     idx_heads = int(q_rot.shape[1])
@@ -1551,6 +1575,12 @@ def sphere_select_tiled(
     width = int(block_table.shape[1])
     pool_blocks = int(index_centroids_q4.shape[0])
     capacity = int(out_indices.shape[1])
+    q_rn_ptr = (
+        ctypes.c_void_p(q_rope_norm.data_ptr()) if q_rope_norm is not None else ctypes.c_void_p(0)
+    )
+    q_nn_ptr = (
+        ctypes.c_void_p(q_nope_norm.data_ptr()) if q_nope_norm is not None else ctypes.c_void_p(0)
+    )
     res_ptr = (
         ctypes.c_void_p(is_resident.data_ptr()) if is_resident is not None else ctypes.c_void_p(0)
     )
@@ -1558,6 +1588,8 @@ def sphere_select_tiled(
     rc = int(
         lib.ayaka_sphere_select_tiled(
             ctypes.c_void_p(q_rot.data_ptr()),
+            q_rn_ptr,
+            q_nn_ptr,
             ctypes.c_void_p(index_centroids_q4.data_ptr()),
             ctypes.c_void_p(index_meta_fp16.data_ptr()),
             ctypes.c_void_p(block_table.data_ptr()),
@@ -1609,6 +1641,8 @@ def sphere_reselect_in_cache(
     promo_slots_out: Tensor | None = None,
     promo_counts_out: Tensor | None = None,
     d_survived_out: Tensor | None = None,
+    q_rope_norm: Tensor | None = None,
+    q_nope_norm: Tensor | None = None,
 ) -> None:
     """In-cache reselection at Layer L with exact q_L_rot and alpha=0.0 (zero extra SSD reads)."""
     lib = _require_lib()
@@ -1619,9 +1653,17 @@ def sphere_reselect_in_cache(
     pool_blocks = int(index_centroids_q4.shape[0])
     hot_width = int(hot_table_out.shape[1]) if hot_table_out is not None else 0
     max_cold = int(cold_slots_out.shape[1])
+    q_rn_ptr = (
+        ctypes.c_void_p(q_rope_norm.data_ptr()) if q_rope_norm is not None else ctypes.c_void_p(0)
+    )
+    q_nn_ptr = (
+        ctypes.c_void_p(q_nope_norm.data_ptr()) if q_nope_norm is not None else ctypes.c_void_p(0)
+    )
     rc = int(
         lib.ayaka_sphere_reselect_in_cache(
             ctypes.c_void_p(q_rot.data_ptr()),
+            q_rn_ptr,
+            q_nn_ptr,
             ctypes.c_void_p(index_centroids_q4.data_ptr()),
             ctypes.c_void_p(index_meta_fp16.data_ptr()),
             ctypes.c_void_p(cand_logical.data_ptr()),

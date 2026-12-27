@@ -5,9 +5,9 @@ Sharded PureCache v2 (probe_bitmask, Ghost-Bypass UVA, CUDA Graph), and Decode o
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import pytest
-import torch
 
 from ayaka.kvcache.sealkv import (
     SEALKV_BLOCK_SIZE,
@@ -30,6 +30,8 @@ from ayaka.memory.pure_cache import (
 )
 from ayaka.utils.dtypes import DType
 
+torch: Any = pytest.importorskip("torch")
+
 
 @pytest.mark.gpu
 @pytest.mark.parametrize(
@@ -37,6 +39,7 @@ from ayaka.utils.dtypes import DType
     [
         (SEALKV_K4V2_CODEC, 256, 16, 2, 1),  # Qwen3.5 G_TILE=8
         (SEALKV_V2_K4V2_CODEC, 128, 8, 2, 1),  # Paired v2 G_TILE=4
+        (SEALKV_K4V2_CODEC, 64, 9, 3, 1),  # SmolLM2 G_TILE=3
         (SEALKV_K4V4_CODEC, 128, 16, 4, 4),  # Split-KV num_splits=4 + in-place merge
         (SEALKV_K2V2_CODEC, 64, 6, 2, 1),  # Non-pow2 GQA group_size=3 -> G_TILE=1
     ],
@@ -264,5 +267,27 @@ def test_pure_cache_v2_sharded_ghost_bypass_and_cuda_graph() -> None:
         torch.cuda.synchronize()
         assert g_mask.sum().item() == 32
         assert g_hit.sum().item() == 32
+
+        # Verify periodic 4-bit CMS halving prevents permanent saturation after heavy scans
+        for batch_i in range(40):
+            wave = torch.tensor(
+                [
+                    encode_pure_cache_key(PureCacheKind.KV_PAGE, 200000 + batch_i * 1024 + j)
+                    for j in range(1024)
+                ],
+                dtype=torch.int64,
+                device="cuda",
+            )
+            cache.step(wave, admit_policy=PURE_CACHE_ADMIT_GHOST_BYPASS)
+        fresh = torch.tensor(
+            [encode_pure_cache_key(PureCacheKind.KV_PAGE, 999000 + j) for j in range(256)],
+            dtype=torch.int64,
+            device="cuda",
+        )
+        r_fresh = cache.step(fresh, admit_policy=PURE_CACHE_ADMIT_GHOST_BYPASS)
+        torch.cuda.synchronize()
+        # Most brand-new keys must still bypass to UVA (-2) thanks to periodic CMS decay!
+        bypassed = int((r_fresh.slots == PURE_CACHE_SLOT_UVA_BYPASS).sum().item())
+        assert bypassed >= 180
     finally:
         cache.close()

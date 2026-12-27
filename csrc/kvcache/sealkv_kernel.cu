@@ -21,6 +21,7 @@ __global__ void sealkv_seal_blocks_kernel(
     const float* __restrict__ signs,
     const int32_t* __restrict__ src_block_ids,
     const int32_t* __restrict__ dst_block_ids,
+    const int32_t* __restrict__ index_dst_ids,
     uint8_t* __restrict__ sealed_cache,
     uint8_t* __restrict__ index_centroids_q4,
     uint16_t* __restrict__ index_meta_fp16,
@@ -68,6 +69,7 @@ __global__ void sealkv_seal_blocks_kernel(
     int32_t kv_h = static_cast<int32_t>(global_warp % num_kv_heads);
     int32_t src_blk = src_block_ids[item];
     int32_t dst_blk = dst_block_ids[item];
+    int32_t idx_blk = (index_dst_ids != nullptr) ? index_dst_ids[item] : dst_blk;
     if (src_blk <= 0 || dst_blk <= 0) {
         return;
     }
@@ -130,8 +132,8 @@ __global__ void sealkv_seal_blocks_kernel(
     // Quantize mean record to INT4 offset-binary (u in [0..15]) and reconstruct mu_hat.
     float mu_hat[CHUNKS][R];
     uint8_t* mean_codes_dst = out_rec + mean_codes_off;
-    uint8_t* idx_c_dst = write_index
-        ? (idx_c_layer + (static_cast<int64_t>(dst_blk) * num_kv_heads + kv_h) * (HEAD_DIM >> 1))
+    uint8_t* idx_c_dst = (write_index && idx_blk >= 0)
+        ? (idx_c_layer + (static_cast<int64_t>(idx_blk) * num_kv_heads + kv_h) * (HEAD_DIM >> 1))
         : nullptr;
     #pragma unroll
     for (int c = 0; c < CHUNKS; ++c) {
@@ -312,8 +314,8 @@ __global__ void sealkv_seal_blocks_kernel(
                 r_nope = fmaxf(r_nope, __fsqrt_rn(fmaxf(warp_reduce_sum(sq_nope), 0.0f)));
             }
         }
-        if (lane == 0) {
-            uint16_t* m_dst = idx_m_layer + (static_cast<int64_t>(dst_blk) * num_kv_heads + kv_h) * 4;
+        if (lane == 0 && idx_blk >= 0) {
+            uint16_t* m_dst = idx_m_layer + (static_cast<int64_t>(idx_blk) * num_kv_heads + kv_h) * 4;
             m_dst[0] = m_bits;
             m_dst[1] = f32_to_f16_round_up(r_rope);
             m_dst[2] = f32_to_f16_round_up(r_nope);
@@ -612,6 +614,7 @@ __global__ void sphere_index_collapse_heads_kernel(
     int32_t num_blocks,
     int32_t num_kv_heads,
     int32_t head_dim,
+    int32_t src_uses_item_index,
     int64_t src_c_layer_stride,
     int64_t src_m_layer_stride,
     int64_t dst_c_layer_stride,
@@ -626,11 +629,12 @@ __global__ void sphere_index_collapse_heads_kernel(
     if (pid <= 0) {
         return;
     }
+    const int32_t src_idx = src_uses_item_index ? item : pid;
     const int32_t half_dim = head_dim >> 1;
     const uint8_t* sc_base = src_c + static_cast<int64_t>(layer_id) * src_c_layer_stride
-        + static_cast<int64_t>(pid) * num_kv_heads * half_dim;
+        + static_cast<int64_t>(src_idx) * num_kv_heads * half_dim;
     const uint16_t* sm_base = src_m + static_cast<int64_t>(layer_id) * src_m_layer_stride
-        + static_cast<int64_t>(pid) * num_kv_heads * 4;
+        + static_cast<int64_t>(src_idx) * num_kv_heads * 4;
     uint8_t* dc_base = dst_c + static_cast<int64_t>(layer_id) * dst_c_layer_stride
         + static_cast<int64_t>(pid) * half_dim;
     uint16_t* dm_base = dst_m + static_cast<int64_t>(layer_id) * dst_m_layer_stride
@@ -709,6 +713,7 @@ void dispatch_seal_layout(
     const float* signs,
     const int32_t* src_block_ids,
     const int32_t* dst_block_ids,
+    const int32_t* index_dst_ids,
     uint8_t* sealed_cache,
     uint8_t* index_centroids_q4,
     uint16_t* index_meta_fp16,
@@ -731,7 +736,7 @@ void dispatch_seal_layout(
     if (layout == AYAKA_LAYOUT_NHD) {
         sealkv_seal_blocks_kernel<HEAD_DIM, BLOCK_W, CHUNKS, AYAKA_LAYOUT_NHD, BITS>
             <<<grid, threads, 0, cu_stream>>>(
-                raw_cache, signs, src_block_ids, dst_block_ids, sealed_cache,
+                raw_cache, signs, src_block_ids, dst_block_ids, index_dst_ids, sealed_cache,
                 index_centroids_q4, index_meta_fp16,
                 num_seal, num_kv_heads, rope_dim, dtype,
                 raw_layer_stride_elems, sealed_layer_stride_bytes,
@@ -740,7 +745,7 @@ void dispatch_seal_layout(
     } else {
         sealkv_seal_blocks_kernel<HEAD_DIM, BLOCK_W, CHUNKS, AYAKA_LAYOUT_HND, BITS>
             <<<grid, threads, 0, cu_stream>>>(
-                raw_cache, signs, src_block_ids, dst_block_ids, sealed_cache,
+                raw_cache, signs, src_block_ids, dst_block_ids, index_dst_ids, sealed_cache,
                 index_centroids_q4, index_meta_fp16,
                 num_seal, num_kv_heads, rope_dim, dtype,
                 raw_layer_stride_elems, sealed_layer_stride_bytes,
@@ -801,6 +806,7 @@ AYAKA_API int32_t ayaka_sealkv_seal_blocks_batched_indexed(
     const float* signs,
     const int32_t* src_block_ids,
     const int32_t* dst_block_ids,
+    const int32_t* index_dst_ids,
     uint8_t* sealed_cache,
     uint8_t* index_centroids_q4,
     void* index_meta_fp16,
@@ -841,28 +847,28 @@ AYAKA_API int32_t ayaka_sealkv_seal_blocks_batched_indexed(
         switch (head_dim) {
             case 64:
                 dispatch_seal_layout<64, 64, 1, format>(
-                    raw_cache, signs, src_block_ids, dst_block_ids, sealed_cache,
+                    raw_cache, signs, src_block_ids, dst_block_ids, index_dst_ids, sealed_cache,
                     index_centroids_q4, meta_u16, num_layers, num_seal, num_kv_heads,
                     rope_dim, layout, dtype, raw_layer_stride_elems, sealed_layer_stride_bytes,
                     index_c_layer_stride_bytes, index_m_layer_stride_halfs, cu_stream);
                 break;
             case 128:
                 dispatch_seal_layout<128, 128, 1, format>(
-                    raw_cache, signs, src_block_ids, dst_block_ids, sealed_cache,
+                    raw_cache, signs, src_block_ids, dst_block_ids, index_dst_ids, sealed_cache,
                     index_centroids_q4, meta_u16, num_layers, num_seal, num_kv_heads,
                     rope_dim, layout, dtype, raw_layer_stride_elems, sealed_layer_stride_bytes,
                     index_c_layer_stride_bytes, index_m_layer_stride_halfs, cu_stream);
                 break;
             case 192:
                 dispatch_seal_layout<192, 64, 3, format>(
-                    raw_cache, signs, src_block_ids, dst_block_ids, sealed_cache,
+                    raw_cache, signs, src_block_ids, dst_block_ids, index_dst_ids, sealed_cache,
                     index_centroids_q4, meta_u16, num_layers, num_seal, num_kv_heads,
                     rope_dim, layout, dtype, raw_layer_stride_elems, sealed_layer_stride_bytes,
                     index_c_layer_stride_bytes, index_m_layer_stride_halfs, cu_stream);
                 break;
             case 256:
                 dispatch_seal_layout<256, 256, 1, format>(
-                    raw_cache, signs, src_block_ids, dst_block_ids, sealed_cache,
+                    raw_cache, signs, src_block_ids, dst_block_ids, index_dst_ids, sealed_cache,
                     index_centroids_q4, meta_u16, num_layers, num_seal, num_kv_heads,
                     rope_dim, layout, dtype, raw_layer_stride_elems, sealed_layer_stride_bytes,
                     index_c_layer_stride_bytes, index_m_layer_stride_halfs, cu_stream);
@@ -901,7 +907,7 @@ AYAKA_API int32_t ayaka_sealkv_seal_blocks_batched(
     void* stream
 ) {
     return ayaka_sealkv_seal_blocks_batched_indexed(
-        raw_cache, signs, src_block_ids, dst_block_ids, sealed_cache,
+        raw_cache, signs, src_block_ids, dst_block_ids, nullptr, sealed_cache,
         nullptr, nullptr, num_layers, num_seal, num_kv_heads, head_dim, 0,
         layout, dtype, bits, raw_layer_stride_elems, sealed_layer_stride_bytes,
         0, 0, stream
@@ -918,6 +924,7 @@ AYAKA_API int32_t ayaka_sphere_index_collapse_heads(
     int32_t num_blocks,
     int32_t num_kv_heads,
     int32_t head_dim,
+    int32_t src_uses_item_index,
     int64_t src_c_layer_stride,
     int64_t src_m_layer_stride,
     int64_t dst_c_layer_stride,
@@ -944,6 +951,7 @@ AYAKA_API int32_t ayaka_sphere_index_collapse_heads(
         num_blocks,
         num_kv_heads,
         head_dim,
+        src_uses_item_index,
         src_c_layer_stride,
         src_m_layer_stride,
         dst_c_layer_stride,

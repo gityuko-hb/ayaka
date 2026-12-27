@@ -656,18 +656,22 @@ __global__ void sealkv_cold_smem_attn_v2_kernel(
     }
     __syncthreads();
 
+    constexpr int kOwnedHeads = (G_TILE + kColdWarps - 1) / kColdWarps;
     float m_cold[G_TILE];
     float l_cold[G_TILE];
-    float o_rot[G_TILE][CHUNKS][R];
+    float o_rot[kOwnedHeads][CHUNKS][R];
     #pragma unroll
     for (int g = 0; g < G_TILE; ++g) {
         m_cold[g] = -FLT_MAX;
         l_cold[g] = 0.0f;
+    }
+    #pragma unroll
+    for (int og = 0; og < kOwnedHeads; ++og) {
         #pragma unroll
         for (int c = 0; c < CHUNKS; ++c) {
             #pragma unroll
             for (int j = 0; j < R; ++j) {
-                o_rot[g][c][j] = 0.0f;
+                o_rot[og][c][j] = 0.0f;
             }
         }
     }
@@ -853,6 +857,7 @@ __global__ void sealkv_cold_smem_attn_v2_kernel(
                 }
                 __syncthreads();
                 if (warp_id == (g & (kColdWarps - 1))) {
+                    const int og = g / kColdWarps;
                     #pragma unroll
                     for (int c = 0; c < CHUNKS; ++c) {
                         float v_mu[R];
@@ -863,7 +868,7 @@ __global__ void sealkv_cold_smem_attn_v2_kernel(
                             int col = chunk_off + j;
                             float sum_v = smem_v_red[0][col] + smem_v_red[1][col]
                                         + smem_v_red[2][col] + smem_v_red[3][col];
-                            o_rot[g][c][j] = fmaf(o_rot[g][c][j], alpha[g], sum_v + blk_sum_p[g] * v_mu[j]);
+                            o_rot[og][c][j] = fmaf(o_rot[og][c][j], alpha[g], sum_v + blk_sum_p[g] * v_mu[j]);
                         }
                     }
                 }
@@ -904,12 +909,13 @@ __global__ void sealkv_cold_smem_attn_v2_kernel(
             if (out_l) out_l[bh_idx] = l_tot;
         }
 
+        const int og = g / kColdWarps;
         #pragma unroll
         for (int c = 0; c < CHUNKS; ++c) {
             float ov[R];
             #pragma unroll
             for (int j = 0; j < R; ++j) {
-                ov[j] = o_rot[g][c][j];
+                ov[j] = o_rot[og][c][j];
             }
             fwht_warp_block<R>(ov, lane);
             int chunk_off = c * BLOCK_W + lane * R;
@@ -965,6 +971,14 @@ void dispatch_cold_v2_gtile(
     } else if ((group_size % 4) == 0) {
         dim3 grid(num_heads / 4, batch, 1);
         sealkv_cold_smem_attn_v2_kernel<HEAD_DIM, BLOCK_W, CHUNKS, KFormat, VFormat, 4>
+            <<<grid, block, 0, cu_stream>>>(
+                q, cold_superpage_slab, cold_slot_ids, cold_counts, signs,
+                hot_o, hot_m, hot_l, out, out_m, out_l,
+                num_heads, num_kv_heads, max_cold_per_req, superpage_bytes, dtype, scale
+            );
+    } else if ((group_size % 3) == 0) {
+        dim3 grid(num_heads / 3, batch, 1);
+        sealkv_cold_smem_attn_v2_kernel<HEAD_DIM, BLOCK_W, CHUNKS, KFormat, VFormat, 3>
             <<<grid, block, 0, cu_stream>>>(
                 q, cold_superpage_slab, cold_slot_ids, cold_counts, signs,
                 hot_o, hot_m, hot_l, out, out_m, out_l,
@@ -1161,15 +1175,8 @@ AYAKA_API int32_t ayaka_sealkv_cold_smem_attention_v2(
     if ((num_heads % num_kv_heads) != 0 || max_cold_per_req < 0 || superpage_bytes <= 0) {
         return -2;
     }
+    /* On 64-bit CUDA UVA, pinned mapped pointers are directly GPU-addressable (0 driver query). */
     const uint8_t* dev_slab = cold_superpage_slab;
-    cudaPointerAttributes attr{};
-    if (cudaPointerGetAttributes(&attr, cold_superpage_slab) == cudaSuccess &&
-        attr.type == cudaMemoryTypeHost) {
-        void* p = nullptr;
-        if (cudaHostGetDevicePointer(&p, const_cast<uint8_t*>(cold_superpage_slab), 0u) == cudaSuccess && p) {
-            dev_slab = reinterpret_cast<const uint8_t*>(p);
-        }
-    }
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
     switch (head_dim) {
         case 64:

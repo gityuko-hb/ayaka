@@ -1199,25 +1199,20 @@ class SealKVPool:
             dtype=torch.float16,
             device=dev,
         )
-        if not self._index_per_kv_head and self._spec.num_kv_heads > 1:
-            self._index_full_centroids_q4 = torch.zeros(
-                (
-                    self._spec.num_layers,
-                    self._num_sealed_blocks,
-                    self._spec.num_kv_heads,
-                    self._spec.head_dim // 2,
-                ),
-                dtype=torch.uint8,
-                device=dev,
-            )
-            self._index_full_meta_fp16 = torch.zeros(
-                (self._spec.num_layers, self._num_sealed_blocks, self._spec.num_kv_heads, 4),
-                dtype=torch.float16,
-                device=dev,
-            )
-        else:
-            self._index_full_centroids_q4 = None
-            self._index_full_meta_fp16 = None
+        # Never allocate permanent full-pool per-head buffers when per_kv_head=False;
+        # seal_blocks_all_layers uses a tiny transient batch scratch sized to len(dst32).
+        self._index_full_centroids_q4 = None
+        self._index_full_meta_fp16 = None
+
+    @property
+    def index_nbytes(self) -> int:
+        """VRAM bytes held by the Persistent SphereIndex tensors."""
+        total = 0
+        if self._index_centroids_q4 is not None:
+            total += int(self._index_centroids_q4.nbytes)
+        if self._index_meta_fp16 is not None:
+            total += int(self._index_meta_fp16.nbytes)
+        return total
 
     @property
     def has_persistent_sphere_index(self) -> bool:
@@ -1483,42 +1478,62 @@ class SealKVPool:
                 dst32 = dst_sealed_block_ids.to(
                     device=self._raw_k.device, dtype=torch.int32
                 ).contiguous()
-                idx_c_target = (
-                    self._index_full_centroids_q4
-                    if self._index_full_centroids_q4 is not None
-                    else self._index_centroids_q4
-                )
-                idx_m_target = (
-                    self._index_full_meta_fp16
-                    if self._index_full_meta_fp16 is not None
-                    else self._index_meta_fp16
-                )
-                if idx_c_target is not None and idx_m_target is not None:
-                    ok_k = cuda_kernels.sealkv_seal_blocks_batched_indexed(
-                        self._raw_k,
-                        self._signs,
-                        src32,
-                        dst32,
-                        self._sealed_k,
-                        idx_c_target,
-                        idx_m_target,
-                        layout=self._spec.layout,
-                        bits=self._spec.native_format(self._spec.k_bits),
-                        rope_dim=self._index_rope_dim,
-                    )
-                    if (
-                        ok_k
-                        and self._index_full_centroids_q4 is not None
-                        and self._index_full_meta_fp16 is not None
-                        and self._index_centroids_q4 is not None
-                        and self._index_meta_fp16 is not None
-                    ):
-                        cuda_kernels.sphere_index_collapse_heads(
-                            self._index_full_centroids_q4,
-                            self._index_full_meta_fp16,
+                if self._index_centroids_q4 is not None and self._index_meta_fp16 is not None:
+                    need_collapse = not self._index_per_kv_head and self._spec.num_kv_heads > 1
+                    if need_collapse:
+                        n_seal = int(dst32.numel())
+                        tmp_c = torch.empty(
+                            (
+                                self._spec.num_layers,
+                                n_seal,
+                                self._spec.num_kv_heads,
+                                self._spec.head_dim // 2,
+                            ),
+                            dtype=torch.uint8,
+                            device=self._raw_k.device,
+                        )
+                        tmp_m = torch.empty(
+                            (self._spec.num_layers, n_seal, self._spec.num_kv_heads, 4),
+                            dtype=torch.float16,
+                            device=self._raw_k.device,
+                        )
+                        item_ids = torch.arange(
+                            n_seal, dtype=torch.int32, device=self._raw_k.device
+                        )
+                        ok_k = cuda_kernels.sealkv_seal_blocks_batched_indexed(
+                            self._raw_k,
+                            self._signs,
+                            src32,
                             dst32,
+                            self._sealed_k,
+                            tmp_c,
+                            tmp_m,
+                            layout=self._spec.layout,
+                            bits=self._spec.native_format(self._spec.k_bits),
+                            rope_dim=self._index_rope_dim,
+                            index_dst_ids=item_ids,
+                        )
+                        if ok_k:
+                            cuda_kernels.sphere_index_collapse_heads(
+                                tmp_c,
+                                tmp_m,
+                                dst32,
+                                self._index_centroids_q4,
+                                self._index_meta_fp16,
+                                src_uses_item_index=True,
+                            )
+                    else:
+                        ok_k = cuda_kernels.sealkv_seal_blocks_batched_indexed(
+                            self._raw_k,
+                            self._signs,
+                            src32,
+                            dst32,
+                            self._sealed_k,
                             self._index_centroids_q4,
                             self._index_meta_fp16,
+                            layout=self._spec.layout,
+                            bits=self._spec.native_format(self._spec.k_bits),
+                            rope_dim=self._index_rope_dim,
                         )
                     if ok_k:
                         self._index_populated = True
@@ -1746,12 +1761,21 @@ class SealKVPool:
             else:
                 group_size = num_heads // idx_heads
                 q_grp = q_f.reshape(rows, idx_heads, group_size, dim).mean(dim=2)
+            # Compute exact pre-RHT subspace norms when partial RoPE is active.
+            if 0 < self._index_rope_dim < dim:
+                q_rope_norm = (
+                    q_grp[..., : self._index_rope_dim].square().sum(dim=-1).sqrt().contiguous()
+                )
+                q_nope_norm = (
+                    q_grp[..., self._index_rope_dim :].square().sum(dim=-1).sqrt().contiguous()
+                )
+            else:
+                q_rope_norm = None
+                q_nope_norm = None
             q_rot = walsh_hadamard_transform(q_grp * buf.signs.float()).contiguous()
             bt_eff = table if owners is None else table.index_select(0, owners)
             nblocks = ((lengths + 15) // 16).clamp(0, width).to(torch.int32).contiguous()
-            num_tiles = max(1, (width + 2047) // 2048)
-            tile_k = min(cap, min(256, max(1, 8192 // num_tiles)))
-            need_scratch = rows * num_tiles * tile_k
+            need_scratch = kernels.sphere_tiled_scratch_elems(rows, width, cap)
             sc_buf = self._tiled_scratch_scores
             idx_buf = self._tiled_scratch_indices
             if (
@@ -1782,6 +1806,8 @@ class SealKVPool:
                 rope_dim=self._index_rope_dim,
                 cofetch=True,
                 beta=1.0,
+                q_rope_norm=q_rope_norm,
+                q_nope_norm=q_nope_norm,
             )
             mask = torch.zeros((rows, width + 1), device=q.device, dtype=torch.bool)
             mask.scatter_(1, selected.long() + 1, True)
@@ -2039,6 +2065,7 @@ class SealKVPool:
                 if (
                     self._sphere_blocks
                     and bt.size(1) > self._sphere_blocks
+                    and q_c.size(0) <= bt.size(0) * 8
                     and q_c.size(0) * bt.size(1) <= 2**22
                 ):
                     lens = torch.minimum(lens.index_select(0, req_row), pos + 1)

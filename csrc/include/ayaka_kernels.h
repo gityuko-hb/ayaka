@@ -170,6 +170,8 @@ AYAKA_API int32_t ayaka_sphere_topk_cofetch(
  */
 AYAKA_API int32_t ayaka_sphere_select_tiled(
     const void* q_rot,
+    const float* q_rope_norm,
+    const float* q_nope_norm,
     const uint8_t* index_centroids_q4,
     const void* index_meta_fp16,
     const int32_t* block_table,
@@ -204,6 +206,8 @@ AYAKA_API int32_t ayaka_sphere_select_tiled(
  */
 AYAKA_API int32_t ayaka_sphere_reselect_in_cache(
     const void* q_rot,
+    const float* q_rope_norm,
+    const float* q_nope_norm,
     const uint8_t* index_centroids_q4,
     const void* index_meta_fp16,
     const int32_t* cand_logical,
@@ -390,6 +394,7 @@ AYAKA_API int32_t ayaka_sealkv_seal_blocks_batched_indexed(
     const float* signs,
     const int32_t* src_block_ids,
     const int32_t* dst_block_ids,
+    const int32_t* index_dst_ids,
     uint8_t* sealed_cache,
     uint8_t* index_centroids_q4,
     void* index_meta_fp16,
@@ -408,7 +413,10 @@ AYAKA_API int32_t ayaka_sealkv_seal_blocks_batched_indexed(
     void* stream
 );
 
-/* Collapse per-KV-head persistent SphereIndex entries into 1 head-averaged centroid + max radii. */
+/* Collapse per-KV-head persistent SphereIndex entries into 1 head-averaged centroid + max radii.
+ * When src_uses_item_index != 0, src is a compact [num_layers, num_blocks, H_kv, ...] batch
+ * scratch indexed by item (0..num_blocks-1) while dst is indexed by block_ids[item].
+ */
 AYAKA_API int32_t ayaka_sphere_index_collapse_heads(
     const uint8_t* src_centroids_q4,
     const void* src_meta_fp16,
@@ -419,6 +427,7 @@ AYAKA_API int32_t ayaka_sphere_index_collapse_heads(
     int32_t num_blocks,
     int32_t num_kv_heads,
     int32_t head_dim,
+    int32_t src_uses_item_index,
     int64_t src_c_layer_stride,
     int64_t src_m_layer_stride,
     int64_t dst_c_layer_stride,
