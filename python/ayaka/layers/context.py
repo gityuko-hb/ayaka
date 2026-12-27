@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 from ayaka.core.errors import EngineError
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     from torch import Tensor
 
@@ -142,6 +142,7 @@ class ForwardContext:
     feature_sink: FeatureSink | None = None
     sealkv: SealKVStepView | None = None
     linear_verify: LinearVerifyStepView | None = None
+    on_layer_end: Callable[[int, Tensor, Tensor | None], None] | None = None
 
     def __post_init__(self) -> None:
         # Private read-only copies: the runner may keep reusing the dicts it built this from.

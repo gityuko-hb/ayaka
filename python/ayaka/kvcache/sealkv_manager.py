@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     from torch import Tensor
 
     from ayaka.kvcache.disk_prefix import DiskPrefix
+    from ayaka.kvcache.flashcore import FlashCorePager
     from ayaka.kvcache.host_store import HostKVStore
     from ayaka.kvcache.io_link import ArenaSealLog
     from ayaka.kvcache.lookahead_index import LookaheadCentroidIndex
@@ -193,8 +194,9 @@ class SealKVManagerStats:
 class _RequestLedger:
     token_ids: list[int]
     salt: str | None
-    signed_blocks: list[int]  # >0 raw_pool id, <0 -sealed_pool id
+    signed_blocks: list[int]  # >0 raw_pool id, <0 -sealed_pool id, 0 evicted to NVMe
     registered_blocks: set[int]  # logical block indices already registered in prefix pool
+    persistent_blocks: list[int] = field(default_factory=list[int])  # <0 -persistent_id (NVMe+HBM)
     computed_tokens: int = 0
     cache_sink: bool = True
     scheduled: bool = False
@@ -227,15 +229,18 @@ class SealKVGraphBuffers:
     max_batch: int
     max_blocks: int
     block_table: Tensor
+    index_block_table: Tensor
     kv_lengths: Tensor
     req_of_row: Tensor
     row_positions: Tensor
     slot_mapping: Tensor
     host_block_table: Tensor
+    host_index_block_table: Tensor
     host_kv_lengths: Tensor
     host_row_positions: Tensor
     host_slot_mapping: Tensor
     _host_block_table_alt: Tensor
+    _host_index_block_table_alt: Tensor
     _host_kv_lengths_alt: Tensor
     _host_row_positions_alt: Tensor
     _host_slot_mapping_alt: Tensor
@@ -255,6 +260,7 @@ class SealKVGraphBuffers:
             max_batch=max_batch,
             max_blocks=max_blocks,
             block_table=torch.zeros((max_batch, max_blocks), dtype=torch.int32, device=dev),
+            index_block_table=torch.zeros((max_batch, max_blocks), dtype=torch.int32, device=dev),
             kv_lengths=torch.ones((max_batch,), dtype=torch.int32, device=dev),
             req_of_row=torch.arange(max_batch, dtype=torch.int32, device=dev),
             row_positions=torch.zeros((max_batch,), dtype=torch.int32, device=dev),
@@ -262,10 +268,16 @@ class SealKVGraphBuffers:
             host_block_table=torch.zeros(
                 (max_batch, max_blocks), dtype=torch.int32, pin_memory=pin
             ),
+            host_index_block_table=torch.zeros(
+                (max_batch, max_blocks), dtype=torch.int32, pin_memory=pin
+            ),
             host_kv_lengths=torch.ones((max_batch,), dtype=torch.int32, pin_memory=pin),
             host_row_positions=torch.zeros((max_batch,), dtype=torch.int32, pin_memory=pin),
             host_slot_mapping=torch.full((max_batch,), -1, dtype=torch.int64, pin_memory=pin),
             _host_block_table_alt=torch.zeros(
+                (max_batch, max_blocks), dtype=torch.int32, pin_memory=pin
+            ),
+            _host_index_block_table_alt=torch.zeros(
                 (max_batch, max_blocks), dtype=torch.int32, pin_memory=pin
             ),
             _host_kv_lengths_alt=torch.ones((max_batch,), dtype=torch.int32, pin_memory=pin),
@@ -279,12 +291,17 @@ class SealKVGraphBuffers:
             return self.host_block_table, self.host_kv_lengths, self.host_row_positions
         return self._host_block_table_alt, self._host_kv_lengths_alt, self._host_row_positions_alt
 
+    def host_index_block_table_slot(self, slot: int) -> Tensor:
+        """Return pinned host ``index_block_table`` buffer for ``slot & 1``."""
+        return self.host_index_block_table if (slot & 1) == 0 else self._host_index_block_table_alt
+
     def host_slot_mapping_slot(self, slot: int) -> Tensor:
         """Return pinned host ``slot_mapping`` buffer for ``slot & 1``."""
         return self.host_slot_mapping if (slot & 1) == 0 else self._host_slot_mapping_alt
 
     def reset_for_capture(self, bucket: int) -> None:
         self.block_table[:bucket].zero_()
+        self.index_block_table[:bucket].zero_()
         self.kv_lengths[:bucket].fill_(1)
         self.row_positions[:bucket].zero_()
         self.slot_mapping[:bucket].fill_(-1)
@@ -319,6 +336,7 @@ class SealKVSessionManager:
         arena_log: ArenaSealLog | None = None,
         pinned_ring: ZeroBouncePinnedRing | None = None,
         centroid_index: LookaheadCentroidIndex | None = None,
+        flashcore_pager: FlashCorePager | None = None,
         auto_spill_to_arena: bool = False,
         moe_chunk_tokens: int = 0,
     ) -> None:
@@ -326,6 +344,7 @@ class SealKVSessionManager:
         self._spec: SealKVSpec = pool.spec
         self._arena_log = arena_log
         self._pinned_ring = pinned_ring
+        self._flashcore_pager = flashcore_pager
         self._auto_spill_to_arena = bool(auto_spill_to_arena)
         if centroid_index is not None:
             self._pool.attach_centroid_index(centroid_index)
@@ -334,6 +353,14 @@ class SealKVSessionManager:
         # BlockPool includes padding block 0 (usable IDs are 1..num_blocks-1)
         self._raw_blocks = BlockPool(pool.num_raw_blocks)
         self._sealed_blocks = BlockPool(pool.num_sealed_blocks)
+        self._persistent_blocks: BlockPool | None = (
+            BlockPool(flashcore_pager.max_persistent_blocks)
+            if flashcore_pager is not None
+            else None
+        )
+        self._sealed_to_persistent: dict[int, int] = {}
+        self._spilled_persistent_ids: set[int] = set()
+        self._evicted_to_nvme_count: int = 0
         self._prefix: HashPrefixCache | None = (
             HashPrefixCache(
                 ChainRoot(
@@ -392,8 +419,68 @@ class SealKVSessionManager:
         """Optional GPU-resident INT8 block centroid index populated at seal time."""
         return self._pool.centroid_index
 
+    @property
+    def flashcore_pager(self) -> FlashCorePager | None:
+        """Optional FlashCore v2 zero-GIL NVMe + UVA Tier-2 pager."""
+        return self._flashcore_pager
+
+    @property
+    def evicted_to_nvme_count(self) -> int:
+        """Number of sealed HBM blocks evicted to the FlashCore NVMe Arena."""
+        return self._evicted_to_nvme_count
+
+    def evict_sealed_to_nvme(self, count: int) -> int:
+        """Evict up to ``count`` spilled HBM sealed blocks to NVMe while preserving their index.
+
+        Each evicted block has its HBM ``signed_blocks`` entry flipped to ``0`` and its HBM
+        ``sealed_id`` freed back to ``_sealed_blocks``, while its ``persistent_blocks`` entry
+        (``-persistent_id``) remains intact for Persistent SphereIndex and NVMe UVA paging.
+        """
+        if count <= 0 or self._flashcore_pager is None:
+            return 0
+        self._flashcore_pager.drain_spills(timeout_ms=5000)
+
+        victims: list[int] = []
+        victim_set: set[int] = set()
+        for req in self._requests.values():
+            for idx, entry in enumerate(req.signed_blocks):
+                if entry < 0:
+                    sid = -entry
+                    if sid in victim_set:
+                        continue
+                    pid = (
+                        -req.persistent_blocks[idx]
+                        if idx < len(req.persistent_blocks) and req.persistent_blocks[idx] < 0
+                        else sid
+                    )
+                    if pid in self._spilled_persistent_ids:
+                        victims.append(sid)
+                        victim_set.add(sid)
+                        if len(victims) >= count:
+                            break
+            if len(victims) >= count:
+                break
+
+        if not victims:
+            return 0
+
+        for req in self._requests.values():
+            for idx, entry in enumerate(req.signed_blocks):
+                if entry < 0 and (-entry) in victim_set:
+                    sid = -entry
+                    req.signed_blocks[idx] = 0
+                    self._sealed_blocks.free(sid)
+
+        for sid in victims:
+            self._sealed_to_persistent.pop(sid, None)
+        self._evicted_to_nvme_count += len(victims)
+        return len(victims)
+
     def close(self) -> None:
-        """Release owned L3 Arena and HugePage pinned ring resources."""
+        """Release owned FlashCore pager, L3 Arena, and HugePage pinned ring resources."""
+        if self._flashcore_pager is not None:
+            self._flashcore_pager.close()
+            self._flashcore_pager = None
         if self._pinned_ring is not None:
             self._pinned_ring.close()
             self._pinned_ring = None
@@ -1278,6 +1365,7 @@ class SealKVSessionManager:
             except CapacityError:
                 return None
             req.signed_blocks.extend(new_blocks)
+            req.persistent_blocks.extend(new_blocks)
         added_spans = 0
         if (
             chunk_start is not None
@@ -1301,6 +1389,10 @@ class SealKVSessionManager:
                 self._raw_blocks.free(entry)
             elif entry < 0:
                 self._sealed_blocks.free(-entry)
+            if len(req.persistent_blocks) > len(req.signed_blocks):
+                p_entry = req.persistent_blocks.pop()
+                if p_entry < 0 and self._persistent_blocks is not None:
+                    self._persistent_blocks.free(-p_entry)
         for _ in range(min(span_count, len(req.chunk_spans))):
             req.chunk_spans.pop()
 
@@ -1379,11 +1471,20 @@ class SealKVSessionManager:
                 chunk_spans.append((pos, min(matched_end, pos + moe_chunk)))
             target_end = min(len(tokens), max(matched_end, target_tokens))
             chunk_spans.extend(_split_moe_chunk(matched_end, target_end, moe_chunk))
+        persistent_blocks = list(signed_blocks)
+        if self._persistent_blocks is not None:
+            for idx, entry in enumerate(signed_blocks):
+                if entry < 0:
+                    pid = self._sealed_to_persistent.get(-entry)
+                    if pid is not None:
+                        self._persistent_blocks.touch(pid)
+                        persistent_blocks[idx] = -pid
         self._requests[request_id] = _RequestLedger(
             token_ids=tokens,
             salt=salt,
             signed_blocks=signed_blocks,
             registered_blocks=registered,
+            persistent_blocks=persistent_blocks,
             computed_tokens=shared * SEALKV_BLOCK_SIZE,
             cache_sink=cache,
             scheduled=True,
@@ -1436,6 +1537,10 @@ class SealKVSessionManager:
         req = self._requests.pop(request_id, None)
         if req is not None:
             self._free_signed_blocks(req.signed_blocks)
+            if self._persistent_blocks is not None:
+                for p_entry in req.persistent_blocks:
+                    if p_entry < 0:
+                        self._persistent_blocks.free(-p_entry)
             self._pending[request_id] = (req.token_ids, req.salt)
 
     def _free_signed_blocks(self, entries: Sequence[int]) -> None:
@@ -1548,11 +1653,21 @@ class SealKVSessionManager:
                 chunk_spans.append((pos, min(matched_end, pos + moe_chunk)))
             target_end = min(len(tokens), max(matched_end, allocate_tokens or len(tokens)))
             chunk_spans.extend(_split_moe_chunk(matched_end, target_end, moe_chunk))
+        persistent_blocks = list(signed_blocks)
+        if self._persistent_blocks is not None:
+            for idx, entry in enumerate(signed_blocks):
+                if entry < 0:
+                    sid = -entry
+                    pid = self._sealed_to_persistent.get(sid)
+                    if pid is not None:
+                        self._persistent_blocks.touch(pid)
+                        persistent_blocks[idx] = -pid
         self._requests[request_id] = _RequestLedger(
             token_ids=tokens,
             salt=salt,
             signed_blocks=signed_blocks,
             registered_blocks=registered,
+            persistent_blocks=persistent_blocks,
             computed_tokens=computed_init,
             scheduled=reuse_blocks is not None,
             chunk_spans=chunk_spans,
@@ -1580,6 +1695,7 @@ class SealKVSessionManager:
         computed = len(req.token_ids) - int(req.scheduled)
         req.computed_tokens = max(req.computed_tokens, computed)
         req.signed_blocks.extend(new_blocks)
+        req.persistent_blocks.extend(new_blocks)
         return tuple(req.signed_blocks)
 
     def _digests_for_request(
@@ -1675,6 +1791,7 @@ class SealKVSessionManager:
         to_seal_logical: list[int] = []
         src_raw_ids: list[int] = []
         dst_sealed_ids: list[int] = []
+        dst_persistent_ids: list[int] = []
         reused_pairs: list[tuple[int, int, int]] = []
 
         try:
@@ -1691,15 +1808,33 @@ class SealKVSessionManager:
                     to_seal_logical.append(idx)
                     src_raw_ids.append(entry)
 
+            if (
+                self._flashcore_pager is not None
+                and len(to_seal_logical) > self._sealed_blocks.free_count
+            ):
+                need_evict = len(to_seal_logical) - self._sealed_blocks.free_count
+                self.evict_sealed_to_nvme(need_evict)
             dst_sealed_ids = _allocate_blocks(self._sealed_blocks, len(to_seal_logical), "sealed")
+            if self._persistent_blocks is not None and to_seal_logical:
+                dst_persistent_ids = _allocate_blocks(
+                    self._persistent_blocks, len(to_seal_logical), "persistent"
+                )
             if to_seal_logical:
                 torch = require_torch(capability="sealkv")
                 src_t = torch.tensor(src_raw_ids, dtype=torch.int32, device=self._pool.device)
                 dst_t = torch.tensor(dst_sealed_ids, dtype=torch.int32, device=self._pool.device)
-                self._pool.seal_blocks_all_layers(src_t, dst_t)
+                idx_t = (
+                    torch.tensor(dst_persistent_ids, dtype=torch.int32, device=self._pool.device)
+                    if dst_persistent_ids
+                    else None
+                )
+                self._pool.seal_blocks_all_layers(src_t, dst_t, index_dst_ids=idx_t)
         except BaseException:
             for sealed_id in dst_sealed_ids:
                 self._sealed_blocks.free(sealed_id)
+            if self._persistent_blocks is not None:
+                for pid in dst_persistent_ids:
+                    self._persistent_blocks.free(pid)
             for _, _, existing_sealed in reused_pairs:
                 self._sealed_blocks.free(existing_sealed)
             raise
@@ -1707,6 +1842,13 @@ class SealKVSessionManager:
         req.computed_tokens = new_computed
         for idx, raw_id, existing_sealed in reused_pairs:
             req.signed_blocks[idx] = -existing_sealed
+            pid = self._sealed_to_persistent.get(existing_sealed, existing_sealed)
+            if (
+                self._persistent_blocks is not None
+                and existing_sealed in self._sealed_to_persistent
+            ):
+                self._persistent_blocks.touch(pid)
+            req.persistent_blocks[idx] = -pid
             req.registered_blocks.add(idx)
             self._raw_blocks.free(raw_id)
             self._prefix_sealed_hits += 1
@@ -1714,17 +1856,39 @@ class SealKVSessionManager:
         if not to_seal_logical:
             return len(reused_pairs)
 
-        # Flip block_table entries to negative sealed IDs, register digests, and free raw blocks!
-        for idx, raw_id, sealed_id in zip(
-            to_seal_logical, src_raw_ids, dst_sealed_ids, strict=True
+        # Flip block_table entries to negative sealed IDs, register digests, and batch-spill!
+        spill_sealed: list[int] = []
+        spill_persistent: list[int] = []
+        spill_digests: list[bytes | None] = []
+        for pos_i, (idx, raw_id, sealed_id) in enumerate(
+            zip(to_seal_logical, src_raw_ids, dst_sealed_ids, strict=True)
         ):
+            pid = dst_persistent_ids[pos_i] if dst_persistent_ids else sealed_id
             req.signed_blocks[idx] = -sealed_id
+            req.persistent_blocks[idx] = -pid
+            self._sealed_to_persistent[sealed_id] = pid
+            d16: bytes | None = None
             if self._prefix is not None and idx < len(digests):
-                self._sealed_blocks.register(sealed_id, digests[idx])
+                d16 = digests[idx]
+                self._sealed_blocks.register(sealed_id, d16)
                 req.registered_blocks.add(idx)
-                if self._auto_spill_to_arena and self._arena_log is not None:
-                    self.spill_sealed_block_to_arena(digests[idx], sealed_id)
+            if self._flashcore_pager is not None:
+                spill_sealed.append(sealed_id)
+                spill_persistent.append(pid)
+                spill_digests.append(d16)
+            elif d16 is not None and self._auto_spill_to_arena and self._arena_log is not None:
+                self.spill_sealed_block_to_arena(d16, sealed_id)
             self._raw_blocks.free(raw_id)
+
+        if self._flashcore_pager is not None and spill_sealed:
+            for layer_i in range(self._spec.num_layers):
+                self._flashcore_pager.spill_sealed_blocks_batch(
+                    layer_i,
+                    spill_sealed,
+                    persistent_ids=spill_persistent,
+                    digests16=spill_digests,
+                )
+            self._spilled_persistent_ids.update(spill_persistent)
 
         self._sealed_transitions += len(to_seal_logical)
         return len(to_seal_logical) + len(reused_pairs)
@@ -1781,6 +1945,10 @@ class SealKVSessionManager:
         if req is None:
             return
         self._free_signed_blocks(req.signed_blocks)
+        if self._persistent_blocks is not None:
+            for entry in req.persistent_blocks:
+                if entry < 0:
+                    self._persistent_blocks.free(-entry)
 
     def has_request(self, request_id: str) -> bool:
         """Return True if ``request_id`` is currently tracked (active or pending)."""
@@ -1793,7 +1961,9 @@ class SealKVSessionManager:
         req = self._requests[request_id]
         need = div_ceil(max(1, total_tokens), SEALKV_BLOCK_SIZE)
         extra = max(0, need - len(req.signed_blocks))
-        req.signed_blocks.extend(_allocate_blocks(self._raw_blocks, extra, "raw"))
+        new_raw = _allocate_blocks(self._raw_blocks, extra, "raw")
+        req.signed_blocks.extend(new_raw)
+        req.persistent_blocks.extend(new_raw)
 
     def trim_tail(self, request_id: str) -> None:
         """Free any speculative tail blocks beyond committed ``len(token_ids)``."""
@@ -1807,12 +1977,18 @@ class SealKVSessionManager:
                 self._raw_blocks.free(entry)
             elif entry < 0:
                 self._sealed_blocks.free(-entry)
+            if len(req.persistent_blocks) > len(req.signed_blocks):
+                p_entry = req.persistent_blocks.pop()
+                if p_entry < 0 and self._persistent_blocks is not None:
+                    self._persistent_blocks.free(-p_entry)
 
     def make_graph_view(
         self,
         layer_id_to_idx: Mapping[int, int],
         graph_bufs: SealKVGraphBuffers,
         bucket: int,
+        *,
+        flashcore_active: bool = False,
     ) -> SealKVStepAdapter:
         """Build a fixed-address :class:`SealKVStepAdapter` for CUDA Graph capture/replay."""
         return SealKVStepAdapter(
@@ -1825,6 +2001,9 @@ class SealKVSessionManager:
             is_decode=True,
             slot_mapping=graph_bufs.slot_mapping[:bucket],
             graph_mode=True,
+            index_block_table=graph_bufs.index_block_table[:bucket],
+            flashcore_pager=self._flashcore_pager,
+            flashcore_active=flashcore_active and self._flashcore_pager is not None,
         )
 
     def can_run_ahead_request(self, request_id: str) -> bool:
@@ -1872,16 +2051,20 @@ class SealKVSessionManager:
         """Copy per-step SealKV decode metadata into fixed CUDA Graph buffers (zero alloc)."""
         count = len(request_ids)
         h_bt_full, h_len_full, h_pos_full = graph_bufs.host_staging_slot(slot)
+        h_idx_bt_full = graph_bufs.host_index_block_table_slot(slot)
         h_slot_full = graph_bufs.host_slot_mapping_slot(slot)
         h_bt = h_bt_full[:bucket]
+        h_idx_bt = h_idx_bt_full[:bucket]
         h_len = h_len_full[:bucket]
         h_pos = h_pos_full[:bucket]
         h_slot = h_slot_full[:bucket]
         h_bt_np = h_bt.numpy()
+        h_idx_bt_np = h_idx_bt.numpy()
         h_len_np = h_len.numpy()
         h_pos_np = h_pos.numpy()
         h_slot_np = h_slot.numpy()
         h_bt_np.fill(0)
+        h_idx_bt_np.fill(0)
         h_len_np.fill(1)
         h_pos_np.fill(0)
         h_slot_np.fill(-1)
@@ -1891,10 +2074,13 @@ class SealKVSessionManager:
             kv_len = int(kv_lengths[idx])
             pos = int(positions[idx])
             self.ensure_capacity(rid, kv_len)
-            blocks = self._requests[rid].signed_blocks
+            req = self._requests[rid]
+            blocks = req.signed_blocks
+            p_blocks = req.persistent_blocks if req.persistent_blocks else blocks
             n_copy = min(len(blocks), max_blks)
             if n_copy > 0:
                 h_bt_np[idx, :n_copy] = blocks[:n_copy]
+                h_idx_bt_np[idx, :n_copy] = p_blocks[:n_copy]
             h_len_np[idx] = kv_len
             h_pos_np[idx] = pos
             blk_idx = pos // SEALKV_BLOCK_SIZE
@@ -1903,6 +2089,8 @@ class SealKVSessionManager:
                 phys * SEALKV_BLOCK_SIZE + (pos % SEALKV_BLOCK_SIZE) if phys > 0 else -1
             )
         graph_bufs.block_table[:bucket].copy_(h_bt, non_blocking=True)
+        if self._flashcore_pager is not None:
+            graph_bufs.index_block_table[:bucket].copy_(h_idx_bt, non_blocking=True)
         graph_bufs.kv_lengths[:bucket].copy_(h_len, non_blocking=True)
         graph_bufs.row_positions[:bucket].copy_(h_pos, non_blocking=True)
         graph_bufs.slot_mapping[:bucket].copy_(h_slot, non_blocking=True)
@@ -1917,16 +2105,25 @@ class SealKVSessionManager:
         *,
         is_decode: bool,
         host_rows: tuple[int, ...] | None = None,
+        flashcore_active: bool = False,
     ) -> SealKVStepAdapter:
         """Construct a per-step :class:`SealKVStepAdapter` for ``ForwardContext.sealkv``."""
         for rid, length in zip(request_ids, kv_lengths, strict=True):
             self.ensure_capacity(rid, length)
         torch = require_torch(capability="sealkv")
         rows = [self._requests[rid].signed_blocks for rid in request_ids]
-        has_sealed = any(b < 0 for r in rows for b in r)
+        p_rows = [
+            (self._requests[rid].persistent_blocks or self._requests[rid].signed_blocks)
+            for rid in request_ids
+        ]
+        has_sealed = any(b < 0 for r in rows for b in r) or any(b < 0 for r in p_rows for b in r)
         max_blks = max((len(r) for r in rows), default=1)
         padded = [r + [0] * (max_blks - len(r)) for r in rows]
         bt = torch.tensor(padded, dtype=torch.int32, device=self._pool.device)
+        idx_bt: Tensor | None = None
+        if self._flashcore_pager is not None:
+            p_padded = [r + [0] * (max_blks - len(r)) for r in p_rows]
+            idx_bt = torch.tensor(p_padded, dtype=torch.int32, device=self._pool.device)
         kv_len = torch.tensor(list(kv_lengths), dtype=torch.int32, device=self._pool.device)
         req_idx = request_of_row.long()
         pos = row_positions.long()
@@ -1951,6 +2148,9 @@ class SealKVSessionManager:
                 if has_sealed and not is_decode and max(host_rows or (0,)) >= 512
                 else None
             ),
+            index_block_table=idx_bt,
+            flashcore_pager=self._flashcore_pager,
+            flashcore_active=flashcore_active and is_decode and self._flashcore_pager is not None,
         )
 
 
@@ -1971,6 +2171,9 @@ class SealKVStepAdapter:
     host_lengths: tuple[int, ...] | None = None
     graph_mode: bool = False
     unseal: SealKVUnsealPlan | None = None
+    index_block_table: Tensor | None = None
+    flashcore_pager: FlashCorePager | None = None
+    flashcore_active: bool = False
 
     def has_layer(self, layer_id: int) -> bool:
         return layer_id in self.layer_id_to_idx
@@ -2006,6 +2209,22 @@ class SealKVStepAdapter:
     ) -> None:
         pool_idx = self.layer_id_to_idx[layer_id]
         if self.is_decode:
+            if (
+                self.flashcore_active
+                and self.flashcore_pager is not None
+                and self.flashcore_pager.is_paged_layer(layer_id)
+            ):
+                self.flashcore_pager.attend_layer(
+                    pool_idx,
+                    q,
+                    self.block_table,
+                    self.kv_lengths,
+                    out,
+                    scale=scale,
+                    window=window,
+                    sinks=sinks,
+                )
+                return
             self.pool.decode_attend(
                 pool_idx,
                 q,

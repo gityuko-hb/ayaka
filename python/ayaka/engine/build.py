@@ -769,7 +769,9 @@ def _kv_storage(config: EngineConfig, plan: EnginePlan, *, mtp_active: bool) -> 
             context={"features": ("host_kv",)},
         )
     try:
-        if config.host_memory.disk_kv_dir is not None:
+        if config.host_memory.disk_kv_dir is not None and not (
+            is_sealkv and config.host_memory.flashcore_arena
+        ):
             from ayaka.kvcache.disk_prefix import DiskPrefix
 
             if (
@@ -1011,6 +1013,19 @@ def build_engine(
             )
             if device.device_type == "cuda":
                 sealkv_pool.pin_sink_in_l2()
+            rope_dim = int(sealkv_spec.head_dim * model_config.partial_rotary_factor)
+            if rope_dim >= sealkv_spec.head_dim:
+                rope_dim = 0
+            if device.sphere_blocks > 0 or config.host_memory.flashcore_arena:
+                per_kv = (
+                    config.host_memory.flashcore_index_per_kv_head
+                    if config.host_memory.flashcore_index_per_kv_head is not None
+                    else (sealkv_spec.num_kv_heads <= 4)
+                )
+                sealkv_pool.enable_persistent_sphere_index(
+                    per_kv_head=per_kv,
+                    rope_dim=rope_dim,
+                )
             centroid_index = LookaheadCentroidIndex(
                 num_layers=sealkv_spec.num_layers,
                 max_blocks=sealed_cap,
@@ -1020,7 +1035,48 @@ def build_engine(
             )
             arena_log = None
             pinned_ring = None
-            if config.host_memory.disk_kv_dir is not None:
+            flashcore_pager = None
+            if config.host_memory.disk_kv_dir is not None and config.host_memory.flashcore_arena:
+                from pathlib import Path
+
+                from ayaka.kvcache.flashcore import FlashCorePager, LookaheadSchedule
+
+                arena_path = Path(config.host_memory.disk_kv_dir) / "flashcore_v2.arena"
+                arena_bytes = max(4 * 1024 * 1024, config.host_memory.disk_kv_max_mb * 1024 * 1024)
+                fc_schedule = LookaheadSchedule.from_model_config(
+                    model_config,
+                    paged_layer_ids=group.layer_ids,
+                    override_lookahead=config.host_memory.flashcore_lookahead,
+                )
+                max_persistent = max(
+                    sealed_cap, min(65536, running * engine_plan.max_blocks_per_request)
+                )
+                flashcore_pager = FlashCorePager(
+                    sealkv_pool,
+                    schedule=fc_schedule,
+                    arena_path=arena_path,
+                    arena_bytes=arena_bytes,
+                    max_batch=running,
+                    max_blocks=engine_plan.max_blocks_per_request,
+                    top_k_blocks=config.host_memory.flashcore_top_k_blocks,
+                    max_persistent_blocks=max_persistent,
+                    index_per_kv_head=config.host_memory.flashcore_index_per_kv_head,
+                    rope_dim=rope_dim,
+                    verify_crc=config.host_memory.flashcore_verify_crc,
+                )
+                fc_stats = flashcore_pager.stats()
+                logger.info(
+                    "FlashCore v2 Pager enabled: family=%s d=%d banks=%d superpage=%dB "
+                    "ring=%dB hugepages=%s backend=%s",
+                    fc_stats.family,
+                    fc_stats.lookahead,
+                    fc_stats.num_banks,
+                    fc_stats.superpage_bytes,
+                    fc_stats.ring_total_bytes,
+                    fc_stats.used_hugepages,
+                    fc_stats.io_backend,
+                )
+            elif config.host_memory.disk_kv_dir is not None:
                 from pathlib import Path
 
                 from ayaka.kvcache.io_link import ARENA_PAGE_BYTES, ArenaSealLog
@@ -1071,7 +1127,8 @@ def build_engine(
                 arena_log=arena_log,
                 pinned_ring=pinned_ring,
                 centroid_index=centroid_index,
-                auto_spill_to_arena=(arena_log is not None),
+                flashcore_pager=flashcore_pager,
+                auto_spill_to_arena=(arena_log is not None or flashcore_pager is not None),
             )
             kv.attach_sealkv(
                 sealkv_manager,

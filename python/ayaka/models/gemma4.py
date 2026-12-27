@@ -650,9 +650,12 @@ class Gemma4ForConditionalGeneration(CausalLM):
         else:
             x = self.embed_tokens(token_ids) * self._embed_scale
         ple = self._per_layer_inputs(token_ids, x)
+        on_layer_end = context.on_layer_end
         for idx, layer in enumerate(self.layers):
             layer_ple = ple[:, idx, :] if ple is not None else None
             x = layer(x, layer_ple, context)
+            if on_layer_end is not None:
+                on_layer_end(idx, x, None)
         return self.norm(x)
 
     def compute_logits(self, hidden_rows: torch.Tensor) -> torch.Tensor:

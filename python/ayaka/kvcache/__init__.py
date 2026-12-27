@@ -41,6 +41,7 @@ if TYPE_CHECKING:
         direct_io_backend_name,
         probe_large_pages,
     )
+    from ayaka.kvcache.flashcore import FlashCorePager, FlashCoreStats, LookaheadSchedule
     from ayaka.kvcache.host_store import HostKVStats, HostKVStore, LayerPromoteHandle
     from ayaka.kvcache.inflight import InFlightPrefixTracker
     from ayaka.kvcache.manager import KVCacheManager, KVCacheStats, PrefixTierStats
@@ -149,6 +150,8 @@ __all__ = [
     "DiskKVStore",
     "DiskPrefix",
     "DiskPrefixStats",
+    "FlashCorePager",
+    "FlashCoreStats",
     "Fp8HostCodec",
     "HashPrefixCache",
     "HostCodec",
@@ -167,6 +170,7 @@ __all__ = [
     "LayerPromoteHandle",
     "LinearVerifyScratch",
     "LinearVerifyStepAdapter",
+    "LookaheadSchedule",
     "LoopShareBinding",
     "MoveOp",
     "NativeBlockLedgerBackend",
@@ -263,6 +267,7 @@ _EXPORTS = {
         "direct_io_backend_name",
         "probe_large_pages",
     ),
+    "flashcore": ("FlashCorePager", "FlashCoreStats", "LookaheadSchedule"),
     "host_store": ("HostKVStats", "HostKVStore", "LayerPromoteHandle"),
     "inflight": ("InFlightPrefixTracker",),
     "manager": ("KVCacheManager", "KVCacheStats", "PrefixTierStats"),

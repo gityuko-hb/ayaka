@@ -71,7 +71,12 @@ if TYPE_CHECKING:
     from ayaka.core.types import TokenId
     from ayaka.execution.inputs import InputBuilder
     from ayaka.execution.staged import StagedDecode, StagedVerify
-    from ayaka.kvcache.sealkv_manager import SealKVGraphBuffers, SealKVSessionManager
+    from ayaka.kvcache.flashcore import FlashCorePager
+    from ayaka.kvcache.sealkv_manager import (
+        SealKVGraphBuffers,
+        SealKVSessionManager,
+        SealKVStepAdapter,
+    )
     from ayaka.kvcache.state_verify import LinearVerifyScratch
     from ayaka.models.base import CausalLM
     from ayaka.ops.attention import AttentionMetadata
@@ -79,7 +84,99 @@ if TYPE_CHECKING:
     from ayaka.ops.linear_attention import RecurrentStateBuffers
     from ayaka.scheduler.step import StepInput
 
-__all__ = ["CapturedBucket", "GraphRunner"]
+__all__ = ["CapturedBucket", "GraphRunner", "make_flashcore_layer_end_hook"]
+
+
+def make_flashcore_layer_end_hook(
+    model: CausalLM,
+    sealkv_view: SealKVStepAdapter,
+    pager: FlashCorePager,
+) -> Callable[[int, torch.Tensor, torch.Tensor | None], None] | None:
+    """Build a CUDA-Graph-safe ``ForwardContext.on_layer_end`` hook for ``FlashCorePager``.
+
+    Inspects the target layers in ``pager.schedule.paged_layers`` once at capture/step setup and
+    returns ``None`` if any target layer lacks a recognizable attention projection, ensuring
+    ``attend_layer`` is never activated without a matching ``L - d`` lookahead trigger.
+    """
+    layers = getattr(model, "layers", None)
+    if layers is None or not pager.schedule.paged_layers:
+        return None
+
+    target_modules: dict[int, tuple[Any, Any]] = {}
+    target_cs: dict[int, torch.Tensor | None] = {}
+    for target in pager.schedule.paged_layers:
+        if target < 0 or target >= len(layers):
+            return None
+        layer = layers[target]
+        attn = getattr(layer, "attn", None)
+        if attn is None:
+            attn = getattr(layer, "self_attn", None)
+        if attn is None or (not hasattr(attn, "q_proj") and not hasattr(attn, "qkv_proj")):
+            return None
+        norm = getattr(layer, "input_layernorm", None)
+        target_modules[target] = (norm, attn)
+        rotary = getattr(attn, "rotary", None)
+        target_cs[target] = getattr(rotary, "cache", None) if rotary is not None else None
+
+    idx_bt = (
+        sealkv_view.index_block_table
+        if sealkv_view.index_block_table is not None
+        else sealkv_view.block_table
+    )
+    hbm_bt = sealkv_view.block_table
+    kv_lens = sealkv_view.kv_lengths
+    row_positions = sealkv_view.row_positions
+
+    def _estimate_q(
+        target: int, x: torch.Tensor, residual: torch.Tensor | None
+    ) -> torch.Tensor | None:
+        norm, attn = target_modules[target]
+        # Never mutate x or residual in-place: the next layer consumes them via fused_add.
+        h = x if residual is None else (x + residual)
+        h_norm = norm(h) if norm is not None else h
+        rows = int(h_norm.shape[0])
+        if hasattr(attn, "q_proj"):
+            q_raw = attn.q_proj(h_norm)
+            if getattr(attn, "output_gate", False):
+                q = (
+                    q_raw.reshape(rows, attn.num_heads, 2 * attn.head_dim)
+                    .chunk(2, dim=-1)[0]
+                    .contiguous()
+                )
+            else:
+                q = q_raw.reshape(rows, attn.num_heads, attn.head_dim).contiguous()
+            q_norm = getattr(attn, "q_norm", None)
+            if q_norm is not None:
+                q = q_norm(q)
+            return q
+        q_width = attn.num_heads * attn.head_dim
+        qkv = attn.qkv_proj(h_norm)
+        q_flat = qkv[:, :q_width]
+        qk_norm = getattr(attn, "qk_norm", None)
+        q_norm = getattr(attn, "q_norm", None)
+        if q_norm is not None and qk_norm == "full":
+            q_flat = q_norm(q_flat.contiguous())
+        q = q_flat.reshape(rows, attn.num_heads, attn.head_dim).contiguous()
+        if q_norm is not None and qk_norm == "head":
+            q = q_norm(q)
+        return q
+
+    def _tables(_target: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return idx_bt, hbm_bt, kv_lens
+
+    def _cos_sin(target: int) -> torch.Tensor | None:
+        return target_cs.get(target)
+
+    def _positions() -> torch.Tensor:
+        return row_positions
+
+    return pager.make_layer_end_hook(
+        q_estimator_for_layer=_estimate_q,
+        block_tables_provider=_tables,
+        cos_sin_cache_for_layer=_cos_sin,
+        positions_provider=_positions,
+    )
+
 
 logger = logging.getLogger(__name__)
 
@@ -491,6 +588,13 @@ class GraphRunner:
             if self._sealkv_manager is not None and self._sealkv_graph_bufs is not None
             else None
         )
+        on_layer_end = None
+        if sealkv_view is not None and sealkv_view.flashcore_pager is not None:
+            fc_pager = sealkv_view.flashcore_pager
+            on_layer_end = make_flashcore_layer_end_hook(self._model, sealkv_view, fc_pager)
+            if on_layer_end is not None:
+                sealkv_view = replace(sealkv_view, flashcore_active=True)
+                fc_pager.wake()
         context = ForwardContext(
             attention=metas[0],
             kv_buffers=self._kv_buffers,
@@ -501,6 +605,7 @@ class GraphRunner:
             feature_sink=self._feature_sink,
             sealkv=sealkv_view,
             input_embeds=self._graph_embeds[:bucket] if self._graph_embeds is not None else None,
+            on_layer_end=on_layer_end,
         )
         # The same controls an eager step with only a structural mask builds, so the two draw
         # from the same float32 logits.
@@ -635,6 +740,8 @@ class GraphRunner:
         for meta, rows in zip(self._meta[bucket], group_rows, strict=True):
             self._model.ops.attention.update_graph_metadata(meta, staged.kv_lengths, rows)
         if self._sealkv_manager is not None and self._sealkv_graph_bufs is not None:
+            if self._sealkv_manager.flashcore_pager is not None:
+                self._sealkv_manager.flashcore_pager.wake()
             kv_lens = [start + 1 for start in step.start_positions]
             self._sealkv_manager.stage_graph_decode(
                 step.request_ids,
