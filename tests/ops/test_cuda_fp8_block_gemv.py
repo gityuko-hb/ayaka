@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-import pytest
-import torch
-from torch.nn import functional
+from typing import Any
 
-from ayaka.ops.backends.cuda import kernels
-from ayaka.ops.backends.triton.fp8_block import triton_block_fp8_linear
-from ayaka.ops.backends.triton.moe_offload import triton_indexed_moe_rows
+import pytest
+
+torch: Any = pytest.importorskip("torch")
+from torch.nn import functional  # noqa: E402
+
+from ayaka.ops.backends.cuda import kernels  # noqa: E402
+from ayaka.ops.backends.triton.fp8_block import triton_block_fp8_linear  # noqa: E402
+from ayaka.ops.backends.triton.moe_offload import triton_indexed_moe_rows  # noqa: E402
 
 
 @pytest.mark.unit
@@ -46,7 +49,7 @@ def test_cuda_fp8_wrappers_return_false_on_cpu_tensors() -> None:
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("with_bias", [False, True])
 def test_cuda_fp8_block128_gemv_matches_fp32_reference(
-    m_dim: int, dtype: torch.dtype, with_bias: bool
+    m_dim: int, dtype: Any, with_bias: bool
 ) -> None:
     if not torch.cuda.is_available() or not kernels.is_available():
         pytest.skip("CUDA or native library unavailable")
@@ -70,7 +73,7 @@ def test_cuda_fp8_block128_gemv_matches_fp32_reference(
 @pytest.mark.gpu
 @pytest.mark.parametrize("id_dtype", [torch.int32, torch.int64])
 def test_cuda_fp8_indexed_moe_matches_reference_and_skips_slot_zero(
-    id_dtype: torch.dtype,
+    id_dtype: Any,
 ) -> None:
     if not torch.cuda.is_available() or not kernels.is_available():
         pytest.skip("CUDA or native library unavailable")

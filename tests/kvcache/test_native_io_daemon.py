@@ -19,7 +19,6 @@ from ayaka.kvcache.io_link import (
     pack_superpage_footer,
     verify_superpage_footer,
 )
-from ayaka.memory.pinned_ring import ZeroBouncePinnedRing
 from ayaka.utils.native_lib import load_native_kernels
 
 if TYPE_CHECKING:
@@ -70,6 +69,8 @@ def test_crc32c_standard_vector_and_superpage_footer() -> None:
 @pytest.mark.gpu
 def test_native_io_daemon_cuda_graph_replays_and_coalesced_reads(tmp_path: Path) -> None:
     torch = pytest.importorskip("torch")
+    from ayaka.memory.pinned_ring import ZeroBouncePinnedRing
+
     if not torch.cuda.is_available() or load_native_kernels() is None:
         pytest.skip("CUDA or native library unavailable")
 
