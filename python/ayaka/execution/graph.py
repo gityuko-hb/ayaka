@@ -635,6 +635,8 @@ class GraphRunner:
         for meta, rows in zip(self._meta[bucket], group_rows, strict=True):
             self._model.ops.attention.update_graph_metadata(meta, staged.kv_lengths, rows)
         if self._sealkv_manager is not None and self._sealkv_graph_bufs is not None:
+            if self._sealkv_manager.flashcore_pager is not None:
+                self._sealkv_manager.flashcore_pager.wake()
             kv_lens = [start + 1 for start in step.start_positions]
             self._sealkv_manager.stage_graph_decode(
                 step.request_ids,

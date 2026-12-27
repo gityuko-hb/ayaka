@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     from torch import Tensor
 
     from ayaka.kvcache.disk_prefix import DiskPrefix
+    from ayaka.kvcache.flashcore import FlashCorePager
     from ayaka.kvcache.host_store import HostKVStore
     from ayaka.kvcache.io_link import ArenaSealLog
     from ayaka.kvcache.lookahead_index import LookaheadCentroidIndex
@@ -319,6 +320,7 @@ class SealKVSessionManager:
         arena_log: ArenaSealLog | None = None,
         pinned_ring: ZeroBouncePinnedRing | None = None,
         centroid_index: LookaheadCentroidIndex | None = None,
+        flashcore_pager: FlashCorePager | None = None,
         auto_spill_to_arena: bool = False,
         moe_chunk_tokens: int = 0,
     ) -> None:
@@ -326,6 +328,7 @@ class SealKVSessionManager:
         self._spec: SealKVSpec = pool.spec
         self._arena_log = arena_log
         self._pinned_ring = pinned_ring
+        self._flashcore_pager = flashcore_pager
         self._auto_spill_to_arena = bool(auto_spill_to_arena)
         if centroid_index is not None:
             self._pool.attach_centroid_index(centroid_index)
@@ -392,8 +395,16 @@ class SealKVSessionManager:
         """Optional GPU-resident INT8 block centroid index populated at seal time."""
         return self._pool.centroid_index
 
+    @property
+    def flashcore_pager(self) -> FlashCorePager | None:
+        """Optional FlashCore v2 zero-GIL NVMe + UVA Tier-2 pager."""
+        return self._flashcore_pager
+
     def close(self) -> None:
-        """Release owned L3 Arena and HugePage pinned ring resources."""
+        """Release owned FlashCore pager, L3 Arena, and HugePage pinned ring resources."""
+        if self._flashcore_pager is not None:
+            self._flashcore_pager.close()
+            self._flashcore_pager = None
         if self._pinned_ring is not None:
             self._pinned_ring.close()
             self._pinned_ring = None
@@ -1722,7 +1733,12 @@ class SealKVSessionManager:
             if self._prefix is not None and idx < len(digests):
                 self._sealed_blocks.register(sealed_id, digests[idx])
                 req.registered_blocks.add(idx)
-                if self._auto_spill_to_arena and self._arena_log is not None:
+                if self._flashcore_pager is not None:
+                    for layer_i in range(self._spec.num_layers):
+                        self._flashcore_pager.spill_sealed_block(
+                            layer_i, sealed_id, digest16=digests[idx]
+                        )
+                elif self._auto_spill_to_arena and self._arena_log is not None:
                     self.spill_sealed_block_to_arena(digests[idx], sealed_id)
             self._raw_blocks.free(raw_id)
 

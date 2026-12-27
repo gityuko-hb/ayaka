@@ -107,6 +107,11 @@ class HostMemoryConfig(ConfigMixin):
     weight_ram_keep_mb: int = 4096
     mlp_host_rows: int | None = 0
     expert_ranking: str | None = None
+    flashcore_arena: bool = False
+    flashcore_lookahead: int = 0
+    flashcore_top_k_blocks: int = 128
+    flashcore_verify_crc: bool = False
+    flashcore_index_per_kv_head: bool | None = None
 
     @property
     def places_weights(self) -> bool:
@@ -217,6 +222,16 @@ class HostMemoryConfig(ConfigMixin):
             cast("object", self.offload_embed_to_host), bool
         ):
             raise TypeError("host_memory.offload_embed_to_host must be a bool or None")
+        if not isinstance(cast("object", self.flashcore_arena), bool):
+            raise TypeError("host_memory.flashcore_arena must be a bool")
+        require_int(self.flashcore_lookahead, "host_memory.flashcore_lookahead", minimum=0)
+        require_int(self.flashcore_top_k_blocks, "host_memory.flashcore_top_k_blocks", minimum=1)
+        if not isinstance(cast("object", self.flashcore_verify_crc), bool):
+            raise TypeError("host_memory.flashcore_verify_crc must be a bool")
+        if self.flashcore_index_per_kv_head is not None and not isinstance(
+            cast("object", self.flashcore_index_per_kv_head), bool
+        ):
+            raise TypeError("host_memory.flashcore_index_per_kv_head must be a bool or None")
         self._check_weight_placement()
 
     def _check_weight_placement(self) -> None:

@@ -936,6 +936,67 @@ AYAKA_API int32_t ayaka_sealkv_cold_smem_attention_v2(
     void* stream
 );
 
+/* FlashCore v2: Zero-sync on-GPU Query Blend + RoPE + RHT, Mapped Read Cmd Emitter,
+ * and Online PI/EMA Controllers (100% CUDA-Graph-safe).
+ */
+AYAKA_API int32_t ayaka_flashcore_query_blend_rht(
+    const void* q_est_pre,
+    const float* q_prev_pre,
+    const float* d_gamma,
+    const float* signs,
+    const float* cos_sin_cache,
+    const int32_t* positions,
+    float* q_rot_out,
+    int32_t batch,
+    int32_t idx_heads,
+    int32_t head_dim,
+    int32_t rotary_dim,
+    int32_t dtype,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_flashcore_emit_read_cmd(
+    const int32_t* selected_logical,
+    const int32_t* selected_counts,
+    const int32_t* index_block_table,
+    const int32_t* hbm_block_table,
+    const uint8_t* is_resident,
+    const uint64_t* d_index_to_arena_off,
+    uint64_t cmd_dev_addr,
+    int32_t* cand_logical_out,
+    int32_t* cand_index_ids_out,
+    int32_t* cand_phys_or_slot_out,
+    uint8_t* cand_is_uva_out,
+    int32_t* cand_counts_out,
+    int32_t* d_issued_misses_out,
+    int32_t batch,
+    int32_t capacity,
+    int32_t width,
+    int32_t pool_blocks,
+    int32_t max_cands,
+    int32_t bank_slot_base,
+    int32_t bank_slot_cap,
+    uint32_t superpage_bytes,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_flashcore_update_controllers(
+    const void* q_real_pre,
+    const void* q_est_pre,
+    float* q_prev_pre,
+    float* d_gamma,
+    float* d_alpha,
+    float* d_integral,
+    int32_t* d_issued_misses,
+    int32_t* d_survived,
+    int32_t num_elems,
+    int32_t dtype_real,
+    int32_t dtype_est,
+    float target_misses,
+    float tau_max,
+    void* stream
+);
+
 /* Breakthrough 1: Zero-HBM 4 KiB Super-Page LUT-3 linear path (pinned UVA slab -> SMEM). */
 AYAKA_API int32_t ayaka_lut3_superpage_linear(
     const void* x,

@@ -597,8 +597,14 @@ class Qwen3_5ForConditionalGeneration(CausalLM):  # noqa: N801 -- matches Huggin
             else self.embed_tokens(token_ids)
         )
         residual: torch.Tensor | None = None
-        for layer in self.layers:
-            x, residual = layer(x, residual, context)
+        on_layer_end = context.on_layer_end
+        if on_layer_end is None:
+            for layer in self.layers:
+                x, residual = layer(x, residual, context)
+        else:
+            for layer_idx, layer in enumerate(self.layers):
+                x, residual = layer(x, residual, context)
+                on_layer_end(layer_idx, x, residual)
         if residual is None:
             return self.norm(x)
         self.norm.fused_add(x, residual)
