@@ -1611,6 +1611,25 @@ AYAKA_API int32_t ayaka_gdn_decode_fused(
     void* stream
 );
 
+/* Single-pass fused post-MoE/MLP residual combine + next-layer RMSNorm:
+ *   residual = residual + moe_out + (shared_out ? sigmoid(shared_gate) * shared_out : 0)
+ *   out_normed = rmsnorm(residual, norm_weight + weight_offset, eps)
+ * out_normed may alias moe_out, must not alias residual. */
+AYAKA_API int32_t ayaka_post_combine_rmsnorm(
+    const void* moe_out,
+    const void* shared_out,
+    const void* shared_gate,
+    void* residual,
+    const void* norm_weight,
+    void* out_normed,
+    int32_t num_rows,
+    int32_t hidden_size,
+    float eps,
+    float weight_offset,
+    int32_t dtype,
+    void* stream
+);
+
 AYAKA_API int32_t ayaka_numa_physical_cores(void);
 AYAKA_API int32_t ayaka_pin_current_thread(int32_t logical_core);
 

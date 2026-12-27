@@ -50,6 +50,7 @@ __all__ = [
     "gdn_verify_factor",
     "has_gdn_decode_fused",
     "has_gdn_verify",
+    "has_post_combine_rmsnorm",
     "has_sealkv_pairs",
     "has_signed_sphere",
     "has_tiled_sphere",
@@ -59,6 +60,7 @@ __all__ = [
     "mxfp4_gemm",
     "paged_decode_splitkv",
     "paged_ragged_attention",
+    "post_combine_rmsnorm",
     "reshape_and_cache",
     "sealkv_block_bytes",
     "sealkv_cold_smem_attention_v2",
@@ -679,6 +681,18 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
             c_vp,
         ]
         lib.ayaka_gdn_decode_fused.restype = c_i32
+
+    if hasattr(lib, "ayaka_post_combine_rmsnorm"):
+        lib.ayaka_post_combine_rmsnorm.argtypes = [
+            *([c_vp] * 6),
+            c_i32,
+            c_i32,
+            c_f32,
+            c_f32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_post_combine_rmsnorm.restype = c_i32
 
     if hasattr(lib, "ayaka_set_l2_persist_window"):
         lib.ayaka_set_l2_persist_window.argtypes = [c_vp, ctypes.c_uint64, c_f32, c_vp]
@@ -3354,3 +3368,81 @@ def gdn_decode_fused(
     )
     return rc == 0
 
+
+def has_post_combine_rmsnorm() -> bool:
+    """Whether the native CUDA library exposes :func:`post_combine_rmsnorm`."""
+    lib = _load_library()
+    return lib is not None and hasattr(lib, "ayaka_post_combine_rmsnorm")
+
+
+def post_combine_rmsnorm(
+    moe_out: Tensor,
+    shared_out: Tensor | None,
+    shared_gate: Tensor | None,
+    residual: Tensor,
+    norm_weight: Tensor,
+    out_normed: Tensor,
+    *,
+    eps: float = 1e-6,
+    weight_offset: float = 0.0,
+) -> bool:
+    """Single-pass fused ``residual += moe_out + sigmoid(shared_gate) * shared_out`` + RMSNorm."""
+    lib = _load_library()
+    if lib is None or not hasattr(lib, "ayaka_post_combine_rmsnorm"):
+        return False
+    if (
+        not moe_out.is_cuda
+        or not residual.is_cuda
+        or not norm_weight.is_cuda
+        or not out_normed.is_cuda
+        or not moe_out.is_contiguous()
+        or not residual.is_contiguous()
+        or not norm_weight.is_contiguous()
+        or not out_normed.is_contiguous()
+        or moe_out.shape != residual.shape
+        or out_normed.shape != residual.shape
+        or residual.data_ptr() == out_normed.data_ptr()
+    ):
+        return False
+    dtype_code = _dtype_code(moe_out)
+    if (
+        dtype_code < 0
+        or _dtype_code(residual) != dtype_code
+        or _dtype_code(norm_weight) != dtype_code
+        or _dtype_code(out_normed) != dtype_code
+    ):
+        return False
+    if shared_out is not None and (
+        not shared_out.is_cuda
+        or not shared_out.is_contiguous()
+        or shared_out.shape != residual.shape
+        or _dtype_code(shared_out) != dtype_code
+    ):
+        return False
+    if shared_gate is not None and (
+        not shared_gate.is_cuda
+        or not shared_gate.is_contiguous()
+        or _dtype_code(shared_gate) != dtype_code
+    ):
+        return False
+    hidden_size = int(moe_out.shape[-1])
+    num_rows = int(moe_out.numel() // hidden_size) if hidden_size > 0 else 0
+    if shared_gate is not None and shared_gate.numel() != num_rows:
+        return False
+    rc = int(
+        lib.ayaka_post_combine_rmsnorm(
+            ctypes.c_void_p(moe_out.data_ptr()),
+            ctypes.c_void_p(0 if shared_out is None else shared_out.data_ptr()),
+            ctypes.c_void_p(0 if shared_gate is None else shared_gate.data_ptr()),
+            ctypes.c_void_p(residual.data_ptr()),
+            ctypes.c_void_p(norm_weight.data_ptr()),
+            ctypes.c_void_p(out_normed.data_ptr()),
+            num_rows,
+            hidden_size,
+            ctypes.c_float(float(eps)),
+            ctypes.c_float(float(weight_offset)),
+            dtype_code,
+            ctypes.c_void_p(_current_stream_ptr(moe_out)),
+        )
+    )
+    return rc == 0
