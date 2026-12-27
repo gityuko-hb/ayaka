@@ -1577,6 +1577,40 @@ AYAKA_API int32_t ayaka_fp8_indexed_moe(
     void* stream
 );
 
+/* Single-kernel fused Gated DeltaNet (GDN) decode step:
+ *   fuses gate (g, beta) + causal_conv1d + SiLU + q/k L2-norm + FP32 delta-rule state update +
+ *   gated RMSNorm into 1 race-free CUDA-graph-safe kernel with zero intermediate HBM buffers.
+ * Slot <= 0 outputs zeros and leaves conv_state and ssm_state untouched. */
+AYAKA_API int32_t ayaka_gdn_decode_fused(
+    const void* mixed_raw,
+    const void* z,
+    const void* a,
+    const void* b,
+    const void* a_log,
+    const void* dt_bias,
+    const void* conv1d_weight,
+    const void* conv1d_bias,
+    const void* norm_weight,
+    void* conv_state,
+    float* ssm_state,
+    const int32_t* state_slots,
+    void* out,
+    int32_t batch,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t key_head_dim,
+    int32_t value_head_dim,
+    int32_t conv_kernel_size,
+    float scale,
+    float norm_eps,
+    int32_t use_qk_l2norm,
+    int32_t dtype,
+    int32_t conv_state_dtype,
+    int32_t gate_param_dtype,
+    int32_t norm_weight_dtype,
+    void* stream
+);
+
 AYAKA_API int32_t ayaka_numa_physical_cores(void);
 AYAKA_API int32_t ayaka_pin_current_thread(int32_t logical_core);
 

@@ -46,7 +46,9 @@ __all__ = [
     "gdn_commit_factors",
     "gdn_conv_commit",
     "gdn_conv_verify",
+    "gdn_decode_fused",
     "gdn_verify_factor",
+    "has_gdn_decode_fused",
     "has_gdn_verify",
     "has_sealkv_pairs",
     "has_signed_sphere",
@@ -666,6 +668,17 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
             c_vp,
         ]
         lib.ayaka_fused_argmax.restype = c_i32
+
+    if hasattr(lib, "ayaka_gdn_decode_fused"):
+        lib.ayaka_gdn_decode_fused.argtypes = [
+            *([c_vp] * 13),
+            *([c_i32] * 6),
+            c_f32,
+            c_f32,
+            *([c_i32] * 5),
+            c_vp,
+        ]
+        lib.ayaka_gdn_decode_fused.restype = c_i32
 
     if hasattr(lib, "ayaka_set_l2_persist_window"):
         lib.ayaka_set_l2_persist_window.argtypes = [c_vp, ctypes.c_uint64, c_f32, c_vp]
@@ -3219,3 +3232,125 @@ def fp8_indexed_moe(
         )
     )
     return rc == 0
+
+
+def has_gdn_decode_fused() -> bool:
+    """Whether the native CUDA library exposes :func:`gdn_decode_fused`."""
+    lib = _load_library()
+    return lib is not None and hasattr(lib, "ayaka_gdn_decode_fused")
+
+
+def gdn_decode_fused(
+    mixed_raw: Tensor,
+    z: Tensor,
+    a: Tensor,
+    b: Tensor,
+    a_log: Tensor,
+    dt_bias: Tensor,
+    conv1d_weight: Tensor,
+    conv1d_bias: Tensor | None,
+    norm_weight: Tensor,
+    conv_state: Tensor,
+    ssm_state: Tensor,
+    state_slots: Tensor,
+    out: Tensor,
+    *,
+    num_k_heads: int,
+    num_v_heads: int,
+    key_head_dim: int,
+    value_head_dim: int,
+    conv_kernel_size: int,
+    scale: float,
+    norm_eps: float,
+    use_qk_l2norm: bool = True,
+) -> bool:
+    """Launch the single-kernel fused Gated DeltaNet decode step on CUDA."""
+    lib = _load_library()
+    if lib is None or not hasattr(lib, "ayaka_gdn_decode_fused"):
+        return False
+    torch = require_torch(capability="ops.cuda")
+    if (
+        not mixed_raw.is_cuda
+        or not z.is_cuda
+        or not a.is_cuda
+        or not b.is_cuda
+        or not conv_state.is_cuda
+        or not ssm_state.is_cuda
+        or not state_slots.is_cuda
+        or not out.is_cuda
+        or ssm_state.dtype != torch.float32
+        or a_log.dtype != dt_bias.dtype
+        or not conv_state.is_contiguous()
+        or not ssm_state.is_contiguous()
+        or not out.is_contiguous()
+    ):
+        return False
+    dtype_code = _dtype_code(mixed_raw)
+    conv_state_code = _dtype_code(conv_state)
+    gate_param_code = _dtype_code(a_log)
+    norm_w_code = _dtype_code(norm_weight)
+    if (
+        dtype_code < 0
+        or conv_state_code < 0
+        or gate_param_code < 0
+        or norm_w_code < 0
+        or _dtype_code(z) != dtype_code
+        or _dtype_code(a) != dtype_code
+        or _dtype_code(b) != dtype_code
+        or _dtype_code(conv1d_weight) != dtype_code
+        or _dtype_code(out) != dtype_code
+        or (conv1d_bias is not None and _dtype_code(conv1d_bias) != dtype_code)
+    ):
+        return False
+    mr_c = mixed_raw if mixed_raw.is_contiguous() else mixed_raw.contiguous()
+    z_c = z if z.is_contiguous() else z.contiguous()
+    a_c = a if a.is_contiguous() else a.contiguous()
+    b_c = b if b.is_contiguous() else b.contiguous()
+    al_c = a_log if a_log.is_contiguous() else a_log.contiguous()
+    dt_c = dt_bias if dt_bias.is_contiguous() else dt_bias.contiguous()
+    cw_c = conv1d_weight if conv1d_weight.is_contiguous() else conv1d_weight.contiguous()
+    cb_c = (
+        None
+        if conv1d_bias is None
+        else (conv1d_bias if conv1d_bias.is_contiguous() else conv1d_bias.contiguous())
+    )
+    nw_c = norm_weight if norm_weight.is_contiguous() else norm_weight.contiguous()
+    slots_c = (
+        state_slots
+        if (state_slots.dtype == torch.int32 and state_slots.is_contiguous())
+        else state_slots.to(torch.int32).contiguous()
+    )
+    batch = int(mr_c.shape[0])
+    rc = int(
+        lib.ayaka_gdn_decode_fused(
+            ctypes.c_void_p(mr_c.data_ptr()),
+            ctypes.c_void_p(z_c.data_ptr()),
+            ctypes.c_void_p(a_c.data_ptr()),
+            ctypes.c_void_p(b_c.data_ptr()),
+            ctypes.c_void_p(al_c.data_ptr()),
+            ctypes.c_void_p(dt_c.data_ptr()),
+            ctypes.c_void_p(cw_c.data_ptr()),
+            ctypes.c_void_p(0 if cb_c is None else cb_c.data_ptr()),
+            ctypes.c_void_p(nw_c.data_ptr()),
+            ctypes.c_void_p(conv_state.data_ptr()),
+            ctypes.c_void_p(ssm_state.data_ptr()),
+            ctypes.c_void_p(slots_c.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            batch,
+            int(num_k_heads),
+            int(num_v_heads),
+            int(key_head_dim),
+            int(value_head_dim),
+            int(conv_kernel_size),
+            ctypes.c_float(float(scale)),
+            ctypes.c_float(float(norm_eps)),
+            1 if use_qk_l2norm else 0,
+            dtype_code,
+            conv_state_code,
+            gate_param_code,
+            norm_w_code,
+            ctypes.c_void_p(_current_stream_ptr(mr_c)),
+        )
+    )
+    return rc == 0
+
