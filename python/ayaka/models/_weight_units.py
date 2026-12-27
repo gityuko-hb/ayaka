@@ -52,6 +52,7 @@ def module_weight_units(model: CausalLM) -> tuple[WeightUnit, ...]:
     elif quant.producer == "fp8" and quant.block == (128, 128):
         modules = list(cast("Iterable[tuple[str, nn.Module]]", model.named_modules()))
         units += _fp8_expert_units(modules, parameters)
+        units += _block_units(modules, parameters, model.every_token_modules())
         units += _table_units(model, modules, parameters)
     covered = {part.parameter for unit in units for part in unit.slices}
     units += [
@@ -143,7 +144,12 @@ def _block_units(
             or name.startswith(routed)
         ):
             continue
-        matrices = [f"{name}.{part}.weight" for part in ("gate_up_proj", "down_proj")]
+        matrices: list[str] = []
+        for part in ("gate_up_proj", "down_proj"):
+            matrices.append(f"{name}.{part}.weight")
+            scale = f"{name}.{part}.weight_scale"
+            if scale in parameters:
+                matrices.append(scale)
         slices = tuple(_rows(parameter, parameters[parameter]) for parameter in matrices)
         units.append(WeightUnit(name, WeightAccess.BLOCK, slices, layer=len(units)))
     return units

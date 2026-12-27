@@ -470,6 +470,7 @@ class CausalLM(nn.Module, ABC):
         """Fill the rows of a quantized layer's parameter that the stored tensor ``name`` covers."""
         method, local, in_features, out_features = quantized
         dim = method.part_dim(local)
+        fused_name = name if target is None else target[0]
         if target is None:
             parameter = self.get_parameter(name)
             rows = out_features
@@ -486,6 +487,15 @@ class CausalLM(nn.Module, ABC):
                 f"{list(tensor.shape)}",
                 context={"parameter": name},
             )
+        store = self.weight_store
+        if store is not None and store.holds(fused_name):
+            if dim != 0:
+                raise ModelLoadError(
+                    f"staged quantized parameter {fused_name} requires dim-0 row slicing",
+                    context={"parameter": fused_name},
+                )
+            store.write_rows(fused_name, first, tensor)
+            return
         method.fill(local, parameter.narrow(dim, first, span), tensor)
 
     def _quantized_owner(self, name: str) -> tuple[QuantMethod, str, int, int] | None:

@@ -164,9 +164,12 @@ def read_quant_format(config: Mapping[str, object]) -> QuantFormat | None:
     method = block.get("quant_method")
     match method:
         case "fp8":
-            if config.get("architectures") == ["Qwen3_5MoeForConditionalGeneration"]:
-                # Text projections need block scales. Routing gates and the ignored
-                # vision tower may remain in their original dtype.
+            if config.get("architectures") in (
+                ["Qwen3_5MoeForConditionalGeneration"],
+                ["Qwen3_5ForConditionalGeneration"],
+            ):
+                # Text projections need block scales. Routing gates, GDN scalar gates,
+                # norms, MTP, and the ignored vision tower may remain in their original dtype.
                 exclusions = block.get("modules_to_not_convert")
                 if exclusions is not None:
                     if not isinstance(exclusions, list):
@@ -177,7 +180,7 @@ def read_quant_format(config: Mapping[str, object]) -> QuantFormat | None:
                         if "visual" not in name.split(".") and name.endswith(
                             ("_proj", "in_proj_qkv", "in_proj_z")
                         ):
-                            raise _refused(f"Qwen3.5 MoE requires block FP8 for {name}")
+                            raise _refused(f"Qwen3.5 requires block FP8 for {name}")
                 block = {
                     key: value for key, value in block.items() if key != "modules_to_not_convert"
                 }

@@ -344,3 +344,44 @@ def test_an_inconsistent_record_is_refused(fields: dict[str, object], message: s
 
     with pytest.raises(ValueError, match=message):
         QuantFormat(**base)  # type: ignore[arg-type]  # the fields, by design
+
+
+def test_qwen3_5_dense_fp8_exclusions_are_accepted_and_projections_refused() -> None:
+    cfg: dict[str, object] = {
+        "architectures": ["Qwen3_5ForConditionalGeneration"],
+        "quantization_config": {
+            "quant_method": "fp8",
+            "fmt": "e4m3",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [128, 128],
+            "modules_to_not_convert": [
+                "lm_head",
+                "model.embed_tokens",
+                "model.language_model.layers.0.input_layernorm",
+                "model.language_model.layers.0.linear_attn.A_log",
+                "model.language_model.layers.0.linear_attn.conv1d",
+                "model.language_model.layers.0.linear_attn.dt_bias",
+                "model.language_model.layers.0.linear_attn.in_proj_a",
+                "model.language_model.layers.0.linear_attn.in_proj_b",
+                "model.language_model.layers.0.linear_attn.norm",
+                "model.visual.blocks.0.attn.proj",
+                "visual.blocks.0.attn.qkv_proj",
+                "mtp.fc",
+            ],
+        },
+    }
+    fmt = read_quant_format(cfg)
+    assert fmt is not None
+    assert (fmt.producer, fmt.weight_dtype, fmt.scale_layout, fmt.block) == (
+        "fp8",
+        DType.FP8_E4M3,
+        "block",
+        (128, 128),
+    )
+
+    bad = copy.deepcopy(cfg)
+    bad_qc = bad["quantization_config"]
+    assert isinstance(bad_qc, dict)
+    bad_qc["modules_to_not_convert"] = ["lm_head", "model.language_model.layers.0.mlp.down_proj"]
+    with pytest.raises(ModelLoadError, match="requires block FP8"):
+        read_quant_format(bad)

@@ -249,19 +249,24 @@ def choose_host_rows(model: CausalLM, config: EngineConfig) -> int:
 
         weights = layers[0].host_weights or ()
         matrix = max(weights, key=lambda tensor: tensor.nbytes)
-        staged, _ = empty_host_tensor(
-            min(matrix.nbytes, 64 * _MIB), "uint8", pinned=True, allow_pageable=True
-        )
-        profile = measure_hardware(matrix, staged, config.device.device)
-        rows = host_rows_for(profile, sum(tensor.nbytes for tensor in weights))
-        logger.info(
-            "measured this machine: %.1f GB/s to the device, %.1f GB/s read by the CPU's products,"
-            " %.0f GFLOP/s; dense layers in host RAM run on the CPU up to %d rows",
-            profile.pcie_bytes_per_second / 1e9,
-            profile.host_bytes_per_second / 1e9,
-            profile.cpu_flops_per_second / 1e9,
-            rows,
-        )
+        if matrix.element_size() == 1:
+            # 8-bit weights (e.g. block FP8) cannot run CPU functional.linear directly and
+            # stream over PCIe at half the byte volume of 16-bit weights.
+            rows = 0
+        else:
+            staged, _ = empty_host_tensor(
+                min(matrix.nbytes, 64 * _MIB), "uint8", pinned=True, allow_pageable=True
+            )
+            profile = measure_hardware(matrix, staged, config.device.device)
+            rows = host_rows_for(profile, sum(tensor.nbytes for tensor in weights))
+            logger.info(
+                "measured this machine: %.1f GB/s to the device, %.1f GB/s read by the CPU's"
+                " products, %.0f GFLOP/s; dense layers in host RAM run on the CPU up to %d rows",
+                profile.pcie_bytes_per_second / 1e9,
+                profile.host_bytes_per_second / 1e9,
+                profile.cpu_flops_per_second / 1e9,
+                rows,
+            )
     for layer in layers:
         layer.host_rows = rows
     return rows

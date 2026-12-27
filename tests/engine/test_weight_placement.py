@@ -310,3 +310,106 @@ def test_a_wrong_ranking_is_refused(tmp_path: Path, text: str, message: str) -> 
         read_ranking(path, _units(experts=4))
     with pytest.raises(ConfigError, match="cannot read"):
         read_ranking(tmp_path / "absent.json", _units(experts=4))
+
+
+def test_dense_fp8_gated_mlp_units_stream_and_skip_cpu_host_rows() -> None:
+    import torch
+
+    from ayaka.configs.model import ModelConfig
+    from ayaka.engine.weight_placement import choose_host_rows
+    from ayaka.layers.ffn.dense import GatedMLP
+    from ayaka.layers.ffn.streamed import StreamedGatedMLP
+    from ayaka.layers.quantization.fp8 import Fp8Method
+    from ayaka.memory.staging import BlockStager
+    from ayaka.memory.weight_store import WeightStore
+    from ayaka.models.qwen3_5 import Qwen3_5ForConditionalGeneration
+    from ayaka.ops.backend import load_backend
+    from ayaka.utils.dtypes import DType
+    from ayaka.weights.quant import QuantFormat
+
+    quant = QuantFormat(
+        producer="fp8",
+        weight_dtype=DType.FP8_E4M3,
+        scale_layout="block",
+        block=(128, 128),
+        scale_name="weight_scale_inv",
+    )
+    mcfg = ModelConfig.from_hf_config(
+        {
+            "architectures": ["Qwen3_5ForConditionalGeneration"],
+            "hidden_size": 256,
+            "intermediate_size": 256,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 128,
+            "vocab_size": 64,
+            "max_position_embeddings": 128,
+            "hidden_act": "silu",
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10000.0,
+            "layer_types": ["linear_attention", "full_attention"],
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 2,
+            "linear_key_head_dim": 64,
+            "linear_value_head_dim": 64,
+            "linear_conv_kernel_dim": 4,
+            "tie_word_embeddings": False,
+        }
+    )
+    ops = load_backend(("torch",), device="cpu", dtype=DType.BF16)
+    model = Qwen3_5ForConditionalGeneration(
+        mcfg, ops=ops, dtype=DType.BF16, device="meta", quant=quant
+    )
+    units = model.weight_units()
+    blocks = [u for u in units if u.access is WeightAccess.BLOCK]
+    assert len(blocks) == 2
+    assert len(blocks[0].slices) == 4
+    assert [s.parameter for s in blocks[0].slices] == [
+        "layers.0.mlp.gate_up_proj.weight",
+        "layers.0.mlp.gate_up_proj.weight_scale",
+        "layers.0.mlp.down_proj.weight",
+        "layers.0.mlp.down_proj.weight_scale",
+    ]
+    # Resident vs StreamedGatedMLP parity on block-FP8 GatedMLP (CPU slice fallback)
+    method = Fp8Method(quant)
+    resident = GatedMLP(256, 256, bias=False, ops=ops, dtype=torch.bfloat16, quant=method)
+    torch.manual_seed(0)
+    gu_w = torch.randn(512, 256).clamp(-2, 2).to(torch.float8_e4m3fn)
+    gu_s = torch.full((4, 2), 0.25, dtype=torch.float32)
+    dn_w = torch.randn(256, 256).clamp(-2, 2).to(torch.float8_e4m3fn)
+    dn_s = torch.full((2, 2), 0.25, dtype=torch.float32)
+    assert resident.gate_up_proj.weight_scale is not None
+    assert resident.down_proj.weight_scale is not None
+    with torch.no_grad():
+        resident.gate_up_proj.weight.copy_(gu_w)
+        resident.gate_up_proj.weight_scale.copy_(gu_s)
+        resident.down_proj.weight.copy_(dn_w)
+        resident.down_proj.weight_scale.copy_(dn_s)
+
+    plan = place_weights(
+        _config(),
+        blocks,
+        device_bytes=blocks[0].slab_bytes,
+        host_bytes=4 * blocks[0].slab_bytes,
+    )
+    assert plan.tiers[0] is WeightTier.HOST
+    params = dict(model.named_parameters())
+    store = WeightStore(plan, params)
+    store.write_rows("layers.0.mlp.gate_up_proj.weight", 0, gu_w)
+    store.write_rows("layers.0.mlp.gate_up_proj.weight_scale", 0, gu_s)
+    store.write_rows("layers.0.mlp.down_proj.weight", 0, dn_w)
+    store.write_rows("layers.0.mlp.down_proj.weight_scale", 0, dn_s)
+    stager = BlockStager(
+        store,
+        [blocks[0].name],
+        buffers=1,
+        buffer_bytes=blocks[0].slab_bytes,
+        device="cpu",
+    )
+    streamed = StreamedGatedMLP(resident, stager, 0, host_weights=store.host_views(blocks[0].name))
+    x = torch.randn(3, 256, dtype=torch.bfloat16)
+    torch.testing.assert_close(streamed(x), resident(x), rtol=0.0, atol=0.0)
+    # choose_host_rows(auto) skips CPU linear probe for 8-bit weights without crashing.
+    model.layers[0].mlp = streamed
+    assert choose_host_rows(model, _config(host_memory=replace(PLACED, mlp_host_rows=None))) == 0

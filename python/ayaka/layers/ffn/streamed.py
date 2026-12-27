@@ -55,8 +55,17 @@ class StreamedGatedMLP(nn.Module):
         self.host_steps = 0
 
     def _run(self, x: torch.Tensor, weights: tuple[torch.Tensor, ...]) -> torch.Tensor:
-        gate_up, down = weights
-        named = {"gate_up_proj.weight": gate_up, "down_proj.weight": down}
+        if len(weights) == 4:
+            gate_up, gate_up_scale, down, down_scale = weights
+            named = {
+                "gate_up_proj.weight": gate_up,
+                "gate_up_proj.weight_scale": gate_up_scale,
+                "down_proj.weight": down,
+                "down_proj.weight_scale": down_scale,
+            }
+        else:
+            gate_up, down = weights
+            named = {"gate_up_proj.weight": gate_up, "down_proj.weight": down}
         return cast("torch.Tensor", functional_call(self.mlp, named, (x,)))
 
     def run_on_host(self, x: torch.Tensor) -> torch.Tensor:

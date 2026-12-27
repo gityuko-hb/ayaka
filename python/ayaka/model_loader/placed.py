@@ -282,15 +282,16 @@ def _file_rows(
     start = 0
     for part, rows in parts:
         ref = bound[part]
+        actual_rows = int(ref.shape[0]) if name.endswith(".weight_scale") else rows
         ranges.append(
             FileRows(
                 path=ref.path,
                 offset=ref.offset,
                 start=start,
-                rows=rows,
-                row_bytes=ref.nbytes // rows,
+                rows=actual_rows,
+                row_bytes=ref.nbytes // actual_rows,
                 dtype=cast("torch.dtype", ref.dtype.torch_dtype),
             )
         )
-        start += rows
+        start += actual_rows
     return tuple(ranges)
