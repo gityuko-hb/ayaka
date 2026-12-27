@@ -1365,6 +1365,7 @@ class SealKVSessionManager:
             except CapacityError:
                 return None
             req.signed_blocks.extend(new_blocks)
+            req.persistent_blocks.extend(new_blocks)
         added_spans = 0
         if (
             chunk_start is not None
@@ -1388,6 +1389,10 @@ class SealKVSessionManager:
                 self._raw_blocks.free(entry)
             elif entry < 0:
                 self._sealed_blocks.free(-entry)
+            if len(req.persistent_blocks) > len(req.signed_blocks):
+                p_entry = req.persistent_blocks.pop()
+                if p_entry < 0 and self._persistent_blocks is not None:
+                    self._persistent_blocks.free(-p_entry)
         for _ in range(min(span_count, len(req.chunk_spans))):
             req.chunk_spans.pop()
 
@@ -1466,11 +1471,20 @@ class SealKVSessionManager:
                 chunk_spans.append((pos, min(matched_end, pos + moe_chunk)))
             target_end = min(len(tokens), max(matched_end, target_tokens))
             chunk_spans.extend(_split_moe_chunk(matched_end, target_end, moe_chunk))
+        persistent_blocks = list(signed_blocks)
+        if self._persistent_blocks is not None:
+            for idx, entry in enumerate(signed_blocks):
+                if entry < 0:
+                    pid = self._sealed_to_persistent.get(-entry)
+                    if pid is not None:
+                        self._persistent_blocks.touch(pid)
+                        persistent_blocks[idx] = -pid
         self._requests[request_id] = _RequestLedger(
             token_ids=tokens,
             salt=salt,
             signed_blocks=signed_blocks,
             registered_blocks=registered,
+            persistent_blocks=persistent_blocks,
             computed_tokens=shared * SEALKV_BLOCK_SIZE,
             cache_sink=cache,
             scheduled=True,
@@ -1523,6 +1537,10 @@ class SealKVSessionManager:
         req = self._requests.pop(request_id, None)
         if req is not None:
             self._free_signed_blocks(req.signed_blocks)
+            if self._persistent_blocks is not None:
+                for p_entry in req.persistent_blocks:
+                    if p_entry < 0:
+                        self._persistent_blocks.free(-p_entry)
             self._pending[request_id] = (req.token_ids, req.salt)
 
     def _free_signed_blocks(self, entries: Sequence[int]) -> None:
