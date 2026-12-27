@@ -38,6 +38,17 @@ __all__ = [
     "paged_graph_rows",
 ]
 
+_AUX_MOE_STREAMS: dict[torch.device, torch.cuda.Stream] = {}
+
+
+def _aux_moe_stream(device: torch.device) -> torch.cuda.Stream:
+    """Return a persistent per-device side stream for concurrent ``shared || routed`` MoE."""
+    stream = _AUX_MOE_STREAMS.get(device)
+    if stream is None:
+        stream = torch.cuda.Stream(device=device)
+        _AUX_MOE_STREAMS[device] = stream
+    return stream
+
 
 class StackedExperts(nn.Module):
     """The expert weights of one layer, stacked: ``gate_up_proj`` and ``down_proj``.
@@ -202,6 +213,8 @@ class MoEBlock(nn.Module):
             host=expert_pool is not None,
         )
         self._moe = ops.moe
+        self._fork_ev: torch.cuda.Event | None = None
+        self._join_ev: torch.cuda.Event | None = None
 
     @property
     def paged_pool(self) -> ExpertPool | PagedExpertPool | None:
@@ -435,6 +448,23 @@ class MoEBlock(nn.Module):
         else:
             gate_up, down = self.experts.stacked()
             out = torch.empty_like(rows)
+            if shared_fn is not None and rows.is_cuda:
+                # Fork shared_expert(rows) onto a persistent aux stream so shared || routed
+                # overlap concurrently; CUDA Graph capture records this fork/join DAG cleanly.
+                main_stream = torch.cuda.current_stream(rows.device)
+                aux_stream = _aux_moe_stream(rows.device)
+                if self._fork_ev is None or self._join_ev is None:
+                    self._fork_ev = torch.cuda.Event()
+                    self._join_ev = torch.cuda.Event()
+                self._fork_ev.record(main_stream)
+                aux_stream.wait_event(self._fork_ev)
+                with torch.cuda.stream(aux_stream):
+                    shared_out = shared_fn(rows)
+                    self._join_ev.record(aux_stream)
+                self._moe.experts(rows, gate_up, down, weights, ids, out)
+                main_stream.wait_event(self._join_ev)
+                shared_out.record_stream(main_stream)
+                return (out + shared_out).view(x.shape)
             self._moe.experts(rows, gate_up, down, weights, ids, out)
         return (out if shared_fn is None else out + shared_fn(rows)).view(x.shape)
 

@@ -197,12 +197,22 @@ class ModelRunner:
         if piecewise_graph and self._device.type == "cuda":
             from ayaka.models.llama import LlamaForCausalLM
             from ayaka.models.qwen2 import Qwen2ForCausalLM
+            from ayaka.models.qwen3 import Qwen3ForCausalLM
+            from ayaka.models.qwen3_5 import (
+                Qwen3_5ForConditionalGeneration,
+                Qwen3_5MoeForConditionalGeneration,
+            )
 
-            if (
-                type(model) in (LlamaForCausalLM, Qwen2ForCausalLM)
-                and isinstance(model, LlamaForCausalLM)
-                and len(model.layers)
-            ):
+            if isinstance(
+                model,
+                (
+                    LlamaForCausalLM,
+                    Qwen2ForCausalLM,
+                    Qwen3ForCausalLM,
+                    Qwen3_5ForConditionalGeneration,
+                    Qwen3_5MoeForConditionalGeneration,
+                ),
+            ) and len(model.layers):
                 self.piecewise = PiecewiseDecoder(model, max_rows, self._device)
         if sphere_blocks:
             if self._sealkv_manager is None:
@@ -1030,7 +1040,6 @@ class ModelRunner:
             and verify_view is None
             and capture is None
             and not self._latent_buffers
-            and not self._state_buffers
         ):
             hidden = self.piecewise.forward(inputs.token_ids, context)
         else:

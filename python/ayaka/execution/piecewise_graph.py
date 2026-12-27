@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 import torch
 
@@ -16,7 +16,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from ayaka.layers.context import ForwardContext
-    from ayaka.models.llama import LlamaForCausalLM
 
 __all__ = [
     "PiecewiseBucketStats",
@@ -24,6 +23,25 @@ __all__ = [
     "PiecewiseGraphRunner",
     "PiecewiseSegment",
 ]
+
+
+class _PiecewiseBlock(Protocol):
+    input_layernorm: Any
+    attn: Any
+    post_attention_layernorm: Any
+    mlp: Any
+
+
+class _PiecewiseModel(Protocol):
+    config: Any
+    compute_dtype: Any
+    embed_tokens: Any
+    norm: Any
+    layers: Any
+
+    def decoder_blocks(self) -> tuple[_PiecewiseBlock, ...]: ...
+    def __call__(self, token_ids: torch.Tensor, context: ForwardContext) -> torch.Tensor: ...
+
 
 _WARMUP_STEPS = 2
 
@@ -226,13 +244,14 @@ class PiecewiseGraphRunner:
 
 
 class PiecewiseDecoder:
-    """Dense Llama-family execution. All KV writes and sampling stay outside capture.
+    """Universal piecewise decoder for Llama, Qwen2, Qwen3, and hybrid Qwen3.5/3.6 models.
 
-    Only the live prefix is passed to attention. Persistent activation buffers
-    live outside the private graph pool. Warmup and capture never touch KV.
+    All attention (full, sliding, and GDN linear) and KV/state writes run as live hooks between
+    captured CUDA Graph MLP/norm segments. Persistent activation buffers live outside the private
+    graph pool. Warmup and capture never touch KV or recurrent state.
     """
 
-    def __init__(self, model: LlamaForCausalLM, max_rows: int, device: torch.device) -> None:
+    def __init__(self, model: _PiecewiseModel, max_rows: int, device: torch.device) -> None:
         self.model = model
         self.blocks = model.decoder_blocks()
         self.runner = PiecewiseGraphRunner(device=device)
