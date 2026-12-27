@@ -314,6 +314,7 @@ class MoEBlock(nn.Module):
         ids: torch.Tensor,
         *,
         shared_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        combine_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         gate_up, down = self.experts.stacked()
         indexed_rows = grouped_rows = None
@@ -341,6 +342,7 @@ class MoEBlock(nn.Module):
                 host_slab=host_slab,
                 shared_fn=shared_fn,
                 has_hints=bool(self._hint_blocks),
+                combine_fn=combine_fn,
             )
         if pool.graph_split is not None:
             return pool.dispatch_split(
@@ -357,6 +359,7 @@ class MoEBlock(nn.Module):
                 host_slab=host_slab,
                 shared_fn=shared_fn,
                 hint_fn=self._expert_hints if self._hint_blocks else None,
+                combine_fn=combine_fn,
             )
         # Inside CUDA Graph capture, execute 100% on-device through fixed-address slot_table!
         if rows.is_cuda and torch.cuda.is_current_stream_capturing() and not pool.fp8:
@@ -373,7 +376,9 @@ class MoEBlock(nn.Module):
                 ordered = each.float().view(num_rows, top_k, rows.shape[1])
                 return (ordered * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
 
-            return self._run_with_shared_stream(rows, shared_fn, _routed_in_graph)
+            return self._run_with_shared_stream(
+                rows, shared_fn, _routed_in_graph, combine_fn=combine_fn
+            )
 
         def _routed_exact() -> torch.Tensor:
             return pool.dispatch_exact(
@@ -390,19 +395,23 @@ class MoEBlock(nn.Module):
                 host_slab=host_slab,
             )
 
-        return self._run_with_shared_stream(rows, shared_fn, _routed_exact)
+        return self._run_with_shared_stream(rows, shared_fn, _routed_exact, combine_fn=combine_fn)
 
     def _run_with_shared_stream(
         self,
         rows: torch.Tensor,
         shared_fn: Callable[[torch.Tensor], torch.Tensor] | None,
         routed_fn: Callable[[], torch.Tensor],
+        *,
+        combine_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Run ``shared_fn(rows)`` on an aux CUDA stream concurrently with ``routed_fn()``."""
         if shared_fn is None:
             return routed_fn()
         if not rows.is_cuda:
-            return routed_fn() + shared_fn(rows)
+            out = routed_fn()
+            shared_out = shared_fn(rows)
+            return out + shared_out if combine_fn is None else combine_fn(out, shared_out)
         main_stream = torch.cuda.current_stream(rows.device)
         aux_stream = _aux_moe_stream(rows.device)
         if self._fork_ev is None or self._join_ev is None:
@@ -417,7 +426,7 @@ class MoEBlock(nn.Module):
         out = routed_fn()
         main_stream.wait_event(self._join_ev)
         shared_out.record_stream(main_stream)
-        return out + shared_out
+        return out + shared_out if combine_fn is None else combine_fn(out, shared_out)
 
     def _expert_hints(self, rows: torch.Tensor) -> torch.Tensor:
         """The experts the routers of the next layers choose for the input of this one.
@@ -456,6 +465,7 @@ class MoEBlock(nn.Module):
         x: torch.Tensor,
         *,
         shared_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        combine_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Map ``[..., hidden_size]`` to ``[..., hidden_size]``.
 
@@ -464,6 +474,8 @@ class MoEBlock(nn.Module):
             shared_fn: What every row gets besides its experts, a function of ``[rows,
                 hidden_size]``; its result is added. A captured step with paged experts computes
                 it while the host stages the experts.
+            combine_fn: Optional combiner ``(moe_out, shared_out) -> combined`` replacing the
+                default ``moe_out + shared_out`` (e.g. fused post-combine residual + RMSNorm).
         """
         rows = x.reshape(-1, x.shape[-1])
         logits = self.gate(rows)
@@ -475,18 +487,23 @@ class MoEBlock(nn.Module):
 
             if isinstance(self._pool, PagedExpertPool):
                 return self._offload_paged(
-                    self._pool, rows, weights, ids, shared_fn=shared_fn
+                    self._pool, rows, weights, ids, shared_fn=shared_fn, combine_fn=combine_fn
                 ).view(x.shape)
             pool = self._pool
             return self._run_with_shared_stream(
                 rows,
                 shared_fn,
                 lambda: self._offload(pool, rows, weights, ids),
+                combine_fn=combine_fn,
             ).view(x.shape)
         gate_up, down = self.experts.stacked()
         out = torch.empty_like(rows)
         self._moe.experts(rows, gate_up, down, weights, ids, out)
-        return (out if shared_fn is None else out + shared_fn(rows)).view(x.shape)
+        if shared_fn is None:
+            return out.view(x.shape)
+        shared_out = shared_fn(rows)
+        combined = out + shared_out if combine_fn is None else combine_fn(out, shared_out)
+        return combined.view(x.shape)
 
 
 def link_expert_hints(blocks: Sequence[MoEBlock], layers: int) -> None:

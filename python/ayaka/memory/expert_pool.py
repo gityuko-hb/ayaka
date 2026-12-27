@@ -1636,6 +1636,7 @@ class PagedExpertPool:
         indexed_rows: _IndexedRows | None = None,
         host_slab: torch.Tensor | None = None,
         shared_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        combine_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
         hint_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """The dispatch of a captured decode step: exact for any mix of hits and misses.
@@ -1808,7 +1809,9 @@ class PagedExpertPool:
         if host_routes is not None:
             self._merge_host_values(host_routes, marks, values)
         out = _weighted_expert_sum(values, weights, num_rows, top_k, rows.dtype)
-        return out if shared is None else out + shared
+        if shared is None:
+            return out
+        return out + shared if combine_fn is None else combine_fn(out, shared)
 
     def _copy_ids(self, source: torch.Tensor, target: torch.Tensor) -> None:
         """Queue a kernel that copies ``int32`` ids between the device and pinned memory."""
@@ -2008,6 +2011,7 @@ class PagedExpertPool:
         indexed_rows: _IndexedRows | None = None,
         host_slab: torch.Tensor | None = None,
         shared_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        combine_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
         has_hints: bool = False,
     ) -> torch.Tensor:
         """Record one MoE layer inside a single monolithic CUDA graph (zero sync on hit)."""
@@ -2139,7 +2143,9 @@ class PagedExpertPool:
             )
         )
         out = _weighted_expert_sum(values, weights, num_rows, top_k, rows.dtype)
-        return out if shared is None else out + shared
+        if shared is None:
+            return out
+        return out + shared if combine_fn is None else combine_fn(out, shared)
 
     def _compute_cold_on_host(
         self,
