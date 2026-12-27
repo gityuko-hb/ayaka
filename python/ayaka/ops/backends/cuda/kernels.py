@@ -26,6 +26,7 @@ __all__ = [
     "abi_version",
     "build_decode_metadata_gpu",
     "flashcore_emit_read_cmd",
+    "flashcore_promote_uva_slots",
     "flashcore_query_blend_rht",
     "flashcore_update_controllers",
     "fp8_block128_gemv",
@@ -391,16 +392,19 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
             lib.ayaka_sealkv_cold_smem_attention_v2.restype = c_i32
 
         if hasattr(lib, "ayaka_flashcore_query_blend_rht"):
-            lib.ayaka_flashcore_query_blend_rht.argtypes = [c_vp] * 7 + [c_i32] * 5 + [c_vp]
+            lib.ayaka_flashcore_query_blend_rht.argtypes = [c_vp] * 10 + [c_i32] * 6 + [c_vp]
             lib.ayaka_flashcore_query_blend_rht.restype = c_i32
             lib.ayaka_flashcore_emit_read_cmd.argtypes = (
                 [c_vp] * 6 + [ctypes.c_uint64] + [c_vp] * 6 + [c_i32] * 7 + [ctypes.c_uint32, c_vp]
             )
             lib.ayaka_flashcore_emit_read_cmd.restype = c_i32
             lib.ayaka_flashcore_update_controllers.argtypes = (
-                [c_vp] * 8 + [c_i32] * 3 + [c_f32, c_f32, c_vp]
+                [c_vp] * 10 + [c_i32] * 5 + [c_f32, c_f32, c_vp]
             )
             lib.ayaka_flashcore_update_controllers.restype = c_i32
+        if hasattr(lib, "ayaka_flashcore_promote_uva_slots"):
+            lib.ayaka_flashcore_promote_uva_slots.argtypes = [c_vp] * 6 + [c_i32] * 8 + [c_vp]
+            lib.ayaka_flashcore_promote_uva_slots.restype = c_i32
 
         if hasattr(lib, "ayaka_sealkv_paged_ragged_attention"):
             lib.ayaka_sealkv_paged_ragged_attention.argtypes = [
@@ -1982,15 +1986,19 @@ def flashcore_query_blend_rht(
     *,
     cos_sin_cache: Tensor | None = None,
     positions: Tensor | None = None,
+    req_slots: Tensor | None = None,
+    q_rope_norm_out: Tensor | None = None,
+    q_nope_norm_out: Tensor | None = None,
     rotary_dim: int = 0,
 ) -> None:
-    """Zero-sync on-GPU Pre-RoPE temporal query blend + RoPE + RHT for Layer L-d lookahead."""
+    """Zero-sync on-GPU Pre-RoPE temporal query blend + RoPE + pre-RHT norms + RHT."""
     lib = _require_lib()
     batch, idx_heads, head_dim = (
         int(q_est_pre.shape[0]),
         int(q_est_pre.shape[1]),
         int(q_est_pre.shape[2]),
     )
+    max_prev_slots = int(q_prev_pre.shape[0]) if q_prev_pre is not None else batch
     rc = int(
         lib.ayaka_flashcore_query_blend_rht(
             ctypes.c_void_p(q_est_pre.data_ptr()),
@@ -2003,11 +2011,19 @@ def flashcore_query_blend_rht(
             if cos_sin_cache is not None
             else ctypes.c_void_p(0),
             ctypes.c_void_p(positions.data_ptr()) if positions is not None else ctypes.c_void_p(0),
+            ctypes.c_void_p(req_slots.data_ptr()) if req_slots is not None else ctypes.c_void_p(0),
             ctypes.c_void_p(q_rot_out.data_ptr()),
+            ctypes.c_void_p(q_rope_norm_out.data_ptr())
+            if q_rope_norm_out is not None
+            else ctypes.c_void_p(0),
+            ctypes.c_void_p(q_nope_norm_out.data_ptr())
+            if q_nope_norm_out is not None
+            else ctypes.c_void_p(0),
             batch,
             idx_heads,
             head_dim,
             int(rotary_dim),
+            max_prev_slots,
             _dtype_code(q_est_pre),
             ctypes.c_void_p(_current_stream_ptr(q_est_pre)),
         )
@@ -2086,6 +2102,8 @@ def flashcore_update_controllers(
     d_issued_misses: Tensor | None,
     d_survived: Tensor | None,
     *,
+    req_slots: Tensor | None = None,
+    d_reselect_swaps_total: Tensor | None = None,
     target_misses: float,
     tau_max: float = 1.25,
 ) -> None:
@@ -2094,7 +2112,9 @@ def flashcore_update_controllers(
     ref_t = q_real_pre if q_real_pre is not None else d_alpha
     if ref_t is None:
         return
-    num_elems = int(q_real_pre.numel()) if q_real_pre is not None else 0
+    batch = int(q_real_pre.shape[0]) if q_real_pre is not None else 0
+    row_elems = int(q_real_pre.numel() // max(1, batch)) if q_real_pre is not None else 0
+    max_prev_slots = int(q_prev_pre.shape[0]) if q_prev_pre is not None else batch
     dt_real = _dtype_code(q_real_pre) if q_real_pre is not None else 2
     dt_est = _dtype_code(q_est_pre) if q_est_pre is not None else dt_real
     rc = int(
@@ -2106,6 +2126,7 @@ def flashcore_update_controllers(
             ctypes.c_void_p(q_prev_pre.data_ptr())
             if q_prev_pre is not None
             else ctypes.c_void_p(0),
+            ctypes.c_void_p(req_slots.data_ptr()) if req_slots is not None else ctypes.c_void_p(0),
             ctypes.c_void_p(d_gamma.data_ptr()) if d_gamma is not None else ctypes.c_void_p(0),
             ctypes.c_void_p(d_alpha.data_ptr()) if d_alpha is not None else ctypes.c_void_p(0),
             ctypes.c_void_p(d_integral.data_ptr())
@@ -2117,7 +2138,12 @@ def flashcore_update_controllers(
             ctypes.c_void_p(d_survived.data_ptr())
             if d_survived is not None
             else ctypes.c_void_p(0),
-            num_elems,
+            ctypes.c_void_p(d_reselect_swaps_total.data_ptr())
+            if d_reselect_swaps_total is not None
+            else ctypes.c_void_p(0),
+            batch,
+            row_elems,
+            max_prev_slots,
             dt_real,
             dt_est,
             float(target_misses),
@@ -2127,6 +2153,55 @@ def flashcore_update_controllers(
     )
     if rc != 0:
         raise BackendError(f"ayaka_flashcore_update_controllers failed with status {rc}")
+
+
+def flashcore_promote_uva_slots(
+    uva_superpage_slab: Tensor,
+    promo_uva_slots: Tensor,
+    admit_hbm_slots: Tensor,
+    promo_counts: Tensor,
+    sealed_k_layer: Tensor,
+    sealed_v_layer: Tensor,
+    *,
+    superpage_bytes: int,
+    total_ring_slots: int,
+    slab_dev_ptr: int | None = None,
+) -> None:
+    """Zero-sync conditional UVA->HBM unpack of CMS ghost hits on ``_promote_stream``."""
+    lib = _require_lib()
+    if not hasattr(lib, "ayaka_flashcore_promote_uva_slots"):
+        raise BackendError("ayaka_cuda_kernels was built without ayaka_flashcore_promote_uva_slots")
+    batch, max_promos = int(promo_uva_slots.shape[0]), int(promo_uva_slots.shape[1])
+    num_sealed_blocks = int(sealed_k_layer.shape[0])
+    num_kv_heads = int(sealed_k_layer.shape[1])
+    k_rec = int(sealed_k_layer.shape[2])
+    v_rec = int(sealed_v_layer.shape[2])
+    slab_ptr = (
+        slab_dev_ptr
+        if (slab_dev_ptr is not None and slab_dev_ptr != 0)
+        else uva_superpage_slab.data_ptr()
+    )
+    rc = int(
+        lib.ayaka_flashcore_promote_uva_slots(
+            ctypes.c_void_p(slab_ptr),
+            ctypes.c_void_p(promo_uva_slots.data_ptr()),
+            ctypes.c_void_p(admit_hbm_slots.data_ptr()),
+            ctypes.c_void_p(promo_counts.data_ptr()),
+            ctypes.c_void_p(sealed_k_layer.data_ptr()),
+            ctypes.c_void_p(sealed_v_layer.data_ptr()),
+            batch,
+            max_promos,
+            num_sealed_blocks,
+            num_kv_heads,
+            k_rec,
+            v_rec,
+            int(superpage_bytes),
+            int(total_ring_slots),
+            ctypes.c_void_p(_current_stream_ptr(sealed_k_layer)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_flashcore_promote_uva_slots failed with status {rc}")
 
 
 def sealkv_paged_ragged_attention(

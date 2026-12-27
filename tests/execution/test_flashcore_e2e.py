@@ -74,12 +74,18 @@ def test_lookahead_schedule_all_four_model_families() -> None:
     assert sched_win.lookahead == 3
     assert sched_win.num_banks == 2
 
-    # 3. Dense GQA (Llama / Qwen2 / Qwen3)
-    sched_dense = LookaheadSchedule.from_model_config(_base_model_cfg(num_layers=16))
+    # 3. Dense GQA (Llama / Qwen2 / Qwen3) — including explicit full group.layer_ids=(0..15)
+    sched_dense = LookaheadSchedule.from_model_config(
+        _base_model_cfg(num_layers=16), paged_layer_ids=tuple(range(16))
+    )
     assert sched_dense.family == "dense_gqa"
     assert sched_dense.lookahead == 2
     assert sched_dense.num_banks == 3
     assert sched_dense.paged_layers == tuple(range(2, 16))
+    assert not sched_dense.is_paged_layer(0)
+    assert not sched_dense.is_paged_layer(1)
+    assert sched_dense.is_paged_layer(2)
+    assert sched_dense.layer_to_pool_idx[2] == 2
     assert sched_dense.trigger_to_target[0] == 2
     assert sched_dense.trigger_to_target[13] == 15
 
@@ -315,3 +321,335 @@ def test_flashcore_pager_cuda_graph_e2e_parity_and_pi_controller(tmp_path: Path)
         assert st_tight.alpha_by_layer[0] <= 1.25
     finally:
         pager.close()
+
+
+@pytest.mark.gpu
+def test_flashcore_multilayer_dedup_isolation_default_topk128_and_bg_backpressure(
+    tmp_path: Path,
+) -> None:
+    """Verify Blockers #2, #3, #4, #6, #7, #8, #9 on GPU."""
+    torch = pytest.importorskip("torch")
+    from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+    if not torch.cuda.is_available() or not cuda_kernels.is_available():
+        pytest.skip("CUDA + native kernels required")
+
+    torch.manual_seed(7)
+    device = torch.device("cuda")
+    num_layers = 2
+    num_heads = 8
+    num_kv_heads = 2
+    head_dim = 128
+    block_size = 16
+    num_blocks = 24
+
+    spec = SealKVSpec(
+        num_layers=num_layers,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        dtype=DType.BF16,
+        layout=KVLayoutKind.NHD,
+        codec=SEALKV_K4V2_CODEC,
+        sink_blocks=1,
+        window_blocks=1,
+    )
+    # Tight HBM sealed pool (num_sealed_blocks=12) < max_persistent_blocks=64 (Blocker #7)
+    pool = SealKVPool(
+        spec,
+        num_raw_blocks=num_blocks + 4,
+        num_sealed_blocks=num_blocks + 4,
+        device=device,
+    )
+    cfg = _base_model_cfg(
+        architecture="Qwen3_5ForCausalLM",
+        num_layers=8,
+        num_attention_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        layer_types=tuple(
+            "full_attention" if i in (3, 7) else "linear_attention" for i in range(8)
+        ),
+    )
+    schedule = LookaheadSchedule.from_model_config(cfg)
+    # Blocker #3: default top_k_blocks=128 with tiny bg_write_slots=4 (Blocker #4 stress)
+    pager = FlashCorePager(
+        pool,
+        schedule=schedule,
+        arena_path=tmp_path / "flashcore_blockers.arena",
+        arena_bytes=8 * 1024 * 1024,
+        max_batch=2,
+        max_blocks=256,
+        top_k_blocks=128,
+        max_persistent_blocks=64,
+        slots_per_bank=64,
+        bg_write_slots=4,
+        index_per_kv_head=True,
+        rope_dim=64,
+    )
+    try:
+        # Distinct KV data on Layer 0 vs Layer 1
+        for li in range(num_layers):
+            buf = pool.buffers(li)
+            buf.raw_k[1 : num_blocks + 1].copy_(
+                torch.randn(
+                    num_blocks,
+                    block_size,
+                    num_kv_heads,
+                    head_dim,
+                    device=device,
+                    dtype=torch.bfloat16,
+                )
+                * (0.3 if li == 0 else 0.7)
+                + (1.0 if li == 1 else -1.0)
+            )
+            buf.raw_v[1 : num_blocks + 1].copy_(
+                torch.randn(
+                    num_blocks,
+                    block_size,
+                    num_kv_heads,
+                    head_dim,
+                    device=device,
+                    dtype=torch.bfloat16,
+                )
+                * 0.3
+                + (2.0 if li == 1 else -2.0)
+            )
+        src_raw = torch.arange(2, num_blocks, dtype=torch.int32, device=device)
+        dst_sealed = torch.arange(1, num_blocks - 1, dtype=torch.int32, device=device)
+        pool.seal_blocks_all_layers(src_raw, dst_sealed)
+
+        # Blocker #2 + #4: batch-spill 22 blocks (> bg_write_slots=4) with same digest on L0 & L1!
+        shared_digests = [f"prefix-blk-{i:04d}!".encode()[:16] for i in range(len(dst_sealed))]
+        offs_l0 = pager.spill_sealed_blocks_batch(0, dst_sealed.tolist(), digests16=shared_digests)
+        offs_l1 = pager.spill_sealed_blocks_batch(
+            1, dst_sealed.tolist(), digests16=shared_digests, drain=True
+        )
+        # Every layer 1 offset MUST differ from layer 0 offset despite identical token digests!
+        for o0, o1 in zip(offs_l0, offs_l1, strict=True):
+            assert o0 != o1, "Blocker #2 regression: layer 1 aliased layer 0 arena offset!"
+        # Blocker #4: ALL 44 spilled blocks through 4 bg_write_slots must pass HW CRC32C!
+        for sid, dig in zip(dst_sealed.tolist(), shared_digests, strict=True):
+            assert pager.verify_spilled_block(0, sid, expected_digest16=dig) is True
+            assert pager.verify_spilled_block(1, sid, expected_digest16=dig) is True
+
+        # Blocker #3 (top_k=128 zero OOB) + Layer 1 parity check
+        spilled = dst_sealed.tolist()[:10]
+        full_row = [1] + [-sid for sid in dst_sealed.tolist()] + [num_blocks]
+        hbm_row = [0 if (e < 0 and (-e) in spilled) else e for e in full_row]
+        idx_bt = torch.tensor([full_row], dtype=torch.int32, device=device)
+        hbm_bt = torch.tensor([hbm_row], dtype=torch.int32, device=device)
+        kv_lens = torch.tensor([num_blocks * block_size], dtype=torch.int32, device=device)
+
+        q = torch.randn(1, num_heads, head_dim, device=device, dtype=torch.bfloat16) * 0.4
+        out_ref_l1 = torch.empty_like(q)
+        pool.decode_attend(1, q, idx_bt, kv_lens, out_ref_l1, scale=1.0 / math.sqrt(head_dim))
+
+        out_fc_l1 = torch.empty_like(q)
+        pager.wake()
+        pager.emit_lookahead(1, q, idx_bt, hbm_bt, kv_lens, top_k=128)
+        pager.attend_layer(
+            1,
+            q,
+            hbm_bt,
+            kv_lens,
+            out_fc_l1,
+            scale=1.0 / math.sqrt(head_dim),
+            q_pre_rope=q,
+            top_k=128,
+            update_pure_cache=True,
+        )
+        torch.cuda.synchronize(device)
+        out_ref_l0 = torch.empty_like(q)
+        pool.decode_attend(0, q, idx_bt, kv_lens, out_ref_l0, scale=1.0 / math.sqrt(head_dim))
+        err_l1 = (out_fc_l1.float() - out_ref_l1.float()).abs().max().item()
+        diff_vs_l0 = (out_fc_l1.float() - out_ref_l0.float()).abs().max().item()
+        assert err_l1 <= 2e-2, f"Layer 1 parity failed (dedup corruption or OOB): {err_l1}"
+        assert diff_vs_l0 > 1.0, f"Layer 1 output suspiciously close to Layer 0: {diff_vs_l0}"
+
+        # Critical #6: Verify genuine In-Cache Reselection swaps U_L = R_HBM U P_UVA!
+        # Use small top_k=4, pass q_est favoring cold blocks, then real q favoring HBM blocks!
+        # Craft opposite queries so lookahead picks cold blocks but real q_L swaps them for HBM!
+        for sid in dst_sealed.tolist():
+            # Evicted (cold) blocks 1..10 have negative mean, HBM blocks 11..22 have positive mean
+            sign_val = -2.0 if sid <= 10 else 2.0
+            pool.buffers(0).raw_k[sid + 1].fill_(sign_val)
+        pool.seal_blocks_all_layers(src_raw, dst_sealed)
+        pager.spill_sealed_blocks_batch(0, dst_sealed.tolist()[:10], drain=True)
+        q_cold = torch.full((1, num_heads, head_dim), -1.0, device=device, dtype=torch.bfloat16)
+        q_hot = torch.full((1, num_heads, head_dim), 1.0, device=device, dtype=torch.bfloat16)
+        pager.d_alpha.zero_()
+        pager.d_gamma.zero_()
+        out_swap = torch.empty_like(q_hot)
+        pager.emit_lookahead(0, q_cold, idx_bt, hbm_bt, kv_lens, top_k=4)
+        pager.attend_layer(
+            0, q_hot, hbm_bt, kv_lens, out_swap, scale=1.0 / math.sqrt(head_dim), top_k=4
+        )
+        torch.cuda.synchronize(device)
+        assert int(pager._d_cand_counts[0, 0].item()) > 4, "Reselection candidates lacked R_HBM!"
+        assert pager.stats().reselect_swaps_total > 0, "In-Cache Reselection was a no-op!"
+
+        # High #9: DeepSeek MLA head_dim=576 query_blend_rht works cleanly
+        q_mla = torch.randn(2, 1, 576, device=device, dtype=torch.bfloat16)
+        signs_mla = torch.ones(576, device=device, dtype=torch.float32)
+        q_mla_rot = torch.empty((2, 1, 576), device=device, dtype=torch.float32)
+        q_rn = torch.empty((2, 1), device=device, dtype=torch.float32)
+        q_nn = torch.empty((2, 1), device=device, dtype=torch.float32)
+        cuda_kernels.flashcore_query_blend_rht(
+            q_mla,
+            None,
+            None,
+            signs_mla,
+            q_mla_rot,
+            q_rope_norm_out=q_rn,
+            q_nope_norm_out=q_nn,
+            rotary_dim=64,
+        )
+        torch.cuda.synchronize(device)
+        assert torch.isfinite(q_mla_rot).all()
+        assert torch.allclose(q_rn, q_mla[..., :64].float().norm(dim=-1), atol=1e-3, rtol=1e-3)
+        assert torch.allclose(q_nn, q_mla[..., 64:].float().norm(dim=-1), atol=1e-3, rtol=1e-3)
+    finally:
+        pager.close()
+
+
+@pytest.mark.gpu
+def test_flashcore_engine_wiring_dense_over_vram_eviction(tmp_path: Path) -> None:
+    """Verify Blocker #1 + Critical #5 + Critical #7 end-to-end through LlamaForCausalLM + hook."""
+    torch = pytest.importorskip("torch")
+    from ayaka.core.types import ForwardMode
+    from ayaka.execution.graph import make_flashcore_layer_end_hook
+    from ayaka.kvcache.sealkv_manager import SealKVSessionManager
+    from ayaka.layers.context import ForwardContext
+    from ayaka.models.llama import LlamaForCausalLM
+    from ayaka.ops.attention import AttentionMetadata
+    from ayaka.ops.backend import load_backend
+    from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+    if not torch.cuda.is_available() or not cuda_kernels.is_available():
+        pytest.skip("CUDA + native kernels required")
+
+    torch.manual_seed(11)
+    device = torch.device("cuda")
+    cfg = _base_model_cfg(
+        architecture="LlamaForCausalLM",
+        vocab_size=256,
+        hidden_size=128,
+        num_layers=4,
+        num_attention_heads=4,
+        num_kv_heads=2,
+        head_dim=64,
+        intermediate_size=256,
+    )
+    ops = load_backend(("cuda", "torch"), device="cuda", dtype=DType.BF16)
+    model = LlamaForCausalLM(cfg, ops=ops, dtype=DType.BF16, device=device)
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if "norm" in name:
+                param.fill_(1.0)
+            else:
+                param.normal_(0.0, 0.02)
+
+    spec = SealKVSpec(
+        num_layers=4,
+        num_kv_heads=2,
+        head_dim=64,
+        dtype=DType.BF16,
+        layout=KVLayoutKind.NHD,
+        codec=SEALKV_K4V2_CODEC,
+        sink_blocks=1,
+        window_blocks=1,
+    )
+    # Constrained HBM pool (5 sealed slots) while prompt seals 8 blocks -> forces NVMe eviction!
+    pool = SealKVPool(spec, num_raw_blocks=20, num_sealed_blocks=6, device=device)
+    schedule = LookaheadSchedule.from_model_config(cfg, paged_layer_ids=(0, 1, 2, 3))
+    # Dense d=2: layers 0, 1 stay HBM-resident; layers 2, 3 are paged (triggers at layers 0, 1)
+    assert schedule.paged_layers == (2, 3)
+    pager = FlashCorePager(
+        pool,
+        schedule=schedule,
+        arena_path=tmp_path / "dense_wired.arena",
+        arena_bytes=8 * 1024 * 1024,
+        max_batch=2,
+        max_blocks=32,
+        top_k_blocks=16,
+        max_persistent_blocks=32,
+    )
+    mgr = SealKVSessionManager(pool, model_id="tiny-llama", flashcore_pager=pager)
+    try:
+        # 10 blocks = 160 tokens -> 1 sink + 8 sealed middle (> 5 HBM slots!) + 1 window
+        prompt = [10 + (i % 200) for i in range(160)]
+        mgr.admit("r0", prompt, allocate_tokens=160)
+        layer_map = {0: 0, 1: 1, 2: 2, 3: 3}
+
+        # Prefill in two 80-token chunks, sealing after each chunk so HBM evicts to NVMe!
+        for start in (0, 80):
+            tok_t = torch.tensor(prompt[start : start + 80], dtype=torch.int64, device=device)
+            pos_t = torch.arange(start, start + 80, dtype=torch.int32, device=device)
+            req_row = torch.zeros(80, dtype=torch.int32, device=device)
+            view = mgr.make_step_view(
+                ["r0"], layer_map, [start + 80], req_row, pos_t, is_decode=False, host_rows=(80,)
+            )
+            dummy_meta = AttentionMetadata(
+                mode=ForwardMode.PREFILL,
+                block_size=16,
+                rows_per_request=torch.tensor([80], dtype=torch.int32, device=device),
+                request_of_row=req_row,
+                positions=pos_t,
+                slot_mapping=torch.zeros(80, dtype=torch.int64, device=device),
+                kv_lengths=torch.tensor([start + 80], dtype=torch.int32, device=device),
+                block_table=torch.zeros((1, 16), dtype=torch.int32, device=device),
+                plan=None,
+            )
+            ctx = ForwardContext(attention=dummy_meta, kv_buffers={}, sealkv=view)
+            with torch.inference_mode():
+                _ = model(tok_t, ctx)
+            mgr.seal_eligible("r0", computed_tokens=start + 80)
+
+        assert mgr.evicted_to_nvme_count > 0, "Constrained HBM should have evicted sealed blocks!"
+        pager.drain_spills(timeout_ms=5000)
+
+        # Decode 3 tokens with REAL make_flashcore_layer_end_hook wired into ForwardContext!
+        for step_i in range(3):
+            pos_val = 160 + step_i
+            mgr.append_tokens("r0", [42 + step_i])
+            tok_t = torch.tensor([42 + step_i], dtype=torch.int64, device=device)
+            pos_t = torch.tensor([pos_val], dtype=torch.int32, device=device)
+            req_row = torch.zeros(1, dtype=torch.int32, device=device)
+            view = mgr.make_step_view(
+                ["r0"],
+                layer_map,
+                [pos_val + 1],
+                req_row,
+                pos_t,
+                is_decode=True,
+                flashcore_active=True,
+            )
+            hook = make_flashcore_layer_end_hook(model, view, pager)
+            assert hook is not None
+            pager.wake()
+            dummy_meta = AttentionMetadata(
+                mode=ForwardMode.DECODE,
+                block_size=16,
+                rows_per_request=torch.tensor([1], dtype=torch.int32, device=device),
+                request_of_row=req_row,
+                positions=pos_t,
+                slot_mapping=torch.zeros(1, dtype=torch.int64, device=device),
+                kv_lengths=torch.tensor([pos_val + 1], dtype=torch.int32, device=device),
+                block_table=torch.zeros((1, 16), dtype=torch.int32, device=device),
+                plan=None,
+            )
+            ctx = ForwardContext(
+                attention=dummy_meta, kv_buffers={}, sealkv=view, on_layer_end=hook
+            )
+            with torch.inference_mode():
+                hidden = model(tok_t, ctx)
+            assert torch.isfinite(hidden).all()
+
+        torch.cuda.synchronize(device)
+        st = pager.stats()
+        assert st.daemon_stats.total_errors == 0
+        # 3 decode steps x 2 paged layers (layers 2 and 3) = 6 daemon requests!
+        assert st.daemon_stats.total_requests >= 6
+        assert st.daemon_stats.total_pages_read > 0, "Expected real NVMe SuperPage reads!"
+    finally:
+        mgr.close()

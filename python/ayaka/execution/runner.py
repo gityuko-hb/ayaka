@@ -25,6 +25,7 @@ import gc
 import logging
 import time
 from collections import OrderedDict
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -38,7 +39,7 @@ from ayaka.execution.drafts import (
     observe_step,
     prepare_step_drafts,
 )
-from ayaka.execution.graph import GraphRunner
+from ayaka.execution.graph import GraphRunner, make_flashcore_layer_end_hook
 from ayaka.execution.inputs import InputBuilder
 from ayaka.execution.measurement import draw_for_measurement
 from ayaka.execution.multimodal import prepare_multimodal_inputs
@@ -60,7 +61,7 @@ from ayaka.utils.torch_memory import empty_cache
 from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping, Sequence
+    from collections.abc import Callable, Collection, Mapping, Sequence
 
     import numpy as np
     from numpy.typing import NDArray
@@ -71,7 +72,7 @@ if TYPE_CHECKING:
     from ayaka.core.types import RequestId, TokenId
     from ayaka.execution.graph import CapturedBucket
     from ayaka.execution.staged import ModelInputs
-    from ayaka.kvcache.sealkv_manager import SealKVSessionManager
+    from ayaka.kvcache.sealkv_manager import SealKVSessionManager, SealKVStepAdapter
     from ayaka.kvcache.state_slots import StateCheckpointStore
     from ayaka.kvcache.state_verify import LinearVerifyScratch
     from ayaka.kvcache.storage.pool import RecurrentStatePool
@@ -1011,6 +1012,17 @@ class ModelRunner:
             self._verify_scratch.make_step_view() if self._verify_scratch is not None else None
         )
         sealkv_view = self._build_sealkv_view(step, inputs)
+        on_layer_end = None
+        if (
+            sealkv_view is not None
+            and sealkv_view.is_decode
+            and sealkv_view.flashcore_pager is not None
+        ):
+            fc_pager = sealkv_view.flashcore_pager
+            on_layer_end = make_flashcore_layer_end_hook(self._model, sealkv_view, fc_pager)
+            if on_layer_end is not None:
+                sealkv_view = replace(sealkv_view, flashcore_active=True)
+                fc_pager.wake()
         context = self._context(
             inputs,
             capture,
@@ -1020,6 +1032,7 @@ class ModelRunner:
             bidirectional_spans=bidir_spans,
             sealkv=sealkv_view,
             linear_verify=verify_view,
+            on_layer_end=on_layer_end,
         )
         if (
             self.piecewise is not None
@@ -1110,7 +1123,7 @@ class ModelRunner:
                 masks[index] = mask
         return masks
 
-    def _build_sealkv_view(self, step: StepInput, inputs: ModelInputs) -> SealKVStepView | None:
+    def _build_sealkv_view(self, step: StepInput, inputs: ModelInputs) -> SealKVStepAdapter | None:
         mgr = self._sealkv_manager
         if mgr is None or not self._sealkv_layer_id_to_idx:
             return None
@@ -1143,6 +1156,7 @@ class ModelRunner:
         bidirectional_spans: tuple[tuple[int, int], ...] = (),
         sealkv: SealKVStepView | None = None,
         linear_verify: LinearVerifyStepView | None = None,
+        on_layer_end: Callable[[int, torch.Tensor, torch.Tensor | None], None] | None = None,
     ) -> ForwardContext:
         layer_attention = {
             layer_id: meta
@@ -1164,6 +1178,7 @@ class ModelRunner:
             feature_sink=self._spec.feature_sink,
             sealkv=sealkv,
             linear_verify=linear_verify,
+            on_layer_end=on_layer_end,
         )
 
 

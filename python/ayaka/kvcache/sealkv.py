@@ -1180,6 +1180,7 @@ class SealKVPool:
         *,
         per_kv_head: bool | None = None,
         rope_dim: int = 0,
+        max_index_blocks: int | None = None,
     ) -> None:
         """Allocate persistent VRAM SphereIndex tensors populated once at seal time."""
         torch = require_torch(capability="sealkv")
@@ -1187,15 +1188,20 @@ class SealKVPool:
             per_kv_head = self._spec.num_kv_heads <= 4
         self._index_per_kv_head = bool(per_kv_head)
         self._index_rope_dim = require_int(rope_dim, "rope_dim", minimum=0)
+        cap_blocks = (
+            require_int(max_index_blocks, "max_index_blocks", minimum=self._num_sealed_blocks)
+            if max_index_blocks is not None
+            else self._num_sealed_blocks
+        )
         dev = self._raw_k.device
         idx_heads = self._spec.num_kv_heads if self._index_per_kv_head else 1
         self._index_centroids_q4 = torch.zeros(
-            (self._spec.num_layers, self._num_sealed_blocks, idx_heads, self._spec.head_dim // 2),
+            (self._spec.num_layers, cap_blocks, idx_heads, self._spec.head_dim // 2),
             dtype=torch.uint8,
             device=dev,
         )
         self._index_meta_fp16 = torch.zeros(
-            (self._spec.num_layers, self._num_sealed_blocks, idx_heads, 4),
+            (self._spec.num_layers, cap_blocks, idx_heads, 4),
             dtype=torch.float16,
             device=dev,
         )
@@ -1203,6 +1209,13 @@ class SealKVPool:
         # seal_blocks_all_layers uses a tiny transient batch scratch sized to len(dst32).
         self._index_full_centroids_q4 = None
         self._index_full_meta_fp16 = None
+
+    @property
+    def num_index_blocks(self) -> int:
+        """Capacity of the persistent SphereIndex (may exceed HBM ``num_sealed_blocks``)."""
+        if self._index_centroids_q4 is None:
+            return self._num_sealed_blocks
+        return int(self._index_centroids_q4.shape[1])
 
     @property
     def index_nbytes(self) -> int:
@@ -1463,6 +1476,8 @@ class SealKVPool:
         self,
         src_raw_block_ids: Tensor,
         dst_sealed_block_ids: Tensor,
+        *,
+        index_dst_ids: Tensor | None = None,
     ) -> None:
         """Seal completed raw blocks across all layers (single batched CUDA launch)."""
         if self._raw_k.device.type == "cuda":
@@ -1478,6 +1493,11 @@ class SealKVPool:
                 dst32 = dst_sealed_block_ids.to(
                     device=self._raw_k.device, dtype=torch.int32
                 ).contiguous()
+                idx_dst32 = (
+                    index_dst_ids.to(device=self._raw_k.device, dtype=torch.int32).contiguous()
+                    if index_dst_ids is not None
+                    else dst32
+                )
                 if self._index_centroids_q4 is not None and self._index_meta_fp16 is not None:
                     need_collapse = not self._index_per_kv_head and self._spec.num_kv_heads > 1
                     if need_collapse:
@@ -1517,7 +1537,7 @@ class SealKVPool:
                             cuda_kernels.sphere_index_collapse_heads(
                                 tmp_c,
                                 tmp_m,
-                                dst32,
+                                idx_dst32,
                                 self._index_centroids_q4,
                                 self._index_meta_fp16,
                                 src_uses_item_index=True,
@@ -1534,6 +1554,7 @@ class SealKVPool:
                             layout=self._spec.layout,
                             bits=self._spec.native_format(self._spec.k_bits),
                             rope_dim=self._index_rope_dim,
+                            index_dst_ids=idx_dst32 if index_dst_ids is not None else None,
                         )
                     if ok_k:
                         self._index_populated = True

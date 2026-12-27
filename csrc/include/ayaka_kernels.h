@@ -936,8 +936,9 @@ AYAKA_API int32_t ayaka_sealkv_cold_smem_attention_v2(
     void* stream
 );
 
-/* FlashCore v2: Zero-sync on-GPU Query Blend + RoPE + RHT, Mapped Read Cmd Emitter,
- * and Online PI/EMA Controllers (100% CUDA-Graph-safe).
+/* FlashCore v2: Zero-sync on-GPU Query Blend + RoPE + RHT (with pre-RHT norms & MLA 576),
+ * Mapped Read Cmd Emitter (with HBM union & cross-batch dedup), Online PI/EMA Controllers,
+ * and Zero-Sync Conditional UVA->HBM Promotion (100% CUDA-Graph-safe).
  */
 AYAKA_API int32_t ayaka_flashcore_query_blend_rht(
     const void* q_est_pre,
@@ -946,11 +947,15 @@ AYAKA_API int32_t ayaka_flashcore_query_blend_rht(
     const float* signs,
     const float* cos_sin_cache,
     const int32_t* positions,
+    const int32_t* req_slots,
     float* q_rot_out,
+    float* q_rope_norm_out,
+    float* q_nope_norm_out,
     int32_t batch,
     int32_t idx_heads,
     int32_t head_dim,
     int32_t rotary_dim,
+    int32_t max_prev_slots,
     int32_t dtype,
     void* stream
 );
@@ -984,16 +989,38 @@ AYAKA_API int32_t ayaka_flashcore_update_controllers(
     const void* q_real_pre,
     const void* q_est_pre,
     float* q_prev_pre,
+    const int32_t* req_slots,
     float* d_gamma,
     float* d_alpha,
     float* d_integral,
     int32_t* d_issued_misses,
     int32_t* d_survived,
-    int32_t num_elems,
+    int64_t* d_reselect_swaps_total,
+    int32_t batch,
+    int32_t row_elems,
+    int32_t max_prev_slots,
     int32_t dtype_real,
     int32_t dtype_est,
     float target_misses,
     float tau_max,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_flashcore_promote_uva_slots(
+    const uint8_t* uva_superpage_slab,
+    const int32_t* promo_uva_slots,
+    const int32_t* admit_hbm_slots,
+    const int32_t* promo_counts,
+    uint8_t* sealed_k_layer,
+    uint8_t* sealed_v_layer,
+    int32_t batch,
+    int32_t max_promos,
+    int32_t num_sealed_blocks,
+    int32_t num_kv_heads,
+    int32_t k_record_bytes,
+    int32_t v_record_bytes,
+    int32_t superpage_bytes,
+    int32_t total_ring_slots,
     void* stream
 );
 

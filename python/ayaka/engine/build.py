@@ -1048,6 +1048,9 @@ def build_engine(
                     paged_layer_ids=group.layer_ids,
                     override_lookahead=config.host_memory.flashcore_lookahead,
                 )
+                max_persistent = max(
+                    sealed_cap, min(65536, running * engine_plan.max_blocks_per_request)
+                )
                 flashcore_pager = FlashCorePager(
                     sealkv_pool,
                     schedule=fc_schedule,
@@ -1056,6 +1059,7 @@ def build_engine(
                     max_batch=running,
                     max_blocks=engine_plan.max_blocks_per_request,
                     top_k_blocks=config.host_memory.flashcore_top_k_blocks,
+                    max_persistent_blocks=max_persistent,
                     index_per_kv_head=config.host_memory.flashcore_index_per_kv_head,
                     rope_dim=rope_dim,
                     verify_crc=config.host_memory.flashcore_verify_crc,
