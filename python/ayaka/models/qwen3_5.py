@@ -399,13 +399,20 @@ class Qwen3_5ForConditionalGeneration(CausalLM):  # noqa: N801 -- matches Huggin
         quant_plan: QuantPlan | None = None,
         host_embedding: bool = False,
     ) -> None:
+        effective_plan = (
+            quant_plan
+            if quant_plan is not None
+            else (
+                qwen3_5_fp8_plan(quant) if quant is not None and quant.producer == "fp8" else None
+            )
+        )
         super().__init__(
             config,
             ops=ops,
             dtype=dtype,
             device=device,
             quant=quant,
-            quant_plan=quant_plan,
+            quant_plan=effective_plan,
         )
         theta = config.rope_theta
         if theta is None:
