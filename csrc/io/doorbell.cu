@@ -7,6 +7,7 @@
  * Falls back cleanly to a tiny __nanosleep(64) backoff kernel when stream memops are disabled.
  */
 
+#include "ayaka_io_daemon.h"
 #include "ayaka_kernels.h"
 
 #include <cuda_runtime.h>
@@ -28,14 +29,19 @@ using CUresult_dyn = int;
 using CUstream_dyn = void*;
 using CUdeviceptr_dyn = uint64_t;
 constexpr unsigned int kWaitFlagGeq = 0x01u;
+constexpr unsigned int kWaitFlagEq  = 0x02u;
 
 using FnCuStreamWriteValue64 = CUresult_dyn (*)(CUstream_dyn, CUdeviceptr_dyn, uint64_t, unsigned int);
 using FnCuStreamWaitValue64 = CUresult_dyn (*)(CUstream_dyn, CUdeviceptr_dyn, uint64_t, unsigned int);
+using FnCuStreamWriteValue32 = CUresult_dyn (*)(CUstream_dyn, CUdeviceptr_dyn, uint32_t, unsigned int);
+using FnCuStreamWaitValue32 = CUresult_dyn (*)(CUstream_dyn, CUdeviceptr_dyn, uint32_t, unsigned int);
 
 struct DriverMemOps {
     bool initialized = false;
     FnCuStreamWriteValue64 write64 = nullptr;
     FnCuStreamWaitValue64 wait64 = nullptr;
+    FnCuStreamWriteValue32 write32 = nullptr;
+    FnCuStreamWaitValue32 wait32 = nullptr;
 };
 
 DriverMemOps& get_driver_memops() {
@@ -64,6 +70,22 @@ DriverMemOps& get_driver_memops() {
                 GetProcAddress(mod, "cuStreamWaitValue64")
             );
         }
+        ops.write32 = reinterpret_cast<FnCuStreamWriteValue32>(
+            GetProcAddress(mod, "cuStreamWriteValue32_v2")
+        );
+        if (!ops.write32) {
+            ops.write32 = reinterpret_cast<FnCuStreamWriteValue32>(
+                GetProcAddress(mod, "cuStreamWriteValue32")
+            );
+        }
+        ops.wait32 = reinterpret_cast<FnCuStreamWaitValue32>(
+            GetProcAddress(mod, "cuStreamWaitValue32_v2")
+        );
+        if (!ops.wait32) {
+            ops.wait32 = reinterpret_cast<FnCuStreamWaitValue32>(
+                GetProcAddress(mod, "cuStreamWaitValue32")
+            );
+        }
     }
 #else
     void* mod = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_NOLOAD);
@@ -76,6 +98,14 @@ DriverMemOps& get_driver_memops() {
         ops.wait64 = reinterpret_cast<FnCuStreamWaitValue64>(dlsym(mod, "cuStreamWaitValue64_v2"));
         if (!ops.wait64) {
             ops.wait64 = reinterpret_cast<FnCuStreamWaitValue64>(dlsym(mod, "cuStreamWaitValue64"));
+        }
+        ops.write32 = reinterpret_cast<FnCuStreamWriteValue32>(dlsym(mod, "cuStreamWriteValue32_v2"));
+        if (!ops.write32) {
+            ops.write32 = reinterpret_cast<FnCuStreamWriteValue32>(dlsym(mod, "cuStreamWriteValue32"));
+        }
+        ops.wait32 = reinterpret_cast<FnCuStreamWaitValue32>(dlsym(mod, "cuStreamWaitValue32_v2"));
+        if (!ops.wait32) {
+            ops.wait32 = reinterpret_cast<FnCuStreamWaitValue32>(dlsym(mod, "cuStreamWaitValue32"));
         }
     }
 #endif
@@ -95,6 +125,25 @@ __global__ void doorbell_wait_nanosleep_kernel(volatile uint64_t* dev_ptr, uint6
         while (*dev_ptr < target) {
 #if __CUDA_ARCH__ >= 700
             __nanosleep(256u);
+#endif
+        }
+        __threadfence_system();
+    }
+}
+
+__global__ void doorbell_write32_fallback_kernel(volatile uint32_t* dev_ptr, uint32_t value) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        __threadfence_system();
+        *dev_ptr = value;
+        __threadfence_system();
+    }
+}
+
+__global__ void doorbell_wait_eq32_nanosleep_kernel(volatile uint32_t* dev_ptr, uint32_t value) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        while (*dev_ptr != value) {
+#if __CUDA_ARCH__ >= 700
+            __nanosleep(64u);
 #endif
         }
         __threadfence_system();
@@ -191,6 +240,42 @@ AYAKA_API int32_t ayaka_doorbell_stream_wait(
     }
     doorbell_wait_nanosleep_kernel<<<1, 1, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
         h->dev_ptr + slot_index, target_value
+    );
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
+}
+
+AYAKA_API int32_t ayaka_doorbell_stream_write32_ptr(
+    uint64_t dev_addr,
+    uint32_t value,
+    void* stream
+) {
+    if (dev_addr == 0ULL) {
+        return -1;
+    }
+    DriverMemOps& ops = get_driver_memops();
+    if (ops.write32 && ops.write32(stream, dev_addr, value, 0u) == 0) {
+        return 0;
+    }
+    doorbell_write32_fallback_kernel<<<1, 1, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(dev_addr)), value
+    );
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
+}
+
+AYAKA_API int32_t ayaka_doorbell_stream_wait_eq32_ptr(
+    uint64_t dev_addr,
+    uint32_t value,
+    void* stream
+) {
+    if (dev_addr == 0ULL) {
+        return -1;
+    }
+    DriverMemOps& ops = get_driver_memops();
+    if (ops.wait32 && ops.wait32(stream, dev_addr, value, kWaitFlagEq) == 0) {
+        return 0;
+    }
+    doorbell_wait_eq32_nanosleep_kernel<<<1, 1, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(dev_addr)), value
     );
     return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
 }
