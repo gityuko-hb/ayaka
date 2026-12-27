@@ -9,11 +9,11 @@ import time
 from typing import TYPE_CHECKING
 
 import pytest
-import torch
 
 from ayaka.kvcache.io_link import (
     ARENA_PAGE_BYTES,
     NativeIoDaemon,
+    _crc32c_table,
     blake2b_16,
     crc32c,
     pack_superpage_footer,
@@ -26,11 +26,29 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
+def _crc32c_ref(data: bytes | bytearray | memoryview, init_crc: int = 0) -> int:
+    tbl = _crc32c_table()
+    c = (~init_crc) & 0xFFFFFFFF
+    for b in memoryview(data).cast("B"):
+        c = tbl[(c ^ b) & 0xFF] ^ (c >> 8)
+    return (~c) & 0xFFFFFFFF
+
+
 @pytest.mark.unit
 def test_crc32c_standard_vector_and_superpage_footer() -> None:
     # RFC 3720 / iSCSI standard Castagnoli CRC32C check value for b"123456789" == 0xE3069283
     assert crc32c(b"123456789") == 0xE3069283
     assert crc32c(b"") == 0
+
+    # Verify 3-way parallel SSE4.2 path matches software reference bit-for-bit across sizes
+    for n in (1, 7, 8, 63, 255, 767, 768, 769, 1536, 4096, 8192, 16385):
+        buf = bytearray(((i * 131 + 17) & 0xFF) for i in range(n))
+        expected = _crc32c_ref(buf, init_crc=0x12345678)
+        assert crc32c(buf, init_crc=0x12345678) == expected
+        assert crc32c(bytes(buf), init_crc=0x12345678) == expected
+        assert crc32c(memoryview(buf), init_crc=0x12345678) == expected
+        if n > 4:
+            assert crc32c(buf, length=n - 4) == _crc32c_ref(buf[: n - 4])
 
     page = bytearray(8192)
     payload = bytes((i * 37) & 0xFF for i in range(6848))
@@ -40,6 +58,7 @@ def test_crc32c_standard_vector_and_superpage_footer() -> None:
 
     res = verify_superpage_footer(page, verify_crc=True)
     assert res == (digest, len(payload), 2, 0x24)
+    assert verify_superpage_footer(bytes(page), verify_crc=True) == res
 
     # Corrupt 1 bit in payload -> CRC32C detects immediately
     page[1234] ^= 0x01
@@ -50,6 +69,7 @@ def test_crc32c_standard_vector_and_superpage_footer() -> None:
 
 @pytest.mark.gpu
 def test_native_io_daemon_cuda_graph_replays_and_coalesced_reads(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or load_native_kernels() is None:
         pytest.skip("CUDA or native library unavailable")
 
@@ -149,6 +169,24 @@ def test_native_io_daemon_cuda_graph_replays_and_coalesced_reads(tmp_path: Path)
         st2 = daemon.stats()
         assert st2.zero_miss_fastpaths >= n_iters + 1
         assert st2.total_errors == 0
+
+        # 5. Verify out-of-range arena_offset sets non-zero error_code & increments total_errors
+        cmd2_ptr = daemon.cmd_host_ptr(2)
+        ctypes.c_uint32.from_address(cmd2_ptr + 0).value = 1  # miss_count = 1
+        ctypes.c_uint32.from_address(cmd2_ptr + 4).value = slot_bytes
+        ctypes.c_uint64.from_address(cmd2_ptr + 8).value = (1 << 64) - 1  # invalid UINT64_MAX
+        ctypes.c_uint32.from_address(cmd2_ptr + 8 + 512 * 8).value = 0
+        with torch.cuda.stream(stream):
+            daemon.wake()
+            daemon.stream_signal_req(2, int(stream.cuda_stream))
+            daemon.stream_wait_and_rearm(2, int(stream.cuda_stream))
+            stream.synchronize()
+        db2_err = ctypes.c_uint32.from_address(
+            daemon.doorbells_host_ptr + 2 * NativeIoDaemon.DOORBELL_STRIDE_BYTES + 8
+        ).value
+        assert db2_err != 0
+        assert daemon.stats().total_errors == 1
+        assert daemon.bg_inflight() == 0
     finally:
         daemon.close()
         ring.close()

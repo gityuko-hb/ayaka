@@ -28,9 +28,16 @@ namespace {
 using CUresult_dyn = int;
 using CUstream_dyn = void*;
 using CUdeviceptr_dyn = uint64_t;
-constexpr unsigned int kWaitFlagGeq = 0x01u;
-constexpr unsigned int kWaitFlagEq  = 0x02u;
+/* Exact CUDA Driver API CUstreamWaitValue_flags values from cuda.h */
+constexpr unsigned int kWaitFlagGeq   = 0x0u;       /* CU_STREAM_WAIT_VALUE_GEQ */
+constexpr unsigned int kWaitFlagEq    = 0x1u;       /* CU_STREAM_WAIT_VALUE_EQ */
+constexpr unsigned int kWaitFlagFlush = (1u << 30); /* CU_STREAM_WAIT_VALUE_FLUSH */
 
+constexpr int kCuAttrCanUseMemOpsV1       = 92;  /* CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS_V1 */
+constexpr int kCuAttrCanFlushRemoteWrites = 98;  /* CU_DEVICE_ATTRIBUTE_CAN_FLUSH_REMOTE_WRITES */
+constexpr int kCuAttrCanUse64BitMemOps    = 122; /* CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS */
+
+using FnCuDeviceGetAttribute = CUresult_dyn (*)(int*, int, int);
 using FnCuStreamWriteValue64 = CUresult_dyn (*)(CUstream_dyn, CUdeviceptr_dyn, uint64_t, unsigned int);
 using FnCuStreamWaitValue64 = CUresult_dyn (*)(CUstream_dyn, CUdeviceptr_dyn, uint64_t, unsigned int);
 using FnCuStreamWriteValue32 = CUresult_dyn (*)(CUstream_dyn, CUdeviceptr_dyn, uint32_t, unsigned int);
@@ -38,10 +45,15 @@ using FnCuStreamWaitValue32 = CUresult_dyn (*)(CUstream_dyn, CUdeviceptr_dyn, ui
 
 struct DriverMemOps {
     bool initialized = false;
+    FnCuDeviceGetAttribute device_get_attr = nullptr;
     FnCuStreamWriteValue64 write64 = nullptr;
     FnCuStreamWaitValue64 wait64 = nullptr;
     FnCuStreamWriteValue32 write32 = nullptr;
     FnCuStreamWaitValue32 wait32 = nullptr;
+    /* Cached per-device capability probe (avoids speculative failures inside CUDA Graph capture). */
+    int8_t can_memops32[64]{};
+    int8_t can_memops64[64]{};
+    int8_t can_flush[64]{};
 };
 
 DriverMemOps& get_driver_memops() {
@@ -54,6 +66,9 @@ DriverMemOps& get_driver_memops() {
     HMODULE mod = GetModuleHandleA("nvcuda.dll");
     if (!mod) mod = LoadLibraryA("nvcuda.dll");
     if (mod) {
+        ops.device_get_attr = reinterpret_cast<FnCuDeviceGetAttribute>(
+            GetProcAddress(mod, "cuDeviceGetAttribute")
+        );
         ops.write64 = reinterpret_cast<FnCuStreamWriteValue64>(
             GetProcAddress(mod, "cuStreamWriteValue64_v2")
         );
@@ -91,6 +106,9 @@ DriverMemOps& get_driver_memops() {
     void* mod = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_NOLOAD);
     if (!mod) mod = dlopen("libcuda.so.1", RTLD_LAZY);
     if (mod) {
+        ops.device_get_attr = reinterpret_cast<FnCuDeviceGetAttribute>(
+            dlsym(mod, "cuDeviceGetAttribute")
+        );
         ops.write64 = reinterpret_cast<FnCuStreamWriteValue64>(dlsym(mod, "cuStreamWriteValue64_v2"));
         if (!ops.write64) {
             ops.write64 = reinterpret_cast<FnCuStreamWriteValue64>(dlsym(mod, "cuStreamWriteValue64"));
@@ -110,6 +128,48 @@ DriverMemOps& get_driver_memops() {
     }
 #endif
     return ops;
+}
+
+static void ensure_device_memops_probed(DriverMemOps& ops, int dev) {
+    if (dev < 0 || dev >= 64 || ops.can_memops32[dev] != 0) {
+        return;
+    }
+    int v1 = 0, v64 = 0, vflush = 0;
+    if (ops.device_get_attr) {
+        ops.device_get_attr(&v1, kCuAttrCanUseMemOpsV1, dev);
+        ops.device_get_attr(&v64, kCuAttrCanUse64BitMemOps, dev);
+        ops.device_get_attr(&vflush, kCuAttrCanFlushRemoteWrites, dev);
+    }
+    /* CUDA 12+ _v2 memops work whenever either v1 or 64-bit memops attribute is enabled. */
+    ops.can_memops32[dev] = (ops.write32 && ops.wait32 && (v1 != 0 || v64 != 0)) ? 1 : -1;
+    ops.can_memops64[dev] = (ops.write64 && ops.wait64 && (v64 != 0 || v1 != 0)) ? 1 : -1;
+    ops.can_flush[dev] = (vflush != 0) ? 1 : -1;
+}
+
+static bool device_can_memops32(DriverMemOps& ops, unsigned int* flush_flag_out) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        if (flush_flag_out) *flush_flag_out = 0u;
+        return false;
+    }
+    ensure_device_memops_probed(ops, dev);
+    if (flush_flag_out) {
+        *flush_flag_out = (ops.can_flush[dev] > 0) ? kWaitFlagFlush : 0u;
+    }
+    return ops.can_memops32[dev] > 0;
+}
+
+static bool device_can_memops64(DriverMemOps& ops, unsigned int* flush_flag_out) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        if (flush_flag_out) *flush_flag_out = 0u;
+        return false;
+    }
+    ensure_device_memops_probed(ops, dev);
+    if (flush_flag_out) {
+        *flush_flag_out = (ops.can_flush[dev] > 0) ? kWaitFlagFlush : 0u;
+    }
+    return ops.can_memops64[dev] > 0;
 }
 
 __global__ void doorbell_write_fallback_kernel(volatile uint64_t* dev_ptr, uint64_t value) {
@@ -214,7 +274,7 @@ AYAKA_API int32_t ayaka_doorbell_stream_signal(
     DoorbellHandle* h = reinterpret_cast<DoorbellHandle*>(handle);
     DriverMemOps& ops = get_driver_memops();
     CUdeviceptr_dyn ptr = reinterpret_cast<CUdeviceptr_dyn>(h->dev_ptr + slot_index);
-    if (ops.write64 && ops.write64(stream, ptr, value, 0u) == 0) {
+    if (device_can_memops64(ops, nullptr) && ops.write64(stream, ptr, value, 0u) == 0) {
         return 0;
     }
     doorbell_write_fallback_kernel<<<1, 1, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
@@ -235,7 +295,9 @@ AYAKA_API int32_t ayaka_doorbell_stream_wait(
     DoorbellHandle* h = reinterpret_cast<DoorbellHandle*>(handle);
     DriverMemOps& ops = get_driver_memops();
     CUdeviceptr_dyn ptr = reinterpret_cast<CUdeviceptr_dyn>(h->dev_ptr + slot_index);
-    if (ops.wait64 && ops.wait64(stream, ptr, target_value, kWaitFlagGeq) == 0) {
+    unsigned int flush_flag = 0u;
+    if (device_can_memops64(ops, &flush_flag) &&
+        ops.wait64(stream, ptr, target_value, kWaitFlagGeq | flush_flag) == 0) {
         return 0;
     }
     doorbell_wait_nanosleep_kernel<<<1, 1, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
@@ -253,7 +315,7 @@ AYAKA_API int32_t ayaka_doorbell_stream_write32_ptr(
         return -1;
     }
     DriverMemOps& ops = get_driver_memops();
-    if (ops.write32 && ops.write32(stream, dev_addr, value, 0u) == 0) {
+    if (device_can_memops32(ops, nullptr) && ops.write32(stream, dev_addr, value, 0u) == 0) {
         return 0;
     }
     doorbell_write32_fallback_kernel<<<1, 1, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
@@ -271,7 +333,9 @@ AYAKA_API int32_t ayaka_doorbell_stream_wait_eq32_ptr(
         return -1;
     }
     DriverMemOps& ops = get_driver_memops();
-    if (ops.wait32 && ops.wait32(stream, dev_addr, value, kWaitFlagEq) == 0) {
+    unsigned int flush_flag = 0u;
+    if (device_can_memops32(ops, &flush_flag) &&
+        ops.wait32(stream, dev_addr, value, kWaitFlagEq | flush_flag) == 0) {
         return 0;
     }
     doorbell_wait_eq32_nanosleep_kernel<<<1, 1, 0, reinterpret_cast<cudaStream_t>(stream)>>>(

@@ -62,6 +62,33 @@ inline void cpu_relax() {
 #endif
 }
 
+inline uint32_t atomic_load_u32_acq(volatile uint32_t* p) {
+#if defined(_MSC_VER)
+    uint32_t v = *p;
+    _ReadWriteBarrier();
+    return v;
+#else
+    return __atomic_load_n(const_cast<const uint32_t*>(reinterpret_cast<volatile uint32_t*>(p)), __ATOMIC_ACQUIRE);
+#endif
+}
+
+inline void atomic_store_u32_rel(volatile uint32_t* p, uint32_t v) {
+#if defined(_MSC_VER)
+    _ReadWriteBarrier();
+    *p = v;
+#else
+    __atomic_store_n(const_cast<uint32_t*>(reinterpret_cast<volatile uint32_t*>(p)), v, __ATOMIC_RELEASE);
+#endif
+}
+
+inline void atomic_store_u32_rlx(volatile uint32_t* p, uint32_t v) {
+#if defined(_MSC_VER)
+    *p = v;
+#else
+    __atomic_store_n(const_cast<uint32_t*>(reinterpret_cast<volatile uint32_t*>(p)), v, __ATOMIC_RELAXED);
+#endif
+}
+
 // Pluggable Tier B / Tier A I/O backend vtable (allows SPDK / GPUDirect drop-in later).
 struct IoBackendOps {
     int32_t (*open)(const char* path, uint64_t total_bytes, uint32_t queue_depth, void** out);
@@ -109,10 +136,71 @@ static uint32_t crc32c_sw(uint32_t crc, const uint8_t* p, uint64_t len) {
     return ~crc;
 }
 
+static uint32_t crc32c_shift_zeros_slow(uint32_t crc, uint64_t nbytes) {
+    const uint32_t* tbl = get_crc32c_table();
+    for (uint64_t i = 0; i < nbytes; ++i) {
+        crc = tbl[crc & 0xFFu] ^ (crc >> 8);
+    }
+    return crc;
+}
+
+struct Crc32cShiftLuts {
+    uint32_t s256[4][256];
+    uint32_t s512[4][256];
+};
+
+static const Crc32cShiftLuts& get_crc32c_shift_luts() {
+    static Crc32cShiftLuts luts;
+    static std::atomic<bool> ready{false};
+    if (!ready.load(std::memory_order_acquire)) {
+        for (int b = 0; b < 4; ++b) {
+            for (uint32_t v = 0; v < 256u; ++v) {
+                uint32_t x = v << (b * 8);
+                luts.s256[b][v] = crc32c_shift_zeros_slow(x, 256u);
+                luts.s512[b][v] = crc32c_shift_zeros_slow(x, 512u);
+            }
+        }
+        ready.store(true, std::memory_order_release);
+    }
+    return luts;
+}
+
+static inline uint32_t apply_shift_lut(const uint32_t lut[4][256], uint32_t x) {
+    return lut[0][x & 0xFFu] ^ lut[1][(x >> 8) & 0xFFu] ^
+           lut[2][(x >> 16) & 0xFFu] ^ lut[3][(x >> 24) & 0xFFu];
+}
+
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((target("sse4.2")))
 static uint32_t crc32c_sse42(uint32_t crc, const uint8_t* p, uint64_t len) {
     uint64_t c = static_cast<uint64_t>(~crc);
+    if (len >= 768u) {
+        const Crc32cShiftLuts& luts = get_crc32c_shift_luts();
+        while (len >= 768u) {
+            uint64_t c0 = c;
+            uint64_t c1 = 0ULL;
+            uint64_t c2 = 0ULL;
+            const uint8_t* p0 = p;
+            const uint8_t* p1 = p + 256u;
+            const uint8_t* p2 = p + 512u;
+            for (uint32_t i = 0; i < 32u; ++i) {
+                uint64_t v0, v1, v2;
+                memcpy(&v0, p0 + i * 8u, 8u);
+                memcpy(&v1, p1 + i * 8u, 8u);
+                memcpy(&v2, p2 + i * 8u, 8u);
+                c0 = _mm_crc32_u64(c0, v0);
+                c1 = _mm_crc32_u64(c1, v1);
+                c2 = _mm_crc32_u64(c2, v2);
+            }
+            c = static_cast<uint64_t>(
+                apply_shift_lut(luts.s512, static_cast<uint32_t>(c0)) ^
+                apply_shift_lut(luts.s256, static_cast<uint32_t>(c1)) ^
+                static_cast<uint32_t>(c2)
+            );
+            p += 768u;
+            len -= 768u;
+        }
+    }
     while (len >= 8u) {
         uint64_t v = 0;
         memcpy(&v, p, 8u);
@@ -153,6 +241,33 @@ static bool cpu_has_sse42() {
 
 static uint32_t crc32c_sse42(uint32_t crc, const uint8_t* p, uint64_t len) {
     uint64_t c = static_cast<uint64_t>(~crc);
+    if (len >= 768u) {
+        const Crc32cShiftLuts& luts = get_crc32c_shift_luts();
+        while (len >= 768u) {
+            uint64_t c0 = c;
+            uint64_t c1 = 0ULL;
+            uint64_t c2 = 0ULL;
+            const uint8_t* p0 = p;
+            const uint8_t* p1 = p + 256u;
+            const uint8_t* p2 = p + 512u;
+            for (uint32_t i = 0; i < 32u; ++i) {
+                uint64_t v0, v1, v2;
+                memcpy(&v0, p0 + i * 8u, 8u);
+                memcpy(&v1, p1 + i * 8u, 8u);
+                memcpy(&v2, p2 + i * 8u, 8u);
+                c0 = _mm_crc32_u64(c0, v0);
+                c1 = _mm_crc32_u64(c1, v1);
+                c2 = _mm_crc32_u64(c2, v2);
+            }
+            c = static_cast<uint64_t>(
+                apply_shift_lut(luts.s512, static_cast<uint32_t>(c0)) ^
+                apply_shift_lut(luts.s256, static_cast<uint32_t>(c1)) ^
+                static_cast<uint32_t>(c2)
+            );
+            p += 768u;
+            len -= 768u;
+        }
+    }
     while (len >= 8u) {
         uint64_t v = 0;
         memcpy(&v, p, 8u);
@@ -188,9 +303,10 @@ struct NativeIoDaemonState {
 
     AyakaLayerDoorbell* doorbells_host = nullptr;
     uint64_t doorbells_dev = 0;
+    bool db_cuda_mapped = false;
     AyakaLayerReadCmd* cmds_host = nullptr;
     uint64_t cmds_dev = 0;
-    bool cuda_mapped = false;
+    bool cmd_cuda_mapped = false;
 
     // Lock-free SPSC ring for LOW-priority background Seal-Once writes
     AyakaBgWriteCmd bg_ring[AYAKA_IO_BG_RING_CAP]{};
@@ -289,8 +405,8 @@ static void service_layer_read(NativeIoDaemonState* st, int32_t layer_id) {
     const AyakaLayerReadCmd* cmd = &st->cmds_host[layer_id];
 
     // Clear req_flag first (GPU won't touch cmd[L] again until after done_flag == 1).
-    std::atomic_thread_fence(std::memory_order_acquire);
-    db->req_flag = 0u;
+    // Acquire barrier already happened on req_flag load; clear relaxed.
+    atomic_store_u32_rlx(&db->req_flag, 0u);
 
     st->stat_requests.fetch_add(1ULL, std::memory_order_relaxed);
     uint32_t miss_count = cmd->miss_count;
@@ -298,12 +414,13 @@ static void service_layer_read(NativeIoDaemonState* st, int32_t layer_id) {
         db->error_code = 0u;
         db->actual_reads = 0u;
         st->stat_zero_miss.fetch_add(1ULL, std::memory_order_relaxed);
-        std::atomic_thread_fence(std::memory_order_release);
-        db->done_flag = 1u;
+        atomic_store_u32_rel(&db->done_flag, 1u);
         return;
     }
 
+    uint32_t invalid_count = 0u;
     if (miss_count > AYAKA_IO_MAX_MISSES_PER_CMD) {
+        invalid_count += (miss_count - AYAKA_IO_MAX_MISSES_PER_CMD);
         miss_count = AYAKA_IO_MAX_MISSES_PER_CMD;
     }
     const uint32_t sp_bytes = cmd->superpage_bytes;
@@ -311,8 +428,7 @@ static void service_layer_read(NativeIoDaemonState* st, int32_t layer_id) {
         db->error_code = static_cast<uint32_t>(-1);
         db->actual_reads = 0u;
         st->stat_errors.fetch_add(1ULL, std::memory_order_relaxed);
-        std::atomic_thread_fence(std::memory_order_release);
-        db->done_flag = 1u;
+        atomic_store_u32_rel(&db->done_flag, 1u);
         return;
     }
 
@@ -324,19 +440,23 @@ static void service_layer_read(NativeIoDaemonState* st, int32_t layer_id) {
         uint64_t off = cmd->arena_offsets[i];
         uint32_t slot = cmd->ring_slot_ids[i];
         uint64_t ring_off = static_cast<uint64_t>(slot) * st->ring_slot_bytes;
-        if (off + sp_bytes <= st->arena_bytes && ring_off + sp_bytes <= st->ring_bytes) {
+        if (off <= st->arena_bytes && sp_bytes <= st->arena_bytes - off &&
+            ring_off <= st->ring_bytes && sp_bytes <= st->ring_bytes - ring_off) {
             pairs[valid_n].arena_offset = off;
             pairs[valid_n].host_addr = static_cast<uint64_t>(ring_base + ring_off);
             pairs[valid_n].nbytes = sp_bytes;
             ++valid_n;
+        } else {
+            ++invalid_count;
         }
     }
 
     if (valid_n == 0u) {
-        db->error_code = 0u;
+        // Every requested descriptor was invalid / out-of-range: never report silent success.
+        db->error_code = static_cast<uint32_t>(-5);
         db->actual_reads = 0u;
-        std::atomic_thread_fence(std::memory_order_release);
-        db->done_flag = 1u;
+        st->stat_errors.fetch_add(1ULL, std::memory_order_relaxed);
+        atomic_store_u32_rel(&db->done_flag, 1u);
         return;
     }
 
@@ -375,14 +495,16 @@ static void service_layer_read(NativeIoDaemonState* st, int32_t layer_id) {
     if (rc != 0) {
         db->error_code = static_cast<uint32_t>(rc);
         st->stat_errors.fetch_add(1ULL, std::memory_order_relaxed);
+    } else if (invalid_count > 0u) {
+        db->error_code = static_cast<uint32_t>(-5);
+        st->stat_errors.fetch_add(1ULL, std::memory_order_relaxed);
     } else {
         db->error_code = 0u;
     }
     db->actual_reads = sqe_count;
     st->stat_pages_read.fetch_add(valid_n, std::memory_order_relaxed);
     st->stat_sqes_issued.fetch_add(sqe_count, std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_release);
-    db->done_flag = 1u;
+    atomic_store_u32_rel(&db->done_flag, 1u);
 }
 
 static bool drain_bg_writes_burst(NativeIoDaemonState* st, uint32_t max_items) {
@@ -433,13 +555,14 @@ static void daemon_thread_main(NativeIoDaemonState* st) {
 
     auto last_work = Clock::now();
     uint32_t high_streak = 0u;
+    uint32_t spin_polls = 0u;
 
     while (!st->stop_flag.load(std::memory_order_acquire)) {
         bool did_work = false;
 
         // 1. Scan all layer doorbells for HIGH-priority GPU read requests
         for (int32_t L = 0; L < st->num_layers; ++L) {
-            if (st->doorbells_host[L].req_flag == 1u) {
+            if (atomic_load_u32_acq(&st->doorbells_host[L].req_flag) == 1u) {
                 service_layer_read(st, L);
                 did_work = true;
                 ++high_streak;
@@ -452,6 +575,7 @@ static void daemon_thread_main(NativeIoDaemonState* st) {
         }
 
         if (did_work) {
+            spin_polls = 0u;
             last_work = Clock::now();
             continue;
         }
@@ -459,15 +583,22 @@ static void daemon_thread_main(NativeIoDaemonState* st) {
         // 2. Service LOW-priority background writes when no HIGH read is pending
         if (drain_bg_writes_burst(st, kBgMaxBurst)) {
             high_streak = 0u;
+            spin_polls = 0u;
             last_work = Clock::now();
             continue;
         }
 
-        // 3. Adaptive 3-tier idle backoff: tight spin -> yield -> futex/WaitOnAddress
+        // 3. Adaptive 3-tier idle backoff: tight spin (throttle Clock::now()) -> yield -> futex
+        if (spin_polls < 64u) {
+            ++spin_polls;
+            cpu_relax();
+            continue;
+        }
         int64_t idle_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
             Clock::now() - last_work
         ).count();
         if (idle_ns < kSpinWindowNs) {
+            spin_polls = 0u;
             cpu_relax();
         } else if (idle_ns < kYieldWindowNs) {
             std::this_thread::yield();
@@ -479,7 +610,7 @@ static void daemon_thread_main(NativeIoDaemonState* st) {
                             st->bg_tail.load(std::memory_order_acquire));
             if (!pending) {
                 for (int32_t L = 0; L < st->num_layers; ++L) {
-                    if (st->doorbells_host[L].req_flag == 1u) {
+                    if (atomic_load_u32_acq(&st->doorbells_host[L].req_flag) == 1u) {
                         pending = true;
                         break;
                     }
@@ -488,6 +619,7 @@ static void daemon_thread_main(NativeIoDaemonState* st) {
             if (!pending) {
                 sleep_futex(st, cur_wake);
             }
+            spin_polls = 0u;
             last_work = Clock::now();
         }
     }
@@ -576,9 +708,10 @@ AYAKA_API int32_t ayaka_io_daemon_create(
     }
     st->doorbells_host = reinterpret_cast<AyakaLayerDoorbell*>(db_host);
     st->doorbells_dev = db_dev;
+    st->db_cuda_mapped = db_mapped;
     st->cmds_host = reinterpret_cast<AyakaLayerReadCmd*>(cmd_host);
     st->cmds_dev = cmd_dev;
-    st->cuda_mapped = db_mapped && cmd_mapped;
+    st->cmd_cuda_mapped = cmd_mapped;
 
     st->worker = std::thread(daemon_thread_main, st);
     *handle_out = st;
@@ -595,8 +728,8 @@ AYAKA_API int32_t ayaka_io_daemon_destroy(void* handle) {
     if (st->worker.joinable()) {
         st->worker.join();
     }
-    free_mapped_host(st->doorbells_host, st->cuda_mapped);
-    free_mapped_host(st->cmds_host, st->cuda_mapped);
+    free_mapped_host(st->doorbells_host, st->db_cuda_mapped);
+    free_mapped_host(st->cmds_host, st->cmd_cuda_mapped);
     if (st->arena_handle) {
         st->ops->close(st->arena_handle);
         st->arena_handle = nullptr;
@@ -671,6 +804,16 @@ AYAKA_API int32_t ayaka_io_daemon_drain_bg_writes(void* handle, uint32_t timeout
         std::this_thread::yield();
     }
     return 0;
+}
+
+AYAKA_API uint32_t ayaka_io_daemon_bg_inflight(void* handle) {
+    if (!handle) {
+        return 0u;
+    }
+    NativeIoDaemonState* st = reinterpret_cast<NativeIoDaemonState*>(handle);
+    uint32_t tail = st->bg_tail.load(std::memory_order_acquire);
+    uint32_t head = st->bg_head.load(std::memory_order_acquire);
+    return tail - head;
 }
 
 AYAKA_API int32_t ayaka_io_daemon_stats(void* handle, AyakaIoDaemonStats* stats_out) {

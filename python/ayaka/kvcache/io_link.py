@@ -110,28 +110,37 @@ def _crc32c_table() -> tuple[int, ...]:
     return _crc32c_cache
 
 
-def crc32c(data: bytes | bytearray | memoryview, init_crc: int = 0) -> int:
-    """Castagnoli CRC32C using hardware SSE4.2/ARM64 C++ routine when available."""
+def crc32c(
+    data: bytes | bytearray | memoryview,
+    init_crc: int = 0,
+    *,
+    length: int | None = None,
+) -> int:
+    """Castagnoli CRC32C using hardware SSE4.2/ARM64 C++ routine when available (zero-copy)."""
     lib = _bind_arena_io()
     mv = memoryview(data).cast("B")
-    n = len(mv)
-    if n == 0:
+    n = len(mv) if length is None else min(int(length), len(mv))
+    if n <= 0:
         return init_crc & 0xFFFFFFFF
     if lib is not None and hasattr(lib, "ayaka_crc32c"):
-        if isinstance(data, (bytes, bytearray)):
-            buf_ptr = (
-                ctypes.c_char_p(data)
-                if isinstance(data, bytes)
-                else ctypes.addressof(ctypes.c_char.from_buffer(data))
-            )
+        if isinstance(data, bytes):
+            buf_ptr: object = ctypes.c_char_p(data)
             return int(lib.ayaka_crc32c(ctypes.c_uint32(init_crc), buf_ptr, ctypes.c_uint64(n)))
-        raw = bytes(mv)
+        if not mv.readonly and mv.c_contiguous:
+            arr_t = ctypes.c_uint8 * n
+            buf_addr = ctypes.addressof(arr_t.from_buffer(mv))
+            return int(
+                lib.ayaka_crc32c(
+                    ctypes.c_uint32(init_crc), ctypes.c_void_p(buf_addr), ctypes.c_uint64(n)
+                )
+            )
+        raw = mv[:n].tobytes()
         return int(
             lib.ayaka_crc32c(ctypes.c_uint32(init_crc), ctypes.c_char_p(raw), ctypes.c_uint64(n))
         )
     tbl = _crc32c_table()
     c = (~init_crc) & 0xFFFFFFFF
-    for b in mv:
+    for b in mv[:n]:
         c = tbl[(c ^ b) & 0xFF] ^ (c >> 8)
     return (~c) & 0xFFFFFFFF
 
@@ -164,7 +173,7 @@ def pack_superpage_footer(
         payload_len,
         0,
     )
-    chk = crc32c(mv[: total - 4])
+    chk = crc32c(mv, length=total - 4)
     struct.pack_into("<I", mv, total - 4, chk)
 
 
@@ -183,7 +192,7 @@ def verify_superpage_footer(
     )
     if magic != SUPERPAGE_MAGIC or payload_len > total - SUPERPAGE_FOOTER_BYTES:
         return None
-    if verify_crc and crc32c(mv[: total - 4]) != stored_crc:
+    if verify_crc and crc32c(page_buf, length=total - 4) != stored_crc:
         return None
     return digest16, payload_len, codec_ver, flags
 
@@ -274,6 +283,9 @@ def _bind_arena_io() -> ctypes.CDLL | None:
         lib.ayaka_io_daemon_enqueue_bg_write.restype = i32
         lib.ayaka_io_daemon_drain_bg_writes.argtypes = [vp, u32]
         lib.ayaka_io_daemon_drain_bg_writes.restype = i32
+        if hasattr(lib, "ayaka_io_daemon_bg_inflight"):
+            lib.ayaka_io_daemon_bg_inflight.argtypes = [vp]
+            lib.ayaka_io_daemon_bg_inflight.restype = u32
         lib.ayaka_io_daemon_stats.argtypes = [vp, ctypes.POINTER(_AyakaIoDaemonStatsC)]
         lib.ayaka_io_daemon_stats.restype = i32
         lib.ayaka_io_daemon_backend_name.argtypes = [vp]
@@ -1093,6 +1105,12 @@ class NativeIoDaemon:
             self._lib.ayaka_io_daemon_drain_bg_writes(self._handle, ctypes.c_uint32(timeout_ms))
         )
         return rc == 0
+
+    def bg_inflight(self) -> int:
+        """Number of background writes queued but not yet completed by the daemon."""
+        if self._handle is None or not hasattr(self._lib, "ayaka_io_daemon_bg_inflight"):
+            return 0
+        return int(self._lib.ayaka_io_daemon_bg_inflight(self._handle))
 
     def stats(self) -> IoDaemonStats:
         if self._handle is None:

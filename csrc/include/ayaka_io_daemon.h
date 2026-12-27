@@ -111,6 +111,9 @@ AYAKA_API int32_t ayaka_io_daemon_enqueue_bg_write(
 /* Wait until all queued background Seal-Once writes have completed (for flush / shutdown). */
 AYAKA_API int32_t ayaka_io_daemon_drain_bg_writes(void* handle, uint32_t timeout_ms);
 
+/* Number of enqueued background writes not yet completed by the daemon. */
+AYAKA_API uint32_t ayaka_io_daemon_bg_inflight(void* handle);
+
 AYAKA_API int32_t ayaka_io_daemon_stats(void* handle, AyakaIoDaemonStats* stats_out);
 
 AYAKA_API const char* ayaka_io_daemon_backend_name(void* handle);
