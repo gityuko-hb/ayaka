@@ -209,6 +209,212 @@ __global__ void fused_add_rms_norm_scalar_kernel(
     }
 }
 
+// Single-pass register-resident fused post-combine + RMSNorm (hidden_size <= 4096, BF16/FP16).
+// Reads moe_out, optional shared_out, residual, norm_weight ONCE; writes residual and out_normed ONCE.
+template <typename T, int32_t MAX_VECS_PER_THREAD>
+__global__ void post_combine_rmsnorm_vec8_reg_kernel(
+    const void* __restrict__ moe_out,
+    const void* __restrict__ shared_out,
+    const void* __restrict__ shared_gate,
+    void* __restrict__ residual,
+    const void* __restrict__ norm_weight,
+    void* __restrict__ out_normed,
+    int32_t num_rows,
+    int32_t hidden_vec,
+    float inv_hidden,
+    float eps,
+    float weight_offset
+) {
+    const int32_t row = blockIdx.x;
+    if (row >= num_rows) {
+        return;
+    }
+    __shared__ float smem_red[kNormWarps];
+    const int64_t row_vec_base = static_cast<int64_t>(row) * hidden_vec;
+    const uint4* moe_v = reinterpret_cast<const uint4*>(moe_out) + row_vec_base;
+    const uint4* sh_v = shared_out
+        ? (reinterpret_cast<const uint4*>(shared_out) + row_vec_base)
+        : nullptr;
+    uint4* res_v = reinterpret_cast<uint4*>(residual) + row_vec_base;
+    const uint4* w_v = reinterpret_cast<const uint4*>(norm_weight);
+    uint4* out_v = reinterpret_cast<uint4*>(out_normed) + row_vec_base;
+
+    float g = 1.0f;
+    if (sh_v != nullptr && shared_gate != nullptr) {
+        const float gv = ayaka::to_float<T>(reinterpret_cast<const T*>(shared_gate)[row]);
+        g = 1.0f / (1.0f + expf(-gv));
+    }
+
+    float h_reg[MAX_VECS_PER_THREAD][8];
+    float local_ss = 0.0f;
+#pragma unroll
+    for (int32_t it = 0; it < MAX_VECS_PER_THREAD; ++it) {
+        const int32_t v = threadIdx.x + it * kNormThreads;
+        if (v < hidden_vec) {
+            float mv[8], rv[8];
+            Vec8Traits<T>::unpack(moe_v[v], mv);
+            Vec8Traits<T>::unpack(res_v[v], rv);
+            if (sh_v != nullptr) {
+                float sv[8];
+                Vec8Traits<T>::unpack(sh_v[v], sv);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float scaled_s = ayaka::to_float<T>(ayaka::from_float<T>(g * sv[i]));
+                    const float mlp_out = ayaka::to_float<T>(ayaka::from_float<T>(mv[i] + scaled_s));
+                    const float h = ayaka::to_float<T>(ayaka::from_float<T>(rv[i] + mlp_out));
+                    h_reg[it][i] = h;
+                    local_ss = fmaf(h, h, local_ss);
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float h = ayaka::to_float<T>(ayaka::from_float<T>(rv[i] + mv[i]));
+                    h_reg[it][i] = h;
+                    local_ss = fmaf(h, h, local_ss);
+                }
+            }
+            res_v[v] = Vec8Traits<T>::pack(h_reg[it]);
+        }
+    }
+
+    const float inv_rms = rsqrtf(block_reduce_sum(local_ss, smem_red) * inv_hidden + eps);
+
+#pragma unroll
+    for (int32_t it = 0; it < MAX_VECS_PER_THREAD; ++it) {
+        const int32_t v = threadIdx.x + it * kNormThreads;
+        if (v < hidden_vec) {
+            float wv[8], ov[8];
+            Vec8Traits<T>::unpack(w_v[v], wv);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                ov[i] = h_reg[it][i] * inv_rms * (wv[i] + weight_offset);
+            }
+            out_v[v] = Vec8Traits<T>::pack(ov);
+        }
+    }
+}
+
+// 2-pass vectorized uint4 fallback for very wide models (hidden_size > 4096, BF16/FP16).
+template <typename T>
+__global__ void post_combine_rmsnorm_vec8_2pass_kernel(
+    const void* __restrict__ moe_out,
+    const void* __restrict__ shared_out,
+    const void* __restrict__ shared_gate,
+    void* __restrict__ residual,
+    const void* __restrict__ norm_weight,
+    void* __restrict__ out_normed,
+    int32_t num_rows,
+    int32_t hidden_vec,
+    float inv_hidden,
+    float eps,
+    float weight_offset
+) {
+    const int32_t row = blockIdx.x;
+    if (row >= num_rows) {
+        return;
+    }
+    __shared__ float smem_red[kNormWarps];
+    const int64_t row_vec_base = static_cast<int64_t>(row) * hidden_vec;
+    const uint4* moe_v = reinterpret_cast<const uint4*>(moe_out) + row_vec_base;
+    const uint4* sh_v = shared_out
+        ? (reinterpret_cast<const uint4*>(shared_out) + row_vec_base)
+        : nullptr;
+    uint4* res_v = reinterpret_cast<uint4*>(residual) + row_vec_base;
+    const uint4* w_v = reinterpret_cast<const uint4*>(norm_weight);
+    uint4* out_v = reinterpret_cast<uint4*>(out_normed) + row_vec_base;
+
+    float g = 1.0f;
+    if (sh_v != nullptr && shared_gate != nullptr) {
+        const float gv = ayaka::to_float<T>(reinterpret_cast<const T*>(shared_gate)[row]);
+        g = 1.0f / (1.0f + expf(-gv));
+    }
+
+    float local_ss = 0.0f;
+    for (int32_t v = threadIdx.x; v < hidden_vec; v += kNormThreads) {
+        float mv[8], rv[8], hv[8];
+        Vec8Traits<T>::unpack(moe_v[v], mv);
+        Vec8Traits<T>::unpack(res_v[v], rv);
+        if (sh_v != nullptr) {
+            float sv[8];
+            Vec8Traits<T>::unpack(sh_v[v], sv);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float scaled_s = ayaka::to_float<T>(ayaka::from_float<T>(g * sv[i]));
+                const float mlp_out = ayaka::to_float<T>(ayaka::from_float<T>(mv[i] + scaled_s));
+                hv[i] = ayaka::to_float<T>(ayaka::from_float<T>(rv[i] + mlp_out));
+                local_ss = fmaf(hv[i], hv[i], local_ss);
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                hv[i] = ayaka::to_float<T>(ayaka::from_float<T>(rv[i] + mv[i]));
+                local_ss = fmaf(hv[i], hv[i], local_ss);
+            }
+        }
+        res_v[v] = Vec8Traits<T>::pack(hv);
+    }
+
+    const float inv_rms = rsqrtf(block_reduce_sum(local_ss, smem_red) * inv_hidden + eps);
+
+    for (int32_t v = threadIdx.x; v < hidden_vec; v += kNormThreads) {
+        float hv[8], wv[8], ov[8];
+        Vec8Traits<T>::unpack(res_v[v], hv);
+        Vec8Traits<T>::unpack(w_v[v], wv);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            ov[i] = hv[i] * inv_rms * (wv[i] + weight_offset);
+        }
+        out_v[v] = Vec8Traits<T>::pack(ov);
+    }
+}
+
+__global__ void post_combine_rmsnorm_scalar_kernel(
+    const void* __restrict__ moe_out,
+    const void* __restrict__ shared_out,
+    const void* __restrict__ shared_gate,
+    void* __restrict__ residual,
+    const void* __restrict__ norm_weight,
+    void* __restrict__ out_normed,
+    int32_t num_rows,
+    int32_t hidden_size,
+    float eps,
+    float weight_offset,
+    int32_t dtype
+) {
+    const int32_t row = blockIdx.x;
+    if (row >= num_rows) {
+        return;
+    }
+    __shared__ float smem_red[kNormWarps];
+    const int64_t base = static_cast<int64_t>(row) * hidden_size;
+    float g = 1.0f;
+    if (shared_out != nullptr && shared_gate != nullptr) {
+        const float gv = ayaka::load_as_f32(shared_gate, row, dtype);
+        g = 1.0f / (1.0f + expf(-gv));
+    }
+
+    float local_ss = 0.0f;
+    for (int32_t d = threadIdx.x; d < hidden_size; d += kNormThreads) {
+        const float mv = ayaka::load_as_f32(moe_out, base + d, dtype);
+        const float rv = ayaka::load_as_f32(residual, base + d, dtype);
+        float h = rv + mv;
+        if (shared_out != nullptr) {
+            const float sv = ayaka::load_as_f32(shared_out, base + d, dtype);
+            h = rv + (mv + g * sv);
+        }
+        ayaka::store_from_f32(residual, base + d, h, dtype);
+        const float hr = ayaka::load_as_f32(residual, base + d, dtype);
+        local_ss = fmaf(hr, hr, local_ss);
+    }
+    const float inv_rms =
+        rsqrtf(block_reduce_sum(local_ss, smem_red) / static_cast<float>(hidden_size) + eps);
+    for (int32_t d = threadIdx.x; d < hidden_size; d += kNormThreads) {
+        const float hr = ayaka::load_as_f32(residual, base + d, dtype);
+        const float w = ayaka::load_as_f32(norm_weight, d, dtype) + weight_offset;
+        ayaka::store_from_f32(out_normed, base + d, hr * inv_rms * w, dtype);
+    }
+}
+
 template <typename T>
 __global__ void fused_gated_rms_norm_warp_kernel(
     const void* __restrict__ x,
@@ -1060,6 +1266,87 @@ AYAKA_API int32_t ayaka_fused_argmax(
             reinterpret_cast<const float*>(logits), out, num_rows, vocab_size);
     } else {
         return -2;
+    }
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -3;
+}
+
+AYAKA_API int32_t ayaka_post_combine_rmsnorm(
+    const void* moe_out,
+    const void* shared_out,
+    const void* shared_gate,
+    void* residual,
+    const void* norm_weight,
+    void* out_normed,
+    int32_t num_rows,
+    int32_t hidden_size,
+    float eps,
+    float weight_offset,
+    int32_t dtype,
+    void* stream
+) {
+    if (num_rows <= 0) {
+        return 0;
+    }
+    if (!moe_out || !residual || !norm_weight || !out_normed || hidden_size <= 0 ||
+        out_normed == residual) {
+        return -1;
+    }
+    if (dtype < 0 || dtype > AYAKA_DTYPE_FP32) {
+        return -2;
+    }
+    cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
+    const bool can_vec8 =
+        (dtype == AYAKA_DTYPE_BF16 || dtype == AYAKA_DTYPE_FP16) &&
+        ((hidden_size & 7) == 0) &&
+        is_16b_aligned(moe_out) &&
+        is_16b_aligned(residual) &&
+        is_16b_aligned(norm_weight) &&
+        is_16b_aligned(out_normed) &&
+        (shared_out == nullptr || is_16b_aligned(shared_out));
+    if (can_vec8) {
+        const int32_t hidden_vec = hidden_size >> 3;
+        const float inv_hidden = 1.0f / static_cast<float>(hidden_size);
+        if (hidden_vec <= kNormThreads) {
+            if (dtype == AYAKA_DTYPE_BF16) {
+                post_combine_rmsnorm_vec8_reg_kernel<__nv_bfloat16, 1>
+                    <<<num_rows, kNormThreads, 0, cu_stream>>>(
+                        moe_out, shared_out, shared_gate, residual, norm_weight, out_normed,
+                        num_rows, hidden_vec, inv_hidden, eps, weight_offset);
+            } else {
+                post_combine_rmsnorm_vec8_reg_kernel<__half, 1>
+                    <<<num_rows, kNormThreads, 0, cu_stream>>>(
+                        moe_out, shared_out, shared_gate, residual, norm_weight, out_normed,
+                        num_rows, hidden_vec, inv_hidden, eps, weight_offset);
+            }
+        } else if (hidden_vec <= 2 * kNormThreads) {
+            if (dtype == AYAKA_DTYPE_BF16) {
+                post_combine_rmsnorm_vec8_reg_kernel<__nv_bfloat16, 2>
+                    <<<num_rows, kNormThreads, 0, cu_stream>>>(
+                        moe_out, shared_out, shared_gate, residual, norm_weight, out_normed,
+                        num_rows, hidden_vec, inv_hidden, eps, weight_offset);
+            } else {
+                post_combine_rmsnorm_vec8_reg_kernel<__half, 2>
+                    <<<num_rows, kNormThreads, 0, cu_stream>>>(
+                        moe_out, shared_out, shared_gate, residual, norm_weight, out_normed,
+                        num_rows, hidden_vec, inv_hidden, eps, weight_offset);
+            }
+        } else {
+            if (dtype == AYAKA_DTYPE_BF16) {
+                post_combine_rmsnorm_vec8_2pass_kernel<__nv_bfloat16>
+                    <<<num_rows, kNormThreads, 0, cu_stream>>>(
+                        moe_out, shared_out, shared_gate, residual, norm_weight, out_normed,
+                        num_rows, hidden_vec, inv_hidden, eps, weight_offset);
+            } else {
+                post_combine_rmsnorm_vec8_2pass_kernel<__half>
+                    <<<num_rows, kNormThreads, 0, cu_stream>>>(
+                        moe_out, shared_out, shared_gate, residual, norm_weight, out_normed,
+                        num_rows, hidden_vec, inv_hidden, eps, weight_offset);
+            }
+        }
+    } else {
+        post_combine_rmsnorm_scalar_kernel<<<num_rows, kNormThreads, 0, cu_stream>>>(
+            moe_out, shared_out, shared_gate, residual, norm_weight, out_normed, num_rows,
+            hidden_size, eps, weight_offset, dtype);
     }
     return (cudaGetLastError() == cudaSuccess) ? 0 : -3;
 }

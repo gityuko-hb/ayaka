@@ -256,8 +256,45 @@ class Qwen35SparseMLP(MoEBlock):
         x: torch.Tensor,
         *,
         shared_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        combine_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        return super().forward(x, shared_fn=shared_fn or self._shared)
+        return super().forward(x, shared_fn=shared_fn or self._shared, combine_fn=combine_fn)
+
+    def forward_fused_post_combine(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        next_norm: RMSNorm,
+    ) -> torch.Tensor:
+        """Run routed + shared experts and fuse residual + gated shared + next RMSNorm."""
+        from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+        gate_box: list[torch.Tensor] = []
+        res_2d = residual.reshape(-1, residual.shape[-1])
+        weight_offset = 1.0 if next_norm.unit_offset else 0.0
+
+        def _shared_raw(rows: torch.Tensor) -> torch.Tensor:
+            gate_box.append(self.shared_expert_gate(rows))
+            return self.shared_expert(rows)
+
+        def _combine(moe_out: torch.Tensor, shared_out: torch.Tensor) -> torch.Tensor:
+            gate = gate_box[0]
+            if cuda_kernels.post_combine_rmsnorm(
+                moe_out,
+                shared_out,
+                gate,
+                res_2d,
+                next_norm.weight,
+                moe_out,
+                eps=next_norm.eps,
+                weight_offset=weight_offset,
+            ):
+                return moe_out
+            combined = moe_out + torch.sigmoid(gate) * shared_out
+            next_norm.fused_add(combined, res_2d)
+            return combined
+
+        return super().forward(x, shared_fn=_shared_raw, combine_fn=_combine)
 
 
 class Qwen35Block(nn.Module):
@@ -361,16 +398,44 @@ class Qwen35Block(nn.Module):
         )
 
     def forward(
-        self, x: torch.Tensor, residual: torch.Tensor | None, context: ForwardContext
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor | None,
+        context: ForwardContext,
+        *,
+        pre_normed: bool = False,
+        next_norm: RMSNorm | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if residual is None:
             residual = x
             h = self.input_layernorm(x)
+        elif pre_normed:
+            h = x
         else:
             self.input_layernorm.fused_add(x, residual)
             h = x
         h = self.attn(h, context)
         self.post_attention_layernorm.fused_add(h, residual)
+        if next_norm is not None and h.is_cuda:
+            if isinstance(self.mlp, Qwen35SparseMLP):
+                return self.mlp.forward_fused_post_combine(h, residual, next_norm), residual
+            mlp_out = self.mlp(h)
+            from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+            weight_offset = 1.0 if next_norm.unit_offset else 0.0
+            if cuda_kernels.post_combine_rmsnorm(
+                mlp_out,
+                None,
+                None,
+                residual,
+                next_norm.weight,
+                mlp_out,
+                eps=next_norm.eps,
+                weight_offset=weight_offset,
+            ):
+                return mlp_out, residual
+            next_norm.fused_add(mlp_out, residual)
+            return mlp_out, residual
         return self.mlp(h), residual
 
 
@@ -615,6 +680,29 @@ class Qwen3_5ForConditionalGeneration(CausalLM):  # noqa: N801 -- matches Huggin
         residual: torch.Tensor | None = None
         on_layer_end = context.on_layer_end
         if on_layer_end is None:
+            use_post_combine = False
+            if x.is_cuda and len(self.layers) > 0:
+                from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+                use_post_combine = cuda_kernels.has_post_combine_rmsnorm()
+            if use_post_combine:
+                n_layers = len(self.layers)
+                for idx, layer in enumerate(self.layers):
+                    if isinstance(layer, Qwen35Block):
+                        nxt = self.layers[idx + 1] if idx + 1 < n_layers else None
+                        next_norm = (
+                            nxt.input_layernorm if isinstance(nxt, Qwen35Block) else self.norm
+                        )
+                        x, residual = layer(
+                            x,
+                            residual,
+                            context,
+                            pre_normed=idx > 0,
+                            next_norm=next_norm,
+                        )
+                    else:
+                        x, residual = layer(x, residual, context)
+                return x
             for layer in self.layers:
                 x, residual = layer(x, residual, context)
         else:
