@@ -2,29 +2,30 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
-import torch
 
-from ayaka.core.params import SamplingParams
-from ayaka.core.types import ForwardMode, RequestId
-from ayaka.execution.runner import ModelRunner
-from ayaka.kvcache.io_link import ARENA_PAGE_BYTES, ArenaSealLog
-from ayaka.kvcache.lookahead_index import LookaheadCentroidIndex
-from ayaka.kvcache.sealkv import (
+torch: Any = pytest.importorskip("torch")
+
+from ayaka.core.params import SamplingParams  # noqa: E402
+from ayaka.core.types import ForwardMode, RequestId  # noqa: E402
+from ayaka.execution.runner import ModelRunner  # noqa: E402
+from ayaka.kvcache.io_link import ARENA_PAGE_BYTES, ArenaSealLog  # noqa: E402
+from ayaka.kvcache.lookahead_index import LookaheadCentroidIndex  # noqa: E402
+from ayaka.kvcache.sealkv import (  # noqa: E402
     SEALKV_BLOCK_SIZE,
     SEALKV_K4V4_CODEC,
     SealKVPool,
     SealKVSpec,
     sealkv_decode_reference,
 )
-from ayaka.kvcache.sealkv_manager import SealKVSessionManager
-from ayaka.memory.pinned_ring import ZeroBouncePinnedRing
-from ayaka.scheduler.step import StepInput
-from ayaka.utils.dtypes import DType
-from ayaka.utils.math_utils import div_ceil
-from ayaka.utils.native_lib import load_native_kernels
+from ayaka.kvcache.sealkv_manager import SealKVSessionManager  # noqa: E402
+from ayaka.memory.pinned_ring import ZeroBouncePinnedRing  # noqa: E402
+from ayaka.scheduler.step import StepInput  # noqa: E402
+from ayaka.utils.dtypes import DType  # noqa: E402
+from ayaka.utils.math_utils import div_ceil  # noqa: E402
+from ayaka.utils.native_lib import load_native_kernels  # noqa: E402
 
 if TYPE_CHECKING:
     from pathlib import Path

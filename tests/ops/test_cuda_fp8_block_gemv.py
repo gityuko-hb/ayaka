@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-import pytest
-import torch
-from torch.nn import functional
+from typing import Any
 
-from ayaka.ops.backends.cuda import kernels
-from ayaka.ops.backends.triton.fp8_block import triton_block_fp8_linear
-from ayaka.ops.backends.triton.moe_offload import triton_indexed_moe_rows
+import pytest
+
+torch: Any = pytest.importorskip("torch")
+from torch.nn import functional  # noqa: E402
+
+from ayaka.ops.backends.cuda import kernels  # noqa: E402
+from ayaka.ops.backends.triton.fp8_block import triton_block_fp8_linear  # noqa: E402
+from ayaka.ops.backends.triton.moe_offload import triton_indexed_moe_rows  # noqa: E402
 
 
 @pytest.mark.unit
