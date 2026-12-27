@@ -44,14 +44,21 @@ __all__ = [
     "IO_OP_WRITE",
     "IO_PRIO_HIGH",
     "IO_PRIO_LOW",
+    "SUPERPAGE_FOOTER_BYTES",
+    "SUPERPAGE_MAGIC",
     "ArenaSealLog",
     "ArenaSealStats",
     "IoBatchItem",
+    "IoDaemonStats",
+    "NativeIoDaemon",
     "StripedArenaSealLog",
     "UnifiedIoLink",
     "arena_io_backend_name",
     "blake2b_16",
     "coalesce_io_items",
+    "crc32c",
+    "pack_superpage_footer",
+    "verify_superpage_footer",
 ]
 
 #: Mandatory 4 KiB Super-Page alignment for NVMe Direct I/O and RDMA slabs.
@@ -60,6 +67,11 @@ IO_OP_READ: Final[int] = 0
 IO_OP_WRITE: Final[int] = 1
 IO_PRIO_LOW: Final[int] = 0
 IO_PRIO_HIGH: Final[int] = 1
+SUPERPAGE_FOOTER_BYTES: Final[int] = 32
+SUPERPAGE_MAGIC: Final[bytes] = b"AYSP"
+_SP_FOOTER_FMT: Final[str] = (
+    "<4sHH16sII"  # magic(4)+ver(2)+flags(2)+digest16(16)+plen(4)+crc32c(4)=32B
+)
 
 _LOG_MAGIC: Final[bytes] = b"AYAKASG1"
 _LOG_HDR_FMT: Final[str] = "<8s16sII"  # magic(8) + blake2b16(16) + payload_len(4) + flags(4) = 32B
@@ -80,6 +92,132 @@ class _AyakaIoBatchDesc(ctypes.Structure):
 def blake2b_16(data: bytes | memoryview) -> bytes:
     """Compute a 16-byte BLAKE2b content address for global prefix/page deduplication."""
     return hashlib.blake2b(data, digest_size=16).digest()
+
+
+_crc32c_cache: tuple[int, ...] | None = None
+
+
+def _crc32c_table() -> tuple[int, ...]:
+    global _crc32c_cache
+    if _crc32c_cache is None:
+        tbl: list[int] = []
+        for i in range(256):
+            c = i
+            for _ in range(8):
+                c = (0x82F63B78 ^ (c >> 1)) if (c & 1) else (c >> 1)
+            tbl.append(c)
+        _crc32c_cache = tuple(tbl)
+    return _crc32c_cache
+
+
+def crc32c(
+    data: bytes | bytearray | memoryview,
+    init_crc: int = 0,
+    *,
+    length: int | None = None,
+) -> int:
+    """Castagnoli CRC32C using hardware SSE4.2/ARM64 C++ routine when available (zero-copy)."""
+    lib = _bind_arena_io()
+    mv = memoryview(data).cast("B")
+    n = len(mv) if length is None else min(int(length), len(mv))
+    if n <= 0:
+        return init_crc & 0xFFFFFFFF
+    if lib is not None and hasattr(lib, "ayaka_crc32c"):
+        if isinstance(data, bytes):
+            buf_ptr: object = ctypes.c_char_p(data)
+            return int(lib.ayaka_crc32c(ctypes.c_uint32(init_crc), buf_ptr, ctypes.c_uint64(n)))
+        if not mv.readonly and mv.c_contiguous:
+            arr_t = ctypes.c_uint8 * n
+            buf_addr = ctypes.addressof(arr_t.from_buffer(mv))
+            return int(
+                lib.ayaka_crc32c(
+                    ctypes.c_uint32(init_crc), ctypes.c_void_p(buf_addr), ctypes.c_uint64(n)
+                )
+            )
+        raw = mv[:n].tobytes()
+        return int(
+            lib.ayaka_crc32c(ctypes.c_uint32(init_crc), ctypes.c_char_p(raw), ctypes.c_uint64(n))
+        )
+    tbl = _crc32c_table()
+    c = (~init_crc) & 0xFFFFFFFF
+    for b in mv[:n]:
+        c = tbl[(c ^ b) & 0xFF] ^ (c >> 8)
+    return (~c) & 0xFFFFFFFF
+
+
+def pack_superpage_footer(
+    page_buf: bytearray | memoryview,
+    *,
+    payload_len: int,
+    digest16: bytes,
+    codec_ver: int = 1,
+    flags: int = 0,
+) -> None:
+    """Stamp a 32-byte SuperPageV2 tail integrity footer + HW CRC32C at the end of ``page_buf``."""
+    mv = memoryview(page_buf).cast("B")
+    total = len(mv)
+    if total < payload_len + SUPERPAGE_FOOTER_BYTES or (total % ARENA_PAGE_BYTES) != 0:
+        raise ValueError(f"invalid superpage size {total} for payload_len={payload_len}")
+    if len(digest16) < 16:
+        raise ValueError("digest16 must be at least 16 bytes")
+    footer_off = total - SUPERPAGE_FOOTER_BYTES
+    # Pack header part [0..28) of the 32B footer first, then CRC32C over [0..total-4)
+    struct.pack_into(
+        _SP_FOOTER_FMT,
+        mv,
+        footer_off,
+        SUPERPAGE_MAGIC,
+        codec_ver,
+        flags,
+        digest16[:16],
+        payload_len,
+        0,
+    )
+    chk = crc32c(mv, length=total - 4)
+    struct.pack_into("<I", mv, total - 4, chk)
+
+
+def verify_superpage_footer(
+    page_buf: bytes | bytearray | memoryview,
+    *,
+    verify_crc: bool = True,
+) -> tuple[bytes, int, int, int] | None:
+    """Validate a SuperPageV2 tail footer; return ``(digest16, payload_len, codec_ver, flags)``."""
+    mv = memoryview(page_buf).cast("B")
+    total = len(mv)
+    if total < SUPERPAGE_FOOTER_BYTES:
+        return None
+    magic, codec_ver, flags, digest16, payload_len, stored_crc = struct.unpack_from(
+        _SP_FOOTER_FMT, mv, total - SUPERPAGE_FOOTER_BYTES
+    )
+    if magic != SUPERPAGE_MAGIC or payload_len > total - SUPERPAGE_FOOTER_BYTES:
+        return None
+    if verify_crc and crc32c(page_buf, length=total - 4) != stored_crc:
+        return None
+    return digest16, payload_len, codec_ver, flags
+
+
+class _AyakaIoDaemonStatsC(ctypes.Structure):
+    _fields_ = (
+        ("total_requests", ctypes.c_uint64),
+        ("zero_miss_fastpaths", ctypes.c_uint64),
+        ("total_pages_read", ctypes.c_uint64),
+        ("total_sqes_issued", ctypes.c_uint64),
+        ("total_bg_writes", ctypes.c_uint64),
+        ("total_errors", ctypes.c_uint64),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class IoDaemonStats:
+    """Live telemetry from the C++ :class:`NativeIoDaemon` thread."""
+
+    total_requests: int
+    zero_miss_fastpaths: int
+    total_pages_read: int
+    total_sqes_issued: int
+    total_bg_writes: int
+    total_errors: int
 
 
 def _bind_arena_io() -> ctypes.CDLL | None:
@@ -113,6 +251,50 @@ def _bind_arena_io() -> ctypes.CDLL | None:
         lib.ayaka_doorbell_stream_signal.restype = i32
         lib.ayaka_doorbell_stream_wait.argtypes = [vp, i32, u64, vp]
         lib.ayaka_doorbell_stream_wait.restype = i32
+    if hasattr(lib, "ayaka_crc32c"):
+        lib.ayaka_crc32c.argtypes = [u32, vp, u64]
+        lib.ayaka_crc32c.restype = u32
+    if hasattr(lib, "ayaka_io_daemon_create"):
+        lib.ayaka_io_daemon_create.argtypes = [
+            ctypes.c_char_p,
+            u64,
+            u32,
+            i32,
+            vp,
+            u64,
+            u32,
+            i32,
+            ctypes.POINTER(vp),
+        ]
+        lib.ayaka_io_daemon_create.restype = i32
+        lib.ayaka_io_daemon_destroy.argtypes = [vp]
+        lib.ayaka_io_daemon_destroy.restype = i32
+        lib.ayaka_io_daemon_wake.argtypes = [vp]
+        lib.ayaka_io_daemon_wake.restype = i32
+        lib.ayaka_io_daemon_get_ptrs.argtypes = [
+            vp,
+            ctypes.POINTER(vp),
+            ctypes.POINTER(u64),
+            ctypes.POINTER(vp),
+            ctypes.POINTER(u64),
+        ]
+        lib.ayaka_io_daemon_get_ptrs.restype = i32
+        lib.ayaka_io_daemon_enqueue_bg_write.argtypes = [vp, u64, u64, u32]
+        lib.ayaka_io_daemon_enqueue_bg_write.restype = i32
+        lib.ayaka_io_daemon_drain_bg_writes.argtypes = [vp, u32]
+        lib.ayaka_io_daemon_drain_bg_writes.restype = i32
+        if hasattr(lib, "ayaka_io_daemon_bg_inflight"):
+            lib.ayaka_io_daemon_bg_inflight.argtypes = [vp]
+            lib.ayaka_io_daemon_bg_inflight.restype = u32
+        lib.ayaka_io_daemon_stats.argtypes = [vp, ctypes.POINTER(_AyakaIoDaemonStatsC)]
+        lib.ayaka_io_daemon_stats.restype = i32
+        lib.ayaka_io_daemon_backend_name.argtypes = [vp]
+        lib.ayaka_io_daemon_backend_name.restype = ctypes.c_char_p
+    if hasattr(lib, "ayaka_doorbell_stream_write32_ptr"):
+        lib.ayaka_doorbell_stream_write32_ptr.argtypes = [u64, u32, vp]
+        lib.ayaka_doorbell_stream_write32_ptr.restype = i32
+        lib.ayaka_doorbell_stream_wait_eq32_ptr.argtypes = [u64, u32, vp]
+        lib.ayaka_doorbell_stream_wait_eq32_ptr.restype = i32
     return lib
 
 
@@ -775,3 +957,180 @@ class StripedArenaSealLog:
     def close(self) -> None:
         for s in self._shards:
             s.close()
+
+
+class NativeIoDaemon:
+    """FlashCore v2 pure C++ NVMe I/O daemon with self-rearming CUDA Graph doorbells.
+
+    Eliminates Python, GIL, ``ctypes`` per-batch allocations, and CPU ``memcpy`` from the decode
+    hot path. GPU kernels write miss descriptors into fixed UVA ``AyakaLayerReadCmd[L]`` and flip
+    ``req_flag[L] = 1``; the pinned C++ thread coalesces contiguous reads (<= 64 KiB) directly into
+    ``ZeroBouncePinnedRing`` via ``IoRing v3`` / ``io_uring FIXED`` and flips ``done_flag[L] = 1``.
+    """
+
+    #: Stride in bytes of one ``AyakaLayerDoorbell`` cacheline struct.
+    DOORBELL_STRIDE_BYTES: Final[int] = 64
+    #: Stride in bytes of one ``AyakaLayerReadCmd`` struct (64B-aligned).
+    CMD_STRIDE_BYTES: Final[int] = 6208
+    #: Byte offset of ``req_flag`` inside ``AyakaLayerDoorbell``.
+    REQ_FLAG_OFFSET: Final[int] = 0
+    #: Byte offset of ``done_flag`` inside ``AyakaLayerDoorbell``.
+    DONE_FLAG_OFFSET: Final[int] = 4
+
+    def __init__(
+        self,
+        arena_path: Path | str,
+        *,
+        total_bytes: int,
+        num_layers: int,
+        ring: ZeroBouncePinnedRing,
+        queue_depth: int = 256,
+        pin_core: int = -1,
+    ) -> None:
+        require_int(total_bytes, "total_bytes", minimum=ARENA_PAGE_BYTES)
+        require_int(num_layers, "num_layers", minimum=1)
+        lib = _bind_arena_io()
+        if lib is None or not hasattr(lib, "ayaka_io_daemon_create"):
+            raise RuntimeError("native ayaka_io_daemon_create is unavailable")
+        self.arena_path = Path(arena_path)
+        self.arena_path.parent.mkdir(parents=True, exist_ok=True)
+        self.total_bytes = div_ceil(total_bytes, ARENA_PAGE_BYTES) * ARENA_PAGE_BYTES
+        self.num_layers = num_layers
+        self._ring = ring
+        self._lib = lib
+        handle = ctypes.c_void_p()
+        rc = int(
+            lib.ayaka_io_daemon_create(
+                os.fsencode(self.arena_path),
+                ctypes.c_uint64(self.total_bytes),
+                ctypes.c_uint32(queue_depth),
+                ctypes.c_int32(num_layers),
+                ctypes.c_void_p(ring.host_ptr),
+                ctypes.c_uint64(ring.total_bytes),
+                ctypes.c_uint32(ring.slot_bytes),
+                ctypes.c_int32(pin_core),
+                ctypes.byref(handle),
+            )
+        )
+        if rc != 0 or not handle.value:
+            raise OSError(f"ayaka_io_daemon_create failed with status {rc}")
+        self._handle: ctypes.c_void_p | None = handle
+        db_h = ctypes.c_void_p()
+        db_d = ctypes.c_uint64(0)
+        cmd_h = ctypes.c_void_p()
+        cmd_d = ctypes.c_uint64(0)
+        lib.ayaka_io_daemon_get_ptrs(
+            handle,
+            ctypes.byref(db_h),
+            ctypes.byref(db_d),
+            ctypes.byref(cmd_h),
+            ctypes.byref(cmd_d),
+        )
+        self.doorbells_host_ptr: int = int(db_h.value or 0)
+        self.doorbells_dev_ptr: int = int(db_d.value)
+        self.cmds_host_ptr: int = int(cmd_h.value or 0)
+        self.cmds_dev_ptr: int = int(cmd_d.value)
+
+    @property
+    def backend(self) -> str:
+        if self._handle is None:
+            return "closed"
+        raw = self._lib.ayaka_io_daemon_backend_name(self._handle)
+        return raw.decode("ascii", errors="replace") if raw else "unknown"
+
+    def req_flag_dev_ptr(self, layer_id: int) -> int:
+        return self.doorbells_dev_ptr + layer_id * self.DOORBELL_STRIDE_BYTES + self.REQ_FLAG_OFFSET
+
+    def done_flag_dev_ptr(self, layer_id: int) -> int:
+        return (
+            self.doorbells_dev_ptr + layer_id * self.DOORBELL_STRIDE_BYTES + self.DONE_FLAG_OFFSET
+        )
+
+    def cmd_dev_ptr(self, layer_id: int) -> int:
+        return self.cmds_dev_ptr + layer_id * self.CMD_STRIDE_BYTES
+
+    def cmd_host_ptr(self, layer_id: int) -> int:
+        return self.cmds_host_ptr + layer_id * self.CMD_STRIDE_BYTES
+
+    def wake(self) -> None:
+        if self._handle is not None:
+            self._lib.ayaka_io_daemon_wake(self._handle)
+
+    def stream_signal_req(self, layer_id: int, stream_ptr: int) -> None:
+        """GPU stream signals ``req_flag[layer_id] = 1`` (CUDA-Graph-safe)."""
+        rc = int(
+            self._lib.ayaka_doorbell_stream_write32_ptr(
+                ctypes.c_uint64(self.req_flag_dev_ptr(layer_id)),
+                ctypes.c_uint32(1),
+                ctypes.c_void_p(stream_ptr),
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"ayaka_doorbell_stream_write32_ptr(req) failed: {rc}")
+
+    def stream_wait_and_rearm(self, layer_id: int, stream_ptr: int) -> None:
+        """GPU stream waits ``done_flag[layer_id] == 1`` (0% SM spin), then resets to 0."""
+        ptr = ctypes.c_uint64(self.done_flag_dev_ptr(layer_id))
+        rc1 = int(
+            self._lib.ayaka_doorbell_stream_wait_eq32_ptr(
+                ptr, ctypes.c_uint32(1), ctypes.c_void_p(stream_ptr)
+            )
+        )
+        rc2 = int(
+            self._lib.ayaka_doorbell_stream_write32_ptr(
+                ptr, ctypes.c_uint32(0), ctypes.c_void_p(stream_ptr)
+            )
+        )
+        if rc1 != 0 or rc2 != 0:
+            raise RuntimeError(f"stream_wait_and_rearm failed: wait={rc1}, clear={rc2}")
+
+    def enqueue_bg_write(self, arena_offset: int, ring_byte_offset: int, nbytes: int) -> bool:
+        """Enqueue a LOW-priority Seal-Once write into the lock-free SPSC ring."""
+        if self._handle is None:
+            return False
+        rc = int(
+            self._lib.ayaka_io_daemon_enqueue_bg_write(
+                self._handle,
+                ctypes.c_uint64(arena_offset),
+                ctypes.c_uint64(ring_byte_offset),
+                ctypes.c_uint32(nbytes),
+            )
+        )
+        return rc == 0
+
+    def drain_bg_writes(self, *, timeout_ms: int = 5000) -> bool:
+        if self._handle is None:
+            return True
+        rc = int(
+            self._lib.ayaka_io_daemon_drain_bg_writes(self._handle, ctypes.c_uint32(timeout_ms))
+        )
+        return rc == 0
+
+    def bg_inflight(self) -> int:
+        """Number of background writes queued but not yet completed by the daemon."""
+        if self._handle is None or not hasattr(self._lib, "ayaka_io_daemon_bg_inflight"):
+            return 0
+        return int(self._lib.ayaka_io_daemon_bg_inflight(self._handle))
+
+    def stats(self) -> IoDaemonStats:
+        if self._handle is None:
+            return IoDaemonStats(0, 0, 0, 0, 0, 0)
+        raw = _AyakaIoDaemonStatsC()
+        self._lib.ayaka_io_daemon_stats(self._handle, ctypes.byref(raw))
+        return IoDaemonStats(
+            total_requests=int(raw.total_requests),
+            zero_miss_fastpaths=int(raw.zero_miss_fastpaths),
+            total_pages_read=int(raw.total_pages_read),
+            total_sqes_issued=int(raw.total_sqes_issued),
+            total_bg_writes=int(raw.total_bg_writes),
+            total_errors=int(raw.total_errors),
+        )
+
+    def close(self) -> None:
+        if self._handle is not None:
+            self._lib.ayaka_io_daemon_destroy(self._handle)
+            self._handle = None
+
+    def __del__(self) -> None:
+        with contextlib.suppress(Exception):
+            self.close()

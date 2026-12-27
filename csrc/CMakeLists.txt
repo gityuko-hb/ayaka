@@ -37,6 +37,7 @@ add_library(ayaka_cuda_kernels SHARED
     cache/pure_cache.cu
     io/direct_io.cc
     io/arena_io.cc
+    io/io_daemon.cc
     io/doorbell.cu
     io/hugepage_ring.cu
     cpu/numa_affinity.cc
