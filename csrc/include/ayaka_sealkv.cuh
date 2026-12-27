@@ -46,6 +46,57 @@ __host__ __device__ __forceinline__ int32_t block_total_bytes(int32_t head_dim, 
     return (raw_end + 15) & ~15;  // 16-byte aligned for ld.global.v4 & RDMA
 }
 
+// SealKVSuperPageV2: Interleaved K+V per KV head at offset 0 (zero header shift)
+// with a 32-byte tail integrity footer at [superpage_bytes - 32 .. superpage_bytes).
+constexpr uint32_t kSuperPageMagic = 0x50535941u;  // "AYSP"
+constexpr int32_t kSuperPageFooterBytes = 32;
+constexpr int32_t kSuperPageAlign = 4096;
+
+struct alignas(8) SealKVSuperPageFooter {
+    uint32_t magic;        // kSuperPageMagic
+    uint16_t codec_ver;    // 1 = scalar LM, 2 = paired v2
+    uint16_t flags;        // low nibble: k_bits, high nibble: v_bits
+    uint64_t digest_lo;    // BLAKE2b-16 low 64 bits
+    uint64_t digest_hi;    // BLAKE2b-16 high 64 bits
+    uint32_t payload_len;  // num_kv_heads * (k_rec_bytes + v_rec_bytes)
+    uint32_t crc32c;       // HW CRC32C over [0 .. superpage_bytes - 4)
+};
+
+__host__ __device__ __forceinline__ int32_t superpage_kv_head_stride(
+    int32_t head_dim, int32_t k_bits, int32_t v_bits
+) {
+    return block_total_bytes(head_dim, k_bits) + block_total_bytes(head_dim, v_bits);
+}
+
+__host__ __device__ __forceinline__ int32_t superpage_payload_bytes(
+    int32_t num_kv_heads, int32_t head_dim, int32_t k_bits, int32_t v_bits
+) {
+    return num_kv_heads * superpage_kv_head_stride(head_dim, k_bits, v_bits);
+}
+
+__host__ __device__ __forceinline__ int32_t superpage_total_bytes(
+    int32_t num_kv_heads, int32_t head_dim, int32_t k_bits, int32_t v_bits
+) {
+    int32_t raw = superpage_payload_bytes(num_kv_heads, head_dim, k_bits, v_bits)
+                + kSuperPageFooterBytes;
+    return (raw + kSuperPageAlign - 1) & ~(kSuperPageAlign - 1);
+}
+
+__device__ __forceinline__ uint16_t f32_to_f16_round_up(float x) {
+    if (!(x > 0.0f)) {
+        return 0u;
+    }
+    if (x >= 65504.0f) {
+        return 0x7BFFu;  // max finite fp16
+    }
+    uint16_t h = __half_as_ushort(__float2half(x));
+    float back = __half2float(__ushort_as_half(h));
+    if (back < x && h < 0x7BFFu) {
+        h += 1u;
+    }
+    return h;
+}
+
 template <int R>
 __device__ __forceinline__ void fwht_warp_block(float (&v)[R], int lane) {
     // 1. Local in-register butterfly stages for stride < R

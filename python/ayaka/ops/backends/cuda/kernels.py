@@ -25,6 +25,9 @@ if TYPE_CHECKING:
 __all__ = [
     "abi_version",
     "build_decode_metadata_gpu",
+    "flashcore_emit_read_cmd",
+    "flashcore_query_blend_rht",
+    "flashcore_update_controllers",
     "fp8_block128_gemv",
     "fp8_host_decode",
     "fp8_host_encode",
@@ -46,6 +49,7 @@ __all__ = [
     "has_gdn_verify",
     "has_sealkv_pairs",
     "has_signed_sphere",
+    "has_tiled_sphere",
     "is_available",
     "lut2_gemm",
     "lut3_linear",
@@ -54,13 +58,23 @@ __all__ = [
     "paged_ragged_attention",
     "reshape_and_cache",
     "sealkv_block_bytes",
+    "sealkv_cold_smem_attention_v2",
     "sealkv_paged_decode_splitkv",
     "sealkv_paged_ragged_attention",
     "sealkv_rdma_pack_blocks",
     "sealkv_rdma_unpack_blocks",
     "sealkv_seal_blocks",
+    "sealkv_seal_blocks_batched",
+    "sealkv_seal_blocks_batched_indexed",
+    "sealkv_superpage_bytes",
+    "sealkv_superpage_pack",
+    "sealkv_superpage_unpack",
     "sealkv_unseal_blocks",
     "set_l2_persist_window",
+    "sphere_index_collapse_heads",
+    "sphere_reselect_in_cache",
+    "sphere_select_tiled",
+    "sphere_tiled_scratch_elems",
     "sphere_topk_cofetch",
     "symm_allreduce_1shot",
     "wht_int4_decode",
@@ -157,6 +171,12 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
     if hasattr(lib, "ayaka_sphere_select_signed"):
         lib.ayaka_sphere_select_signed.argtypes = [c_vp] * 9 + [c_i32] * 12 + [ctypes.c_float, c_vp]
         lib.ayaka_sphere_select_signed.restype = c_i32
+    if hasattr(lib, "ayaka_sphere_select_tiled"):
+        lib.ayaka_sphere_select_tiled.argtypes = [c_vp] * 13 + [c_i32] * 12 + [c_f32, c_f32, c_vp]
+        lib.ayaka_sphere_select_tiled.restype = c_i32
+    if hasattr(lib, "ayaka_sphere_reselect_in_cache"):
+        lib.ayaka_sphere_reselect_in_cache.argtypes = [c_vp] * 17 + [c_i32] * 10 + [c_f32, c_vp]
+        lib.ayaka_sphere_reselect_in_cache.restype = c_i32
 
     lib.ayaka_paged_decode_splitkv.argtypes = [
         c_vp,
@@ -270,6 +290,26 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
             ]
             lib.ayaka_sealkv_seal_blocks_batched.restype = c_i32
 
+        if hasattr(lib, "ayaka_sealkv_seal_blocks_batched_indexed"):
+            lib.ayaka_sealkv_seal_blocks_batched_indexed.argtypes = (
+                [c_vp] * 8 + [c_i32] * 8 + [c_i64] * 4 + [c_vp]
+            )
+            lib.ayaka_sealkv_seal_blocks_batched_indexed.restype = c_i32
+
+        if hasattr(lib, "ayaka_sphere_index_collapse_heads"):
+            lib.ayaka_sphere_index_collapse_heads.argtypes = (
+                [c_vp] * 5 + [c_i32] * 5 + [c_i64] * 4 + [c_vp]
+            )
+            lib.ayaka_sphere_index_collapse_heads.restype = c_i32
+
+        if hasattr(lib, "ayaka_sealkv_superpage_bytes"):
+            lib.ayaka_sealkv_superpage_bytes.argtypes = [c_i32, c_i32, c_i32, c_i32]
+            lib.ayaka_sealkv_superpage_bytes.restype = c_i32
+            lib.ayaka_sealkv_superpage_pack.argtypes = [c_vp] * 4 + [c_i32] * 5 + [c_vp]
+            lib.ayaka_sealkv_superpage_pack.restype = c_i32
+            lib.ayaka_sealkv_superpage_unpack.argtypes = [c_vp] * 4 + [c_i32] * 5 + [c_vp]
+            lib.ayaka_sealkv_superpage_unpack.restype = c_i32
+
         lib.ayaka_sealkv_unseal_blocks.argtypes = [
             c_vp,
             c_vp,
@@ -337,6 +377,30 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
             c_vp,
         ]
         lib.ayaka_sealkv_paged_decode_splitkv.restype = c_i32
+
+        if hasattr(lib, "ayaka_sealkv_paged_decode_splitkv_ml"):
+            lib.ayaka_sealkv_paged_decode_splitkv_ml.argtypes = (
+                [c_vp] * 15 + [c_i32] * 10 + [c_f32, c_i32, c_vp]
+            )
+            lib.ayaka_sealkv_paged_decode_splitkv_ml.restype = c_i32
+
+        if hasattr(lib, "ayaka_sealkv_cold_smem_attention_v2"):
+            lib.ayaka_sealkv_cold_smem_attention_v2.argtypes = (
+                [c_vp] * 11 + [c_i32] * 9 + [c_f32, c_vp]
+            )
+            lib.ayaka_sealkv_cold_smem_attention_v2.restype = c_i32
+
+        if hasattr(lib, "ayaka_flashcore_query_blend_rht"):
+            lib.ayaka_flashcore_query_blend_rht.argtypes = [c_vp] * 7 + [c_i32] * 5 + [c_vp]
+            lib.ayaka_flashcore_query_blend_rht.restype = c_i32
+            lib.ayaka_flashcore_emit_read_cmd.argtypes = (
+                [c_vp] * 6 + [ctypes.c_uint64] + [c_vp] * 6 + [c_i32] * 7 + [ctypes.c_uint32, c_vp]
+            )
+            lib.ayaka_flashcore_emit_read_cmd.restype = c_i32
+            lib.ayaka_flashcore_update_controllers.argtypes = (
+                [c_vp] * 8 + [c_i32] * 3 + [c_f32, c_f32, c_vp]
+            )
+            lib.ayaka_flashcore_update_controllers.restype = c_i32
 
         if hasattr(lib, "ayaka_sealkv_paged_ragged_attention"):
             lib.ayaka_sealkv_paged_ragged_attention.argtypes = [
@@ -1267,6 +1331,381 @@ def sealkv_seal_blocks_batched(
     return True
 
 
+def has_tiled_sphere() -> bool:
+    """Whether the native library provides FlashCore v2 tiled SphereIndex & SuperPageV2."""
+    lib = _load_library()
+    return lib is not None and hasattr(lib, "ayaka_sphere_select_tiled")
+
+
+def sealkv_seal_blocks_batched_indexed(
+    raw_cache: Tensor,
+    signs: Tensor,
+    src_block_ids: Tensor,
+    dst_block_ids: Tensor,
+    sealed_cache: Tensor,
+    index_centroids_q4: Tensor | None,
+    index_meta_fp16: Tensor | None,
+    *,
+    layout: KVLayoutKind,
+    bits: int,
+    rope_dim: int = 0,
+    index_dst_ids: Tensor | None = None,
+) -> bool:
+    """Seal blocks across all layers and emit persistent INT4 SphereIndex in one CUDA launch."""
+    lib = _require_lib()
+    if not hasattr(lib, "ayaka_sealkv_seal_blocks_batched_indexed"):
+        return False
+    num_seal = int(src_block_ids.numel())
+    num_layers = int(raw_cache.shape[0])
+    if num_seal == 0 or num_layers == 0:
+        return True
+    num_kv_heads = int(raw_cache.shape[3] if layout is KVLayoutKind.NHD else raw_cache.shape[2])
+    head_dim = int(raw_cache.shape[4])
+    layout_code = _LAYOUT_NHD if layout is KVLayoutKind.NHD else _LAYOUT_HND
+    raw_layer_stride = int(raw_cache.stride(0))
+    sealed_layer_stride = int(sealed_cache.stride(0))
+    idx_dst_ptr = (
+        ctypes.c_void_p(index_dst_ids.data_ptr())
+        if index_dst_ids is not None
+        else ctypes.c_void_p(0)
+    )
+    idx_c_ptr = (
+        ctypes.c_void_p(index_centroids_q4.data_ptr())
+        if index_centroids_q4 is not None
+        else ctypes.c_void_p(0)
+    )
+    idx_m_ptr = (
+        ctypes.c_void_p(index_meta_fp16.data_ptr())
+        if index_meta_fp16 is not None
+        else ctypes.c_void_p(0)
+    )
+    idx_c_stride = int(index_centroids_q4.stride(0)) if index_centroids_q4 is not None else 0
+    idx_m_stride = int(index_meta_fp16.stride(0)) if index_meta_fp16 is not None else 0
+    rc = int(
+        lib.ayaka_sealkv_seal_blocks_batched_indexed(
+            ctypes.c_void_p(raw_cache.data_ptr()),
+            ctypes.c_void_p(signs.data_ptr()),
+            ctypes.c_void_p(src_block_ids.data_ptr()),
+            ctypes.c_void_p(dst_block_ids.data_ptr()),
+            idx_dst_ptr,
+            ctypes.c_void_p(sealed_cache.data_ptr()),
+            idx_c_ptr,
+            idx_m_ptr,
+            num_layers,
+            num_seal,
+            num_kv_heads,
+            head_dim,
+            int(rope_dim),
+            layout_code,
+            _dtype_code(raw_cache),
+            int(bits),
+            raw_layer_stride,
+            sealed_layer_stride,
+            idx_c_stride,
+            idx_m_stride,
+            ctypes.c_void_p(_current_stream_ptr(raw_cache)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_sealkv_seal_blocks_batched_indexed failed with status {rc}")
+    return True
+
+
+def sphere_index_collapse_heads(
+    src_centroids_q4: Tensor,
+    src_meta_fp16: Tensor,
+    block_ids: Tensor,
+    dst_centroids_q4: Tensor,
+    dst_meta_fp16: Tensor,
+    *,
+    src_uses_item_index: bool = False,
+) -> None:
+    """Collapse per-KV-head persistent SphereIndex into 1 head-averaged centroid + max radii."""
+    lib = _require_lib()
+    num_layers = int(src_centroids_q4.shape[0])
+    num_blocks = int(block_ids.numel())
+    if num_layers == 0 or num_blocks == 0:
+        return
+    num_kv_heads = int(src_centroids_q4.shape[2])
+    head_dim = int(src_centroids_q4.shape[3]) * 2
+    rc = int(
+        lib.ayaka_sphere_index_collapse_heads(
+            ctypes.c_void_p(src_centroids_q4.data_ptr()),
+            ctypes.c_void_p(src_meta_fp16.data_ptr()),
+            ctypes.c_void_p(block_ids.data_ptr()),
+            ctypes.c_void_p(dst_centroids_q4.data_ptr()),
+            ctypes.c_void_p(dst_meta_fp16.data_ptr()),
+            num_layers,
+            num_blocks,
+            num_kv_heads,
+            head_dim,
+            1 if src_uses_item_index else 0,
+            int(src_centroids_q4.stride(0)),
+            int(src_meta_fp16.stride(0)),
+            int(dst_centroids_q4.stride(0)),
+            int(dst_meta_fp16.stride(0)),
+            ctypes.c_void_p(_current_stream_ptr(src_centroids_q4)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_sphere_index_collapse_heads failed with status {rc}")
+
+
+def sealkv_superpage_bytes(num_kv_heads: int, head_dim: int, k_bits: int, v_bits: int) -> int:
+    """Return 4 KiB-aligned SealKVSuperPageV2 byte size from the native CUDA library."""
+    lib = _require_lib()
+    val = int(
+        lib.ayaka_sealkv_superpage_bytes(int(num_kv_heads), int(head_dim), int(k_bits), int(v_bits))
+    )
+    if val <= 0:
+        raise BackendError(
+            "ayaka_sealkv_superpage_bytes rejected "
+            f"({num_kv_heads}, {head_dim}, {k_bits}, {v_bits})"
+        )
+    return val
+
+
+def sealkv_superpage_pack(
+    sealed_k: Tensor,
+    sealed_v: Tensor,
+    block_ids: Tensor,
+    superpage_slab: Tensor,
+    *,
+    num_kv_heads: int,
+    k_rec_bytes: int,
+    v_rec_bytes: int,
+    superpage_bytes: int,
+) -> None:
+    """Pack sealed K+V blocks interleaved per KV head into a 4 KiB-aligned SuperPageV2 slab."""
+    lib = _require_lib()
+    num_blocks = int(block_ids.numel())
+    if num_blocks == 0:
+        return
+    rc = int(
+        lib.ayaka_sealkv_superpage_pack(
+            ctypes.c_void_p(sealed_k.data_ptr()),
+            ctypes.c_void_p(sealed_v.data_ptr()),
+            ctypes.c_void_p(block_ids.data_ptr()),
+            ctypes.c_void_p(superpage_slab.data_ptr()),
+            num_blocks,
+            int(num_kv_heads),
+            int(k_rec_bytes),
+            int(v_rec_bytes),
+            int(superpage_bytes),
+            ctypes.c_void_p(_current_stream_ptr(sealed_k)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_sealkv_superpage_pack failed with status {rc}")
+
+
+def sealkv_superpage_unpack(
+    superpage_slab: Tensor,
+    block_ids: Tensor,
+    sealed_k: Tensor,
+    sealed_v: Tensor,
+    *,
+    num_kv_heads: int,
+    k_rec_bytes: int,
+    v_rec_bytes: int,
+    superpage_bytes: int,
+) -> None:
+    """Unpack a SuperPageV2 slab directly into paged sealed K and V VRAM blocks."""
+    lib = _require_lib()
+    num_blocks = int(block_ids.numel())
+    if num_blocks == 0:
+        return
+    rc = int(
+        lib.ayaka_sealkv_superpage_unpack(
+            ctypes.c_void_p(superpage_slab.data_ptr()),
+            ctypes.c_void_p(block_ids.data_ptr()),
+            ctypes.c_void_p(sealed_k.data_ptr()),
+            ctypes.c_void_p(sealed_v.data_ptr()),
+            num_blocks,
+            int(num_kv_heads),
+            int(k_rec_bytes),
+            int(v_rec_bytes),
+            int(superpage_bytes),
+            ctypes.c_void_p(_current_stream_ptr(sealed_k)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_sealkv_superpage_unpack failed with status {rc}")
+
+
+def sphere_tiled_scratch_elems(batch: int, width: int, top_k: int) -> int:
+    """Minimum scratch element count (scores & indices) required by ``sphere_select_tiled``."""
+    num_tiles = max(1, (width + 255) // 256)
+    if width > 0 and num_tiles * 256 <= 8192:
+        tile_k = 256
+    else:
+        max_per_tile = max(1, 8192 // num_tiles)
+        tile_k = min(top_k, min(256, max_per_tile)) if top_k > 0 else 1
+    return max(1, batch * num_tiles * tile_k)
+
+
+def sphere_select_tiled(
+    q_rot: Tensor,
+    index_centroids_q4: Tensor,
+    index_meta_fp16: Tensor,
+    block_table: Tensor,
+    kv_num_blocks: Tensor,
+    scratch_scores: Tensor,
+    scratch_indices: Tensor,
+    out_indices: Tensor,
+    out_counts: Tensor,
+    *,
+    top_k: int,
+    sink_blocks: int,
+    local_blocks: int,
+    rope_dim: int = 0,
+    cofetch: bool = True,
+    beta: float = 1.0,
+    tau_max: float = 1.25,
+    is_resident: Tensor | None = None,
+    d_alpha: Tensor | None = None,
+    q_rope_norm: Tensor | None = None,
+    q_nope_norm: Tensor | None = None,
+) -> None:
+    """2-stage coalesced Radix-Select SphereIndex Top-K scaling to 1M-4M+ tokens."""
+    lib = _require_lib()
+    batch = int(q_rot.shape[0])
+    idx_heads = int(q_rot.shape[1])
+    head_dim = int(q_rot.shape[2])
+    width = int(block_table.shape[1])
+    pool_blocks = int(index_centroids_q4.shape[0])
+    capacity = int(out_indices.shape[1])
+    q_rn_ptr = (
+        ctypes.c_void_p(q_rope_norm.data_ptr()) if q_rope_norm is not None else ctypes.c_void_p(0)
+    )
+    q_nn_ptr = (
+        ctypes.c_void_p(q_nope_norm.data_ptr()) if q_nope_norm is not None else ctypes.c_void_p(0)
+    )
+    res_ptr = (
+        ctypes.c_void_p(is_resident.data_ptr()) if is_resident is not None else ctypes.c_void_p(0)
+    )
+    alpha_ptr = ctypes.c_void_p(d_alpha.data_ptr()) if d_alpha is not None else ctypes.c_void_p(0)
+    rc = int(
+        lib.ayaka_sphere_select_tiled(
+            ctypes.c_void_p(q_rot.data_ptr()),
+            q_rn_ptr,
+            q_nn_ptr,
+            ctypes.c_void_p(index_centroids_q4.data_ptr()),
+            ctypes.c_void_p(index_meta_fp16.data_ptr()),
+            ctypes.c_void_p(block_table.data_ptr()),
+            ctypes.c_void_p(kv_num_blocks.data_ptr()),
+            res_ptr,
+            alpha_ptr,
+            ctypes.c_void_p(scratch_scores.data_ptr()),
+            ctypes.c_void_p(scratch_indices.data_ptr()),
+            ctypes.c_void_p(out_indices.data_ptr()),
+            ctypes.c_void_p(out_counts.data_ptr()),
+            batch,
+            width,
+            pool_blocks,
+            idx_heads,
+            head_dim,
+            int(rope_dim),
+            int(top_k),
+            int(sink_blocks),
+            int(local_blocks),
+            capacity,
+            _dtype_code(q_rot),
+            1 if cofetch else 0,
+            float(beta),
+            float(tau_max),
+            ctypes.c_void_p(_current_stream_ptr(q_rot)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_sphere_select_tiled failed with status {rc}")
+
+
+def sphere_reselect_in_cache(
+    q_rot: Tensor,
+    index_centroids_q4: Tensor,
+    index_meta_fp16: Tensor,
+    cand_logical: Tensor,
+    cand_index_ids: Tensor,
+    cand_phys_or_slot: Tensor,
+    cand_is_uva: Tensor,
+    cand_counts: Tensor,
+    cold_slots_out: Tensor,
+    cold_offsets_out: Tensor,
+    *,
+    top_k: int,
+    rope_dim: int = 0,
+    beta: float = 1.0,
+    hot_table_out: Tensor | None = None,
+    promo_logical_out: Tensor | None = None,
+    promo_slots_out: Tensor | None = None,
+    promo_counts_out: Tensor | None = None,
+    d_survived_out: Tensor | None = None,
+    q_rope_norm: Tensor | None = None,
+    q_nope_norm: Tensor | None = None,
+) -> None:
+    """In-cache reselection at Layer L with exact q_L_rot and alpha=0.0 (zero extra SSD reads)."""
+    lib = _require_lib()
+    batch = int(q_rot.shape[0])
+    idx_heads = int(q_rot.shape[1])
+    head_dim = int(q_rot.shape[2])
+    max_cands = int(cand_logical.shape[1])
+    pool_blocks = int(index_centroids_q4.shape[0])
+    hot_width = int(hot_table_out.shape[1]) if hot_table_out is not None else 0
+    max_cold = int(cold_slots_out.shape[1])
+    q_rn_ptr = (
+        ctypes.c_void_p(q_rope_norm.data_ptr()) if q_rope_norm is not None else ctypes.c_void_p(0)
+    )
+    q_nn_ptr = (
+        ctypes.c_void_p(q_nope_norm.data_ptr()) if q_nope_norm is not None else ctypes.c_void_p(0)
+    )
+    rc = int(
+        lib.ayaka_sphere_reselect_in_cache(
+            ctypes.c_void_p(q_rot.data_ptr()),
+            q_rn_ptr,
+            q_nn_ptr,
+            ctypes.c_void_p(index_centroids_q4.data_ptr()),
+            ctypes.c_void_p(index_meta_fp16.data_ptr()),
+            ctypes.c_void_p(cand_logical.data_ptr()),
+            ctypes.c_void_p(cand_index_ids.data_ptr()),
+            ctypes.c_void_p(cand_phys_or_slot.data_ptr()),
+            ctypes.c_void_p(cand_is_uva.data_ptr()),
+            ctypes.c_void_p(cand_counts.data_ptr()),
+            ctypes.c_void_p(hot_table_out.data_ptr())
+            if hot_table_out is not None
+            else ctypes.c_void_p(0),
+            ctypes.c_void_p(cold_slots_out.data_ptr()),
+            ctypes.c_void_p(cold_offsets_out.data_ptr()),
+            ctypes.c_void_p(promo_logical_out.data_ptr())
+            if promo_logical_out is not None
+            else ctypes.c_void_p(0),
+            ctypes.c_void_p(promo_slots_out.data_ptr())
+            if promo_slots_out is not None
+            else ctypes.c_void_p(0),
+            ctypes.c_void_p(promo_counts_out.data_ptr())
+            if promo_counts_out is not None
+            else ctypes.c_void_p(0),
+            ctypes.c_void_p(d_survived_out.data_ptr())
+            if d_survived_out is not None
+            else ctypes.c_void_p(0),
+            batch,
+            max_cands,
+            pool_blocks,
+            idx_heads,
+            head_dim,
+            int(rope_dim),
+            int(top_k),
+            hot_width,
+            max_cold,
+            _dtype_code(q_rot),
+            float(beta),
+            ctypes.c_void_p(_current_stream_ptr(q_rot)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_sphere_reselect_in_cache failed with status {rc}")
+
+
 def sealkv_unseal_blocks(
     sealed_cache: Tensor,
     signs: Tensor,
@@ -1382,6 +1821,8 @@ def sealkv_paged_decode_splitkv(
     partial_o: Tensor | None = None,
     partial_m: Tensor | None = None,
     partial_l: Tensor | None = None,
+    out_m: Tensor | None = None,
+    out_l: Tensor | None = None,
 ) -> None:
     """Fused Split-KV FlashDecoding over mixed Raw (Sink/Window) + Sealed (BMS+RHT) VRAM blocks."""
     lib = _require_lib()
@@ -1393,6 +1834,46 @@ def sealkv_paged_decode_splitkv(
     po_ptr = ctypes.c_void_p(partial_o.data_ptr()) if partial_o is not None else ctypes.c_void_p(0)
     pm_ptr = ctypes.c_void_p(partial_m.data_ptr()) if partial_m is not None else ctypes.c_void_p(0)
     pl_ptr = ctypes.c_void_p(partial_l.data_ptr()) if partial_l is not None else ctypes.c_void_p(0)
+    if (out_m is not None or out_l is not None) and hasattr(
+        lib, "ayaka_sealkv_paged_decode_splitkv_ml"
+    ):
+        om_ptr = ctypes.c_void_p(out_m.data_ptr()) if out_m is not None else ctypes.c_void_p(0)
+        ol_ptr = ctypes.c_void_p(out_l.data_ptr()) if out_l is not None else ctypes.c_void_p(0)
+        rc = int(
+            lib.ayaka_sealkv_paged_decode_splitkv_ml(
+                ctypes.c_void_p(q.data_ptr()),
+                ctypes.c_void_p(raw_k.data_ptr()),
+                ctypes.c_void_p(raw_v.data_ptr()),
+                ctypes.c_void_p(sealed_k.data_ptr()),
+                ctypes.c_void_p(sealed_v.data_ptr()),
+                ctypes.c_void_p(signs.data_ptr()),
+                ctypes.c_void_p(block_table.data_ptr()),
+                ctypes.c_void_p(kv_lengths.data_ptr()),
+                sinks_ptr,
+                po_ptr,
+                pm_ptr,
+                pl_ptr,
+                ctypes.c_void_p(out.data_ptr()),
+                om_ptr,
+                ol_ptr,
+                batch,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                max_blocks,
+                int(num_splits),
+                layout_code,
+                _dtype_code(q),
+                int(k_bits),
+                int(v_bits),
+                float(scale),
+                int(window) if window is not None else 0,
+                ctypes.c_void_p(_current_stream_ptr(q)),
+            )
+        )
+        if rc != 0:
+            raise BackendError(f"ayaka_sealkv_paged_decode_splitkv_ml failed with status {rc}")
+        return
     rc = int(
         lib.ayaka_sealkv_paged_decode_splitkv(
             ctypes.c_void_p(q.data_ptr()),
@@ -1425,6 +1906,227 @@ def sealkv_paged_decode_splitkv(
     )
     if rc != 0:
         raise BackendError(f"ayaka_sealkv_paged_decode_splitkv failed with status {rc}")
+
+
+def sealkv_cold_smem_attention_v2(
+    q: Tensor,
+    cold_superpage_slab: Tensor,
+    cold_slot_ids: Tensor,
+    cold_counts: Tensor,
+    signs: Tensor,
+    out: Tensor,
+    *,
+    num_kv_heads: int,
+    superpage_bytes: int,
+    k_format: int,
+    v_format: int,
+    scale: float,
+    hot_o: Tensor | None = None,
+    hot_m: Tensor | None = None,
+    hot_l: Tensor | None = None,
+    out_m: Tensor | None = None,
+    out_l: Tensor | None = None,
+    slab_dev_ptr: int | None = None,
+) -> None:
+    """FlashCore v2 GQA-tiled, register-prefetched Cold UVA SuperPageV2 attention + merge."""
+    lib = _require_lib()
+    if not hasattr(lib, "ayaka_sealkv_cold_smem_attention_v2"):
+        raise BackendError(
+            "ayaka_cuda_kernels was built without ayaka_sealkv_cold_smem_attention_v2"
+        )
+    batch, num_heads, head_dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
+    max_cold = (
+        int(cold_slot_ids.shape[1]) if cold_slot_ids.ndim >= 2 else int(cold_slot_ids.numel())
+    )
+    slab_ptr = (
+        slab_dev_ptr
+        if (slab_dev_ptr is not None and slab_dev_ptr != 0)
+        else cold_superpage_slab.data_ptr()
+    )
+    rc = int(
+        lib.ayaka_sealkv_cold_smem_attention_v2(
+            ctypes.c_void_p(q.data_ptr()),
+            ctypes.c_void_p(slab_ptr),
+            ctypes.c_void_p(cold_slot_ids.data_ptr()),
+            ctypes.c_void_p(cold_counts.data_ptr()),
+            ctypes.c_void_p(signs.data_ptr()),
+            ctypes.c_void_p(hot_o.data_ptr()) if hot_o is not None else ctypes.c_void_p(0),
+            ctypes.c_void_p(hot_m.data_ptr()) if hot_m is not None else ctypes.c_void_p(0),
+            ctypes.c_void_p(hot_l.data_ptr()) if hot_l is not None else ctypes.c_void_p(0),
+            ctypes.c_void_p(out.data_ptr()),
+            ctypes.c_void_p(out_m.data_ptr()) if out_m is not None else ctypes.c_void_p(0),
+            ctypes.c_void_p(out_l.data_ptr()) if out_l is not None else ctypes.c_void_p(0),
+            batch,
+            num_heads,
+            int(num_kv_heads),
+            head_dim,
+            max_cold,
+            int(superpage_bytes),
+            int(k_format),
+            int(v_format),
+            _dtype_code(q),
+            float(scale),
+            ctypes.c_void_p(_current_stream_ptr(q)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_sealkv_cold_smem_attention_v2 failed with status {rc}")
+
+
+def flashcore_query_blend_rht(
+    q_est_pre: Tensor,
+    q_prev_pre: Tensor | None,
+    d_gamma: Tensor | None,
+    signs: Tensor,
+    q_rot_out: Tensor,
+    *,
+    cos_sin_cache: Tensor | None = None,
+    positions: Tensor | None = None,
+    rotary_dim: int = 0,
+) -> None:
+    """Zero-sync on-GPU Pre-RoPE temporal query blend + RoPE + RHT for Layer L-d lookahead."""
+    lib = _require_lib()
+    batch, idx_heads, head_dim = (
+        int(q_est_pre.shape[0]),
+        int(q_est_pre.shape[1]),
+        int(q_est_pre.shape[2]),
+    )
+    rc = int(
+        lib.ayaka_flashcore_query_blend_rht(
+            ctypes.c_void_p(q_est_pre.data_ptr()),
+            ctypes.c_void_p(q_prev_pre.data_ptr())
+            if q_prev_pre is not None
+            else ctypes.c_void_p(0),
+            ctypes.c_void_p(d_gamma.data_ptr()) if d_gamma is not None else ctypes.c_void_p(0),
+            ctypes.c_void_p(signs.data_ptr()),
+            ctypes.c_void_p(cos_sin_cache.data_ptr())
+            if cos_sin_cache is not None
+            else ctypes.c_void_p(0),
+            ctypes.c_void_p(positions.data_ptr()) if positions is not None else ctypes.c_void_p(0),
+            ctypes.c_void_p(q_rot_out.data_ptr()),
+            batch,
+            idx_heads,
+            head_dim,
+            int(rotary_dim),
+            _dtype_code(q_est_pre),
+            ctypes.c_void_p(_current_stream_ptr(q_est_pre)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_flashcore_query_blend_rht failed with status {rc}")
+
+
+def flashcore_emit_read_cmd(
+    selected_logical: Tensor,
+    selected_counts: Tensor,
+    index_block_table: Tensor,
+    hbm_block_table: Tensor,
+    d_index_to_arena_off: Tensor,
+    cmd_dev_addr: int,
+    cand_logical_out: Tensor,
+    cand_index_ids_out: Tensor,
+    cand_phys_or_slot_out: Tensor,
+    cand_is_uva_out: Tensor,
+    cand_counts_out: Tensor,
+    *,
+    is_resident: Tensor | None = None,
+    d_issued_misses_out: Tensor | None = None,
+    bank_slot_base: int,
+    bank_slot_cap: int,
+    superpage_bytes: int,
+) -> None:
+    """Write miss LBA offsets + ring slots directly into mapped UVA AyakaLayerReadCmd[L]."""
+    lib = _require_lib()
+    batch = int(selected_logical.shape[0])
+    capacity = int(selected_logical.shape[1])
+    width = int(index_block_table.shape[1])
+    pool_blocks = int(d_index_to_arena_off.shape[0])
+    max_cands = int(cand_logical_out.shape[1])
+    rc = int(
+        lib.ayaka_flashcore_emit_read_cmd(
+            ctypes.c_void_p(selected_logical.data_ptr()),
+            ctypes.c_void_p(selected_counts.data_ptr()),
+            ctypes.c_void_p(index_block_table.data_ptr()),
+            ctypes.c_void_p(hbm_block_table.data_ptr()),
+            ctypes.c_void_p(is_resident.data_ptr())
+            if is_resident is not None
+            else ctypes.c_void_p(0),
+            ctypes.c_void_p(d_index_to_arena_off.data_ptr()),
+            ctypes.c_uint64(cmd_dev_addr),
+            ctypes.c_void_p(cand_logical_out.data_ptr()),
+            ctypes.c_void_p(cand_index_ids_out.data_ptr()),
+            ctypes.c_void_p(cand_phys_or_slot_out.data_ptr()),
+            ctypes.c_void_p(cand_is_uva_out.data_ptr()),
+            ctypes.c_void_p(cand_counts_out.data_ptr()),
+            ctypes.c_void_p(d_issued_misses_out.data_ptr())
+            if d_issued_misses_out is not None
+            else ctypes.c_void_p(0),
+            batch,
+            capacity,
+            width,
+            pool_blocks,
+            max_cands,
+            int(bank_slot_base),
+            int(bank_slot_cap),
+            ctypes.c_uint32(superpage_bytes),
+            ctypes.c_void_p(_current_stream_ptr(selected_logical)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_flashcore_emit_read_cmd failed with status {rc}")
+
+
+def flashcore_update_controllers(
+    q_real_pre: Tensor | None,
+    q_est_pre: Tensor | None,
+    q_prev_pre: Tensor | None,
+    d_gamma: Tensor | None,
+    d_alpha: Tensor | None,
+    d_integral: Tensor | None,
+    d_issued_misses: Tensor | None,
+    d_survived: Tensor | None,
+    *,
+    target_misses: float,
+    tau_max: float = 1.25,
+) -> None:
+    """On-GPU EMA gamma_L + Scale-Normalized PI alpha_L update (0 host sync, CUDA-Graph-safe)."""
+    lib = _require_lib()
+    ref_t = q_real_pre if q_real_pre is not None else d_alpha
+    if ref_t is None:
+        return
+    num_elems = int(q_real_pre.numel()) if q_real_pre is not None else 0
+    dt_real = _dtype_code(q_real_pre) if q_real_pre is not None else 2
+    dt_est = _dtype_code(q_est_pre) if q_est_pre is not None else dt_real
+    rc = int(
+        lib.ayaka_flashcore_update_controllers(
+            ctypes.c_void_p(q_real_pre.data_ptr())
+            if q_real_pre is not None
+            else ctypes.c_void_p(0),
+            ctypes.c_void_p(q_est_pre.data_ptr()) if q_est_pre is not None else ctypes.c_void_p(0),
+            ctypes.c_void_p(q_prev_pre.data_ptr())
+            if q_prev_pre is not None
+            else ctypes.c_void_p(0),
+            ctypes.c_void_p(d_gamma.data_ptr()) if d_gamma is not None else ctypes.c_void_p(0),
+            ctypes.c_void_p(d_alpha.data_ptr()) if d_alpha is not None else ctypes.c_void_p(0),
+            ctypes.c_void_p(d_integral.data_ptr())
+            if d_integral is not None
+            else ctypes.c_void_p(0),
+            ctypes.c_void_p(d_issued_misses.data_ptr())
+            if d_issued_misses is not None
+            else ctypes.c_void_p(0),
+            ctypes.c_void_p(d_survived.data_ptr())
+            if d_survived is not None
+            else ctypes.c_void_p(0),
+            num_elems,
+            dt_real,
+            dt_est,
+            float(target_misses),
+            float(tau_max),
+            ctypes.c_void_p(_current_stream_ptr(ref_t)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_flashcore_update_controllers failed with status {rc}")
 
 
 def sealkv_paged_ragged_attention(

@@ -50,6 +50,8 @@ __all__ = [
     "SEALKV_K4V2_CODEC",
     "SEALKV_K4V4_CODEC",
     "SEALKV_RDMA_PAGE_ALIGN",
+    "SEALKV_SUPERPAGE_FOOTER_BYTES",
+    "SEALKV_SUPERPAGE_MAGIC",
     "SEALKV_SUPPORTED_HEAD_DIMS",
     "SEALKV_V2_K4V2_CODEC",
     "RdmaSlabDescriptor",
@@ -57,9 +59,11 @@ __all__ = [
     "SealKVPool",
     "SealKVSpec",
     "SealKVUnsealPlan",
+    "SuperPageV2Descriptor",
     "sealkv_block_stride_bytes",
     "sealkv_codec_bits",
     "sealkv_cold_smem_attention",
+    "sealkv_cold_smem_attention_v2",
     "sealkv_decode_reference",
     "sealkv_fixed_device_bytes",
     "sealkv_plain_pool_blocks",
@@ -68,6 +72,8 @@ __all__ = [
     "sealkv_rdma_aligned_stride",
     "sealkv_record_bytes",
     "sealkv_seal_reference",
+    "sealkv_superpage_bytes",
+    "sealkv_superpage_payload_bytes",
     "sealkv_unseal_reference",
 ]
 
@@ -102,6 +108,12 @@ SEALKV_DEFAULT_SEED: Final[int] = 0x5A17
 
 #: Default RDMA / NVMe-oF page alignment in bytes (4 KiB, MFlashKV-compatible).
 SEALKV_RDMA_PAGE_ALIGN: Final[int] = 4096
+
+#: FlashCore v2 SuperPageV2 tail integrity footer size in bytes.
+SEALKV_SUPERPAGE_FOOTER_BYTES: Final[int] = 32
+
+#: FlashCore v2 SuperPageV2 tail footer magic bytes ("AYSP").
+SEALKV_SUPERPAGE_MAGIC: Final[bytes] = b"AYSP"
 
 _LM4_CENTROIDS: Final[tuple[float, ...]] = (
     -2.732593,
@@ -172,6 +184,45 @@ def sealkv_rdma_aligned_stride(
     require_int(block_stride_bytes, "block_stride_bytes", minimum=1)
     require_int(align_bytes, "align_bytes", minimum=16)
     return div_ceil(block_stride_bytes, align_bytes) * align_bytes
+
+
+def sealkv_superpage_payload_bytes(
+    num_kv_heads: int, head_dim: int, k_bits: int, v_bits: int
+) -> int:
+    """Interleaved K+V payload bytes of one SuperPageV2 block across all KV heads."""
+    require_int(num_kv_heads, "num_kv_heads", minimum=1)
+    return num_kv_heads * (
+        sealkv_record_bytes(head_dim, k_bits) + sealkv_record_bytes(head_dim, v_bits)
+    )
+
+
+def sealkv_superpage_bytes(
+    num_kv_heads: int,
+    head_dim: int,
+    k_bits: int,
+    v_bits: int,
+    *,
+    align_bytes: int = SEALKV_RDMA_PAGE_ALIGN,
+) -> int:
+    """4 KiB-aligned SuperPageV2 byte size (interleaved K+V at offset 0 + 32B tail footer)."""
+    payload = sealkv_superpage_payload_bytes(num_kv_heads, head_dim, k_bits, v_bits)
+    return sealkv_rdma_aligned_stride(payload + SEALKV_SUPERPAGE_FOOTER_BYTES, align_bytes)
+
+
+@dataclass(frozen=True, slots=True)
+class SuperPageV2Descriptor:
+    """Descriptor for a contiguous 4 KiB-aligned interleaved K+V SuperPageV2 slab."""
+
+    layer_id: int
+    codec: str
+    k_bits: int
+    v_bits: int
+    block_ids: tuple[int, ...]
+    k_rec_bytes: int
+    v_rec_bytes: int
+    payload_bytes: int
+    superpage_bytes: int
+    fingerprint: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -1113,6 +1164,139 @@ class SealKVPool:
             for bits in {spec.k_bits, spec.v_bits}
         }
         self._centroid_index: LookaheadCentroidIndex | None = None
+        # FlashCore v2: Persistent SphereIndex (INT4 centroids + FP16 [m_hat, r_rope, r_nope, 0])
+        self._index_centroids_q4: Tensor | None = None
+        self._index_meta_fp16: Tensor | None = None
+        self._index_full_centroids_q4: Tensor | None = None
+        self._index_full_meta_fp16: Tensor | None = None
+        self._index_per_kv_head: bool = True
+        self._index_rope_dim: int = 0
+        self._index_populated: bool = False
+        self._tiled_scratch_scores: Tensor | None = None
+        self._tiled_scratch_indices: Tensor | None = None
+
+    def enable_persistent_sphere_index(
+        self,
+        *,
+        per_kv_head: bool | None = None,
+        rope_dim: int = 0,
+    ) -> None:
+        """Allocate persistent VRAM SphereIndex tensors populated once at seal time."""
+        torch = require_torch(capability="sealkv")
+        if per_kv_head is None:
+            per_kv_head = self._spec.num_kv_heads <= 4
+        self._index_per_kv_head = bool(per_kv_head)
+        self._index_rope_dim = require_int(rope_dim, "rope_dim", minimum=0)
+        dev = self._raw_k.device
+        idx_heads = self._spec.num_kv_heads if self._index_per_kv_head else 1
+        self._index_centroids_q4 = torch.zeros(
+            (self._spec.num_layers, self._num_sealed_blocks, idx_heads, self._spec.head_dim // 2),
+            dtype=torch.uint8,
+            device=dev,
+        )
+        self._index_meta_fp16 = torch.zeros(
+            (self._spec.num_layers, self._num_sealed_blocks, idx_heads, 4),
+            dtype=torch.float16,
+            device=dev,
+        )
+        # Never allocate permanent full-pool per-head buffers when per_kv_head=False;
+        # seal_blocks_all_layers uses a tiny transient batch scratch sized to len(dst32).
+        self._index_full_centroids_q4 = None
+        self._index_full_meta_fp16 = None
+
+    @property
+    def index_nbytes(self) -> int:
+        """VRAM bytes held by the Persistent SphereIndex tensors."""
+        total = 0
+        if self._index_centroids_q4 is not None:
+            total += int(self._index_centroids_q4.nbytes)
+        if self._index_meta_fp16 is not None:
+            total += int(self._index_meta_fp16.nbytes)
+        return total
+
+    @property
+    def has_persistent_sphere_index(self) -> bool:
+        return self._index_centroids_q4 is not None and self._index_meta_fp16 is not None
+
+    @property
+    def index_centroids_q4(self) -> Tensor | None:
+        return self._index_centroids_q4
+
+    @property
+    def index_meta_fp16(self) -> Tensor | None:
+        return self._index_meta_fp16
+
+    @property
+    def index_per_kv_head(self) -> bool:
+        return self._index_per_kv_head
+
+    @property
+    def index_rope_dim(self) -> int:
+        return self._index_rope_dim
+
+    def _update_persistent_index_cpu(
+        self,
+        layer_id: int,
+        raw_k_sel: Tensor,
+        dst_ids: Tensor,
+    ) -> None:
+        """Exact CPU/PyTorch reference builder for persistent SphereIndex."""
+        if self._index_centroids_q4 is None or self._index_meta_fp16 is None:
+            return
+        torch = require_torch(capability="sealkv")
+        # raw_k_sel: [N, 16, H_kv, D]
+        k_f32 = raw_k_sel.float()
+        signs = self._signs.float()
+        k_rot = walsh_hadamard_transform(k_f32 * signs)
+        mu = k_rot.mean(dim=1)  # [N, H_kv, D]
+        amax = mu.abs().amax(dim=-1, keepdim=True)
+        m_hat = (amax / 7.0).clamp(max=65504.0).half().float()  # [N, H_kv, 1]
+        inv_m = torch.where(m_hat > 0, 1.0 / m_hat.clamp(min=1e-7), torch.zeros_like(m_hat))
+        q_i4 = (mu * inv_m).round().clamp(-7.0, 7.0).to(torch.int32) + 8  # [N, H_kv, D] in 0..15
+        mu_hat = (q_i4.float() - 8.0) * m_hat
+        if 0 < self._index_rope_dim < self._spec.head_dim:
+            mu_orig = walsh_hadamard_transform(mu_hat) * signs
+            diff = k_f32 - mu_orig.unsqueeze(1)
+            r_rope = diff[..., : self._index_rope_dim].square().sum(dim=-1).sqrt().amax(dim=1)
+            r_nope = diff[..., self._index_rope_dim :].square().sum(dim=-1).sqrt().amax(dim=1)
+        else:
+            diff_rot = k_rot - mu_hat.unsqueeze(1)
+            r_rope = diff_rot.square().sum(dim=-1).sqrt().amax(dim=1)
+            r_nope = torch.zeros_like(r_rope)
+
+        if not self._index_per_kv_head and self._spec.num_kv_heads > 1:
+            mu_avg = mu_hat.mean(dim=1, keepdim=True)
+            amax_a = mu_avg.abs().amax(dim=-1, keepdim=True)
+            m_hat = (amax_a / 7.0).clamp(max=65504.0).half().float()
+            inv_m = torch.where(m_hat > 0, 1.0 / m_hat.clamp(min=1e-7), torch.zeros_like(m_hat))
+            q_i4 = (mu_avg * inv_m).round().clamp(-7.0, 7.0).to(torch.int32) + 8
+            r_rope = r_rope.amax(dim=1, keepdim=True)
+            r_nope = r_nope.amax(dim=1, keepdim=True)
+
+        lo = q_i4[..., 0::2].to(torch.uint8)
+        hi = q_i4[..., 1::2].to(torch.uint8)
+        packed = (lo | (hi << 4)).contiguous()
+
+        def _round_up_f16(x: Tensor) -> Tensor:
+            h = x.clamp(min=0.0, max=65504.0).half()
+            return torch.where(
+                h.float() < x,
+                torch.nextafter(h, torch.full_like(h, float("inf"))),
+                h,
+            )
+
+        meta = torch.stack(
+            (
+                m_hat.squeeze(-1).half(),
+                _round_up_f16(r_rope),
+                _round_up_f16(r_nope),
+                torch.zeros_like(r_rope, dtype=torch.float16),
+            ),
+            dim=-1,
+        )
+        self._index_centroids_q4[layer_id, dst_ids] = packed.to(self._index_centroids_q4.device)
+        self._index_meta_fp16[layer_id, dst_ids] = meta.to(self._index_meta_fp16.device)
+        self._index_populated = True
 
     @property
     def centroid_index(self) -> LookaheadCentroidIndex | None:
@@ -1294,15 +1478,75 @@ class SealKVPool:
                 dst32 = dst_sealed_block_ids.to(
                     device=self._raw_k.device, dtype=torch.int32
                 ).contiguous()
-                ok_k = cuda_kernels.sealkv_seal_blocks_batched(
-                    self._raw_k,
-                    self._signs,
-                    src32,
-                    dst32,
-                    self._sealed_k,
-                    layout=self._spec.layout,
-                    bits=self._spec.native_format(self._spec.k_bits),
-                )
+                if self._index_centroids_q4 is not None and self._index_meta_fp16 is not None:
+                    need_collapse = not self._index_per_kv_head and self._spec.num_kv_heads > 1
+                    if need_collapse:
+                        n_seal = int(dst32.numel())
+                        tmp_c = torch.empty(
+                            (
+                                self._spec.num_layers,
+                                n_seal,
+                                self._spec.num_kv_heads,
+                                self._spec.head_dim // 2,
+                            ),
+                            dtype=torch.uint8,
+                            device=self._raw_k.device,
+                        )
+                        tmp_m = torch.empty(
+                            (self._spec.num_layers, n_seal, self._spec.num_kv_heads, 4),
+                            dtype=torch.float16,
+                            device=self._raw_k.device,
+                        )
+                        item_ids = torch.arange(
+                            n_seal, dtype=torch.int32, device=self._raw_k.device
+                        )
+                        ok_k = cuda_kernels.sealkv_seal_blocks_batched_indexed(
+                            self._raw_k,
+                            self._signs,
+                            src32,
+                            dst32,
+                            self._sealed_k,
+                            tmp_c,
+                            tmp_m,
+                            layout=self._spec.layout,
+                            bits=self._spec.native_format(self._spec.k_bits),
+                            rope_dim=self._index_rope_dim,
+                            index_dst_ids=item_ids,
+                        )
+                        if ok_k:
+                            cuda_kernels.sphere_index_collapse_heads(
+                                tmp_c,
+                                tmp_m,
+                                dst32,
+                                self._index_centroids_q4,
+                                self._index_meta_fp16,
+                                src_uses_item_index=True,
+                            )
+                    else:
+                        ok_k = cuda_kernels.sealkv_seal_blocks_batched_indexed(
+                            self._raw_k,
+                            self._signs,
+                            src32,
+                            dst32,
+                            self._sealed_k,
+                            self._index_centroids_q4,
+                            self._index_meta_fp16,
+                            layout=self._spec.layout,
+                            bits=self._spec.native_format(self._spec.k_bits),
+                            rope_dim=self._index_rope_dim,
+                        )
+                    if ok_k:
+                        self._index_populated = True
+                else:
+                    ok_k = cuda_kernels.sealkv_seal_blocks_batched(
+                        self._raw_k,
+                        self._signs,
+                        src32,
+                        dst32,
+                        self._sealed_k,
+                        layout=self._spec.layout,
+                        bits=self._spec.native_format(self._spec.k_bits),
+                    )
                 ok_v = cuda_kernels.sealkv_seal_blocks_batched(
                     self._raw_v,
                     self._signs,
@@ -1388,6 +1632,8 @@ class SealKVPool:
         buf.sealed_v[dst_ids] = sealkv_seal_reference(
             raw_v_sel, buf.signs, bits=buf.v_bits, codec=buf.codec
         )
+        if self._index_centroids_q4 is not None:
+            self._update_persistent_index_cpu(layer_id, raw_k_sel, dst_ids)
         if self._centroid_index is not None:
             self._centroid_index.update_from_raw_blocks(
                 layer_id,
@@ -1462,35 +1708,114 @@ class SealKVPool:
         buf.raw_k[dst_ids] = rec_k
         buf.raw_v[dst_ids] = rec_v
 
-    def enable_sphere(self, blocks: int) -> None:
+    def enable_sphere(
+        self,
+        blocks: int,
+        *,
+        per_kv_head: bool | None = None,
+        rope_dim: int = 0,
+    ) -> None:
         """Opt in before graph capture. Keep raw sink and window pages unconditionally."""
         self._sphere_blocks = require_int(blocks, "sphere_blocks", minimum=0)
+        if self._sphere_blocks > 0 and not self.has_persistent_sphere_index:
+            self.enable_persistent_sphere_index(per_kv_head=per_kv_head, rope_dim=rope_dim)
 
     def _rank_sealed(
         self,
+        layer_id: int,
         buf: SealKVBuffers,
         q: Tensor,
         table: Tensor,
         lengths: Tensor,
         owners: Tensor | None = None,
+        *,
+        graph_mode: bool = False,
     ) -> Tensor:
-        """Select logical sealed pages per query. Always keep raw pages and physical positions.
+        """Select logical sealed pages per query via Persistent SphereIndex + Tiled Top-K.
 
-        Rebuild point summaries from live records so promotion and RDMA cannot leave
-        stale summaries. Head means are used only for ranking. The radius covers
-        the whole head (rope_dim=0). Fall back to full for oversized scratch.
+        Eliminates per-token sealed_k decompression and the 48 KiB SMEM / 4K token ceiling,
+        scaling seamlessly to 1M-4M+ tokens. Always keeps raw Sink/Window pages intact.
         """
         from ayaka.ops.backends.cuda import kernels
 
         torch = require_torch(capability="sealkv")
-        rows, _, dim = q.shape
+        rows, num_heads, dim = q.shape
         batch, width = table.shape
         cap = self._sphere_blocks
+        if not cap or width <= cap or not rows:
+            return table if owners is None else table.index_select(0, owners)
+
+        # Fast path: Persistent SphereIndex + 2-Stage Tiled Streaming Top-K (scales to 1M+ tokens!)
+        # In graph_mode (CUDA Graph capture during startup_run), capture this path unconditionally
+        # so replays immediately use Persistent SphereIndex once real blocks are sealed.
         if (
-            not cap
-            or width <= cap
-            or width * 5 > 49152
-            or not rows
+            self._index_centroids_q4 is not None
+            and self._index_meta_fp16 is not None
+            and (self._index_populated or graph_mode)
+            and kernels.has_tiled_sphere()
+        ):
+            idx_heads = int(self._index_centroids_q4.shape[2])
+            q_f = q.float()
+            if idx_heads == 1:
+                q_grp = q_f.mean(dim=1, keepdim=True)  # [rows, 1, D]
+            else:
+                group_size = num_heads // idx_heads
+                q_grp = q_f.reshape(rows, idx_heads, group_size, dim).mean(dim=2)
+            # Compute exact pre-RHT subspace norms when partial RoPE is active.
+            if 0 < self._index_rope_dim < dim:
+                q_rope_norm = (
+                    q_grp[..., : self._index_rope_dim].square().sum(dim=-1).sqrt().contiguous()
+                )
+                q_nope_norm = (
+                    q_grp[..., self._index_rope_dim :].square().sum(dim=-1).sqrt().contiguous()
+                )
+            else:
+                q_rope_norm = None
+                q_nope_norm = None
+            q_rot = walsh_hadamard_transform(q_grp * buf.signs.float()).contiguous()
+            bt_eff = table if owners is None else table.index_select(0, owners)
+            nblocks = ((lengths + 15) // 16).clamp(0, width).to(torch.int32).contiguous()
+            need_scratch = kernels.sphere_tiled_scratch_elems(rows, width, cap)
+            sc_buf = self._tiled_scratch_scores
+            idx_buf = self._tiled_scratch_indices
+            if (
+                sc_buf is None
+                or idx_buf is None
+                or int(sc_buf.numel()) < need_scratch
+                or sc_buf.device != q.device
+            ):
+                sc_buf = torch.empty((need_scratch,), dtype=torch.float32, device=q.device)
+                idx_buf = torch.empty((need_scratch,), dtype=torch.int32, device=q.device)
+                self._tiled_scratch_scores = sc_buf
+                self._tiled_scratch_indices = idx_buf
+            selected = bt_eff.new_empty((rows, cap))
+            counts = bt_eff.new_empty((rows,))
+            kernels.sphere_select_tiled(
+                q_rot,
+                self._index_centroids_q4[layer_id],
+                self._index_meta_fp16[layer_id],
+                bt_eff,
+                nblocks,
+                sc_buf[:need_scratch],
+                idx_buf[:need_scratch],
+                selected,
+                counts,
+                top_k=cap,
+                sink_blocks=0,
+                local_blocks=0,
+                rope_dim=self._index_rope_dim,
+                cofetch=True,
+                beta=1.0,
+                q_rope_norm=q_rope_norm,
+                q_nope_norm=q_nope_norm,
+            )
+            mask = torch.zeros((rows, width + 1), device=q.device, dtype=torch.bool)
+            mask.scatter_(1, selected.long() + 1, True)
+            return torch.where(mask[:, 1:] | (bt_eff >= 0) | (counts[:, None] < 0), bt_eff, 0)
+
+        # Fallback for callers that populated sealed_k directly without seal_blocks().
+        if (
+            width * 5 > 49152
             or batch * width * self._spec.num_kv_heads * dim * 16 > 2**21
             or rows * width > 2**22
             or not kernels.has_signed_sphere()
@@ -1513,7 +1838,6 @@ class SealKVPool:
             half.float() < radius, torch.nextafter(half, torch.full_like(half, float("inf"))), half
         )
         radii = torch.stack((torch.zeros_like(upper), upper), dim=-1)
-        # Compact temporary summary rows use negative IDs starting at -1.
         ids = -torch.arange(1, flat.numel() + 1, dtype=torch.int32, device=q.device).reshape_as(
             table
         )
@@ -1539,7 +1863,6 @@ class SealKVPool:
             sealed_centroids=padded,
             sealed_radii=margins,
         )
-        # Scatter padding to a separate sentinel column. Never overwrite position zero.
         mask = torch.zeros((rows, width + 1), device=q.device, dtype=torch.bool)
         mask.scatter_(1, selected.long() + 1, True)
         return torch.where(mask[:, 1:] | (table >= 0) | (counts[:, None] < 0), table, 0)
@@ -1559,6 +1882,8 @@ class SealKVPool:
         partial_o: Tensor | None = None,
         partial_m: Tensor | None = None,
         partial_l: Tensor | None = None,
+        out_m: Tensor | None = None,
+        out_l: Tensor | None = None,
         graph_mode: bool = False,
     ) -> None:
         """Run fused decode attention reading compressed sealed blocks directly on VRAM."""
@@ -1579,7 +1904,7 @@ class SealKVPool:
                     else (sinks.contiguous() if sinks is not None else None)
                 )
                 if self._sphere_blocks:
-                    bt = self._rank_sealed(buf, q_c, bt, lens)
+                    bt = self._rank_sealed(layer_id, buf, q_c, bt, lens, graph_mode=graph_mode)
                 po, pm, pl = partial_o, partial_m, partial_l
                 if num_splits > 1 and (po is None or pm is None or pl is None):
                     batch, heads, dim = int(q_c.shape[0]), int(q_c.shape[1]), int(q_c.shape[2])
@@ -1612,6 +1937,8 @@ class SealKVPool:
                     partial_o=po,
                     partial_m=pm,
                     partial_l=pl,
+                    out_m=out_m,
+                    out_l=out_l,
                 )
                 return
 
@@ -1675,7 +2002,7 @@ class SealKVPool:
                 raw_k = buf.raw_k if nhd else buf.raw_k.permute(0, 2, 1, 3)
                 raw_v = buf.raw_v if nhd else buf.raw_v.permute(0, 2, 1, 3)
                 if (
-                    not self._sphere_blocks
+                    (not has_sealed or not self._sphere_blocks or unseal is not None)
                     and sinks_f32 is None
                     and window is None
                     and q_c.dtype in (torch.float16, torch.bfloat16)
@@ -1738,10 +2065,11 @@ class SealKVPool:
                 if (
                     self._sphere_blocks
                     and bt.size(1) > self._sphere_blocks
+                    and q_c.size(0) <= bt.size(0) * 8
                     and q_c.size(0) * bt.size(1) <= 2**22
                 ):
                     lens = torch.minimum(lens.index_select(0, req_row), pos + 1)
-                    bt = self._rank_sealed(buf, q_c, bt, lens, req_row)
+                    bt = self._rank_sealed(layer_id, buf, q_c, bt, lens, req_row)
                     req_row = torch.arange(q_c.size(0), device=q_c.device, dtype=torch.int32)
                 cuda_kernels.sealkv_paged_ragged_attention(
                     q_c,
@@ -1954,6 +2282,120 @@ class SealKVPool:
             num_blks, self._spec.num_kv_heads, self._spec.v_record_bytes
         )
 
+    def pack_superpage_v2(
+        self,
+        layer_id: int,
+        sealed_block_ids: Tensor,
+        *,
+        out_slab: Tensor | None = None,
+    ) -> tuple[Tensor, SuperPageV2Descriptor]:
+        """Pack sealed K+V blocks interleaved per KV head into 4 KiB-aligned SuperPageV2 slabs."""
+        torch = require_torch(capability="sealkv")
+        buf = self.buffers(layer_id)
+        k_rec = self._spec.k_record_bytes
+        v_rec = self._spec.v_record_bytes
+        payload = sealkv_superpage_payload_bytes(
+            self._spec.num_kv_heads, self._spec.head_dim, self._spec.k_bits, self._spec.v_bits
+        )
+        sp_bytes = sealkv_superpage_bytes(
+            self._spec.num_kv_heads, self._spec.head_dim, self._spec.k_bits, self._spec.v_bits
+        )
+        ids_tuple = self._slab_ids(sealed_block_ids, destination=False)
+        num_blks = len(ids_tuple)
+        slab = (
+            out_slab
+            if out_slab is not None
+            else torch.zeros((num_blks, sp_bytes), dtype=torch.uint8, device=buf.sealed_k.device)
+        )
+        if num_blks > 0:
+            used_cuda = False
+            if buf.sealed_k.device.type == "cuda":
+                from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+                if cuda_kernels.is_available() and cuda_kernels.has_tiled_sphere():
+                    ids32 = sealed_block_ids.to(
+                        device=buf.sealed_k.device, dtype=torch.int32
+                    ).contiguous()
+                    cuda_kernels.sealkv_superpage_pack(
+                        buf.sealed_k,
+                        buf.sealed_v,
+                        ids32,
+                        slab,
+                        num_kv_heads=self._spec.num_kv_heads,
+                        k_rec_bytes=k_rec,
+                        v_rec_bytes=v_rec,
+                        superpage_bytes=sp_bytes,
+                    )
+                    used_cuda = True
+            if not used_cuda:
+                ids_long = sealed_block_ids.long()
+                k_sel = buf.sealed_k[ids_long]  # [N, H_kv, k_rec]
+                v_sel = buf.sealed_v[ids_long]  # [N, H_kv, v_rec]
+                interleaved = torch.cat((k_sel, v_sel), dim=-1).reshape(num_blks, payload)
+                slab[:, :payload].copy_(interleaved)
+                if sp_bytes > payload:
+                    slab[:, payload:].zero_()
+
+        desc = SuperPageV2Descriptor(
+            layer_id=layer_id,
+            codec=self._spec.codec,
+            k_bits=self._spec.k_bits,
+            v_bits=self._spec.v_bits,
+            block_ids=ids_tuple,
+            k_rec_bytes=k_rec,
+            v_rec_bytes=v_rec,
+            payload_bytes=payload,
+            superpage_bytes=sp_bytes,
+            fingerprint=self.fingerprint,
+        )
+        return slab, desc
+
+    def unpack_superpage_v2(
+        self,
+        layer_id: int,
+        superpage_slab: Tensor,
+        dst_sealed_block_ids: Tensor,
+        descriptor: SuperPageV2Descriptor,
+    ) -> None:
+        """Unpack interleaved K+V SuperPageV2 slabs directly into paged sealed VRAM blocks."""
+        buf = self.buffers(layer_id)
+        num_blks = len(self._slab_ids(dst_sealed_block_ids, destination=True))
+        if (
+            descriptor.codec != self._spec.codec
+            or descriptor.fingerprint != self.fingerprint
+            or descriptor.layer_id != layer_id
+            or len(descriptor.block_ids) != num_blks
+        ):
+            raise ValueError("incompatible SealKV SuperPageV2 descriptor")
+        if num_blks == 0:
+            return
+        if buf.sealed_k.device.type == "cuda":
+            from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+            if cuda_kernels.is_available() and cuda_kernels.has_tiled_sphere():
+                torch = require_torch(capability="sealkv")
+                ids32 = dst_sealed_block_ids.to(
+                    device=buf.sealed_k.device, dtype=torch.int32
+                ).contiguous()
+                cuda_kernels.sealkv_superpage_unpack(
+                    superpage_slab.contiguous(),
+                    ids32,
+                    buf.sealed_k,
+                    buf.sealed_v,
+                    num_kv_heads=self._spec.num_kv_heads,
+                    k_rec_bytes=descriptor.k_rec_bytes,
+                    v_rec_bytes=descriptor.v_rec_bytes,
+                    superpage_bytes=descriptor.superpage_bytes,
+                )
+                return
+        ids_long = dst_sealed_block_ids.long()
+        kv_stride = descriptor.k_rec_bytes + descriptor.v_rec_bytes
+        views = superpage_slab[:, : descriptor.payload_bytes].reshape(
+            num_blks, self._spec.num_kv_heads, kv_stride
+        )
+        buf.sealed_k[ids_long] = views[:, :, : descriptor.k_rec_bytes]
+        buf.sealed_v[ids_long] = views[:, :, descriptor.k_rec_bytes :]
+
 
 def sealkv_cold_smem_attention(
     q: Tensor,
@@ -2125,3 +2567,135 @@ def sealkv_cold_smem_attention(
             out_m[b].copy_(m_c.to(q.device))
             out_l[b].copy_(l_c.to(q.device))
     return out_t, out_m, out_l
+
+
+def sealkv_cold_smem_attention_v2(
+    q: Tensor,
+    cold_superpage_slab: Tensor,
+    cold_slot_ids: Tensor,
+    cold_counts: Tensor,
+    signs: Tensor,
+    *,
+    num_kv_heads: int,
+    k_bits: int,
+    v_bits: int,
+    scale: float,
+    codec: str = SEALKV_K4V2_CODEC,
+    hot_o: Tensor | None = None,
+    hot_m: Tensor | None = None,
+    hot_l: Tensor | None = None,
+    out: Tensor | None = None,
+    out_m: Tensor | None = None,
+    out_l: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """FlashCore v2 GQA-tiled, register-prefetched Cold UVA SuperPageV2 attention + merge."""
+    torch = require_torch(capability="sealkv")
+    batch, num_heads, head_dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
+    out_t = out if out is not None else torch.empty_like(q)
+    out_m_t = (
+        out_m
+        if out_m is not None
+        else torch.empty((batch, num_heads), dtype=torch.float32, device=q.device)
+    )
+    out_l_t = (
+        out_l
+        if out_l is not None
+        else torch.empty((batch, num_heads), dtype=torch.float32, device=q.device)
+    )
+    sp_bytes = int(cold_superpage_slab.shape[-1])
+    paired = codec == SEALKV_V2_K4V2_CODEC
+    k_fmt = k_bits + 100 if paired else k_bits
+    v_fmt = v_bits + 100 if paired else v_bits
+
+    if q.device.type == "cuda":
+        from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+        if cuda_kernels.is_available() and cuda_kernels.has_tiled_sphere():
+            cuda_kernels.sealkv_cold_smem_attention_v2(
+                q.contiguous(),
+                cold_superpage_slab.contiguous(),
+                cold_slot_ids.to(device=q.device, dtype=torch.int32).contiguous(),
+                cold_counts.to(device=q.device, dtype=torch.int32).contiguous(),
+                signs.to(device=q.device, dtype=torch.float32).contiguous(),
+                out_t,
+                num_kv_heads=num_kv_heads,
+                superpage_bytes=sp_bytes,
+                k_format=k_fmt,
+                v_format=v_fmt,
+                scale=scale,
+                hot_o=hot_o.contiguous() if hot_o is not None else None,
+                hot_m=hot_m.contiguous() if hot_m is not None else None,
+                hot_l=hot_l.contiguous() if hot_l is not None else None,
+                out_m=out_m_t,
+                out_l=out_l_t,
+            )
+            return out_t, out_m_t, out_l_t
+
+    # Exact PyTorch CPU fallback
+    k_rec = sealkv_record_bytes(head_dim, k_bits)
+    v_rec = sealkv_record_bytes(head_dim, v_bits)
+    kv_stride = k_rec + v_rec
+    payload = num_kv_heads * kv_stride
+    group_size = num_heads // num_kv_heads
+    slots_cpu = cold_slot_ids.detach().cpu()
+    counts_cpu = cold_counts.detach().cpu()
+    slab_cpu = cold_superpage_slab.detach().cpu()
+    signs_cpu = signs.detach().cpu().float()
+    for b in range(batch):
+        n_cold = int(counts_cpu[b].item())
+        valid_slots = [
+            int(slots_cpu[b, i].item())
+            for i in range(min(n_cold, int(slots_cpu.shape[1])))
+            if int(slots_cpu[b, i].item()) >= 0
+        ]
+        if not valid_slots:
+            if hot_o is not None and hot_m is not None and hot_l is not None:
+                if hot_o is not out_t:
+                    out_t[b].copy_(hot_o[b].to(out_t.dtype))
+                out_m_t[b].copy_(hot_m[b])
+                out_l_t[b].copy_(hot_l[b])
+            else:
+                out_t[b].zero_()
+                out_m_t[b].fill_(float("-inf"))
+                out_l_t[b].zero_()
+            continue
+        sp_views = slab_cpu[valid_slots, :payload].reshape(
+            len(valid_slots), num_kv_heads, kv_stride
+        )
+        k_slice = sp_views[:, :, :k_rec].contiguous()
+        v_slice = sp_views[:, :, k_rec:].contiguous()
+        k_un = sealkv_unseal_reference(
+            k_slice, signs_cpu, head_dim=head_dim, bits=k_bits, codec=codec, dtype=torch.float32
+        ).reshape(-1, num_kv_heads, head_dim)
+        v_un = sealkv_unseal_reference(
+            v_slice, signs_cpu, head_dim=head_dim, bits=v_bits, codec=codec, dtype=torch.float32
+        ).reshape(-1, num_kv_heads, head_dim)
+        k_exp = k_un.repeat_interleave(group_size, dim=1)
+        v_exp = v_un.repeat_interleave(group_size, dim=1)
+        qb = q[b].detach().cpu().float() * scale
+        scores = torch.einsum("hd,thd->ht", qb, k_exp)
+        m_c = scores.max(dim=-1).values
+        p_c = torch.exp(scores - m_c.unsqueeze(-1))
+        l_c = p_c.sum(dim=-1)
+        o_c = torch.einsum("ht,thd->hd", p_c, v_exp)
+        if hot_o is not None and hot_m is not None and hot_l is not None:
+            hm = hot_m[b].detach().cpu().float()
+            hl = hot_l[b].detach().cpu().float()
+            ho = hot_o[b].detach().cpu().float()
+            m_tot = torch.maximum(hm, m_c)
+            wh = torch.where(hl > 0, torch.exp(hm - m_tot), torch.zeros_like(hm))
+            wc = torch.where(l_c > 0, torch.exp(m_c - m_tot), torch.zeros_like(l_c))
+            l_tot = hl * wh + l_c * wc
+            merged = (ho * (hl * wh).unsqueeze(-1) + o_c * wc.unsqueeze(-1)) / l_tot.clamp(
+                min=1e-12
+            ).unsqueeze(-1)
+            out_t[b].copy_(merged.to(device=q.device, dtype=out_t.dtype))
+            out_m_t[b].copy_(m_tot.to(q.device))
+            out_l_t[b].copy_(l_tot.to(q.device))
+        else:
+            out_t[b].copy_(
+                (o_c / l_c.clamp(min=1e-12).unsqueeze(-1)).to(device=q.device, dtype=out_t.dtype)
+            )
+            out_m_t[b].copy_(m_c.to(q.device))
+            out_l_t[b].copy_(l_c.to(q.device))
+    return out_t, out_m_t, out_l_t

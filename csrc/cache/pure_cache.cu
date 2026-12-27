@@ -1,11 +1,14 @@
-/* PureCache: GPU-Resident S3-FIFO + 4-bit Count-Min Sketch + Device Pin Bitmask
+/* PureCache v2: Sharded Lock-Free GPU-Resident S3-FIFO + 4-bit CMS + Device Pin Bitmask
  * Unified Multi-Object Slot Table (KV_PAGE, GDN_CKPT, MOE_EXPERT, DENSE_TILE).
  *
- * Inspired by MiniMax-AI/MFlashKV PureLRU (MIT License), extended to SM 80+ with:
- *   1. Scan-resistant S3-FIFO (10% Probation / 90% Protected rings) + 64 KiB 4-bit CMS ghost filter
- *   2. Atomic device pin bitmask (pinned slots for Sink/Window/Active-IO/Shared Experts never evicted)
- *   3. Backward-shift (Algorithm R) open-addressing hash table (0 tombstones, O(1) under infinite churn)
- *   4. 100% CUDA-Graph-safe (zero host allocations, zero host-device sync inside step)
+ * FlashCore v2 upgrades over v1:
+ *   1. Sharded lock-free admission: S=16 (cap>=4096), S=8 (cap>=128), S=1 (cap<128).
+ *      Each shard owns its own hash table, prob/prot rings, CMS, and disjoint slot slice so
+ *      pure_cache_admit_sharded_kernel<<<S, 32>>> runs S parallel admissions with 0 locks!
+ *   2. Read-only 1-pass ayaka_pure_cache_probe_bitmask (< 3 us) for Sphere Adaptive Cache Bonus.
+ *   3. AYAKA_CACHE_ADMIT_GHOST_BYPASS policy: 1-hit cold scans record into 4-bit CMS and return
+ *      slot = -2 (UVA bypass, 0 HBM evictions!); proven Ghost Hits admit into Protected HBM!
+ *   4. 100% CUDA-Graph-safe, backwards-compatible with ayaka_pure_cache_step.
  */
 
 #include "ayaka_kernels.h"
@@ -19,35 +22,41 @@
 namespace {
 
 constexpr uint64_t kEmptyKey = 0xFFFFFFFFFFFFFFFFULL;
-constexpr uint32_t kCmsBuckets = 65536u;       // 65536 nibbles = 32 KiB per hash row
-constexpr uint32_t kCmsMask = kCmsBuckets - 1u;
-constexpr uint32_t kCmsRows = 2u;              // 2 * 32 KiB = 64 KiB total 4-bit CMS
+constexpr uint32_t kCmsBucketsPerShard = 8192u;  // 8192 nibbles = 4 KiB/row * 2 rows = 8 KiB/shard
+constexpr uint32_t kCmsMask = kCmsBucketsPerShard - 1u;
+constexpr uint32_t kCmsRows = 2u;
+constexpr uint32_t kCmsBytesPerShard = kCmsRows * (kCmsBucketsPerShard >> 1);  // 8 KiB
 constexpr uint8_t kQueueFree = 0u;
 constexpr uint8_t kQueueProb = 1u;
 constexpr uint8_t kQueueProt = 2u;
 constexpr uint8_t kMaxFreq = 3u;
+constexpr int32_t kMaxShards = 16;
+
+constexpr int32_t kMetaStride = 16;  // 64B cacheline-aligned per shard; meta[8] = cms_ops
 
 struct PureCacheDeviceState {
-    uint64_t* ht_keys;       // [table_size]
-    int32_t* ht_slots;       // [table_size]
+    uint64_t* ht_keys;       // [num_shards * shard_table_size]
+    int32_t* ht_slots;       // [num_shards * shard_table_size]
     uint64_t* slot_keys;     // [capacity]
     uint8_t* slot_freq;      // [capacity]
     uint8_t* slot_queue;     // [capacity]
     uint32_t* pinned_mask;   // [(capacity + 31) / 32]
     int32_t* prob_ring;      // [capacity]
     int32_t* prot_ring;      // [capacity]
-    int32_t* miss_indices;   // [max_batch_scratch] compacted miss indices from Stage 1
-    uint8_t* cms_nibbles;    // [kCmsRows * (kCmsBuckets / 2)] = 64 KiB
-    int32_t* meta;           // [0]=next_free, [1]=prob_head, [2]=prob_tail, [3]=prob_count,
-                             // [4]=prot_head, [5]=prot_tail, [6]=prot_count, [7]=miss_count
+    int32_t* miss_indices;   // [num_shards * shard_scratch_cap]
+    uint8_t* cms_nibbles;    // [num_shards * kCmsBytesPerShard]
+    int32_t* meta;           // [num_shards * kMetaStride]
     int32_t capacity;
-    int32_t prob_limit;
-    int32_t scratch_cap;
-    uint32_t table_mask;
+    int32_t num_shards;
+    int32_t shard_scratch_cap;
+    uint32_t shard_table_size;
+    uint32_t shard_table_mask;
+    int32_t shard_base[kMaxShards];
+    int32_t shard_cap[kMaxShards];
+    int32_t shard_prob_limit[kMaxShards];
 };
 
 struct PureCacheHandle {
-    PureCacheDeviceState* d_state;
     PureCacheDeviceState h_state;
     int32_t device_id;
 };
@@ -66,18 +75,25 @@ __device__ __forceinline__ uint64_t mix64_alt(uint64_t x) {
     return x ^ (x >> 32);
 }
 
+__device__ __forceinline__ int32_t shard_of(uint64_t key, int32_t num_shards) {
+    if (num_shards <= 1) {
+        return 0;
+    }
+    return static_cast<int32_t>((mix64(key) >> 56) & static_cast<uint64_t>(num_shards - 1));
+}
+
 __device__ __forceinline__ bool is_slot_pinned(const uint32_t* pinned_mask, int32_t slot) {
     return ((pinned_mask[slot >> 5] >> (slot & 31)) & 1u) != 0u;
 }
 
 __device__ __forceinline__ uint8_t cms_get_4bit(const uint8_t* cms, uint32_t row, uint32_t bucket) {
-    uint32_t byte_idx = row * (kCmsBuckets >> 1) + (bucket >> 1);
+    uint32_t byte_idx = row * (kCmsBucketsPerShard >> 1) + (bucket >> 1);
     uint8_t packed = cms[byte_idx];
     return (bucket & 1u) ? (packed >> 4) : (packed & 0x0Fu);
 }
 
 __device__ __forceinline__ void cms_inc_4bit(uint8_t* cms, uint32_t row, uint32_t bucket) {
-    uint32_t byte_idx = row * (kCmsBuckets >> 1) + (bucket >> 1);
+    uint32_t byte_idx = row * (kCmsBucketsPerShard >> 1) + (bucket >> 1);
     uint8_t packed = cms[byte_idx];
     if (bucket & 1u) {
         uint8_t hi = packed >> 4;
@@ -95,9 +111,7 @@ __device__ __forceinline__ void cms_inc_4bit(uint8_t* cms, uint32_t row, uint32_
 __device__ __forceinline__ bool cms_is_ghost_hit(const uint8_t* cms, uint64_t key) {
     uint32_t b0 = static_cast<uint32_t>(mix64(key)) & kCmsMask;
     uint32_t b1 = static_cast<uint32_t>(mix64_alt(key)) & kCmsMask;
-    uint8_t c0 = cms_get_4bit(cms, 0u, b0);
-    uint8_t c1 = cms_get_4bit(cms, 1u, b1);
-    return (c0 > 0u && c1 > 0u);
+    return (cms_get_4bit(cms, 0u, b0) > 0u && cms_get_4bit(cms, 1u, b1) > 0u);
 }
 
 __device__ __forceinline__ void cms_record_evict(uint8_t* cms, uint64_t key) {
@@ -185,12 +199,13 @@ __device__ __forceinline__ void ht_delete_backward_shift(
 
 __global__ void pure_cache_init_kernel(PureCacheDeviceState st) {
     uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
-    uint32_t table_size = st.table_mask + 1u;
-    for (uint32_t i = tid; i < table_size; i += gridDim.x * blockDim.x) {
+    uint32_t stride = gridDim.x * blockDim.x;
+    uint32_t total_ht = static_cast<uint32_t>(st.num_shards) * st.shard_table_size;
+    for (uint32_t i = tid; i < total_ht; i += stride) {
         st.ht_keys[i] = kEmptyKey;
         st.ht_slots[i] = -1;
     }
-    for (int32_t i = static_cast<int32_t>(tid); i < st.capacity; i += static_cast<int32_t>(gridDim.x * blockDim.x)) {
+    for (int32_t i = static_cast<int32_t>(tid); i < st.capacity; i += static_cast<int32_t>(stride)) {
         st.slot_keys[i] = kEmptyKey;
         st.slot_freq[i] = 0u;
         st.slot_queue[i] = kQueueFree;
@@ -198,82 +213,93 @@ __global__ void pure_cache_init_kernel(PureCacheDeviceState st) {
         st.prot_ring[i] = 0;
     }
     int32_t mask_words = (st.capacity + 31) >> 5;
-    for (int32_t i = static_cast<int32_t>(tid); i < mask_words; i += static_cast<int32_t>(gridDim.x * blockDim.x)) {
+    for (int32_t i = static_cast<int32_t>(tid); i < mask_words; i += static_cast<int32_t>(stride)) {
         st.pinned_mask[i] = 0u;
     }
-    uint32_t cms_bytes = kCmsRows * (kCmsBuckets >> 1);
-    for (uint32_t i = tid; i < cms_bytes; i += gridDim.x * blockDim.x) {
+    uint32_t total_cms = static_cast<uint32_t>(st.num_shards) * kCmsBytesPerShard;
+    for (uint32_t i = tid; i < total_cms; i += stride) {
         st.cms_nibbles[i] = 0u;
     }
-    if (tid == 0u) {
-        for (int i = 0; i < 8; ++i) {
-            st.meta[i] = 0;
-        }
+    int32_t total_meta = st.num_shards * kMetaStride;
+    for (int32_t i = static_cast<int32_t>(tid); i < total_meta; i += static_cast<int32_t>(stride)) {
+        st.meta[i] = 0;
     }
 }
 
-/* Stage 1: Fully parallel lookup across all n_keys with warp-coalesced miss compaction.
- * Hits update saturating frequency (and optional pin bit) directly with zero serialization.
- */
-__global__ void pure_cache_lookup_kernel(
+/* Read-only 1-pass residency probe (< 3 us): never mutates frequencies, rings, or CMS. */
+__global__ void pure_cache_probe_bitmask_kernel(
+    PureCacheDeviceState st,
+    const uint64_t* __restrict__ keys_in,
+    int32_t n_keys,
+    uint8_t* __restrict__ is_resident_out
+) {
+    int32_t i = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n_keys) {
+        return;
+    }
+    uint64_t key = keys_in[i];
+    if (key == kEmptyKey) {
+        is_resident_out[i] = 0u;
+        return;
+    }
+    int32_t sid = shard_of(key, st.num_shards);
+    const uint64_t* ht_k = st.ht_keys + static_cast<size_t>(sid) * st.shard_table_size;
+    const int32_t* ht_s = st.ht_slots + static_cast<size_t>(sid) * st.shard_table_size;
+    is_resident_out[i] = (ht_find_slot(ht_k, ht_s, st.shard_table_mask, key) >= 0) ? 1u : 0u;
+}
+
+/* Stage 1: Fully parallel sharded lookup with per-shard miss compaction. */
+__global__ void pure_cache_lookup_sharded_kernel(
     PureCacheDeviceState st,
     const uint64_t* __restrict__ keys_in,
     int32_t n_keys,
     int32_t* __restrict__ slots_out,
     uint8_t* __restrict__ is_hit_out,
+    int32_t* __restrict__ num_evicted_out,
     int32_t pin_on_hit
 ) {
     int32_t i = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
-    bool is_miss = false;
-    if (i < n_keys) {
-        uint64_t key = keys_in[i];
-        if (key == kEmptyKey) {
-            slots_out[i] = -1;
-            is_hit_out[i] = 0u;
-        } else {
-            int32_t slot = ht_find_slot(st.ht_keys, st.ht_slots, st.table_mask, key);
-            if (slot >= 0) {
-                slots_out[i] = slot;
-                is_hit_out[i] = 1u;
-                uint8_t f = st.slot_freq[slot];
-                if (f < kMaxFreq) {
-                    st.slot_freq[slot] = static_cast<uint8_t>(f + 1u);
-                }
-                if (pin_on_hit) {
-                    atomicOr(&st.pinned_mask[slot >> 5], 1u << (slot & 31));
-                }
-            } else {
-                slots_out[i] = -1;
-                is_hit_out[i] = 0u;
-                is_miss = true;
-            }
-        }
+    if (i == 0 && num_evicted_out != nullptr) {
+        num_evicted_out[0] = 0;
     }
-    // Warp-aggregated atomic compaction of miss indices into st.miss_indices
-    uint32_t miss_mask = __ballot_sync(0xFFFFFFFFu, is_miss);
-    if (miss_mask != 0u) {
-        int lane = threadIdx.x & 31;
-        int leader = __ffs(miss_mask) - 1;
-        int warp_misses = __popc(miss_mask);
-        int base = 0;
-        if (lane == leader) {
-            base = atomicAdd(&st.meta[7], warp_misses);
+    if (i >= n_keys) {
+        return;
+    }
+    uint64_t key = keys_in[i];
+    if (key == kEmptyKey) {
+        slots_out[i] = -1;
+        is_hit_out[i] = 0u;
+        return;
+    }
+    int32_t sid = shard_of(key, st.num_shards);
+    const uint64_t* ht_k = st.ht_keys + static_cast<size_t>(sid) * st.shard_table_size;
+    const int32_t* ht_s = st.ht_slots + static_cast<size_t>(sid) * st.shard_table_size;
+    int32_t slot = ht_find_slot(ht_k, ht_s, st.shard_table_mask, key);
+    if (slot >= 0) {
+        slots_out[i] = slot;
+        is_hit_out[i] = 1u;
+        uint8_t f = st.slot_freq[slot];
+        if (f < kMaxFreq) {
+            st.slot_freq[slot] = static_cast<uint8_t>(f + 1u);
         }
-        base = __shfl_sync(0xFFFFFFFFu, base, leader);
-        if (is_miss) {
-            int offset = __popc(miss_mask & ((1u << lane) - 1u));
-            int pos = base + offset;
-            if (pos < st.scratch_cap) {
-                st.miss_indices[pos] = i;
-            }
+        if (pin_on_hit) {
+            atomicOr(&st.pinned_mask[slot >> 5], 1u << (slot & 31));
+        }
+    } else {
+        slots_out[i] = -1;
+        is_hit_out[i] = 0u;
+        int32_t pos = atomicAdd(&st.meta[sid * kMetaStride + 7], 1);
+        if (pos < st.shard_scratch_cap) {
+            st.miss_indices[static_cast<size_t>(sid) * st.shard_scratch_cap + pos] = i;
         }
     }
 }
 
-/* Stage 2: S3-FIFO miss admission + pin-aware eviction + CMS ghost filter.
- * Scans ONLY compacted misses (0 work on 100% hit!).
+/* Stage 2: S-way parallel lock-free S3-FIFO admission (1 warp per shard, 0 cross-shard locks!).
+ * Lane 0 executes shard admission; all 32 lanes cooperate on periodic 4-bit CMS halving so
+ * long-running sessions never saturate GHOST_BYPASS counters.
  */
-__global__ void pure_cache_admit_kernel(
+__global__ void pure_cache_admit_sharded_kernel(
     PureCacheDeviceState st,
     const uint64_t* __restrict__ keys_in,
     int32_t n_keys,
@@ -282,60 +308,76 @@ __global__ void pure_cache_admit_kernel(
     uint64_t* __restrict__ evicted_keys_out,
     int32_t* __restrict__ evicted_slots_out,
     int32_t* __restrict__ num_evicted_out,
-    int32_t pin_on_admit
+    int32_t pin_on_admit,
+    int32_t admit_policy
 ) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) {
+    const int32_t sid = static_cast<int32_t>(blockIdx.x);
+    if (sid >= st.num_shards) {
         return;
     }
-    int32_t miss_count = st.meta[7];
-    st.meta[7] = 0;
-    if (miss_count <= 0) {
-        if (num_evicted_out) {
-            num_evicted_out[0] = 0;
-        }
-        return;
+    __shared__ int32_t s_do_decay;
+    if (threadIdx.x == 0) {
+        s_do_decay = 0;
     }
-    bool overflowed = (miss_count > st.scratch_cap);
-    int32_t loop_end = overflowed ? n_keys : miss_count;
+    __syncwarp();
 
-    int32_t cap = st.capacity;
-    int32_t prob_limit = st.prob_limit;
-    int32_t next_free = st.meta[0];
-    int32_t prob_head = st.meta[1];
-    int32_t prob_tail = st.meta[2];
-    int32_t prob_count = st.meta[3];
-    int32_t prot_head = st.meta[4];
-    int32_t prot_tail = st.meta[5];
-    int32_t prot_count = st.meta[6];
-    int32_t num_evicted = 0;
+    uint8_t* cms = st.cms_nibbles + static_cast<size_t>(sid) * kCmsBytesPerShard;
+
+    if (threadIdx.x == 0) {
+    int32_t* meta = st.meta + sid * kMetaStride;
+    int32_t miss_count = meta[7];
+    meta[7] = 0;
+    if (miss_count > 0) {
+
+    const bool overflowed = (miss_count > st.shard_scratch_cap);
+    const int32_t loop_end = overflowed ? n_keys : miss_count;
+    const int32_t* miss_list = st.miss_indices + static_cast<size_t>(sid) * st.shard_scratch_cap;
+
+    const int32_t base = st.shard_base[sid];
+    const int32_t cap = st.shard_cap[sid];
+    const int32_t prob_limit = st.shard_prob_limit[sid];
+    uint64_t* ht_k = st.ht_keys + static_cast<size_t>(sid) * st.shard_table_size;
+    int32_t* ht_s = st.ht_slots + static_cast<size_t>(sid) * st.shard_table_size;
+    int32_t* prob_ring = st.prob_ring + base;
+    int32_t* prot_ring = st.prot_ring + base;
+
+    int32_t next_free = meta[0];
+    int32_t prob_head = meta[1];
+    int32_t prob_tail = meta[2];
+    int32_t prob_count = meta[3];
+    int32_t prot_head = meta[4];
+    int32_t prot_tail = meta[5];
+    int32_t prot_count = meta[6];
+    int32_t cms_ops = meta[8];
+    const int32_t decay_period = (cap * 2 > 512) ? (cap * 2) : 512;
 
     auto push_prob = [&](int32_t slot) {
-        st.prob_ring[prob_tail] = slot;
+        prob_ring[prob_tail] = slot;
         prob_tail = (prob_tail + 1 == cap) ? 0 : (prob_tail + 1);
         prob_count += 1;
         st.slot_queue[slot] = kQueueProb;
     };
     auto pop_prob = [&]() -> int32_t {
-        int32_t slot = st.prob_ring[prob_head];
+        int32_t slot = prob_ring[prob_head];
         prob_head = (prob_head + 1 == cap) ? 0 : (prob_head + 1);
         prob_count -= 1;
         return slot;
     };
     auto push_prot = [&](int32_t slot) {
-        st.prot_ring[prot_tail] = slot;
+        prot_ring[prot_tail] = slot;
         prot_tail = (prot_tail + 1 == cap) ? 0 : (prot_tail + 1);
         prot_count += 1;
         st.slot_queue[slot] = kQueueProt;
     };
     auto pop_prot = [&]() -> int32_t {
-        int32_t slot = st.prot_ring[prot_head];
+        int32_t slot = prot_ring[prot_head];
         prot_head = (prot_head + 1 == cap) ? 0 : (prot_head + 1);
         prot_count -= 1;
         return slot;
     };
 
     for (int32_t m = 0; m < loop_end; ++m) {
-        int32_t i = overflowed ? m : st.miss_indices[m];
+        int32_t i = overflowed ? m : miss_list[m];
         if (is_hit_out[i] != 0u) {
             continue;
         }
@@ -343,8 +385,12 @@ __global__ void pure_cache_admit_kernel(
         if (key == kEmptyKey) {
             continue;
         }
-        // Check if an earlier miss in this same batch already admitted this key
-        int32_t existing = ht_find_slot(st.ht_keys, st.ht_slots, st.table_mask, key);
+        if (overflowed && shard_of(key, st.num_shards) != sid) {
+            continue;
+        }
+
+        // Duplicate miss in the same batch already admitted by an earlier iteration
+        int32_t existing = ht_find_slot(ht_k, ht_s, st.shard_table_mask, key);
         if (existing >= 0) {
             slots_out[i] = existing;
             uint8_t f = st.slot_freq[existing];
@@ -354,14 +400,23 @@ __global__ void pure_cache_admit_kernel(
             continue;
         }
 
+        bool ghost_hit = cms_is_ghost_hit(cms, key);
+
+        // FlashCore v2 Ghost-Bypass policy: 1-hit scan stays in UVA SMEM (0 HBM evictions!)
+        if (admit_policy == AYAKA_CACHE_ADMIT_GHOST_BYPASS && !ghost_hit) {
+            cms_record_evict(cms, key);
+            cms_ops += 1;
+            slots_out[i] = AYAKA_PURE_CACHE_SLOT_UVA_BYPASS;
+            continue;
+        }
+
         int32_t slot = -1;
         uint64_t victim_key = kEmptyKey;
 
         if (next_free < cap) {
-            slot = next_free;
+            slot = base + next_free;
             next_free += 1;
         } else {
-            // S3-FIFO eviction loop bounded to guarantee termination even if all slots are pinned
             int32_t max_probes = cap * 4 + 16;
             for (int32_t tries = 0; tries < max_probes && slot < 0; ++tries) {
                 bool try_prob = (prob_count > 0) && (prob_count >= prob_limit || prot_count == 0);
@@ -377,8 +432,9 @@ __global__ void pure_cache_admit_kernel(
                         push_prot(cand);
                     } else {
                         victim_key = st.slot_keys[cand];
-                        cms_record_evict(st.cms_nibbles, victim_key);
-                        ht_delete_backward_shift(st.ht_keys, st.ht_slots, st.table_mask, victim_key);
+                        cms_record_evict(cms, victim_key);
+                        cms_ops += 1;
+                        ht_delete_backward_shift(ht_k, ht_s, st.shard_table_mask, victim_key);
                         slot = cand;
                     }
                 } else if (prot_count > 0) {
@@ -393,7 +449,7 @@ __global__ void pure_cache_admit_kernel(
                         push_prot(cand);
                     } else {
                         victim_key = st.slot_keys[cand];
-                        ht_delete_backward_shift(st.ht_keys, st.ht_slots, st.table_mask, victim_key);
+                        ht_delete_backward_shift(ht_k, ht_s, st.shard_table_mask, victim_key);
                         slot = cand;
                     }
                 } else {
@@ -403,45 +459,55 @@ __global__ void pure_cache_admit_kernel(
         }
 
         if (slot < 0) {
-            // All slots are pinned; caller observes slot == -1 for overflow handling
             slots_out[i] = -1;
             continue;
         }
 
-        if (victim_key != kEmptyKey) {
-            if (evicted_keys_out) {
-                evicted_keys_out[num_evicted] = victim_key;
+        if (victim_key != kEmptyKey && num_evicted_out != nullptr) {
+            int32_t ev_pos = atomicAdd(num_evicted_out, 1);
+            if (ev_pos < n_keys) {
+                if (evicted_keys_out) evicted_keys_out[ev_pos] = victim_key;
+                if (evicted_slots_out) evicted_slots_out[ev_pos] = slot;
             }
-            if (evicted_slots_out) {
-                evicted_slots_out[num_evicted] = slot;
-            }
-            num_evicted += 1;
         }
 
-        bool ghost_hit = cms_is_ghost_hit(st.cms_nibbles, key);
         st.slot_keys[slot] = key;
         st.slot_freq[slot] = 0u;
-        ht_insert(st.ht_keys, st.ht_slots, st.table_mask, key, slot);
+        ht_insert(ht_k, ht_s, st.shard_table_mask, key, slot);
         if (ghost_hit) {
             push_prot(slot);
         } else {
             push_prob(slot);
         }
         if (pin_on_admit) {
-            st.pinned_mask[slot >> 5] |= (1u << (slot & 31));
+            atomicOr(&st.pinned_mask[slot >> 5], 1u << (slot & 31));
         }
         slots_out[i] = slot;
     }
 
-    st.meta[0] = next_free;
-    st.meta[1] = prob_head;
-    st.meta[2] = prob_tail;
-    st.meta[3] = prob_count;
-    st.meta[4] = prot_head;
-    st.meta[5] = prot_tail;
-    st.meta[6] = prot_count;
-    if (num_evicted_out) {
-        num_evicted_out[0] = num_evicted;
+    meta[0] = next_free;
+    meta[1] = prob_head;
+    meta[2] = prob_tail;
+    meta[3] = prob_count;
+    meta[4] = prot_head;
+    meta[5] = prot_tail;
+    meta[6] = prot_count;
+    if (cms_ops >= decay_period) {
+        meta[8] = 0;
+        s_do_decay = 1;
+    } else {
+        meta[8] = cms_ops;
+    }
+    }  // if (miss_count > 0)
+    }  // if (threadIdx.x == 0)
+
+    __syncwarp();
+    if (s_do_decay) {
+        uint32_t* cms32 = reinterpret_cast<uint32_t*>(cms);
+        constexpr uint32_t kCmsWords = kCmsBytesPerShard >> 2;
+        for (uint32_t w = threadIdx.x; w < kCmsWords; w += 32u) {
+            cms32[w] = (cms32[w] >> 1) & 0x77777777u;
+        }
     }
 }
 
@@ -502,38 +568,62 @@ AYAKA_API int32_t ayaka_pure_cache_create(
         return -3;
     }
     h->device_id = device_id;
-    uint32_t table_size = next_pow2_u32(static_cast<uint32_t>(capacity) * 2u);
-    int32_t prob_limit = std::max(1, static_cast<int32_t>(std::lround(capacity * probation_ratio)));
-    if (prob_limit >= capacity) {
-        prob_limit = capacity - 1;
+
+    int32_t num_shards = 1;
+    if (capacity >= 4096) {
+        num_shards = 16;
+    } else if (capacity >= 128) {
+        num_shards = 8;
     }
+
     PureCacheDeviceState& st = h->h_state;
     st.capacity = capacity;
-    st.prob_limit = prob_limit;
-    st.scratch_cap = std::max(capacity, 16384);
-    st.table_mask = table_size - 1u;
+    st.num_shards = num_shards;
+    int32_t max_shard_cap = 0;
+    int32_t offset = 0;
+    for (int32_t s = 0; s < num_shards; ++s) {
+        int32_t sc = capacity / num_shards + (s < (capacity % num_shards) ? 1 : 0);
+        st.shard_base[s] = offset;
+        st.shard_cap[s] = sc;
+        int32_t pl = std::max(1, static_cast<int32_t>(std::lround(sc * probation_ratio)));
+        if (pl >= sc) pl = std::max(1, sc - 1);
+        st.shard_prob_limit[s] = pl;
+        max_shard_cap = std::max(max_shard_cap, sc);
+        offset += sc;
+    }
+    for (int32_t s = num_shards; s < kMaxShards; ++s) {
+        st.shard_base[s] = 0;
+        st.shard_cap[s] = 0;
+        st.shard_prob_limit[s] = 1;
+    }
 
-    int32_t mask_words = (capacity + 31) >> 5;
-    size_t cms_bytes = static_cast<size_t>(kCmsRows) * (kCmsBuckets >> 1);
+    st.shard_table_size = next_pow2_u32(static_cast<uint32_t>(max_shard_cap) * 2u);
+    st.shard_table_mask = st.shard_table_size - 1u;
+    st.shard_scratch_cap = std::max(max_shard_cap * 2, 2048);
+
+    size_t total_ht = static_cast<size_t>(num_shards) * st.shard_table_size;
+    size_t mask_words = static_cast<size_t>((capacity + 31) >> 5);
+    size_t total_cms = static_cast<size_t>(num_shards) * kCmsBytesPerShard;
+    size_t total_scratch = static_cast<size_t>(num_shards) * st.shard_scratch_cap;
 
     bool ok = true;
-    ok = ok && (cudaMalloc(&st.ht_keys, static_cast<size_t>(table_size) * sizeof(uint64_t)) == cudaSuccess);
-    ok = ok && (cudaMalloc(&st.ht_slots, static_cast<size_t>(table_size) * sizeof(int32_t)) == cudaSuccess);
+    ok = ok && (cudaMalloc(&st.ht_keys, total_ht * sizeof(uint64_t)) == cudaSuccess);
+    ok = ok && (cudaMalloc(&st.ht_slots, total_ht * sizeof(int32_t)) == cudaSuccess);
     ok = ok && (cudaMalloc(&st.slot_keys, static_cast<size_t>(capacity) * sizeof(uint64_t)) == cudaSuccess);
     ok = ok && (cudaMalloc(&st.slot_freq, static_cast<size_t>(capacity) * sizeof(uint8_t)) == cudaSuccess);
     ok = ok && (cudaMalloc(&st.slot_queue, static_cast<size_t>(capacity) * sizeof(uint8_t)) == cudaSuccess);
-    ok = ok && (cudaMalloc(&st.pinned_mask, static_cast<size_t>(mask_words) * sizeof(uint32_t)) == cudaSuccess);
+    ok = ok && (cudaMalloc(&st.pinned_mask, mask_words * sizeof(uint32_t)) == cudaSuccess);
     ok = ok && (cudaMalloc(&st.prob_ring, static_cast<size_t>(capacity) * sizeof(int32_t)) == cudaSuccess);
     ok = ok && (cudaMalloc(&st.prot_ring, static_cast<size_t>(capacity) * sizeof(int32_t)) == cudaSuccess);
-    ok = ok && (cudaMalloc(&st.miss_indices, static_cast<size_t>(st.scratch_cap) * sizeof(int32_t)) == cudaSuccess);
-    ok = ok && (cudaMalloc(&st.cms_nibbles, cms_bytes) == cudaSuccess);
-    ok = ok && (cudaMalloc(&st.meta, 8u * sizeof(int32_t)) == cudaSuccess);
+    ok = ok && (cudaMalloc(&st.miss_indices, total_scratch * sizeof(int32_t)) == cudaSuccess);
+    ok = ok && (cudaMalloc(&st.cms_nibbles, total_cms) == cudaSuccess);
+    ok = ok && (cudaMalloc(&st.meta, static_cast<size_t>(num_shards * kMetaStride) * sizeof(int32_t)) == cudaSuccess);
     if (!ok) {
         ayaka_pure_cache_destroy(h);
         return -4;
     }
 
-    int blocks = std::min(256, static_cast<int>((table_size + 255u) / 256u));
+    int blocks = std::min(256, static_cast<int>((total_ht + 255u) / 256u));
     pure_cache_init_kernel<<<blocks, 256>>>(st);
     if (cudaDeviceSynchronize() != cudaSuccess) {
         ayaka_pure_cache_destroy(h);
@@ -570,9 +660,69 @@ AYAKA_API int32_t ayaka_pure_cache_reset(void* handle, void* stream) {
     }
     PureCacheHandle* h = reinterpret_cast<PureCacheHandle*>(handle);
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
-    uint32_t table_size = h->h_state.table_mask + 1u;
-    int blocks = std::min(256, static_cast<int>((table_size + 255u) / 256u));
+    size_t total_ht = static_cast<size_t>(h->h_state.num_shards) * h->h_state.shard_table_size;
+    int blocks = std::min(256, static_cast<int>((total_ht + 255u) / 256u));
     pure_cache_init_kernel<<<blocks, 256, 0, cu_stream>>>(h->h_state);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
+}
+
+AYAKA_API int32_t ayaka_pure_cache_probe_bitmask(
+    void* handle,
+    const uint64_t* keys_in,
+    int32_t n_keys,
+    uint8_t* is_resident_out,
+    void* stream
+) {
+    if (!handle || (n_keys > 0 && (!keys_in || !is_resident_out))) {
+        return -1;
+    }
+    if (n_keys <= 0) {
+        return 0;
+    }
+    PureCacheHandle* h = reinterpret_cast<PureCacheHandle*>(handle);
+    cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
+    int threads = 256;
+    int blocks = (n_keys + threads - 1) / threads;
+    pure_cache_probe_bitmask_kernel<<<blocks, threads, 0, cu_stream>>>(
+        h->h_state, keys_in, n_keys, is_resident_out
+    );
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
+}
+
+AYAKA_API int32_t ayaka_pure_cache_step_v2(
+    void* handle,
+    const uint64_t* keys_in,
+    int32_t n_keys,
+    int32_t* slots_out,
+    uint8_t* is_hit_out,
+    uint64_t* evicted_keys_out,
+    int32_t* evicted_slots_out,
+    int32_t* num_evicted_out,
+    int32_t pin_on_hit,
+    int32_t pin_on_admit,
+    int32_t admit_policy,
+    void* stream
+) {
+    if (!handle || (!keys_in && n_keys > 0) || !slots_out || !is_hit_out) {
+        return -1;
+    }
+    cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
+    if (n_keys <= 0) {
+        if (num_evicted_out) {
+            cudaMemsetAsync(num_evicted_out, 0, sizeof(int32_t), cu_stream);
+        }
+        return 0;
+    }
+    PureCacheHandle* h = reinterpret_cast<PureCacheHandle*>(handle);
+    int threads = 256;
+    int blocks = (n_keys + threads - 1) / threads;
+    pure_cache_lookup_sharded_kernel<<<blocks, threads, 0, cu_stream>>>(
+        h->h_state, keys_in, n_keys, slots_out, is_hit_out, num_evicted_out, pin_on_hit
+    );
+    pure_cache_admit_sharded_kernel<<<h->h_state.num_shards, 32, 0, cu_stream>>>(
+        h->h_state, keys_in, n_keys, slots_out, is_hit_out,
+        evicted_keys_out, evicted_slots_out, num_evicted_out, pin_on_admit, admit_policy
+    );
     return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
 }
 
@@ -589,27 +739,11 @@ AYAKA_API int32_t ayaka_pure_cache_step(
     int32_t pin_on_admit,
     void* stream
 ) {
-    if (!handle || (!keys_in && n_keys > 0) || !slots_out || !is_hit_out) {
-        return -1;
-    }
-    if (n_keys <= 0) {
-        if (num_evicted_out) {
-            cudaMemsetAsync(num_evicted_out, 0, sizeof(int32_t), reinterpret_cast<cudaStream_t>(stream));
-        }
-        return 0;
-    }
-    PureCacheHandle* h = reinterpret_cast<PureCacheHandle*>(handle);
-    cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
-    int threads = 256;
-    int blocks = (n_keys + threads - 1) / threads;
-    pure_cache_lookup_kernel<<<blocks, threads, 0, cu_stream>>>(
-        h->h_state, keys_in, n_keys, slots_out, is_hit_out, pin_on_hit
+    return ayaka_pure_cache_step_v2(
+        handle, keys_in, n_keys, slots_out, is_hit_out,
+        evicted_keys_out, evicted_slots_out, num_evicted_out,
+        pin_on_hit, pin_on_admit, AYAKA_CACHE_ADMIT_DEFAULT, stream
     );
-    pure_cache_admit_kernel<<<1, 32, 0, cu_stream>>>(
-        h->h_state, keys_in, n_keys, slots_out, is_hit_out,
-        evicted_keys_out, evicted_slots_out, num_evicted_out, pin_on_admit
-    );
-    return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
 }
 
 AYAKA_API int32_t ayaka_pure_cache_set_pin(

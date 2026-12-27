@@ -27,7 +27,10 @@ if TYPE_CHECKING:
     from torch import Tensor
 
 __all__ = [
+    "PURE_CACHE_ADMIT_DEFAULT",
+    "PURE_CACHE_ADMIT_GHOST_BYPASS",
     "PURE_CACHE_EMPTY_KEY",
+    "PURE_CACHE_SLOT_UVA_BYPASS",
     "PureCache",
     "PureCacheKind",
     "PureCacheStepResult",
@@ -37,6 +40,12 @@ __all__ = [
 
 #: Reserved sentinel representing an empty hash/slot entry.
 PURE_CACHE_EMPTY_KEY: Final[int] = (1 << 64) - 1
+#: Standard S3-FIFO admission policy (admits 1-hit misses into Probation).
+PURE_CACHE_ADMIT_DEFAULT: Final[int] = 0
+#: FlashCore v2 Ghost-Bypass policy (1-hit scan returns -2 / UVA bypass, 0 HBM evictions).
+PURE_CACHE_ADMIT_GHOST_BYPASS: Final[int] = 1
+#: Slot sentinel returned by ``PURE_CACHE_ADMIT_GHOST_BYPASS`` when a 1-hit scan bypasses HBM.
+PURE_CACHE_SLOT_UVA_BYPASS: Final[int] = -2
 _ID_MASK: Final[int] = (1 << 62) - 1
 _CMS_BUCKETS: Final[int] = 65536
 _CMS_MASK: Final[int] = _CMS_BUCKETS - 1
@@ -108,6 +117,25 @@ def _bind_native_pure_cache() -> ctypes.CDLL | None:
     lib.ayaka_pure_cache_step.restype = i32
     lib.ayaka_pure_cache_set_pin.argtypes = [vp, vp, i32, i32, vp]
     lib.ayaka_pure_cache_set_pin.restype = i32
+    if hasattr(lib, "ayaka_pure_cache_probe_bitmask"):
+        lib.ayaka_pure_cache_probe_bitmask.argtypes = [vp, vp, i32, vp, vp]
+        lib.ayaka_pure_cache_probe_bitmask.restype = i32
+    if hasattr(lib, "ayaka_pure_cache_step_v2"):
+        lib.ayaka_pure_cache_step_v2.argtypes = [
+            vp,
+            vp,
+            i32,
+            vp,
+            vp,
+            vp,
+            vp,
+            vp,
+            i32,
+            i32,
+            i32,
+            vp,
+        ]
+        lib.ayaka_pure_cache_step_v2.restype = i32
     return lib
 
 
@@ -232,12 +260,55 @@ class PureCache:
                 else:
                     self._pinned.discard(slot)
 
+    def probe_bitmask(
+        self,
+        keys: Tensor,
+        *,
+        out: Tensor | None = None,
+    ) -> Tensor:
+        """Read-only 1-pass residency check returning ``uint8`` (1=in HBM, 0=miss)."""
+        n = int(keys.numel())
+        keys_u64 = keys.reshape(-1).to(device=self.device)
+        if keys_u64.dtype not in (torch.int64, torch.uint64):
+            keys_u64 = keys_u64.to(torch.int64)
+        keys_u64 = keys_u64.contiguous()
+        res = out if out is not None else torch.empty((n,), dtype=torch.uint8, device=self.device)
+        if n == 0:
+            return res
+        if (
+            self.is_native_cuda
+            and self._lib is not None
+            and self._handle is not None
+            and hasattr(self._lib, "ayaka_pure_cache_probe_bitmask")
+        ):
+            stream = int(torch.cuda.current_stream(self.device).cuda_stream)
+            rc = int(
+                self._lib.ayaka_pure_cache_probe_bitmask(
+                    self._handle,
+                    ctypes.c_void_p(keys_u64.data_ptr()),
+                    n,
+                    ctypes.c_void_p(res.data_ptr()),
+                    ctypes.c_void_p(stream),
+                )
+            )
+            if rc != 0:
+                raise RuntimeError(f"ayaka_pure_cache_probe_bitmask failed with status {rc}")
+            return res
+        k_cpu = keys_u64.detach().cpu()
+        flags = [
+            1 if (int(k_cpu[i].item()) & PURE_CACHE_EMPTY_KEY) in self._key_to_slot else 0
+            for i in range(n)
+        ]
+        res.copy_(torch.tensor(flags, dtype=torch.uint8, device=self.device))
+        return res
+
     def step(
         self,
         keys: Tensor,
         *,
         pin_on_hit: bool = False,
         pin_on_admit: bool = False,
+        admit_policy: int = PURE_CACHE_ADMIT_DEFAULT,
         out_slots: Tensor | None = None,
         out_is_hit: Tensor | None = None,
         out_evicted_keys: Tensor | None = None,
@@ -282,21 +353,39 @@ class PureCache:
 
         if self.is_native_cuda and self._lib is not None and self._handle is not None:
             stream = int(torch.cuda.current_stream(self.device).cuda_stream)
-            rc = int(
-                self._lib.ayaka_pure_cache_step(
-                    self._handle,
-                    ctypes.c_void_p(keys_u64.data_ptr()),
-                    n,
-                    ctypes.c_void_p(slots.data_ptr()),
-                    ctypes.c_void_p(is_hit.data_ptr()),
-                    ctypes.c_void_p(ev_keys.data_ptr()),
-                    ctypes.c_void_p(ev_slots.data_ptr()),
-                    ctypes.c_void_p(num_ev.data_ptr()),
-                    1 if pin_on_hit else 0,
-                    1 if pin_on_admit else 0,
-                    ctypes.c_void_p(stream),
+            if hasattr(self._lib, "ayaka_pure_cache_step_v2"):
+                rc = int(
+                    self._lib.ayaka_pure_cache_step_v2(
+                        self._handle,
+                        ctypes.c_void_p(keys_u64.data_ptr()),
+                        n,
+                        ctypes.c_void_p(slots.data_ptr()),
+                        ctypes.c_void_p(is_hit.data_ptr()),
+                        ctypes.c_void_p(ev_keys.data_ptr()),
+                        ctypes.c_void_p(ev_slots.data_ptr()),
+                        ctypes.c_void_p(num_ev.data_ptr()),
+                        1 if pin_on_hit else 0,
+                        1 if pin_on_admit else 0,
+                        int(admit_policy),
+                        ctypes.c_void_p(stream),
+                    )
                 )
-            )
+            else:
+                rc = int(
+                    self._lib.ayaka_pure_cache_step(
+                        self._handle,
+                        ctypes.c_void_p(keys_u64.data_ptr()),
+                        n,
+                        ctypes.c_void_p(slots.data_ptr()),
+                        ctypes.c_void_p(is_hit.data_ptr()),
+                        ctypes.c_void_p(ev_keys.data_ptr()),
+                        ctypes.c_void_p(ev_slots.data_ptr()),
+                        ctypes.c_void_p(num_ev.data_ptr()),
+                        1 if pin_on_hit else 0,
+                        1 if pin_on_admit else 0,
+                        ctypes.c_void_p(stream),
+                    )
+                )
             if rc != 0:
                 raise RuntimeError(f"ayaka_pure_cache_step failed with status {rc}")
             return PureCacheStepResult(slots, is_hit, ev_keys, ev_slots, num_ev)
@@ -310,6 +399,7 @@ class PureCache:
             num_ev,
             pin_on_hit=pin_on_hit,
             pin_on_admit=pin_on_admit,
+            admit_policy=admit_policy,
         )
 
     def _cms_record(self, key: int) -> None:
@@ -336,6 +426,7 @@ class PureCache:
         *,
         pin_on_hit: bool,
         pin_on_admit: bool,
+        admit_policy: int = PURE_CACHE_ADMIT_DEFAULT,
     ) -> PureCacheStepResult:
         k_cpu = keys_u64.detach().cpu()
         raw_keys = [
@@ -369,6 +460,12 @@ class PureCache:
                 out_s[i] = existing
                 if self._slot_freq[existing] < 3:
                     self._slot_freq[existing] += 1
+                continue
+
+            ghost = self._cms_ghost_hit(key)
+            if admit_policy == PURE_CACHE_ADMIT_GHOST_BYPASS and not ghost:
+                self._cms_record(key)
+                out_s[i] = PURE_CACHE_SLOT_UVA_BYPASS
                 continue
 
             slot = -1
@@ -420,7 +517,6 @@ class PureCache:
                 ev_k_list.append(victim_key)
                 ev_s_list.append(slot)
 
-            ghost = self._cms_ghost_hit(key)
             self._slot_keys[slot] = key
             self._slot_freq[slot] = 0
             self._key_to_slot[key] = slot

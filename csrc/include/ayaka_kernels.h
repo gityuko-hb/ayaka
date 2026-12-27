@@ -161,6 +161,81 @@ AYAKA_API int32_t ayaka_sphere_topk_cofetch(
     void* stream
 );
 
+/* FlashCore v2: 2-Stage Tiled Streaming SphereIndex Top-K (scales to 1M-4M+ tokens, fixed ~10 KiB SMEM).
+ * Reads compact INT4 rotated centroids [pool_blocks, idx_heads, head_dim/2] and FP16 meta
+ * [pool_blocks, idx_heads, 4] = [m_hat, r_rope, r_nope, pad].
+ * Optionally applies scale-normalized resident bonus from device scalar *d_alpha (CUDA-Graph-safe).
+ * scratch_scores/scratch_indices hold [batch, num_tiles * tile_k] where tile_k = min(top_k, 64)
+ * and num_tiles = (width + 2047) / 2048.
+ */
+AYAKA_API int32_t ayaka_sphere_select_tiled(
+    const void* q_rot,
+    const float* q_rope_norm,
+    const float* q_nope_norm,
+    const uint8_t* index_centroids_q4,
+    const void* index_meta_fp16,
+    const int32_t* block_table,
+    const int32_t* kv_num_blocks,
+    const uint8_t* is_resident,
+    const float* d_alpha,
+    float* scratch_scores,
+    int32_t* scratch_indices,
+    int32_t* out_indices,
+    int32_t* out_counts,
+    int32_t batch,
+    int32_t width,
+    int32_t pool_blocks,
+    int32_t idx_heads,
+    int32_t head_dim,
+    int32_t rope_dim,
+    int32_t top_k,
+    int32_t sink_blocks,
+    int32_t local_blocks,
+    int32_t capacity,
+    int32_t dtype,
+    int32_t cofetch,
+    float beta,
+    float tau_max,
+    void* stream
+);
+
+/* FlashCore v2: In-Cache Reselection at Layer L with exact q_L_rot and alpha = 0.0f.
+ * Scores candidates already in HBM or prefetched into ZeroBouncePinnedRing (UVA), selects top_k,
+ * partitions winners into hot_block_table_out (HBM) and cold_ring_slots_out (UVA), and records
+ * prefetched survival count for adaptive PI controller damping.
+ */
+AYAKA_API int32_t ayaka_sphere_reselect_in_cache(
+    const void* q_rot,
+    const float* q_rope_norm,
+    const float* q_nope_norm,
+    const uint8_t* index_centroids_q4,
+    const void* index_meta_fp16,
+    const int32_t* cand_logical,
+    const int32_t* cand_index_ids,
+    const int32_t* cand_phys_or_slot,
+    const uint8_t* cand_is_uva,
+    const int32_t* cand_counts,
+    int32_t* hot_table_out,
+    int32_t* cold_slots_out,
+    int32_t* cold_offsets_out,
+    int32_t* promo_logical_out,
+    int32_t* promo_slots_out,
+    int32_t* promo_counts_out,
+    int32_t* d_survived_out,
+    int32_t batch,
+    int32_t max_cands,
+    int32_t pool_blocks,
+    int32_t idx_heads,
+    int32_t head_dim,
+    int32_t rope_dim,
+    int32_t top_k,
+    int32_t hot_width,
+    int32_t max_cold_per_req,
+    int32_t dtype,
+    float beta,
+    void* stream
+);
+
 /* Fused Split-KV FlashDecoding over paged KV cache (NHD/HND, Raw/FP8, Window, Sinks).
  * q:          [batch, num_heads, head_dim] in dtype
  * k_cache:    [num_blocks, ...] in dtype (or uint8 if is_fp8_cache=1)
@@ -309,6 +384,91 @@ AYAKA_API int32_t ayaka_sealkv_seal_blocks_batched(
     void* stream
 );
 
+/* FlashCore v2: Fused SealKV sealing + Persistent SphereIndex emission (INT4 rotated centroid +
+ * FP16 [m_hat, r_rope, r_nope, 0] metadata) in the same kernel launch with zero extra decode cost.
+ * index_centroids_q4: [num_layers, max_sealed, num_kv_heads, head_dim/2] uint8 (nullable)
+ * index_meta_fp16:    [num_layers, max_sealed, num_kv_heads, 4] float16 (nullable)
+ */
+AYAKA_API int32_t ayaka_sealkv_seal_blocks_batched_indexed(
+    const void* raw_cache,
+    const float* signs,
+    const int32_t* src_block_ids,
+    const int32_t* dst_block_ids,
+    const int32_t* index_dst_ids,
+    uint8_t* sealed_cache,
+    uint8_t* index_centroids_q4,
+    void* index_meta_fp16,
+    int32_t num_layers,
+    int32_t num_seal,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t rope_dim,
+    int32_t layout,
+    int32_t dtype,
+    int32_t bits,
+    int64_t raw_layer_stride_elems,
+    int64_t sealed_layer_stride_bytes,
+    int64_t index_c_layer_stride_bytes,
+    int64_t index_m_layer_stride_halfs,
+    void* stream
+);
+
+/* Collapse per-KV-head persistent SphereIndex entries into 1 head-averaged centroid + max radii.
+ * When src_uses_item_index != 0, src is a compact [num_layers, num_blocks, H_kv, ...] batch
+ * scratch indexed by item (0..num_blocks-1) while dst is indexed by block_ids[item].
+ */
+AYAKA_API int32_t ayaka_sphere_index_collapse_heads(
+    const uint8_t* src_centroids_q4,
+    const void* src_meta_fp16,
+    const int32_t* block_ids,
+    uint8_t* dst_centroids_q4,
+    void* dst_meta_fp16,
+    int32_t num_layers,
+    int32_t num_blocks,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t src_uses_item_index,
+    int64_t src_c_layer_stride,
+    int64_t src_m_layer_stride,
+    int64_t dst_c_layer_stride,
+    int64_t dst_m_layer_stride,
+    void* stream
+);
+
+/* FlashCore v2: SealKVSuperPageV2 byte size and GPU interleaved K+V pack/unpack kernels. */
+AYAKA_API int32_t ayaka_sealkv_superpage_bytes(
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t k_bits,
+    int32_t v_bits
+);
+
+AYAKA_API int32_t ayaka_sealkv_superpage_pack(
+    const uint8_t* sealed_k,
+    const uint8_t* sealed_v,
+    const int32_t* block_ids,
+    uint8_t* superpage_slab,
+    int32_t num_blocks,
+    int32_t num_kv_heads,
+    int32_t k_rec_bytes,
+    int32_t v_rec_bytes,
+    int32_t superpage_bytes,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_sealkv_superpage_unpack(
+    const uint8_t* superpage_slab,
+    const int32_t* block_ids,
+    uint8_t* sealed_k,
+    uint8_t* sealed_v,
+    int32_t num_blocks,
+    int32_t num_kv_heads,
+    int32_t k_rec_bytes,
+    int32_t v_rec_bytes,
+    int32_t superpage_bytes,
+    void* stream
+);
+
 /* Fused SealKV VRAM block unsealing (Lloyd-Max unpack + BMS mean add + inverse RHT).
  * sealed_cache:    [num_sealed_blocks, num_kv_heads, block_bytes] uint8
  * signs:           [head_dim] float32 Rademacher sign vector in {-1.0f, +1.0f}
@@ -381,6 +541,40 @@ AYAKA_API int32_t ayaka_sealkv_paged_decode_splitkv(
     float* partial_m,
     float* partial_l,
     void* out,
+    int32_t batch,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t max_blocks,
+    int32_t num_splits,
+    int32_t raw_layout,
+    int32_t dtype,
+    int32_t k_bits,
+    int32_t v_bits,
+    float scale,
+    int32_t window_size,
+    void* stream
+);
+
+/* FlashCore v2: Same as ayaka_sealkv_paged_decode_splitkv, additionally exporting
+ * final online-softmax (out_m, out_l) [batch, num_heads] for exact in-place Cold UVA merge.
+ */
+AYAKA_API int32_t ayaka_sealkv_paged_decode_splitkv_ml(
+    const void* q,
+    const void* raw_k,
+    const void* raw_v,
+    const uint8_t* sealed_k,
+    const uint8_t* sealed_v,
+    const float* signs,
+    const int32_t* block_table,
+    const int32_t* kv_lengths,
+    const float* sinks,
+    float* partial_o,
+    float* partial_m,
+    float* partial_l,
+    void* out,
+    float* out_m,
+    float* out_l,
     int32_t batch,
     int32_t num_heads,
     int32_t num_kv_heads,
@@ -591,6 +785,37 @@ AYAKA_API int32_t ayaka_pure_cache_set_pin(
     void* stream
 );
 
+/* FlashCore v2: PureCache v2 admission policies and read-only residency probe. */
+enum AyakaPureCacheAdmitPolicy {
+    AYAKA_CACHE_ADMIT_DEFAULT = 0,
+    AYAKA_CACHE_ADMIT_GHOST_BYPASS = 1, /* 1-hit scan returns slot=-2 (UVA bypass, 0 HBM evicts) */
+};
+
+#define AYAKA_PURE_CACHE_SLOT_UVA_BYPASS (-2)
+
+AYAKA_API int32_t ayaka_pure_cache_probe_bitmask(
+    void* handle,
+    const uint64_t* keys_in,
+    int32_t n_keys,
+    uint8_t* is_resident_out,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_pure_cache_step_v2(
+    void* handle,
+    const uint64_t* keys_in,
+    int32_t n_keys,
+    int32_t* slots_out,
+    uint8_t* is_hit_out,
+    uint64_t* evicted_keys_out,
+    int32_t* evicted_slots_out,
+    int32_t* num_evicted_out,
+    int32_t pin_on_hit,
+    int32_t pin_on_admit,
+    int32_t admit_policy,
+    void* stream
+);
+
 /* UnifiedIoLink Tier B: Pre-allocated Single-File Batched Arena I/O + WRR QoS
  * and Zero-Spin GPU<->Host Doorbell (cuStreamWriteValue64 / WaitValue64).
  */
@@ -677,6 +902,35 @@ AYAKA_API int32_t ayaka_sealkv_cold_smem_attention(
     int32_t v_aligned_stride,
     int32_t k_bits,
     int32_t v_bits,
+    int32_t dtype,
+    float scale,
+    void* stream
+);
+
+/* FlashCore v2: GQA-Tiled, Register-Prefetched Double-Buffered Zero-HBM Cold Attention
+ * directly over interleaved SuperPageV2 UVA slabs with v1 & v2 pair codec support and
+ * exact in-place online-softmax merge (hot_o may alias out!).
+ */
+AYAKA_API int32_t ayaka_sealkv_cold_smem_attention_v2(
+    const void* q,
+    const uint8_t* cold_superpage_slab,
+    const int32_t* cold_slot_ids,
+    const int32_t* cold_counts,
+    const float* signs,
+    const void* hot_o,
+    const float* hot_m,
+    const float* hot_l,
+    void* out,
+    float* out_m,
+    float* out_l,
+    int32_t batch,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t max_cold_per_req,
+    int32_t superpage_bytes,
+    int32_t k_format,
+    int32_t v_format,
     int32_t dtype,
     float scale,
     void* stream
