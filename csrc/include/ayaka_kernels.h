@@ -1329,6 +1329,39 @@ AYAKA_API int32_t ayaka_merge_host_rows(
     void* stream
 );
 
+/* Unified weight format enum shared across WeightStore, PagedExpertPool, GPU MoE, and HostExperts. */
+typedef enum AyakaWeightFormat {
+    AYAKA_WFMT_FP32           = 0, /* 4.0000 B/elem, no scale */
+    AYAKA_WFMT_BF16           = 1, /* 2.0000 B/elem, no scale */
+    AYAKA_WFMT_FP16           = 2, /* 2.0000 B/elem, no scale */
+    AYAKA_WFMT_FP8_BLOCK128   = 3, /* 1.0002 B/elem: E4M3 + FP32 scale / 128x128 */
+    AYAKA_WFMT_FP8_CHANNEL    = 4, /* 1.00xx B/elem: E4M3 + FP32 scale / row */
+    AYAKA_WFMT_INT4_G128_SYM  = 5, /* 0.5156 B/elem: packed_k u4 (zp=8) + compute_dtype scale / G */
+    AYAKA_WFMT_INT4_G128_ASYM = 6, /* 0.5234 B/elem: packed_k u4 + compute_dtype scale + u8 zp / G */
+    AYAKA_WFMT_MXFP4_BLK32    = 7, /* 0.5313 B/elem: E2M1 packed + UE8M0 scale / 32 */
+    AYAKA_WFMT_NVFP4_BLK16    = 8, /* 0.5625 B/elem: E2M1 packed + FP8-E4M3 scale / 16 + FP32 global */
+} AyakaWeightFormat;
+
+/* Self-describing expert slab layout shared by WeightStore, PagedExpertPool, GPU MoE, and HostExperts.
+ * compute_dtype uses AyakaDType: 0 = BF16, 1 = FP16, 2 = FP32. */
+typedef struct AyakaExpertLayoutV2 {
+    int32_t format;               /* AyakaWeightFormat */
+    int32_t compute_dtype;        /* AyakaDType (0=BF16, 1=FP16, 2=FP32) */
+    int32_t hidden;
+    int32_t inner;
+    int32_t group_size;           /* 0 (float/channel), 128 (FP8 blk / INT4), 32 (MXFP4), 16 (NVFP4) */
+    int32_t zp_offset;            /* 0 or 1 (GPTQ v1) */
+    int64_t slab_bytes;           /* 16-byte aligned total size of 1 expert */
+    int64_t gate_up_at;
+    int64_t gate_up_scale_at;     /* -1 if unused */
+    int64_t gate_up_zp_at;        /* -1 if unused */
+    int64_t down_at;
+    int64_t down_scale_at;        /* -1 if unused */
+    int64_t down_zp_at;           /* -1 if unused */
+    float   gate_up_global_scale; /* NVFP4 tensor scale (1.0f else) */
+    float   down_global_scale;    /* NVFP4 tensor scale (1.0f else) */
+} AyakaExpertLayoutV2;
+
 /* Threads that evaluate block-FP8 experts from their slabs in host memory; `threads` counts the
  * calling one. The offsets say where the parts of an expert lie in its slab: gate_up is
  * [2 * inner, hidden] and down [hidden, inner], both with a float32 scale per 128 x 128 block. */
@@ -1341,6 +1374,11 @@ AYAKA_API void* ayaka_host_experts_create(
     int64_t down_scale_at,
     int32_t threads
 );
+/* Format-polymorphic HostExperts creator accepting any AyakaWeightFormat in AyakaExpertLayoutV2. */
+AYAKA_API void* ayaka_host_experts_create_v2(
+    const AyakaExpertLayoutV2* layout,
+    int32_t threads
+);
 AYAKA_API void ayaka_host_experts_destroy(void* handle);
 
 /* out [experts, rows, hidden] = every expert applied to x [rows, hidden], both BF16; rows <= 8. */
@@ -1351,6 +1389,16 @@ AYAKA_API int32_t ayaka_host_experts_run(
     const uint16_t* x,
     int32_t rows,
     uint16_t* out
+);
+
+/* Format- and dtype-polymorphic version of ayaka_host_experts_run; x and out use layout.compute_dtype. */
+AYAKA_API int32_t ayaka_host_experts_run_v2(
+    void* handle,
+    const void* const* slabs,
+    int32_t experts,
+    const void* x,
+    int32_t rows,
+    void* out
 );
 
 /* One layer of a step that ayaka_paged_replay_run replays. The arrays are pinned. */
@@ -1367,9 +1415,9 @@ typedef struct AyakaPagedStage {
     int32_t* hints;         /* [hint_stages, rows, hint_k] experts, written by `graph` */
     const void* host_slab;  /* the layer's experts in pinned memory */
     void* graph;            /* cudaGraphExec_t that routes the layer */
-    const uint16_t* x;      /* [rows, hidden] BF16 input of the experts, written by `graph`;
-                               NULL if the host evaluates none */
-    uint16_t* values;       /* [rows, top_k, hidden] BF16 outputs of marked routes */
+    const void* x;          /* [rows, hidden] compute_dtype input of the experts, written by
+                               `graph`; NULL if the host evaluates none */
+    void* values;           /* [rows, top_k, hidden] compute_dtype outputs of marked routes */
     int32_t* ready;         /* [rows, top_k] set to 1 once the output is there */
     const void* const* host_slabs; /* optional [E] per-expert RAM pointers (placed weights);
                                       NULL when contiguous host_slab is used */
@@ -1431,8 +1479,8 @@ typedef struct AyakaMonoStage {
     int32_t* chosen;       /* pinned [rows * top_k]: host writes final slots in mode 0 */
     int32_t* updates;      /* pinned [1 + 4 * rows * top_k]: (key, slot) updates in mode 0 */
     int32_t* ready;        /* pinned [rows * top_k]: host writes step_seq once ready */
-    const uint16_t* x;     /* shared pinned [rows, hidden] BF16 input (mode 1) */
-    uint16_t* values;      /* shared pinned [rows * top_k, hidden] BF16 output (mode 1) */
+    const void* x;         /* shared pinned [rows, hidden] compute_dtype input (mode 1) */
+    void* values;          /* shared pinned [rows * top_k, hidden] compute_dtype output (mode 1) */
     const void* host_slab; /* optional contiguous [E, slab_bytes] pinned host slab */
     const void* const* host_slabs; /* optional [E] per-expert RAM pointers (placed weights) */
 } AyakaMonoStage;

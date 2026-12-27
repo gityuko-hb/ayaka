@@ -1,10 +1,11 @@
 /*
- * Block-FP8 experts evaluated on the host.
+ * Multi-precision experts evaluated on the host (FP32, BF16, FP16, FP8 block-128 & channel,
+ * INT4 group sym/asym, MXFP4 block-32, NVFP4 block-16).
  *
  * An expert that is not on the device can be copied there, or its few rows can be sent to it: the
  * host only has to read its weights once, which main memory does several times faster than the bus.
- * The arithmetic follows the GPU kernel (float32 sums, BF16 activations and outputs), so a route
- * gives the same value on both sides up to the order in which float32 terms are added.
+ * The arithmetic follows the GPU kernels (float32 sums, compute_dtype activations and outputs), so
+ * a route gives the same value on both sides up to floating-point reduction order.
  */
 
 #pragma once
@@ -17,10 +18,11 @@
 #include <thread>
 #include <vector>
 
+#include "ayaka_kernels.h"
+
 namespace ayaka {
 
-// Where the parts of an expert lie in its slab. gate_up is [2 * inner, hidden], down [hidden, inner],
-// both float8_e4m3fn with one float32 scale per 128 x 128 block.
+// Legacy block-FP8 layout kept for source compatibility with internal callers.
 struct ExpertLayout {
     int32_t hidden;
     int32_t inner;
@@ -37,15 +39,25 @@ constexpr int32_t kMaxExpertRows = 8;
 struct ExpertJob {
     const uint8_t* slab;
     int32_t rows;
-    const float* x[kMaxExpertRows];  // [hidden]
-    uint16_t* out[kMaxExpertRows];   // [hidden], BF16
+    const float* x[kMaxExpertRows];  // [hidden] float32
+    void* out[kMaxExpertRows];       // [hidden] in layout.compute_dtype (BF16/FP16/FP32)
 };
 
-// out[m][n] = sum_b scales[n / 128, b] * sum_{k in b} w[n, k] * x[m][k] for n in [begin, end).
-using Fp8Rows = void (*)(
-    const uint8_t* w,
-    const float* scales,
-    int32_t columns,
+// Descriptor for a single matrix (gate_up or down) passed to polymorphic host row kernels.
+struct HostRowParams {
+    const uint8_t* w;
+    const void* scales;     // nullptr for float; fp32 for fp8; compute_dtype for int4; u8 for fp4
+    const uint8_t* zeros;   // nullptr except INT4_G128_ASYM ([rows, cols/group_size] uint8)
+    int32_t columns;
+    int32_t group_size;
+    int32_t zp_offset;
+    int32_t compute_dtype;  // AyakaDType (0=BF16, 1=FP16, 2=FP32)
+    float global_scale;     // 1.0f except NVFP4
+};
+
+// out[m][n] = dot(dequant(w[n, :]), x[m]) for n in [begin, end), m in [0, rows).
+using HostRowsKernel = void (*)(
+    const HostRowParams& params,
     int32_t begin,
     int32_t end,
     const float* const* x,
@@ -53,6 +65,7 @@ using Fp8Rows = void (*)(
     int32_t rows
 );
 
+// Legacy FP8 block-128 row kernels (kept direct so AVX-512/AVX2 paths have zero overhead).
 void fp8_rows_scalar(
     const uint8_t*, const float*, int32_t, int32_t, int32_t, const float* const*, float* const*, int32_t
 );
@@ -63,15 +76,107 @@ void fp8_rows_avx512(
     const uint8_t*, const float*, int32_t, int32_t, int32_t, const float* const*, float* const*, int32_t
 );
 
+// FP8 per-channel row kernels.
+void fp8_channel_rows_scalar(
+    const HostRowParams&, int32_t, int32_t, const float* const*, float* const*, int32_t
+);
+void fp8_channel_rows_avx2(
+    const HostRowParams&, int32_t, int32_t, const float* const*, float* const*, int32_t
+);
+void fp8_channel_rows_avx512(
+    const HostRowParams&, int32_t, int32_t, const float* const*, float* const*, int32_t
+);
+
+// Float (FP32 / BF16 / FP16) row kernels.
+void fp32_rows_scalar(
+    const HostRowParams&, int32_t, int32_t, const float* const*, float* const*, int32_t
+);
+void fp32_rows_avx2(
+    const HostRowParams&, int32_t, int32_t, const float* const*, float* const*, int32_t
+);
+void fp32_rows_avx512(
+    const HostRowParams&, int32_t, int32_t, const float* const*, float* const*, int32_t
+);
+
+void bf16_rows_scalar(
+    const HostRowParams&, int32_t, int32_t, const float* const*, float* const*, int32_t
+);
+void bf16_rows_avx2(
+    const HostRowParams&, int32_t, int32_t, const float* const*, float* const*, int32_t
+);
+void bf16_rows_avx512(
+    const HostRowParams&, int32_t, int32_t, const float* const*, float* const*, int32_t
+);
+
+void fp16_rows_scalar(
+    const HostRowParams&, int32_t, int32_t, const float* const*, float* const*, int32_t
+);
+void fp16_rows_avx2(
+    const HostRowParams&, int32_t, int32_t, const float* const*, float* const*, int32_t
+);
+void fp16_rows_avx512(
+    const HostRowParams&, int32_t, int32_t, const float* const*, float* const*, int32_t
+);
+
+// INT4 packed_k (group symmetric & asymmetric) row kernels.
+void int4_sym_rows_scalar(
+    const HostRowParams&, int32_t, int32_t, const float* const*, float* const*, int32_t
+);
+void int4_sym_rows_avx2(
+    const HostRowParams&, int32_t, int32_t, const float* const*, float* const*, int32_t
+);
+void int4_sym_rows_avx512(
+    const HostRowParams&, int32_t, int32_t, const float* const*, float* const*, int32_t
+);
+
+void int4_asym_rows_scalar(
+    const HostRowParams&, int32_t, int32_t, const float* const*, float* const*, int32_t
+);
+void int4_asym_rows_avx2(
+    const HostRowParams&, int32_t, int32_t, const float* const*, float* const*, int32_t
+);
+void int4_asym_rows_avx512(
+    const HostRowParams&, int32_t, int32_t, const float* const*, float* const*, int32_t
+);
+
+// FP4 (MXFP4 block-32 E2M1+UE8M0 & NVFP4 block-16 E2M1+E4M3) row kernels.
+void mxfp4_rows_scalar(
+    const HostRowParams&, int32_t, int32_t, const float* const*, float* const*, int32_t
+);
+void mxfp4_rows_avx2(
+    const HostRowParams&, int32_t, int32_t, const float* const*, float* const*, int32_t
+);
+void mxfp4_rows_avx512(
+    const HostRowParams&, int32_t, int32_t, const float* const*, float* const*, int32_t
+);
+
+void nvfp4_rows_scalar(
+    const HostRowParams&, int32_t, int32_t, const float* const*, float* const*, int32_t
+);
+void nvfp4_rows_avx2(
+    const HostRowParams&, int32_t, int32_t, const float* const*, float* const*, int32_t
+);
+void nvfp4_rows_avx512(
+    const HostRowParams&, int32_t, int32_t, const float* const*, float* const*, int32_t
+);
+
+// Scalar activation conversion helpers shared with paged_replay.cc.
+float host_load_act_elem(const void* src, int64_t idx, int32_t compute_dtype);
+void host_store_act_elem(void* dst, int64_t idx, float value, int32_t compute_dtype);
+int32_t host_act_elem_bytes(int32_t compute_dtype);
+float host_round_act_elem(float value, int32_t compute_dtype);
+
 class HostExperts {
 public:
-    // `threads` includes the caller of run().
+    // Legacy FP8 block-128 constructor.
     HostExperts(const ExpertLayout& layout, int32_t threads);
+    // Universal format-polymorphic constructor.
+    HostExperts(const AyakaExpertLayoutV2& layout, int32_t threads);
     ~HostExperts();
     HostExperts(const HostExperts&) = delete;
     HostExperts& operator=(const HostExperts&) = delete;
 
-    const ExpertLayout& layout() const { return layout_; }
+    const AyakaExpertLayoutV2& layout() const { return layout_; }
 
     // Between enter() and leave() the workers wait for jobs without sleeping.
     void enter();
@@ -86,13 +191,14 @@ public:
     void reserve(int32_t count);
 
 private:
+    void start_workers(int32_t threads);
     void work_loop();
     bool take_unit();
     void do_unit(int32_t unit);
     void run_phase(int32_t phase, int32_t units, Poll poll, void* context);
 
-    ExpertLayout layout_;
-    Fp8Rows fp8_rows_;
+    AyakaExpertLayoutV2 layout_;
+    HostRowsKernel rows_kernel_;
     std::vector<std::thread> workers_;
     std::mutex mutex_;
     std::condition_variable wake_;

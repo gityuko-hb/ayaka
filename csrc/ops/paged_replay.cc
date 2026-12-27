@@ -637,11 +637,13 @@ struct PagedReplay {
     // Marks the routes the host takes and lists the work, at most kMaxExpertRows rows to a job.
     void plan_host(AyakaPagedStage& stage, int32_t active) {
         const int32_t hidden = dma->host->layout().hidden;
+        const int32_t dtype = dma->host->layout().compute_dtype;
+        const int64_t elem_bytes = ayaka::host_act_elem_bytes(dtype);
         const int32_t total = stage.rows * stage.top_k;
         for (int64_t i = 0; i < static_cast<int64_t>(active / stage.top_k) * hidden; ++i) {
-            const uint32_t bits = static_cast<uint32_t>(stage.x[i]) << 16;
-            memcpy(&wide[static_cast<size_t>(i)], &bits, sizeof(bits));
+            wide[static_cast<size_t>(i)] = ayaka::host_load_act_elem(stage.x, i, dtype);
         }
+        auto* out_bytes = reinterpret_cast<uint8_t*>(stage.values);
         jobs.clear();
         for (const int32_t expert : on_host) {
             const uint8_t* ptr = expert_slab(stage, expert, dma->slab_bytes);
@@ -656,7 +658,7 @@ struct PagedReplay {
                 }
                 ayaka::ExpertJob& job = jobs.back();
                 job.x[rows_of_job] = wide.data() + static_cast<int64_t>(r / stage.top_k) * hidden;
-                job.out[rows_of_job] = stage.values + static_cast<int64_t>(r) * hidden;
+                job.out[rows_of_job] = out_bytes + static_cast<int64_t>(r) * hidden * elem_bytes;
                 rows_of_job += 1;
                 job.rows = rows_of_job;
                 stage.chosen[r] = 0;
@@ -875,11 +877,13 @@ struct MonolithicReplay {
         }
         if (!on_host.empty()) {
             const int32_t hidden = dma->host->layout().hidden;
+            const int32_t dtype = dma->host->layout().compute_dtype;
+            const int64_t elem_bytes = ayaka::host_act_elem_bytes(dtype);
             const int32_t eff_rows = active / stage.top_k;
             for (int64_t i = 0; i < static_cast<int64_t>(eff_rows) * hidden; ++i) {
-                const uint32_t bits = static_cast<uint32_t>(stage.x[i]) << 16;
-                memcpy(&wide[static_cast<size_t>(i)], &bits, sizeof(bits));
+                wide[static_cast<size_t>(i)] = ayaka::host_load_act_elem(stage.x, i, dtype);
             }
+            auto* out_bytes = reinterpret_cast<uint8_t*>(stage.values);
             jobs.clear();
             for (const int32_t expert : on_host) {
                 const uint8_t* ptr = mono_expert_slab(stage, expert, dma->slab_bytes);
@@ -894,7 +898,7 @@ struct MonolithicReplay {
                     }
                     ayaka::ExpertJob& job = jobs.back();
                     job.x[rows_of_job] = wide.data() + static_cast<int64_t>(r / stage.top_k) * hidden;
-                    job.out[rows_of_job] = stage.values + static_cast<int64_t>(r) * hidden;
+                    job.out[rows_of_job] = out_bytes + static_cast<int64_t>(r) * hidden * elem_bytes;
                     rows_of_job += 1;
                     job.rows = rows_of_job;
                 }

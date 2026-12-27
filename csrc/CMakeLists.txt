@@ -44,6 +44,12 @@ add_library(ayaka_cuda_kernels SHARED
     cpu/numa_affinity.cc
     cpu/fp8_rows_avx2.cc
     cpu/fp8_rows_avx512.cc
+    cpu/host_rows_float_avx2.cc
+    cpu/host_rows_float_avx512.cc
+    cpu/host_rows_int4_avx2.cc
+    cpu/host_rows_int4_avx512.cc
+    cpu/host_rows_fp4_avx2.cc
+    cpu/host_rows_fp4_avx512.cc
     cpu/host_experts.cc
     cpu/simd_gemm.cc
     cpu/simd_gemm_avx2.cc
@@ -58,15 +64,36 @@ if(MSVC)
         set_property(TARGET ayaka_cuda_kernels PROPERTY
             MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     endif()
-    set_source_files_properties(cpu/simd_gemm_avx2.cc cpu/fp8_rows_avx2.cc
+    set_source_files_properties(
+        cpu/simd_gemm_avx2.cc
+        cpu/fp8_rows_avx2.cc
+        cpu/host_rows_float_avx2.cc
+        cpu/host_rows_int4_avx2.cc
+        cpu/host_rows_fp4_avx2.cc
         PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-    set_source_files_properties(cpu/simd_gemm_avx512.cc cpu/fp8_rows_avx512.cc
+    set_source_files_properties(
+        cpu/simd_gemm_avx512.cc
+        cpu/fp8_rows_avx512.cc
+        cpu/host_rows_float_avx512.cc
+        cpu/host_rows_int4_avx512.cc
+        cpu/host_rows_fp4_avx512.cc
         PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|i[3-6]86")
     set_source_files_properties(cpu/simd_gemm_avx2.cc PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
-    set_source_files_properties(cpu/simd_gemm_avx512.cc PROPERTIES COMPILE_OPTIONS "-mavx512f;-mfma")
-    set_source_files_properties(cpu/fp8_rows_avx2.cc PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
-    set_source_files_properties(cpu/fp8_rows_avx512.cc
+    set_source_files_properties(
+        cpu/simd_gemm_avx512.cc
+        cpu/host_rows_float_avx512.cc
+        PROPERTIES COMPILE_OPTIONS "-mavx512f;-mfma")
+    set_source_files_properties(
+        cpu/fp8_rows_avx2.cc
+        cpu/host_rows_float_avx2.cc
+        cpu/host_rows_int4_avx2.cc
+        cpu/host_rows_fp4_avx2.cc
+        PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+    set_source_files_properties(
+        cpu/fp8_rows_avx512.cc
+        cpu/host_rows_int4_avx512.cc
+        cpu/host_rows_fp4_avx512.cc
         PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mfma")
 endif()
 

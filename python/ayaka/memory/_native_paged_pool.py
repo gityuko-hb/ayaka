@@ -17,8 +17,11 @@ if TYPE_CHECKING:
 
     from torch import Tensor
 
+    from ayaka.memory.expert_format import ExpertSlabLayout
+
 __all__ = [
     "HOST_EXPERT_ROWS",
+    "NativeExpertLayoutV2",
     "NativeMonoStage",
     "NativeStage",
     "alloc_pinned_host",
@@ -31,8 +34,11 @@ __all__ = [
     "free_pinned_host",
     "host_experts_available",
     "host_experts_create",
+    "host_experts_create_v2",
     "host_experts_destroy",
     "host_experts_run",
+    "host_experts_run_v2",
+    "host_experts_v2_available",
     "is_available",
     "merge_host_rows",
     "mono_absorb_hits",
@@ -61,6 +67,28 @@ __all__ = [
 HOST_EXPERT_ROWS: Final = 8
 
 _bound_lib_id: int = 0
+
+
+class NativeExpertLayoutV2(ctypes.Structure):
+    """``AyakaExpertLayoutV2`` of ``csrc/include/ayaka_kernels.h``."""
+
+    _fields_ = [
+        ("format", ctypes.c_int32),
+        ("compute_dtype", ctypes.c_int32),
+        ("hidden", ctypes.c_int32),
+        ("inner", ctypes.c_int32),
+        ("group_size", ctypes.c_int32),
+        ("zp_offset", ctypes.c_int32),
+        ("slab_bytes", ctypes.c_int64),
+        ("gate_up_at", ctypes.c_int64),
+        ("gate_up_scale_at", ctypes.c_int64),
+        ("gate_up_zp_at", ctypes.c_int64),
+        ("down_at", ctypes.c_int64),
+        ("down_scale_at", ctypes.c_int64),
+        ("down_zp_at", ctypes.c_int64),
+        ("gate_up_global_scale", ctypes.c_float),
+        ("down_global_scale", ctypes.c_float),
+    ]
 
 
 class NativeStage(ctypes.Structure):
@@ -205,6 +233,12 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         lib.ayaka_merge_host_rows.restype = c_i32
         lib.ayaka_host_experts_create.argtypes = [c_i32, c_i32, c_i64, c_i64, c_i64, c_i64, c_i32]
         lib.ayaka_host_experts_create.restype = c_vp
+        if hasattr(lib, "ayaka_host_experts_create_v2"):
+            lib.ayaka_host_experts_create_v2.argtypes = [c_vp, c_i32]
+            lib.ayaka_host_experts_create_v2.restype = c_vp
+        if hasattr(lib, "ayaka_host_experts_run_v2"):
+            lib.ayaka_host_experts_run_v2.argtypes = [c_vp, c_vp, c_i32, c_vp, c_i32, c_vp]
+            lib.ayaka_host_experts_run_v2.restype = c_i32
         lib.ayaka_host_experts_destroy.argtypes = [c_vp]
         lib.ayaka_host_experts_destroy.restype = None
         lib.ayaka_host_experts_run.argtypes = [c_vp, c_vp, c_i32, c_vp, c_i32, c_vp]
@@ -507,6 +541,58 @@ def host_experts_create(
         int(hidden_size), int(intermediate_size), *layout, int(threads)
     )
     return int(handle) if handle else None
+
+
+def host_experts_v2_available() -> bool:
+    """Whether the library exposes format-polymorphic ``ayaka_host_experts_create_v2``."""
+    lib = _load_bound()
+    return lib is not None and hasattr(lib, "ayaka_host_experts_create_v2")
+
+
+def host_experts_create_v2(layout: ExpertSlabLayout, threads: int) -> int | None:
+    """Create format-polymorphic host expert worker threads from an :class:`ExpertSlabLayout`."""
+    lib = _require_lib()
+    if not hasattr(lib, "ayaka_host_experts_create_v2"):
+        return None
+    native_layout = NativeExpertLayoutV2(
+        format=int(layout.format),
+        compute_dtype=layout.compute_dtype_code,
+        hidden=int(layout.hidden),
+        inner=int(layout.inner),
+        group_size=int(layout.group_size),
+        zp_offset=int(layout.zp_offset),
+        slab_bytes=int(layout.slab_bytes),
+        gate_up_at=int(layout.gate_up_at),
+        gate_up_scale_at=int(layout.gate_up_scale_at),
+        gate_up_zp_at=int(layout.gate_up_zp_at),
+        down_at=int(layout.down_at),
+        down_scale_at=int(layout.down_scale_at),
+        down_zp_at=int(layout.down_zp_at),
+        gate_up_global_scale=float(layout.gate_up_global_scale),
+        down_global_scale=float(layout.down_global_scale),
+    )
+    handle = lib.ayaka_host_experts_create_v2(ctypes.byref(native_layout), int(threads))
+    return int(handle) if handle else None
+
+
+def host_experts_run_v2(handle: int, slabs: Tensor, rows: Tensor) -> Tensor:
+    """Evaluate every expert slab on ``rows`` (BF16, FP16, or FP32 matching ``layout``)."""
+    experts = int(slabs.shape[0])
+    out = rows.new_empty((experts, *rows.shape))
+    pointers = (ctypes.c_void_p * experts)(*(slabs[index].data_ptr() for index in range(experts)))
+    rc = int(
+        _require_lib().ayaka_host_experts_run_v2(
+            ctypes.c_void_p(handle),
+            pointers,
+            experts,
+            ctypes.c_void_p(rows.data_ptr()),
+            int(rows.shape[0]),
+            ctypes.c_void_p(out.data_ptr()),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_host_experts_run_v2 failed with status {rc}")
+    return out
 
 
 def host_experts_destroy(handle: int) -> None:

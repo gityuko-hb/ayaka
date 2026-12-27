@@ -24,6 +24,13 @@ if TYPE_CHECKING:
         MemoryBudget,
         plan_budget,
     )
+    from ayaka.memory.expert_format import (
+        ExpertSlabLayout,
+        ExpertWeightFormat,
+        compute_expert_slab_layout,
+        expert_weight_format_from_dtype,
+        expert_weight_format_from_quant,
+    )
     from ayaka.memory.expert_pool import ExpertPool, PagedExpertPool, PagedExpertStats
     from ayaka.memory.host_policy import HostMemoryPlan, plan_host_memory
     from ayaka.memory.host_probe import PinningProbeResult, probe_host_pinning
@@ -51,6 +58,8 @@ __all__ = [
     "DraftCost",
     "ExpertCost",
     "ExpertPool",
+    "ExpertSlabLayout",
+    "ExpertWeightFormat",
     "HostMemoryPlan",
     "KVCost",
     "MemoryBudget",
@@ -66,6 +75,9 @@ __all__ = [
     "WeightTier",
     "WeightUnit",
     "Workspace",
+    "compute_expert_slab_layout",
+    "expert_weight_format_from_dtype",
+    "expert_weight_format_from_quant",
     "plan_budget",
     "plan_host_memory",
     "plan_placement",
@@ -83,6 +95,13 @@ _EXPORTS = {
         "KVCost",
         "MemoryBudget",
         "plan_budget",
+    ),
+    "expert_format": (
+        "ExpertSlabLayout",
+        "ExpertWeightFormat",
+        "compute_expert_slab_layout",
+        "expert_weight_format_from_dtype",
+        "expert_weight_format_from_quant",
     ),
     "expert_pool": ("ExpertPool", "PagedExpertPool", "PagedExpertStats"),
     "host_policy": ("HostMemoryPlan", "plan_host_memory"),
