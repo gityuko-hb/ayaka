@@ -1,0 +1,565 @@
+"""GPU parity, slot==0 sentinel, CUDA Graph, and placement tests for Phase M3 multi-precision."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+torch: Any = pytest.importorskip("torch")
+from torch.nn import functional  # noqa: E402
+
+from ayaka.configs.model import ModelConfig  # noqa: E402
+from ayaka.engine.weight_placement import placement_units  # noqa: E402
+from ayaka.layers.quantization.w4a16 import repack_w4a16_tensors  # noqa: E402
+from ayaka.memory.placement import WeightAccess  # noqa: E402
+from ayaka.models.registry import resolve_model  # noqa: E402
+from ayaka.ops.backend import load_backend  # noqa: E402
+from ayaka.ops.backends.cuda import kernels  # noqa: E402
+from ayaka.ops.backends.torch.linear import dequantize_w4a16  # noqa: E402
+from ayaka.utils.dtypes import DType  # noqa: E402
+from ayaka.weights.mxfp4 import dequantize_mxfp4, mxfp4_linear  # noqa: E402
+from ayaka.weights.nvfp4 import (  # noqa: E402
+    dequantize_nvfp4,
+    nvfp4_linear,
+    quantize_nvfp4,
+)
+from ayaka.weights.quant import QuantFormat, read_quant_format  # noqa: E402
+from placement_support import tiny_config  # noqa: E402
+
+
+def _pack_u4_k(u4: Any) -> Any:
+    *prefix, k = u4.shape
+    u4_g = u4.reshape(*prefix, k // 8, 8).to(torch.int32)
+    shifts = torch.arange(8, dtype=torch.int32, device=u4.device) * 4
+    return (u4_g << shifts).sum(dim=-1).to(torch.int32).contiguous()
+
+
+@pytest.mark.unit
+def test_nvfp4_quant_format_and_roundtrip_cpu() -> None:
+    qf_direct = read_quant_format({"quantization_config": {"quant_method": "nvfp4"}})
+    assert qf_direct is not None
+    assert qf_direct.producer == "nvfp4"
+    assert qf_direct.weight_dtype is DType.FP4_E2M1
+    assert qf_direct.block == (1, 16)
+
+    qf_ct = read_quant_format(
+        {
+            "quantization_config": {
+                "quant_method": "compressed-tensors",
+                "format": "nvfp4-pack-quantized",
+                "config_groups": {
+                    "group_0": {
+                        "targets": ["Linear"],
+                        "weights": {"type": "float", "num_bits": 4},
+                    }
+                },
+            }
+        }
+    )
+    assert qf_ct is not None
+    assert qf_ct.producer == "nvfp4"
+
+    torch.manual_seed(7)
+    w = torch.randn(32, 64, dtype=torch.float32) * 0.5
+    blocks, scales, gscale = quantize_nvfp4(w)
+    restored = dequantize_nvfp4(blocks, scales, global_scale=gscale, dtype=torch.float32)
+    rel_err = float((restored - w).norm() / w.norm())
+    assert rel_err < 0.18
+    x = torch.randn(2, 64, dtype=torch.bfloat16)
+    y = nvfp4_linear(x, blocks, scales, global_scale=gscale, native=False)
+    ref = functional.linear(x.float(), restored).to(torch.bfloat16)
+    torch.testing.assert_close(y, ref, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.unit
+def test_cuda_multiprecision_wrappers_return_false_on_cpu() -> None:
+    x = torch.randn(1, 128, dtype=torch.bfloat16)
+    out = torch.empty(1, 128, dtype=torch.bfloat16)
+    assert kernels.float_gemv(x, torch.zeros(128, 128, dtype=torch.bfloat16), None, out) is False
+    assert (
+        kernels.fp8_channel_gemv(
+            x,
+            torch.zeros(128, 128, dtype=torch.float8_e4m3fn),
+            torch.ones(128, dtype=torch.float32),
+            None,
+            out,
+        )
+        is False
+    )
+    assert (
+        kernels.int4_gemv(
+            x,
+            torch.zeros(128, 16, dtype=torch.int32),
+            torch.ones(128, 1, dtype=torch.bfloat16),
+            None,
+            None,
+            out,
+        )
+        is False
+    )
+    assert (
+        kernels.nvfp4_gemm(
+            x,
+            torch.zeros(128, 64, dtype=torch.uint8),
+            torch.ones(128, 8, dtype=torch.uint8),
+            1.0,
+            None,
+            out,
+        )
+        is False
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("quant", "expected_slices"),
+    [
+        (None, 2),
+        (
+            QuantFormat(
+                producer="compressed-tensors",
+                weight_dtype=DType.FP8_E4M3,
+                scale_layout="channel",
+                block=None,
+                scale_name="weight_scale",
+            ),
+            4,
+        ),
+        (
+            QuantFormat(
+                producer="compressed-tensors",
+                weight_dtype=DType.INT4,
+                scale_layout="group",
+                block=None,
+                scale_name="weight_scale",
+                group_size=128,
+                weight_name="weight_packed",
+                symmetric=True,
+                packing="packed_k",
+            ),
+            4,
+        ),
+        (
+            QuantFormat(
+                producer="gptq",
+                weight_dtype=DType.INT4,
+                scale_layout="group",
+                block=None,
+                scale_name="scales",
+                group_size=128,
+                weight_name="qweight",
+                zero_point_name="qzeros",
+                symmetric=False,
+                packing="gptq",
+                zp_offset=1,
+            ),
+            6,
+        ),
+        (
+            QuantFormat(
+                producer="mxfp4",
+                weight_dtype=DType.FP4_E2M1,
+                scale_layout="block",
+                block=(1, 32),
+                scale_name="scales",
+            ),
+            4,
+        ),
+        (
+            QuantFormat(
+                producer="nvfp4",
+                weight_dtype=DType.FP4_E2M1,
+                scale_layout="block",
+                block=(1, 16),
+                scale_name="weight_scale",
+                weight_name="weight_packed",
+            ),
+            4,
+        ),
+    ],
+)
+def test_placement_units_accepts_all_safetensors_formats(
+    quant: QuantFormat | None, expected_slices: int
+) -> None:
+    raw: dict[str, Any] = tiny_config(
+        "hybrid_moe",
+        hidden_size=128,
+        intermediate_size=128,
+        moe_intermediate_size=128,
+        shared_expert_intermediate_size=128,
+        head_dim=32,
+        num_attention_heads=4,
+        linear_num_key_heads=4,
+        linear_num_value_heads=4,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+    )
+    config = ModelConfig.from_hf_config(raw)
+    ops = load_backend(["torch"], device="cpu", dtype=DType.BF16)
+    model_cls = resolve_model(config.architecture)
+    model = model_cls(config, ops=ops, dtype=DType.BF16, device="meta", quant=quant)
+    units = placement_units(model)
+    routed = [u for u in units if u.access is WeightAccess.ROUTED]
+    assert len(routed) == 24
+    assert len(routed[0].slices) == expected_slices
+
+
+@pytest.mark.unit
+def test_mixed_precision_quant_plan_placement_units() -> None:
+    """Mixed QuantPlan (BF16 GDN/attn + NVFP4/INT4 experts) yields valid placement units."""
+    from ayaka.weights.quant_plan import ModuleQuantRule, QuantPlan
+
+    raw: dict[str, Any] = tiny_config(
+        "hybrid_moe",
+        hidden_size=128,
+        moe_intermediate_size=128,
+        shared_expert_intermediate_size=128,
+    )
+    config = ModelConfig.from_hf_config(raw)
+    ops = load_backend(["torch"], device="cpu", dtype=DType.BF16)
+    model_cls = resolve_model(config.architecture)
+    nvfp4_fmt = QuantFormat(
+        producer="nvfp4",
+        weight_dtype=DType.FP4_E2M1,
+        scale_layout="block",
+        block=(1, 16),
+        scale_name="weight_scale",
+        weight_name="weight_packed",
+    )
+    int4_asym_fmt = QuantFormat(
+        producer="gptq",
+        weight_dtype=DType.INT4,
+        scale_layout="group",
+        block=None,
+        scale_name="scales",
+        group_size=128,
+        weight_name="qweight",
+        zero_point_name="qzeros",
+        symmetric=False,
+        packing="gptq",
+        zp_offset=1,
+    )
+    # Mix NVFP4 on layers 0..1, asymmetric INT4 on layers 2..3, and BF16 everywhere else.
+    plan = QuantPlan(
+        default=None,
+        rules=(
+            ModuleQuantRule(r"layers\.[01]\.mlp\.experts", nvfp4_fmt),
+            ModuleQuantRule(r"layers\.[23]\.mlp\.experts", int4_asym_fmt),
+        ),
+    )
+    model = model_cls(config, ops=ops, dtype=DType.BF16, device="meta", quant_plan=plan)
+    units = placement_units(model)
+    routed = [u for u in units if u.access is WeightAccess.ROUTED]
+    assert len(routed) == 24
+    layer_slices = {u.layer: len(u.slices) for u in routed}
+    assert layer_slices == {0: 4, 1: 4, 2: 6, 3: 6}
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("m_dim", [1, 2, 3, 4])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_float_gemv_gpu(m_dim: int, dtype: Any, with_bias: bool) -> None:
+    if not torch.cuda.is_available() or not kernels.is_available():
+        pytest.skip("CUDA or native library unavailable")
+    torch.manual_seed(11 + m_dim)
+    x = torch.randn(m_dim, 512, dtype=dtype, device="cuda")
+    w = torch.randn(384, 512, dtype=dtype, device="cuda") * 0.25
+    bias = torch.randn(384, dtype=dtype, device="cuda") * 0.1 if with_bias else None
+    out = torch.empty(m_dim, 384, dtype=dtype, device="cuda")
+    assert kernels.float_gemv(x, w, bias, out) is True
+    ref = functional.linear(x.float(), w.float(), None if bias is None else bias.float()).to(dtype)
+    tol = 1e-4 if dtype == torch.float32 else 2e-2
+    torch.testing.assert_close(out, ref, atol=tol, rtol=tol)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("m_dim", [1, 2, 3, 4])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_fp8_channel_gemv_gpu(m_dim: int, dtype: Any, with_bias: bool) -> None:
+    if not torch.cuda.is_available() or not kernels.is_available():
+        pytest.skip("CUDA or native library unavailable")
+    torch.manual_seed(21 + m_dim)
+    x = torch.randn(m_dim, 512, dtype=dtype, device="cuda")
+    w = (torch.randn(384, 512, device="cuda") * 0.4).to(torch.float8_e4m3fn)
+    s = torch.rand(384, dtype=torch.float32, device="cuda") * 0.3 + 0.05
+    bias = torch.randn(384, dtype=dtype, device="cuda") * 0.1 if with_bias else None
+    out = torch.empty(m_dim, 384, dtype=dtype, device="cuda")
+    assert kernels.fp8_channel_gemv(x, w, s, bias, out) is True
+    ref = functional.linear(
+        x.float(), w.float() * s[:, None], None if bias is None else bias.float()
+    ).to(dtype)
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("m_dim", [1, 2, 3, 4])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("packing", ["packed_k", "marlin"])
+@pytest.mark.parametrize(("symmetric", "zp_offset"), [(True, 0), (False, 0), (False, 1)])
+def test_int4_gemv_gpu(
+    m_dim: int, dtype: Any, packing: str, symmetric: bool, zp_offset: int
+) -> None:
+    if not torch.cuda.is_available() or not kernels.is_available():
+        pytest.skip("CUDA or native library unavailable")
+    torch.manual_seed(31 + m_dim)
+    n_dim, k_dim, group_size = 256, 512, 128
+    x = torch.randn(m_dim, k_dim, dtype=dtype, device="cuda")
+    u4 = torch.randint(0, 16, (n_dim, k_dim), device="cuda", dtype=torch.uint8)
+    qw_pk = _pack_u4_k(u4)
+    sc_pk = (torch.rand(n_dim, k_dim // group_size, device="cuda") * 0.05 + 0.01).to(dtype)
+    zp_pk = (
+        None
+        if symmetric
+        else torch.randint(0, 15, (n_dim, k_dim // group_size), device="cuda", dtype=torch.uint8)
+    )
+    bias = torch.randn(n_dim, dtype=dtype, device="cuda") * 0.1
+    ref_w = dequantize_w4a16(
+        qw_pk,
+        sc_pk,
+        zp_pk,
+        group_size=group_size,
+        packing="packed_k",
+        symmetric=symmetric,
+        zp_offset=zp_offset,
+        dtype=torch.float32,
+    )
+    ref = functional.linear(x.float(), ref_w, bias.float()).to(dtype)
+
+    if packing == "marlin":
+        qw, sc, zp = repack_w4a16_tensors(qw_pk, sc_pk, zp_pk, packing="packed_k")
+    else:
+        qw, sc, zp = qw_pk, sc_pk, zp_pk
+
+    out = torch.empty(m_dim, n_dim, dtype=dtype, device="cuda")
+    assert (
+        kernels.int4_gemv(
+            x,
+            qw,
+            sc,
+            zp,
+            bias,
+            out,
+            group_size=group_size,
+            packing=packing,
+            symmetric=symmetric,
+            zp_offset=zp_offset,
+        )
+        is True
+    )
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("m_dim", [1, 2, 3, 4, 8, 20])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_nvfp4_gemm_and_cuda_graph_gpu(m_dim: int, dtype: Any, with_bias: bool) -> None:
+    if not torch.cuda.is_available() or not kernels.is_available():
+        pytest.skip("CUDA or native library unavailable")
+    torch.manual_seed(41 + m_dim)
+    n_dim, k_dim = 192, 256
+    w_raw = torch.randn(n_dim, k_dim, device="cuda") * 0.4
+    blocks, scales, gscale = quantize_nvfp4(w_raw, global_scale=0.65)
+    x = torch.randn(m_dim, k_dim, dtype=dtype, device="cuda")
+    bias = torch.randn(n_dim, dtype=dtype, device="cuda") * 0.1 if with_bias else None
+
+    out = nvfp4_linear(x, blocks, scales, global_scale=gscale, bias=bias, native=True)
+    ref = nvfp4_linear(x, blocks, scales, global_scale=gscale, bias=bias, native=False)
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = nvfp4_linear(x, blocks, scales, global_scale=gscale, bias=bias, native=True)
+    x.normal_()
+    graph.replay()
+    ref2 = nvfp4_linear(x, blocks, scales, global_scale=gscale, bias=bias, native=False)
+    torch.testing.assert_close(captured, ref2, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_mxfp4_routed_linear_single_launch_gpu(dtype: Any) -> None:
+    if not torch.cuda.is_available() or not kernels.is_available():
+        pytest.skip("CUDA or native library unavailable")
+    torch.manual_seed(51)
+    routes, n_dim, k_dim = 8, 128, 256
+    x = torch.randn(routes, 1, k_dim, dtype=dtype, device="cuda")
+    blocks = torch.randint(
+        0, 256, (routes, 1, n_dim, k_dim // 32, 16), device="cuda", dtype=torch.uint8
+    )
+    scales = torch.randint(
+        119, 125, (routes, 1, n_dim, k_dim // 32), device="cuda", dtype=torch.uint8
+    )
+    actual = mxfp4_linear(x, blocks, scales, native=True)
+    ref = mxfp4_linear(x, blocks, scales, native=False)
+    torch.testing.assert_close(actual, ref, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    "kind", ["fp32", "bf16", "fp8_ch", "int4_sym", "int4_asym", "mxfp4", "nvfp4"]
+)
+def test_indexed_moe_all_formats_match_ref_and_skip_slot_zero_gpu(kind: str) -> None:
+    if not torch.cuda.is_available() or not kernels.is_available():
+        pytest.skip("CUDA or native library unavailable")
+    torch.manual_seed(61)
+    dtype = torch.float32 if kind == "fp32" else torch.bfloat16
+    hidden, inner = 256, 128
+    rows = torch.randn(2, hidden, dtype=dtype, device="cuda")
+    tok_ids = torch.tensor([0, 0, 1, 1], dtype=torch.int32, device="cuda")
+    slots = torch.tensor([1, 0, 2, 0], dtype=torch.int32, device="cuda")
+    act = torch.empty(4, inner, dtype=dtype, device="cuda")
+    out = torch.empty(4, hidden, dtype=dtype, device="cuda")
+
+    if kind in ("fp32", "bf16"):
+        gu = torch.randn(4, 2 * inner, hidden, dtype=dtype, device="cuda") * 0.25
+        dn = torch.randn(4, hidden, inner, dtype=dtype, device="cuda") * 0.25
+        gu[0].fill_(99.0)
+        dn[0].fill_(99.0)
+        assert kernels.float_indexed_moe(rows, tok_ids, gu, dn, slots, act, out) is True
+        gu_ref, dn_ref = gu.float(), dn.float()
+    elif kind == "fp8_ch":
+        gu = (torch.randn(4, 2 * inner, hidden, device="cuda") * 0.3).to(torch.float8_e4m3fn)
+        dn = (torch.randn(4, hidden, inner, device="cuda") * 0.3).to(torch.float8_e4m3fn)
+        gus = torch.rand(4, 2 * inner, dtype=torch.float32, device="cuda") * 0.2 + 0.05
+        dns = torch.rand(4, hidden, dtype=torch.float32, device="cuda") * 0.2 + 0.05
+        gu[0].fill_(1.0)
+        dn[0].fill_(1.0)
+        gus[0].fill_(99.0)
+        dns[0].fill_(99.0)
+        assert (
+            kernels.fp8_channel_indexed_moe(rows, tok_ids, gu, dn, slots, gus, dns, act, out)
+            is True
+        )
+        gu_ref = gu.float() * gus[:, :, None]
+        dn_ref = dn.float() * dns[:, :, None]
+    elif kind in ("int4_sym", "int4_asym"):
+        sym = kind == "int4_sym"
+        gu_u4 = torch.randint(0, 16, (4, 2 * inner, hidden), device="cuda", dtype=torch.uint8)
+        dn_u4 = torch.randint(0, 16, (4, hidden, inner), device="cuda", dtype=torch.uint8)
+        gu = _pack_u4_k(gu_u4)
+        dn = _pack_u4_k(dn_u4)
+        gus = (torch.rand(4, 2 * inner, hidden // 128, device="cuda") * 0.05 + 0.01).to(dtype)
+        dns = (torch.rand(4, hidden, inner // 128, device="cuda") * 0.05 + 0.01).to(dtype)
+        guz = (
+            None
+            if sym
+            else torch.randint(
+                0, 15, (4, 2 * inner, hidden // 128), device="cuda", dtype=torch.uint8
+            )
+        )
+        dnz = (
+            None
+            if sym
+            else torch.randint(0, 15, (4, hidden, inner // 128), device="cuda", dtype=torch.uint8)
+        )
+        gu[0].fill_(0x7FFFFFFF)
+        dn[0].fill_(0x7FFFFFFF)
+        gus[0].fill_(99.0)
+        dns[0].fill_(99.0)
+        assert (
+            kernels.int4_indexed_moe(
+                rows,
+                tok_ids,
+                gu,
+                dn,
+                slots,
+                gus,
+                dns,
+                act,
+                out,
+                gate_up_zp=guz,
+                down_zp=dnz,
+                group_size=128,
+                symmetric=sym,
+                zp_offset=0 if sym else 1,
+            )
+            is True
+        )
+        gu_ref = torch.stack(
+            [
+                dequantize_w4a16(
+                    gu[s],
+                    gus[s],
+                    None if guz is None else guz[s],
+                    group_size=128,
+                    packing="packed_k",
+                    symmetric=sym,
+                    zp_offset=0 if sym else 1,
+                    dtype=torch.float32,
+                )
+                for s in range(4)
+            ]
+        )
+        dn_ref = torch.stack(
+            [
+                dequantize_w4a16(
+                    dn[s],
+                    dns[s],
+                    None if dnz is None else dnz[s],
+                    group_size=128,
+                    packing="packed_k",
+                    symmetric=sym,
+                    zp_offset=0 if sym else 1,
+                    dtype=torch.float32,
+                )
+                for s in range(4)
+            ]
+        )
+    elif kind == "mxfp4":
+        gu = torch.randint(0, 256, (4, 2 * inner, hidden // 2), device="cuda", dtype=torch.uint8)
+        dn = torch.randint(0, 256, (4, hidden, inner // 2), device="cuda", dtype=torch.uint8)
+        gus = torch.randint(
+            120, 125, (4, 2 * inner, hidden // 32), device="cuda", dtype=torch.uint8
+        )
+        dns = torch.randint(120, 125, (4, hidden, inner // 32), device="cuda", dtype=torch.uint8)
+        gu[0].fill_(0x77)
+        dn[0].fill_(0x77)
+        gus[0].fill_(200)
+        dns[0].fill_(200)
+        assert kernels.mxfp4_indexed_moe(rows, tok_ids, gu, dn, slots, gus, dns, act, out) is True
+        gu_ref = dequantize_mxfp4(
+            gu.reshape(4, 2 * inner, hidden // 32, 16), gus, dtype=torch.float32
+        )
+        dn_ref = dequantize_mxfp4(dn.reshape(4, hidden, inner // 32, 16), dns, dtype=torch.float32)
+    else:  # nvfp4
+        gu_raw = torch.randn(4, 2 * inner, hidden, device="cuda") * 0.4
+        dn_raw = torch.randn(4, hidden, inner, device="cuda") * 0.4
+        gu, gus, _ = quantize_nvfp4(gu_raw, global_scale=0.8)
+        dn, dns, _ = quantize_nvfp4(dn_raw, global_scale=1.1)
+        gu[0].fill_(0x77)
+        dn[0].fill_(0x77)
+        gus[0].fill_(0x7E)
+        dns[0].fill_(0x7E)
+        assert (
+            kernels.nvfp4_indexed_moe(
+                rows,
+                tok_ids,
+                gu,
+                dn,
+                slots,
+                gus,
+                dns,
+                act,
+                out,
+                gate_up_global_scale=0.8,
+                down_global_scale=1.1,
+            )
+            is True
+        )
+        gu_ref = dequantize_nvfp4(gu, gus, global_scale=0.8, dtype=torch.float32)
+        dn_ref = dequantize_nvfp4(dn, dns, global_scale=1.1, dtype=torch.float32)
+
+    # Slot == 0 routes must be exact zero even though slot 0 holds huge non-zero junk!
+    assert out[1].abs().max().item() == 0.0
+    assert out[3].abs().max().item() == 0.0
+
+    tol = 1e-4 if dtype == torch.float32 else 3e-2
+    for route, tok, slot in ((0, 0, 1), (2, 1, 2)):
+        h = functional.linear(rows[tok : tok + 1].float(), gu_ref[slot])
+        a = (functional.silu(h[:, :inner]) * h[:, inner:]).to(dtype).float()
+        ref = functional.linear(a, dn_ref[slot]).to(dtype).squeeze(0)
+        torch.testing.assert_close(out[route], ref, atol=tol, rtol=tol)

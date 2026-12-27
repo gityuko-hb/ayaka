@@ -466,13 +466,13 @@ def w4a16_linear(
     if not out.is_contiguous():
         raise BackendError(f"{op}: out must be contiguous", context={"op": op, "argument": "out"})
 
-    if x.is_cuda and has_triton():
-        from ayaka.ops.backends.triton.w4a16 import can_use_triton_w4a16, triton_w4a16_linear
-
+    if x.is_cuda:
         flat_x = x.reshape(-1, in_features)
         flat_out = out.view(-1, out_features)
-        if can_use_triton_w4a16(flat_x, qweight, group_size=group_size, packing=packing):
-            triton_w4a16_linear(
+        if 1 <= int(flat_x.shape[0]) <= 4 and packing in ("packed_k", "marlin", "gptq"):
+            from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+            if cuda_kernels.int4_gemv(
                 flat_x,
                 qweight,
                 scales,
@@ -480,10 +480,27 @@ def w4a16_linear(
                 bias,
                 flat_out,
                 group_size=group_size,
+                packing=packing,
                 symmetric=symmetric,
                 zp_offset=zp_offset,
-            )
-            return
+            ):
+                return
+        if has_triton():
+            from ayaka.ops.backends.triton.w4a16 import can_use_triton_w4a16, triton_w4a16_linear
+
+            if can_use_triton_w4a16(flat_x, qweight, group_size=group_size, packing=packing):
+                triton_w4a16_linear(
+                    flat_x,
+                    qweight,
+                    scales,
+                    qzeros,
+                    bias,
+                    flat_out,
+                    group_size=group_size,
+                    symmetric=symmetric,
+                    zp_offset=zp_offset,
+                )
+                return
 
     dense = dequantize_w4a16(
         qweight,

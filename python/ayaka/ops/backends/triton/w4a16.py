@@ -354,6 +354,22 @@ def triton_w4a16_linear(
     n_dim = int(qweight.shape[1])
     if m_dim == 0 or n_dim == 0:
         return
+    if 1 <= m_dim <= 4:
+        from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+        if cuda_kernels.int4_gemv(
+            flat_x,
+            qweight,
+            scales,
+            qzeros,
+            bias,
+            flat_out,
+            group_size=group_size,
+            packing="marlin",
+            symmetric=symmetric,
+            zp_offset=zp_offset,
+        ):
+            return
     triton, gemv_kernel, splitk_kernel, reduce_kernel, gemm_kernel = _kernels()
     is_sym = symmetric or qzeros is None
     qz_ptr = qweight if is_sym else qzeros

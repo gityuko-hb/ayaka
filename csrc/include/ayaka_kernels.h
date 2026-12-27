@@ -1342,6 +1342,13 @@ typedef enum AyakaWeightFormat {
     AYAKA_WFMT_NVFP4_BLK16    = 8, /* 0.5625 B/elem: E2M1 packed + FP8-E4M3 scale / 16 + FP32 global */
 } AyakaWeightFormat;
 
+/* INT4 GEMV packing layouts for ayaka_int4_gemv. */
+typedef enum AyakaInt4Packing {
+    AYAKA_INT4_PACKED_K_U8ZP  = 0, /* qweight [N, K/8] i32, scales [N, K/G], qzeros [N, K/G] u8 */
+    AYAKA_INT4_PACKED_K_I32ZP = 1, /* qweight [N, K/8] i32, scales [N, K/G], qzeros [N, K/G/8] i32 */
+    AYAKA_INT4_MARLIN_I32ZP   = 2, /* qweight [K/8, N] i32, scales [K/G, N], qzeros [K/G, N/8] i32 */
+} AyakaInt4Packing;
+
 /* Self-describing expert slab layout shared by WeightStore, PagedExpertPool, GPU MoE, and HostExperts.
  * compute_dtype uses AyakaDType: 0 = BF16, 1 = FP16, 2 = FP32. */
 typedef struct AyakaExpertLayoutV2 {
@@ -1578,6 +1585,191 @@ AYAKA_API int32_t ayaka_cpu_lut3_linear(
 AYAKA_API int32_t ayaka_mxfp4_gemm(
     const void* x, const uint8_t* blocks, const uint8_t* scales, void* out,
     int32_t m, int32_t n, int32_t k, int32_t dtype, void* stream
+);
+
+/* Batched per-route MXFP4 linear: x [num_routes, k], blocks [num_routes, n, k/32, 16],
+ * scales [num_routes, n, k/32] -> out [num_routes, n] in a single kernel launch. */
+AYAKA_API int32_t ayaka_mxfp4_routed_linear(
+    const void* x, const uint8_t* blocks, const uint8_t* scales, void* out,
+    int32_t num_routes, int32_t n, int32_t k, int32_t dtype, void* stream
+);
+
+/* Indexed paged MXFP4 MoE decode with slot == 0 early exit. */
+AYAKA_API int32_t ayaka_mxfp4_indexed_moe(
+    const void* x,
+    const uint8_t* gate_up_blocks,
+    const uint8_t* gate_up_scales,
+    const uint8_t* down_blocks,
+    const uint8_t* down_scales,
+    const int32_t* token_ids,
+    const int32_t* slot_ids,
+    void* act_buf,
+    void* out,
+    int32_t num_routes,
+    int32_t hidden,
+    int32_t inner,
+    int64_t xs0,
+    int64_t gu_ws0,
+    int64_t gu_ss0,
+    int64_t dn_ws0,
+    int64_t dn_ss0,
+    int32_t dtype_code,
+    void* stream
+);
+
+/* NVFP4 (E2M1 packed + FP8-E4M3FN block-16 scales + FP32 global_scale) GEMV (M=1..4) and GEMM (M>4). */
+AYAKA_API int32_t ayaka_nvfp4_gemm(
+    const void* x,
+    const uint8_t* blocks,
+    const uint8_t* scales,
+    float global_scale,
+    const void* bias,
+    void* out,
+    int32_t m,
+    int32_t n,
+    int32_t k,
+    int32_t dtype_code,
+    void* stream
+);
+
+/* Indexed paged NVFP4 MoE decode with slot == 0 early exit. */
+AYAKA_API int32_t ayaka_nvfp4_indexed_moe(
+    const void* x,
+    const uint8_t* gate_up_blocks,
+    const uint8_t* gate_up_scales,
+    float gate_up_global_scale,
+    const uint8_t* down_blocks,
+    const uint8_t* down_scales,
+    float down_global_scale,
+    const int32_t* token_ids,
+    const int32_t* slot_ids,
+    void* act_buf,
+    void* out,
+    int32_t num_routes,
+    int32_t hidden,
+    int32_t inner,
+    int64_t xs0,
+    int64_t gu_ws0,
+    int64_t gu_ss0,
+    int64_t dn_ws0,
+    int64_t dn_ss0,
+    int32_t dtype_code,
+    void* stream
+);
+
+/* Vectorized float/BF16/FP16 GEMV (M=1..4) and indexed paged MoE (with slot=0 skip). */
+AYAKA_API int32_t ayaka_float_gemv(
+    const void* x,
+    const void* w,
+    const void* bias,
+    void* out,
+    int32_t m_dim,
+    int32_t n_dim,
+    int32_t k_dim,
+    int32_t dtype_code,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_float_indexed_moe(
+    const void* x,
+    const void* gate_up,
+    const void* down,
+    const int32_t* token_ids,
+    const int32_t* slot_ids,
+    void* act_buf,
+    void* out,
+    int32_t num_routes,
+    int32_t hidden,
+    int32_t inner,
+    int64_t xs0,
+    int64_t gu_ws0,
+    int64_t dn_ws0,
+    int32_t dtype_code,
+    void* stream
+);
+
+/* Vectorized uint4 FP8 per-channel GEMV (M=1..4) and indexed paged MoE (with slot=0 skip). */
+AYAKA_API int32_t ayaka_fp8_channel_gemv(
+    const void* x,
+    const void* w,
+    const float* scale,
+    const void* bias,
+    void* out,
+    int32_t m_dim,
+    int32_t n_dim,
+    int32_t k_dim,
+    int32_t dtype_code,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_fp8_channel_indexed_moe(
+    const void* x,
+    const void* gate_up,
+    const float* gate_up_scale,
+    const void* down,
+    const float* down_scale,
+    const int32_t* token_ids,
+    const int32_t* slot_ids,
+    void* act_buf,
+    void* out,
+    int32_t num_routes,
+    int32_t hidden,
+    int32_t inner,
+    int64_t xs0,
+    int64_t gu_ws0,
+    int64_t gu_ss0,
+    int64_t dn_ws0,
+    int64_t dn_ss0,
+    int32_t dtype_code,
+    void* stream
+);
+
+/* Vectorized INT4 W4A16 GEMV (M=1..4, packed_k & marlin/gptq, sym/asym) and indexed MoE (slot=0 skip). */
+AYAKA_API int32_t ayaka_int4_gemv(
+    const void* x,
+    const int32_t* qweight,
+    const void* scales,
+    const void* qzeros,
+    const void* bias,
+    void* out,
+    int32_t m_dim,
+    int32_t n_dim,
+    int32_t k_dim,
+    int32_t group_size,
+    int32_t packing,
+    int32_t symmetric,
+    int32_t zp_offset,
+    int32_t dtype_code,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_int4_indexed_moe(
+    const void* x,
+    const int32_t* gate_up,
+    const void* gate_up_scale,
+    const uint8_t* gate_up_zp,
+    const int32_t* down,
+    const void* down_scale,
+    const uint8_t* down_zp,
+    const int32_t* token_ids,
+    const int32_t* slot_ids,
+    void* act_buf,
+    void* out,
+    int32_t num_routes,
+    int32_t hidden,
+    int32_t inner,
+    int32_t group_size,
+    int32_t symmetric,
+    int32_t zp_offset,
+    int64_t xs0,
+    int64_t gu_ws0,
+    int64_t gu_ss0,
+    int64_t gu_zs0,
+    int64_t dn_ws0,
+    int64_t dn_ss0,
+    int64_t dn_zs0,
+    int32_t dtype_code,
+    void* stream
 );
 
 AYAKA_API int32_t ayaka_lut2_4d_gemm(

@@ -202,6 +202,11 @@ def triton_indexed_moe_rows(
             rows, token_ids, gate_up, down, slots, gate_up_scale, down_scale, act, out
         ):
             return out
+    if not is_fp8 and gate_up.dtype == rows.dtype and down.dtype == rows.dtype:
+        from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+        if cuda_kernels.float_indexed_moe(rows, token_ids, gate_up, down, slots, act, out):
+            return out
     gu_s = gate_up_scale if gate_up_scale is not None else rows
     dn_s = down_scale if down_scale is not None else rows
     gu_ss0 = gu_s.stride(0) if gate_up_scale is not None else 0

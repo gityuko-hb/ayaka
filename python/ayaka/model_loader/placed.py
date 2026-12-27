@@ -8,7 +8,8 @@
     install()             the layers read their weights through the staging buffers
 
 Nothing here asks which model it is: the units say which parameters move together, and the
-modules that own them are the shared ones.
+modules that own them are the shared ones. Format-polymorphic across FP32, BF16, FP16,
+FP8 (block-128 & channel), INT4 (group sym/asym), MXFP4 (block-32), and NVFP4 (block-16).
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from ayaka.layers.embedding.token import TokenEmbedding
 from ayaka.layers.ffn.dense import GatedMLP
 from ayaka.layers.ffn.moe import MoEBlock
 from ayaka.layers.ffn.streamed import StreamedGatedMLP
+from ayaka.memory.expert_format import ExpertWeightFormat, expert_weight_format_from_quant
 from ayaka.memory.expert_pool import PagedExpertPool
 from ayaka.memory.placement import WeightAccess, WeightTier
 from ayaka.memory.staging import BlockStager
@@ -34,6 +36,7 @@ if TYPE_CHECKING:
 
     from ayaka.memory.placement import WeightPlacement
     from ayaka.models.base import CausalLM
+    from ayaka.weights.quant import QuantFormat
     from ayaka.weights.tensor import TensorRef
 
 __all__ = ["PlacedWeights"]
@@ -69,6 +72,13 @@ class _StoredExperts:
         return ptrs, tuple(owners)
 
 
+def _block_expert_quant(model: CausalLM, prefix: str) -> QuantFormat | None:
+    plan = getattr(model, "quant_plan", None)
+    if plan is not None:
+        return cast("QuantFormat | None", plan.format_for(f"{prefix}.experts"))
+    return model.quant_format
+
+
 class PlacedWeights:
     """A model on the meta device, and the memory of its weights as ``placement`` divides it.
 
@@ -80,7 +90,7 @@ class PlacedWeights:
 
     Raises:
         ModelLoadError: If the placement was planned for another model.
-        UnsupportedFeatureError: If the experts of the model differ in size between layers.
+        UnsupportedFeatureError: If experts differ in size or format between layers.
     """
 
     def __init__(
@@ -97,12 +107,13 @@ class PlacedWeights:
         parameters: dict[str, torch.Tensor] = dict(model.named_parameters())
         if tuple(placement.units) != model.weight_units():
             raise ModelLoadError("the weight placement was planned for another model")
-        quant = model.quant_format
-        self._fp8_experts = bool(
-            quant is not None and quant.producer == "fp8" and quant.block == (128, 128)
+        self._expert_format, self._expert_group_size, self._expert_zp_offset = (
+            self._resolve_expert_format(parameters)
         )
         store_tensors = _store_tensor_specs(
-            self._modules, parameters, fp8_experts=self._fp8_experts
+            model,
+            self._modules,
+            parameters,
         )
         in_files = {
             part.parameter
@@ -116,8 +127,40 @@ class PlacedWeights:
         self._pool = self._build_pool(parameters)
         model.weight_store = self.store
 
+    def _resolve_expert_format(
+        self, parameters: Mapping[str, torch.Tensor]
+    ) -> tuple[ExpertWeightFormat, int, int]:
+        blocks = [
+            (prefix, module)
+            for prefix, module in self._modules.items()
+            if isinstance(module, MoEBlock)
+        ]
+        if not blocks:
+            return expert_weight_format_from_quant(
+                self._model.quant_format, self._model.compute_dtype
+            )
+        resolved: set[tuple[ExpertWeightFormat, int, int]] = set()
+        for prefix, _ in blocks:
+            q = _block_expert_quant(self._model, prefix)
+            if q is None:
+                param = parameters.get(f"{prefix}.experts.gate_up_proj")
+                comp = param.dtype if param is not None else self._model.compute_dtype
+                resolved.add(expert_weight_format_from_quant(None, comp))
+            else:
+                resolved.add(expert_weight_format_from_quant(q, self._model.compute_dtype))
+        if len(resolved) != 1:
+            raise UnsupportedFeatureError(
+                "a shared PagedExpertPool requires experts of one format across MoE layers",
+                context={
+                    "features": ("weight_placement",),
+                    "formats": [r[0].name for r in resolved],
+                },
+            )
+        return next(iter(resolved))
+
     def _allocate(self, parameters: Mapping[str, torch.Tensor]) -> None:
         """Memory for every parameter that is not in the store, and for the buffers."""
+        del parameters
         on_host = {
             part.parameter
             for unit, _ in self._placement.select(WeightAccess.ROWS, WeightTier.HOST)
@@ -157,21 +200,24 @@ class PlacedWeights:
         units = self._placement.select(WeightAccess.ROUTED)
         names = {(unit.layer, unit.index): unit.name for unit, _ in units}
         owned = [(unit.layer, unit.index) for unit, tier in units if tier is WeightTier.DEVICE]
+        pool_dtype = (
+            cast("torch.dtype", self._model.compute_dtype.torch_dtype)
+            if not self._expert_format.is_float
+            else parameters[units[0][0].slices[0].parameter].dtype
+        )
         pool = PagedExpertPool(
             slots=len(owned) + staging.routed_slots,
             num_layers=len(blocks),
             num_experts=experts,
             hidden_size=hidden,
             intermediate_size=inner,
-            dtype=(
-                self._model.compute_dtype.torch_dtype
-                if self._fp8_experts
-                else parameters[units[0][0].slices[0].parameter].dtype
-            ),
+            dtype=pool_dtype,
             device=self._target,
             use_pure_cache=False,
-            fp8=self._fp8_experts,
             contiguous=True,
+            weight_format=self._expert_format,
+            group_size=self._expert_group_size or None,
+            zp_offset=self._expert_zp_offset,
         )
         for key, memory in pool.attach_source(_StoredExperts(self.store, names), owned).items():
             self.store.claim(names[key], memory)
@@ -220,8 +266,12 @@ class PlacedWeights:
                     "_expert_gate_up_scale_cache", pool.gate_up_scale, persistent=False
                 )
                 model.register_buffer("_expert_down_scale_cache", pool.down_scale, persistent=False)
+            if pool.gate_up_zp is not None and pool.down_zp is not None:
+                model.register_buffer("_expert_gate_up_zp_cache", pool.gate_up_zp, persistent=False)
+                model.register_buffer("_expert_down_zp_cache", pool.down_zp, persistent=False)
         logger.info(
-            "weights placed: %d bytes on %s with %d of staging, %d in host RAM, %d in the file",
+            "weights placed (%s): %d bytes on %s (%d staging, %d host RAM, %d file)",
+            self._expert_format.name,
             self._placement.device_bytes,
             self._target,
             staging.device_bytes,
@@ -231,37 +281,109 @@ class PlacedWeights:
 
 
 def _store_tensor_specs(
+    model: CausalLM,
     modules: Mapping[str, nn.Module],
     parameters: Mapping[str, torch.Tensor],
-    *,
-    fp8_experts: bool,
 ) -> dict[str, torch.Tensor]:
-    """Meta tensor specs passed to ``WeightStore`` (adds FP8 expert weight & scale layouts)."""
+    """Meta tensor specs for ``WeightStore`` (adds quantized expert weight/scale/zp layouts)."""
     specs: dict[str, torch.Tensor] = dict(parameters)
-    if not fp8_experts:
-        return specs
+    comp_torch = cast("torch.dtype", model.compute_dtype.torch_dtype)
     for prefix, module in modules.items():
         if not isinstance(module, MoEBlock):
+            continue
+        q = _block_expert_quant(model, prefix)
+        if q is None:
+            continue
+        wfmt, group_size, _ = expert_weight_format_from_quant(q, model.compute_dtype)
+        if wfmt.is_float:
             continue
         num_e = module.experts.num_experts
         hidden = module.experts.hidden_size
         inner = module.experts.intermediate_size
-        if hidden % 128 or inner % 128:
-            continue
         gu_name = f"{prefix}.experts.gate_up_proj"
         dn_name = f"{prefix}.experts.down_proj"
-        specs[gu_name] = torch.empty(
-            (num_e * 2 * inner, hidden), dtype=torch.float8_e4m3fn, device="meta"
-        )
-        specs[dn_name] = torch.empty(
-            (num_e * hidden, inner), dtype=torch.float8_e4m3fn, device="meta"
-        )
-        specs[f"{prefix}.experts.gate_up_scale"] = torch.empty(
-            (num_e * (2 * inner // 128), hidden // 128), dtype=torch.float32, device="meta"
-        )
-        specs[f"{prefix}.experts.down_scale"] = torch.empty(
-            (num_e * (hidden // 128), inner // 128), dtype=torch.float32, device="meta"
-        )
+        gus_name = f"{prefix}.experts.gate_up_scale"
+        dns_name = f"{prefix}.experts.down_scale"
+        if wfmt is ExpertWeightFormat.FP8_BLOCK128:
+            if hidden % 128 or inner % 128:
+                continue
+            specs[gu_name] = torch.empty(
+                (num_e * 2 * inner, hidden), dtype=torch.float8_e4m3fn, device="meta"
+            )
+            specs[dn_name] = torch.empty(
+                (num_e * hidden, inner), dtype=torch.float8_e4m3fn, device="meta"
+            )
+            specs[gus_name] = torch.empty(
+                (num_e * (2 * inner // 128), hidden // 128), dtype=torch.float32, device="meta"
+            )
+            specs[dns_name] = torch.empty(
+                (num_e * (hidden // 128), inner // 128), dtype=torch.float32, device="meta"
+            )
+        elif wfmt is ExpertWeightFormat.FP8_CHANNEL:
+            if hidden % 16 or inner % 16:
+                continue
+            specs[gu_name] = torch.empty(
+                (num_e * 2 * inner, hidden), dtype=torch.float8_e4m3fn, device="meta"
+            )
+            specs[dn_name] = torch.empty(
+                (num_e * hidden, inner), dtype=torch.float8_e4m3fn, device="meta"
+            )
+            specs[gus_name] = torch.empty(
+                (num_e * 2 * inner, 1), dtype=torch.float32, device="meta"
+            )
+            specs[dns_name] = torch.empty((num_e * hidden, 1), dtype=torch.float32, device="meta")
+        elif wfmt in (ExpertWeightFormat.INT4_G128_SYM, ExpertWeightFormat.INT4_G128_ASYM):
+            if group_size <= 0 or group_size % 32 or hidden % group_size or inner % group_size:
+                continue
+            specs[gu_name] = torch.empty(
+                (num_e * 2 * inner, hidden // 8), dtype=torch.int32, device="meta"
+            )
+            specs[dn_name] = torch.empty(
+                (num_e * hidden, inner // 8), dtype=torch.int32, device="meta"
+            )
+            specs[gus_name] = torch.empty(
+                (num_e * 2 * inner, hidden // group_size), dtype=comp_torch, device="meta"
+            )
+            specs[dns_name] = torch.empty(
+                (num_e * hidden, inner // group_size), dtype=comp_torch, device="meta"
+            )
+            if wfmt is ExpertWeightFormat.INT4_G128_ASYM:
+                specs[f"{prefix}.experts.gate_up_zp"] = torch.empty(
+                    (num_e * 2 * inner, hidden // group_size), dtype=torch.uint8, device="meta"
+                )
+                specs[f"{prefix}.experts.down_zp"] = torch.empty(
+                    (num_e * hidden, inner // group_size), dtype=torch.uint8, device="meta"
+                )
+        elif wfmt is ExpertWeightFormat.MXFP4_BLK32:
+            if hidden % 32 or inner % 32:
+                continue
+            specs[gu_name] = torch.empty(
+                (num_e * 2 * inner, hidden // 2), dtype=torch.uint8, device="meta"
+            )
+            specs[dn_name] = torch.empty(
+                (num_e * hidden, inner // 2), dtype=torch.uint8, device="meta"
+            )
+            specs[gus_name] = torch.empty(
+                (num_e * 2 * inner, hidden // 32), dtype=torch.uint8, device="meta"
+            )
+            specs[dns_name] = torch.empty(
+                (num_e * hidden, inner // 32), dtype=torch.uint8, device="meta"
+            )
+        elif wfmt is ExpertWeightFormat.NVFP4_BLK16:
+            if hidden % 32 or inner % 32:
+                continue
+            specs[gu_name] = torch.empty(
+                (num_e * 2 * inner, hidden // 2), dtype=torch.uint8, device="meta"
+            )
+            specs[dn_name] = torch.empty(
+                (num_e * hidden, inner // 2), dtype=torch.uint8, device="meta"
+            )
+            specs[gus_name] = torch.empty(
+                (num_e * 2 * inner, hidden // 16), dtype=torch.uint8, device="meta"
+            )
+            specs[dns_name] = torch.empty(
+                (num_e * hidden, inner // 16), dtype=torch.uint8, device="meta"
+            )
     return specs
 
 
@@ -272,10 +394,22 @@ def _file_rows(
     if name.endswith((".experts.gate_up_scale", ".experts.down_scale")):
         weight_name = name.removesuffix("_scale") + "_proj"
         weight_parts = model.stored_parts(weight_name)
+        quant = model.quant_format
+        is_block128 = quant is not None and quant.block == (128, 128)
         if weight_parts:
-            parts = tuple((f"{part}_scale", rows // 128) for part, rows in weight_parts)
+            parts = tuple(
+                (f"{part}_scale", rows // 128 if is_block128 else rows)
+                for part, rows in weight_parts
+            )
         else:
             parts = ((f"{weight_name}_scale", int(parameter.shape[0])),)
+    elif name.endswith((".experts.gate_up_zp", ".experts.down_zp")):
+        weight_name = name.removesuffix("_zp") + "_proj"
+        weight_parts = model.stored_parts(weight_name)
+        if weight_parts:
+            parts = tuple((f"{part}_zero_point", rows) for part, rows in weight_parts)
+        else:
+            parts = ((f"{weight_name}_zero_point", int(parameter.shape[0])),)
     else:
         parts = model.stored_parts(name) or ((name, int(parameter.shape[0])),)
     ranges: list[FileRows] = []

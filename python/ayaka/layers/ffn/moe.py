@@ -242,7 +242,7 @@ class MoEBlock(nn.Module):
             pool.hidden_size != self.experts.hidden_size
             or pool.intermediate_size != self.experts.intermediate_size
             or (
-                not (pool.has_source and pool.fp8)
+                not (pool.has_source and pool.is_quantized)
                 and pool.gate_up.dtype != self.experts.gate_up_proj.dtype
             )
             or pool.gate_up.device != self.gate.weight.device
@@ -359,7 +359,7 @@ class MoEBlock(nn.Module):
                 hint_fn=self._expert_hints if self._hint_blocks else None,
             )
         # Inside CUDA Graph capture, execute 100% on-device through fixed-address slot_table!
-        if rows.is_cuda and torch.cuda.is_current_stream_capturing() and not pool.fp8:
+        if rows.is_cuda and torch.cuda.is_current_stream_capturing() and not pool.is_quantized:
 
             def _routed_in_graph() -> torch.Tensor:
                 slots = pool.lookup_slots_in_graph(self.layer_id, ids)
@@ -519,6 +519,7 @@ def paged_graph_rows(model: nn.Module) -> int | None:
     FP8 experts in place is missing.
     """
     from ayaka.layers.ffn.streamed import StreamedGatedMLP
+    from ayaka.ops.backends.cuda import kernels as cuda_kernels
     from ayaka.ops.backends.triton.moe_offload import indexed_moe_available
 
     if any(isinstance(module, StreamedGatedMLP) for module in model.modules()):
@@ -526,7 +527,13 @@ def paged_graph_rows(model: nn.Module) -> int | None:
     pool = paged_experts(model)
     if pool is None:
         return None
-    if pool.host_compute_max_rows > 0 or (pool.fp8 and not indexed_moe_available(pool.device)):
+    if pool.host_compute_max_rows > 0:
         return 0
+    if pool.is_quantized:
+        has_indexed = cuda_kernels.is_available() or (
+            pool.fp8 and indexed_moe_available(pool.device)
+        )
+        if not has_indexed:
+            return 0
     top_k = max(m.top_k for m in model.modules() if isinstance(m, MoEBlock))
     return pool.copy_slots // top_k

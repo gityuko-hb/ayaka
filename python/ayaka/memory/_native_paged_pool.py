@@ -31,6 +31,9 @@ __all__ = [
     "expert_dma_destroy",
     "expert_dma_set_host",
     "expert_dma_stats",
+    "float_indexed_moe",
+    "fp8_channel_indexed_moe",
+    "fp8_indexed_moe",
     "free_pinned_host",
     "host_experts_available",
     "host_experts_create",
@@ -39,6 +42,7 @@ __all__ = [
     "host_experts_run",
     "host_experts_run_v2",
     "host_experts_v2_available",
+    "int4_indexed_moe",
     "is_available",
     "merge_host_rows",
     "mono_absorb_hits",
@@ -50,6 +54,8 @@ __all__ = [
     "mono_stage_route",
     "mono_step_done",
     "mono_wait_dma",
+    "mxfp4_indexed_moe",
+    "nvfp4_indexed_moe",
     "paged_pool_assign_and_copy",
     "paged_pool_clear",
     "paged_pool_create",
@@ -268,6 +274,83 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         if hasattr(lib, "ayaka_mono_absorb_hits"):
             lib.ayaka_mono_absorb_hits.argtypes = [c_vp, c_vp, c_vp, c_vp]
             lib.ayaka_mono_absorb_hits.restype = c_i32
+
+    if hasattr(lib, "ayaka_float_indexed_moe"):
+        lib.ayaka_float_indexed_moe.argtypes = [
+            *([c_vp] * 7),
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i64,
+            c_i64,
+            c_i64,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_float_indexed_moe.restype = c_i32
+    if hasattr(lib, "ayaka_fp8_indexed_moe"):
+        lib.ayaka_fp8_indexed_moe.argtypes = [
+            *([c_vp] * 9),
+            c_i32,
+            c_i32,
+            c_i32,
+            *([c_i64] * 7),
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_fp8_indexed_moe.restype = c_i32
+    if hasattr(lib, "ayaka_fp8_channel_indexed_moe"):
+        lib.ayaka_fp8_channel_indexed_moe.argtypes = [
+            *([c_vp] * 9),
+            c_i32,
+            c_i32,
+            c_i32,
+            *([c_i64] * 5),
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_fp8_channel_indexed_moe.restype = c_i32
+    if hasattr(lib, "ayaka_int4_indexed_moe"):
+        lib.ayaka_int4_indexed_moe.argtypes = [
+            *([c_vp] * 11),
+            *([c_i32] * 6),
+            *([c_i64] * 7),
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_int4_indexed_moe.restype = c_i32
+    if hasattr(lib, "ayaka_mxfp4_indexed_moe"):
+        lib.ayaka_mxfp4_indexed_moe.argtypes = [
+            *([c_vp] * 9),
+            c_i32,
+            c_i32,
+            c_i32,
+            *([c_i64] * 5),
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_mxfp4_indexed_moe.restype = c_i32
+    if hasattr(lib, "ayaka_nvfp4_indexed_moe"):
+        lib.ayaka_nvfp4_indexed_moe.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            ctypes.c_float,
+            c_vp,
+            c_vp,
+            ctypes.c_float,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            *([c_i64] * 5),
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_nvfp4_indexed_moe.restype = c_i32
 
 
 def is_available() -> bool:
@@ -864,3 +947,440 @@ def mono_absorb_hits(
     )
     if rc != 0:
         raise BackendError(f"ayaka_mono_absorb_hits failed with status {rc}")
+
+
+def _dtype_code(tensor: Tensor) -> int:
+    name = str(tensor.dtype)
+    if name == "torch.bfloat16":
+        return 0
+    if name == "torch.float16":
+        return 1
+    if name == "torch.float32":
+        return 2
+    return -1
+
+
+def _as_i32_contig(tensor: Tensor) -> Tensor:
+    if str(tensor.dtype) == "torch.int32" and tensor.is_contiguous():
+        return tensor
+    import torch
+
+    return tensor.to(torch.int32).contiguous()
+
+
+def float_indexed_moe(
+    x: Tensor,
+    token_ids: Tensor,
+    gate_up: Tensor,
+    down: Tensor,
+    slot_ids: Tensor,
+    act_buf: Tensor,
+    out: Tensor,
+    *,
+    stream_ptr: int,
+) -> bool:
+    """L0-backed indexed float (FP32/BF16/FP16) paged MoE (slot=0 skip)."""
+    lib = _load_bound()
+    if lib is None or not hasattr(lib, "ayaka_float_indexed_moe"):
+        return False
+    if (
+        not x.is_cuda
+        or x.stride(1) != 1
+        or not act_buf.is_contiguous()
+        or not out.is_contiguous()
+        or gate_up.stride(2) != 1
+        or down.stride(2) != 1
+    ):
+        return False
+    dtype_code = _dtype_code(x)
+    if dtype_code < 0 or gate_up.dtype != x.dtype or down.dtype != x.dtype:
+        return False
+    num_routes = int(slot_ids.numel())
+    hidden = int(x.shape[1])
+    inner = int(down.shape[2])
+    align = 4 if dtype_code == 2 else 8
+    if num_routes <= 0 or hidden % align != 0 or inner % align != 0:
+        return False
+    tok32 = _as_i32_contig(token_ids)
+    slots32 = _as_i32_contig(slot_ids)
+    rc = int(
+        lib.ayaka_float_indexed_moe(
+            ctypes.c_void_p(x.data_ptr()),
+            ctypes.c_void_p(gate_up.data_ptr()),
+            ctypes.c_void_p(down.data_ptr()),
+            ctypes.c_void_p(tok32.data_ptr()),
+            ctypes.c_void_p(slots32.data_ptr()),
+            ctypes.c_void_p(act_buf.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            num_routes,
+            hidden,
+            inner,
+            int(x.stride(0)),
+            int(gate_up.stride(0)),
+            int(down.stride(0)),
+            dtype_code,
+            ctypes.c_void_p(stream_ptr),
+        )
+    )
+    return rc == 0
+
+
+def fp8_indexed_moe(
+    x: Tensor,
+    token_ids: Tensor,
+    gate_up: Tensor,
+    down: Tensor,
+    slot_ids: Tensor,
+    gate_up_scale: Tensor,
+    down_scale: Tensor,
+    act_buf: Tensor,
+    out: Tensor,
+    *,
+    stream_ptr: int,
+) -> bool:
+    """L0-backed indexed block-128 FP8 paged MoE (slot=0 skip)."""
+    lib = _load_bound()
+    if lib is None or not hasattr(lib, "ayaka_fp8_indexed_moe"):
+        return False
+    if (
+        not x.is_cuda
+        or x.stride(1) != 1
+        or not act_buf.is_contiguous()
+        or not out.is_contiguous()
+        or gate_up.stride(2) != 1
+        or down.stride(2) != 1
+        or str(gate_up.dtype) != "torch.float8_e4m3fn"
+        or str(down.dtype) != "torch.float8_e4m3fn"
+        or str(gate_up_scale.dtype) != "torch.float32"
+        or str(down_scale.dtype) != "torch.float32"
+    ):
+        return False
+    dtype_code = _dtype_code(x)
+    if dtype_code not in (0, 1):
+        return False
+    num_routes = int(slot_ids.numel())
+    hidden = int(x.shape[1])
+    inner = int(down.shape[2])
+    if num_routes <= 0 or hidden % 128 != 0 or inner % 128 != 0:
+        return False
+    tok32 = _as_i32_contig(token_ids)
+    slots32 = _as_i32_contig(slot_ids)
+    rc = int(
+        lib.ayaka_fp8_indexed_moe(
+            ctypes.c_void_p(x.data_ptr()),
+            ctypes.c_void_p(gate_up.data_ptr()),
+            ctypes.c_void_p(gate_up_scale.data_ptr()),
+            ctypes.c_void_p(down.data_ptr()),
+            ctypes.c_void_p(down_scale.data_ptr()),
+            ctypes.c_void_p(tok32.data_ptr()),
+            ctypes.c_void_p(slots32.data_ptr()),
+            ctypes.c_void_p(act_buf.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            num_routes,
+            hidden,
+            inner,
+            int(x.stride(0)),
+            int(gate_up.stride(0)),
+            int(gate_up_scale.stride(0)),
+            int(gate_up_scale.stride(1)),
+            int(down.stride(0)),
+            int(down_scale.stride(0)),
+            int(down_scale.stride(1)),
+            dtype_code,
+            ctypes.c_void_p(stream_ptr),
+        )
+    )
+    return rc == 0
+
+
+def fp8_channel_indexed_moe(
+    x: Tensor,
+    token_ids: Tensor,
+    gate_up: Tensor,
+    down: Tensor,
+    slot_ids: Tensor,
+    gate_up_scale: Tensor,
+    down_scale: Tensor,
+    act_buf: Tensor,
+    out: Tensor,
+    *,
+    stream_ptr: int,
+) -> bool:
+    """L0-backed indexed per-channel FP8 paged MoE (slot=0 skip)."""
+    lib = _load_bound()
+    if lib is None or not hasattr(lib, "ayaka_fp8_channel_indexed_moe"):
+        return False
+    if (
+        not x.is_cuda
+        or x.stride(1) != 1
+        or not act_buf.is_contiguous()
+        or not out.is_contiguous()
+        or gate_up.stride(2) != 1
+        or down.stride(2) != 1
+        or str(gate_up.dtype) != "torch.float8_e4m3fn"
+        or str(down.dtype) != "torch.float8_e4m3fn"
+        or str(gate_up_scale.dtype) != "torch.float32"
+        or str(down_scale.dtype) != "torch.float32"
+    ):
+        return False
+    dtype_code = _dtype_code(x)
+    if dtype_code not in (0, 1):
+        return False
+    num_routes = int(slot_ids.numel())
+    hidden = int(x.shape[1])
+    inner = int(down.shape[2])
+    if num_routes <= 0 or hidden % 16 != 0 or inner % 16 != 0:
+        return False
+    tok32 = _as_i32_contig(token_ids)
+    slots32 = _as_i32_contig(slot_ids)
+    rc = int(
+        lib.ayaka_fp8_channel_indexed_moe(
+            ctypes.c_void_p(x.data_ptr()),
+            ctypes.c_void_p(gate_up.data_ptr()),
+            ctypes.c_void_p(gate_up_scale.data_ptr()),
+            ctypes.c_void_p(down.data_ptr()),
+            ctypes.c_void_p(down_scale.data_ptr()),
+            ctypes.c_void_p(tok32.data_ptr()),
+            ctypes.c_void_p(slots32.data_ptr()),
+            ctypes.c_void_p(act_buf.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            num_routes,
+            hidden,
+            inner,
+            int(x.stride(0)),
+            int(gate_up.stride(0)),
+            int(gate_up_scale.stride(0)),
+            int(down.stride(0)),
+            int(down_scale.stride(0)),
+            dtype_code,
+            ctypes.c_void_p(stream_ptr),
+        )
+    )
+    return rc == 0
+
+
+def int4_indexed_moe(
+    x: Tensor,
+    token_ids: Tensor,
+    gate_up: Tensor,
+    down: Tensor,
+    slot_ids: Tensor,
+    gate_up_scale: Tensor,
+    down_scale: Tensor,
+    act_buf: Tensor,
+    out: Tensor,
+    *,
+    gate_up_zp: Tensor | None = None,
+    down_zp: Tensor | None = None,
+    group_size: int = 128,
+    symmetric: bool = True,
+    zp_offset: int = 0,
+    stream_ptr: int,
+) -> bool:
+    """L0-backed indexed INT4 W4A16 (packed_k) paged MoE (slot=0 skip)."""
+    lib = _load_bound()
+    if lib is None or not hasattr(lib, "ayaka_int4_indexed_moe"):
+        return False
+    if (
+        not x.is_cuda
+        or x.stride(1) != 1
+        or not act_buf.is_contiguous()
+        or not out.is_contiguous()
+        or gate_up.stride(2) != 1
+        or down.stride(2) != 1
+        or str(gate_up.dtype) != "torch.int32"
+        or str(down.dtype) != "torch.int32"
+        or gate_up_scale.dtype != x.dtype
+        or down_scale.dtype != x.dtype
+    ):
+        return False
+    dtype_code = _dtype_code(x)
+    if dtype_code not in (0, 1):
+        return False
+    if not symmetric and (
+        gate_up_zp is None
+        or down_zp is None
+        or str(gate_up_zp.dtype) != "torch.uint8"
+        or str(down_zp.dtype) != "torch.uint8"
+    ):
+        return False
+    num_routes = int(slot_ids.numel())
+    hidden = int(x.shape[1])
+    inner = int(down.shape[2]) * 8
+    if (
+        num_routes <= 0
+        or group_size <= 0
+        or group_size % 32 != 0
+        or hidden % group_size != 0
+        or inner % group_size != 0
+    ):
+        return False
+    tok32 = _as_i32_contig(token_ids)
+    slots32 = _as_i32_contig(slot_ids)
+    rc = int(
+        lib.ayaka_int4_indexed_moe(
+            ctypes.c_void_p(x.data_ptr()),
+            ctypes.c_void_p(gate_up.data_ptr()),
+            ctypes.c_void_p(gate_up_scale.data_ptr()),
+            ctypes.c_void_p(0 if gate_up_zp is None else gate_up_zp.data_ptr()),
+            ctypes.c_void_p(down.data_ptr()),
+            ctypes.c_void_p(down_scale.data_ptr()),
+            ctypes.c_void_p(0 if down_zp is None else down_zp.data_ptr()),
+            ctypes.c_void_p(tok32.data_ptr()),
+            ctypes.c_void_p(slots32.data_ptr()),
+            ctypes.c_void_p(act_buf.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            num_routes,
+            hidden,
+            inner,
+            int(group_size),
+            1 if symmetric else 0,
+            int(zp_offset),
+            int(x.stride(0)),
+            int(gate_up.stride(0)),
+            int(gate_up_scale.stride(0)),
+            0 if gate_up_zp is None else int(gate_up_zp.stride(0)),
+            int(down.stride(0)),
+            int(down_scale.stride(0)),
+            0 if down_zp is None else int(down_zp.stride(0)),
+            dtype_code,
+            ctypes.c_void_p(stream_ptr),
+        )
+    )
+    return rc == 0
+
+
+def mxfp4_indexed_moe(
+    x: Tensor,
+    token_ids: Tensor,
+    gate_up_blocks: Tensor,
+    down_blocks: Tensor,
+    slot_ids: Tensor,
+    gate_up_scales: Tensor,
+    down_scales: Tensor,
+    act_buf: Tensor,
+    out: Tensor,
+    *,
+    stream_ptr: int,
+) -> bool:
+    """L0-backed indexed MXFP4 block-32 paged MoE (slot=0 skip)."""
+    lib = _load_bound()
+    if lib is None or not hasattr(lib, "ayaka_mxfp4_indexed_moe"):
+        return False
+    if (
+        not x.is_cuda
+        or x.stride(1) != 1
+        or not act_buf.is_contiguous()
+        or not out.is_contiguous()
+        or gate_up_blocks.stride(2) != 1
+        or down_blocks.stride(2) != 1
+        or str(gate_up_blocks.dtype) != "torch.uint8"
+        or str(down_blocks.dtype) != "torch.uint8"
+        or str(gate_up_scales.dtype) != "torch.uint8"
+        or str(down_scales.dtype) != "torch.uint8"
+    ):
+        return False
+    dtype_code = _dtype_code(x)
+    if dtype_code not in (0, 1):
+        return False
+    num_routes = int(slot_ids.numel())
+    hidden = int(x.shape[1])
+    inner = int(down_blocks.shape[2]) * 2
+    if num_routes <= 0 or hidden % 32 != 0 or inner % 32 != 0:
+        return False
+    tok32 = _as_i32_contig(token_ids)
+    slots32 = _as_i32_contig(slot_ids)
+    rc = int(
+        lib.ayaka_mxfp4_indexed_moe(
+            ctypes.c_void_p(x.data_ptr()),
+            ctypes.c_void_p(gate_up_blocks.data_ptr()),
+            ctypes.c_void_p(gate_up_scales.data_ptr()),
+            ctypes.c_void_p(down_blocks.data_ptr()),
+            ctypes.c_void_p(down_scales.data_ptr()),
+            ctypes.c_void_p(tok32.data_ptr()),
+            ctypes.c_void_p(slots32.data_ptr()),
+            ctypes.c_void_p(act_buf.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            num_routes,
+            hidden,
+            inner,
+            int(x.stride(0)),
+            int(gate_up_blocks.stride(0)),
+            int(gate_up_scales.stride(0)),
+            int(down_blocks.stride(0)),
+            int(down_scales.stride(0)),
+            dtype_code,
+            ctypes.c_void_p(stream_ptr),
+        )
+    )
+    return rc == 0
+
+
+def nvfp4_indexed_moe(
+    x: Tensor,
+    token_ids: Tensor,
+    gate_up_blocks: Tensor,
+    down_blocks: Tensor,
+    slot_ids: Tensor,
+    gate_up_scales: Tensor,
+    down_scales: Tensor,
+    act_buf: Tensor,
+    out: Tensor,
+    *,
+    gate_up_global_scale: float = 1.0,
+    down_global_scale: float = 1.0,
+    stream_ptr: int,
+) -> bool:
+    """L0-backed indexed NVFP4 block-16 paged MoE (slot=0 skip)."""
+    lib = _load_bound()
+    if lib is None or not hasattr(lib, "ayaka_nvfp4_indexed_moe"):
+        return False
+    if (
+        not x.is_cuda
+        or x.stride(1) != 1
+        or not act_buf.is_contiguous()
+        or not out.is_contiguous()
+        or gate_up_blocks.stride(2) != 1
+        or down_blocks.stride(2) != 1
+        or str(gate_up_blocks.dtype) != "torch.uint8"
+        or str(down_blocks.dtype) != "torch.uint8"
+        or str(gate_up_scales.dtype) not in ("torch.uint8", "torch.float8_e4m3fn")
+        or str(down_scales.dtype) not in ("torch.uint8", "torch.float8_e4m3fn")
+    ):
+        return False
+    dtype_code = _dtype_code(x)
+    if dtype_code not in (0, 1):
+        return False
+    num_routes = int(slot_ids.numel())
+    hidden = int(x.shape[1])
+    inner = int(down_blocks.shape[2]) * 2
+    if num_routes <= 0 or hidden % 32 != 0 or inner % 32 != 0:
+        return False
+    tok32 = _as_i32_contig(token_ids)
+    slots32 = _as_i32_contig(slot_ids)
+    rc = int(
+        lib.ayaka_nvfp4_indexed_moe(
+            ctypes.c_void_p(x.data_ptr()),
+            ctypes.c_void_p(gate_up_blocks.data_ptr()),
+            ctypes.c_void_p(gate_up_scales.data_ptr()),
+            ctypes.c_float(float(gate_up_global_scale)),
+            ctypes.c_void_p(down_blocks.data_ptr()),
+            ctypes.c_void_p(down_scales.data_ptr()),
+            ctypes.c_float(float(down_global_scale)),
+            ctypes.c_void_p(tok32.data_ptr()),
+            ctypes.c_void_p(slots32.data_ptr()),
+            ctypes.c_void_p(act_buf.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            num_routes,
+            hidden,
+            inner,
+            int(x.stride(0)),
+            int(gate_up_blocks.stride(0)),
+            int(gate_up_scales.stride(0)),
+            int(down_blocks.stride(0)),
+            int(down_scales.stride(0)),
+            dtype_code,
+            ctypes.c_void_p(stream_ptr),
+        )
+    )
+    return rc == 0
