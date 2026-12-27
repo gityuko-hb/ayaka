@@ -38,6 +38,17 @@ __all__ = [
     "paged_graph_rows",
 ]
 
+_AUX_MOE_STREAMS: dict[torch.device, torch.cuda.Stream] = {}
+
+
+def _aux_moe_stream(device: torch.device) -> torch.cuda.Stream:
+    """Return a persistent per-device side stream for concurrent ``shared || routed`` MoE."""
+    stream = _AUX_MOE_STREAMS.get(device)
+    if stream is None:
+        stream = torch.cuda.Stream(device=device)
+        _AUX_MOE_STREAMS[device] = stream
+    return stream
+
 
 class StackedExperts(nn.Module):
     """The expert weights of one layer, stacked: ``gate_up_proj`` and ``down_proj``.
@@ -202,6 +213,8 @@ class MoEBlock(nn.Module):
             host=expert_pool is not None,
         )
         self._moe = ops.moe
+        self._fork_ev: torch.cuda.Event | None = None
+        self._join_ev: torch.cuda.Event | None = None
 
     @property
     def paged_pool(self) -> ExpertPool | PagedExpertPool | None:
@@ -347,31 +360,64 @@ class MoEBlock(nn.Module):
             )
         # Inside CUDA Graph capture, execute 100% on-device through fixed-address slot_table!
         if rows.is_cuda and torch.cuda.is_current_stream_capturing() and not pool.fp8:
-            slots = pool.lookup_slots_in_graph(self.layer_id, ids)
-            num_rows, top_k = ids.shape
-            each = self._moe.expert_rows(
-                rows.repeat_interleave(top_k, dim=0),
-                pool.gate_up,
-                pool.down,
-                slots.reshape(-1),
+
+            def _routed_in_graph() -> torch.Tensor:
+                slots = pool.lookup_slots_in_graph(self.layer_id, ids)
+                num_rows, top_k = ids.shape
+                each = self._moe.expert_rows(
+                    rows.repeat_interleave(top_k, dim=0),
+                    pool.gate_up,
+                    pool.down,
+                    slots.reshape(-1),
+                )
+                ordered = each.float().view(num_rows, top_k, rows.shape[1])
+                return (ordered * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
+
+            return self._run_with_shared_stream(rows, shared_fn, _routed_in_graph)
+
+        def _routed_exact() -> torch.Tensor:
+            return pool.dispatch_exact(
+                self.layer_id,
+                rows,
+                gate_up,
+                down,
+                weights,
+                ids,
+                self._moe.expert_rows,
+                scales=self.expert_scales(),
+                indexed_rows=indexed_rows,
+                grouped_rows=grouped_rows,
+                host_slab=host_slab,
             )
-            ordered = each.float().view(num_rows, top_k, rows.shape[1])
-            out = (ordered * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
-            return out if shared_fn is None else out + shared_fn(rows)
-        out = pool.dispatch_exact(
-            self.layer_id,
-            rows,
-            gate_up,
-            down,
-            weights,
-            ids,
-            self._moe.expert_rows,
-            scales=self.expert_scales(),
-            indexed_rows=indexed_rows,
-            grouped_rows=grouped_rows,
-            host_slab=host_slab,
-        )
-        return out if shared_fn is None else out + shared_fn(rows)
+
+        return self._run_with_shared_stream(rows, shared_fn, _routed_exact)
+
+    def _run_with_shared_stream(
+        self,
+        rows: torch.Tensor,
+        shared_fn: Callable[[torch.Tensor], torch.Tensor] | None,
+        routed_fn: Callable[[], torch.Tensor],
+    ) -> torch.Tensor:
+        """Run ``shared_fn(rows)`` on an aux CUDA stream concurrently with ``routed_fn()``."""
+        if shared_fn is None:
+            return routed_fn()
+        if not rows.is_cuda:
+            return routed_fn() + shared_fn(rows)
+        main_stream = torch.cuda.current_stream(rows.device)
+        aux_stream = _aux_moe_stream(rows.device)
+        if self._fork_ev is None or self._join_ev is None:
+            self._fork_ev = torch.cuda.Event()
+            self._join_ev = torch.cuda.Event()
+        self._fork_ev.record(main_stream)
+        aux_stream.wait_event(self._fork_ev)
+        rows.record_stream(aux_stream)
+        with torch.cuda.stream(aux_stream):
+            shared_out = shared_fn(rows)
+            self._join_ev.record(aux_stream)
+        out = routed_fn()
+        main_stream.wait_event(self._join_ev)
+        shared_out.record_stream(main_stream)
+        return out + shared_out
 
     def _expert_hints(self, rows: torch.Tensor) -> torch.Tensor:
         """The experts the routers of the next layers choose for the input of this one.
@@ -431,11 +477,15 @@ class MoEBlock(nn.Module):
                 return self._offload_paged(
                     self._pool, rows, weights, ids, shared_fn=shared_fn
                 ).view(x.shape)
-            out = self._offload(self._pool, rows, weights, ids)
-        else:
-            gate_up, down = self.experts.stacked()
-            out = torch.empty_like(rows)
-            self._moe.experts(rows, gate_up, down, weights, ids, out)
+            pool = self._pool
+            return self._run_with_shared_stream(
+                rows,
+                shared_fn,
+                lambda: self._offload(pool, rows, weights, ids),
+            ).view(x.shape)
+        gate_up, down = self.experts.stacked()
+        out = torch.empty_like(rows)
+        self._moe.experts(rows, gate_up, down, weights, ids, out)
         return (out if shared_fn is None else out + shared_fn(rows)).view(x.shape)
 
 

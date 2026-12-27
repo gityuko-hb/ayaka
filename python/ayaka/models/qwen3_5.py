@@ -590,6 +590,13 @@ class Qwen3_5ForConditionalGeneration(CausalLM):  # noqa: N801 -- matches Huggin
         )
         return RecurrentStateGroup(self._linear_layers, spec)
 
+    def decoder_blocks(self) -> tuple[Qwen35Block, ...]:
+        """Typed sequential blocks for piecewise CUDA Graph segment capture."""
+        blocks = tuple(layer for layer in self.layers if isinstance(layer, Qwen35Block))
+        if len(blocks) != len(self.layers):
+            raise ValueError("unexpected Qwen3.5 decoder block")
+        return blocks
+
     def forward(self, token_ids: torch.Tensor, context: ForwardContext) -> torch.Tensor:
         x = (
             context.input_embeds

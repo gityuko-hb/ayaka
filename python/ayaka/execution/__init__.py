@@ -21,6 +21,12 @@ if TYPE_CHECKING:
     )
     from ayaka.execution.graph import CapturedBucket, GraphRunner
     from ayaka.execution.inputs import InputBuilder
+    from ayaka.execution.layer_grouped_prefill import (
+        LayerGroup,
+        LayerGroupedPrefillPlan,
+        plan_layer_grouped_prefill,
+        run_layer_grouped_prefill,
+    )
     from ayaka.execution.piecewise_graph import (
         PiecewiseBucketStats,
         PiecewiseGraphRunner,
@@ -35,6 +41,8 @@ __all__ = [
     "DoubleBufferedStaging",
     "GraphRunner",
     "InputBuilder",
+    "LayerGroup",
+    "LayerGroupedPrefillPlan",
     "ModelInputs",
     "ModelRunner",
     "PackedMetadataSlab",
@@ -48,6 +56,8 @@ __all__ = [
     "StagedVerify",
     "StateCommitGraph",
     "chain_sampled_tokens",
+    "plan_layer_grouped_prefill",
+    "run_layer_grouped_prefill",
 ]
 
 _EXPORTS = {
@@ -61,6 +71,12 @@ _EXPORTS = {
     ),
     "graph": ("CapturedBucket", "GraphRunner"),
     "inputs": ("InputBuilder",),
+    "layer_grouped_prefill": (
+        "LayerGroup",
+        "LayerGroupedPrefillPlan",
+        "plan_layer_grouped_prefill",
+        "run_layer_grouped_prefill",
+    ),
     "piecewise_graph": ("PiecewiseBucketStats", "PiecewiseGraphRunner", "PiecewiseSegment"),
     "runner": ("ModelRunner",),
     "staged": ("ModelInputs", "StagedDecode", "StagedVerify"),
