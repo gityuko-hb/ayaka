@@ -1637,6 +1637,8 @@ AYAKA_API int32_t ayaka_fp8_indexed_moe(
  * dim is a multiple of 32 and rank one of 64. Returns 0, -1 for a bad argument, -3 for a CUDA error.
  */
 #define AYAKA_PRUNED_HEAD_STATE_BYTES 64
+#define AYAKA_PRUNED_HEAD_MAX_TOPK 64
+#define AYAKA_PRUNED_HEAD_V2_STATE_BYTES 640
 AYAKA_API int64_t ayaka_pruned_head_work_floats(int32_t vocab, int32_t dim, int32_t rank);
 AYAKA_API int32_t ayaka_pruned_head_argmax(
     const void* hidden,
@@ -1652,6 +1654,43 @@ AYAKA_API int32_t ayaka_pruned_head_argmax(
     int32_t vocab,
     int32_t dim,
     int32_t rank,
+    void* stream
+);
+
+/* Universal multi-precision exact PrunedHead v2 (bit-planar 1+1+1+1 progressive cascade with
+ * Ampere/Ada/Hopper b1 XOR+POPC Tensor Core scan, supporting all 9 AyakaWeightFormat head formats
+ * and exact top_k <= 64 with smallest-ID tie-breaking).
+ * state: AYAKA_PRUNED_HEAD_V2_STATE_BYTES bytes; its int32 at offset 5 counts Pass-4 exact rows read. */
+AYAKA_API int64_t ayaka_pruned_head_work_bytes_v2(int32_t vocab, int32_t dim, int32_t rank);
+AYAKA_API int32_t ayaka_pruned_head_topk_v2(
+    const void* hidden,
+    const void* head,
+    const void* head_scales,
+    const uint8_t* head_zeros,
+    const uint32_t* plane0,
+    const uint32_t* plane1,
+    const uint32_t* plane2,
+    const uint32_t* plane3,
+    const int8_t* coords,
+    const float* meta1,
+    const float* meta234,
+    const float* basis,
+    const float* mean,
+    void* work,
+    void* state,
+    int64_t* out_ids,
+    float* out_vals,
+    int32_t vocab,
+    int32_t dim,
+    int32_t rank,
+    int32_t top_k,
+    int32_t weight_format,
+    int32_t hidden_dtype,
+    int32_t scale_dtype,
+    int32_t group_size,
+    int32_t zp_offset,
+    float global_scale,
+    int32_t plane0_tiled,
     void* stream
 );
 

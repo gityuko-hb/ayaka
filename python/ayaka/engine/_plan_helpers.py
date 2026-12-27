@@ -383,11 +383,11 @@ def pruned_head_bytes(model: CausalLM, config: EngineConfig) -> int:
         head = "none" if weight is None else f"{weight.dtype} {list(weight.shape)}"
         raise UnsupportedFeatureError(
             f"{model.config.architecture} has no output head that pruned_head can index: it needs "
-            f"a BF16 weight whose width is a multiple of 32, and nothing after the product "
-            f"(plain head: {head})",
+            f"a supported weight whose width is at least 64 and a multiple of 32, and nothing "
+            f"after the product (plain head: {head})",
             context={"features": ("pruned_head",)},
         )
-    if not kernels.has_pruned_head():
+    if not kernels.has_pruned_head_v2():
         raise BackendError(
             "pruned_head needs the native CUDA kernels of this version; build them with "
             "`uv run python csrc/build_kernels.py`"

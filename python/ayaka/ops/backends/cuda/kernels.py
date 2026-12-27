@@ -23,7 +23,9 @@ if TYPE_CHECKING:
     from torch import Tensor
 
 __all__ = [
+    "PRUNED_HEAD_MAX_TOPK",
     "PRUNED_HEAD_STATE_BYTES",
+    "PRUNED_HEAD_V2_STATE_BYTES",
     "abi_version",
     "build_decode_metadata_gpu",
     "flashcore_emit_read_cmd",
@@ -50,6 +52,7 @@ __all__ = [
     "gdn_verify_factor",
     "has_gdn_verify",
     "has_pruned_head",
+    "has_pruned_head_v2",
     "has_sealkv_pairs",
     "has_signed_sphere",
     "has_tiled_sphere",
@@ -60,6 +63,8 @@ __all__ = [
     "paged_decode_splitkv",
     "paged_ragged_attention",
     "pruned_head_argmax",
+    "pruned_head_topk_v2",
+    "pruned_head_work_bytes_v2",
     "pruned_head_work_floats",
     "reshape_and_cache",
     "sealkv_block_bytes",
@@ -95,6 +100,10 @@ _LAYOUT_HND: Final[int] = 1
 
 #: Size of the state buffer of :func:`pruned_head_argmax` (``AYAKA_PRUNED_HEAD_STATE_BYTES``).
 PRUNED_HEAD_STATE_BYTES: Final[int] = 64
+#: Maximum ``top_k`` supported by :func:`pruned_head_topk_v2` (``AYAKA_PRUNED_HEAD_MAX_TOPK``).
+PRUNED_HEAD_MAX_TOPK: Final[int] = 64
+#: Size of the state buffer of :func:`pruned_head_topk_v2` (``AYAKA_PRUNED_HEAD_V2_STATE_BYTES``).
+PRUNED_HEAD_V2_STATE_BYTES: Final[int] = 640
 
 _lib_cache: ctypes.CDLL | None = None
 _lib_probed: bool = False
@@ -679,6 +688,17 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         lib.ayaka_pruned_head_argmax.restype = c_i32
         lib.ayaka_pruned_head_work_floats.argtypes = [c_i32, c_i32, c_i32]
         lib.ayaka_pruned_head_work_floats.restype = c_i64
+    if hasattr(lib, "ayaka_pruned_head_topk_v2"):
+        lib.ayaka_pruned_head_work_bytes_v2.argtypes = [c_i32, c_i32, c_i32]
+        lib.ayaka_pruned_head_work_bytes_v2.restype = c_i64
+        lib.ayaka_pruned_head_topk_v2.argtypes = [
+            *([c_vp] * 17),
+            *([c_i32] * 9),
+            c_f32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_pruned_head_topk_v2.restype = c_i32
 
     if hasattr(lib, "ayaka_set_l2_persist_window"):
         lib.ayaka_set_l2_persist_window.argtypes = [c_vp, ctypes.c_uint64, c_f32, c_vp]
@@ -3099,6 +3119,107 @@ def has_pruned_head() -> bool:
     """Whether the native library has the kernels of :func:`pruned_head_argmax`."""
     lib = _load_library()
     return lib is not None and hasattr(lib, "ayaka_pruned_head_argmax")
+
+
+def has_pruned_head_v2() -> bool:
+    """Whether the native library has the multi-precision :func:`pruned_head_topk_v2` kernel."""
+    lib = _load_library()
+    return lib is not None and hasattr(lib, "ayaka_pruned_head_topk_v2")
+
+
+def pruned_head_work_bytes_v2(vocab_size: int, hidden_size: int, rank: int) -> int:
+    """Size in bytes of the scratch buffer of :func:`pruned_head_topk_v2`."""
+    return int(_require_lib().ayaka_pruned_head_work_bytes_v2(vocab_size, hidden_size, rank))
+
+
+def pruned_head_topk_v2(
+    hidden: Tensor,
+    head: Tensor,
+    *,
+    head_scales: Tensor | None,
+    head_zeros: Tensor | None,
+    plane0: Tensor,
+    plane1: Tensor,
+    plane2: Tensor,
+    plane3: Tensor,
+    coords: Tensor,
+    meta1: Tensor,
+    meta234: Tensor,
+    basis: Tensor,
+    mean: Tensor,
+    work: Tensor,
+    state: Tensor,
+    out_ids: Tensor,
+    out_vals: Tensor | None = None,
+    vocab: int,
+    dim: int,
+    rank: int,
+    top_k: int = 1,
+    weight_format: int = 1,
+    group_size: int = 0,
+    zp_offset: int = 0,
+    global_scale: float = 1.0,
+    plane0_tiled: bool = False,
+) -> None:
+    """Run exact multi-precision bit-planar :class:`PrunedHead` v2 for ``top_k <= 64``."""
+    lib = _require_lib()
+    if not hasattr(lib, "ayaka_pruned_head_topk_v2"):
+        raise BackendError("ayaka_cuda_kernels was built without ayaka_pruned_head_topk_v2")
+    hidden_dtype = _dtype_code(hidden)
+    if hidden_dtype < 0:
+        raise ValueError(f"unsupported hidden dtype for pruned_head_topk_v2: {hidden.dtype}")
+    scale_dtype = hidden_dtype
+    if head_scales is not None and str(head_scales.dtype) in (
+        "torch.bfloat16",
+        "torch.float16",
+        "torch.float32",
+    ):
+        scale_dtype = _dtype_code(head_scales)
+    if top_k <= 0 or top_k > PRUNED_HEAD_MAX_TOPK or top_k > vocab:
+        raise ValueError(f"top_k must be in [1, min({PRUNED_HEAD_MAX_TOPK}, {vocab})], got {top_k}")
+    if out_ids.numel() < top_k or str(out_ids.dtype) != "torch.int64":
+        raise ValueError("out_ids must be an int64 CUDA tensor of length >= top_k")
+    if out_vals is not None and (
+        out_vals.numel() < top_k or str(out_vals.dtype) != "torch.float32"
+    ):
+        raise ValueError("out_vals must be a float32 CUDA tensor of length >= top_k")
+    if state.nbytes < PRUNED_HEAD_V2_STATE_BYTES:
+        raise ValueError("state buffer is too small for pruned_head_topk_v2")
+    rc = int(
+        lib.ayaka_pruned_head_topk_v2(
+            ctypes.c_void_p(hidden.data_ptr()),
+            ctypes.c_void_p(head.data_ptr()),
+            ctypes.c_void_p(0 if head_scales is None else head_scales.data_ptr()),
+            ctypes.c_void_p(0 if head_zeros is None else head_zeros.data_ptr()),
+            ctypes.c_void_p(plane0.data_ptr()),
+            ctypes.c_void_p(plane1.data_ptr()),
+            ctypes.c_void_p(plane2.data_ptr()),
+            ctypes.c_void_p(plane3.data_ptr()),
+            ctypes.c_void_p(coords.data_ptr()),
+            ctypes.c_void_p(meta1.data_ptr()),
+            ctypes.c_void_p(meta234.data_ptr()),
+            ctypes.c_void_p(basis.data_ptr()),
+            ctypes.c_void_p(mean.data_ptr()),
+            ctypes.c_void_p(work.data_ptr()),
+            ctypes.c_void_p(state.data_ptr()),
+            ctypes.c_void_p(out_ids.data_ptr()),
+            ctypes.c_void_p(0 if out_vals is None else out_vals.data_ptr()),
+            int(vocab),
+            int(dim),
+            int(rank),
+            int(top_k),
+            int(weight_format),
+            int(hidden_dtype),
+            int(scale_dtype),
+            int(group_size),
+            int(zp_offset),
+            ctypes.c_float(float(global_scale)),
+            1 if plane0_tiled else 0,
+            ctypes.c_void_p(_current_stream_ptr(hidden)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_pruned_head_topk_v2 failed with status {rc}")
 
 
 def pruned_head_work_floats(vocab_size: int, hidden_size: int, rank: int) -> int:
