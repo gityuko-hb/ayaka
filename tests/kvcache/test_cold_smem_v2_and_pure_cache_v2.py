@@ -9,7 +9,9 @@ from typing import Any
 
 import pytest
 
-from ayaka.kvcache.sealkv import (
+torch: Any = pytest.importorskip("torch")
+
+from ayaka.kvcache.sealkv import (  # noqa: E402
     SEALKV_BLOCK_SIZE,
     SEALKV_K2V2_CODEC,
     SEALKV_K4V2_CODEC,
@@ -20,17 +22,15 @@ from ayaka.kvcache.sealkv import (
     sealkv_cold_smem_attention_v2,
     sealkv_decode_reference,
 )
-from ayaka.memory.pinned_ring import ZeroBouncePinnedRing
-from ayaka.memory.pure_cache import (
+from ayaka.memory.pinned_ring import ZeroBouncePinnedRing  # noqa: E402
+from ayaka.memory.pure_cache import (  # noqa: E402
     PURE_CACHE_ADMIT_GHOST_BYPASS,
     PURE_CACHE_SLOT_UVA_BYPASS,
     PureCache,
     PureCacheKind,
     encode_pure_cache_key,
 )
-from ayaka.utils.dtypes import DType
-
-torch: Any = pytest.importorskip("torch")
+from ayaka.utils.dtypes import DType  # noqa: E402
 
 
 @pytest.mark.gpu

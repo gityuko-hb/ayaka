@@ -2002,7 +2002,7 @@ class SealKVPool:
                 raw_k = buf.raw_k if nhd else buf.raw_k.permute(0, 2, 1, 3)
                 raw_v = buf.raw_v if nhd else buf.raw_v.permute(0, 2, 1, 3)
                 if (
-                    (not self._sphere_blocks or unseal is not None)
+                    (not has_sealed or not self._sphere_blocks or unseal is not None)
                     and sinks_f32 is None
                     and window is None
                     and q_c.dtype in (torch.float16, torch.bfloat16)
