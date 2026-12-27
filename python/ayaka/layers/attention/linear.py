@@ -179,6 +179,49 @@ class _BaseDeltaAttention(nn.Module):
         z = self.in_proj_z(hidden).reshape(rows, self.num_v_heads, self.value_head_dim)
         a = self.in_proj_a(hidden)
         b = self.in_proj_b(hidden)
+
+        # Single-kernel fused GDN decode path: collapses gate + conv1d + split + delta-rule +
+        # gated RMSNorm into 1 race-free CUDA-graph-safe kernel with zero intermediate HBM buffers.
+        if (
+            not lin_meta.is_prefill
+            and not lin_meta.is_verify
+            and not self.per_channel_decay
+            and hidden.is_cuda
+            and rows == int(lin_meta.state_slots.shape[0])
+        ):
+            from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+            if cuda_kernels.has_gdn_decode_fused():
+                normed = torch.empty(
+                    (rows, self.num_v_heads, self.value_head_dim),
+                    dtype=hidden.dtype,
+                    device=hidden.device,
+                )
+                if cuda_kernels.gdn_decode_fused(
+                    mixed_raw,
+                    z,
+                    a,
+                    b,
+                    self.a_log,
+                    self.dt_bias,
+                    self.conv1d_weight,
+                    None,
+                    self.norm_weight,
+                    state.conv_state,
+                    state.ssm_state,
+                    lin_meta.state_slots,
+                    normed,
+                    num_k_heads=self.num_k_heads,
+                    num_v_heads=self.num_v_heads,
+                    key_head_dim=self.key_head_dim,
+                    value_head_dim=self.value_head_dim,
+                    conv_kernel_size=self.conv_kernel_size,
+                    scale=self.scale,
+                    norm_eps=self.norm_eps,
+                    use_qk_l2norm=self.use_qk_l2norm,
+                ):
+                    return self.out_proj(normed.reshape(rows, self.value_dim))
+
         if self.per_channel_decay:
             a = a.reshape(rows, self.num_v_heads, self.key_head_dim)
             g = -self.a_log.float().exp() * functional.softplus(a.float() + self.dt_bias.float())
