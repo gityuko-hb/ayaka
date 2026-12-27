@@ -11,6 +11,9 @@
 
 ### Added
 
+- `--pruned-head` (`DeviceConfig.pruned_head`, off by default): the CUDA graph that decodes one greedy request reads a
+  4-bit index of a BF16 output head, and in full only the rows that could still win. The token is the one the dense
+  head gives. The index takes a little more than a quarter of the head, and the memory plan counts it.
 - Qwen2 and Qwen2.5 checkpoints (`Qwen2ForCausalLM`). A model whose sliding window is shorter than its trained context
   is served up to the window, because windowed attention is not implemented; `ayaka plan` shows the shorter context.
 - Qwen3 checkpoints (`Qwen3ForCausalLM`), whose `<think>` reasoning and `<tool_call>` calls go through the `think` and

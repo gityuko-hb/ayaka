@@ -132,6 +132,7 @@ def _generate(
     drafts: int = 0,
     host_threads: int = 0,
     pageable: bool = False,
+    pruned_head: bool = False,
 ) -> tuple[dict[str, list[int]], int]:
     """The tokens of three requests that end at different steps, and the graph replays.
 
@@ -147,6 +148,7 @@ def _generate(
                 backends=("torch",),
                 cuda_graph=graphs,
                 graph_buckets=(1, 2, 4, 8),
+                pruned_head=pruned_head,
             ),
             cache=CacheConfig(block_size=16, num_blocks=65, prefix_cache=False),
             scheduler=SchedulerConfig(max_running=8, max_tokens_per_step=64),
@@ -182,6 +184,7 @@ def _generate(
     try:
         pool = paged_experts(engine.runner.model)
         assert pool is not None
+        assert (engine.runner.model.pruned_head is not None) == pruned_head
         graph = engine.runner.graph
         assert (graph is not None) == graphs
         if graph is not None:
@@ -216,6 +219,19 @@ def _generate(
         return tokens, windows if drafts else replays
     finally:
         engine.shutdown()
+
+
+@pytest.mark.gpu
+@pytest.mark.filterwarnings("ignore:.*AnnAssign.*:DeprecationWarning")
+def test_the_pruned_head_draws_the_tokens_of_the_dense_head(tmp_path: Path) -> None:
+    """Requests end at different steps, so the last ones decode alone, greedy and sampled."""
+    pytest.importorskip("triton")
+    _write_checkpoint(tmp_path, fp8=True)
+    dense, replays = _generate(tmp_path, graphs=True, slots=4 * _EXPERTS)
+    assert _generate(tmp_path, graphs=True, slots=4 * _EXPERTS, pruned_head=True) == (
+        dense,
+        replays,
+    )
 
 
 @pytest.mark.gpu

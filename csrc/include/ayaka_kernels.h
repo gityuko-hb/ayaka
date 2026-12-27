@@ -1625,6 +1625,36 @@ AYAKA_API int32_t ayaka_fp8_indexed_moe(
     void* stream
 );
 
+/* The greedy token of one BF16 hidden state, from a 4-bit index of a BF16 output head. The token is the
+ * one that a dense BF16 product and ayaka_fused_argmax give: exact logits are rounded to BF16, and the
+ * smallest id wins a tie. The index is built by ayaka.layers.embedding.pruned.
+ * hidden: [dim] BF16. head: [vocab, dim] BF16.
+ * codes:  [vocab, dim / 2] two 4-bit codes to a byte, the first in the low bits; 16-byte aligned.
+ * coords: [vocab, rank] FP16. rows: [vocab, 4] float32 (16 * step, radius, slack, unused).
+ * basis:  [rank, dim] float32. mean: [dim] float32.
+ * work:   ayaka_pruned_head_work_floats() float32, 16-byte aligned.
+ * state:  AYAKA_PRUNED_HEAD_STATE_BYTES bytes; its int32 at 5 counts the rows that were read in full.
+ * dim is a multiple of 32 and rank one of 64. Returns 0, -1 for a bad argument, -3 for a CUDA error.
+ */
+#define AYAKA_PRUNED_HEAD_STATE_BYTES 64
+AYAKA_API int64_t ayaka_pruned_head_work_floats(int32_t vocab, int32_t dim, int32_t rank);
+AYAKA_API int32_t ayaka_pruned_head_argmax(
+    const void* hidden,
+    const void* head,
+    const uint8_t* codes,
+    const void* coords,
+    const float* rows,
+    const float* basis,
+    const float* mean,
+    float* work,
+    void* state,
+    int64_t* out,
+    int32_t vocab,
+    int32_t dim,
+    int32_t rank,
+    void* stream
+);
+
 AYAKA_API int32_t ayaka_numa_physical_cores(void);
 AYAKA_API int32_t ayaka_pin_current_thread(int32_t logical_core);
 

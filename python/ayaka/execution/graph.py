@@ -620,10 +620,15 @@ class GraphRunner:
             else None
         )
 
+        pruned = self._model.pruned_head if greedy and not masked and bucket == 1 else None
+
         def body() -> None:
             hidden = self._model(tokens, context)
             if self._hidden_buf is not None:
                 self._hidden_buf[:bucket].copy_(hidden)
+            if pruned is not None:
+                pruned.argmax(hidden, sampled)
+                return
             logits = self._model.compute_logits(hidden)
             self._sampler.sample(logits, batch, sampled, controls)
 
