@@ -79,12 +79,13 @@ __all__ = [
     "reconcile",
     "save_profile",
     "should_save_profile",
+    "warm_prefill_kernels",
 ]
 
 logger = logging.getLogger(__name__)
 
 #: Bumped when the meaning of a field changes, so an old file is measured again, not misread.
-PROFILE_VERSION: Final = 2
+PROFILE_VERSION: Final = 3
 #: Buffers of a model that hold device copies of weights: the ledger counts them as weights.
 WEIGHT_CACHE_BUFFERS: Final = frozenset(
     {
@@ -129,6 +130,8 @@ class ProfileKey:
     providers: str
     block_size: int
     versions: str
+    kv_dtype: str = "auto"
+    jit_cache: str = ""
 
     def digest(self) -> str:
         """A short stable name for the file of this key."""
@@ -145,6 +148,8 @@ class ProfileKey:
         providers: Iterable[tuple[str, str]],
         block_size: int,
         libraries: Mapping[str, str] | None = None,
+        kv_dtype: str = "auto",
+        jit_cache: str = "",
     ) -> ProfileKey:
         """A key from the parts, with Ayaka's version and the given libraries' versions.
 
@@ -158,6 +163,8 @@ class ProfileKey:
             providers=",".join(f"{family}={name}" for family, name in sorted(providers)),
             block_size=block_size,
             versions=",".join(f"{name}={version}" for name, version in sorted(versions.items())),
+            kv_dtype=kv_dtype,
+            jit_cache=jit_cache,
         )
 
 
@@ -608,3 +615,79 @@ def measure_startup(
         {bucket: f"{seconds * 1e3:.2f}ms" for bucket, seconds in decode.items()},
     )
     return profile
+
+
+def warm_prefill_kernels(
+    model: CausalLM,
+    kv_buffers: Mapping[int, KVBuffers],
+    *,
+    device: Device,
+    chunk_tokens: int,
+    block_size: int,
+    usable_blocks: int,
+    latent_kv_buffers: Mapping[int, LatentKVBuffers] | None = None,
+    state_buffers: Mapping[int, RecurrentStateBuffers] | None = None,
+    group_layers: Sequence[tuple[int, ...]] = (),
+) -> float:
+    """Run one tiny dummy prefill step to load cached FlashInfer/Triton JIT kernels at startup.
+
+    Used on the cached-profile fast path so the first live request does not pay kernel-loading
+    or JIT compilation latency (~10-15 s Cold TTFT). Returns elapsed seconds.
+    """
+    import torch
+
+    if usable_blocks < 1:
+        return 0.0
+    max_warm = min(chunk_tokens, block_size, 16, model.config.context_length)
+    warm_tokens = max(2, max_warm) if max_warm >= 2 else max(1, max_warm)
+    needed_blocks = div_ceil(warm_tokens, block_size)
+    if needed_blocks > usable_blocks:
+        return 0.0
+
+    started = time.perf_counter()
+    target = device.torch_device
+    attention = model.ops.attention
+    latent_map = dict(latent_kv_buffers or {})
+    state_map = dict(state_buffers or {})
+    num_groups = max(len(group_layers), 1)
+    table = list(range(1, 1 + needed_blocks))
+    block_rows = torch.tensor([table], dtype=torch.int32, device=target)
+    rows_t = torch.tensor([warm_tokens], dtype=torch.int32, device=target)
+    lengths_t = torch.tensor([warm_tokens], dtype=torch.int32, device=target)
+    mode = ForwardMode.PREFILL if warm_tokens > 1 else ForwardMode.DECODE
+    metas = tuple(
+        attention.plan(mode, rows_t, lengths_t, block_rows, block_size) for _ in range(num_groups)
+    )
+    layer_attention = {
+        layer_id: meta
+        for meta, layer_ids in zip(metas, group_layers, strict=False)
+        for layer_id in layer_ids
+    }
+    lin_meta = None
+    if state_map:
+        lin_meta = LinearAttentionMetadata(
+            is_prefill=mode is ForwardMode.PREFILL,
+            cu_seqlens=torch.tensor([0, warm_tokens], dtype=torch.int32, device=target),
+            state_slots=torch.zeros(1, dtype=torch.int32, device=target),
+            rows_per_request=rows_t,
+        )
+    tokens = torch.zeros(warm_tokens, dtype=torch.int64, device=target)
+    with torch.no_grad():
+        hidden = model(
+            tokens,
+            ForwardContext(
+                attention=metas[0],
+                kv_buffers=kv_buffers,
+                layer_attention=layer_attention,
+                latent_kv_buffers=latent_map,
+                state_buffers=state_map,
+                linear_attention=lin_meta,
+            ),
+        )
+    del hidden, tokens
+    device.synchronize()
+    if target.type == "cuda":
+        torch.cuda.empty_cache()
+    elapsed = time.perf_counter() - started
+    logger.info("warmed %d-token prefill kernels on cached startup in %.2fs", warm_tokens, elapsed)
+    return elapsed

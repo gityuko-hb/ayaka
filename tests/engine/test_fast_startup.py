@@ -369,3 +369,44 @@ def test_fast_startup_cli_and_config_validation() -> None:
         HostMemoryConfig(expert_pin_mode="bad")  # type: ignore[arg-type]
     with pytest.raises(ConfigError):
         HostMemoryConfig(expert_warmup="sync")  # type: ignore[arg-type]
+
+
+def test_cached_profile_reuse_warms_prefill_kernels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cached startup runs warm_prefill_kernels so the first live request avoids JIT cold TTFT."""
+    reading = MemoryReading(
+        free=2500 * MIB,
+        total=4096 * MIB,
+        allocated=200 * MIB,
+        reserved=200 * MIB,
+        peak_allocated=200 * MIB,
+    )
+    cfg, runner, pool, plan, measure_calls = _make_fake_startup_env(
+        tmp_path, monkeypatch, reading=reading
+    )
+    runner.model = nn.Linear(4, 4)
+    runner.kv_buffers = {0: SimpleNamespace(codec="raw")}
+    warm_calls: list[int] = []
+
+    def _fake_warm(*args: Any, **kwargs: Any) -> float:
+        warm_calls.append(int(kwargs["chunk_tokens"]))
+        return 0.05
+
+    monkeypatch.setattr(engine_startup, "warm_prefill_kernels", _fake_warm)
+    cached = _sample_profile(activation_tokens=512)
+    report = startup_run(
+        cfg,
+        runner,
+        pool,
+        key=cached.key,
+        plan=plan,
+        baseline=3000 * MIB,
+        baseline_reserved=0,
+        chunk_tokens=512,
+        running=1,
+        cached_profile=cached,
+    )
+    assert report.profile_reused is True
+    assert measure_calls == []
+    assert warm_calls == [512]

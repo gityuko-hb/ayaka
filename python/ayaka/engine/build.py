@@ -474,6 +474,11 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
     )
 
     def profile_key(fingerprint: str) -> ProfileKey:
+        jit_cache = ""
+        if "flashinfer" in ops.providers.values():
+            from ayaka.ops.backends.flashinfer import flashinfer_cache_directory
+
+            jit_cache = str(flashinfer_cache_directory())
         return ProfileKey.build(
             device=f"{info.name} {found.capabilities.arch}",
             model=fingerprint,
@@ -481,6 +486,8 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
             providers=ops.providers.items(),
             block_size=block_size,
             libraries=library_versions(ops.providers.values()),
+            kv_dtype=config.cache.kv_dtype,
+            jit_cache=jit_cache,
         )
 
     key = profile_key(model_fp)

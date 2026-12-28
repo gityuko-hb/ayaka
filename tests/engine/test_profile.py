@@ -76,9 +76,30 @@ class TestKey:
         assert key.versions.startswith("ayaka=")
 
     def test_any_part_changes_the_digest(self) -> None:
+        assert PROFILE_VERSION == 3
         assert _key().digest() == _key().digest()
         assert _key().digest() != _key(dtype="bf16").digest()
         assert _key().digest() != _key(model="other").digest()
+        assert _key().digest() != _key(kv_dtype="fp8").digest()
+        assert _key().digest() != _key(jit_cache="/var/cache/fi_cache").digest()
+
+    def test_flashinfer_cache_directory_respects_env(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from ayaka.ops.backends.flashinfer import (
+            configure_flashinfer_cache,
+            flashinfer_cache_directory,
+        )
+
+        monkeypatch.delenv("FLASHINFER_WORKSPACE_BASE", raising=False)
+        monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "ayaka"))
+        configured = configure_flashinfer_cache()
+        assert configured == tmp_path / "ayaka" / ".cache" / "flashinfer"
+        assert configured.is_dir()
+        assert flashinfer_cache_directory() == configured
+
+        monkeypatch.setenv("FLASHINFER_WORKSPACE_BASE", str(tmp_path / "custom"))
+        assert flashinfer_cache_directory() == tmp_path / "custom" / ".cache" / "flashinfer"
 
 
 class TestFile:
