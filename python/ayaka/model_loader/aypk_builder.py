@@ -49,6 +49,7 @@ from ayaka.utils.shard_file import ShardFile
 from ayaka.weights.aypk import (
     AYPK_ALIGNMENT,
     AYPK_LAYOUT_EXPERT_SLAB,
+    AYPK_LAYOUT_PACKED_INT4,
     AYPK_LAYOUT_ROW_MAJOR,
     AYPK_LAYOUT_STACKED_3D,
     AYPK_MAGIC,
@@ -68,9 +69,11 @@ __all__ = [
     "AypkBuildProgress",
     "TeePackWriter",
     "build_expert_slab_spec",
+    "build_packed_int4_spec",
     "model_moe_slab_specs",
     "start_aypk_build",
     "validate_expert_slab_spec",
+    "validate_packed_int4_spec",
 ]
 
 logger = logging.getLogger(__name__)
@@ -198,6 +201,81 @@ def validate_expert_slab_spec(
         if got != want:
             raise ModelLoadError(
                 f"{path}: expert_slab_spec.{key} is {got!r}, expected {want!r}",
+                context={
+                    "path": str(path),
+                    "field": key,
+                    "got": repr(got),
+                    "expected": repr(want),
+                },
+            )
+
+
+def _model_packed_int4_info(
+    model: CausalLM,
+) -> tuple[frozenset[str], dict[str, int], dict[str, int | str | bool] | None]:
+    """Identify W4A16 packed INT4 parameters, their fusion dims, and ABI metadata spec."""
+    from ayaka.layers.linear import Linear
+    from ayaka.layers.quantization.w4a16 import W4A16Method
+
+    packed_names: set[str] = set()
+    part_dims: dict[str, int] = {}
+    spec: dict[str, int | str | bool] | None = None
+    quant_modules = 0
+    for mod_name, mod in cast("Iterable[tuple[str, torch.nn.Module]]", model.named_modules()):
+        if not isinstance(mod, Linear) or not isinstance(mod.method, W4A16Method):
+            continue
+        quant_modules += 1
+        prefix = f"{mod_name}." if mod_name else ""
+        packed_names.add(f"{prefix}weight")
+        if mod.weight_zero_point is not None:
+            packed_names.add(f"{prefix}weight_zero_point")
+        for sfx in ("weight", "weight_scale", "weight_zero_point"):
+            part_dims[f"{prefix}{sfx}"] = mod.method.part_dim(sfx)
+        if spec is None:
+            fmt = mod.method.format
+            spec = {
+                "schema": 1,
+                "producer": "" if fmt is None else fmt.producer,
+                "packing": mod.method.packing,
+                "group_size": 0 if fmt is None or fmt.group_size is None else fmt.group_size,
+                "symmetric": False if fmt is None else fmt.symmetric,
+                "zp_offset": 0 if fmt is None else fmt.zp_offset,
+            }
+    if spec is not None:
+        spec["quant_modules"] = quant_modules
+    return frozenset(packed_names), part_dims, spec
+
+
+def build_packed_int4_spec(model: CausalLM) -> dict[str, int | str | bool] | None:
+    """Return serializable ``packed_int4_spec`` metadata if ``model`` has W4A16 INT4 layers."""
+    return _model_packed_int4_info(model)[2]
+
+
+def validate_packed_int4_spec(
+    path: Path,
+    metadata: Mapping[str, Any],
+    model: CausalLM,
+) -> None:
+    """Refuse an ``AYPK_LAYOUT_PACKED_INT4`` file whose quantization ABI disagrees with runtime."""
+    expected = build_packed_int4_spec(model)
+    if expected is None:
+        raise ModelLoadError(
+            f"{path}: file contains AYPK_LAYOUT_PACKED_INT4 entries but runtime model has no "
+            "W4A16 INT4 layers",
+            context={"path": str(path)},
+        )
+    raw = metadata.get("packed_int4_spec")
+    if not isinstance(raw, dict):
+        raise ModelLoadError(
+            f"{path}: missing or invalid 'packed_int4_spec' metadata for AYPK_LAYOUT_PACKED_INT4",
+            context={"path": str(path)},
+        )
+    raw_map = cast("Mapping[str, object]", raw)
+    for key, want in expected.items():
+        got = raw_map.get(key)
+        if got != want:
+            raise ModelLoadError(
+                f"{path}: packed_int4_spec.{key} is {got!r}, expected {want!r}",
                 context={
                     "path": str(path),
                     "field": key,
@@ -650,15 +728,17 @@ def _build_entries_for_model(
     tuple[_MoeSlabInfo, ...],
     dict[str, Any],
     dict[str, list[tuple[str, int, int]]],
+    dict[str, int],
 ]:
     """Compute container entries and map each parameter to its checkpoint parts."""
     slab_infos = model_moe_slab_specs(model) if expert_slab else ()
     slab_owned: set[str] = set()
     for info in slab_infos:
         slab_owned.update(info.owned_names)
+    packed_int4_names, part_dims, packed_int4_spec = _model_packed_int4_info(model)
 
     specs: list[tuple[str, DType, tuple[int, ...], int]] = []
-    # Map target_name -> list[(bound_key, row_start, row_count)]
+    # Map target_name -> list[(bound_key, slice_start, slice_len)] along part_dims[target_name]
     part_map: dict[str, list[tuple[str, int, int]]] = {}
     seen_storage: set[int] = set()
 
@@ -680,20 +760,27 @@ def _build_entries_for_model(
         if dtype is None:
             raise ModelLoadError(f"cannot pack tensor {name} of unsupported dtype {param.dtype}")
         shape = tuple(int(d) for d in param.shape)
-        layout = AYPK_LAYOUT_STACKED_3D if ".mlp.experts." in name else AYPK_LAYOUT_ROW_MAJOR
+        if name in packed_int4_names:
+            layout = AYPK_LAYOUT_PACKED_INT4
+        elif ".mlp.experts." in name:
+            layout = AYPK_LAYOUT_STACKED_3D
+        else:
+            layout = AYPK_LAYOUT_ROW_MAJOR
         specs.append((name, dtype, shape, layout))
         stored_parts = model.stored_parts(name)
+        pdim = part_dims.get(name, 0)
         if stored_parts:
-            row_at = 0
+            cursor = 0
             pieces: list[tuple[str, int, int]] = []
             for p_name, _p_rows in stored_parts:
                 if p_name in bound:
-                    actual_rows = int(bound[p_name].shape[0]) if bound[p_name].shape else 1
-                    pieces.append((p_name, row_at, actual_rows))
-                    row_at += actual_rows
+                    p_shape = bound[p_name].shape
+                    actual = int(p_shape[pdim]) if len(p_shape) > pdim else 1
+                    pieces.append((p_name, cursor, actual))
+                    cursor += actual
             part_map[name] = pieces
         elif name in bound:
-            part_map[name] = [(name, 0, int(shape[0]) if shape else 1)]
+            part_map[name] = [(name, 0, int(shape[pdim]) if len(shape) > pdim else 1)]
 
     for name, buf in model.named_buffers():
         if not name.endswith(_PACKED_BUFFERS) or name in slab_owned or id(buf) in seen_storage:
@@ -760,7 +847,9 @@ def _build_entries_for_model(
     }
     if slab_infos:
         metadata["expert_slab_spec"] = build_expert_slab_spec(slab_infos[0].layout)
-    return specs, slab_infos, metadata, part_map
+    if packed_int4_spec is not None:
+        metadata["packed_int4_spec"] = packed_int4_spec
+    return specs, slab_infos, metadata, part_map, part_dims
 
 
 def _slab_parts_for_info(
@@ -958,7 +1047,7 @@ def start_aypk_build(
         _source_cfg(src_path), DeviceConfig(device="cpu", dtype=compute_dtype)
     )
     bound, manifest = loader._bind(model, src_path)  # pyright: ignore[reportPrivateUsage]
-    specs, slab_infos, metadata, part_map = _build_entries_for_model(
+    specs, slab_infos, metadata, part_map, part_dims = _build_entries_for_model(
         model, bound, expert_slab=expert_slab
     )
     planned, str_pool, meta_bytes, table_offset, data_offset, total_size = _plan_container(
@@ -1136,6 +1225,22 @@ def start_aypk_build(
                             _pwrite_all(fd, payload_mv, entry.offset)
                             crcs[entry.name] = zlib.crc32(payload_mv) & 0xFFFFFFFF
                         control.record_progress(entry.nbytes)
+                    elif part_dims.get(entry.name, 0) == 1:
+                        dst_t = torch.empty(
+                            entry.shape, dtype=cast("torch.dtype", entry.dtype.torch_dtype)
+                        )
+                        for bp_name, col_start, col_count in pieces:
+                            ref = bound[bp_name]
+                            raw_buf = bytearray(ref.nbytes)
+                            shards[ref.path].read_into(memoryview(raw_buf), ref.offset)
+                            t_src = torch.frombuffer(
+                                raw_buf, dtype=cast("torch.dtype", ref.dtype.torch_dtype)
+                            ).reshape(ref.shape)
+                            dst_t[:, col_start : col_start + col_count].copy_(t_src)
+                        payload_mv = memoryview(dst_t.reshape(-1).view(torch.uint8).numpy())
+                        _pwrite_all(fd, payload_mv, entry.offset)
+                        crcs[entry.name] = zlib.crc32(payload_mv) & 0xFFFFFFFF
+                        control.record_progress(entry.nbytes)
                     else:
                         assembled = bytearray(entry.nbytes)
                         asm_mv = memoryview(assembled)
@@ -1230,7 +1335,7 @@ class TeePackWriter:
         self._fsync = fsync
         self._tmp_path = output_path.parent / f".{output_path.name}.{uuid.uuid4().hex}.part"
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        specs, slab_infos, metadata, part_map = _build_entries_for_model(
+        specs, slab_infos, metadata, part_map, part_dims = _build_entries_for_model(
             model, bound, expert_slab=expert_slab
         )
         (
@@ -1245,12 +1350,16 @@ class TeePackWriter:
         self._slab_infos = slab_infos
         self._slab_by_layer = {info.layer_idx: info for info in slab_infos}
         self._part_map = part_map
-        # Map bound_name -> (entry_name, dst_byte_offset_in_entry)
+        self._part_dims = part_dims
+        # Map bound_name -> (entry_name, dst_byte_offset_in_entry, row_bytes, num_parts)
         self._bound_dest: dict[str, tuple[str, int, int, int]] = {}
         self._expected_parts: dict[str, int] = {}
         for entry in self._planned:
             pieces = part_map.get(entry.name, [])
             if not pieces:
+                continue
+            # Dim-1 fused entries (AWQ/GPTQ qkv/gate_up) are assembled via finalize_from_model.
+            if part_dims.get(entry.name, 0) != 0 and len(pieces) > 1:
                 continue
             row_bytes = (
                 entry.nbytes // entry.shape[0]
