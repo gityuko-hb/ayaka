@@ -173,6 +173,7 @@ async def serve(
     signals = _Signals(loop, stop) if handle_signals else None
     llm: EngineClient | None = None
     tokenizer: TokenizerService | None = None
+    owns_tokenizer = False
     recorder: SessionRecorder | None = None
     frozen = False
     try:
@@ -194,6 +195,7 @@ async def serve(
             tokenizer = await asyncio.to_thread(
                 _remote_tokenizer, engine, remote.info.max_model_len
             )
+            owns_tokenizer = True
         else:
             say(f"listening on http://{_format_host(host)}:{port}; loading {model_name}")
             if record is not None:
@@ -239,6 +241,8 @@ async def serve(
         if llm is not None:
             with contextlib.suppress(Exception):
                 await llm.shutdown(0.0)
+        if owns_tokenizer and tokenizer is not None:
+            tokenizer.close()
         if recorder is not None:
             recorder.close()  # the engine closed it already, unless it was never built
         await runner.cleanup()

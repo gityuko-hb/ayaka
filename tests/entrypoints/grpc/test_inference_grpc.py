@@ -953,3 +953,91 @@ def test_grpc_client_pump_finally_checks_stream_identity_before_popping(
         assert entry[0] is new_stream
 
     grpc_run(main())
+
+
+def test_serve_remote_closes_owned_tokenizer_on_exit_and_warmup_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, grpc_run: GrpcRun
+) -> None:
+    pytest.importorskip("grpc")
+    pytest.importorskip("google.protobuf")
+    pytest.importorskip("aiohttp")
+    from ayaka.entrypoints.cli.serve import serve
+    from ayaka.tokenizers.service import TokenizerService
+
+    local_defaults = EngineConfig(
+        source=ModelSourceConfig(str(tmp_path)),
+        device=DeviceConfig(device="cpu", dtype=DType.FP32),
+    )
+    remote_info = EngineInfo(
+        max_model_len=512,
+        max_context_tokens=512,
+        prefix_caching=True,
+        device="cpu",
+        dtype="fp32",
+        backends=("torch",),
+        cuda_graph=False,
+    )
+    closed_calls = 0
+    orig_close = TokenizerService.close
+
+    def spy_close(self: TokenizerService) -> None:
+        nonlocal closed_calls
+        closed_calls += 1
+        orig_close(self)
+
+    monkeypatch.setattr(
+        DefaultTokenizerFactory,
+        "from_config",
+        staticmethod(lambda _cfg: loaded_for(FakeTokenizer())),
+    )
+    monkeypatch.setattr(TokenizerService, "close", spy_close)
+
+    async def clean_shutdown() -> None:
+        fake = FakeEngine(remote_info, [script("ok")])
+        grpc_server = InferenceGrpcServer(fake, target="127.0.0.1:0")
+        bound = await grpc_server.start()
+        stop = asyncio.Event()
+        ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+        def on_ready(_host: str, _port: int) -> None:
+            if not ready.done():
+                ready.set_result(None)
+
+        task = asyncio.create_task(
+            serve(
+                ServerConfig(port=0, engine_grpc=bound),
+                local_defaults,
+                model_name="remote-model",
+                stop=stop,
+                handle_signals=False,
+                on_ready=on_ready,
+            )
+        )
+        try:
+            await asyncio.wait_for(ready, timeout=15)
+        finally:
+            stop.set()
+            await asyncio.wait_for(task, timeout=15)
+            await grpc_server.shutdown()
+
+    grpc_run(clean_shutdown())
+    assert closed_calls == 1
+
+    # Also verify tokenizer.close() runs when _warm_up raises.
+    async def warmup_failure() -> None:
+        fake = FakeEngine(remote_info, [EngineError("warm-up failed")])
+        grpc_server = InferenceGrpcServer(fake, target="127.0.0.1:0")
+        bound = await grpc_server.start()
+        try:
+            with pytest.raises(EngineError, match="warm-up failed"):
+                await serve(
+                    ServerConfig(port=0, engine_grpc=bound),
+                    local_defaults,
+                    model_name="remote-model",
+                    handle_signals=False,
+                )
+        finally:
+            await grpc_server.shutdown()
+
+    grpc_run(warmup_failure())
+    assert closed_calls == 2

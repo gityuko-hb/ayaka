@@ -33,6 +33,7 @@ from tokenizer_fakes import BOS, ToolTokenizer, loaded_for
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Mapping, Sequence
+    from pathlib import Path
 
     type GrpcRun = Callable[[Coroutine[Any, Any, Any]], Any]
 
@@ -316,3 +317,56 @@ def test_render_server_imports_zero_torch() -> None:
         "assert 'torch' not in sys.modules, 'torch must not load in render-server modules'\n"
     )
     subprocess.check_call([sys.executable, "-c", code])  # noqa: S603  # fixed python probe
+
+
+def test_serve_render_grpc_restores_signals_and_closes_service_on_setup_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, grpc_run: GrpcRun
+) -> None:
+    pytest.importorskip("grpc")
+    pytest.importorskip("google.protobuf")
+    import signal
+
+    import ayaka.entrypoints.grpc.runners as runners_mod
+    from ayaka.configs.model_source import ModelSourceConfig
+    from ayaka.configs.server import ServerConfig
+
+    tok = ToolTokenizer(stream=False)
+    service = TokenizerService(
+        TokenizerConfig(tokenizer="fail-setup", skip_tokenizer_init=False),
+        max_model_len=128,
+        model_vocab_size=tok.vocab_size,
+        loaded=loaded_for(tok, stream=False),
+    )
+    closed = False
+    orig_close = service.close
+
+    def spy_close() -> None:
+        nonlocal closed
+        closed = True
+        orig_close()
+
+    monkeypatch.setattr(service, "close", spy_close)
+    monkeypatch.setattr(runners_mod, "_build_tokenizer_service", lambda _cfg, **_kw: service)
+
+    def broken_server(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("render server init failed")
+
+    monkeypatch.setattr(runners_mod, "RenderGrpcServer", broken_server)
+
+    orig_int = signal.getsignal(signal.SIGINT)
+    orig_term = signal.getsignal(signal.SIGTERM)
+
+    with pytest.raises(RuntimeError, match="render server init failed"):
+        grpc_run(
+            runners_mod.serve_render_grpc(
+                ModelSourceConfig(str(tmp_path)),
+                TokenizerConfig(tokenizer="fail-setup", skip_tokenizer_init=False),
+                ServerConfig(port=0),
+                model_name="fail-setup",
+                listen="127.0.0.1:0",
+            )
+        )
+
+    assert closed is True
+    assert signal.getsignal(signal.SIGINT) is orig_int
+    assert signal.getsignal(signal.SIGTERM) is orig_term

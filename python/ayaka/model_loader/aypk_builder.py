@@ -58,7 +58,7 @@ from ayaka.weights.aypk import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
 
     from ayaka.model_loader.packer import PackReport
     from ayaka.models.base import CausalLM
@@ -478,6 +478,30 @@ class _StreamingWriteWindow:
             self._pending_bytes = 0
 
 
+def _pwrite(fd: int, data: memoryview, offset: int) -> int | None:
+    """Positioned write when supported by the OS, else ``None``."""
+    if sys.platform != "win32":
+        fn = cast(
+            "Callable[[int, memoryview, int], int] | None",
+            getattr(os, "pwrite", None),
+        )
+        if fn is not None:
+            return fn(fd, data, offset)
+    return None
+
+
+def _pread(fd: int, size: int, offset: int) -> bytes | None:
+    """Positioned read when supported by the OS, else ``None``."""
+    if sys.platform != "win32":
+        fn = cast(
+            "Callable[[int, int, int], bytes] | None",
+            getattr(os, "pread", None),
+        )
+        if fn is not None:
+            return fn(fd, size, offset)
+    return None
+
+
 def _pwrite_all(
     fd: int,
     data: memoryview,
@@ -498,9 +522,8 @@ def _pwrite_all(
         end = min(done + _PWRITE_CHUNK_BYTES, total)
         chunk_start = done
         while done < end:
-            if hasattr(os, "pwrite"):
-                written = os.pwrite(fd, buf[done:end], offset + done)
-            else:
+            written = _pwrite(fd, buf[done:end], offset + done)
+            if written is None:
                 os.lseek(fd, offset + done, os.SEEK_SET)
                 written = os.write(fd, buf[done:end])
             if written <= 0:
@@ -1534,9 +1557,8 @@ class TeePackWriter:
         pos = 0
         while pos < nbytes:
             take = min(chunk_bytes, nbytes - pos)
-            if hasattr(os, "pread"):
-                block = os.pread(self._fd, take, offset + pos)
-            else:
+            block = _pread(self._fd, take, offset + pos)
+            if block is None:
                 os.lseek(self._fd, offset + pos, os.SEEK_SET)
                 block = os.read(self._fd, take)
             if not block:

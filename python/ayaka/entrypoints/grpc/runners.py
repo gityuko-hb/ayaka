@@ -99,23 +99,27 @@ async def serve_render_grpc(
 
     prev_int = signal.signal(signal.SIGINT, _on_signal)
     prev_term = signal.signal(signal.SIGTERM, _on_signal)
-    service = await asyncio.to_thread(
-        _build_tokenizer_service, tok_config, max_model_len=max_model_len
-    )
-    server = RenderGrpcServer(
-        service,
-        model_name=model_name,
-        reasoning_parser=server_config.reasoning_parser,
-        tool_call_parser=server_config.tool_call_parser,
-        tool_strict_level=server_config.tool_strict_level,
-        target=listen,
-    )
+    service: TokenizerService | None = None
+    server: RenderGrpcServer | None = None
     try:
+        service = await asyncio.to_thread(
+            _build_tokenizer_service, tok_config, max_model_len=max_model_len
+        )
+        server = RenderGrpcServer(
+            service,
+            model_name=model_name,
+            reasoning_parser=server_config.reasoning_parser,
+            tool_call_parser=server_config.tool_call_parser,
+            tool_strict_level=server_config.tool_strict_level,
+            target=listen,
+        )
         bound = await server.start()
         say(f"gRPC render server ready on {bound} (fingerprint: {server.fingerprint})")
         await stop_event.wait()
     finally:
-        await server.shutdown(grace=5.0)
-        service.close()
+        if server is not None:
+            await server.shutdown(grace=5.0)
+        if service is not None:
+            service.close()
         signal.signal(signal.SIGINT, prev_int)
         signal.signal(signal.SIGTERM, prev_term)

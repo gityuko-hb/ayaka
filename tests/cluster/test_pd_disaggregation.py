@@ -250,3 +250,65 @@ def test_two_worker_pd_disaggregation_matches_fused_greedy_tokens_and_unpins() -
     assert mutex.active_leases == 0
     p_pool.check_integrity()
     d_pool.check_integrity()
+
+
+def test_cuda_ipc_copy_peer_blocks_handles_slices_and_tensor_indices() -> None:
+    torch = pytest.importorskip("torch")
+    from ayaka.cluster.transport import CudaIpcTransport
+
+    transport = object.__new__(CudaIpcTransport)
+    transport._src_device = 0
+    transport._dst_device = 0
+
+    src = torch.tensor(
+        [
+            [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]],
+            [[11.0, 12.0], [13.0, 14.0], [15.0, 16.0], [17.0, 18.0]],
+        ]
+    )
+    dst_slice = torch.zeros_like(src)
+    transport.copy_peer_blocks(src, dst_slice, slice(0, 2), slice(0, 2))
+    expected_slice = torch.zeros_like(src)
+    expected_slice[:, 0:2] = src[:, 0:2]
+    torch.testing.assert_close(dst_slice, expected_slice)
+
+    # Permuted tensor indices must mutate dst_pool_k in place rather than a temporary copy.
+    dst_tensor = torch.zeros_like(src)
+    src_ids = torch.tensor([2, 0], dtype=torch.int64)
+    dst_ids = torch.tensor([1, 3], dtype=torch.int64)
+    transport.copy_peer_blocks(src, dst_tensor, src_ids, dst_ids)
+    assert float(dst_tensor.abs().sum().item()) > 0.0
+    torch.testing.assert_close(dst_tensor[:, 1], src[:, 2])
+    torch.testing.assert_close(dst_tensor[:, 3], src[:, 0])
+    torch.testing.assert_close(dst_tensor[:, 0], torch.zeros(2, 2))
+    torch.testing.assert_close(dst_tensor[:, 2], torch.zeros(2, 2))
+
+    # Empty sequence/tensor is a clean no-op; mismatched lengths raise ValueError.
+    transport.copy_peer_blocks(src, dst_tensor, [], [])
+    with pytest.raises(ValueError, match="equal length"):
+        transport.copy_peer_blocks(src, dst_tensor, torch.tensor([0, 1]), torch.tensor([0]))
+
+
+@pytest.mark.gpu
+def test_cuda_ipc_copy_peer_blocks_gpu_tensor_indices() -> None:
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for GPU CudaIpcTransport copy test")
+    from ayaka.cluster.transport import CudaIpcTransport
+
+    transport = object.__new__(CudaIpcTransport)
+    transport._src_device = 0
+    transport._dst_device = 0
+
+    src = torch.arange(2 * 4 * 2, dtype=torch.float32, device="cuda").reshape(2, 4, 2) + 1.0
+    dst = torch.zeros_like(src)
+    stream = torch.cuda.Stream(device=0)
+    src_ids = torch.tensor([3, 1], dtype=torch.int64, device="cuda")
+    dst_ids = torch.tensor([2, 0], dtype=torch.int64, device="cuda")
+    transport.copy_peer_blocks(src, dst, src_ids, dst_ids, stream=stream)
+    torch.cuda.synchronize()
+
+    torch.testing.assert_close(dst[:, 2], src[:, 3])
+    torch.testing.assert_close(dst[:, 0], src[:, 1])
+    torch.testing.assert_close(dst[:, 1], torch.zeros(2, 2, device="cuda"))
+    torch.testing.assert_close(dst[:, 3], torch.zeros(2, 2, device="cuda"))

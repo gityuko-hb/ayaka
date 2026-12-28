@@ -307,9 +307,38 @@ class CudaIpcTransport:
     ) -> None:
         import torch
 
-        s = stream or torch.cuda.Stream(device=self._src_device)
-        with torch.cuda.stream(s):
-            dst_pool_k[:, dst_ids].copy_(src_pool_k[:, src_ids], non_blocking=True)
+        def _do_copy() -> None:
+            if isinstance(dst_ids, slice):
+                dst_pool_k[:, dst_ids].copy_(src_pool_k[:, src_ids], non_blocking=True)
+                return
+            src_idx = torch.as_tensor(src_ids, dtype=torch.long, device=src_pool_k.device)
+            dst_idx = torch.as_tensor(dst_ids, dtype=torch.long, device=dst_pool_k.device)
+            if src_idx.ndim != 1 or dst_idx.ndim != 1 or src_idx.numel() != dst_idx.numel():
+                raise ValueError(
+                    "src_ids and dst_ids must be 1-D sequences/tensors of equal length"
+                )
+            if dst_idx.numel() == 0:
+                return
+            gathered = src_pool_k.index_select(1, src_idx)
+            if gathered.device != dst_pool_k.device or gathered.dtype != dst_pool_k.dtype:
+                gathered = gathered.to(
+                    device=dst_pool_k.device, dtype=dst_pool_k.dtype, non_blocking=True
+                )
+            dst_pool_k.index_copy_(1, dst_idx, gathered)
+
+        if stream is not None:
+            with torch.cuda.stream(stream):
+                _do_copy()
+        elif dst_pool_k.is_cuda:
+            dev = (
+                self._src_device
+                if torch.cuda.device_count() > self._src_device
+                else dst_pool_k.device
+            )
+            with torch.cuda.stream(torch.cuda.Stream(device=dev)):
+                _do_copy()
+        else:
+            _do_copy()
 
 
 class NcclP2PTransport:
