@@ -19,7 +19,7 @@ from ayaka.configs.model_source import ModelSourceConfig
 from ayaka.core.errors import ModelLoadError
 from ayaka.model_loader.stream import for_each_with_buffer, read_bytes, stored_view
 from ayaka.utils.dtypes import DType
-from ayaka.utils.mmap_utils import MmapLease
+from ayaka.utils.mmap_utils import MmapLease, advise_normal, advise_willneed
 from ayaka.utils.shard_file import ShardFile
 from ayaka.weights.aypk import (
     AYPK_LAYOUT_RHT_LUT3,
@@ -35,6 +35,8 @@ from ayaka.weights.stripes import STRIPE_BYTES
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable
 
+    from ayaka.configs.host_memory import WeightResidencyMode
+    from ayaka.configs.model_source import PackVerifyMode
     from ayaka.memory.weight_store import WeightStore
     from ayaka.models.base import CausalLM
     from ayaka.weights.aypk import AypkPayload, AypkTensorEntry
@@ -314,15 +316,16 @@ def load_model_from_aypk(
     *,
     expected_source_sha256: bytes | None = None,
     zero_copy_host_params: Collection[str] = (),
+    pack_verify: PackVerifyMode = "auto",
+    weight_residency: WeightResidencyMode = "auto",
 ) -> MmapLease | None:
     """Fill a materialized ``CausalLM`` directly from an ``AYPK01`` file.
 
-    Every tensor that is copied is checked against its checksum, several at a time. Its first bytes
-    are in the model before its last ones are read, so after an error the model is of no use.
-    Parameters named in ``zero_copy_host_params`` whose stored dtype matches the pageable CPU
-    parameter are bound as zero-copy read-only ``mmap`` views instead. Nothing reads them here, so
-    they are not checked; the log says how many bytes that is. The returned
-    :class:`~ayaka.utils.mmap_utils.MmapLease` keeps the mapping alive until shutdown.
+    ``pack_verify`` controls CRC32 checks: ``"auto"`` checks every copied tensor, ``"header"``
+    skips payload checksums, and ``"full"`` verifies every tensor including zero-copy ``mmap``
+    views before returning the lease. ``weight_residency`` chooses random-access ``mmap``
+    (``"mmap"``) or bounded sliding-window read-ahead (``"prefetch"``).
+    The returned :class:`~ayaka.utils.mmap_utils.MmapLease` keeps the mapping alive until shutdown.
 
     Raises:
         ModelLoadError: If the file does not fit the model or a checksum does not match.
@@ -330,13 +333,22 @@ def load_model_from_aypk(
     zero_copy_set = set(zero_copy_host_params)
     aypk = AypkFile(aypk_path, expected_source_sha256=expected_source_sha256)
     try:
-        mapped = _fill_from_aypk(model, aypk, zero_copy_set)
+        mapped = _fill_from_aypk(
+            model,
+            aypk,
+            zero_copy_set,
+            pack_verify=pack_verify,
+            weight_residency=weight_residency,
+        )
         if mapped:
-            logger.info(
-                "%s: %d bytes stay mapped from the file, without a check of their checksums",
-                aypk_path,
-                mapped,
-            )
+            if pack_verify == "full":
+                logger.info("%s: verified checksums of %d mapped bytes", aypk_path, mapped)
+            else:
+                logger.info(
+                    "%s: %d bytes stay mapped from the file, without a check of their checksums",
+                    aypk_path,
+                    mapped,
+                )
             lease = MmapLease([aypk.detach_mapping()])
             cast("Any", model)._aypk_mmap_lease = lease
             return lease
@@ -348,7 +360,42 @@ def load_model_from_aypk(
         raise
 
 
-def _fill_from_aypk(model: CausalLM, aypk: AypkFile, zero_copy_set: set[str]) -> int:
+def _verify_mapped_entries(aypk: AypkFile, entries: list[AypkTensorEntry]) -> None:
+    """Verify CRC32 of mapped entries in parallel over positioned reads."""
+    if not aypk.has_checksums or not entries:
+        return
+    with ShardFile(aypk.path, size=aypk.size) as file:
+
+        def check(entry: AypkTensorEntry, buffer: torch.Tensor) -> None:
+            checksum = 0
+            pos = 0
+            while pos < entry.nbytes:
+                take = min(buffer.numel(), entry.nbytes - pos)
+                memory = read_bytes(file, entry.offset + pos, take, buffer)
+                checksum = zlib.crc32(memoryview(memory.numpy()), checksum)
+                pos += take
+            if (checksum & 0xFFFFFFFF) != entry.crc32:
+                raise ModelLoadError(
+                    f"{aypk.path}: the bytes of {entry.name} do not match their checksum",
+                    context={"path": str(aypk.path), "parameter": entry.name},
+                )
+
+        for_each_with_buffer(
+            entries,
+            check,
+            buffer_bytes=min(STRIPE_BYTES, max(entry.nbytes for entry in entries)),
+            page_locked=False,
+        )
+
+
+def _fill_from_aypk(
+    model: CausalLM,
+    aypk: AypkFile,
+    zero_copy_set: set[str],
+    *,
+    pack_verify: PackVerifyMode = "auto",
+    weight_residency: WeightResidencyMode = "auto",
+) -> int:
     """Copy or map every tensor of ``aypk`` that ``model`` has; the bytes that were mapped."""
     targets: dict[str, torch.Tensor] = dict(model.named_parameters())
     # The scales of 8-bit experts are buffers. Without them the weights would load and be wrong.
@@ -362,7 +409,9 @@ def _fill_from_aypk(model: CausalLM, aypk: AypkFile, zero_copy_set: set[str]) ->
             context={"missing": missing},
         )
     copies: list[tuple[AypkTensorEntry, torch.Tensor | None]] = []
+    mapped_entries: list[AypkTensorEntry] = []
     mapped = 0
+    verify_crc = pack_verify != "header"
     with torch.no_grad(), warnings.catch_warnings():
         warnings.filterwarnings("ignore", message=_UNWRITABLE, category=UserWarning)
         for entry in sorted(aypk.tensors.values(), key=lambda e: e.offset):
@@ -388,15 +437,24 @@ def _fill_from_aypk(model: CausalLM, aypk: AypkFile, zero_copy_set: set[str]) ->
                 and not target.is_pinned()
             ):
                 if target.dtype == stored:
-                    aypk.map(random=True)
+                    aypk.map(random=(weight_residency != "prefetch"))
                     view = torch.frombuffer(aypk.read(entry.name), dtype=stored)
                     _set_parameter_by_name(model, entry.name, view.reshape(entry.shape))
                     mapped += entry.nbytes
+                    mapped_entries.append(entry)
                     continue
                 # Converted, so it needs memory: the parameter may be a placeholder without any.
                 target = torch.empty(entry.shape, dtype=target.dtype)
                 _set_parameter_by_name(model, entry.name, target)
             copies.append((entry, target))
+
+    if mapped_entries and pack_verify == "full":
+        _verify_mapped_entries(aypk, mapped_entries)
+    if mapped_entries and weight_residency == "prefetch":
+        mapping = aypk.mapping()
+        for entry in mapped_entries[:4]:
+            advise_willneed(mapping, entry.offset, entry.nbytes)
+        advise_normal(mapping)
 
     with ShardFile(aypk.path, size=aypk.size) as file:
 
@@ -411,7 +469,8 @@ def _fill_from_aypk(model: CausalLM, aypk: AypkFile, zero_copy_set: set[str]) ->
                 count = min(step, rows - first)
                 offset = entry.offset + first * row_bytes
                 memory = read_bytes(file, offset, count * row_bytes, buffer)
-                checksum = zlib.crc32(memoryview(memory.numpy()), checksum)
+                if verify_crc:
+                    checksum = zlib.crc32(memoryview(memory.numpy()), checksum)
                 if target is None:
                     cast("WeightStore", store).write_raw_rows(
                         entry.name, first, memory, 0, memory.numel(), stored
@@ -442,7 +501,7 @@ def _fill_from_aypk(model: CausalLM, aypk: AypkFile, zero_copy_set: set[str]) ->
                         ctypes.memmove(target.data_ptr(), piece.data_ptr(), entry.nbytes)
                     else:
                         target.copy_(piece)
-            if aypk.has_checksums and checksum != entry.crc32:
+            if verify_crc and aypk.has_checksums and (checksum & 0xFFFFFFFF) != entry.crc32:
                 raise ModelLoadError(
                     f"{aypk.path}: the bytes of {entry.name} do not match their checksum",
                     context={"path": str(aypk.path), "parameter": entry.name},

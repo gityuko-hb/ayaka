@@ -896,6 +896,7 @@ def build_engine(
         offload_dense_mlp_to_cpu=(config.host_memory.mlp_vram_fraction < 1.0),
         offload_embed_to_cpu=engine_plan.embed_offloaded,
         expert_pin_mode=config.host_memory.expert_pin_mode,
+        weight_residency=config.host_memory.weight_residency,
         config_override=engine_plan.model_config if has_rope_override else None,
         placement=engine_plan.placement,
     )

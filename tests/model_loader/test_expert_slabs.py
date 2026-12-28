@@ -450,3 +450,104 @@ def test_non_resident_placement_skips_pack_cache(
     monkeypatch.setattr(loader, "pack_loaded_model", forbid_pack)
     model = load_model(source, DeviceConfig(), placement=placement)
     assert model is not None
+
+
+@pytest.mark.unit
+def test_residency_and_pack_verify_configs_and_cli() -> None:
+    """HostMemoryConfig/ModelSourceConfig validate new modes and CLI exposes both flags."""
+    from ayaka.configs.host_memory import HostMemoryConfig
+    from ayaka.core.errors import ConfigError
+    from ayaka.entrypoints.cli._flags import build_parser
+
+    for mode in ("auto", "resident", "prefetch", "mmap"):
+        assert HostMemoryConfig(weight_residency=cast("Any", mode)).weight_residency == mode
+    with pytest.raises(ConfigError):
+        HostMemoryConfig(weight_residency=cast("Any", "invalid"))
+    for verify in ("auto", "header", "full"):
+        assert ModelSourceConfig("m", pack_verify=cast("Any", verify)).pack_verify == verify
+    with pytest.raises(ConfigError):
+        ModelSourceConfig("m", pack_verify=cast("Any", "invalid"))
+
+    args = build_parser().parse_args(
+        ["run", "some/model", "--weight-residency", "mmap", "--pack-verify", "full"]
+    )
+    assert args.weight_residency == "mmap"
+    assert args.pack_verify == "full"
+
+
+@pytest.mark.unit
+def test_advise_dontneed_range_shrinks_inward(monkeypatch: pytest.MonkeyPatch) -> None:
+    """4 KiB inward shrinking drops only complete pages strictly inside an expert slab."""
+    from ayaka.utils import mmap_utils
+
+    calls: list[tuple[int, int]] = []
+
+    def fake_dontneed(_mapping: Any, offset: int = 0, length: int = 0) -> bool:
+        calls.append((offset, length))
+        return True
+
+    monkeypatch.setattr(mmap_utils, "advise_dontneed", fake_dontneed)
+    slab_bytes = 3_146_496  # Qwen3.6-35B-A3B-FP8 expert slab (% 4096 = 768)
+    # Expert 0 at offset 0: [0, 3_146_496) -> [0, 3_145_728) = 768 pages
+    assert mmap_utils.advise_dontneed_range(cast("Any", object()), 0, slab_bytes) == 768 * 4096
+    # Expert 1 at offset 3_146_496: [3_146_496, 6_292_992) -> [3_149_824, 6_291_456) = 767 pages
+    assert (
+        mmap_utils.advise_dontneed_range(cast("Any", object()), slab_bytes, 2 * slab_bytes)
+        == 767 * 4096
+    )
+    # Sub-page range releases nothing and never calls madvise.
+    assert mmap_utils.advise_dontneed_range(cast("Any", object()), 100, 3900) == 0
+    assert calls == [(0, 768 * 4096), (3_149_824, 767 * 4096)]
+
+
+@pytest.mark.unit
+def test_pack_verify_modes_and_weight_residency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """pack_verify='full' checks mmap views, 'header' skips CRC, and residency selects mode."""
+    monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
+    directory = write_random_checkpoint(tmp_path / "ckpt", "hybrid_moe", dtype=torch.bfloat16)
+    path = pack_checkpoint(directory, compute_dtype=DType.FP32, fsync=False).output_path
+
+    # Load clean mmap + prefetch modes.
+    mmap_model = load_model(
+        ModelSourceConfig(str(directory), offline=True, pack_cache="require", pack_verify="full"),
+        DeviceConfig(),
+        weight_residency="mmap",
+    )
+    assert getattr(mmap_model, "_aypk_mmap_lease", None) is not None
+    prefetch_model = load_model(
+        ModelSourceConfig(str(directory), offline=True, pack_cache="require", pack_verify="auto"),
+        DeviceConfig(),
+        weight_residency="prefetch",
+    )
+    assert getattr(prefetch_model, "_aypk_mmap_lease", None) is not None
+    resident_model = load_model(
+        ModelSourceConfig(str(directory), offline=True, pack_cache="require", pack_verify="auto"),
+        DeviceConfig(),
+        weight_residency="resident",
+    )
+    assert getattr(resident_model, "_aypk_mmap_lease", None) is None
+
+    # Corrupt 1 byte in a payload tensor.
+    with AypkFile(path) as packed:
+        entry = max(packed.tensors.values(), key=lambda e: e.nbytes)
+    _flip(path, entry.offset + entry.nbytes // 2)
+
+    # full detects corruption even in mmap mode.
+    with pytest.raises(ModelLoadError, match="do not match their checksum"):
+        load_model(
+            ModelSourceConfig(
+                str(directory), offline=True, pack_cache="require", pack_verify="full"
+            ),
+            DeviceConfig(),
+            weight_residency="mmap",
+        )
+    # header skips payload CRC32 even in resident mode.
+    del mmap_model, prefetch_model, resident_model
+    loaded_unchecked = load_model(
+        ModelSourceConfig(str(directory), offline=True, pack_cache="require", pack_verify="header"),
+        DeviceConfig(),
+        weight_residency="resident",
+    )
+    assert loaded_unchecked is not None

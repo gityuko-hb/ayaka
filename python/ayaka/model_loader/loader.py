@@ -68,7 +68,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping
 
     from ayaka.configs.device import DeviceConfig
-    from ayaka.configs.host_memory import ExpertPinMode
+    from ayaka.configs.host_memory import ExpertPinMode, WeightResidencyMode
     from ayaka.configs.model_source import ModelSourceConfig
     from ayaka.layers.ffn.moe import StackedExperts
     from ayaka.memory.placement import WeightPlacement
@@ -172,6 +172,7 @@ def _materialize_model(
     offload_embed_to_cpu: bool = False,
     expert_pin_mode: ExpertPinMode = "auto",
     zero_copy_host: bool = False,
+    weight_residency: WeightResidencyMode = "auto",
 ) -> ExpertSlabs | None:
     """Materialise parameters on ``target``, keeping offloaded MoE/MLP/embed submodules on CPU.
 
@@ -257,7 +258,12 @@ def _materialize_model(
         for name, param in module.named_parameters(recurse=False)
         if id(param) in host_params or id(param) in expert_host_params
     )
-    pin_host = should_pin_host_experts(total_host_bytes, target.type == "cuda", expert_pin_mode)
+    if weight_residency in ("mmap", "prefetch") and zero_copy_host:
+        pin_host = False
+    elif weight_residency == "resident":
+        pin_host = target.type == "cuda" and total_host_bytes > 0 and expert_pin_mode != "staging"
+    else:
+        pin_host = should_pin_host_experts(total_host_bytes, target.type == "cuda", expert_pin_mode)
     # Decided while the host RAM is still free: once the experts are read, they take up the very RAM
     # that the rule looks at. The pool pages the experts by this decision.
     for experts in routed_experts:
@@ -345,6 +351,7 @@ def load_model(
     offload_dense_mlp_to_cpu: bool = False,
     offload_embed_to_cpu: bool = False,
     expert_pin_mode: ExpertPinMode = "auto",
+    weight_residency: WeightResidencyMode = "auto",
     max_workers: int | None = None,
     config_override: ModelConfig | None = None,
     placement: WeightPlacement | None = None,
@@ -417,7 +424,11 @@ def load_model(
             )
             # On CPU-only loads with pack_cache enabled, every row-major parameter can zero-copy.
             zc_names = (
-                host_names if target.type != "cpu" else {n for n, _ in model.named_parameters()}
+                set[str]()
+                if weight_residency == "resident"
+                else (
+                    host_names if target.type != "cpu" else {n for n, _ in model.named_parameters()}
+                )
             )
             slabs, rejected = None, False
             try:
@@ -429,6 +440,7 @@ def load_model(
                     offload_embed_to_cpu=offload_embed_to_cpu,
                     expert_pin_mode=expert_pin_mode,
                     zero_copy_host=bool(zc_names),
+                    weight_residency=weight_residency,
                 )
                 model.tie_weights()
                 load_model_from_aypk(
@@ -436,6 +448,8 @@ def load_model(
                     pack_path,
                     expected_source_sha256=pack_sha,
                     zero_copy_host_params=zc_names,
+                    pack_verify=source.pack_verify,
+                    weight_residency=weight_residency,
                 )
                 if slabs is not None:
                     slabs.install()

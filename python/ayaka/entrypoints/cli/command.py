@@ -32,9 +32,10 @@ from ayaka.configs.host_memory import (
     HostCodecName,
     HostMemoryConfig,
     WeightPlacementMode,
+    WeightResidencyMode,
 )
 from ayaka.configs.model import RopeScaling
-from ayaka.configs.model_source import ModelSourceConfig, PackCacheMode
+from ayaka.configs.model_source import ModelSourceConfig, PackCacheMode, PackVerifyMode
 from ayaka.configs.scheduler import SchedulerBackendName, SchedulerConfig
 from ayaka.configs.speculative import (
     SpeculativeConfig,
@@ -397,6 +398,7 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
             tokenizer=args.tokenizer,
             offline=args.offline,
             pack_cache=cast("PackCacheMode", getattr(args, "pack_cache", "off")),
+            pack_verify=cast("PackVerifyMode", getattr(args, "pack_verify", "auto")),
         ),
         device=device_cfg,
         cache=cache,
@@ -424,6 +426,7 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
             paged_expert_slots=paged_expert_slots,
             expert_pin_mode=cast("ExpertPinMode", getattr(args, "expert_pin_mode", "auto")),
             expert_warmup=cast("ExpertWarmupMode", getattr(args, "expert_warmup", "async")),
+            weight_residency=cast("WeightResidencyMode", getattr(args, "weight_residency", "auto")),
             paged_expert_lookahead=int(getattr(args, "paged_expert_lookahead", 0)),
             paged_expert_host_threads=int(getattr(args, "paged_expert_host_threads", 0)),
             mlp_vram_fraction=mlp_vram_fraction,

@@ -459,6 +459,10 @@ class AypkFile:
         """Map the file now. :meth:`read` does so on first use, which is for one thread only."""
         self._map_file(random=random)
 
+    def mapping(self) -> mmap.mmap:
+        """Return the active read-only mapping, opening it on first use."""
+        return self._map_file()
+
     @property
     def has_checksums(self) -> bool:
         """Whether the writer stored a CRC32 with every tensor."""

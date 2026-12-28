@@ -147,6 +147,14 @@ def configure_weight_offload(
             first = moe_blocks[0]
             is_fp8 = first.experts.gate_up_proj.dtype == _torch.float8_e4m3fn
             compute_dtype = first.gate.weight.dtype
+            mmap_lease = (
+                getattr(model, "_aypk_mmap_lease", None)
+                if host_cfg.weight_residency == "mmap"
+                else None
+            )
+            on_resident = (
+                None if mmap_lease is None else getattr(mmap_lease, "release_expert_pages", None)
+            )
             paged_pool = PagedExpertPool(
                 slots=host_cfg.paged_expert_slots,
                 num_layers=len(moe_blocks) + max(0, extra_layers),
@@ -157,6 +165,7 @@ def configure_weight_offload(
                 device=device,
                 host_compute_max_rows=0 if is_fp8 else host_cfg.expert_host_compute_max_rows,
                 fp8=is_fp8,
+                on_expert_resident=on_resident,
             )
             model.register_buffer("_expert_gate_up_cache", paged_pool.gate_up, persistent=False)
             model.register_buffer("_expert_down_cache", paged_pool.down, persistent=False)

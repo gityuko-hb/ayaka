@@ -32,14 +32,19 @@ from ayaka.utils.validation import require_bool, require_text
 
 __all__ = [
     "SUPPORTED_PACK_CACHE_MODES",
+    "SUPPORTED_PACK_VERIFY_MODES",
     "ModelSourceConfig",
     "ModelTrustPolicy",
     "PackCacheMode",
+    "PackVerifyMode",
     "RequestFormat",
 ]
 
 type PackCacheMode = Literal["off", "auto", "require"]
 SUPPORTED_PACK_CACHE_MODES: Final[tuple[PackCacheMode, ...]] = ("off", "auto", "require")
+
+type PackVerifyMode = Literal["auto", "header", "full"]
+SUPPORTED_PACK_VERIFY_MODES: Final[tuple[PackVerifyMode, ...]] = ("auto", "header", "full")
 
 _HUB_ID = re.compile(r"[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*")
 _COMMIT_SHA = re.compile(r"[0-9a-fA-F]{40}")
@@ -142,6 +147,7 @@ class ModelSourceConfig(ConfigMixin):
     reproducible: bool = False
     cache_dir: str = ""
     pack_cache: PackCacheMode = "off"
+    pack_verify: PackVerifyMode = "auto"
 
     def __post_init__(self) -> None:
         require_text(self.model, "model")
@@ -156,6 +162,15 @@ class ModelSourceConfig(ConfigMixin):
                 "INVALID_VALUE",
                 f"pack_cache must be one of {list(SUPPORTED_PACK_CACHE_MODES)}, "
                 f"got {self.pack_cache!r}",
+            )
+        if not isinstance(cast("object", self.pack_verify), str):
+            raise TypeError("pack_verify must be a string")
+        if self.pack_verify not in SUPPORTED_PACK_VERIFY_MODES:
+            raise ConfigError(
+                "source.pack_verify",
+                "INVALID_VALUE",
+                f"pack_verify must be one of {list(SUPPORTED_PACK_VERIFY_MODES)}, "
+                f"got {self.pack_verify!r}",
             )
         if not isinstance(cast("object", self.format), RequestFormat):
             raise TypeError("format must be a RequestFormat member")

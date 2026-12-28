@@ -554,8 +554,10 @@ class PagedExpertPool:
         zp_offset: int = 0,
         gate_up_global_scale: float = 1.0,
         down_global_scale: float = 1.0,
+        on_expert_resident: Callable[[int, int], None] | None = None,
     ) -> None:
         self.capacity = require_int(slots, "slots", minimum=1)
+        self._on_expert_resident = on_expert_resident
         self.num_layers = require_int(num_layers, "num_layers", minimum=1)
         self.num_experts = require_int(num_experts, "num_experts", minimum=1)
         self.hidden_size = require_int(hidden_size, "hidden_size", minimum=1)
@@ -1680,6 +1682,9 @@ class PagedExpertPool:
                 host_slab,
                 on_dma_stream=async_dma,
             )
+            if self._on_expert_resident is not None:
+                for eid in copied_eids:
+                    self._on_expert_resident(layer_idx, eid)
         uploaded = len(copied_slots)
         if uploaded > 0 and async_dma and self._dma_stream is not None:
             ev = torch.cuda.Event()
@@ -2797,6 +2802,9 @@ class PagedExpertPool:
                     host_slab,
                     on_dma_stream=on_dma,
                 )
+                if self._on_expert_resident is not None:
+                    for eid in staged_eids:
+                        self._on_expert_resident(layer_idx, eid)
             if on_dma and self._dma_stream is not None:
                 ev = self._dma_events[ev_slot & 1]
                 ev.record(self._dma_stream)
