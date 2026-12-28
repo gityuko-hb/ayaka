@@ -39,13 +39,16 @@ __all__ = [
 type ScaleLayout = Literal["tensor", "channel", "block", "group"]
 """How many scales a weight has: one, one per output row, per ``[b0, b1]`` block, or per group."""
 
-type QuantProducer = Literal["fp8", "compressed-tensors", "mxfp4", "awq", "gptq", "lut3", "lut2"]
+type QuantProducer = Literal[
+    "fp8", "compressed-tensors", "mxfp4", "nvfp4", "awq", "gptq", "lut3", "lut2"
+]
 
 _LAYOUTS: Final[tuple[ScaleLayout, ...]] = ("tensor", "channel", "block", "group")
 #: Modules a recipe may leave unquantized: the output head is not a decoder linear layer.
 _UNQUANTIZED_OK: Final = frozenset({"lm_head"})
 _COMPRESSED_FP8_FORMATS: Final = frozenset({"float-quantized", "naive-quantized"})
 _COMPRESSED_INT4_FORMATS: Final = frozenset({"pack-quantized"})
+_COMPRESSED_NVFP4_FORMATS: Final = frozenset({"nvfp4-pack-quantized"})
 _FP8: Final = frozenset({DType.FP8_E4M3, DType.FP8_E5M2})
 
 
@@ -96,10 +99,10 @@ class QuantFormat:
             raise ValueError("group_size is given exactly when scale_layout is 'group'")
         if self.group_size is not None and self.group_size < 1:
             raise ValueError(f"group_size must be positive, got {self.group_size}")
-        if self.producer == "mxfp4":
+        if self.producer in ("mxfp4", "nvfp4"):
             if self.weight_dtype is not DType.FP4_E2M1:
                 raise ValueError(
-                    f"mxfp4 weight_dtype must be fp4_e2m1, got {self.weight_dtype.label}"
+                    f"{self.producer} weight_dtype must be fp4_e2m1, got {self.weight_dtype.label}"
                 )
         elif self.producer == "lut2":
             if (
@@ -199,6 +202,16 @@ def read_quant_format(config: Mapping[str, object]) -> QuantFormat | None:
                 block=(1, 32),
                 scale_name="scales",
             )
+        case "nvfp4":
+            return QuantFormat(
+                producer="nvfp4",
+                weight_dtype=DType.FP4_E2M1,
+                scale_layout="block",
+                block=(1, 16),
+                scale_name="weight_scale",
+                weight_name="weight_packed",
+                ignored=("weight_global_scale", "input_global_scale"),
+            )
         case "lut3":
             group_size = _positive_int(block.get("group_size", 128), "group_size")
             if group_size % 32 != 0:
@@ -218,7 +231,7 @@ def read_quant_format(config: Mapping[str, object]) -> QuantFormat | None:
         case _:
             raise _refused(
                 f"quant_method {method!r} is not supported (supported: 'fp8', "
-                "'compressed-tensors', 'awq', 'gptq', 'mxfp4', 'lut3')"
+                "'compressed-tensors', 'awq', 'gptq', 'mxfp4', 'nvfp4', 'lut3')"
             )
 
 
@@ -298,8 +311,14 @@ def _gptq(block: Mapping[str, object]) -> QuantFormat:
 
 def _compressed_tensors(block: Mapping[str, object]) -> QuantFormat:
     fmt = block.get("format")
-    if fmt not in _COMPRESSED_FP8_FORMATS and fmt not in _COMPRESSED_INT4_FORMATS:
-        supported = sorted(_COMPRESSED_FP8_FORMATS | _COMPRESSED_INT4_FORMATS)
+    if (
+        fmt not in _COMPRESSED_FP8_FORMATS
+        and fmt not in _COMPRESSED_INT4_FORMATS
+        and fmt not in _COMPRESSED_NVFP4_FORMATS
+    ):
+        supported = sorted(
+            _COMPRESSED_FP8_FORMATS | _COMPRESSED_INT4_FORMATS | _COMPRESSED_NVFP4_FORMATS
+        )
         raise _refused(
             f"compressed-tensors format {fmt!r} is not supported (supported: {supported})"
         )
@@ -323,6 +342,16 @@ def _compressed_tensors(block: Mapping[str, object]) -> QuantFormat:
 
     if fmt in _COMPRESSED_INT4_FORMATS:
         return _compressed_tensors_int4(group, weights)
+    if fmt in _COMPRESSED_NVFP4_FORMATS:
+        return QuantFormat(
+            producer="nvfp4",
+            weight_dtype=DType.FP4_E2M1,
+            scale_layout="block",
+            block=(1, 16),
+            scale_name="weight_scale",
+            weight_name="weight_packed",
+            ignored=("weight_global_scale", "input_global_scale"),
+        )
 
     problems: list[str] = []
     if weights.get("type") != "float":

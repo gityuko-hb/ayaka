@@ -14,6 +14,12 @@ import torch
 from torch.nn import functional
 
 from ayaka.memory.cpu_simd import cpu_bf16_gemv, has_native_cpu_simd
+from ayaka.memory.expert_format import (
+    ExpertSlabLayout,
+    ExpertWeightFormat,
+    compute_expert_slab_layout,
+    expert_weight_format_from_dtype,
+)
 from ayaka.memory.paged_replay import (
     HostRoutes,
     MonolithicReplay,
@@ -24,6 +30,7 @@ from ayaka.memory.paged_replay import (
 )
 from ayaka.memory.pure_cache import PureCache, PureCacheKind, PureCacheStepResult
 from ayaka.memory.staging import StagingRing
+from ayaka.utils.dtypes import DType
 from ayaka.utils.gc_control import paused_gc
 from ayaka.utils.validation import require_int
 
@@ -45,75 +52,144 @@ _STAGING_RING_MAX_BYTES: Final = 96 * 2**20
 #: Bytes of an expert that a prefetch copies at a time. Two pieces are in flight at most, so a layer
 #: that waits for an expert waits behind less than one whole expert that was only expected.
 _PREFETCH_CHUNK_BYTES: Final = 512 * 1024
-#: Alignment inside a single contiguous GPU/host expert slot slab (satisfies uint4 & TMA alignment).
-_SLOT_ALIGN_BYTES: Final = 16
 
 
-def _align16(nbytes: int) -> int:
-    return (nbytes + _SLOT_ALIGN_BYTES - 1) & ~(_SLOT_ALIGN_BYTES - 1)
+def _torch_to_ayaka_dtype(dtype: torch.dtype) -> DType:
+    name = str(dtype).removeprefix("torch.")
+    return DType.by_torch_name(name)
 
 
-def _compute_slab_layout(
-    hidden_size: int,
-    intermediate_size: int,
-    slot_dtype: torch.dtype,
-    fp8: bool,
-) -> tuple[int, int, int, int, int]:
-    """Return ``(slab_bytes, off_gu, off_dn, off_gus, off_dns)`` for one expert slot."""
-    w_elem = torch.empty(0, dtype=slot_dtype).element_size()
-    gu_bytes = 2 * intermediate_size * hidden_size * w_elem
-    dn_bytes = hidden_size * intermediate_size * w_elem
-    off_gu = 0
-    off_dn = _align16(gu_bytes)
-    if not fp8:
-        return (_align16(off_dn + dn_bytes), off_gu, off_dn, 0, 0)
-    gus_bytes = ((2 * intermediate_size) // 128) * (hidden_size // 128) * 4
-    dns_bytes = (hidden_size // 128) * (intermediate_size // 128) * 4
-    off_gus = _align16(off_dn + dn_bytes)
-    off_dns = _align16(off_gus + gus_bytes)
-    slab_bytes = _align16(off_dns + dns_bytes)
-    return (slab_bytes, off_gu, off_dn, off_gus, off_dns)
+def _format_tensor_specs(
+    layout: ExpertSlabLayout,
+) -> tuple[
+    tuple[torch.dtype, tuple[int, int]],
+    tuple[torch.dtype, tuple[int, int]],
+    tuple[torch.dtype, tuple[int, int]] | None,
+    tuple[torch.dtype, tuple[int, int]] | None,
+    tuple[torch.dtype, tuple[int, int]] | None,
+    tuple[torch.dtype, tuple[int, int]] | None,
+]:
+    """Per-expert ``(dtype, (rows, cols))`` specs for weight, scale, and zero-point views."""
+    fmt = layout.format
+    h, i = layout.hidden, layout.inner
+    comp = cast("torch.dtype", layout.compute_dtype.torch_dtype)
+    if fmt is ExpertWeightFormat.FP32:
+        return (torch.float32, (2 * i, h)), (torch.float32, (h, i)), None, None, None, None
+    if fmt is ExpertWeightFormat.BF16:
+        return (torch.bfloat16, (2 * i, h)), (torch.bfloat16, (h, i)), None, None, None, None
+    if fmt is ExpertWeightFormat.FP16:
+        return (torch.float16, (2 * i, h)), (torch.float16, (h, i)), None, None, None, None
+    if fmt is ExpertWeightFormat.FP8_BLOCK128:
+        return (
+            (torch.float8_e4m3fn, (2 * i, h)),
+            (torch.float8_e4m3fn, (h, i)),
+            (torch.float32, ((2 * i) // 128, h // 128)),
+            (torch.float32, (h // 128, i // 128)),
+            None,
+            None,
+        )
+    if fmt is ExpertWeightFormat.FP8_CHANNEL:
+        return (
+            (torch.float8_e4m3fn, (2 * i, h)),
+            (torch.float8_e4m3fn, (h, i)),
+            (torch.float32, (2 * i, 1)),
+            (torch.float32, (h, 1)),
+            None,
+            None,
+        )
+    if fmt is ExpertWeightFormat.INT4_G128_SYM:
+        g = layout.group_size
+        return (
+            (torch.int32, (2 * i, h // 8)),
+            (torch.int32, (h, i // 8)),
+            (comp, (2 * i, h // g)),
+            (comp, (h, i // g)),
+            None,
+            None,
+        )
+    if fmt is ExpertWeightFormat.INT4_G128_ASYM:
+        g = layout.group_size
+        return (
+            (torch.int32, (2 * i, h // 8)),
+            (torch.int32, (h, i // 8)),
+            (comp, (2 * i, h // g)),
+            (comp, (h, i // g)),
+            (torch.uint8, (2 * i, h // g)),
+            (torch.uint8, (h, i // g)),
+        )
+    if fmt is ExpertWeightFormat.MXFP4_BLK32:
+        return (
+            (torch.uint8, (2 * i, h // 2)),
+            (torch.uint8, (h, i // 2)),
+            (torch.uint8, (2 * i, h // 32)),
+            (torch.uint8, (h, i // 32)),
+            None,
+            None,
+        )
+    # NVFP4_BLK16
+    return (
+        (torch.uint8, (2 * i, h // 2)),
+        (torch.uint8, (h, i // 2)),
+        (torch.uint8, (2 * i, h // 16)),
+        (torch.uint8, (h, i // 16)),
+        None,
+        None,
+    )
 
 
-def _build_slab_views(
+def _strided_view(
     slab: torch.Tensor,
     rows: int,
-    layout: tuple[int, int, int, int, int],
-    hidden_size: int,
-    intermediate_size: int,
-    slot_dtype: torch.dtype,
-    fp8: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    """Build 3D weight (and FP32 scale) strided views over a ``[rows, slab_bytes]`` uint8 slab."""
-    slab_bytes, off_gu, off_dn, off_gus, off_dns = layout
-    w_elem = torch.empty(0, dtype=slot_dtype).element_size()
-    flat_w = slab.reshape(-1).view(slot_dtype)
-    w_stride0 = slab_bytes // w_elem
-    gu = flat_w.as_strided(
-        (rows, 2 * intermediate_size, hidden_size),
-        (w_stride0, hidden_size, 1),
-        off_gu // w_elem,
+    slab_bytes: int,
+    offset: int,
+    dtype: torch.dtype,
+    shape_2d: tuple[int, int],
+) -> torch.Tensor:
+    elem = torch.empty(0, dtype=dtype).element_size()
+    flat = slab.reshape(-1).view(dtype)
+    stride0 = slab_bytes // elem
+    r2, c2 = shape_2d
+    return flat.as_strided((rows, r2, c2), (stride0, c2, 1), offset // elem)
+
+
+def _build_slab_views_v2(
+    slab: torch.Tensor,
+    rows: int,
+    layout: ExpertSlabLayout,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]:
+    """Build 3D weight, scale, and optional zero-point strided views over a uint8 slab."""
+    gu_spec, dn_spec, gus_spec, dns_spec, guz_spec, dnz_spec = _format_tensor_specs(layout)
+    sb = layout.slab_bytes
+    gu = _strided_view(slab, rows, sb, layout.gate_up_at, gu_spec[0], gu_spec[1])
+    dn = _strided_view(slab, rows, sb, layout.down_at, dn_spec[0], dn_spec[1])
+    gus = (
+        None
+        if gus_spec is None or layout.gate_up_scale_at < 0
+        else _strided_view(slab, rows, sb, layout.gate_up_scale_at, gus_spec[0], gus_spec[1])
     )
-    dn = flat_w.as_strided(
-        (rows, hidden_size, intermediate_size),
-        (w_stride0, intermediate_size, 1),
-        off_dn // w_elem,
+    dns = (
+        None
+        if dns_spec is None or layout.down_scale_at < 0
+        else _strided_view(slab, rows, sb, layout.down_scale_at, dns_spec[0], dns_spec[1])
     )
-    if not fp8:
-        return (gu, dn, None, None)
-    flat_s = slab.reshape(-1).view(torch.float32)
-    s_stride0 = slab_bytes // 4
-    gus = flat_s.as_strided(
-        (rows, (2 * intermediate_size) // 128, hidden_size // 128),
-        (s_stride0, hidden_size // 128, 1),
-        off_gus // 4,
+    guz = (
+        None
+        if guz_spec is None or layout.gate_up_zp_at < 0
+        else _strided_view(slab, rows, sb, layout.gate_up_zp_at, guz_spec[0], guz_spec[1])
     )
-    dns = flat_s.as_strided(
-        (rows, hidden_size // 128, intermediate_size // 128),
-        (s_stride0, intermediate_size // 128, 1),
-        off_dns // 4,
+    dnz = (
+        None
+        if dnz_spec is None or layout.down_zp_at < 0
+        else _strided_view(slab, rows, sb, layout.down_zp_at, dnz_spec[0], dnz_spec[1])
     )
-    return (gu, dn, gus, dns)
+    return (gu, dn, gus, dns, guz, dnz)
 
 
 def _validate_host_slab(host_slab: torch.Tensor, num_experts: int, slab_bytes: int) -> None:
@@ -430,6 +506,11 @@ class PagedExpertPool:
         use_pure_cache: bool = True,
         fp8: bool = False,
         contiguous: bool = False,
+        weight_format: ExpertWeightFormat | None = None,
+        group_size: int | None = None,
+        zp_offset: int = 0,
+        gate_up_global_scale: float = 1.0,
+        down_global_scale: float = 1.0,
     ) -> None:
         self.capacity = require_int(slots, "slots", minimum=1)
         self.num_layers = require_int(num_layers, "num_layers", minimum=1)
@@ -442,75 +523,56 @@ class PagedExpertPool:
         if not half_life > 0.0:
             raise ValueError(f"half_life must be positive, got {half_life}")
         self._half_life = float(half_life)
-        self.fp8 = bool(fp8)
         self.compute_dtype = dtype
+        comp_ayaka = _torch_to_ayaka_dtype(dtype)
+        if weight_format is not None:
+            resolved_format = weight_format
+        elif fp8:
+            resolved_format = ExpertWeightFormat.FP8_BLOCK128
+        else:
+            resolved_format = expert_weight_format_from_dtype(comp_ayaka)
+        self.weight_format: ExpertWeightFormat = resolved_format
+        self.fp8 = resolved_format is ExpertWeightFormat.FP8_BLOCK128
+        self.is_quantized = not resolved_format.is_float
 
         dev = torch.device(device)
         self._device = dev
-        slot_dtype = torch.float8_e4m3fn if self.fp8 else dtype
-        if self.fp8 and (self.hidden_size % 128 or self.intermediate_size % 128):
-            raise ValueError("FP8 PagedExpertPool requires 128-aligned hidden/intermediate")
-        self._layout = _compute_slab_layout(
-            self.hidden_size, self.intermediate_size, slot_dtype, self.fp8
+        self._slab_layout: ExpertSlabLayout = compute_expert_slab_layout(
+            self.hidden_size,
+            self.intermediate_size,
+            resolved_format,
+            comp_ayaka,
+            group_size=group_size,
+            zp_offset=zp_offset,
+            gate_up_global_scale=gate_up_global_scale,
+            down_global_scale=down_global_scale,
         )
-        self._slab_bytes = self._layout[0]
+        self._slab_bytes = self._slab_layout.slab_bytes
+        self._layout = (self._slab_bytes, *self._slab_layout.legacy_offsets())
         # Slot 0 is the zero-filled padding/miss sentinel; usable slots are 1..capacity.
-        if dev.type == "cuda" or contiguous:
+        if dev.type == "cuda" or contiguous or self.is_quantized:
             self._slab: torch.Tensor | None = torch.zeros(
                 (self.capacity + 1, self._slab_bytes), dtype=torch.uint8, device=dev
             )
-            self.gate_up, self.down, self.gate_up_scale, self.down_scale = _build_slab_views(
-                self._slab,
-                self.capacity + 1,
-                self._layout,
-                self.hidden_size,
-                self.intermediate_size,
-                slot_dtype,
-                self.fp8,
-            )
+            (
+                self.gate_up,
+                self.down,
+                self.gate_up_scale,
+                self.down_scale,
+                self.gate_up_zp,
+                self.down_zp,
+            ) = _build_slab_views_v2(self._slab, self.capacity + 1, self._slab_layout)
             self.bytes_per_slot = self._slab_bytes
         else:
             self._slab = None
-            self.gate_up = torch.zeros(
-                self.capacity + 1,
-                2 * self.intermediate_size,
-                self.hidden_size,
-                dtype=slot_dtype,
-                device=dev,
-            )
-            self.down = torch.zeros(
-                self.capacity + 1,
-                self.hidden_size,
-                self.intermediate_size,
-                dtype=slot_dtype,
-                device=dev,
-            )
-            if self.fp8:
-                self.gate_up_scale = torch.zeros(
-                    self.capacity + 1,
-                    (2 * self.intermediate_size) // 128,
-                    self.hidden_size // 128,
-                    dtype=torch.float32,
-                    device=dev,
-                )
-                self.down_scale = torch.zeros(
-                    self.capacity + 1,
-                    self.hidden_size // 128,
-                    self.intermediate_size // 128,
-                    dtype=torch.float32,
-                    device=dev,
-                )
-            else:
-                self.gate_up_scale = None
-                self.down_scale = None
-            scale_nbytes = (
-                (self.gate_up_scale.nbytes + self.down_scale.nbytes)
-                if self.gate_up_scale is not None and self.down_scale is not None
-                else 0
-            )
-            self.bytes_per_slot = (self.gate_up.nbytes + self.down.nbytes + scale_nbytes) // (
-                self.capacity + 1
-            )
+            gu_spec, dn_spec, _, _, _, _ = _format_tensor_specs(self._slab_layout)
+            self.gate_up = torch.zeros(self.capacity + 1, *gu_spec[1], dtype=gu_spec[0], device=dev)
+            self.down = torch.zeros(self.capacity + 1, *dn_spec[1], dtype=dn_spec[0], device=dev)
+            self.gate_up_scale = None
+            self.down_scale = None
+            self.gate_up_zp = None
+            self.down_zp = None
+            self.bytes_per_slot = (self.gate_up.nbytes + self.down.nbytes) // (self.capacity + 1)
         self.slot_table = torch.zeros(
             (self.num_layers, self.num_experts), dtype=torch.int32, device=dev
         )
@@ -617,6 +679,8 @@ class PagedExpertPool:
         self._staging_dn: torch.Tensor | None = None
         self._staging_gu_scale: torch.Tensor | None = None
         self._staging_dn_scale: torch.Tensor | None = None
+        self._staging_gu_zp: torch.Tensor | None = None
+        self._staging_dn_zp: torch.Tensor | None = None
         self._staging_events: list[Any] = []
         self._staging_recorded: list[bool] = []
 
@@ -646,6 +710,11 @@ class PagedExpertPool:
     @property
     def device(self) -> torch.device:
         return self._device
+
+    @property
+    def slab_layout(self) -> ExpertSlabLayout:
+        """Self-describing multi-precision expert slab layout."""
+        return self._slab_layout
 
     @property
     def slab_bytes(self) -> int:
@@ -705,17 +774,15 @@ class PagedExpertPool:
     def use_host_experts(self, threads: int) -> bool:
         """Evaluate missing experts on the host in the steps that are captured from now on.
 
-        Sending an expert's few rows to the host takes far less of the bus than copying the expert
-        to the device. The host sums in another order than the kernel, so the last bit of a value
-        may depend on whether its expert was on the device.
+        Supports all 9 ``ExpertWeightFormat`` variants (FP32, BF16, FP16, FP8 block-128 & channel,
+        INT4 sym/asym, MXFP4, NVFP4) across BF16, FP16, and FP32 activations.
 
         Args:
             threads: Host threads that work, the one that replays the step included; ``0`` copies
                 every missing expert to the device instead.
 
         Returns:
-            Whether the host will evaluate experts. It needs block-FP8 experts, BF16 rows and the
-            native library.
+            Whether the host will evaluate missing experts during captured replays.
         """
         from ayaka.memory import _native_paged_pool as native_pool
 
@@ -725,11 +792,14 @@ class PagedExpertPool:
             native_pool.expert_dma_set_host(self._expert_dma, None)
             native_pool.host_experts_destroy(self._host_experts)
             self._host_experts = None
-        if threads <= 0 or not self.fp8 or self.compute_dtype != torch.bfloat16:
+        if threads <= 0 or self.compute_dtype not in (torch.bfloat16, torch.float16, torch.float32):
             return False
-        self._host_experts = native_pool.host_experts_create(
-            self.hidden_size, self.intermediate_size, self._layout[1:], threads
-        )
+        if native_pool.host_experts_v2_available():
+            self._host_experts = native_pool.host_experts_create_v2(self._slab_layout, threads)
+        elif self.fp8 and self.compute_dtype == torch.bfloat16:
+            self._host_experts = native_pool.host_experts_create(
+                self.hidden_size, self.intermediate_size, self._layout[1:], threads
+            )
         if self._host_experts is not None:
             native_pool.expert_dma_set_host(self._expert_dma, self._host_experts)
         return self._host_experts is not None
@@ -740,8 +810,8 @@ class PagedExpertPool:
         if routes is None:
             count, hidden = num_rows * top_k, self.hidden_size
             routes = HostRoutes(
-                rows=torch.zeros((num_rows, hidden), dtype=torch.bfloat16, pin_memory=True),
-                values=torch.zeros((count, hidden), dtype=torch.bfloat16, pin_memory=True),
+                rows=torch.zeros((num_rows, hidden), dtype=self.compute_dtype, pin_memory=True),
+                values=torch.zeros((count, hidden), dtype=self.compute_dtype, pin_memory=True),
                 ready=torch.zeros(count, dtype=torch.int32, pin_memory=True),
             )
             self._host_routes[key] = routes
@@ -903,25 +973,24 @@ class PagedExpertPool:
         gate_up_host: torch.Tensor,
         down_host: torch.Tensor,
         scales: tuple[torch.Tensor, torch.Tensor] | None = None,
+        *,
+        zeros: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[
         torch.Tensor,
         tuple[torch.Tensor, torch.Tensor],
         tuple[torch.Tensor, torch.Tensor] | None,
     ]:
-        """Pack one layer's host experts (+ optional FP8 scales) into one pinned ``uint8`` slab."""
-        self._validate_host(gate_up_host, down_host, scales)
+        """Pack one layer's host experts (+ scales/zeros) into one pinned ``uint8`` slab."""
+        self._validate_host(gate_up_host, down_host, scales, zeros=zeros)
         slab = _alloc_exact_pinned_slab(self.num_experts, self._slab_bytes)
-        gu_view, dn_view, gus_view, dns_view = _build_slab_views(
-            slab,
-            self.num_experts,
-            self._layout,
-            self.hidden_size,
-            self.intermediate_size,
-            self.gate_up.dtype,
-            self.fp8,
+        gu_view, dn_view, gus_view, dns_view, guz_view, dnz_view = _build_slab_views_v2(
+            slab, self.num_experts, self._slab_layout
         )
         gu_view.copy_(gate_up_host)
         dn_view.copy_(down_host)
+        if guz_view is not None and dnz_view is not None and zeros is not None:
+            guz_view.copy_(zeros[0])
+            dnz_view.copy_(zeros[1])
         if gus_view is not None and dns_view is not None and scales is not None:
             gus_view.copy_(scales[0])
             dns_view.copy_(scales[1])
@@ -1226,17 +1295,38 @@ class PagedExpertPool:
             )
             if not (gu.is_pinned() and dn.is_pinned()):
                 return False
-            gu_s = dn_s = None
-            if self.fp8 and self.gate_up_scale is not None and self.down_scale is not None:
+            gu_s = dn_s = gu_z = dn_z = None
+            if (
+                self.weight_format.has_scales
+                and self.gate_up_scale is not None
+                and self.down_scale is not None
+            ):
                 gu_s = torch.empty(
                     (depth, *self.gate_up_scale.shape[1:]),
-                    dtype=torch.float32,
+                    dtype=self.gate_up_scale.dtype,
                     device="cpu",
                     pin_memory=True,
                 )
                 dn_s = torch.empty(
                     (depth, *self.down_scale.shape[1:]),
-                    dtype=torch.float32,
+                    dtype=self.down_scale.dtype,
+                    device="cpu",
+                    pin_memory=True,
+                )
+            if (
+                self.weight_format.has_zeros
+                and self.gate_up_zp is not None
+                and self.down_zp is not None
+            ):
+                gu_z = torch.empty(
+                    (depth, *self.gate_up_zp.shape[1:]),
+                    dtype=self.gate_up_zp.dtype,
+                    device="cpu",
+                    pin_memory=True,
+                )
+                dn_z = torch.empty(
+                    (depth, *self.down_zp.shape[1:]),
+                    dtype=self.down_zp.dtype,
                     device="cpu",
                     pin_memory=True,
                 )
@@ -1248,6 +1338,8 @@ class PagedExpertPool:
         self._staging_dn = dn
         self._staging_gu_scale = gu_s
         self._staging_dn_scale = dn_s
+        self._staging_gu_zp = gu_z
+        self._staging_dn_zp = dn_z
         self._staging_events = [torch.cuda.Event() for _ in range(depth)]
         self._staging_recorded = [False] * depth
         return True
@@ -1261,6 +1353,8 @@ class PagedExpertPool:
             self._staging_dn,
             self._staging_gu_scale,
             self._staging_dn_scale,
+            self._staging_gu_zp,
+            self._staging_dn_zp,
         ):
             if buf is not None:
                 total += buf.nbytes
@@ -1276,6 +1370,7 @@ class PagedExpertPool:
         *,
         on_dma_stream: bool,
         scales: tuple[torch.Tensor, torch.Tensor] | None = None,
+        zeros: tuple[torch.Tensor, torch.Tensor] | None = None,
         update_slot_table: bool = True,
     ) -> None:
         if self._source is not None:
@@ -1298,7 +1393,7 @@ class PagedExpertPool:
             src_dn = self._staging_dn[idx]
             src_scales: tuple[torch.Tensor, torch.Tensor] | None = None
             if (
-                self.fp8
+                self.weight_format.has_scales
                 and scales is not None
                 and self._staging_gu_scale is not None
                 and self._staging_dn_scale is not None
@@ -1306,6 +1401,16 @@ class PagedExpertPool:
                 self._staging_gu_scale[idx].copy_(scales[0][expert_id])
                 self._staging_dn_scale[idx].copy_(scales[1][expert_id])
                 src_scales = (self._staging_gu_scale[idx], self._staging_dn_scale[idx])
+            src_zeros: tuple[torch.Tensor, torch.Tensor] | None = None
+            if (
+                self.weight_format.has_zeros
+                and zeros is not None
+                and self._staging_gu_zp is not None
+                and self._staging_dn_zp is not None
+            ):
+                self._staging_gu_zp[idx].copy_(zeros[0][expert_id])
+                self._staging_dn_zp[idx].copy_(zeros[1][expert_id])
+                src_zeros = (self._staging_gu_zp[idx], self._staging_dn_zp[idx])
             self.staged_copies += 1
         else:
             idx = -1
@@ -1314,18 +1419,27 @@ class PagedExpertPool:
             src_scales = (
                 (scales[0][expert_id], scales[1][expert_id]) if scales is not None else None
             )
+            src_zeros = (zeros[0][expert_id], zeros[1][expert_id]) if zeros is not None else None
 
         def _do_copy() -> None:
             self.gate_up[slot].copy_(src_gu, non_blocking=True)
             self.down[slot].copy_(src_dn, non_blocking=True)
             if (
-                self.fp8
+                self.weight_format.has_scales
                 and src_scales is not None
                 and self.gate_up_scale is not None
                 and self.down_scale is not None
             ):
                 self.gate_up_scale[slot].copy_(src_scales[0], non_blocking=True)
                 self.down_scale[slot].copy_(src_scales[1], non_blocking=True)
+            if (
+                self.weight_format.has_zeros
+                and src_zeros is not None
+                and self.gate_up_zp is not None
+                and self.down_zp is not None
+            ):
+                self.gate_up_zp[slot].copy_(src_zeros[0], non_blocking=True)
+                self.down_zp[slot].copy_(src_zeros[1], non_blocking=True)
 
         if on_dma_stream and self._dma_stream is not None:
             self._slot_dma_events.pop(slot, None)
@@ -1387,12 +1501,26 @@ class PagedExpertPool:
         gate_up: torch.Tensor,
         down: torch.Tensor,
         scales: tuple[torch.Tensor, torch.Tensor] | None,
+        *,
+        zeros: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
         """Validate the entire source before a cache hit, eviction or DMA."""
-        if self.fp8 and (scales is None or len(scales) != 2):
-            raise ValueError("FP8 experts require both gate/up and down scales")
-        if not self.fp8 and scales is not None:
-            raise ValueError("scales are only valid for FP8 experts")
+        needs_scales = self.weight_format.has_scales
+        needs_zeros = self.weight_format.has_zeros
+        if needs_scales and (scales is None or len(scales) != 2):
+            raise ValueError(
+                f"{self.weight_format.name} experts require both gate/up and down scales"
+            )
+        if not needs_scales and scales is not None:
+            raise ValueError(f"scales are not valid for {self.weight_format.name} experts")
+        if needs_zeros and (zeros is None or len(zeros) != 2):
+            raise ValueError(
+                f"{self.weight_format.name} experts require both gate/up and down zero points"
+            )
+        if not needs_zeros and zeros is not None:
+            raise ValueError(f"zero points are not valid for {self.weight_format.name} experts")
+        slot_scales = (self.gate_up_scale, self.down_scale)
+        slot_zeros = (self.gate_up_zp, self.down_zp)
         for i, (weight, slots) in enumerate(((gate_up, self.gate_up), (down, self.down))):
             shape = (self.num_experts, *slots.shape[1:])
             if weight.shape != shape or weight.dtype != slots.dtype or weight.device.type != "cpu":
@@ -1400,14 +1528,27 @@ class PagedExpertPool:
                     f"expected host expert weights of shape {shape} and dtype {slots.dtype}"
                 )
             if scales is not None:
+                ref_scale = slot_scales[i]
+                if ref_scale is None:
+                    raise RuntimeError(f"missing scale buffer for {self.weight_format.name}")
                 scale = scales[i]
-                expected = (self.num_experts, shape[1] // 128, shape[2] // 128)
+                expected = (self.num_experts, *ref_scale.shape[1:])
                 if (
                     scale.device.type != "cpu"
-                    or scale.dtype != torch.float32
+                    or scale.dtype != ref_scale.dtype
                     or scale.shape != expected
                 ):
-                    raise ValueError(f"expected host float32 FP8 scales of shape {expected}")
+                    raise ValueError(f"expected host {ref_scale.dtype} scales of shape {expected}")
+            if zeros is not None:
+                ref_zp = slot_zeros[i]
+                if ref_zp is None:
+                    raise RuntimeError(f"missing zero-point buffer for {self.weight_format.name}")
+                zp = zeros[i]
+                expected_z = (self.num_experts, *ref_zp.shape[1:])
+                if zp.device.type != "cpu" or zp.dtype != ref_zp.dtype or zp.shape != expected_z:
+                    raise ValueError(
+                        f"expected host {ref_zp.dtype} zero points of shape {expected_z}"
+                    )
 
     def stage_experts(
         self,
@@ -1419,6 +1560,7 @@ class PagedExpertPool:
         pin: bool = False,
         async_dma: bool = False,
         scales: tuple[torch.Tensor, torch.Tensor] | None = None,
+        zeros: tuple[torch.Tensor, torch.Tensor] | None = None,
         host_slab: torch.Tensor | None = None,
     ) -> int:
         """Load missing experts for ``layer_idx`` into VRAM slots and update ``slot_table``.
@@ -1429,7 +1571,7 @@ class PagedExpertPool:
         """
         self._ensure_python_state()
         self._validate_layer(layer_idx)
-        self._validate_host(gate_up_host, down_host, scales)
+        self._validate_host(gate_up_host, down_host, scales, zeros=zeros)
         can_batch_slab = (
             host_slab is not None and self._slab is not None and self._device.type == "cuda"
         )
@@ -1477,6 +1619,7 @@ class PagedExpertPool:
                     down_host,
                     on_dma_stream=async_dma,
                     scales=scales,
+                    zeros=zeros,
                 )
             else:
                 self.slot_table[layer_idx, expert_id] = slot
@@ -1519,6 +1662,7 @@ class PagedExpertPool:
         down_host: torch.Tensor,
         *,
         scales: tuple[torch.Tensor, torch.Tensor] | None = None,
+        zeros: tuple[torch.Tensor, torch.Tensor] | None = None,
         host_slab: torch.Tensor | None = None,
     ) -> int:
         """Asynchronously prefetch predicted/hot experts for ``layer_idx`` on the DMA stream."""
@@ -1530,6 +1674,7 @@ class PagedExpertPool:
             pin=False,
             async_dma=True,
             scales=scales,
+            zeros=zeros,
             host_slab=host_slab,
         )
 
@@ -1574,6 +1719,8 @@ class PagedExpertPool:
         gate_up_host: torch.Tensor,
         down_host: torch.Tensor,
         scales: tuple[torch.Tensor, torch.Tensor] | None,
+        *,
+        zeros: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> list[int]:
         """The slot of every routed expert, after queueing the copies of the missing ones."""
         self._ensure_python_state()
@@ -1608,6 +1755,7 @@ class PagedExpertPool:
                     down_host,
                     on_dma_stream=False,
                     scales=scales,
+                    zeros=zeros,
                     update_slot_table=False,
                 )
             except BaseException:
@@ -1633,6 +1781,7 @@ class PagedExpertPool:
         *,
         split: _Split,
         scales: tuple[torch.Tensor, torch.Tensor] | None = None,
+        zeros: tuple[torch.Tensor, torch.Tensor] | None = None,
         indexed_rows: _IndexedRows | None = None,
         host_slab: torch.Tensor | None = None,
         shared_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
@@ -1654,7 +1803,7 @@ class PagedExpertPool:
         """
         self._validate_layer(layer_idx)
         if self._source is None:
-            self._validate_host(gate_up_host, down_host, scales)
+            self._validate_host(gate_up_host, down_host, scales, zeros=zeros)
         use_cpp_fast_path = (
             host_slab is not None
             and self._slab is not None
@@ -1672,7 +1821,7 @@ class PagedExpertPool:
             and self._expert_dma is not None
             and self._slab is not None
             and self._cpp_pool is not None
-            and rows.dtype == torch.bfloat16
+            and rows.dtype == self.compute_dtype
             and self._device.type == "cuda"
         ):
             layer_ptrs_fn = getattr(self._source, "host_layer_ptrs", None)
@@ -1685,7 +1834,7 @@ class PagedExpertPool:
         routed = torch.empty(routes, dtype=torch.int32, pin_memory=True)
         native = (use_cpp_fast_path or placed_ptrs is not None) and self._expert_dma is not None
         host_routes: HostRoutes | None = None
-        if native and self._host_experts is not None and rows.dtype == torch.bfloat16:
+        if native and self._host_experts is not None and rows.dtype == self.compute_dtype:
             host_routes = self._routes_for_host(num_rows, top_k)
         # The slot of every route, and with host experts then a mark for those the host takes.
         chosen = torch.zeros(
@@ -1771,7 +1920,12 @@ class PagedExpertPool:
                 self._routed_event.synchronize()
                 active = min(self.graph_rows, num_rows) * top_k
                 chosen_view[:active] = self._assign_slots(
-                    layer_idx, routed_view[:active].tolist(), gate_up_host, down_host, scales
+                    layer_idx,
+                    routed_view[:active].tolist(),
+                    gate_up_host,
+                    down_host,
+                    scales,
+                    zeros=zeros,
                 )
                 chosen_view[active:] = 0
 
@@ -1782,27 +1936,19 @@ class PagedExpertPool:
             slots = torch.empty(chosen.shape, dtype=torch.int32, device=self._device)
             self._copy_ids(chosen, slots)
         slots, marks = slots[:routes], slots[routes:]
-        values: torch.Tensor | None = None
-        if indexed_rows is not None:
-            tok_key = (num_rows, top_k)
-            tok_ids = self._tok_ids_cache.get(tok_key)
-            if tok_ids is None:
-                base_rows = torch.arange(num_rows, dtype=torch.int32, device=self._device)
-                tok_ids = base_rows.repeat_interleave(top_k)
-                if not (self._device.type == "cuda" and torch.cuda.is_current_stream_capturing()):
-                    self._tok_ids_cache[tok_key] = tok_ids
-            values = indexed_rows(
-                rows,
-                tok_ids,
-                self.gate_up,
-                self.down,
-                slots,
-                gate_up_scale=self.gate_up_scale,
-                down_scale=self.down_scale,
-            )
+        tok_key = (num_rows, top_k)
+        tok_ids = self._tok_ids_cache.get(tok_key)
+        if tok_ids is None:
+            base_rows = torch.arange(num_rows, dtype=torch.int32, device=self._device)
+            tok_ids = base_rows.repeat_interleave(top_k)
+            if not (self._device.type == "cuda" and torch.cuda.is_current_stream_capturing()):
+                self._tok_ids_cache[tok_key] = tok_ids
+        values = self._eval_indexed_slots(rows, tok_ids, slots, indexed_rows)
         if values is None:
-            if self.fp8:
-                raise RuntimeError("captured FP8 experts need the indexed Triton kernel")
+            if self.is_quantized:
+                raise RuntimeError(
+                    f"captured {self.weight_format.name} experts require an indexed GPU kernel"
+                )
             values = expert_rows_fn(
                 rows.repeat_interleave(top_k, dim=0), self.gate_up, self.down, slots
             )
@@ -1812,6 +1958,217 @@ class PagedExpertPool:
         if shared is None:
             return out
         return out + shared if combine_fn is None else combine_fn(out, shared)
+
+    def _eval_indexed_slots(
+        self,
+        rows: torch.Tensor,
+        tok_ids: torch.Tensor,
+        slots: torch.Tensor,
+        indexed_rows: _IndexedRows | None,
+    ) -> torch.Tensor | None:
+        """Dispatch indexed paged MoE across all ``ExpertWeightFormat`` variants (slot=0 skip)."""
+        if not rows.is_cuda:
+            return None
+        num_routes = int(slots.numel())
+        if num_routes == 0:
+            return rows.new_empty((0, self.hidden_size))
+        fmt = self.weight_format
+        from ayaka.memory import _native_paged_pool as native_pool
+
+        stream_ptr = int(torch.cuda.current_stream(rows.device).cuda_stream)
+        act = torch.empty(
+            (num_routes, self.intermediate_size), dtype=rows.dtype, device=rows.device
+        )
+        out = torch.empty((num_routes, self.hidden_size), dtype=rows.dtype, device=rows.device)
+        if fmt.is_float and self.gate_up.dtype == rows.dtype:
+            if native_pool.float_indexed_moe(
+                rows, tok_ids, self.gate_up, self.down, slots, act, out, stream_ptr=stream_ptr
+            ):
+                return out
+        elif fmt is ExpertWeightFormat.FP8_BLOCK128:
+            if (
+                self.gate_up_scale is not None
+                and self.down_scale is not None
+                and native_pool.fp8_indexed_moe(
+                    rows,
+                    tok_ids,
+                    self.gate_up,
+                    self.down,
+                    slots,
+                    self.gate_up_scale,
+                    self.down_scale,
+                    act,
+                    out,
+                    stream_ptr=stream_ptr,
+                )
+            ):
+                return out
+        elif fmt is ExpertWeightFormat.FP8_CHANNEL:
+            if (
+                self.gate_up_scale is not None
+                and self.down_scale is not None
+                and native_pool.fp8_channel_indexed_moe(
+                    rows,
+                    tok_ids,
+                    self.gate_up,
+                    self.down,
+                    slots,
+                    self.gate_up_scale.squeeze(-1),
+                    self.down_scale.squeeze(-1),
+                    act,
+                    out,
+                    stream_ptr=stream_ptr,
+                )
+            ):
+                return out
+        elif fmt in (ExpertWeightFormat.INT4_G128_SYM, ExpertWeightFormat.INT4_G128_ASYM):
+            if (
+                self.gate_up_scale is not None
+                and self.down_scale is not None
+                and native_pool.int4_indexed_moe(
+                    rows,
+                    tok_ids,
+                    self.gate_up,
+                    self.down,
+                    slots,
+                    self.gate_up_scale,
+                    self.down_scale,
+                    act,
+                    out,
+                    gate_up_zp=self.gate_up_zp,
+                    down_zp=self.down_zp,
+                    group_size=self._slab_layout.group_size,
+                    symmetric=(fmt is ExpertWeightFormat.INT4_G128_SYM),
+                    zp_offset=self._slab_layout.zp_offset,
+                    stream_ptr=stream_ptr,
+                )
+            ):
+                return out
+        elif fmt is ExpertWeightFormat.MXFP4_BLK32:
+            if (
+                self.gate_up_scale is not None
+                and self.down_scale is not None
+                and native_pool.mxfp4_indexed_moe(
+                    rows,
+                    tok_ids,
+                    self.gate_up,
+                    self.down,
+                    slots,
+                    self.gate_up_scale,
+                    self.down_scale,
+                    act,
+                    out,
+                    stream_ptr=stream_ptr,
+                )
+            ):
+                return out
+        elif (
+            fmt is ExpertWeightFormat.NVFP4_BLK16
+            and self.gate_up_scale is not None
+            and self.down_scale is not None
+            and native_pool.nvfp4_indexed_moe(
+                rows,
+                tok_ids,
+                self.gate_up,
+                self.down,
+                slots,
+                self.gate_up_scale,
+                self.down_scale,
+                act,
+                out,
+                gate_up_global_scale=self._slab_layout.gate_up_global_scale,
+                down_global_scale=self._slab_layout.down_global_scale,
+                stream_ptr=stream_ptr,
+            )
+        ):
+            return out
+        if indexed_rows is not None and (fmt.is_float or fmt is ExpertWeightFormat.FP8_BLOCK128):
+            return indexed_rows(
+                rows,
+                tok_ids,
+                self.gate_up,
+                self.down,
+                slots,
+                gate_up_scale=self.gate_up_scale,
+                down_scale=self.down_scale,
+            )
+        return None
+
+    def _dequant_slot_weight(
+        self, slot: int, *, is_gate_up: bool, dtype: torch.dtype
+    ) -> torch.Tensor:
+        """Dequantize one resident slot matrix to ``dtype`` for CPU / eager fallback."""
+        fmt = self.weight_format
+        w = self.gate_up[slot] if is_gate_up else self.down[slot]
+        if fmt.is_float:
+            return w.to(dtype)
+        s = (
+            self.gate_up_scale[slot]
+            if is_gate_up and self.gate_up_scale is not None
+            else (None if is_gate_up or self.down_scale is None else self.down_scale[slot])
+        )
+        if s is None:
+            raise RuntimeError(f"{fmt.name} PagedExpertPool missing scale buffers")
+        if fmt is ExpertWeightFormat.FP8_BLOCK128:
+            m, n = s.shape
+            return (w.view(m, 128, n, 128).float() * s[:, None, :, None]).reshape(w.shape).to(dtype)
+        if fmt is ExpertWeightFormat.FP8_CHANNEL:
+            return (w.float() * s.float()).to(dtype)
+        if fmt in (ExpertWeightFormat.INT4_G128_SYM, ExpertWeightFormat.INT4_G128_ASYM):
+            z = (
+                self.gate_up_zp[slot]
+                if is_gate_up and self.gate_up_zp is not None
+                else (None if is_gate_up or self.down_zp is None else self.down_zp[slot])
+            )
+            group_size = self._slab_layout.group_size
+            shifts = torch.arange(0, 32, 4, dtype=torch.int32, device=w.device)
+            unpacked = ((w.unsqueeze(-1) >> shifts) & 0xF).reshape(w.shape[0], -1).float()
+            scales_f = s.float().repeat_interleave(group_size, dim=1)
+            if fmt is ExpertWeightFormat.INT4_G128_SYM or z is None:
+                zp_f = 8.0
+            else:
+                zp_f = (z.float() + float(self._slab_layout.zp_offset)).repeat_interleave(
+                    group_size, dim=1
+                )
+            return ((unpacked - zp_f) * scales_f).to(dtype)
+        e2m1_lut = torch.tensor(
+            (
+                0.0,
+                0.5,
+                1.0,
+                1.5,
+                2.0,
+                3.0,
+                4.0,
+                6.0,
+                -0.0,
+                -0.5,
+                -1.0,
+                -1.5,
+                -2.0,
+                -3.0,
+                -4.0,
+                -6.0,
+            ),
+            dtype=torch.float32,
+            device=w.device,
+        )
+        lo = e2m1_lut[(w & 0x0F).to(torch.int64)]
+        hi = e2m1_lut[(w >> 4).to(torch.int64)]
+        vals = torch.stack((lo, hi), dim=-1).reshape(w.shape[0], -1)
+        if fmt is ExpertWeightFormat.MXFP4_BLK32:
+            scale_f = torch.ldexp(
+                torch.ones_like(s, dtype=torch.float32), s.to(torch.int32) - 127
+            ).repeat_interleave(32, dim=1)
+            return (vals * scale_f).to(dtype)
+        fp8_s = s.view(torch.float8_e4m3fn) if s.dtype == torch.uint8 else s
+        scale_f = torch.nan_to_num(fp8_s.to(torch.float32), nan=0.0).repeat_interleave(16, dim=1)
+        gscale = (
+            self._slab_layout.gate_up_global_scale
+            if is_gate_up
+            else self._slab_layout.down_global_scale
+        )
+        return (vals * scale_f * float(gscale)).to(dtype)
 
     def _copy_ids(self, source: torch.Tensor, target: torch.Tensor) -> None:
         """Queue a kernel that copies ``int32`` ids between the device and pinned memory."""
@@ -1896,10 +2253,10 @@ class PagedExpertPool:
         updates = torch.zeros(5, dtype=torch.int32, pin_memory=True)
         slots = torch.zeros(1, dtype=torch.int32, device=dev)
         marks = torch.zeros(1, dtype=torch.int32, device=dev)
-        x_gpu = torch.zeros((1, self.hidden_size), dtype=torch.bfloat16, device=dev)
-        x_pin = torch.zeros((1, self.hidden_size), dtype=torch.bfloat16, pin_memory=True)
-        out_gpu = torch.zeros((1, self.hidden_size), dtype=torch.bfloat16, device=dev)
-        val_pin = torch.zeros((1, self.hidden_size), dtype=torch.bfloat16, pin_memory=True)
+        x_gpu = torch.zeros((1, self.hidden_size), dtype=self.compute_dtype, device=dev)
+        x_pin = torch.zeros((1, self.hidden_size), dtype=self.compute_dtype, pin_memory=True)
+        out_gpu = torch.zeros((1, self.hidden_size), dtype=self.compute_dtype, device=dev)
+        val_pin = torch.zeros((1, self.hidden_size), dtype=self.compute_dtype, pin_memory=True)
         for dtype in (torch.int32, torch.int64):
             ids = torch.zeros(1, dtype=dtype, device=dev)
             native_pool.mono_stage_route(
@@ -2008,6 +2365,7 @@ class PagedExpertPool:
         ],
         *,
         scales: tuple[torch.Tensor, torch.Tensor] | None = None,
+        zeros: tuple[torch.Tensor, torch.Tensor] | None = None,
         indexed_rows: _IndexedRows | None = None,
         host_slab: torch.Tensor | None = None,
         shared_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
@@ -2025,7 +2383,7 @@ class PagedExpertPool:
             raise _MonolithicUnsupportedError
         self._validate_layer(layer_idx)
         if self._source is None:
-            self._validate_host(gate_up_host, down_host, scales)
+            self._validate_host(gate_up_host, down_host, scales, zeros=zeros)
         placed_ptrs: torch.Tensor | None = None
         placed_owners: tuple[torch.Tensor, ...] = ()
         if host_slab is not None:
@@ -2047,7 +2405,7 @@ class PagedExpertPool:
         routes = num_rows * top_k
         dev = self._device
         stream_ptr = int(torch.cuda.current_stream(dev).cuda_stream)
-        host_mode = self._host_experts is not None and self.fp8 and rows.dtype == torch.bfloat16
+        host_mode = self._host_experts is not None and rows.dtype == self.compute_dtype
         host_routes = self._routes_for_host(num_rows, top_k) if host_mode else None
 
         doorbell = torch.zeros(1, dtype=torch.int32, pin_memory=True)
@@ -2093,25 +2451,17 @@ class PagedExpertPool:
                 stream_ptr=stream_ptr,
             )
 
-        values: torch.Tensor | None = None
-        if indexed_rows is not None:
-            tok_key = (num_rows, top_k)
-            tok_ids = self._tok_ids_cache.get(tok_key)
-            if tok_ids is None:
-                base_rows = torch.arange(num_rows, dtype=torch.int32, device=dev)
-                tok_ids = base_rows.repeat_interleave(top_k)
-            values = indexed_rows(
-                rows,
-                tok_ids,
-                self.gate_up,
-                self.down,
-                slots,
-                gate_up_scale=self.gate_up_scale,
-                down_scale=self.down_scale,
-            )
+        tok_key = (num_rows, top_k)
+        tok_ids = self._tok_ids_cache.get(tok_key)
+        if tok_ids is None:
+            base_rows = torch.arange(num_rows, dtype=torch.int32, device=dev)
+            tok_ids = base_rows.repeat_interleave(top_k)
+        values = self._eval_indexed_slots(rows, tok_ids, slots, indexed_rows)
         if values is None:
-            if self.fp8:
-                raise RuntimeError("captured FP8 experts need the indexed Triton kernel")
+            if self.is_quantized:
+                raise RuntimeError(
+                    f"captured {self.weight_format.name} experts require an indexed GPU kernel"
+                )
             values = expert_rows_fn(
                 rows.repeat_interleave(top_k, dim=0), self.gate_up, self.down, slots
             )
@@ -2188,6 +2538,7 @@ class PagedExpertPool:
         ],
         *,
         scales: tuple[torch.Tensor, torch.Tensor] | None = None,
+        zeros: tuple[torch.Tensor, torch.Tensor] | None = None,
         indexed_rows: _IndexedRows | None = None,
         grouped_rows: _GroupedRows | None = None,
         host_slab: torch.Tensor | None = None,
@@ -2198,7 +2549,7 @@ class PagedExpertPool:
         self._ensure_python_state()
         self._validate_layer(layer_idx)
         if self._source is None:
-            self._validate_host(gate_up_host, down_host, scales)
+            self._validate_host(gate_up_host, down_host, scales, zeros=zeros)
         can_batch_slab = (
             host_slab is not None and self._slab is not None and self._device.type == "cuda"
         )
@@ -2225,7 +2576,7 @@ class PagedExpertPool:
                 self._touch(key, scan=scan)
                 hits.append(expert_id)
             elif (
-                not self.fp8
+                not self.is_quantized
                 and self.host_compute_max_rows > 0
                 and len(pos_list) <= self.host_compute_max_rows
             ):
@@ -2245,19 +2596,11 @@ class PagedExpertPool:
         # never switch kernels mid-layer and drift numerically across cache states.
         layer_avg_per_expert = ids.numel() / max(len(positions), 1)
         use_indexed_layer = (
-            indexed_rows is not None
-            and rows.is_cuda
+            rows.is_cuda
             and layer_avg_per_expert <= _INDEXED_MAX_ROUTES_PER_EXPERT
+            and (indexed_rows is not None or self.is_quantized)
         )
         use_in_place_layer = ids.numel() > _GATHER_MAX_ROUTES
-
-        def _dequant_slot(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-            m, n = scale.shape
-            return (
-                (weight.view(m, 128, n, 128).float() * scale[:, None, :, None])
-                .reshape(weight.shape)
-                .to(rows.dtype)
-            )
 
         def _run_gpu_group(experts_group: Sequence[int]) -> None:
             if rows.is_cuda and self._slot_dma_events:
@@ -2276,30 +2619,24 @@ class PagedExpertPool:
                 slot_ids.extend([slot] * len(p_list))
             if not flat_indices:
                 return
-            # Zero-copy Triton indexed kernel for decode / low-reuse batches (eliminates VRAM copy).
-            if use_indexed_layer and indexed_rows is not None:
+            # Zero-copy indexed kernel for decode / low-reuse batches (eliminates VRAM copy).
+            if use_indexed_layer:
                 idx_t = torch.tensor(flat_indices, dtype=torch.long, device=rows.device)
                 slot_t = torch.tensor(slot_ids, dtype=torch.int32, device=rows.device)
                 tok_t = idx_t // top_k
-                vals = indexed_rows(
-                    rows,
-                    tok_t,
-                    self.gate_up,
-                    self.down,
-                    slot_t,
-                    gate_up_scale=self.gate_up_scale,
-                    down_scale=self.down_scale,
-                )
+                vals = self._eval_indexed_slots(rows, tok_t, slot_t, indexed_rows)
                 if vals is not None:
                     each.index_copy_(0, idx_t, vals)
                     return
 
-            if self.fp8:
-                gu_scale = self.gate_up_scale
-                dn_scale = self.down_scale
-                if gu_scale is None or dn_scale is None:
-                    raise RuntimeError("FP8 PagedExpertPool missing block scale buffers")
-                if grouped_rows is not None and rows.is_cuda:
+            if self.is_quantized:
+                if (
+                    self.fp8
+                    and grouped_rows is not None
+                    and rows.is_cuda
+                    and self.gate_up_scale is not None
+                    and self.down_scale is not None
+                ):
                     # Prefill: two launches for the group, on the weights where they lie.
                     tiles: list[tuple[int, int, int]] = []
                     first = 0
@@ -2318,8 +2655,8 @@ class PagedExpertPool:
                         torch.tensor(tiles, dtype=torch.int32, device=rows.device),
                         self.gate_up,
                         self.down,
-                        gu_scale,
-                        dn_scale,
+                        self.gate_up_scale,
+                        self.down_scale,
                     )
                     if vals is not None:
                         each.index_copy_(0, order.long(), vals)
@@ -2329,8 +2666,8 @@ class PagedExpertPool:
                     slot = self._key_to_slot[layer_idx, eid]
                     p_list = positions[eid]
                     sub_idx = torch.tensor(p_list, dtype=torch.long, device=rows.device)
-                    gu_w = _dequant_slot(self.gate_up[slot], gu_scale[slot])
-                    dn_w = _dequant_slot(self.down[slot], dn_scale[slot])
+                    gu_w = self._dequant_slot_weight(slot, is_gate_up=True, dtype=rows.dtype)
+                    dn_w = self._dequant_slot_weight(slot, is_gate_up=False, dtype=rows.dtype)
                     hidden = functional.linear(rows[sub_idx // top_k], gu_w)
                     act = functional.silu(hidden[..., :inner]) * hidden[..., inner:]
                     each.index_copy_(0, sub_idx, functional.linear(act, dn_w))
@@ -2395,6 +2732,7 @@ class PagedExpertPool:
                                 down_host,
                                 on_dma_stream=on_dma,
                                 scales=scales,
+                                zeros=zeros,
                                 update_slot_table=False,
                             )
                         except BaseException:
@@ -2443,7 +2781,7 @@ class PagedExpertPool:
         if (
             rows.is_cuda
             and num_rows == 1
-            and not self.fp8
+            and not self.is_quantized
             and not cold_host
             and top_k <= 32
             and self._fits(route_protect)

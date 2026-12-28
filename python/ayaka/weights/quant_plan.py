@@ -191,6 +191,10 @@ def quant_bytes(
             if cols % 32:
                 raise ValueError("MXFP4 requires groups of 32")
             scales = rows * (cols // 32)
+        elif recipe.producer == "nvfp4":
+            if cols % 16:
+                raise ValueError("NVFP4 requires groups of 16")
+            scales = rows * (cols // 16)
         elif recipe.group_size:
             group = recipe.group_size
             if cols % group or group % (32 if recipe.bits in (2, 3) else 8):

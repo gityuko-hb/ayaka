@@ -449,6 +449,8 @@ class Qwen3_5ForConditionalGeneration(CausalLM):  # noqa: N801 -- matches Huggin
         "compressed-tensors",
         "awq",
         "gptq",
+        "mxfp4",
+        "nvfp4",
         "lut3",
     )
     per_module_quant: ClassVar[bool] = True
@@ -814,9 +816,17 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):  # no
     ) -> None:
         if not config.is_moe or config.dense_layers or not config.shared_expert_intermediate_size:
             raise ModelLoadError("Qwen3.5 MoE requires routed and shared experts in every layer")
-        if quant is not None and (quant.producer != "fp8" or quant.block != (128, 128)):
+        if quant is not None and not (
+            (
+                quant.weight_dtype is DType.FP8_E4M3
+                and (quant.block == (128, 128) or quant.scale_layout in ("channel", "tensor"))
+            )
+            or quant.is_w4a16
+            or quant.producer in ("mxfp4", "nvfp4")
+        ):
             raise ModelLoadError(
-                "Qwen3.5 MoE only supports block FP8 128x128 or unquantized weights"
+                f"Qwen3.5 MoE does not support {quant.name}; expected unquantized, "
+                "FP8 (block-128 or channel), INT4 W4A16, MXFP4, or NVFP4"
             )
         super().__init__(
             config,

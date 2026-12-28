@@ -29,7 +29,11 @@ __all__ = [
     "flashcore_promote_uva_slots",
     "flashcore_query_blend_rht",
     "flashcore_update_controllers",
+    "float_gemv",
+    "float_indexed_moe",
     "fp8_block128_gemv",
+    "fp8_channel_gemv",
+    "fp8_channel_indexed_moe",
     "fp8_host_decode",
     "fp8_host_encode",
     "fp8_indexed_moe",
@@ -54,10 +58,16 @@ __all__ = [
     "has_sealkv_pairs",
     "has_signed_sphere",
     "has_tiled_sphere",
+    "int4_gemv",
+    "int4_indexed_moe",
     "is_available",
     "lut2_gemm",
     "lut3_linear",
     "mxfp4_gemm",
+    "mxfp4_indexed_moe",
+    "mxfp4_routed_linear",
+    "nvfp4_gemm",
+    "nvfp4_indexed_moe",
     "paged_decode_splitkv",
     "paged_ragged_attention",
     "post_combine_rmsnorm",
@@ -703,6 +713,78 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
     if hasattr(lib, "ayaka_mxfp4_gemm"):
         lib.ayaka_mxfp4_gemm.argtypes = [c_vp] * 4 + [c_i32] * 4 + [c_vp]
         lib.ayaka_mxfp4_gemm.restype = c_i32
+    if hasattr(lib, "ayaka_mxfp4_routed_linear"):
+        lib.ayaka_mxfp4_routed_linear.argtypes = [c_vp] * 4 + [c_i32] * 4 + [c_vp]
+        lib.ayaka_mxfp4_routed_linear.restype = c_i32
+    if hasattr(lib, "ayaka_mxfp4_indexed_moe"):
+        lib.ayaka_mxfp4_indexed_moe.argtypes = (
+            [c_vp] * 9 + [c_i32] * 3 + [c_i64] * 5 + [c_i32, c_vp]
+        )
+        lib.ayaka_mxfp4_indexed_moe.restype = c_i32
+    if hasattr(lib, "ayaka_nvfp4_gemm"):
+        lib.ayaka_nvfp4_gemm.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_f32,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_nvfp4_gemm.restype = c_i32
+    if hasattr(lib, "ayaka_nvfp4_indexed_moe"):
+        lib.ayaka_nvfp4_indexed_moe.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_f32,
+            c_vp,
+            c_vp,
+            c_f32,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i64,
+            c_i64,
+            c_i64,
+            c_i64,
+            c_i64,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_nvfp4_indexed_moe.restype = c_i32
+    if hasattr(lib, "ayaka_float_gemv"):
+        lib.ayaka_float_gemv.argtypes = [c_vp] * 4 + [c_i32] * 4 + [c_vp]
+        lib.ayaka_float_gemv.restype = c_i32
+    if hasattr(lib, "ayaka_float_indexed_moe"):
+        lib.ayaka_float_indexed_moe.argtypes = (
+            [c_vp] * 7 + [c_i32] * 3 + [c_i64] * 3 + [c_i32, c_vp]
+        )
+        lib.ayaka_float_indexed_moe.restype = c_i32
+    if hasattr(lib, "ayaka_fp8_channel_gemv"):
+        lib.ayaka_fp8_channel_gemv.argtypes = [c_vp] * 5 + [c_i32] * 4 + [c_vp]
+        lib.ayaka_fp8_channel_gemv.restype = c_i32
+    if hasattr(lib, "ayaka_fp8_channel_indexed_moe"):
+        lib.ayaka_fp8_channel_indexed_moe.argtypes = (
+            [c_vp] * 9 + [c_i32] * 3 + [c_i64] * 5 + [c_i32, c_vp]
+        )
+        lib.ayaka_fp8_channel_indexed_moe.restype = c_i32
+    if hasattr(lib, "ayaka_int4_gemv"):
+        lib.ayaka_int4_gemv.argtypes = [c_vp] * 6 + [c_i32] * 8 + [c_vp]
+        lib.ayaka_int4_gemv.restype = c_i32
+    if hasattr(lib, "ayaka_int4_indexed_moe"):
+        lib.ayaka_int4_indexed_moe.argtypes = (
+            [c_vp] * 11 + [c_i32] * 6 + [c_i64] * 7 + [c_i32, c_vp]
+        )
+        lib.ayaka_int4_indexed_moe.restype = c_i32
     if hasattr(lib, "ayaka_lut2_4d_gemm"):
         lib.ayaka_lut2_4d_gemm.argtypes = [c_vp] * 5 + [c_i32] * 5 + [c_vp]
         lib.ayaka_lut2_4d_gemm.restype = c_i32
@@ -3241,6 +3323,652 @@ def fp8_indexed_moe(
             int(down.stride(0)),
             int(down_scale.stride(0)),
             int(down_scale.stride(1)),
+            dtype_code,
+            ctypes.c_void_p(_current_stream_ptr(rows)),
+        )
+    )
+    return rc == 0
+
+
+def float_gemv(
+    x: Tensor,
+    weight: Tensor,
+    bias: Tensor | None,
+    out: Tensor,
+) -> bool:
+    """Vectorized 128-bit CUDA FP32/BF16/FP16 GEMV for ``M=1..4`` decode."""
+    lib = _load_library()
+    if lib is None or not hasattr(lib, "ayaka_float_gemv"):
+        return False
+    if (
+        not x.is_cuda
+        or not weight.is_cuda
+        or not out.is_cuda
+        or not x.is_contiguous()
+        or not weight.is_contiguous()
+        or not out.is_contiguous()
+        or (bias is not None and not bias.is_contiguous())
+    ):
+        return False
+    m_dim = int(x.shape[0])
+    n_dim, k_dim = int(weight.shape[0]), int(weight.shape[1])
+    if m_dim < 1 or m_dim > 4 or n_dim <= 0 or k_dim <= 0:
+        return False
+    dtype_code = _dtype_code(x)
+    if _dtype_code(weight) != dtype_code or _dtype_code(out) != dtype_code:
+        return False
+    if bias is not None and _dtype_code(bias) != dtype_code:
+        return False
+    align = 4 if dtype_code == _DTYPE_FP32 else 8
+    if k_dim % align != 0:
+        return False
+    rc = int(
+        lib.ayaka_float_gemv(
+            ctypes.c_void_p(x.data_ptr()),
+            ctypes.c_void_p(weight.data_ptr()),
+            ctypes.c_void_p(0 if bias is None else bias.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            m_dim,
+            n_dim,
+            k_dim,
+            dtype_code,
+            ctypes.c_void_p(_current_stream_ptr(x)),
+        )
+    )
+    return rc == 0
+
+
+def float_indexed_moe(
+    rows: Tensor,
+    token_ids: Tensor,
+    gate_up: Tensor,
+    down: Tensor,
+    slots: Tensor,
+    act: Tensor,
+    out: Tensor,
+) -> bool:
+    """Vectorized 128-bit CUDA indexed FP32/BF16/FP16 MoE decode with ``slot == 0`` skip."""
+    lib = _load_library()
+    if lib is None or not hasattr(lib, "ayaka_float_indexed_moe"):
+        return False
+    torch = require_torch(capability="cuda_kernels")
+    if (
+        not rows.is_cuda
+        or rows.stride(1) != 1
+        or not act.is_contiguous()
+        or not out.is_contiguous()
+        or gate_up.stride(2) != 1
+        or down.stride(2) != 1
+    ):
+        return False
+    dtype_code = _dtype_code(rows)
+    if _dtype_code(gate_up) != dtype_code or _dtype_code(down) != dtype_code:
+        return False
+    num_routes = int(slots.numel())
+    hidden = int(rows.shape[1])
+    inner = int(down.shape[2])
+    align = 4 if dtype_code == _DTYPE_FP32 else 8
+    if num_routes <= 0 or hidden % align != 0 or inner % align != 0:
+        return False
+    tok32 = (
+        token_ids
+        if (token_ids.dtype == torch.int32 and token_ids.is_contiguous())
+        else token_ids.to(torch.int32).contiguous()
+    )
+    slots32 = (
+        slots
+        if (slots.dtype == torch.int32 and slots.is_contiguous())
+        else slots.to(torch.int32).contiguous()
+    )
+    rc = int(
+        lib.ayaka_float_indexed_moe(
+            ctypes.c_void_p(rows.data_ptr()),
+            ctypes.c_void_p(gate_up.data_ptr()),
+            ctypes.c_void_p(down.data_ptr()),
+            ctypes.c_void_p(tok32.data_ptr()),
+            ctypes.c_void_p(slots32.data_ptr()),
+            ctypes.c_void_p(act.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            num_routes,
+            hidden,
+            inner,
+            int(rows.stride(0)),
+            int(gate_up.stride(0)),
+            int(down.stride(0)),
+            dtype_code,
+            ctypes.c_void_p(_current_stream_ptr(rows)),
+        )
+    )
+    return rc == 0
+
+
+def fp8_channel_gemv(
+    x: Tensor,
+    weight: Tensor,
+    scale: Tensor,
+    bias: Tensor | None,
+    out: Tensor,
+) -> bool:
+    """Vectorized ``uint4`` CUDA FP8 per-channel GEMV for ``M=1..4`` BF16/FP16 decode."""
+    lib = _load_library()
+    if lib is None or not hasattr(lib, "ayaka_fp8_channel_gemv"):
+        return False
+    torch = require_torch(capability="cuda_kernels")
+    if (
+        not x.is_cuda
+        or not weight.is_cuda
+        or not scale.is_cuda
+        or not out.is_cuda
+        or not x.is_contiguous()
+        or not weight.is_contiguous()
+        or not scale.is_contiguous()
+        or not out.is_contiguous()
+        or scale.dtype != torch.float32
+        or (bias is not None and not bias.is_contiguous())
+    ):
+        return False
+    m_dim = int(x.shape[0])
+    n_dim, k_dim = int(weight.shape[0]), int(weight.shape[1])
+    if m_dim < 1 or m_dim > 4 or n_dim <= 0 or k_dim <= 0 or (k_dim & 15) != 0:
+        return False
+    dtype_code = _dtype_code(x)
+    if dtype_code not in (_DTYPE_BF16, _DTYPE_FP16) or _dtype_code(out) != dtype_code:
+        return False
+    if bias is not None and _dtype_code(bias) != dtype_code:
+        return False
+    rc = int(
+        lib.ayaka_fp8_channel_gemv(
+            ctypes.c_void_p(x.data_ptr()),
+            ctypes.c_void_p(weight.data_ptr()),
+            ctypes.c_void_p(scale.data_ptr()),
+            ctypes.c_void_p(0 if bias is None else bias.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            m_dim,
+            n_dim,
+            k_dim,
+            dtype_code,
+            ctypes.c_void_p(_current_stream_ptr(x)),
+        )
+    )
+    return rc == 0
+
+
+def fp8_channel_indexed_moe(
+    rows: Tensor,
+    token_ids: Tensor,
+    gate_up: Tensor,
+    down: Tensor,
+    slots: Tensor,
+    gate_up_scale: Tensor,
+    down_scale: Tensor,
+    act: Tensor,
+    out: Tensor,
+) -> bool:
+    """Vectorized ``uint4`` CUDA indexed FP8 per-channel MoE decode with ``slot == 0`` skip."""
+    lib = _load_library()
+    if lib is None or not hasattr(lib, "ayaka_fp8_channel_indexed_moe"):
+        return False
+    torch = require_torch(capability="cuda_kernels")
+    if (
+        not rows.is_cuda
+        or rows.stride(1) != 1
+        or not act.is_contiguous()
+        or not out.is_contiguous()
+        or gate_up_scale.dtype != torch.float32
+        or down_scale.dtype != torch.float32
+    ):
+        return False
+    dtype_code = _dtype_code(rows)
+    if dtype_code not in (_DTYPE_BF16, _DTYPE_FP16):
+        return False
+    num_routes = int(slots.numel())
+    hidden = int(rows.shape[1])
+    inner = int(down.shape[2])
+    if num_routes <= 0 or (hidden & 15) != 0 or (inner & 15) != 0:
+        return False
+    tok32 = (
+        token_ids
+        if (token_ids.dtype == torch.int32 and token_ids.is_contiguous())
+        else token_ids.to(torch.int32).contiguous()
+    )
+    slots32 = (
+        slots
+        if (slots.dtype == torch.int32 and slots.is_contiguous())
+        else slots.to(torch.int32).contiguous()
+    )
+    rc = int(
+        lib.ayaka_fp8_channel_indexed_moe(
+            ctypes.c_void_p(rows.data_ptr()),
+            ctypes.c_void_p(gate_up.data_ptr()),
+            ctypes.c_void_p(gate_up_scale.data_ptr()),
+            ctypes.c_void_p(down.data_ptr()),
+            ctypes.c_void_p(down_scale.data_ptr()),
+            ctypes.c_void_p(tok32.data_ptr()),
+            ctypes.c_void_p(slots32.data_ptr()),
+            ctypes.c_void_p(act.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            num_routes,
+            hidden,
+            inner,
+            int(rows.stride(0)),
+            int(gate_up.stride(0)),
+            int(gate_up_scale.stride(0)),
+            int(down.stride(0)),
+            int(down_scale.stride(0)),
+            dtype_code,
+            ctypes.c_void_p(_current_stream_ptr(rows)),
+        )
+    )
+    return rc == 0
+
+
+def int4_gemv(
+    x: Tensor,
+    qweight: Tensor,
+    scales: Tensor,
+    qzeros: Tensor | None,
+    bias: Tensor | None,
+    out: Tensor,
+    *,
+    group_size: int = 128,
+    packing: str = "packed_k",
+    symmetric: bool = True,
+    zp_offset: int = 0,
+) -> bool:
+    """Vectorized CUDA INT4 W4A16 GEMV for ``M=1..4`` (``packed_k`` & ``marlin``/``gptq``)."""
+    lib = _load_library()
+    if lib is None or not hasattr(lib, "ayaka_int4_gemv"):
+        return False
+    torch = require_torch(capability="cuda_kernels")
+    if (
+        not x.is_cuda
+        or not qweight.is_cuda
+        or not scales.is_cuda
+        or not out.is_cuda
+        or not x.is_contiguous()
+        or not qweight.is_contiguous()
+        or not scales.is_contiguous()
+        or not out.is_contiguous()
+        or qweight.dtype != torch.int32
+        or (qzeros is not None and (not qzeros.is_cuda or not qzeros.is_contiguous()))
+        or (bias is not None and not bias.is_contiguous())
+    ):
+        return False
+    m_dim = int(x.shape[0])
+    k_dim = int(x.shape[1])
+    n_dim = int(out.shape[1])
+    if m_dim < 1 or m_dim > 4 or n_dim <= 0 or k_dim <= 0 or group_size <= 0:
+        return False
+    dtype_code = _dtype_code(x)
+    if _dtype_code(scales) != dtype_code or _dtype_code(out) != dtype_code:
+        return False
+    if bias is not None and _dtype_code(bias) != dtype_code:
+        return False
+    is_sym = symmetric or qzeros is None
+    if packing in ("marlin", "gptq"):
+        pack_code = 2
+        if not is_sym and qzeros is not None and qzeros.dtype != torch.int32:
+            return False
+    elif packing == "packed_k":
+        if is_sym or qzeros is None or qzeros.dtype == torch.uint8:
+            pack_code = 0
+        elif qzeros.dtype == torch.int32 and qzeros.shape[-1] * 8 == scales.shape[-1]:
+            pack_code = 1
+        else:
+            return False
+        if (k_dim & 31) != 0 or (group_size & 31) != 0:
+            return False
+    else:
+        return False
+    rc = int(
+        lib.ayaka_int4_gemv(
+            ctypes.c_void_p(x.data_ptr()),
+            ctypes.c_void_p(qweight.data_ptr()),
+            ctypes.c_void_p(scales.data_ptr()),
+            ctypes.c_void_p(0 if is_sym or qzeros is None else qzeros.data_ptr()),
+            ctypes.c_void_p(0 if bias is None else bias.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            m_dim,
+            n_dim,
+            k_dim,
+            int(group_size),
+            pack_code,
+            1 if is_sym else 0,
+            int(zp_offset),
+            dtype_code,
+            ctypes.c_void_p(_current_stream_ptr(x)),
+        )
+    )
+    return rc == 0
+
+
+def int4_indexed_moe(
+    rows: Tensor,
+    token_ids: Tensor,
+    gate_up: Tensor,
+    down: Tensor,
+    slots: Tensor,
+    gate_up_scale: Tensor,
+    down_scale: Tensor,
+    act: Tensor,
+    out: Tensor,
+    *,
+    gate_up_zp: Tensor | None = None,
+    down_zp: Tensor | None = None,
+    group_size: int = 128,
+    symmetric: bool = True,
+    zp_offset: int = 0,
+) -> bool:
+    """Vectorized CUDA indexed INT4 ``packed_k`` MoE decode with ``slot == 0`` skip."""
+    lib = _load_library()
+    if lib is None or not hasattr(lib, "ayaka_int4_indexed_moe"):
+        return False
+    torch = require_torch(capability="cuda_kernels")
+    if (
+        not rows.is_cuda
+        or rows.stride(1) != 1
+        or not act.is_contiguous()
+        or not out.is_contiguous()
+        or gate_up.dtype != torch.int32
+        or down.dtype != torch.int32
+    ):
+        return False
+    is_sym = symmetric or gate_up_zp is None or down_zp is None
+    if not is_sym and (
+        gate_up_zp is None
+        or down_zp is None
+        or gate_up_zp.dtype != torch.uint8
+        or down_zp.dtype != torch.uint8
+    ):
+        return False
+    dtype_code = _dtype_code(rows)
+    if _dtype_code(gate_up_scale) != dtype_code or _dtype_code(down_scale) != dtype_code:
+        return False
+    num_routes = int(slots.numel())
+    hidden = int(rows.shape[1])
+    inner = int(down.shape[2]) * 8
+    if (
+        num_routes <= 0
+        or group_size <= 0
+        or (group_size & 31) != 0
+        or hidden % group_size != 0
+        or inner % group_size != 0
+    ):
+        return False
+    tok32 = (
+        token_ids
+        if (token_ids.dtype == torch.int32 and token_ids.is_contiguous())
+        else token_ids.to(torch.int32).contiguous()
+    )
+    slots32 = (
+        slots
+        if (slots.dtype == torch.int32 and slots.is_contiguous())
+        else slots.to(torch.int32).contiguous()
+    )
+    rc = int(
+        lib.ayaka_int4_indexed_moe(
+            ctypes.c_void_p(rows.data_ptr()),
+            ctypes.c_void_p(gate_up.data_ptr()),
+            ctypes.c_void_p(gate_up_scale.data_ptr()),
+            ctypes.c_void_p(0 if is_sym or gate_up_zp is None else gate_up_zp.data_ptr()),
+            ctypes.c_void_p(down.data_ptr()),
+            ctypes.c_void_p(down_scale.data_ptr()),
+            ctypes.c_void_p(0 if is_sym or down_zp is None else down_zp.data_ptr()),
+            ctypes.c_void_p(tok32.data_ptr()),
+            ctypes.c_void_p(slots32.data_ptr()),
+            ctypes.c_void_p(act.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            num_routes,
+            hidden,
+            inner,
+            int(group_size),
+            1 if is_sym else 0,
+            int(zp_offset),
+            int(rows.stride(0)),
+            int(gate_up.stride(0)),
+            int(gate_up_scale.stride(0)),
+            0 if is_sym or gate_up_zp is None else int(gate_up_zp.stride(0)),
+            int(down.stride(0)),
+            int(down_scale.stride(0)),
+            0 if is_sym or down_zp is None else int(down_zp.stride(0)),
+            dtype_code,
+            ctypes.c_void_p(_current_stream_ptr(rows)),
+        )
+    )
+    return rc == 0
+
+
+def mxfp4_routed_linear(x: Tensor, blocks: Tensor, scales: Tensor, out: Tensor) -> bool:
+    """Single-launch batched per-route MXFP4 linear ``[R, K] @ [R, N, K/32, 16] -> [R, N]``."""
+    lib = _load_library()
+    torch = require_torch(capability="ops.cuda")
+    if (
+        lib is None
+        or not hasattr(lib, "ayaka_mxfp4_routed_linear")
+        or not x.is_cuda
+        or x.dtype not in (torch.bfloat16, torch.float16)
+        or out.dtype != x.dtype
+        or blocks.dtype != torch.uint8
+        or scales.dtype != torch.uint8
+    ):
+        return False
+    num_routes, k = int(x.shape[0]), int(x.shape[1])
+    n = int(blocks.shape[1])
+    if (
+        k % 32 != 0
+        or not x.is_contiguous()
+        or not blocks.is_contiguous()
+        or not scales.is_contiguous()
+    ):
+        return False
+    rc = int(
+        lib.ayaka_mxfp4_routed_linear(
+            ctypes.c_void_p(x.data_ptr()),
+            ctypes.c_void_p(blocks.data_ptr()),
+            ctypes.c_void_p(scales.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            num_routes,
+            n,
+            k,
+            _dtype_code(x),
+            ctypes.c_void_p(_current_stream_ptr(x)),
+        )
+    )
+    return rc == 0
+
+
+def mxfp4_indexed_moe(
+    rows: Tensor,
+    token_ids: Tensor,
+    gate_up_blocks: Tensor,
+    down_blocks: Tensor,
+    slots: Tensor,
+    gate_up_scales: Tensor,
+    down_scales: Tensor,
+    act: Tensor,
+    out: Tensor,
+) -> bool:
+    """Vectorized CUDA indexed MXFP4 MoE decode with ``slot == 0`` skip."""
+    lib = _load_library()
+    if lib is None or not hasattr(lib, "ayaka_mxfp4_indexed_moe"):
+        return False
+    torch = require_torch(capability="cuda_kernels")
+    if (
+        not rows.is_cuda
+        or rows.stride(1) != 1
+        or not act.is_contiguous()
+        or not out.is_contiguous()
+        or gate_up_blocks.dtype != torch.uint8
+        or down_blocks.dtype != torch.uint8
+        or gate_up_scales.dtype != torch.uint8
+        or down_scales.dtype != torch.uint8
+    ):
+        return False
+    dtype_code = _dtype_code(rows)
+    if dtype_code not in (_DTYPE_BF16, _DTYPE_FP16):
+        return False
+    num_routes = int(slots.numel())
+    hidden = int(rows.shape[1])
+    inner = int(down_blocks.shape[2]) * 2
+    if num_routes <= 0 or (hidden % 32) != 0 or (inner % 32) != 0:
+        return False
+    tok32 = (
+        token_ids
+        if (token_ids.dtype == torch.int32 and token_ids.is_contiguous())
+        else token_ids.to(torch.int32).contiguous()
+    )
+    slots32 = (
+        slots
+        if (slots.dtype == torch.int32 and slots.is_contiguous())
+        else slots.to(torch.int32).contiguous()
+    )
+    rc = int(
+        lib.ayaka_mxfp4_indexed_moe(
+            ctypes.c_void_p(rows.data_ptr()),
+            ctypes.c_void_p(gate_up_blocks.data_ptr()),
+            ctypes.c_void_p(gate_up_scales.data_ptr()),
+            ctypes.c_void_p(down_blocks.data_ptr()),
+            ctypes.c_void_p(down_scales.data_ptr()),
+            ctypes.c_void_p(tok32.data_ptr()),
+            ctypes.c_void_p(slots32.data_ptr()),
+            ctypes.c_void_p(act.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            num_routes,
+            hidden,
+            inner,
+            int(rows.stride(0)),
+            int(gate_up_blocks.stride(0)),
+            int(gate_up_scales.stride(0)),
+            int(down_blocks.stride(0)),
+            int(down_scales.stride(0)),
+            dtype_code,
+            ctypes.c_void_p(_current_stream_ptr(rows)),
+        )
+    )
+    return rc == 0
+
+
+def nvfp4_gemm(
+    x: Tensor,
+    blocks: Tensor,
+    scales: Tensor,
+    global_scale: float,
+    bias: Tensor | None,
+    out: Tensor,
+) -> bool:
+    """NVFP4 (E2M1 + FP8-E4M3FN block-16 + FP32 global_scale) GEMV/GEMM on SM80+."""
+    lib = _load_library()
+    torch = require_torch(capability="ops.cuda")
+    if (
+        lib is None
+        or not hasattr(lib, "ayaka_nvfp4_gemm")
+        or not x.is_cuda
+        or torch.cuda.get_device_capability(x.device)[0] < 8
+        or x.dtype not in (torch.bfloat16, torch.float16)
+        or out.dtype != x.dtype
+        or blocks.dtype != torch.uint8
+        or scales.dtype not in (torch.uint8, torch.float8_e4m3fn)
+    ):
+        return False
+    m, k = int(x.shape[0]), int(x.shape[1])
+    n = int(blocks.shape[0])
+    if (
+        k <= 0
+        or k % 16 != 0
+        or not x.is_contiguous()
+        or not blocks.is_contiguous()
+        or not scales.is_contiguous()
+        or not out.is_contiguous()
+        or (bias is not None and not bias.is_contiguous())
+    ):
+        return False
+    rc = int(
+        lib.ayaka_nvfp4_gemm(
+            ctypes.c_void_p(x.data_ptr()),
+            ctypes.c_void_p(blocks.data_ptr()),
+            ctypes.c_void_p(scales.data_ptr()),
+            float(global_scale),
+            ctypes.c_void_p(0 if bias is None else bias.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            m,
+            n,
+            k,
+            _dtype_code(x),
+            ctypes.c_void_p(_current_stream_ptr(x)),
+        )
+    )
+    return rc == 0
+
+
+def nvfp4_indexed_moe(
+    rows: Tensor,
+    token_ids: Tensor,
+    gate_up_blocks: Tensor,
+    down_blocks: Tensor,
+    slots: Tensor,
+    gate_up_scales: Tensor,
+    down_scales: Tensor,
+    act: Tensor,
+    out: Tensor,
+    *,
+    gate_up_global_scale: float = 1.0,
+    down_global_scale: float = 1.0,
+) -> bool:
+    """Vectorized CUDA indexed NVFP4 MoE decode with ``slot == 0`` skip."""
+    lib = _load_library()
+    if lib is None or not hasattr(lib, "ayaka_nvfp4_indexed_moe"):
+        return False
+    torch = require_torch(capability="cuda_kernels")
+    if (
+        not rows.is_cuda
+        or rows.stride(1) != 1
+        or not act.is_contiguous()
+        or not out.is_contiguous()
+        or gate_up_blocks.dtype != torch.uint8
+        or down_blocks.dtype != torch.uint8
+        or gate_up_scales.dtype not in (torch.uint8, torch.float8_e4m3fn)
+        or down_scales.dtype not in (torch.uint8, torch.float8_e4m3fn)
+    ):
+        return False
+    dtype_code = _dtype_code(rows)
+    if dtype_code not in (_DTYPE_BF16, _DTYPE_FP16):
+        return False
+    num_routes = int(slots.numel())
+    hidden = int(rows.shape[1])
+    inner = int(down_blocks.shape[2]) * 2
+    if num_routes <= 0 or (hidden % 32) != 0 or (inner % 32) != 0:
+        return False
+    tok32 = (
+        token_ids
+        if (token_ids.dtype == torch.int32 and token_ids.is_contiguous())
+        else token_ids.to(torch.int32).contiguous()
+    )
+    slots32 = (
+        slots
+        if (slots.dtype == torch.int32 and slots.is_contiguous())
+        else slots.to(torch.int32).contiguous()
+    )
+    rc = int(
+        lib.ayaka_nvfp4_indexed_moe(
+            ctypes.c_void_p(rows.data_ptr()),
+            ctypes.c_void_p(gate_up_blocks.data_ptr()),
+            ctypes.c_void_p(gate_up_scales.data_ptr()),
+            float(gate_up_global_scale),
+            ctypes.c_void_p(down_blocks.data_ptr()),
+            ctypes.c_void_p(down_scales.data_ptr()),
+            float(down_global_scale),
+            ctypes.c_void_p(tok32.data_ptr()),
+            ctypes.c_void_p(slots32.data_ptr()),
+            ctypes.c_void_p(act.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            num_routes,
+            hidden,
+            inner,
+            int(rows.stride(0)),
+            int(gate_up_blocks.stride(0)),
+            int(gate_up_scales.stride(0)),
+            int(down_blocks.stride(0)),
+            int(down_scales.stride(0)),
             dtype_code,
             ctypes.c_void_p(_current_stream_ptr(rows)),
         )

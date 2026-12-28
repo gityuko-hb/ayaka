@@ -510,6 +510,11 @@ def triton_w8a16_rowwise_linear(
     n_dim = int(weight.shape[0])
     if m_dim == 0 or n_dim == 0:
         return
+    if 1 <= m_dim <= 4 and (k_dim & 15) == 0:
+        from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+        if cuda_kernels.fp8_channel_gemv(flat_x, weight, scale.reshape(n_dim), bias, flat_out):
+            return
     triton, _, _, _, gemv_kernel, gemm_kernel = _kernels()
     weight = e4m3_weight(weight)
     s_1d = scale.reshape(n_dim)

@@ -110,12 +110,21 @@ def mxfp4_linear(
         if not x.numel():
             return x.new_empty((*x.shape[:-1], blocks.size(-3)))
         # The number of routed rows is a graph bucket constant.
-        rows = x.reshape(-1, 1, x.size(-1))
+        rows = x.reshape(-1, x.size(-1))
         weights = blocks.reshape(-1, *blocks.shape[-3:])
         exponents = scales.reshape(-1, *scales.shape[-2:])
+        if native and x.is_cuda and x.dtype in (torch.bfloat16, torch.float16):
+            from ayaka.ops.backends.cuda.kernels import mxfp4_routed_linear
+
+            out = x.new_empty((rows.size(0), blocks.size(-3)))
+            if mxfp4_routed_linear(
+                rows.contiguous(), weights.contiguous(), exponents.contiguous(), out
+            ):
+                return out.reshape(*x.shape[:-1], blocks.size(-3))
+        rows_1 = rows.unsqueeze(1)
         return torch.cat(
             [
-                mxfp4_linear(rows[i], weights[i], exponents[i], native=native)
+                mxfp4_linear(rows_1[i], weights[i], exponents[i], native=native)
                 for i in range(rows.size(0))
             ]
         ).reshape(*x.shape[:-1], blocks.size(-3))

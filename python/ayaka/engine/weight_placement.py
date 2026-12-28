@@ -65,19 +65,31 @@ def placement_config(config: EngineConfig) -> EngineConfig:
 def placement_units(model: CausalLM) -> tuple[WeightUnit, ...]:
     """The units of ``model``, once it is known that they can be placed.
 
-    Supports unquantized 16/32-bit checkpoints and block-128x128 FP8 checkpoints (whose
-    expert scales travel inside each ``ROUTED`` unit's slab).
+    Supports unquantized 16/32-bit checkpoints and quantized safetensors checkpoints:
+    block-128x128 FP8, per-channel FP8, group INT4 W4A16 (group multiple of 32),
+    MXFP4 block-32, and NVFP4 block-16.
 
     Raises:
         ConfigError: If the checkpoint uses an unsupported quantization recipe.
     """
+    from ayaka.utils.dtypes import DType
+
     quant = model.quant_format
-    if quant is not None and not (quant.producer == "fp8" and quant.block == (128, 128)):
+    supported = (
+        quant is None
+        or (
+            quant.weight_dtype is DType.FP8_E4M3
+            and (quant.block == (128, 128) or quant.scale_layout in ("channel", "tensor"))
+        )
+        or (quant.is_w4a16 and quant.group_size is not None and quant.group_size % 32 == 0)
+        or quant.producer in ("mxfp4", "nvfp4")
+    )
+    if quant is not None and not supported:
         raise ConfigError(
             "host_memory.weight_placement",
             "PLACEMENT_UNSUPPORTED",
-            f"weight_placement='auto' places 16/32-bit and block-128x128 FP8 weights only; "
-            f"this checkpoint is {quant.name}",
+            f"weight_placement='auto' places 16/32-bit, 128x128 FP8, per-channel FP8, "
+            f"INT4 (g%32==0), MXFP4, and NVFP4 weights only; this checkpoint is {quant.name}",
         )
     return model.weight_units()
 

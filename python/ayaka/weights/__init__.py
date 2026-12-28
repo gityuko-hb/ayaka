@@ -35,6 +35,13 @@ if TYPE_CHECKING:
     from ayaka.weights.manifest import WeightManifest
     from ayaka.weights.mapping import WeightMapping
     from ayaka.weights.mxfp4 import FP4_E2M1_LUT, dequantize_mxfp4, mxfp4_lut
+    from ayaka.weights.nvfp4 import (
+        NVFP4_E2M1_MAX,
+        dequantize_nvfp4,
+        nvfp4_kernel_supported,
+        nvfp4_linear,
+        quantize_nvfp4,
+    )
     from ayaka.weights.quant import (
         QuantFormat,
         QuantProducer,
@@ -57,6 +64,7 @@ __all__ = [
     "AYPK_MAGIC",
     "AYPK_VERSION",
     "FP4_E2M1_LUT",
+    "NVFP4_E2M1_MAX",
     "AypkFile",
     "AypkTensorEntry",
     "GGMLType",
@@ -74,9 +82,13 @@ __all__ = [
     "WeightMapping",
     "compute_source_fingerprint",
     "dequantize_mxfp4",
+    "dequantize_nvfp4",
     "gguf_hf_config",
     "mxfp4_lut",
+    "nvfp4_kernel_supported",
+    "nvfp4_linear",
     "packed_cache_directory",
+    "quantize_nvfp4",
     "qwen3_5_target13_quant_plan",
     "read_gguf",
     "read_quant_format",
@@ -103,6 +115,13 @@ _EXPORTS = {
     "manifest": ("WeightManifest",),
     "mapping": ("WeightMapping",),
     "mxfp4": ("FP4_E2M1_LUT", "dequantize_mxfp4", "mxfp4_lut"),
+    "nvfp4": (
+        "NVFP4_E2M1_MAX",
+        "dequantize_nvfp4",
+        "nvfp4_kernel_supported",
+        "nvfp4_linear",
+        "quantize_nvfp4",
+    ),
     "quant_plan": ("ModuleQuantRule", "QuantPlan"),
     "quant": (
         "QuantFormat",
