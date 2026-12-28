@@ -867,11 +867,13 @@ def _stream(
             deferred: list[TensorPiece] = []
             for piece in stripe.pieces:
                 at = piece.offset - stripe.offset
-                if tee is not None and piece.is_whole and tee.accepts(piece.name):
+                if tee is not None and tee.accepts(piece.name, is_whole=piece.is_whole):
                     tee.submit_piece(
                         piece.name,
                         piece.ref.dtype,
                         memoryview(memory[at : at + piece.nbytes].numpy()),
+                        piece_start=piece.start,
+                        is_whole=piece.is_whole,
                     )
                 if not copy_direct(piece, memory, at):
                     deferred.append(piece)

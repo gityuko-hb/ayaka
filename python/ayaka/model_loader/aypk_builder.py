@@ -316,14 +316,15 @@ def _preallocate_file(fd: int, total_size: int) -> None:
 
 
 def _pwrite_all(fd: int, data: memoryview, offset: int) -> None:
+    buf = data if data.ndim == 1 and data.itemsize == 1 else data.cast("B")
     done = 0
-    total = len(data)
+    total = len(buf)
     while done < total:
         if hasattr(os, "pwrite"):
-            written = os.pwrite(fd, data[done:], offset + done)
+            written = os.pwrite(fd, buf[done:], offset + done)
         else:
             os.lseek(fd, offset + done, os.SEEK_SET)
-            written = os.write(fd, data[done:])
+            written = os.write(fd, buf[done:])
         if written <= 0:
             raise OSError(f"short write at offset {offset + done}")
         done += written
@@ -1136,8 +1137,12 @@ class TeePackWriter:
                     len(pieces),
                 )
         self._cancel = threading.Event()
+        self._stream_done = threading.Event()
         self._submitted_parts: set[str] = set()
+        self._written_bytes: dict[str, int] = {}
         self._submitted_lock = threading.Lock()
+        self._deferred_slabs: list[tuple[_MoeSlabInfo, torch.Tensor]] = []
+        self._deferred_tensors: list[tuple[str, bytes]] = []
         self._queue: queue.Queue[tuple[str, int, bytes | memoryview] | None] = queue.Queue(
             maxsize=_TEE_QUEUE_DEPTH
         )
@@ -1157,12 +1162,26 @@ class TeePackWriter:
         self._thread = threading.Thread(target=self._run, name="ayaka-tee-pack", daemon=True)
         self._control.attach_thread(self._thread)
 
-    def accepts(self, bound_name: str) -> bool:
-        """Whether ``bound_name`` is teed directly as a raw stripe piece."""
-        return bound_name in self._bound_dest and not self._model._is_stored_transposed(bound_name)  # pyright: ignore[reportPrivateUsage]
+    def accepts(self, bound_name: str, *, is_whole: bool = True) -> bool:
+        """Whether ``bound_name`` can be teed directly from the stripe ring buffer."""
+        dest = self._bound_dest.get(bound_name)
+        if dest is None or self._model._is_stored_transposed(bound_name):  # pyright: ignore[reportPrivateUsage]
+            return False
+        if is_whole:
+            return True
+        entry = self._by_name[dest[0]]
+        return self._bound[bound_name].dtype is entry.dtype
 
-    def submit_piece(self, bound_name: str, src_dtype: DType, raw: memoryview) -> None:
-        """Enqueue one whole non-expert checkpoint piece copied straight from the ring buffer."""
+    def submit_piece(
+        self,
+        bound_name: str,
+        src_dtype: DType,
+        raw: memoryview,
+        *,
+        piece_start: int = 0,
+        is_whole: bool = True,
+    ) -> None:
+        """Enqueue one whole or row-sliced non-expert piece straight from the ring buffer."""
         dest = self._bound_dest.get(bound_name)
         if dest is None or self._cancel.is_set():
             return
@@ -1170,14 +1189,23 @@ class TeePackWriter:
         entry = self._by_name[entry_name]
         if self._model._is_stored_transposed(bound_name):  # pyright: ignore[reportPrivateUsage]
             return
-        ref = self._bound[bound_name]
-        payload = _convert_to_bytes(raw, src_dtype, entry.dtype, ref.shape)
+        if is_whole:
+            ref = self._bound[bound_name]
+            payload = _convert_to_bytes(raw, src_dtype, entry.dtype, ref.shape)
+            write_rel = rel_off
+        else:
+            if src_dtype is not entry.dtype:
+                return
+            payload = bytes(raw)
+            write_rel = rel_off + piece_start
         with self._submitted_lock:
-            self._submitted_parts.add(bound_name)
-        self._enqueue((entry_name, rel_off, payload))
+            if is_whole:
+                self._submitted_parts.add(bound_name)
+            self._written_bytes[entry_name] = self._written_bytes.get(entry_name, 0) + len(payload)
+        self._enqueue((entry_name, write_rel, payload))
 
     def submit_layer_slab(self, layer_idx: int, slab: torch.Tensor) -> None:
-        """Enqueue one MoE layer's contiguous CPU ``host_slab`` (0 extra reads, 0 D2H)."""
+        """Queue one MoE layer's contiguous CPU ``host_slab`` (0 extra reads, 0 D2H)."""
         info = self._slab_by_layer.get(layer_idx)
         if info is None or self._cancel.is_set():
             return
@@ -1186,11 +1214,10 @@ class TeePackWriter:
             if slab.is_cuda or not slab.is_contiguous()
             else slab.detach()
         )
-        _zero_slab_padding(host_slab, info.layout)
-        self._enqueue((info.slab_name, 0, memoryview(host_slab.numpy())))
+        self._deferred_slabs.append((info, host_slab))
 
     def finalize_from_model(self, model: CausalLM) -> AypkBuildHandle:
-        """Submit any remaining tensors (transposed/slab/buffered) and close the writer."""
+        """Hand remaining CPU slabs/tensors to the background writer without blocking load."""
         from ayaka.layers.ffn.moe import MoEBlock
 
         if self._slab_infos:
@@ -1215,18 +1242,20 @@ class TeePackWriter:
                     if scales is not None and gus_v is not None and dns_v is not None:
                         gus_v.copy_(scales[0].detach().cpu())
                         dns_v.copy_(scales[1].detach().cpu())
-                    _zero_slab_padding(slab, info.layout)
-                    self._enqueue((info.slab_name, 0, bytes(memoryview(slab.numpy()))))
-        # Submit any transposed or buffer entries that were not teed as whole pieces.
+                    self._deferred_slabs.append((info, slab))
+        # Hand off any transposed or buffer entries that were not teed during streaming.
         params = dict(model.named_parameters())
         buffers = dict(model.named_buffers())
         with self._submitted_lock:
             submitted = set(self._submitted_parts)
+            written_bytes = dict(self._written_bytes)
         for entry in self._planned:
             if entry.name.endswith(EXPERT_SLAB_SUFFIX):
                 continue
             pieces = self._part_map.get(entry.name, [])
-            already_teed = bool(pieces) and all(p[0] in submitted for p in pieces)
+            already_teed = (bool(pieces) and all(p[0] in submitted for p in pieces)) or (
+                entry.nbytes > 0 and written_bytes.get(entry.name, 0) >= entry.nbytes
+            )
             if already_teed:
                 continue
             tensor = params.get(entry.name)
@@ -1235,15 +1264,18 @@ class TeePackWriter:
             if tensor is None or entry.nbytes == 0:
                 continue
             host = tensor.detach().cpu().contiguous()
-            self._enqueue(
-                (entry.name, 0, bytes(memoryview(host.reshape(-1).view(torch.uint8).numpy())))
+            self._deferred_tensors.append(
+                (entry.name, bytes(memoryview(host.reshape(-1).view(torch.uint8).numpy())))
             )
-        self._queue.put(None)
+        self._stream_done.set()
+        with contextlib.suppress(queue.Full):
+            self._queue.put_nowait(None)
         return self.handle
 
     def abort(self) -> None:
         """Cancel the background writer and delete the temporary ``.part`` file."""
         self._cancel.set()
+        self._stream_done.set()
         with contextlib.suppress(queue.Full):
             self._queue.put_nowait(None)
 
@@ -1255,18 +1287,43 @@ class TeePackWriter:
             except queue.Full:
                 continue
 
+    def _crc_from_fd(self, offset: int, nbytes: int) -> int:
+        chunk_bytes = 8 * 2**20
+        crc = 0
+        pos = 0
+        while pos < nbytes:
+            take = min(chunk_bytes, nbytes - pos)
+            if hasattr(os, "pread"):
+                block = os.pread(self._fd, take, offset + pos)
+            else:
+                os.lseek(self._fd, offset + pos, os.SEEK_SET)
+                block = os.read(self._fd, take)
+            if not block:
+                raise OSError(f"short read while computing CRC32 at offset {offset + pos}")
+            crc = zlib.crc32(block, crc)
+            pos += len(block)
+        return crc & 0xFFFFFFFF
+
     def _run(self) -> None:
         from ayaka.model_loader.packer import PackReport
 
         crcs: dict[str, int] = {}
-        received_parts: dict[str, list[tuple[int, bytes | memoryview]]] = {}
+        crc_cursor: dict[str, tuple[int, int]] = {}
+        need_fd_crc: set[str] = set()
         try:
             while True:
-                item = self._queue.get()
-                if item is None:
-                    break
                 if self._cancel.is_set():
                     raise CancelledError(f"Tee-Pack for {self._output_path} was cancelled")
+                try:
+                    item = self._queue.get(timeout=0.05)
+                except queue.Empty:
+                    if self._stream_done.is_set():
+                        break
+                    continue
+                if item is None:
+                    if self._stream_done.is_set() and self._queue.empty():
+                        break
+                    continue
                 name, rel_off, data = item
                 entry = self._by_name[name]
                 mv = data if isinstance(data, memoryview) else memoryview(data)
@@ -1274,18 +1331,50 @@ class TeePackWriter:
                 if len(mv) == entry.nbytes and rel_off == 0:
                     crcs[name] = zlib.crc32(mv) & 0xFFFFFFFF
                     self._control.record_progress(entry.nbytes)
-                else:
-                    bucket = received_parts.setdefault(name, [])
-                    bucket.append((rel_off, data))
-                    expected = self._expected_parts.get(name, 1)
-                    if len(bucket) == expected:
-                        bucket.sort(key=lambda pair: pair[0])
-                        c = 0
-                        for _, chunk in bucket:
-                            c = zlib.crc32(chunk, c)
-                        crcs[name] = c & 0xFFFFFFFF
-                        del received_parts[name]
-                        self._control.record_progress(entry.nbytes)
+                elif name not in need_fd_crc:
+                    cur_off, cur_crc = crc_cursor.get(name, (0, 0))
+                    if rel_off == cur_off:
+                        next_off = cur_off + len(mv)
+                        next_crc = zlib.crc32(mv, cur_crc) & 0xFFFFFFFF
+                        if next_off == entry.nbytes:
+                            crcs[name] = next_crc
+                            crc_cursor.pop(name, None)
+                            self._control.record_progress(entry.nbytes)
+                        else:
+                            crc_cursor[name] = (next_off, next_crc)
+                    else:
+                        crc_cursor.pop(name, None)
+                        need_fd_crc.add(name)
+
+            for info, slab in self._deferred_slabs:
+                if self._cancel.is_set():
+                    raise CancelledError(f"Tee-Pack for {self._output_path} was cancelled")
+                entry = self._by_name[info.slab_name]
+                _zero_slab_padding(slab, info.layout)
+                mv = memoryview(slab.reshape(-1).numpy())
+                _pwrite_all(self._fd, mv, entry.offset)
+                crcs[info.slab_name] = zlib.crc32(mv) & 0xFFFFFFFF
+                self._control.record_progress(entry.nbytes)
+            self._deferred_slabs.clear()
+
+            for name, raw_bytes in self._deferred_tensors:
+                if self._cancel.is_set():
+                    raise CancelledError(f"Tee-Pack for {self._output_path} was cancelled")
+                entry = self._by_name[name]
+                mv = memoryview(raw_bytes)
+                _pwrite_all(self._fd, mv, entry.offset)
+                crcs[name] = zlib.crc32(mv) & 0xFFFFFFFF
+                self._control.record_progress(entry.nbytes)
+            self._deferred_tensors.clear()
+
+            for name in sorted(need_fd_crc | set(crc_cursor)):
+                if self._cancel.is_set():
+                    raise CancelledError(f"Tee-Pack for {self._output_path} was cancelled")
+                if name in crcs:
+                    continue
+                entry = self._by_name[name]
+                crcs[name] = self._crc_from_fd(entry.offset, entry.nbytes)
+                self._control.record_progress(entry.nbytes)
 
             if self._cancel.is_set():
                 raise CancelledError(f"Tee-Pack for {self._output_path} was cancelled")

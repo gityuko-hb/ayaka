@@ -679,6 +679,53 @@ def test_streaming_tee_pack_matches_standalone(
     _assert_same_experts(second, first)
 
 
+@pytest.mark.unit
+def test_tee_pack_finalize_is_non_blocking_with_sliced_pieces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TeePackWriter hands off slabs without blocking load_model even under slow disk writes."""
+    import threading
+    import time
+
+    from ayaka.model_loader import aypk_builder
+
+    monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setattr(loader, "STRIPE_BYTES", 2048)
+    source = _write_fp8(tmp_path / "ckpt")
+    gate = threading.Event()
+    orig_pwrite = aypk_builder._pwrite_all  # pyright: ignore[reportPrivateUsage]
+    blocked_once = False
+
+    def gated_pwrite(fd: int, data: memoryview, offset: int) -> None:
+        nonlocal blocked_once
+        # Block only when the background writer starts flushing a MoE slab (> 64 KiB).
+        if data.nbytes >= 65536 and not blocked_once:
+            blocked_once = True
+            gate.wait(timeout=5.0)
+        orig_pwrite(fd, data, offset)
+
+    monkeypatch.setattr(aypk_builder, "_pwrite_all", gated_pwrite)
+    auto_src = ModelSourceConfig(source.model, offline=True, pack_cache="auto")
+    t0 = time.monotonic()
+    first = load_model(auto_src, DeviceConfig(), offload_experts_to_cpu=True)
+    load_elapsed = time.monotonic() - t0
+    handle = getattr(first, "_aypk_build_handle", None)
+    assert handle is not None
+    # load_model returned without waiting on the blocked background slab write.
+    assert load_elapsed < 2.0
+    gate.set()
+    report = handle.wait(timeout=10.0)
+    assert blocked_once
+    assert report.output_path.is_file()
+    second = load_model(
+        ModelSourceConfig(source.model, offline=True, pack_cache="require", pack_verify="full"),
+        DeviceConfig(),
+        offload_experts_to_cpu=True,
+        weight_residency="resident",
+    )
+    _assert_same_experts(second, first)
+
+
 @pytest.mark.gpu
 def test_expert_dma_bounce_buffer_unpinned_mmap_slab(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
