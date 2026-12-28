@@ -366,6 +366,7 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
         cuda_graph=args.cuda_graph,
         piecewise_graph=args.piecewise_graph,
         sphere_blocks=args.sphere_blocks,
+        pruned_head=bool(getattr(args, "pruned_head", False)),
         vision_load=args.vision_load,
         reprofile=bool(getattr(args, "reprofile", False)),
     )

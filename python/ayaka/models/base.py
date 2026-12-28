@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     from ayaka.core.multimodal import ImageInput, ImageSpan
     from ayaka.core.types import KVLayoutKind
     from ayaka.layers.context import ForwardContext
+    from ayaka.layers.embedding.pruned import PrunedHead
     from ayaka.layers.quantization.method import QuantMethod
     from ayaka.memory.placement import WeightRole, WeightUnit
     from ayaka.memory.weight_store import WeightStore
@@ -153,6 +154,8 @@ class CausalLM(nn.Module, ABC):
         self._parts: dict[str, tuple[str, int, int, int]] | None = None
         #: Owns the weights that a placement keeps off the device; ``None`` when there are none.
         self.weight_store: WeightStore | None = None
+        #: Finds the greedy token without the whole head; ``None`` until :meth:`build_pruned_head`.
+        self.pruned_head: PrunedHead | None = None
 
     def quant_method_for(self, module_name: str) -> QuantMethod:
         """Resolve the per-module :class:`QuantMethod` from :attr:`quant_plan`."""
@@ -219,6 +222,27 @@ class CausalLM(nn.Module, ABC):
         Returns:
             ``[R, vocab_size]`` logits in the compute dtype.
         """
+
+    def plain_head_weight(self) -> torch.Tensor | None:
+        """The weight whose product with a hidden state is all that :meth:`compute_logits` does.
+
+        ``None``, the default, when the logits take more than that, such as a soft cap.
+        """
+        return None
+
+    def build_pruned_head(self) -> None:
+        """Index the output head for greedy decoding. Call after the weights are loaded.
+
+        Raises:
+            ValueError: If the model has no plain head, or not one that can be indexed.
+            BackendError: If the native kernels do not have the pruned head.
+        """
+        from ayaka.layers.embedding.pruned import PrunedHead
+
+        weight = self.plain_head_weight()
+        if weight is None:
+            raise ValueError(f"{self.config.architecture} has no plain output head to index")
+        self.pruned_head = PrunedHead(weight)
 
     def tie_weights(self) -> None:
         """Make parameters that share a table the same object again.

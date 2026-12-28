@@ -303,6 +303,13 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         help="optional sparse sealed-block budget per query (0 disables)",
     )
     where.add_argument(
+        "--pruned-head",
+        action="store_true",
+        help="find the token of a greedy decode step of one request with a 4-bit index of the "
+        "output head instead of reading all of it; same tokens, needs --dtype bf16 and memory "
+        "for a quarter of the head",
+    )
+    where.add_argument(
         "--graph-buckets",
         default=None,
         metavar="LIST",

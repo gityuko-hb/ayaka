@@ -9,6 +9,7 @@ import torch
 from torch import nn
 
 from ayaka.layers.linear import Linear
+from ayaka.layers.quantization.method import UNQUANTIZED
 
 if TYPE_CHECKING:
     from ayaka.layers.quantization.method import QuantMethod
@@ -135,6 +136,10 @@ class LMHead(Linear):
             device=device,
             quant=quant,
         )
+
+    def plain_weight(self) -> torch.Tensor | None:
+        """The weight, or ``None`` if the head does more than multiply by it (quantized, a bias)."""
+        return self.weight if self.method is UNQUANTIZED and self.bias is None else None
 
     def tie_weights(self, embedding: TokenEmbedding) -> None:
         """Share the table of ``embedding`` as this head's weight, as GPT-2 does.

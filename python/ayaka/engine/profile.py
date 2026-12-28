@@ -94,6 +94,17 @@ WEIGHT_CACHE_BUFFERS: Final = frozenset(
         "_expert_down_scale_cache",
         "_expert_slot_table_cache",
         "_weight_stage_cache",
+        "pruned_head.plane0",
+        "pruned_head.plane1",
+        "pruned_head.plane2",
+        "pruned_head.plane3",
+        "pruned_head.coords",
+        "pruned_head.meta1",
+        "pruned_head.meta234",
+        "pruned_head.basis",
+        "pruned_head.mean",
+        "pruned_head.work",
+        "pruned_head.state",
     }
 )
 _CACHE_VARIABLE: Final = "AYAKA_CACHE_DIR"

@@ -10,11 +10,13 @@ from typing import TYPE_CHECKING
 from ayaka.utils.lazy_exports import build_lazy_exports
 
 if TYPE_CHECKING:
+    from ayaka.layers.embedding.pruned import PrunedHead
     from ayaka.layers.embedding.token import LMHead, TokenEmbedding
 
-__all__ = ["LMHead", "TokenEmbedding"]
+__all__ = ["LMHead", "PrunedHead", "TokenEmbedding"]
 
 _EXPORTS = {
+    "pruned": ("PrunedHead",),
     "token": ("LMHead", "TokenEmbedding"),
 }
 

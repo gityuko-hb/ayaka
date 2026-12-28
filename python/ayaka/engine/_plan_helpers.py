@@ -8,10 +8,12 @@ from typing import TYPE_CHECKING, Any, Final
 
 from ayaka.core.errors import (
     AyakaError,
+    BackendError,
     CapabilityError,
     CapacityError,
     ConfigError,
     ModelLoadError,
+    UnsupportedFeatureError,
 )
 from ayaka.memory.budget import BudgetInputs, ExpertCost, KVCost, StateCost, plan_budget
 from ayaka.ops.kvcache import FP8_E4M3_CODEC, RAW_CODEC
@@ -38,6 +40,7 @@ __all__ = [
     "free_device_bytes",
     "library_versions",
     "max_running",
+    "pruned_head_bytes",
     "release_cached_device_memory",
     "resolve_kv_codec",
     "resolve_serving_model_config",
@@ -361,6 +364,35 @@ def should_offload_embed_to_host(model: CausalLM, config: EngineConfig) -> bool:
 def weights_bytes(model: CausalLM) -> int:
     """Bytes of the model's parameters, a shared (tied) tensor counted once."""
     return sum(parameter.numel() * parameter.element_size() for parameter in model.parameters())
+
+
+def pruned_head_bytes(model: CausalLM, config: EngineConfig) -> int:
+    """Device bytes of the index that ``device.pruned_head`` asks for; 0 without it.
+
+    Raises:
+        UnsupportedFeatureError: If the output head of the model cannot be indexed.
+        BackendError: If the native kernels do not have the pruned head.
+    """
+    if not config.device.pruned_head:
+        return 0
+    from ayaka.layers.embedding.pruned import PrunedHead
+    from ayaka.ops.backends.cuda import kernels
+
+    weight = model.plain_head_weight()
+    if weight is None or not PrunedHead.supports(weight):
+        head = "none" if weight is None else f"{weight.dtype} {list(weight.shape)}"
+        raise UnsupportedFeatureError(
+            f"{model.config.architecture} has no output head that pruned_head can index: it needs "
+            f"a supported weight whose width is at least 64 and a multiple of 32, and nothing "
+            f"after the product (plain head: {head})",
+            context={"features": ("pruned_head",)},
+        )
+    if not kernels.has_pruned_head_v2():
+        raise BackendError(
+            "pruned_head needs the native CUDA kernels of this version; build them with "
+            "`uv run python csrc/build_kernels.py`"
+        )
+    return PrunedHead.index_bytes(int(weight.shape[0]), int(weight.shape[1]))
 
 
 def device_weights_bytes(model: CausalLM, config: EngineConfig) -> int:

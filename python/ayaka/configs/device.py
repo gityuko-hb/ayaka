@@ -56,6 +56,12 @@ class DeviceConfig(ConfigMixin):
             :class:`~ayaka.engine.profile.StartupProfile` exists on disk.
         piecewise_graph: Capture dense Llama and Qwen2 prefill/mixed MLP segments on CUDA.
         sphere_blocks: Optional sparse sealed-block budget per query on CUDA (0 disables).
+        pruned_head: Find the token of a greedy decode step of one request with a 4-bit index of
+            the output head, and read in full only the rows that could win
+            (:class:`~ayaka.layers.embedding.PrunedHead`). The tokens stay the same. The index
+            takes a little more than a quarter of a BF16 head on the device. It needs CUDA graphs
+            with a bucket of 1, a BF16 head and logits that are the plain product with it. Batches,
+            sampled steps and verify windows of drafts still read the whole head.
 
     Raises:
         TypeError: If a field has the wrong type (a raw string for ``dtype``, a
@@ -63,7 +69,8 @@ class DeviceConfig(ConfigMixin):
         ValueError: If ``backends`` or ``graph_buckets`` is malformed.
         ConfigError: ``INVALID_DEVICE`` for an unknown device string,
             ``INVALID_CHOICE`` for a dtype outside the compute dtypes or an unknown
-            ``vision_load`` mode, ``GRAPH_NEEDS_CUDA`` when ``cuda_graph`` is set on the CPU.
+            ``vision_load`` mode, ``GRAPH_NEEDS_CUDA`` when ``cuda_graph`` is set on the CPU or
+            ``pruned_head`` has no decode graph of one request to run in.
     """
 
     device: str = "cpu"
@@ -75,6 +82,7 @@ class DeviceConfig(ConfigMixin):
     reprofile: bool = False
     piecewise_graph: bool = False
     sphere_blocks: int = 0
+    pruned_head: bool = False
 
     def __post_init__(self) -> None:
         require_text(self.device, "device.device")
@@ -125,6 +133,14 @@ class DeviceConfig(ConfigMixin):
                 f"vision_load must be 'eager' or 'lazy', got {self.vision_load!r}",
             )
         require_bool(self.reprofile, "device.reprofile")
+        require_bool(self.pruned_head, "device.pruned_head")
+        if self.pruned_head and not (self.uses_cuda_graph and 1 in self.graph_buckets):
+            raise ConfigError(
+                "device.pruned_head",
+                "GRAPH_NEEDS_CUDA",
+                "the pruned head runs in the decode graph of one request: it needs a CUDA device, "
+                "CUDA graphs and a graph bucket of 1",
+            )
         if self.cuda_graph and self.device_type != "cuda":
             raise ConfigError(
                 "device.cuda_graph",

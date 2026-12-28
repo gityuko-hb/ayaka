@@ -33,6 +33,7 @@ add_library(ayaka_cuda_kernels SHARED
     ops/fused_qkv_rope_store.cu
     ops/fused_norm_act.cu
     ops/host_mailbox.cu
+    ops/pruned_head.cu
     ops/paged_pool_host.cc
     ops/paged_replay.cc
     linear_attn/gdn_conv_verify.cu

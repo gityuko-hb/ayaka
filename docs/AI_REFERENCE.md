@@ -390,7 +390,10 @@ A problem the user can fix is one line, `ayaka: error: ...`, never a traceback.
 Flags shared by `run`, `serve`, `plan`, `bench` and `replay`: `--device`, `--dtype`, `--backends`, `--cuda-graph`
 (on by default with `--device cuda`; `--no-cuda-graph` runs every decode step eagerly), `--memory-ratio`,
 `--kv-reserve-tokens`, `--no-prefix-cache`, `--revision`, `--tokenizer`, `--offline`, `--host-kv` (off by default),
-`--ram-keep` (0.20), and `--host-kv-max-mb`.
+`--ram-keep` (0.20), and `--host-kv-max-mb`. `--pruned-head` (off by default) finds the token of a greedy decode step of
+one request with a 4-bit index of the output head instead of reading the whole head. The tokens stay the same. It needs
+`--device cuda` with CUDA graphs, `--dtype bf16`, the native CUDA kernels, a model of the Llama, Qwen, Phi-3, MiMo or
+OLMoE families whose output head is not quantized, and device memory for a little more than a quarter of the head.
 `serve` and `bench` also take `--record DIR` (token ids of every request, owner-only). `ayaka COMMAND --help` lists
 every flag with its default.
 

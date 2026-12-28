@@ -293,6 +293,9 @@ class LlamaForCausalLM(CausalLM):
         """Project ``[R, hidden_size]`` rows onto the vocabulary."""
         return self.lm_head(hidden_rows)
 
+    def plain_head_weight(self) -> torch.Tensor | None:
+        return self.lm_head.plain_weight()
+
 
 def _check_supported(config: ModelConfig) -> None:
     problems: list[str] = []
