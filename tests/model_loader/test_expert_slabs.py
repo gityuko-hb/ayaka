@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import weakref
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -17,12 +20,17 @@ from ayaka.layers.ffn.moe import MoEBlock  # noqa: E402
 from ayaka.memory.expert_pool import PagedExpertPool  # noqa: E402
 from ayaka.model_loader import loader  # noqa: E402
 from ayaka.model_loader.loader import describe_model, load_model  # noqa: E402
+from ayaka.model_loader.packer import load_model_from_aypk, pack_checkpoint  # noqa: E402
 from ayaka.model_loader.placed import ExpertSlabs  # noqa: E402
 from ayaka.model_loader.source import resolve_source  # noqa: E402
 from ayaka.models.registry import resolve_model  # noqa: E402
 from ayaka.ops.backend import load_backend  # noqa: E402
 from ayaka.utils.dtypes import DType  # noqa: E402
-from ayaka.weights.aypk import AypkFile  # noqa: E402
+from ayaka.weights.aypk import (  # noqa: E402
+    AypkFile,
+    compute_source_fingerprint,
+    write_aypk,
+)
 from ayaka.weights.quant import read_quant_format  # noqa: E402
 from fp8_support import fp8_data  # noqa: E402
 from gpt2_support import tensor_data  # noqa: E402
@@ -31,7 +39,6 @@ from safetensors_files import write_safetensors  # noqa: E402
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
-    from pathlib import Path
 
 #: Architecture, and whether its checkpoint stacks the experts of a layer in one tensor.
 LAYOUTS = (("qwen3_moe", False), ("deepseek", False), ("hybrid_moe", False), ("hybrid_moe", True))
@@ -101,6 +108,15 @@ def _write_fp8(directory: Path, *, stacked: bool = False) -> ModelSourceConfig:
     return ModelSourceConfig(str(directory), offline=True)
 
 
+def _materialize_others(model: Any, store: Any) -> None:
+    """Memory for every parameter whose rows do not go to ``store``."""
+    for prefix, module in cast("Iterable[tuple[str, Any]]", model.named_modules()):
+        for local, parameter in list(module.named_parameters(recurse=False)):
+            if not store.holds(f"{prefix}.{local}"):
+                memory = torch.empty_like(parameter, device="cpu")
+                module.register_parameter(local, torch.nn.Parameter(memory, requires_grad=False))
+
+
 def _fill_slabs(source: ModelSourceConfig) -> Any:
     """The model with its experts in slabs, whatever the machine would have decided."""
     device = DeviceConfig()
@@ -109,11 +125,7 @@ def _fill_slabs(source: ModelSourceConfig) -> Any:
     slabs = ExpertSlabs(model, allocate=_pageable)
     store = model.weight_store
     assert store is not None
-    for prefix, module in cast("Iterable[tuple[str, Any]]", model.named_modules()):
-        for local, parameter in list(module.named_parameters(recurse=False)):
-            if not store.holds(f"{prefix}.{local}"):
-                memory = torch.empty_like(parameter, device="cpu")
-                module.register_parameter(local, torch.nn.Parameter(memory, requires_grad=False))
+    _materialize_others(model, store)
     model.tie_weights()
     loader._stream(model, bound, manifest=manifest)
     slabs.install()
@@ -276,3 +288,165 @@ def test_weight_store_concurrent_write_rows(tmp_path: Path) -> None:
     slabs2.install()
     got_conv = _blocks(model2)[0].experts.stacked()[0].reshape(rows, cols)
     assert torch.equal(got_conv, fp16_data.to(torch.float32))
+
+
+def _packed_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: Any
+) -> tuple[ModelSourceConfig, Path]:
+    """An FP8 checkpoint with its packed file, on a machine that page-locks the experts."""
+    monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
+    source = _write_fp8(tmp_path / "ckpt")
+    path = pack_checkpoint(source.model, compute_dtype=DType.FP32, fsync=False).output_path
+    monkeypatch.setattr(loader, "should_pin_host_experts", lambda *_: True)
+    return ModelSourceConfig(source.model, offline=True, pack_cache=mode), path
+
+
+def _flip(path: Path, offset: int) -> None:
+    with path.open("r+b") as handle:
+        handle.seek(offset)
+        byte = handle.read(1)[0]
+        handle.seek(offset)
+        handle.write(bytes([byte ^ 0xFF]))
+
+
+@pytest.mark.unit
+def test_page_locked_experts_come_out_of_a_pack_into_their_slabs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mapped experts would switch the native path of the pool off, so a pack fills slabs too."""
+    source, _ = _packed_source(tmp_path, monkeypatch, "require")
+    packed = load_model(source, DeviceConfig(), offload_experts_to_cpu=True)
+    direct = load_model(
+        ModelSourceConfig(source.model, offline=True), DeviceConfig(), offload_experts_to_cpu=True
+    )
+    _assert_same_experts(packed, direct)
+    for ours, reference in zip(_blocks(packed), _blocks(direct), strict=True):
+        assert ours.experts.host_slab is not None
+        assert reference.experts.host_slab is not None
+        assert ours.experts.host_slab.shape == reference.experts.host_slab.shape
+        ours_scales = ours.expert_scales()
+        ref_scales = reference.expert_scales()
+        assert ours_scales is not None
+        assert ref_scales is not None
+        for left, right in zip(ours_scales, ref_scales, strict=True):
+            assert torch.equal(left, right)
+    others = dict(direct.named_parameters())
+    for name, parameter in packed.named_parameters():
+        assert torch.equal(parameter, others[name]), name
+    assert packed.weight_store is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("name", ["down_proj", "gate_up_scale"])
+def test_a_flipped_byte_in_an_expert_is_never_loaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    source, path = _packed_source(tmp_path, monkeypatch, "require")
+    with AypkFile(path) as packed:
+        entry = packed.tensors[f"layers.0.mlp.experts.{name}"]
+    _flip(path, entry.offset + entry.nbytes // 2)
+    with pytest.raises(ModelLoadError, match=f"{name} do not match their checksum"):
+        load_model(source, DeviceConfig(), offload_experts_to_cpu=True)
+
+
+@pytest.mark.unit
+def test_a_flipped_byte_in_any_other_copied_tensor_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, path = _packed_source(tmp_path, monkeypatch, "require")
+    with AypkFile(path) as packed:
+        entry = packed.tensors["layers.1.mlp.gate.weight"]
+    _flip(path, entry.offset)
+    _, model = describe_model(source, DeviceConfig())
+    ExpertSlabs(model, allocate=_pageable)
+    store = model.weight_store
+    assert store is not None
+    _materialize_others(model, store)
+    with pytest.raises(ModelLoadError, match=r"gate\.weight do not match"):
+        load_model_from_aypk(model, path)
+
+
+@pytest.mark.unit
+def test_a_refused_pack_gives_its_slabs_back_before_the_checkpoint_loads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two sets of slabs at a time would not fit: one alone may take most of the RAM."""
+    source, path = _packed_source(tmp_path, monkeypatch, "auto")
+    with AypkFile(path) as packed:
+        entry = max(packed.tensors.values(), key=lambda item: item.offset)
+    _flip(path, entry.offset + entry.nbytes - 1)
+    alive: list[weakref.ref[Any]] = []
+    most = 0
+
+    def allocate(rows: int, slab_bytes: int) -> Any:
+        nonlocal most
+        slab = _pageable(rows, slab_bytes)
+        alive.append(weakref.ref(slab))
+        most = max(most, sum(ref() is not None for ref in alive))
+        return slab
+
+    monkeypatch.setattr(loader, "ExpertSlabs", lambda model: ExpertSlabs(model, allocate=allocate))
+    model = load_model(source, DeviceConfig(), offload_experts_to_cpu=True)
+    layers = len(_blocks(model))
+    assert len(alive) == 2 * layers
+    assert most == layers
+    reference = load_model(
+        ModelSourceConfig(source.model, offline=True), DeviceConfig(), offload_experts_to_cpu=True
+    )
+    _assert_same_experts(model, reference)
+
+
+@pytest.mark.unit
+def test_a_pack_without_the_scales_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, path = _packed_source(tmp_path, monkeypatch, "require")
+    with AypkFile(path) as packed:
+        entries = [
+            (e.name, e.dtype, e.shape, e.layout, bytes(packed.read(e.name)))
+            for e in packed.tensors.values()
+            if not e.name.endswith("gate_up_scale")
+        ]
+        key = packed.source_sha256
+    write_aypk(path, entries, source_sha256=key, fsync=False)
+    with pytest.raises(ModelLoadError, match="gate_up_scale"):
+        load_model(source, DeviceConfig(), offload_experts_to_cpu=True)
+
+
+@pytest.mark.unit
+def test_a_changed_header_changes_the_key_of_the_pack(tmp_path: Path) -> None:
+    """Even when the size and the time of the shard are what they were."""
+    source = _write_fp8(tmp_path)
+    shard = next(iter(sorted(tmp_path.glob("*.safetensors"))))
+    before, status = compute_source_fingerprint(tmp_path, compute_dtype="bf16"), shard.stat()
+    raw = bytearray(shard.read_bytes())
+    at = raw.index(b"F32")
+    raw[at : at + 3] = b"I32"
+    shard.write_bytes(raw)
+    os.utime(shard, ns=(status.st_atime_ns, status.st_mtime_ns))
+    assert shard.stat().st_size == status.st_size
+    assert compute_source_fingerprint(Path(source.model), compute_dtype="bf16") != before
+
+
+@pytest.mark.unit
+def test_non_resident_placement_skips_pack_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A non-resident placement must not load from AYPK01 and then re-stream via PlacedWeights."""
+    from placement_support import place
+
+    monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
+    directory = write_random_checkpoint(tmp_path / "ckpt", "hybrid_moe", dtype=torch.bfloat16)
+    pack_checkpoint(directory, compute_dtype=DType.FP32, fsync=False)
+    source = ModelSourceConfig(str(directory), offline=True, pack_cache="auto")
+    _, meta = describe_model(source, DeviceConfig())
+    placement = place(meta, resident=0.0)
+    assert not placement.is_resident
+
+    def forbid_pack(*_: object, **__: object) -> None:
+        raise AssertionError("AYPK01 cache must be skipped for non-resident placements")
+
+    monkeypatch.setattr(loader, "load_model_from_aypk", forbid_pack)
+    monkeypatch.setattr(loader, "pack_loaded_model", forbid_pack)
+    model = load_model(source, DeviceConfig(), placement=placement)
+    assert model is not None
