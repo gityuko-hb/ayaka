@@ -107,11 +107,13 @@ class DraftCost:
     name: str
     fixed_bytes: int
     bytes_per_kv_token: int = 0
+    bytes_per_request: int = 0
 
     def __post_init__(self) -> None:
         require_text(self.name, "name")
         require_int(self.fixed_bytes, "fixed_bytes")
         require_int(self.bytes_per_kv_token, "bytes_per_kv_token")
+        require_int(self.bytes_per_request, "bytes_per_request")
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,6 +200,8 @@ class BudgetInputs:
     late_alloc_bytes: int = 0
     drafts: tuple[DraftCost, ...] = ()
     kv_blocks_override: int | None = None
+    max_running_cap: int | None = None
+    allow_skip_graph: bool = True
     expert: ExpertCost | None = None
     state: StateCost | None = None
     vision: VisionCost | None = None
@@ -228,6 +232,8 @@ class BudgetInputs:
             raise ValueError("every KV group must use the same block_size")
         if self.kv_blocks_override is not None:
             require_int(self.kv_blocks_override, "kv_blocks_override", minimum=2)
+        if self.max_running_cap is not None:
+            require_int(self.max_running_cap, "max_running_cap", minimum=1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,10 +279,23 @@ def plan_budget(inputs: BudgetInputs) -> BudgetPlan:
     vision_act = inputs.vision.activation_bytes if inputs.vision is not None else 0
     expert = inputs.expert
     expert_min_bytes = expert.min_slots * expert.bytes_per_slot if expert else 0
-    floor_blocks = div_ceil(inputs.kv_reserve_tokens, block_size) + 1
+    per_request_blocks = div_ceil(inputs.kv_reserve_tokens, block_size)
+    floor_blocks = per_request_blocks + 1
+    cap_candidates: list[int] = []
+    if inputs.state is not None:
+        cap_candidates.append(inputs.state.max_slots - 1)
+    if inputs.max_running_cap is not None:
+        cap_candidates.append(inputs.max_running_cap)
+    run_cap = min(cap_candidates) if cap_candidates else None
 
-    def kv_need(draft_per_token: int, blocks: int) -> int:
-        return _kv_cost(unit, draft_per_token * block_size, blocks)
+    def running_for(num_blocks: int) -> int:
+        count = (num_blocks - 1) // per_request_blocks
+        return min(count, run_cap) if run_cap is not None else count
+
+    def kv_need(draft_per_token: int, draft_per_req: int, blocks: int) -> int:
+        return _kv_cost(unit, draft_per_token * block_size, blocks) + draft_per_req * running_for(
+            blocks
+        )
 
     base_fixed = (
         inputs.weights_bytes
@@ -293,26 +312,29 @@ def plan_budget(inputs: BudgetInputs) -> BudgetPlan:
     skipped: list[tuple[str, str]] = []
     draft_fixed = 0
     draft_per_token = 0
+    draft_per_request = 0
     for draft in inputs.drafts:
         fixed = base_fixed + draft_fixed + draft.fixed_bytes
         per_token = draft_per_token + draft.bytes_per_kv_token
-        need = fixed + expert_min_bytes + kv_need(per_token, floor_blocks)
+        per_req = draft_per_request + draft.bytes_per_request
+        need = fixed + expert_min_bytes + kv_need(per_token, per_req, floor_blocks)
         if need > usable:
             skipped.append((draft.name, f"needs {need} bytes with the KV floor, have {usable}"))
             continue
         loaded.append(draft)
         draft_fixed += draft.fixed_bytes
         draft_per_token += draft.bytes_per_kv_token
+        draft_per_request += draft.bytes_per_request
 
     override = inputs.kv_blocks_override
     if override is not None and override < floor_blocks:
         raise _short(
             "KV blocks fixed by the user",
-            kv_need(draft_per_token, floor_blocks),
-            kv_need(draft_per_token, override),
+            kv_need(draft_per_token, draft_per_request, floor_blocks),
+            kv_need(draft_per_token, draft_per_request, override),
         )
     pool = usable - base_fixed - draft_fixed
-    kv_min = kv_need(draft_per_token, override or floor_blocks)
+    kv_min = kv_need(draft_per_token, draft_per_request, override or floor_blocks)
     if pool < kv_min + expert_min_bytes:
         what = "KV blocks fixed by the user" if override else "KV floor"
         raise _short(what, base_fixed + draft_fixed + kv_min + expert_min_bytes, usable)
@@ -328,15 +350,28 @@ def plan_budget(inputs: BudgetInputs) -> BudgetPlan:
         blocks = override
     else:
         per_block_draft = draft_per_token * block_size
-        blocks = (kv_pool + per_block_draft) // (unit + per_block_draft)
+        unit_with_draft = unit + per_block_draft
+        avail = kv_pool - unit
+        if draft_per_request == 0:
+            blocks = 1 + avail // unit_with_draft
+        else:
+            req_cost = per_request_blocks * unit_with_draft + draft_per_request
+            full_reqs = avail // req_cost
+            if run_cap is not None and full_reqs >= run_cap:
+                blocks = 1 + (avail - run_cap * draft_per_request) // unit_with_draft
+            else:
+                leftover = avail - full_reqs * req_cost
+                rem = min(per_request_blocks - 1, leftover // unit_with_draft)
+                blocks = 1 + full_reqs * per_request_blocks + rem
+    max_running = running_for(blocks)
     kv_tokens = (blocks - 1) * block_size
     kv_bytes = blocks * unit + kv_fixed
-    draft_bytes = draft_fixed + draft_per_token * kv_tokens
+    draft_bytes = draft_fixed + draft_per_token * kv_tokens + draft_per_request * max_running
 
     chunk_room = headroom - inputs.safety_bytes - inputs.activation_fixed_bytes - vision_act
     graph_bytes = inputs.graph_bytes_estimate
     max_chunk = _chunk_limit(chunk_room - graph_bytes, inputs.activation_bytes_per_token, kv_tokens)
-    if max_chunk < block_size and graph_bytes > 0:
+    if max_chunk < block_size and graph_bytes > 0 and inputs.allow_skip_graph:
         retry = _chunk_limit(chunk_room, inputs.activation_bytes_per_token, kv_tokens)
         if retry >= block_size:
             skipped.append(
@@ -358,10 +393,6 @@ def plan_budget(inputs: BudgetInputs) -> BudgetPlan:
         )
         raise _short("headroom for one prefill block", need, headroom)
 
-    per_request_blocks = div_ceil(inputs.kv_reserve_tokens, block_size)
-    max_running = (blocks - 1) // per_request_blocks
-    if inputs.state is not None:
-        max_running = min(max_running, inputs.state.max_slots - 1)
     return BudgetPlan(
         usable_bytes=usable,
         headroom_bytes=headroom,
