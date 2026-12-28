@@ -365,8 +365,11 @@ def test_pack_cache_auto_self_heals_corrupt_cache(
     ckpt = write_tiny_gpt2(tmp_path / "tiny_gpt2").directory
     dev = DeviceConfig(device="cpu", dtype=DType.FP32, backends=("torch",))
 
-    # First auto load creates cache automatically.
+    # First auto load creates cache automatically (background Tee-Pack).
     m1 = load_model(ModelSourceConfig(str(ckpt), offline=True, pack_cache="auto"), dev)
+    h1 = getattr(m1, "_aypk_build_handle", None)
+    if h1 is not None:
+        h1.wait(timeout=10.0)
     cache_path, sha = aypk_cache_path(ckpt, compute_dtype=DType.FP32)
     assert cache_path.is_file()
     sha1 = _param_sha256_map(m1)
@@ -378,6 +381,9 @@ def test_pack_cache_auto_self_heals_corrupt_cache(
         load_model(ModelSourceConfig(str(ckpt), offline=True, pack_cache="require"), dev)
 
     m2 = load_model(ModelSourceConfig(str(ckpt), offline=True, pack_cache="auto"), dev)
+    h2 = getattr(m2, "_aypk_build_handle", None)
+    if h2 is not None:
+        h2.wait(timeout=10.0)
     assert _param_sha256_map(m2) == sha1
     with AypkFile(cache_path, expected_source_sha256=sha) as repaired:
         assert len(repaired.tensors) > 0
