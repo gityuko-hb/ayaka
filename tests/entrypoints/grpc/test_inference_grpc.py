@@ -31,6 +31,7 @@ from ayaka.entrypoints.cli._settings import describe_remote_engine, describe_ser
 from ayaka.entrypoints.grpc.client import GrpcEngineClient
 from ayaka.entrypoints.grpc.inference import INFERENCE_SERVICE_NAME, InferenceGrpcServer
 from ayaka.entrypoints.grpc.messages import (
+    decode_engine_info,
     deserialize_proto,
     encode_generate_request,
     serialize_proto,
@@ -951,5 +952,62 @@ def test_grpc_client_pump_finally_checks_stream_identity_before_popping(
         entry = client._streams.get(req_id)  # pyright: ignore[reportPrivateUsage]
         assert entry is not None
         assert entry[0] is new_stream
+
+    grpc_run(main())
+
+
+def test_grpc_watch_state_propagates_live_info_updates_after_resize(
+    grpc_run: GrpcRun, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("grpc")
+    pytest.importorskip("google.protobuf")
+    import ayaka.entrypoints.grpc.client as client_mod
+
+    initial = EngineInfo(
+        max_model_len=128,
+        max_context_tokens=64,
+        prefix_caching=True,
+        device="cuda",
+        dtype="fp16",
+        backends=("torch",),
+        cuda_graph=True,
+    )
+    resized = EngineInfo(
+        max_model_len=128,
+        max_context_tokens=96,
+        prefix_caching=True,
+        device="cuda",
+        dtype="fp16",
+        backends=("torch",),
+        cuda_graph=False,
+    )
+
+    async def main() -> None:
+        updated = asyncio.Event()
+        orig_decode = decode_engine_info
+
+        def spy_decode(payload: dict[str, object]) -> EngineInfo:
+            decoded = orig_decode(payload)
+            if not decoded.cuda_graph and decoded.max_context_tokens == 96:
+                updated.set()
+            return decoded
+
+        monkeypatch.setattr(client_mod, "decode_engine_info", spy_decode)
+        fake = FakeEngine(initial, [script("ok")])
+        server = InferenceGrpcServer(fake, target="127.0.0.1:0")
+        target = await server.start()
+        client = GrpcEngineClient(target, watch_interval_seconds=0.02)
+        await client.connect()
+        try:
+            assert client.info.cuda_graph is True
+            assert client.info.max_context_tokens == 64
+
+            fake.info = resized
+            await asyncio.wait_for(updated.wait(), timeout=2.0)
+            assert client.info.cuda_graph is False
+            assert client.info.max_context_tokens == 96
+        finally:
+            await client.shutdown()
+            await server.shutdown()
 
     grpc_run(main())

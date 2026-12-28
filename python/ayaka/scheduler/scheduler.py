@@ -56,7 +56,7 @@ from ayaka.core.errors import (
 from ayaka.core.types import FinishReason, ForwardMode
 from ayaka.kvcache.inflight import InFlightPrefixTracker
 from ayaka.kvcache.pressure import PressureLevel, PressureThresholds, evaluate_pressure
-from ayaka.scheduler.composer import StepComposer, StrictSplitComposer
+from ayaka.scheduler.composer import MixedBudgetComposer, StepComposer, StrictSplitComposer
 from ayaka.scheduler.planning import (
     build_step_input,
     check_context,
@@ -64,7 +64,9 @@ from ayaka.scheduler.planning import (
     grant_chunk,
     grant_rows,
     next_chunk,
+    select_next_waiting,
     waits_for_inflight_prefix,
+    waits_for_sibling,
 )
 from ayaka.scheduler.preemption import select_victim
 from ayaka.scheduler.queue import RequestQueue, resolve_policy
@@ -176,6 +178,10 @@ class Scheduler:
                 max_consecutive_prefills=config.max_consecutive_prefills,
                 pressure_thresholds=self._thresholds,
                 prefix_wait_timeout=config.prefix_wait_timeout,
+                mixed_batches=config.mixed_batches,
+                cache_aware=(config.policy == "cache_aware"),
+                cache_aware_window=CACHE_AWARE_WINDOW,
+                cache_aware_max_passes=CACHE_AWARE_MAX_PASSES,
             )
         )
         # The minimal step that ran out of memory once and is retried before it fails.
@@ -405,10 +411,17 @@ class Scheduler:
 
         This is a hint only. If KV pressure prevents mixing, plain decode remains valid.
         """
+        if self._use_custom_composer:
+            composer_mixes = isinstance(self._composer, MixedBudgetComposer) or bool(
+                getattr(self._composer, "mixed_batches", False)
+            )
+        else:
+            composer_mixes = self._config.mixed_batches
         return (
-            self._config.mixed_batches
+            composer_mixes
             and 0 < len(self._running_decode) < self._effective_budget
-            and self._mixes()
+            and self._kv.state_slots is None
+            and not any(r.images for r in self._running.values())
             and self._has_prefill_work()
         )
 
@@ -611,46 +624,19 @@ class Scheduler:
         oldest goes first anyway once it was passed over :data:`CACHE_AWARE_MAX_PASSES` times, so
         a prompt nothing shares still runs. Looking up changes nothing in the cache.
         """
-        if self._config.policy != "cache_aware":
-            head = self._queue.peek()
-            if head is not None and not allow_images and head.images:
-                return None, []
-            return head, []
-        candidates = self._queue.first(CACHE_AWARE_WINDOW)
-        if not candidates:
-            return None, []
-        eligible = [
-            request
-            for request in candidates
-            if not self._waits_for_sibling(request) and (allow_images or not request.images)
-        ]
-        if not eligible:
-            return None, []
-        oldest = eligible[0]
-        if oldest.passed_over >= CACHE_AWARE_MAX_PASSES or len(eligible) == 1:
-            return oldest, []
-        best, best_cached = oldest, -1
-        for request in eligible:
-            if request.prefix_cache:
-                match = self._kv.match_prefix(request.prompt, request.cache_salt)
-                cached = match.num_tokens if match is not None else 0
-            else:
-                cached = 0
-            if cached > best_cached:
-                best, best_cached = request, cached
-        return best, [
-            r for r in candidates[: candidates.index(best)] if not self._waits_for_sibling(r)
-        ]
+        return select_next_waiting(
+            queue=self._queue,
+            roster=self._roster,
+            kv=self._kv,
+            cache_aware=(self._config.policy == "cache_aware"),
+            allow_images=allow_images,
+            window=CACHE_AWARE_WINDOW,
+            max_passes=CACHE_AWARE_MAX_PASSES,
+        )
 
     def _waits_for_sibling(self, request: Request) -> bool:
         """Whether a sibling this request waits for is still queued, preempted or prefilling."""
-        if request.blocked_on is None:
-            return False
-        sibling = self._requests.get(request.blocked_on)
-        return sibling is not None and (
-            sibling.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
-            or sibling.is_prefilling
-        )
+        return waits_for_sibling(self._roster, request)
 
     def _plan_decode(self, lookahead: Mapping[RequestId, int]) -> StepInput | None:
         entries: list[tuple[Request, int, tuple[TokenId, ...], bool]] = []

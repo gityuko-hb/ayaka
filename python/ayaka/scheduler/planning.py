@@ -19,7 +19,9 @@ if TYPE_CHECKING:
     from ayaka.kvcache.inflight import InFlightPrefixTracker
     from ayaka.kvcache.manager import KVCacheManager
     from ayaka.kvcache.prefix.base import PrefixMatch
+    from ayaka.scheduler.queue import RequestQueue
     from ayaka.scheduler.request import Request
+    from ayaka.scheduler.roster import Roster
 
 __all__ = [
     "build_step_input",
@@ -29,7 +31,9 @@ __all__ = [
     "grant_rows",
     "next_chunk",
     "prompt_targets",
+    "select_next_waiting",
     "waits_for_inflight_prefix",
+    "waits_for_sibling",
 ]
 
 
@@ -265,3 +269,62 @@ def waits_for_inflight_prefix(
         inflight_prefixes.complete(leader_id)
         return False
     return timeout is None or now - head.arrival <= timeout
+
+
+def waits_for_sibling(roster: Roster, request: Request) -> bool:
+    """Whether a sibling this request waits for is still queued, preempted, or prefilling."""
+    if request.blocked_on is None:
+        return False
+    sibling = roster.live.get(request.blocked_on)
+    return sibling is not None and (
+        sibling.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED) or sibling.is_prefilling
+    )
+
+
+def select_next_waiting(
+    *,
+    queue: RequestQueue,
+    roster: Roster,
+    kv: KVCacheManager,
+    cache_aware: bool,
+    allow_images: bool = True,
+    window: int = 16,
+    max_passes: int = 8,
+) -> tuple[Request | None, list[Request]]:
+    """Select the next waiting request to admit and any earlier eligible ones it bypasses.
+
+    When ``cache_aware`` is false, returns the FIFO head (unless ``allow_images=False`` filters
+    it out). When ``cache_aware`` is true, scans up to ``window`` queued requests and picks the
+    eligible one with the largest prefix-cache hit (ties broken by arrival order), unless the
+    oldest eligible request has already been passed over at least ``max_passes`` times.
+    """
+    if not cache_aware:
+        head = queue.peek()
+        if head is not None and not allow_images and head.images:
+            return None, []
+        return head, []
+    candidates = queue.first(window)
+    if not candidates:
+        return None, []
+    eligible = [
+        request
+        for request in candidates
+        if not waits_for_sibling(roster, request) and (allow_images or not request.images)
+    ]
+    if not eligible:
+        return None, []
+    oldest = eligible[0]
+    if oldest.passed_over >= max_passes or len(eligible) == 1:
+        return oldest, []
+    best, best_cached = oldest, -1
+    for request in eligible:
+        if request.prefix_cache:
+            match = kv.match_prefix(request.prompt, request.cache_salt)
+            cached = match.num_tokens if match is not None else 0
+        else:
+            cached = 0
+        if cached > best_cached:
+            best, best_cached = request, cached
+    return best, [
+        r for r in candidates[: candidates.index(best)] if not waits_for_sibling(roster, r)
+    ]

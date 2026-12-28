@@ -459,7 +459,10 @@ class ModelRunner:
             for layer_id in pool.group.layer_ids:
                 buffers[layer_id] = pool.buffers(layer_id)
         self._buffers = buffers
-        self._graph = None
+        if self._graph is not None:
+            self._graph.release()
+            self._graph = None
+        self._extra_graph_bytes = 0
         self._builder.mark_stale()
         proposer = self._spec.proposer
         if isinstance(proposer, KVReadingProposer):
