@@ -15,6 +15,11 @@ from typing import TYPE_CHECKING
 from ayaka.utils.lazy_exports import build_lazy_exports
 
 if TYPE_CHECKING:
+    from ayaka.model_loader.aypk_builder import (
+        AypkBuildHandle,
+        AypkBuildProgress,
+        start_aypk_build,
+    )
     from ayaka.model_loader.loader import describe_model, load_model, load_weights
     from ayaka.model_loader.packer import (
         PACK_QUANT_MODES,
@@ -29,6 +34,8 @@ if TYPE_CHECKING:
 
 __all__ = [
     "PACK_QUANT_MODES",
+    "AypkBuildHandle",
+    "AypkBuildProgress",
     "PackQuantMode",
     "PackReport",
     "aypk_cache_path",
@@ -39,9 +46,11 @@ __all__ = [
     "pack_checkpoint",
     "pack_loaded_model",
     "resolve_source",
+    "start_aypk_build",
 ]
 
 _EXPORTS = {
+    "aypk_builder": ("AypkBuildHandle", "AypkBuildProgress", "start_aypk_build"),
     "loader": ("describe_model", "load_model", "load_weights"),
     "packer": (
         "PACK_QUANT_MODES",

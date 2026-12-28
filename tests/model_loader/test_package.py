@@ -25,6 +25,8 @@ def test_the_public_names() -> None:
     package = importlib.import_module("ayaka.model_loader")
 
     assert sorted(package.__all__) == [
+        "AypkBuildHandle",
+        "AypkBuildProgress",
         "PACK_QUANT_MODES",
         "PackQuantMode",
         "PackReport",
@@ -36,6 +38,7 @@ def test_the_public_names() -> None:
         "pack_checkpoint",
         "pack_loaded_model",
         "resolve_source",
+        "start_aypk_build",
     ]
 
 

@@ -34,17 +34,17 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
 import torch
 
 from ayaka.configs.model import ModelConfig
 from ayaka.configs.model_source import RequestFormat
 from ayaka.core.errors import ModelLoadError
+from ayaka.model_loader.aypk_builder import TeePackWriter
 from ayaka.model_loader.packer import (
     aypk_cache_path,
     load_model_from_aypk,
-    pack_loaded_model,
     pack_quant_tag,
 )
 from ayaka.model_loader.placed import ExpertSlabs, PlacedWeights
@@ -497,21 +497,30 @@ def load_model(
         )
         model.tie_weights()
         model.initialize_buffers()
-        _stream(model, bound, manifest=manifest, max_workers=max_workers)
-        if slabs is not None:
-            slabs.install()
+        tee: TeePackWriter | None = None
         if source.pack_cache == "auto" and pack_path is not None and pack_sha is not None:
             try:
-                pack_loaded_model(
+                tee = TeePackWriter(
                     model,
+                    bound,
                     source_dir=directory,
                     output_path=pack_path,
                     source_sha256=pack_sha,
-                    quant_mode="none",
                     fsync=False,
+                    expert_slab=True,
                 )
             except OSError as exc:
-                logger.warning("could not write AYPK01 cache %s: %s", pack_path, exc)
+                logger.warning("could not start AYPK01 Tee-Pack %s: %s", pack_path, exc)
+        try:
+            _stream(model, bound, manifest=manifest, max_workers=max_workers, tee=tee)
+        except BaseException:
+            if tee is not None:
+                tee.abort()
+            raise
+        if slabs is not None:
+            slabs.install()
+        if tee is not None:
+            cast("Any", model)._aypk_build_handle = tee.finalize_from_model(model)
     model.finalize_weights()
     model.attach_vision_source(directory, lazy=(device.vision_load == "lazy"))
     model.eval()
@@ -799,6 +808,7 @@ def _stream(
     *,
     manifest: WeightManifest | None = None,
     max_workers: int | None = None,
+    tee: TeePackWriter | None = None,
 ) -> None:
     """Copy every bound tensor to the memory that owns it, reading several stripes at a time."""
     started = time.monotonic()
@@ -856,7 +866,14 @@ def _stream(
             memory = read_bytes(files[stripe.path], stripe.offset, stripe.nbytes, buffer)
             deferred: list[TensorPiece] = []
             for piece in stripe.pieces:
-                if not copy_direct(piece, memory, piece.offset - stripe.offset):
+                at = piece.offset - stripe.offset
+                if tee is not None and piece.is_whole and tee.accepts(piece.name):
+                    tee.submit_piece(
+                        piece.name,
+                        piece.ref.dtype,
+                        memoryview(memory[at : at + piece.nbytes].numpy()),
+                    )
+                if not copy_direct(piece, memory, at):
                     deferred.append(piece)
             if deferred:
                 with copying:

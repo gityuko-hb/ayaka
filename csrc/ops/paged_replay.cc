@@ -185,14 +185,98 @@ struct ExpertDma {
         return true;
     }
 
+    bool use_bounce = false;
+    uint8_t* bounce_buf[kOpenChunks] = {};
+    cudaEvent_t bounce_ready[kOpenChunks] = {};
+    bool bounce_in_use[kOpenChunks] = {};
+    int32_t bounce_cursor = 0;
+    int64_t bounce_bytes = 0;
+
+    bool set_bounce(bool enable) {
+        if (!enable) {
+            use_bounce = false;
+            return true;
+        }
+        if (bounce_buf[0] != nullptr) {
+            use_bounce = true;
+            return true;
+        }
+        const int64_t bytes = std::max<int64_t>(chunk_bytes, 512LL * 1024LL);
+        for (int64_t i = 0; i < kOpenChunks; ++i) {
+            void* ptr = nullptr;
+            if (cudaHostAlloc(&ptr, static_cast<size_t>(bytes), cudaHostAllocDefault) !=
+                cudaSuccess) {
+                destroy_bounce();
+                return false;
+            }
+            bounce_buf[i] = reinterpret_cast<uint8_t*>(ptr);
+            if (cudaEventCreateWithFlags(&bounce_ready[i], cudaEventDisableTiming) != cudaSuccess) {
+                destroy_bounce();
+                return false;
+            }
+            bounce_in_use[i] = false;
+        }
+        bounce_bytes = bytes;
+        bounce_cursor = 0;
+        use_bounce = true;
+        return true;
+    }
+
+    void destroy_bounce() {
+        for (int64_t i = 0; i < kOpenChunks; ++i) {
+            if (bounce_ready[i] != nullptr) {
+                if (bounce_in_use[i]) {
+                    cudaEventSynchronize(bounce_ready[i]);
+                }
+                cudaEventDestroy(bounce_ready[i]);
+                bounce_ready[i] = nullptr;
+            }
+            if (bounce_buf[i] != nullptr) {
+                cudaFreeHost(bounce_buf[i]);
+                bounce_buf[i] = nullptr;
+            }
+            bounce_in_use[i] = false;
+        }
+        bounce_bytes = 0;
+        bounce_cursor = 0;
+        use_bounce = false;
+    }
+
     bool copy(int32_t slot, const uint8_t* source, int64_t from, int64_t nbytes) {
-        return cudaMemcpyAsync(
-                   device_slab + static_cast<int64_t>(slot) * slab_bytes + from,
-                   source + from,
-                   static_cast<size_t>(nbytes),
-                   cudaMemcpyHostToDevice,
-                   stream
-               ) == cudaSuccess;
+        if (!use_bounce) {
+            return cudaMemcpyAsync(
+                       device_slab + static_cast<int64_t>(slot) * slab_bytes + from,
+                       source + from,
+                       static_cast<size_t>(nbytes),
+                       cudaMemcpyHostToDevice,
+                       stream
+                   ) == cudaSuccess;
+        }
+        int64_t off = 0;
+        while (off < nbytes) {
+            const int64_t len = std::min(bounce_bytes, nbytes - off);
+            const int32_t b = bounce_cursor;
+            if (bounce_in_use[b] && cudaEventSynchronize(bounce_ready[b]) != cudaSuccess) {
+                return false;
+            }
+            memcpy(bounce_buf[b], source + from + off, static_cast<size_t>(len));
+            if (cudaMemcpyAsync(
+                    device_slab + static_cast<int64_t>(slot) * slab_bytes + from + off,
+                    bounce_buf[b],
+                    static_cast<size_t>(len),
+                    cudaMemcpyHostToDevice,
+                    stream
+                ) != cudaSuccess) {
+                return false;
+            }
+            if (cudaEventRecord(bounce_ready[b], stream) != cudaSuccess) {
+                return false;
+            }
+            bounce_in_use[b] = true;
+            bounce_cursor = (b + 1) % kOpenChunks;
+            off += len;
+        }
+        return true;
     }
 
     bool end_batch() {
@@ -1188,6 +1272,7 @@ AYAKA_API void* ayaka_expert_dma_create(
 AYAKA_API void ayaka_expert_dma_destroy(void* handle) {
     if (handle != nullptr) {
         auto* dma = reinterpret_cast<ExpertDma*>(handle);
+        dma->destroy_bounce();
         dma->destroy_events();
         delete dma;
     }
@@ -1198,6 +1283,13 @@ AYAKA_API void ayaka_expert_dma_set_host(void* handle, void* host_experts) {
         reinterpret_cast<ExpertDma*>(handle)->host =
             reinterpret_cast<ayaka::HostExperts*>(host_experts);
     }
+}
+
+AYAKA_API int32_t ayaka_expert_dma_set_bounce(void* handle, int32_t enable) {
+    if (handle == nullptr) {
+        return kInvalid;
+    }
+    return reinterpret_cast<ExpertDma*>(handle)->set_bounce(enable != 0) ? 0 : -1;
 }
 
 AYAKA_API void* ayaka_paged_replay_create(

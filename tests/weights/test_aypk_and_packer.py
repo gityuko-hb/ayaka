@@ -138,6 +138,29 @@ def _param_sha256_map(model: Any) -> dict[str, str]:
     for name, p in model.named_parameters():
         raw = p.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()
         result[name] = hashlib.sha256(raw).hexdigest()
+    for prefix, mod in model.named_modules():
+        if isinstance(mod, MoEBlock) and mod.experts.host_slab is not None:
+            gu, dn = mod.experts.stacked()
+            gu_raw = (
+                gu.reshape(-1, mod.experts.hidden_size)
+                .detach()
+                .cpu()
+                .contiguous()
+                .view(torch.uint8)
+                .numpy()
+                .tobytes()
+            )
+            dn_raw = (
+                dn.reshape(-1, mod.experts.intermediate_size)
+                .detach()
+                .cpu()
+                .contiguous()
+                .view(torch.uint8)
+                .numpy()
+                .tobytes()
+            )
+            result[f"{prefix}.experts.gate_up_proj"] = hashlib.sha256(gu_raw).hexdigest()
+            result[f"{prefix}.experts.down_proj"] = hashlib.sha256(dn_raw).hexdigest()
     return result
 
 
@@ -550,13 +573,25 @@ def test_ayaka_pack_writes_the_file_a_paged_fp8_engine_looks_for(
     scales = {n: b for n, b in expected.named_buffers() if n.endswith("_scale")}
     assert scales
     restored = dict(packed.named_buffers())
+    mod: Any = None
+    e_scales: Any = None
+    for prefix, mod in packed.named_modules():
+        if isinstance(mod, MoEBlock) and mod.experts.host_slab is not None:
+            e_scales = mod.expert_scales()
+            if e_scales is not None:
+                restored[f"{prefix}.experts.gate_up_scale"] = e_scales[0].reshape(
+                    -1, e_scales[0].shape[-1]
+                )
+                restored[f"{prefix}.experts.down_scale"] = e_scales[1].reshape(
+                    -1, e_scales[1].shape[-1]
+                )
     assert all(torch.equal(restored[name], scale) for name, scale in scales.items())
     expert_bytes = sum(p.nbytes for n, p in expected.named_parameters() if ".experts." in n)
     expert_values = sum(p.numel() for n, p in expected.named_parameters() if ".experts." in n)
     assert expert_bytes == expert_values  # one byte each: not expanded to 16 bits
     assert report.source_sha256_hex[:24] == report.output_path.stem
     lease = cast("Any", packed)._aypk_mmap_lease
-    del packed, restored
+    del packed, restored, mod, e_scales
     gc.collect()
     lease.close()
 

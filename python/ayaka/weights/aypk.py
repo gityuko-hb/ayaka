@@ -45,13 +45,16 @@ if TYPE_CHECKING:
 
 __all__ = [
     "AYPK_ALIGNMENT",
+    "AYPK_LAYOUT_EXPERT_SLAB",
     "AYPK_LAYOUT_LUT3",
     "AYPK_LAYOUT_MARLIN_W4",
+    "AYPK_LAYOUT_PACKED_INT4",
     "AYPK_LAYOUT_RHT_LUT3",
     "AYPK_LAYOUT_ROW_MAJOR",
     "AYPK_LAYOUT_STACKED_3D",
     "AYPK_MAGIC",
     "AYPK_VERSION",
+    "EXPERT_SLAB_SUFFIX",
     "AypkFile",
     "AypkPayload",
     "AypkTensorEntry",
@@ -72,6 +75,9 @@ AYPK_LAYOUT_STACKED_3D: Final = 1
 AYPK_LAYOUT_MARLIN_W4: Final = 2
 AYPK_LAYOUT_LUT3: Final = 3
 AYPK_LAYOUT_RHT_LUT3: Final = 4
+AYPK_LAYOUT_EXPERT_SLAB: Final = 5
+AYPK_LAYOUT_PACKED_INT4: Final = 6
+EXPERT_SLAB_SUFFIX: Final = ".experts.__slab__"
 
 _HEADER_STRUCT: Final = struct.Struct("<8sIIIIQQQ32s")  # exact 80 bytes
 _ENTRY_STRUCT: Final = struct.Struct("<QIHBBB7x4IQQI4x")  # exact 64 bytes
