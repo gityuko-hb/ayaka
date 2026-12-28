@@ -51,7 +51,12 @@ if TYPE_CHECKING:
         next_power_of_2,
         percentiles,
     )
-    from ayaka.utils.mmap_utils import MmapLease, advise_sequential, advise_willneed
+    from ayaka.utils.mmap_utils import (
+        MmapLease,
+        advise_random,
+        advise_sequential,
+        advise_willneed,
+    )
     from ayaka.utils.nvml_utils import (
         NvmlDeviceRaw,
         get_attribute_int,
@@ -145,6 +150,7 @@ __all__ = [
     "RWLock",
     "RequestTiming",
     "Timestamp",
+    "advise_random",
     "advise_sequential",
     "advise_willneed",
     "align_down",
@@ -264,7 +270,7 @@ _EXPORTS = {
     "lazy_exports": ("build_lazy_exports",),
     "logging": ("init_logger",),
     "math_utils": ("align_down", "align_up", "div_ceil", "next_power_of_2", "percentiles"),
-    "mmap_utils": ("MmapLease", "advise_sequential", "advise_willneed"),
+    "mmap_utils": ("MmapLease", "advise_random", "advise_sequential", "advise_willneed"),
     "nvml_utils": (
         "NvmlDeviceRaw",
         "get_attribute_int",

@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 from ayaka.core.errors import ModelLoadError
 from ayaka.utils.dtypes import DType
 from ayaka.utils.math_utils import align_up
-from ayaka.utils.mmap_utils import advise_sequential
+from ayaka.utils.mmap_utils import advise_random, advise_sequential
 from ayaka.utils.parsing import parse_json_strict
 
 if TYPE_CHECKING:
@@ -77,6 +77,8 @@ _HEADER_STRUCT: Final = struct.Struct("<8sIIIIQQQ32s")  # exact 80 bytes
 _ENTRY_STRUCT: Final = struct.Struct("<QIHBBB7x4IQQI4x")  # exact 64 bytes
 _METADATA_LIMIT: Final = 16 * 2**20
 _MAX_TENSORS: Final = 250_000
+#: Most bytes of a shard's header that the fingerprint reads, the limit of the format itself.
+_SOURCE_HEADER_LIMIT: Final = 100 * 2**20
 _MAX_NDIM: Final = 4
 _CACHE_VARIABLE: Final = "AYAKA_CACHE_DIR"
 
@@ -138,6 +140,14 @@ def packed_cache_directory() -> Path:
     return Path(base) / "ayaka" / "packed"
 
 
+def _safetensors_header(path: Path) -> bytes:
+    """The header of a shard as it is stored; whoever loads the shard checks what it says."""
+    with path.open("rb") as handle:
+        prefix = handle.read(8)
+        length = int.from_bytes(prefix, "little")
+        return prefix + handle.read(min(length, _SOURCE_HEADER_LIMIT))
+
+
 def compute_source_fingerprint(
     directory: Path,
     *,
@@ -146,8 +156,9 @@ def compute_source_fingerprint(
 ) -> bytes:
     """Compute a fast deterministic 32-byte SHA-256 fingerprint of a safetensors directory.
 
-    Hashes ``config.json`` bytes together with sorted shard ``(name, size, mtime_ns)``,
-    compute dtype, quantization tag, and ``AYPK_VERSION`` in <2 ms without reading payloads.
+    Hashes ``config.json`` bytes together with sorted shard ``(name, size, mtime_ns)`` and header,
+    compute dtype, quantization tag, and ``AYPK_VERSION``. No payload is read: weights that were
+    changed in place, with the time of the file put back, go unnoticed.
     """
     h = hashlib.sha256()
     h.update(f"aypk-v{AYPK_VERSION}|{compute_dtype}|{quant_tag}\n".encode())
@@ -161,6 +172,7 @@ def compute_source_fingerprint(
         if shard.is_file():
             st = shard.stat()
             h.update(f"{shard.name}:{st.st_size}:{st.st_mtime_ns}\n".encode())
+            h.update(_safetensors_header(shard))
     return h.digest()
 
 
@@ -443,7 +455,11 @@ class AypkFile:
             prev = entry
         self.tensors: Mapping[str, AypkTensorEntry] = MappingProxyType(by_name)
 
-    def _map_file(self) -> mmap.mmap:
+    def map(self, *, random: bool = False) -> None:
+        """Map the file now. :meth:`read` does so on first use, which is for one thread only."""
+        self._map_file(random=random)
+
+    def _map_file(self, *, random: bool = False) -> mmap.mmap:
         if self._closed:
             raise ValueError(f"{self.path}: file is closed")
         if self._mapping is None:
@@ -455,7 +471,10 @@ class AypkFile:
             if len(mapping) != self.size:
                 mapping.close()
                 raise _bad(self.path, "AYPK file size changed after header was read")
-            advise_sequential(mapping)
+            if random:
+                advise_random(mapping)
+            else:
+                advise_sequential(mapping)
             self._mapping = mapping
         return self._mapping
 

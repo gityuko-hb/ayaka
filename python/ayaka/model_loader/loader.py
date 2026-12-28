@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import gc
 import logging
 import os
 import re
@@ -178,8 +179,9 @@ def _materialize_model(
 
     Returns the page-locked slabs that the experts are to be streamed into, or ``None`` when the
     experts have parameters of their own. The caller installs the slabs once they are filled.
-    When ``zero_copy_host=True`` and host tensors are not pinned, skips allocating full CPU
-    storage for those parameters so ``load_model_from_aypk`` can bind zero-copy ``mmap`` views.
+    When ``zero_copy_host=True`` and ``expert_pin_mode`` leaves the host tensors pageable, skips
+    allocating full CPU storage for those parameters so ``load_model_from_aypk`` can bind zero-copy
+    ``mmap`` views. Page-locked ones get their memory: a paged pool is far slower without it.
     """
     if target.type == "cpu" and not (offload_experts_to_cpu and model.quant_format is not None):
         if zero_copy_host:
@@ -257,11 +259,7 @@ def _materialize_model(
         for name, param in module.named_parameters(recurse=False)
         if id(param) in host_params or id(param) in expert_host_params
     )
-    pin_host = (
-        False
-        if zero_copy_host
-        else should_pin_host_experts(total_host_bytes, target.type == "cuda", expert_pin_mode)
-    )
+    pin_host = should_pin_host_experts(total_host_bytes, target.type == "cuda", expert_pin_mode)
     # Decided while the host RAM is still free: once the experts are read, they take up the very RAM
     # that the rule looks at. The pool pages the experts by this decision.
     for experts in routed_experts:
@@ -406,7 +404,7 @@ def load_model(
     loaded_from_pack = False
     pack_path: Path | None = None
     pack_sha: bytes | None = None
-    if source.pack_cache != "off":
+    if source.pack_cache != "off" and (placement is None or placement.is_resident):
         quant_tag = pack_quant_tag(quant, offload_experts=offload_experts_to_cpu)
         pack_path, pack_sha = aypk_cache_path(
             directory, compute_dtype=device.dtype, quant_tag=quant_tag
@@ -423,8 +421,9 @@ def load_model(
             zc_names = (
                 host_names if target.type != "cpu" else {n for n, _ in model.named_parameters()}
             )
+            slabs, rejected = None, False
             try:
-                _materialize_model(
+                slabs = _materialize_model(
                     model,
                     target,
                     offload_experts_to_cpu=offload_experts_to_cpu,
@@ -440,6 +439,8 @@ def load_model(
                     expected_source_sha256=pack_sha,
                     zero_copy_host_params=zc_names,
                 )
+                if slabs is not None:
+                    slabs.install()
                 model.tie_weights()
                 model.initialize_buffers()
                 loaded_from_pack = True
@@ -450,9 +451,14 @@ def load_model(
                 logger.warning(
                     "ignoring stale/invalid AYPK01 cache %s (%s); falling back to safetensors",
                     pack_path,
-                    exc,
+                    str(exc),  # a handler that keeps the record would keep the model through exc
                 )
+                rejected = True
                 model = _on_meta(directory, model_class, config, quant, backend, device.dtype)
+            if rejected:
+                # The slabs of the refused file may be most of the RAM: free them before new ones.
+                slabs = None
+                gc.collect()
         elif source.pack_cache == "require":
             raise ModelLoadError(
                 f"{directory}: pack_cache='require' but packed cache {pack_path} does not exist; "

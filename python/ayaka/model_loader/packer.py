@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import time
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
@@ -30,8 +32,9 @@ from ayaka.weights.aypk import (
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable
 
+    from ayaka.memory.weight_store import WeightStore
     from ayaka.models.base import CausalLM
-    from ayaka.weights.aypk import AypkPayload
+    from ayaka.weights.aypk import AypkPayload, AypkTensorEntry
     from ayaka.weights.quant import QuantFormat
 
 __all__ = [
@@ -49,6 +52,9 @@ type PackQuantMode = Literal["none", "rht-lut3"]
 PACK_QUANT_MODES: Final[tuple[PackQuantMode, ...]] = ("none", "rht-lut3")
 #: Name endings of the buffers that hold checkpoint data; every other buffer is computed.
 _PACKED_BUFFERS: Final = ("_scale", "lut3_codebook")
+
+#: Tensors of a packed file that are checked and copied at a time.
+_MAX_COPY_WORKERS: Final = 8
 
 logger = logging.getLogger(__name__)
 _UNWRITABLE: Final = "The given buffer is not writable"
@@ -311,64 +317,25 @@ def load_model_from_aypk(
 ) -> MmapLease | None:
     """Fill a materialized ``CausalLM`` directly from an ``AYPK01`` file.
 
-    Parameters named in ``zero_copy_host_params`` whose stored dtype and shape match the CPU
-    parameter are bound as zero-copy read-only ``mmap`` views (0 bytes copied), returning an
-    :class:`~ayaka.utils.mmap_utils.MmapLease` that keeps the mapping alive until shutdown.
+    Every tensor that is copied is checked against its checksum first, several at a time.
+    Parameters named in ``zero_copy_host_params`` whose stored dtype matches the pageable CPU
+    parameter are bound as zero-copy read-only ``mmap`` views instead. Nothing reads them here, so
+    they are not checked; the log says how many bytes that is. The returned
+    :class:`~ayaka.utils.mmap_utils.MmapLease` keeps the mapping alive until shutdown.
+
+    Raises:
+        ModelLoadError: If the file does not fit the model or a checksum does not match.
     """
     zero_copy_set = set(zero_copy_host_params)
     aypk = AypkFile(aypk_path, expected_source_sha256=expected_source_sha256)
-    used_zero_copy = False
     try:
-        param_map = dict(model.named_parameters())
-        buf_map = dict(model.named_buffers())
-        # The scales of 8-bit experts are buffers. Without them the weights would load and be wrong.
-        expected = set(param_map) | {n for n in buf_map if n.endswith(_PACKED_BUFFERS)}
-        missing = sorted(expected.difference(aypk.tensors))
-        if missing:
-            raise ModelLoadError(
-                f"{aypk_path}: missing {len(missing)} parameter(s): {missing[:8]}",
-                context={"missing": missing},
+        mapped = _fill_from_aypk(model, aypk, zero_copy_set)
+        if mapped:
+            logger.info(
+                "%s: %d bytes stay mapped from the file, without a check of their checksums",
+                aypk_path,
+                mapped,
             )
-        ordered = sorted(aypk.tensors.values(), key=lambda e: e.offset)
-        with torch.no_grad(), warnings.catch_warnings():
-            warnings.filterwarnings("ignore", message=_UNWRITABLE, category=UserWarning)
-            for entry in ordered:
-                target_t: torch.Tensor | None = param_map.get(entry.name)
-                is_param = target_t is not None
-                if target_t is None:
-                    target_t = buf_map.get(entry.name)
-                if target_t is None:
-                    continue
-                stored_dt = cast("torch.dtype", entry.dtype.torch_dtype)
-                if tuple(target_t.shape) != entry.shape:
-                    raise ModelLoadError(
-                        f"{aypk_path}: {entry.name} shape {list(entry.shape)} disagrees with "
-                        f"expected {list(target_t.shape)}",
-                        context={"parameter": entry.name},
-                    )
-                if entry.nbytes == 0:
-                    continue
-                view = aypk.read(entry.name)
-                src = torch.frombuffer(view, dtype=stored_dt).reshape(entry.shape)
-                if (
-                    is_param
-                    and entry.name in zero_copy_set
-                    and target_t.device.type == "cpu"
-                    and not target_t.is_pinned()
-                ):
-                    if target_t.dtype == stored_dt:
-                        _set_parameter_by_name(model, entry.name, src)
-                        used_zero_copy = True
-                    else:
-                        converted = src.to(dtype=target_t.dtype)
-                        del src
-                        view.release()
-                        _set_parameter_by_name(model, entry.name, converted)
-                else:
-                    target_t.copy_(src)
-                    del src
-                    view.release()
-        if used_zero_copy:
             lease = MmapLease([aypk.detach_mapping()])
             cast("Any", model)._aypk_mmap_lease = lease
             return lease
@@ -378,3 +345,84 @@ def load_model_from_aypk(
         with contextlib.suppress(BufferError):
             aypk.close()
         raise
+
+
+def _fill_from_aypk(model: CausalLM, aypk: AypkFile, zero_copy_set: set[str]) -> int:
+    """Copy or map every tensor of ``aypk`` that ``model`` has; the bytes that were mapped."""
+    targets: dict[str, torch.Tensor] = dict(model.named_parameters())
+    # The scales of 8-bit experts are buffers. Without them the weights would load and be wrong.
+    targets |= {n: b for n, b in model.named_buffers() if n.endswith(_PACKED_BUFFERS)}
+    store = model.weight_store
+    in_store = frozenset[str]() if store is None else store.parameters
+    missing = sorted((targets.keys() | in_store).difference(aypk.tensors))
+    if missing:
+        raise ModelLoadError(
+            f"{aypk.path}: missing {len(missing)} parameter(s): {missing[:8]}",
+            context={"missing": missing},
+        )
+    copies: list[tuple[AypkTensorEntry, torch.Tensor | None]] = []
+    mapped = 0
+    with torch.no_grad(), warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=_UNWRITABLE, category=UserWarning)
+        for entry in sorted(aypk.tensors.values(), key=lambda e: e.offset):
+            target = targets.get(entry.name)
+            if entry.name in in_store:
+                target = None  # the store knows where its rows go
+            elif target is None:
+                continue
+            elif tuple(target.shape) != entry.shape:
+                raise ModelLoadError(
+                    f"{aypk.path}: {entry.name} shape {list(entry.shape)} disagrees with "
+                    f"expected {list(target.shape)}",
+                    context={"parameter": entry.name},
+                )
+            if entry.nbytes == 0:
+                continue
+            stored = cast("torch.dtype", entry.dtype.torch_dtype)
+            if (
+                target is not None
+                and isinstance(target, torch.nn.Parameter)
+                and entry.name in zero_copy_set
+                and target.device.type == "cpu"
+                and not target.is_pinned()
+            ):
+                if target.dtype == stored:
+                    aypk.map(random=True)
+                    view = torch.frombuffer(aypk.read(entry.name), dtype=stored)
+                    _set_parameter_by_name(model, entry.name, view.reshape(entry.shape))
+                    mapped += entry.nbytes
+                    continue
+                # Converted, so it needs memory: the parameter may be a placeholder without any.
+                target = torch.empty(entry.shape, dtype=target.dtype)
+                _set_parameter_by_name(model, entry.name, target)
+            copies.append((entry, target))
+
+        def copy(entry: AypkTensorEntry, target: torch.Tensor | None) -> None:
+            if not aypk.verify_crc32(entry.name):
+                raise ModelLoadError(
+                    f"{aypk.path}: the bytes of {entry.name} do not match their checksum",
+                    context={"path": str(aypk.path), "parameter": entry.name},
+                )
+            view = aypk.read(entry.name)
+            source = torch.frombuffer(view, dtype=cast("torch.dtype", entry.dtype.torch_dtype))
+            with torch.no_grad():
+                if target is None:
+                    cast("WeightStore", store).write_rows(
+                        entry.name, 0, source.reshape(entry.shape)
+                    )
+                else:
+                    target.copy_(source.reshape(entry.shape))
+            del source
+            view.release()
+
+        aypk.map()  # once, before several threads ask for it
+        workers = min(_MAX_COPY_WORKERS, os.cpu_count() or 1, max(1, len(copies)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(copy, *item) for item in copies]
+            try:
+                for future in futures:
+                    future.result()
+            except BaseException:
+                pool.shutdown(wait=True, cancel_futures=True)
+                raise
+    return mapped

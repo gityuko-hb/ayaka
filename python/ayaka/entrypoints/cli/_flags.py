@@ -398,8 +398,10 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         "--pack-cache",
         choices=("off", "auto", "require"),
         default="off",
-        help="use 4 KiB-aligned AYPK01 local packed cache for zero-copy mmap startup: "
-        "off (safetensors), auto (reuse or pack on first load), require (fail if missing) (off)",
+        help="start from a local AYPK01 file of the packed weights: off (safetensors), auto (reuse "
+        "or pack on first load), require (fail if missing). Offloaded experts are read into "
+        "page-locked RAM or, where --expert-pin-mode keeps them pageable, mapped from the file "
+        "(off)",
     )
     where.add_argument(
         "--host-kv",

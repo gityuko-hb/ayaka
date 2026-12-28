@@ -11,7 +11,24 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from types import TracebackType
 
-__all__ = ["MmapLease", "advise_sequential", "advise_willneed"]
+__all__ = ["MmapLease", "advise_random", "advise_sequential", "advise_willneed"]
+
+
+def advise_random(mapping: mmap.mmap) -> bool:
+    """Hint to the OS virtual memory subsystem that ``mapping`` will be accessed randomly.
+
+    Returns ``True`` when ``madvise(MADV_RANDOM)`` succeeded, ``False`` on platforms
+    without ``mmap.madvise`` (such as Windows) or if the OS declined the hint.
+    """
+    madvise = getattr(mapping, "madvise", None)
+    flag = getattr(mmap, "MADV_RANDOM", None)
+    if madvise is None or flag is None:
+        return False
+    try:
+        madvise(flag)
+    except OSError:
+        return False
+    return True
 
 
 def advise_sequential(mapping: mmap.mmap) -> bool:
