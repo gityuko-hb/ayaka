@@ -224,3 +224,55 @@ def test_the_pool_takes_the_slab_as_it_is(tmp_path: Path, monkeypatch: pytest.Mo
         assert slab.is_pinned()
         block.attach_paged_pool(pool, layer_id=layer)
         assert block.experts.host_slab is slab
+
+
+@pytest.mark.unit
+def test_weight_store_concurrent_write_rows(tmp_path: Path) -> None:
+    """Concurrent writes match on both the same-dtype memmove path and dtype conversion path."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    directory = write_random_checkpoint(tmp_path, "hybrid_moe", stacked=False, dtype=torch.bfloat16)
+    source = ModelSourceConfig(str(directory), offline=True)
+    _, model = describe_model(source, DeviceConfig(dtype=DType.FP32))
+    slabs = ExpertSlabs(model, allocate=_pageable)
+    store = model.weight_store
+    assert store is not None
+    param_name = sorted(
+        n for n, _ in model.named_parameters() if store.holds(n) and n.endswith(".gate_up_proj")
+    )[0]
+    param_meta = dict(model.named_parameters())[param_name]
+    rows, cols = int(param_meta.shape[0]), int(param_meta.shape[1])
+    torch.manual_seed(7)
+    fp32_data = torch.randn(rows, cols, dtype=torch.float32)
+    fp16_data = fp32_data.to(torch.float16)
+    chunks = [(r, min(r + 8, rows)) for r in range(0, rows, 8)]
+
+    def write_all(data: Any) -> None:
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            list(
+                ex.map(
+                    lambda span: store.write_rows(param_name, span[0], data[span[0] : span[1]]),
+                    chunks,
+                )
+            )
+
+    write_all(fp32_data)
+    slabs.install()
+    block = _blocks(model)[0]
+    got_fast = block.experts.stacked()[0].reshape(rows, cols).clone()
+    assert torch.equal(got_fast, fp32_data)
+
+    # Re-create to exercise dtype-converting fallback path (FP16 -> FP32).
+    _, model2 = describe_model(source, DeviceConfig(dtype=DType.FP32))
+    slabs2 = ExpertSlabs(model2, allocate=_pageable)
+    store2 = model2.weight_store
+    assert store2 is not None
+
+    def write_fp16(span: tuple[int, int]) -> None:
+        store2.write_rows(param_name, span[0], fp16_data[span[0] : span[1]])
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        list(ex.map(write_fp16, chunks))
+    slabs2.install()
+    got_conv = _blocks(model2)[0].experts.stacked()[0].reshape(rows, cols)
+    assert torch.equal(got_conv, fp16_data.to(torch.float32))

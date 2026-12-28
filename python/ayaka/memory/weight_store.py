@@ -11,6 +11,7 @@ The store knows units and byte ranges, not what they are for. Dense layers and e
 
 from __future__ import annotations
 
+import ctypes
 import os
 import threading
 import time
@@ -213,12 +214,14 @@ class WeightStore:
             raise ValueError(f"{unit} is owned by {tier.value} or does not fit the memory given")
         self._slabs[unit] = memory
 
+    def _slice(self, unit: WeightUnit, memory: torch.Tensor, position: int) -> torch.Tensor:
+        part = unit.slices[position]
+        offset = unit.offsets[position]
+        dtype, width = self._widths[part.parameter]
+        return memory[offset : offset + part.nbytes].view(dtype).view(part.rows, width)
+
     def _slices(self, unit: WeightUnit, memory: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        views: list[torch.Tensor] = []
-        for part, offset in zip(unit.slices, unit.offsets, strict=True):
-            dtype, width = self._widths[part.parameter]
-            views.append(memory[offset : offset + part.nbytes].view(dtype).view(part.rows, width))
-        return tuple(views)
+        return tuple(self._slice(unit, memory, position) for position in range(len(unit.slices)))
 
     def views(self, unit: str, memory: torch.Tensor) -> tuple[torch.Tensor, ...]:
         """The slices of ``unit`` as matrices over ``memory``, which holds or will hold a copy."""
@@ -243,8 +246,10 @@ class WeightStore:
 
         Rows that stay in the file are skipped, and not even read when ``tensor`` is mapped.
         """
-        _, width = self._widths[parameter]
+        dtype, width = self._widths[parameter]
         rows = tensor.reshape(-1, width)
+        row_bytes = width * dtype.itemsize
+        same_cpu = rows.device.type == "cpu" and rows.dtype == dtype and rows.is_contiguous()
         owners = self._rows[parameter]
         end = start + int(rows.shape[0])
         at = max(0, bisect_right(owners, start, key=lambda owner: owner[0]) - 1)
@@ -253,8 +258,18 @@ class WeightStore:
             unit, tier = self._units[name]
             low, high = max(start, first), min(end, first + unit.slices[position].rows)
             if tier is not WeightTier.FILE and low < high:
-                target = self._slices(unit, self._slabs[name])[position]
-                target[low - first : high - first].copy_(rows[low - start : high - start])
+                if tier is WeightTier.HOST and same_cpu:
+                    slab = self._slabs[name]
+                    dst_off = unit.offsets[position] + (low - first) * row_bytes
+                    src_off = (low - start) * row_bytes
+                    ctypes.memmove(
+                        slab.data_ptr() + dst_off,
+                        rows.data_ptr() + src_off,
+                        (high - low) * row_bytes,
+                    )
+                else:
+                    target = self._slice(unit, self._slabs[name], position)
+                    target[low - first : high - first].copy_(rows[low - start : high - start])
             at += 1
 
     def read_into(self, unit: str, memory: torch.Tensor) -> None:

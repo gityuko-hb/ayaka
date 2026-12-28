@@ -235,16 +235,51 @@ class _PinnedHostBuffer:
                 native_pool.free_pinned_host(ptr)
 
 
+class _HugePagePinnedBuffer:
+    """Owns a CUDA-registered hugepage slab for ``numpy`` / ``torch.from_numpy``."""
+
+    __slots__ = ("__array_interface__", "_handle", "_ptr", "nbytes")
+
+    def __init__(self, handle: int, ptr: int, nbytes: int) -> None:
+        self._handle = handle
+        self._ptr = ptr
+        self.nbytes = nbytes
+        self.__array_interface__: dict[str, Any] = {
+            "shape": (nbytes,),
+            "typestr": "|u1",
+            "data": (ptr, False),
+            "version": 3,
+        }
+
+    def __del__(self) -> None:
+        handle = getattr(self, "_handle", 0)
+        if handle:
+            self._handle = 0
+            self._ptr = 0
+            with contextlib.suppress(Exception):
+                from ayaka.memory import _native_paged_pool as native_pool
+
+                native_pool.free_hugepage_pinned_host(handle)
+
+
 def alloc_pinned_slab(rows: int, slab_bytes: int) -> torch.Tensor:
     """``[rows, slab_bytes]`` bytes, page-locked where the host allows it."""
     total_bytes = rows * slab_bytes
     from ayaka.memory import _native_paged_pool as native_pool
 
     if total_bytes > 0 and native_pool.is_available():
+        import numpy as np
+
+        if total_bytes >= 4096:
+            hp = native_pool.alloc_hugepage_pinned_host(total_bytes)
+            if hp is not None:
+                handle, ptr = hp
+                buf_hp = _HugePagePinnedBuffer(handle, ptr, total_bytes)
+                arr_hp = np.asarray(buf_hp, dtype=np.uint8)
+                tensor_hp: torch.Tensor = cast("Any", torch).from_numpy(arr_hp)
+                return tensor_hp.view(rows, slab_bytes)
         ptr = native_pool.alloc_pinned_host(total_bytes)
         if ptr:
-            import numpy as np
-
             buf = _PinnedHostBuffer(ptr, total_bytes)
             arr = np.asarray(buf, dtype=np.uint8)
             tensor: torch.Tensor = cast("Any", torch).from_numpy(arr)
