@@ -35,7 +35,12 @@ from ayaka.configs.host_memory import (
     WeightResidencyMode,
 )
 from ayaka.configs.model import RopeScaling
-from ayaka.configs.model_source import ModelSourceConfig, PackCacheMode, PackVerifyMode
+from ayaka.configs.model_source import (
+    DirectIoMode,
+    ModelSourceConfig,
+    PackCacheMode,
+    PackVerifyMode,
+)
 from ayaka.configs.scheduler import SchedulerBackendName, SchedulerConfig
 from ayaka.configs.speculative import (
     SpeculativeConfig,
@@ -399,6 +404,7 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
             offline=args.offline,
             pack_cache=cast("PackCacheMode", getattr(args, "pack_cache", "off")),
             pack_verify=cast("PackVerifyMode", getattr(args, "pack_verify", "auto")),
+            direct_io=cast("DirectIoMode", getattr(args, "direct_io", "auto")),
         ),
         device=device_cfg,
         cache=cache,

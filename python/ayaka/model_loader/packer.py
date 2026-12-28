@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from collections.abc import Collection, Iterable
 
     from ayaka.configs.host_memory import WeightResidencyMode
-    from ayaka.configs.model_source import PackVerifyMode
+    from ayaka.configs.model_source import DirectIoMode, PackVerifyMode
     from ayaka.memory.weight_store import WeightStore
     from ayaka.models.base import CausalLM
     from ayaka.weights.aypk import AypkPayload, AypkTensorEntry
@@ -329,13 +329,15 @@ def load_model_from_aypk(
     zero_copy_host_params: Collection[str] = (),
     pack_verify: PackVerifyMode = "auto",
     weight_residency: WeightResidencyMode = "auto",
+    direct_io: DirectIoMode = "auto",
 ) -> MmapLease | None:
     """Fill a materialized ``CausalLM`` directly from an ``AYPK01`` file.
 
     ``pack_verify`` controls CRC32 checks: ``"auto"`` checks every copied tensor, ``"header"``
     skips payload checksums, and ``"full"`` verifies every tensor including zero-copy ``mmap``
     views before returning the lease. ``weight_residency`` chooses random-access ``mmap``
-    (``"mmap"``) or bounded sliding-window read-ahead (``"prefetch"``).
+    (``"mmap"``) or bounded sliding-window read-ahead (``"prefetch"``). ``direct_io`` selects
+    4 KiB-aligned direct reads (``"auto"``, ``"on"``, or ``"off"``) for copied payloads.
     The returned :class:`~ayaka.utils.mmap_utils.MmapLease` keeps the mapping alive until shutdown.
 
     Raises:
@@ -351,6 +353,7 @@ def load_model_from_aypk(
             zero_copy_set,
             pack_verify=pack_verify,
             weight_residency=weight_residency,
+            direct_io=direct_io,
             slab_regions_out=slab_regions,
         )
         if mapped:
@@ -411,6 +414,7 @@ def _fill_from_aypk(
     *,
     pack_verify: PackVerifyMode = "auto",
     weight_residency: WeightResidencyMode = "auto",
+    direct_io: DirectIoMode = "auto",
     slab_regions_out: list[tuple[int, int, int]] | None = None,
 ) -> int:
     """Copy or map every tensor of ``aypk`` that ``model`` has; the bytes that were mapped."""
@@ -554,7 +558,11 @@ def _fill_from_aypk(
             advise_willneed(mapping, entry.offset, entry.nbytes)
         advise_normal(mapping)
 
-    with ShardFile(aypk.path, size=aypk.size) as file:
+    from ayaka.model_loader.loader import resolve_direct_io
+
+    copy_bytes = sum(entry.nbytes for entry, _ in copies)
+    use_direct, drop_cache = resolve_direct_io(direct_io, copy_bytes)
+    with ShardFile(aypk.path, size=aypk.size, direct=use_direct, drop_cache=drop_cache) as file:
 
         def copy(item: tuple[AypkTensorEntry, torch.Tensor | None], buffer: torch.Tensor) -> None:
             entry, target = item
@@ -610,5 +618,6 @@ def _fill_from_aypk(
             copy,
             buffer_bytes=min(STRIPE_BYTES, max((entry.nbytes for entry, _ in copies), default=0)),
             page_locked=any(target is not None and target.is_cuda for _, target in copies),
+            direct=use_direct,
         )
     return mapped

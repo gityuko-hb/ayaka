@@ -69,7 +69,7 @@ if TYPE_CHECKING:
 
     from ayaka.configs.device import DeviceConfig
     from ayaka.configs.host_memory import ExpertPinMode, WeightResidencyMode
-    from ayaka.configs.model_source import ModelSourceConfig
+    from ayaka.configs.model_source import DirectIoMode, ModelSourceConfig
     from ayaka.layers.ffn.moe import StackedExperts
     from ayaka.memory.placement import WeightPlacement
     from ayaka.models.base import CausalLM
@@ -104,6 +104,22 @@ _AUTO_PIN_MAX_FRACTION: Final = 0.65
 _AUTO_PIN_MAX_UNKNOWN_HOST_BYTES: Final = 8 * 2**30
 #: Minimum total payload before several threads read it (avoids tiny-model overhead).
 _PARALLEL_STREAM_MIN_BYTES: Final = 64 * 2**20
+
+
+#: Minimum total load size before ``direct_io="auto"`` enables O_DIRECT + cache eviction.
+_DIRECT_IO_AUTO_MIN_BYTES: Final = 2**30
+
+
+def resolve_direct_io(mode: DirectIoMode, total_bytes: int) -> tuple[bool, bool]:
+    """Return ``(use_direct, drop_cache)`` for a load of ``total_bytes`` bytes."""
+    if mode == "on":
+        return (True, True)
+    if mode == "off" or total_bytes < _DIRECT_IO_AUTO_MIN_BYTES:
+        return (False, False)
+    avail = host_available_bytes()
+    if avail is None or total_bytes > int(avail * 0.5):
+        return (True, True)
+    return (False, False)
 
 
 def should_pin_host_experts(
@@ -450,6 +466,7 @@ def load_model(
                     zero_copy_host_params=zc_names,
                     pack_verify=source.pack_verify,
                     weight_residency=weight_residency,
+                    direct_io=source.direct_io,
                 )
                 if slabs is not None:
                     slabs.install()
@@ -483,7 +500,9 @@ def load_model(
         placed = PlacedWeights(model, placement, bound, target)
         model.tie_weights()
         model.initialize_buffers()
-        _stream(model, bound, manifest=manifest, max_workers=max_workers)
+        _stream(
+            model, bound, manifest=manifest, max_workers=max_workers, direct_io=source.direct_io
+        )
         placed.install()
     elif not loaded_from_pack:
         bound, manifest = _bind(model, directory)
@@ -512,7 +531,14 @@ def load_model(
             except OSError as exc:
                 logger.warning("could not start AYPK01 Tee-Pack %s: %s", pack_path, exc)
         try:
-            _stream(model, bound, manifest=manifest, max_workers=max_workers, tee=tee)
+            _stream(
+                model,
+                bound,
+                manifest=manifest,
+                max_workers=max_workers,
+                tee=tee,
+                direct_io=source.direct_io,
+            )
         except BaseException:
             if tee is not None:
                 tee.abort()
@@ -802,6 +828,42 @@ def _quant_label(model: CausalLM) -> str:
     return "" if quant is None else f" with {quant.producer} {quant.name} quantization"
 
 
+def _collect_finalize_modules(
+    model: CausalLM,
+    stripes: list[Stripe],
+    targets: Mapping[str, tuple[str, int, int] | None],
+) -> tuple[dict[str, tuple[int, Any]], dict[int, int]]:
+    """Map parameter names to CUDA W4A16 ``Linear`` modules and count pieces per module."""
+    from ayaka.layers.linear import Linear
+    from ayaka.layers.quantization.w4a16 import W4A16Method
+
+    param_to_mod: dict[str, tuple[int, Linear]] = {}
+    for mod_name, mod in cast("Iterable[tuple[str, torch.nn.Module]]", model.named_modules()):
+        if not isinstance(mod, Linear):
+            continue
+        if not isinstance(mod.method, W4A16Method) or mod.weight_scale is None:
+            continue
+        if not mod.weight.is_cuda or mod._runtime_packing == "marlin":  # pyright: ignore[reportPrivateUsage]
+            continue
+        mod_id = id(mod)
+        for suffix in ("weight", "weight_scale", "weight_zero_point"):
+            pname = f"{mod_name}.{suffix}" if mod_name else suffix
+            param_to_mod[pname] = (mod_id, mod)
+            for part_name, _ in model.stored_parts(pname):
+                param_to_mod[part_name] = (mod_id, mod)
+    if not param_to_mod:
+        return {}, {}
+    remaining: dict[int, int] = {}
+    for stripe in stripes:
+        for piece in stripe.pieces:
+            target = targets.get(piece.name)
+            t_name = target[0] if target is not None else piece.name
+            entry = param_to_mod.get(t_name)
+            if entry is not None:
+                remaining[entry[0]] = remaining.get(entry[0], 0) + 1
+    return param_to_mod, remaining
+
+
 def _stream(
     model: CausalLM,
     bound: Mapping[str, TensorRef],
@@ -809,6 +871,7 @@ def _stream(
     manifest: WeightManifest | None = None,
     max_workers: int | None = None,
     tee: TeePackWriter | None = None,
+    direct_io: DirectIoMode = "auto",
 ) -> None:
     """Copy every bound tensor to the memory that owns it, reading several stripes at a time."""
     started = time.monotonic()
@@ -853,14 +916,36 @@ def _stream(
         rows = stored_view(stored, dtype, (piece.nbytes // row_bytes, width))
         model.write_rows(parameter, first + piece.start // row_bytes, rows)
 
+    param_to_mod, finalize_remaining = _collect_finalize_modules(model, stripes, targets)
+    finalize_stream: Any = None
+    finalize_device: torch.device | None = None
+    if finalize_remaining:
+        first_mod = next(
+            mod for mod_id, mod in param_to_mod.values() if mod_id in finalize_remaining
+        )
+        finalize_device = first_mod.weight.device
+        if (
+            finalize_device is not None
+            and finalize_device.type == "cuda"
+            and torch.cuda.is_available()
+        ):
+            finalize_stream = torch.cuda.Stream(device=finalize_device)
+
     # One thread copies non-store tensors while the others read. WeightStore writes copy straight
     # into their host slabs with memmove, so they run in parallel without contending on this lock.
     copying = threading.Lock()
+    finalize_lock = threading.Lock()
     total = sum(stripe.nbytes for stripe in stripes)
+    use_direct, drop_cache = resolve_direct_io(direct_io, total)
     if max_workers is None and total < _PARALLEL_STREAM_MIN_BYTES:
         max_workers = 1
     with contextlib.ExitStack() as stack:
-        files = {path: stack.enter_context(ShardFile(path, size=sizes[path])) for path in sizes}
+        files = {
+            path: stack.enter_context(
+                ShardFile(path, size=sizes[path], direct=use_direct, drop_cache=drop_cache)
+            )
+            for path in sizes
+        }
 
         def load(stripe: Stripe, buffer: torch.Tensor) -> None:
             memory = read_bytes(files[stripe.path], stripe.offset, stripe.nbytes, buffer)
@@ -877,10 +962,46 @@ def _stream(
                     )
                 if not copy_direct(piece, memory, at):
                     deferred.append(piece)
+            to_finalize: list[tuple[Any, Any, Any]] = []
             if deferred:
                 with copying:
                     for piece in deferred:
                         copy_other(piece, memory, piece.offset - stripe.offset)
+                        if finalize_remaining:
+                            target = targets.get(piece.name)
+                            t_name = target[0] if target is not None else piece.name
+                            entry = param_to_mod.get(t_name)
+                            if entry is not None:
+                                mod_id, mod = entry
+                                left = finalize_remaining.get(mod_id, 0) - 1
+                                finalize_remaining[mod_id] = left
+                                if left == 0:
+                                    if finalize_stream is not None and finalize_device is not None:
+                                        copy_stream = torch.cuda.current_stream(finalize_device)
+                                        ready_event = torch.cuda.Event()
+                                        ready_event.record(copy_stream)
+                                        to_finalize.append((mod, copy_stream, ready_event))
+                                    else:
+                                        to_finalize.append((mod, None, None))
+            if to_finalize:
+                with finalize_lock:
+                    for mod, copy_stream, ready_event in to_finalize:
+                        if (
+                            finalize_stream is not None
+                            and copy_stream is not None
+                            and ready_event is not None
+                        ):
+                            for old_t in (mod.weight, mod.weight_scale, mod.weight_zero_point):
+                                if old_t is not None and old_t.is_cuda:
+                                    old_t.record_stream(finalize_stream)
+                            with torch.cuda.stream(finalize_stream):
+                                finalize_stream.wait_event(ready_event)
+                                mod.finalize_weights()
+                            for new_t in (mod.weight, mod.weight_scale, mod.weight_zero_point):
+                                if new_t is not None and new_t.is_cuda:
+                                    new_t.record_stream(copy_stream)
+                        else:
+                            mod.finalize_weights()
 
         workers = for_each_with_buffer(
             stripes,
@@ -888,13 +1009,19 @@ def _stream(
             buffer_bytes=min(STRIPE_BYTES, max((stripe.nbytes for stripe in stripes), default=0)),
             page_locked=any(parameter.is_cuda for parameter in model.parameters()),
             max_workers=max_workers,
+            direct=use_direct,
         )
+    if finalize_stream is not None and finalize_device is not None:
+        torch.cuda.current_stream(finalize_device).wait_stream(finalize_stream)
+    backends = sorted({f.io_backend for f in files.values()})
     logger.debug(
-        "copied %d tensors from %d file(s) in %d stripe(s) (%d reader(s)), %d bytes in %.2fs",
+        "copied %d tensors from %d file(s) in %d stripe(s) (%d reader(s), io=%s), "
+        "%d bytes in %.2fs",
         len(bound),
         len(sizes),
         len(stripes),
         workers,
+        ",".join(backends),
         total,
         time.monotonic() - started,
     )

@@ -14,6 +14,7 @@
 #include <stddef.h>
 #include <string.h>
 #include <algorithm>
+#include <mutex>
 #include <new>
 #include <vector>
 
@@ -166,6 +167,7 @@ struct ArenaHandle {
     bool ring_has_write = false;
     bool has_reg_file = false;
     bool has_reg_buf = false;
+    bool read_only = false;
     uintptr_t reg_slab_base = 0;
     uint64_t reg_slab_bytes = 0;
     uint64_t reg_chunk_bytes = kMaxRegBufChunk;
@@ -383,6 +385,93 @@ AYAKA_API int32_t ayaka_arena_open(
     return 0;
 }
 
+AYAKA_API int32_t ayaka_arena_open_readonly(
+    const char* path,
+    uint32_t queue_depth,
+    int32_t use_direct,
+    void** handle_out
+) {
+    if (!path || !handle_out) {
+        return -1;
+    }
+    if (queue_depth < 16u) queue_depth = 16u;
+    if (queue_depth > 1024u) queue_depth = 1024u;
+
+    const DWORD base_flags = FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
+    HANDLE fh = INVALID_HANDLE_VALUE;
+    if (use_direct != 0) {
+        fh = CreateFileA(
+            path,
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            nullptr,
+            OPEN_EXISTING,
+            base_flags | FILE_FLAG_NO_BUFFERING,
+            nullptr
+        );
+    }
+    if (fh == INVALID_HANDLE_VALUE) {
+        fh = CreateFileA(
+            path,
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            nullptr,
+            OPEN_EXISTING,
+            base_flags,
+            nullptr
+        );
+    }
+    if (fh == INVALID_HANDLE_VALUE) {
+        return -2;
+    }
+
+    LARGE_INTEGER cur_size{};
+    if (!GetFileSizeEx(fh, &cur_size) || cur_size.QuadPart < 0) {
+        CloseHandle(fh);
+        return -3;
+    }
+
+    ArenaHandle* h = new (std::nothrow) ArenaHandle{};
+    if (!h) {
+        CloseHandle(fh);
+        return -4;
+    }
+    h->file = fh;
+    h->total_bytes = static_cast<uint64_t>(cur_size.QuadPart);
+    h->queue_depth = queue_depth;
+    h->read_only = true;
+    for (uint32_t i = 0; i < kMaxOverlappedBatch; ++i) {
+        h->events[i] = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+        if (!h->events[i]) {
+            ayaka_arena_close(h);
+            return -5;
+        }
+    }
+
+    ArenaIoRingApi& api = get_arena_ioring();
+    if (api.has_read) {
+        IORING_CREATE_FLAGS_DYN flags{0u, 0u};
+        if (SUCCEEDED(api.create_fn(IORING_VERSION_1_DYN, flags, queue_depth, queue_depth, &h->ring)) && h->ring) {
+            h->ring_has_write = false;
+            if (api.reg_files_fn) {
+                HANDLE handles[1] = {h->file};
+                if (SUCCEEDED(api.reg_files_fn(h->ring, 1u, handles, 0xF11Eu))) {
+                    uint32_t submitted = 0;
+                    if (SUCCEEDED(api.submit_fn(h->ring, 1u, INFINITE, &submitted))) {
+                        IORING_CQE_DYN cqe{};
+                        if (SUCCEEDED(api.pop_fn(h->ring, &cqe)) && SUCCEEDED(cqe.ResultCode)) {
+                            h->has_reg_file = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    *handle_out = h;
+    return 0;
+}
+
 AYAKA_API int32_t ayaka_arena_register_buffer(
     void* handle,
     void* slab_ptr,
@@ -487,6 +576,9 @@ AYAKA_API int32_t ayaka_arena_submit_batch(
     ordered.reserve(count);
     for (uint32_t i = 0; i < count; ++i) {
         const AyakaIoBatchDesc& d = descs[i];
+        if (h->read_only && d.op != 0u) {
+            return -5;
+        }
         if (!d.host_buf || d.nbytes == 0 ||
             (d.arena_offset & (kPageAlign - 1ULL)) != 0 ||
             (d.nbytes & (kPageAlign - 1u)) != 0 ||
@@ -672,8 +764,10 @@ struct ArenaHandle {
     uint64_t total_bytes = 0;
     uint32_t queue_depth = 256u;
     bool direct = false;
+    bool read_only = false;
 #ifdef AYAKA_HAS_LINUX_IO_URING
     LinuxUringState uring{};
+    std::mutex uring_mu;
 #endif
 };
 
@@ -744,6 +838,55 @@ AYAKA_API int32_t ayaka_arena_open(
     return 0;
 }
 
+AYAKA_API int32_t ayaka_arena_open_readonly(
+    const char* path,
+    uint32_t queue_depth,
+    int32_t use_direct,
+    void** handle_out
+) {
+    if (!path || !handle_out) {
+        return -1;
+    }
+    if (queue_depth < 16u) queue_depth = 16u;
+    if (queue_depth > 1024u) queue_depth = 1024u;
+    bool direct = false;
+    int fd = -1;
+#ifdef O_DIRECT
+    if (use_direct != 0) {
+        fd = ::open(path, O_RDONLY | O_DIRECT);
+        if (fd >= 0) {
+            direct = true;
+        }
+    }
+#endif
+    if (fd < 0) {
+        fd = ::open(path, O_RDONLY);
+    }
+    if (fd < 0) {
+        return -2;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size < 0) {
+        ::close(fd);
+        return -3;
+    }
+    ArenaHandle* h = new (std::nothrow) ArenaHandle{};
+    if (!h) {
+        ::close(fd);
+        return -4;
+    }
+    h->fd = fd;
+    h->total_bytes = static_cast<uint64_t>(st.st_size);
+    h->queue_depth = queue_depth;
+    h->direct = direct;
+    h->read_only = true;
+#ifdef AYAKA_HAS_LINUX_IO_URING
+    linux_uring_init(h->uring, fd, queue_depth);
+#endif
+    *handle_out = h;
+    return 0;
+}
+
 AYAKA_API int32_t ayaka_arena_register_buffer(
     void* handle,
     void* slab_ptr,
@@ -805,6 +948,9 @@ AYAKA_API int32_t ayaka_arena_submit_batch(
     ordered.reserve(count);
     for (uint32_t i = 0; i < count; ++i) {
         const AyakaIoBatchDesc& d = descs[i];
+        if (h->read_only && d.op != 0u) {
+            return -5;
+        }
         if (!d.host_buf || d.nbytes == 0 ||
             (d.arena_offset & (kPageAlign - 1ULL)) != 0 ||
             (d.nbytes & (kPageAlign - 1u)) != 0 ||
@@ -819,6 +965,7 @@ AYAKA_API int32_t ayaka_arena_submit_batch(
 
 #ifdef AYAKA_HAS_LINUX_IO_URING
     if (h->uring.ring_fd >= 0) {
+        std::lock_guard<std::mutex> guard(h->uring_mu);
         LinuxUringState& u = h->uring;
         const uint32_t mask = *u.sq_ring_mask;
         const uint32_t cq_mask = *u.cq_ring_mask;

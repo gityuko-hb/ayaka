@@ -322,9 +322,11 @@ class TestCorruptCheckpoints:
         model = _in_memory(hf_state(config, seed=14))
         file = tmp_path / "model.safetensors"
 
-        def grow_then_open(path: Path, *, size: int) -> ShardFile:
+        def grow_then_open(
+            path: Path, *, size: int, direct: bool = False, drop_cache: bool = False
+        ) -> ShardFile:
             file.write_bytes(file.read_bytes() + b"\0")
-            return ShardFile(path, size=size)
+            return ShardFile(path, size=size, direct=direct, drop_cache=drop_cache)
 
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(loader, "ShardFile", grow_then_open)

@@ -40,8 +40,10 @@ if TYPE_CHECKING:
         recommended_yarn_scaling,
     )
     from ayaka.configs.model_source import (
+        SUPPORTED_DIRECT_IO_MODES,
         SUPPORTED_PACK_CACHE_MODES,
         SUPPORTED_PACK_VERIFY_MODES,
+        DirectIoMode,
         ModelSourceConfig,
         ModelTrustPolicy,
         PackCacheMode,
@@ -94,6 +96,7 @@ __all__ = [
     "REMOVED_FLAGS",
     "SPECULATIVE_CONTROLLERS",
     "SPECULATIVE_METHODS",
+    "SUPPORTED_DIRECT_IO_MODES",
     "SUPPORTED_EXPERT_PIN_MODES",
     "SUPPORTED_EXPERT_WARMUP_MODES",
     "SUPPORTED_HOST_CODECS",
@@ -107,6 +110,7 @@ __all__ = [
     "DetokUpdate",
     "DetokenizeParams",
     "DeviceConfig",
+    "DirectIoMode",
     "EncodeResult",
     "EngineConfig",
     "ExpertPinMode",
@@ -172,8 +176,10 @@ _EXPORTS = {
     ),
     "model": ("ModelConfig", "RopeScaling", "RopeScalingKind", "recommended_yarn_scaling"),
     "model_source": (
+        "SUPPORTED_DIRECT_IO_MODES",
         "SUPPORTED_PACK_CACHE_MODES",
         "SUPPORTED_PACK_VERIFY_MODES",
+        "DirectIoMode",
         "ModelSourceConfig",
         "ModelTrustPolicy",
         "PackCacheMode",

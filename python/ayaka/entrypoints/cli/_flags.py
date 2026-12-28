@@ -411,6 +411,13 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         "CRC32), full (verify CRC32 on every tensor including mmap views) (auto)",
     )
     where.add_argument(
+        "--direct-io",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="4 KiB-aligned direct checkpoint reads (O_DIRECT / read-only arena I/O with buffered "
+        "fallback and POSIX_FADV_DONTNEED): auto, on, off (auto)",
+    )
+    where.add_argument(
         "--weight-residency",
         choices=("auto", "resident", "prefetch", "mmap"),
         default="auto",

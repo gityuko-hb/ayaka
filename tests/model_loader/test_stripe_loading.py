@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import struct
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
@@ -235,9 +235,9 @@ def test_stream_opens_each_shard_once(tmp_path: Path, monkeypatch: pytest.Monkey
     opened: list[Path] = []
     real_shard = ShardFile
 
-    def track(path: Path, *, size: int | None = None) -> ShardFile:
+    def track(path: Path, *, size: int | None = None, **kwargs: Any) -> ShardFile:
         opened.append(path)
-        return real_shard(path, size=size)
+        return real_shard(path, size=size, **kwargs)
 
     monkeypatch.setattr(loader, "ShardFile", track)
     load_model(source, DeviceConfig(), max_workers=2)
@@ -311,3 +311,273 @@ def test_write_raw_rows_bf16_to_fp32_matches_torch_bits(tmp_path: Path) -> None:
     got = block.experts.stacked()[0].reshape(-1)
     expected = values.to(torch.float32)
     assert torch.equal(got.view(torch.int32), expected.view(torch.int32))
+
+
+def test_direct_io_reads_unaligned_offsets_and_eof_tail(tmp_path: Path) -> None:
+    """4 KiB-aligned direct reads handle arbitrary unaligned offsets and short EOF tails."""
+    from ayaka.memory.pinned_ring import ZeroBouncePinnedRing
+
+    data = bytes((i * 131 + 17) & 0xFF for i in range(16384 + 137))
+    path = tmp_path / "unaligned.bin"
+    path.write_bytes(data)
+
+    with (
+        ZeroBouncePinnedRing(32768, slot_bytes=32768, register_cuda=False) as ring,
+        ShardFile(path, size=len(data), direct=True) as sf,
+    ):
+        buf = ring.buffer
+        assert buf.data_ptr() % 4096 == 0
+        mv = memoryview(buf.numpy())
+        for offset, nbytes in (
+            (0, len(data)),
+            (1, 5000),
+            (7, 8192),
+            (4095, 100),
+            (4096, 4096),
+            (12289, len(data) - 12289),
+            (len(data) - 50, 50),
+        ):
+            start, end = sf.read_aligned_into(mv, buf.data_ptr(), offset, nbytes)
+            assert bytes(mv[start:end]) == data[offset : offset + nbytes]
+
+
+def test_direct_io_einval_falls_back_to_buffered_and_evicts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An EINVAL/EOPNOTSUPP direct read falls back cleanly to buffered reads with cache drop."""
+    import errno
+
+    from ayaka.memory.pinned_ring import ZeroBouncePinnedRing
+
+    data = b"Z" * 12288
+    path = tmp_path / "fallback.bin"
+    path.write_bytes(data)
+    evicted: list[tuple[int, int]] = []
+
+    with (
+        ZeroBouncePinnedRing(16384, slot_bytes=16384, register_cuda=False) as ring,
+        ShardFile(path, size=len(data), direct=True) as sf,
+    ):
+
+        def fail_direct(*_: object, **__: object) -> bool:
+            raise OSError(errno.EINVAL, "O_DIRECT unsupported")
+
+        def track_evict(offset: int, nbytes: int) -> None:
+            evicted.append((offset, nbytes))
+
+        monkeypatch.setattr(sf, "_read_direct_aligned_span", fail_direct)
+        monkeypatch.setattr(sf, "evict_range", track_evict)
+        mv = memoryview(ring.buffer.numpy())
+        start, end = sf.read_aligned_into(mv, ring.buffer.data_ptr(), 13, 8192)
+        assert bytes(mv[start:end]) == data[13 : 13 + 8192]
+        assert not sf.is_direct
+        assert sf.drop_cache
+        assert evicted == [(13, 8192)]
+
+
+def test_drop_cache_calls_posix_fadvise_dontneed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Buffered ShardFile with drop_cache=True advises POSIX_FADV_DONTNEED."""
+    import os
+
+    if not hasattr(os, "posix_fadvise") or not hasattr(os, "POSIX_FADV_DONTNEED"):
+        pytest.skip("posix_fadvise unavailable on this OS")
+
+    calls: list[tuple[int, int, int]] = []
+
+    def fake_fadvise(_fd: int, offset: int, length: int, advice: int) -> None:
+        calls.append((offset, length, advice))
+
+    monkeypatch.setattr(os, "posix_fadvise", fake_fadvise)
+    path = tmp_path / "advise.bin"
+    path.write_bytes(b"A" * 8192)
+    buf = bytearray(4096)
+    with ShardFile(path, size=8192, direct=False, drop_cache=True) as sf:
+        sf.read_into(memoryview(buf), 1024)
+    assert bytes(buf) == b"A" * 4096
+    assert calls == [(1024, 4096, os.POSIX_FADV_DONTNEED)]
+
+
+def test_arena_open_readonly_preserves_file_and_rejects_writes(tmp_path: Path) -> None:
+    """Native read-only arena I/O reads exact bytes, preserves metadata, and rejects writes."""
+    import ctypes
+
+    from ayaka.memory.pinned_ring import ZeroBouncePinnedRing
+    from ayaka.utils.native_lib import load_native_kernels
+    from ayaka.utils.shard_file import _AyakaIoBatchDesc, _bind_arena_ro
+
+    lib = load_native_kernels()
+    if lib is None or _bind_arena_ro() is None:
+        pytest.skip("native ayaka_arena_open_readonly not built in this environment")
+
+    data = bytes((i * 37 + 9) & 0xFF for i in range(16384))
+    path = tmp_path / "arena_ro.bin"
+    path.write_bytes(data)
+    before_stat = path.stat()
+    before_sha = hashlib.sha256(data).hexdigest()
+
+    handle = ctypes.c_void_p()
+    rc = int(lib.ayaka_arena_open_readonly(bytes(path), 64, 1, ctypes.byref(handle)))
+    assert rc == 0
+    assert handle.value
+    try:
+        with ZeroBouncePinnedRing(16384, slot_bytes=16384, register_cuda=False) as ring:
+            read_desc = _AyakaIoBatchDesc(
+                arena_offset=0,
+                host_buf=ctypes.c_void_p(ring.buffer.data_ptr()),
+                nbytes=16384,
+                op=0,
+                prio=1,
+                flags=0,
+            )
+            assert int(lib.ayaka_arena_submit_batch(handle, ctypes.byref(read_desc), 1)) == 0
+            assert bytes(memoryview(ring.buffer.numpy())) == data
+
+            write_desc = _AyakaIoBatchDesc(
+                arena_offset=0,
+                host_buf=ctypes.c_void_p(ring.buffer.data_ptr()),
+                nbytes=4096,
+                op=1,
+                prio=0,
+                flags=0,
+            )
+            assert int(lib.ayaka_arena_submit_batch(handle, ctypes.byref(write_desc), 1)) == -5
+    finally:
+        lib.ayaka_arena_close(handle)
+
+    after_stat = path.stat()
+    assert after_stat.st_size == before_stat.st_size
+    assert after_stat.st_mtime_ns == before_stat.st_mtime_ns
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == before_sha
+
+
+@pytest.mark.gpu
+def test_per_layer_finalize_weights_overlap_matches_sequential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Overlapping W4A16 finalize_weights() in _stream() matches sequential repacking bit-exact."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    from ayaka.layers.linear import Linear
+    from ayaka.layers.quantization.w4a16 import W4A16Method
+    from ayaka.ops.backend import load_backend
+    from ayaka.weights.quant import QuantFormat
+
+    ops = load_backend(("torch",), device="cuda", dtype=DType.FP16, head_dim=64)
+    qfmt = QuantFormat(
+        producer="awq",
+        weight_dtype=DType.INT4,
+        scale_layout="group",
+        block=None,
+        scale_name="scales",
+        group_size=128,
+        weight_name="qweight",
+        zero_point_name="qzeros",
+        symmetric=False,
+        packing="awq",
+    )
+    method = W4A16Method(qfmt)
+
+    def make_lin() -> Linear:
+        return Linear(
+            256,
+            256,
+            bias=False,
+            ops=ops,
+            dtype=torch.float16,
+            device="cuda",
+            quant=method,
+        )
+
+    torch.manual_seed(0)
+    src_w = torch.randint(-1000, 1000, (256, 32), dtype=torch.int32)
+    src_s = torch.randn((2, 256), dtype=torch.float16)
+    src_z = torch.randint(0, 100, (2, 32), dtype=torch.int32)
+
+    ref = make_lin()
+    with torch.no_grad():
+        ref.weight.copy_(src_w)
+        assert ref.weight_scale is not None
+        assert ref.weight_zero_point is not None
+        ref.weight_scale.copy_(src_s)
+        ref.weight_zero_point.copy_(src_z)
+    ref.finalize_weights()
+
+    # Run overlap trigger directly through loader._collect_finalize_modules contract.
+    import tempfile
+    from pathlib import Path
+
+    from safetensors_files import write_safetensors
+
+    class TwoLayerModel(torch.nn.Module):
+        weight_store: Any = None
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.l0 = make_lin()
+            self.l1 = make_lin()
+
+        def row_target(self, _name: str) -> None:
+            return None
+
+        def stored_parts(self, _name: str) -> tuple[tuple[str, int], ...]:
+            return ()
+
+        def load_weight(self, name: str, tensor: Any) -> None:
+            param = dict(self.named_parameters())[name]
+            with torch.no_grad():
+                param.copy_(tensor)
+
+    from ayaka.weights.manifest import WeightManifest
+
+    with tempfile.TemporaryDirectory() as d:
+        entries = {}
+        for prefix in ("l0", "l1"):
+            for sfx, t, tok in (
+                ("weight", src_w, "I32"),
+                ("weight_scale", src_s, "F16"),
+                ("weight_zero_point", src_z, "I32"),
+            ):
+                entries[f"{prefix}.{sfx}"] = (
+                    tok,
+                    tuple(t.shape),
+                    t.view(torch.uint8).numpy().tobytes(),
+                )
+        write_safetensors(Path(d) / "model.safetensors", entries)
+        manifest = WeightManifest.from_directory(Path(d))
+        bound = dict(manifest)
+        model = TwoLayerModel()
+        events: list[str] = []
+        orig_l0 = model.l0.finalize_weights
+        orig_l1 = model.l1.finalize_weights
+
+        def wrap_l0() -> None:
+            events.append("finalize_l0")
+            orig_l0()
+
+        def wrap_l1() -> None:
+            events.append("finalize_l1")
+            orig_l1()
+
+        model.l0.finalize_weights = wrap_l0  # type: ignore[method-assign]
+        model.l1.finalize_weights = wrap_l1  # type: ignore[method-assign]
+        orig_load = model.load_weight
+
+        def wrap_load(name: str, tensor: Any) -> None:
+            events.append(f"load:{name}")
+            orig_load(name, tensor)
+
+        model.load_weight = wrap_load  # type: ignore[method-assign]
+        monkeypatch.setattr(loader, "STRIPE_BYTES", 1024)
+        loader._stream(cast("Any", model), bound, manifest=manifest, max_workers=1, direct_io="off")
+        assert "finalize_l0" in events
+        assert "finalize_l1" in events
+        # l0 finishes finalizing before l1 finishes loading all pieces.
+        last_l1_load = max(i for i, e in enumerate(events) if e.startswith("load:l1."))
+        assert events.index("finalize_l0") < last_l1_load
+        assert torch.equal(model.l0.weight, ref.weight)
+        assert torch.equal(model.l1.weight, ref.weight)
+        assert model.l0.weight_scale is not None
+        assert ref.weight_scale is not None
+        assert torch.equal(model.l0.weight_scale, ref.weight_scale)
