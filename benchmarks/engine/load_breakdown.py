@@ -102,13 +102,17 @@ class _MemorySampler:
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
 
+    def _sample(self) -> None:
+        now = _status()
+        if now["VmRSS"] > self.peaks["VmRSS"]:
+            self.at_peak = now
+        for field in _RSS_FIELDS:
+            self.peaks[field] = max(self.peaks[field], now[field])
+
     def _run(self) -> None:
+        self._sample()
         while not self._stop.wait(self._interval):
-            now = _status()
-            if now["VmRSS"] > self.peaks["VmRSS"]:
-                self.at_peak = now
-            for field in _RSS_FIELDS:
-                self.peaks[field] = max(self.peaks[field], now[field])
+            self._sample()
 
     def __enter__(self) -> _MemorySampler:
         self._thread.start()
@@ -323,8 +327,13 @@ def _load(args: argparse.Namespace) -> dict[str, Any]:
     from ayaka.model_loader import loader
     from ayaka.models.base import CausalLM
 
+    try:
+        from ayaka.memory import weight_store as _weight_store
+    except ImportError:
+        _weight_store = None
+
     phases = _Phases()
-    for owner, attribute, label in (
+    wraps: list[tuple[Any, str, str]] = [
         (build, "_plan", "plan"),
         (loader, "load_model", "load_model"),
         (loader, "_bind", "load_model.bind"),
@@ -336,8 +345,12 @@ def _load(args: argparse.Namespace) -> dict[str, Any]:
         (memory_setup, "configure_weight_offload", "offload"),
         (expert_pool.PagedExpertPool, "pack_host_slab", "offload.pack_host_slab"),
         (expert_pool, "_alloc_exact_pinned_slab", "offload.pack_host_slab.page_lock"),
+        (expert_pool, "alloc_pinned_slab", "load_model.page_lock"),
         (build, "startup_run", "startup_run"),
-    ):
+    ]
+    if _weight_store is not None:
+        wraps.append((_weight_store.WeightStore, "_memory", "load_model.slab_alloc"))
+    for owner, attribute, label in wraps:
         if hasattr(owner, attribute):  # a revision under test may have moved or dropped it
             phases.wrap(owner, attribute, label)
     config = _load_config(args)
