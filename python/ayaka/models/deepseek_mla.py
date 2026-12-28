@@ -160,6 +160,7 @@ class DeepseekV2ForCausalLM(CausalLM):
 
     checkpoint_renames: ClassVar[tuple[tuple[str, str], ...]] = _RENAMES
     quantizable: ClassVar[bool] = False
+    supports_sealkv: ClassVar[bool] = False
 
     def __init__(
         self,

@@ -235,6 +235,10 @@ class SplitGatedMLP(nn.Module):
         self._route_host_compute = route_host_compute
         self._device = torch.device(device) if device is not None else torch.device("cpu")
         self._dtype = dtype
+        resolved_quant = quant if quant is not None else UNQUANTIZED
+        resolved_down_quant = down_quant if down_quant is not None else resolved_quant
+        if resolved_quant is not UNQUANTIZED or resolved_down_quant is not UNQUANTIZED:
+            raise ValueError("SplitGatedMLP requires unquantized projections")
 
         self.vram_mlp: GatedMLP | None = (
             GatedMLP(
@@ -337,10 +341,14 @@ class SplitGatedMLP(nn.Module):
         device: torch.device | str | None = None,
     ) -> SplitGatedMLP:
         """Split a loaded dense :class:`GatedMLP` cleanly into VRAM + pinned-host partitions."""
+        if mlp.gate_up_proj.bias is not None or mlp.down_proj.bias is not None:
+            raise ValueError("SplitGatedMLP requires bias-free GatedMLP projections")
+        if mlp.gate_up_proj.method is not UNQUANTIZED or mlp.down_proj.method is not UNQUANTIZED:
+            raise ValueError("SplitGatedMLP requires unquantized GatedMLP projections")
         gu_w = mlp.gate_up_proj.weight
         dn_w = mlp.down_proj.weight
-        hidden_size = int(gu_w.shape[1])
-        intermediate_size = int(dn_w.shape[1])
+        hidden_size = mlp.gate_up_proj.in_features
+        intermediate_size = mlp.down_proj.in_features
         resolved_act = activation if activation is not None else mlp.activation
         split = cls(
             hidden_size,
