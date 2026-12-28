@@ -837,6 +837,13 @@ AYAKA_API int32_t ayaka_arena_open(
     void** handle_out
 );
 
+AYAKA_API int32_t ayaka_arena_open_readonly(
+    const char* path,
+    uint32_t queue_depth,
+    int32_t use_direct,
+    void** handle_out
+);
+
 AYAKA_API int32_t ayaka_arena_close(void* handle);
 
 AYAKA_API int32_t ayaka_arena_submit_batch(

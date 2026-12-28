@@ -31,14 +31,19 @@ from ayaka.core.errors import ConfigError
 from ayaka.utils.validation import require_bool, require_text
 
 __all__ = [
+    "SUPPORTED_DIRECT_IO_MODES",
     "SUPPORTED_PACK_CACHE_MODES",
     "SUPPORTED_PACK_VERIFY_MODES",
+    "DirectIoMode",
     "ModelSourceConfig",
     "ModelTrustPolicy",
     "PackCacheMode",
     "PackVerifyMode",
     "RequestFormat",
 ]
+
+type DirectIoMode = Literal["auto", "on", "off"]
+SUPPORTED_DIRECT_IO_MODES: Final[tuple[DirectIoMode, ...]] = ("auto", "on", "off")
 
 type PackCacheMode = Literal["off", "auto", "require"]
 SUPPORTED_PACK_CACHE_MODES: Final[tuple[PackCacheMode, ...]] = ("off", "auto", "require")
@@ -148,6 +153,7 @@ class ModelSourceConfig(ConfigMixin):
     cache_dir: str = ""
     pack_cache: PackCacheMode = "off"
     pack_verify: PackVerifyMode = "auto"
+    direct_io: DirectIoMode = "auto"
 
     def __post_init__(self) -> None:
         require_text(self.model, "model")
@@ -171,6 +177,15 @@ class ModelSourceConfig(ConfigMixin):
                 "INVALID_VALUE",
                 f"pack_verify must be one of {list(SUPPORTED_PACK_VERIFY_MODES)}, "
                 f"got {self.pack_verify!r}",
+            )
+        if not isinstance(cast("object", self.direct_io), str):
+            raise TypeError("direct_io must be a string")
+        if self.direct_io not in SUPPORTED_DIRECT_IO_MODES:
+            raise ConfigError(
+                "source.direct_io",
+                "INVALID_VALUE",
+                f"direct_io must be one of {list(SUPPORTED_DIRECT_IO_MODES)}, "
+                f"got {self.direct_io!r}",
             )
         if not isinstance(cast("object", self.format), RequestFormat):
             raise TypeError("format must be a RequestFormat member")
