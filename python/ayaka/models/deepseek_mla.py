@@ -48,7 +48,7 @@ _RENAMES: Final = (
     (r"model\.layers\.(\d+)\.mlp\.gate\.weight", r"layers.\1.mlp.routed.gate.weight"),
     (
         r"model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate|up|down)_proj\.weight",
-        r"layers.\1.mlp.routed.experts.\2.\3_proj.weight",
+        r"layers.\1.mlp.experts.\2.\3_proj.weight",
     ),
     (
         r"model\.layers\.(\d+)\.mlp\.shared_experts\.(gate|up|down)_proj\.weight",
