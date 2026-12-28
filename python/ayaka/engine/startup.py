@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from ayaka.core.errors import ConfigError
 from ayaka.engine.profile import (
@@ -23,6 +23,7 @@ from ayaka.engine.profile import (
     reconcile,
     save_profile,
     should_save_profile,
+    warm_prefill_kernels,
 )
 from ayaka.memory.budget import MemoryBudget
 
@@ -320,6 +321,21 @@ def startup_run(
         and should_save_profile(reconciliation, reading)
     ):
         save_profile(profile)
+    if reused_cached and (measure_kv_buffers or getattr(runner, "latent_kv_buffers", None)):
+        import torch
+
+        if isinstance(cast("object", runner.model), torch.nn.Module):
+            warm_prefill_kernels(
+                runner.model,
+                measure_kv_buffers,
+                device=target,
+                chunk_tokens=chunk_tokens,
+                block_size=pool_seq[0].group.spec.block_size,
+                usable_blocks=pool_seq[0].usable_blocks,
+                latent_kv_buffers=getattr(runner, "latent_kv_buffers", {}),
+                state_buffers=getattr(runner, "state_buffers", {}),
+                group_layers=getattr(runner, "group_layers", ()),
+            )
     return StartupReport(
         profile=profile,
         budget=budget,
