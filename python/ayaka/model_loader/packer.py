@@ -23,6 +23,7 @@ from ayaka.utils.mmap_utils import MmapLease, advise_normal, advise_willneed
 from ayaka.utils.shard_file import ShardFile
 from ayaka.weights.aypk import (
     AYPK_LAYOUT_EXPERT_SLAB,
+    AYPK_LAYOUT_PACKED_INT4,
     AYPK_LAYOUT_RHT_LUT3,
     AYPK_LAYOUT_ROW_MAJOR,
     AYPK_LAYOUT_STACKED_3D,
@@ -425,7 +426,11 @@ def _fill_from_aypk(
         _MoeSlabInfo,  # pyright: ignore[reportPrivateUsage]
         model_moe_slab_specs,
         validate_expert_slab_spec,
+        validate_packed_int4_spec,
     )
+
+    if any(e.layout == AYPK_LAYOUT_PACKED_INT4 for e in aypk.tensors.values()):
+        validate_packed_int4_spec(aypk.path, aypk.metadata, model)
 
     targets: dict[str, torch.Tensor] = dict(model.named_parameters())
     # The scales of 8-bit experts are buffers. Without them the weights would load and be wrong.
