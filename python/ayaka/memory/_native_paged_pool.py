@@ -24,6 +24,7 @@ __all__ = [
     "NativeExpertLayoutV2",
     "NativeMonoStage",
     "NativeStage",
+    "alloc_hugepage_pinned_host",
     "alloc_pinned_host",
     "batch_copy_slabs",
     "copy_i32",
@@ -34,6 +35,7 @@ __all__ = [
     "float_indexed_moe",
     "fp8_channel_indexed_moe",
     "fp8_indexed_moe",
+    "free_hugepage_pinned_host",
     "free_pinned_host",
     "host_experts_available",
     "host_experts_create",
@@ -168,6 +170,19 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         lib.ayaka_alloc_pinned_host.restype = c_vp
         lib.ayaka_free_pinned_host.argtypes = [c_vp]
         lib.ayaka_free_pinned_host.restype = None
+
+    if hasattr(lib, "ayaka_pinned_slab_alloc") and hasattr(lib, "ayaka_pinned_slab_free"):
+        lib.ayaka_pinned_slab_alloc.argtypes = [
+            ctypes.c_uint64,
+            c_i32,
+            ctypes.POINTER(c_vp),
+            ctypes.POINTER(c_vp),
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(c_i32),
+        ]
+        lib.ayaka_pinned_slab_alloc.restype = c_i32
+        lib.ayaka_pinned_slab_free.argtypes = [c_vp]
+        lib.ayaka_pinned_slab_free.restype = c_i32
 
     if hasattr(lib, "ayaka_batch_copy_slabs"):
         lib.ayaka_batch_copy_slabs.argtypes = [c_vp, c_vp, c_vp, c_vp, c_i32, c_i64, c_vp]
@@ -372,6 +387,43 @@ def free_pinned_host(ptr: int) -> None:
     lib = _load_bound()
     if lib is not None and hasattr(lib, "ayaka_free_pinned_host") and ptr:
         lib.ayaka_free_pinned_host(ctypes.c_void_p(ptr))
+
+
+def alloc_hugepage_pinned_host(nbytes: int) -> tuple[int, int] | None:
+    """Allocate a CUDA-registered hugepage-backed host slab; returns ``(handle, host_ptr)``."""
+    lib = _require_lib()
+    if (
+        nbytes <= 0
+        or not hasattr(lib, "ayaka_pinned_slab_alloc")
+        or not hasattr(lib, "ayaka_pinned_slab_free")
+    ):
+        return None
+    handle = ctypes.c_void_p()
+    hptr = ctypes.c_void_p()
+    dptr = ctypes.c_uint64(0)
+    used_hp = ctypes.c_int32(0)
+    rc = int(
+        lib.ayaka_pinned_slab_alloc(
+            ctypes.c_uint64(nbytes),
+            1,
+            ctypes.byref(handle),
+            ctypes.byref(hptr),
+            ctypes.byref(dptr),
+            ctypes.byref(used_hp),
+        )
+    )
+    if rc == 0 and handle.value and hptr.value and dptr.value != 0:
+        return int(handle.value), int(hptr.value)
+    if handle.value:
+        lib.ayaka_pinned_slab_free(handle)
+    return None
+
+
+def free_hugepage_pinned_host(handle: int) -> None:
+    """Release a slab handle returned by :func:`alloc_hugepage_pinned_host`."""
+    lib = _load_bound()
+    if lib is not None and hasattr(lib, "ayaka_pinned_slab_free") and handle:
+        lib.ayaka_pinned_slab_free(ctypes.c_void_p(handle))
 
 
 def batch_copy_slabs(

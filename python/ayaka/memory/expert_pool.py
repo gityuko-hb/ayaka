@@ -37,7 +37,14 @@ from ayaka.utils.validation import require_int
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
-__all__ = ["ExpertPool", "ExpertSource", "PagedExpertPool", "PagedExpertStats"]
+__all__ = [
+    "ExpertPool",
+    "ExpertSource",
+    "PagedExpertPool",
+    "PagedExpertStats",
+    "alloc_pinned_slab",
+    "expert_slab_views",
+]
 
 #: Routes up to which the experts' weights are gathered into one batched product.
 _GATHER_MAX_ROUTES: Final = 32
@@ -152,7 +159,7 @@ def _strided_view(
     return flat.as_strided((rows, r2, c2), (stride0, c2, 1), offset // elem)
 
 
-def _build_slab_views_v2(
+def expert_slab_views(
     slab: torch.Tensor,
     rows: int,
     layout: ExpertSlabLayout,
@@ -228,15 +235,51 @@ class _PinnedHostBuffer:
                 native_pool.free_pinned_host(ptr)
 
 
-def _alloc_exact_pinned_slab(rows: int, slab_bytes: int) -> torch.Tensor:
+class _HugePagePinnedBuffer:
+    """Owns a CUDA-registered hugepage slab for ``numpy`` / ``torch.from_numpy``."""
+
+    __slots__ = ("__array_interface__", "_handle", "_ptr", "nbytes")
+
+    def __init__(self, handle: int, ptr: int, nbytes: int) -> None:
+        self._handle = handle
+        self._ptr = ptr
+        self.nbytes = nbytes
+        self.__array_interface__: dict[str, Any] = {
+            "shape": (nbytes,),
+            "typestr": "|u1",
+            "data": (ptr, False),
+            "version": 3,
+        }
+
+    def __del__(self) -> None:
+        handle = getattr(self, "_handle", 0)
+        if handle:
+            self._handle = 0
+            self._ptr = 0
+            with contextlib.suppress(Exception):
+                from ayaka.memory import _native_paged_pool as native_pool
+
+                native_pool.free_hugepage_pinned_host(handle)
+
+
+def alloc_pinned_slab(rows: int, slab_bytes: int) -> torch.Tensor:
+    """``[rows, slab_bytes]`` bytes, page-locked where the host allows it."""
     total_bytes = rows * slab_bytes
     from ayaka.memory import _native_paged_pool as native_pool
 
     if total_bytes > 0 and native_pool.is_available():
+        import numpy as np
+
+        if total_bytes >= 4096:
+            hp = native_pool.alloc_hugepage_pinned_host(total_bytes)
+            if hp is not None:
+                handle, ptr = hp
+                buf_hp = _HugePagePinnedBuffer(handle, ptr, total_bytes)
+                arr_hp = np.asarray(buf_hp, dtype=np.uint8)
+                tensor_hp: torch.Tensor = cast("Any", torch).from_numpy(arr_hp)
+                return tensor_hp.view(rows, slab_bytes)
         ptr = native_pool.alloc_pinned_host(total_bytes)
         if ptr:
-            import numpy as np
-
             buf = _PinnedHostBuffer(ptr, total_bytes)
             arr = np.asarray(buf, dtype=np.uint8)
             tensor: torch.Tensor = cast("Any", torch).from_numpy(arr)
@@ -561,7 +604,7 @@ class PagedExpertPool:
                 self.down_scale,
                 self.gate_up_zp,
                 self.down_zp,
-            ) = _build_slab_views_v2(self._slab, self.capacity + 1, self._slab_layout)
+            ) = expert_slab_views(self._slab, self.capacity + 1, self._slab_layout)
             self.bytes_per_slot = self._slab_bytes
         else:
             self._slab = None
@@ -982,8 +1025,8 @@ class PagedExpertPool:
     ]:
         """Pack one layer's host experts (+ scales/zeros) into one pinned ``uint8`` slab."""
         self._validate_host(gate_up_host, down_host, scales, zeros=zeros)
-        slab = _alloc_exact_pinned_slab(self.num_experts, self._slab_bytes)
-        gu_view, dn_view, gus_view, dns_view, guz_view, dnz_view = _build_slab_views_v2(
+        slab = alloc_pinned_slab(self.num_experts, self._slab_bytes)
+        gu_view, dn_view, gus_view, dns_view, guz_view, dnz_view = expert_slab_views(
             slab, self.num_experts, self._slab_layout
         )
         gu_view.copy_(gate_up_host)

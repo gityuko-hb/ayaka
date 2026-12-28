@@ -11,6 +11,7 @@ The store knows units and byte ranges, not what they are for. Dense layers and e
 
 from __future__ import annotations
 
+import ctypes
 import os
 import threading
 import time
@@ -24,7 +25,7 @@ from ayaka.core.errors import EngineError, ModelLoadError
 from ayaka.memory.placement import WeightAccess, WeightTier
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
     from pathlib import Path
 
     from ayaka.memory.placement import WeightPlacement, WeightUnit
@@ -105,6 +106,10 @@ class _ShardFile:
         self._file.close()
 
 
+def _pageable_slab(rows: int, slab_bytes: int) -> torch.Tensor:
+    return torch.empty((rows, slab_bytes), dtype=torch.uint8)
+
+
 class WeightStore:
     """Every staged unit of a placement: written once by the loader, then copied to buffers.
 
@@ -113,6 +118,8 @@ class WeightStore:
         parameters: The model's parameters by name, for their shapes and dtypes. They may be on
             the meta device: the store never reads them.
         files: For each parameter with a unit in the file tier, the ranges that hold its rows.
+        allocate: Makes the ``[units, bytes]`` slab of a layer in host RAM; ordinary RAM when
+            ``None``.
 
     Raises:
         ModelLoadError: If a file cannot be opened, or a unit of the file tier has rows that no
@@ -124,11 +131,14 @@ class WeightStore:
         placement: WeightPlacement,
         parameters: Mapping[str, torch.Tensor],
         files: Mapping[str, Sequence[FileRows]] | None = None,
+        *,
+        allocate: Callable[[int, int], torch.Tensor] | None = None,
     ) -> None:
         self.stats = WeightStoreStats()
         self._widths: dict[str, tuple[torch.dtype, int]] = {}
         self._units: dict[str, tuple[WeightUnit, WeightTier]] = {}
         self._slabs: dict[str, torch.Tensor] = {}
+        self._layer_slabs: dict[tuple[WeightAccess, int], torch.Tensor] = {}
         #: Rows of each parameter, in order: first row, unit, slice position.
         self._rows: dict[str, list[tuple[int, str, int]]] = {}
         for unit, tier in zip(placement.units, placement.tiers, strict=True):
@@ -147,22 +157,22 @@ class WeightStore:
             rows.sort()
         self._shards: dict[Path, _ShardFile] = {}
         self._ranges: dict[str, tuple[tuple[FileRows, int, int, int], ...]] = {}
-        self._allocate_host()
+        self._allocate_host(allocate or _pageable_slab)
         try:
             self._open_files(files or {})
         except BaseException:
             self.close()
             raise
 
-    def _allocate_host(self) -> None:
+    def _allocate_host(self, allocate: Callable[[int, int], torch.Tensor]) -> None:
         """One piece of memory for the units of each layer, so that huge pages can back it."""
         groups: dict[tuple[WeightAccess, int], list[WeightUnit]] = {}
         for unit, tier in self._units.values():
             if tier is WeightTier.HOST:
                 groups.setdefault((unit.access, unit.layer), []).append(unit)
-        for units in groups.values():
-            size = max(unit.slab_bytes for unit in units)
-            slab = torch.empty((len(units), size), dtype=torch.uint8)
+        for group, units in groups.items():
+            slab = allocate(len(units), max(unit.slab_bytes for unit in units))
+            self._layer_slabs[group] = slab
             self._slabs.update((unit.name, slab[at]) for at, unit in enumerate(units))
 
     def _open_files(self, files: Mapping[str, Sequence[FileRows]]) -> None:
@@ -204,12 +214,14 @@ class WeightStore:
             raise ValueError(f"{unit} is owned by {tier.value} or does not fit the memory given")
         self._slabs[unit] = memory
 
+    def _slice(self, unit: WeightUnit, memory: torch.Tensor, position: int) -> torch.Tensor:
+        part = unit.slices[position]
+        offset = unit.offsets[position]
+        dtype, width = self._widths[part.parameter]
+        return memory[offset : offset + part.nbytes].view(dtype).view(part.rows, width)
+
     def _slices(self, unit: WeightUnit, memory: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        views: list[torch.Tensor] = []
-        for part, offset in zip(unit.slices, unit.offsets, strict=True):
-            dtype, width = self._widths[part.parameter]
-            views.append(memory[offset : offset + part.nbytes].view(dtype).view(part.rows, width))
-        return tuple(views)
+        return tuple(self._slice(unit, memory, position) for position in range(len(unit.slices)))
 
     def views(self, unit: str, memory: torch.Tensor) -> tuple[torch.Tensor, ...]:
         """The slices of ``unit`` as matrices over ``memory``, which holds or will hold a copy."""
@@ -225,13 +237,19 @@ class WeightStore:
         _, tier = self._units[unit]
         return self._slabs[unit] if tier is WeightTier.HOST else None
 
+    def layer_slab(self, access: WeightAccess, layer: int) -> torch.Tensor | None:
+        """``[units, bytes]`` of the RAM-owned units of one layer, in the order of the placement."""
+        return self._layer_slabs.get((access, layer))
+
     def write_rows(self, parameter: str, start: int, tensor: torch.Tensor) -> None:
         """Copy rows ``start`` onwards of ``parameter`` to the memory of the units they belong to.
 
         Rows that stay in the file are skipped, and not even read when ``tensor`` is mapped.
         """
-        _, width = self._widths[parameter]
+        dtype, width = self._widths[parameter]
         rows = tensor.reshape(-1, width)
+        row_bytes = width * dtype.itemsize
+        same_cpu = rows.device.type == "cpu" and rows.dtype == dtype and rows.is_contiguous()
         owners = self._rows[parameter]
         end = start + int(rows.shape[0])
         at = max(0, bisect_right(owners, start, key=lambda owner: owner[0]) - 1)
@@ -240,8 +258,18 @@ class WeightStore:
             unit, tier = self._units[name]
             low, high = max(start, first), min(end, first + unit.slices[position].rows)
             if tier is not WeightTier.FILE and low < high:
-                target = self._slices(unit, self._slabs[name])[position]
-                target[low - first : high - first].copy_(rows[low - start : high - start])
+                if tier is WeightTier.HOST and same_cpu:
+                    slab = self._slabs[name]
+                    dst_off = unit.offsets[position] + (low - first) * row_bytes
+                    src_off = (low - start) * row_bytes
+                    ctypes.memmove(
+                        slab.data_ptr() + dst_off,
+                        rows.data_ptr() + src_off,
+                        (high - low) * row_bytes,
+                    )
+                else:
+                    target = self._slice(unit, self._slabs[name], position)
+                    target[low - first : high - first].copy_(rows[low - start : high - start])
             at += 1
 
     def read_into(self, unit: str, memory: torch.Tensor) -> None:
