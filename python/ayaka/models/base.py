@@ -459,7 +459,7 @@ class CausalLM(nn.Module, ABC):
                     f"the checkpoint tensor is {list(tensor.shape)}",
                     context={"parameter": fused, "part": name},
                 )
-            self._write_rows(fused, start, tensor)
+            self.write_rows(fused, start, tensor)
             return
         parameter = self.get_parameter(name)
         if self._is_stored_transposed(name):
@@ -470,10 +470,30 @@ class CausalLM(nn.Module, ABC):
                 f"is {list(tensor.shape)}",
                 context={"parameter": name},
             )
-        self._write_rows(name, 0, tensor)
+        self.write_rows(name, 0, tensor)
 
-    def _write_rows(self, name: str, start: int, tensor: torch.Tensor) -> None:
-        """Copy rows ``start`` onwards of parameter ``name`` to the memory that owns them."""
+    def row_target(self, name: str) -> tuple[str, int, int] | None:
+        """``(parameter, first row, values per row)`` when loading ``name`` is a plain copy.
+
+        The values of the stored tensor are then rows of that parameter, one after the other, and
+        :meth:`write_rows` can take them in any number of pieces. ``None`` when :meth:`load_weight`
+        needs the whole tensor, to transpose it for example.
+        """
+        target = self._part_target(name)
+        fused = name if target is None else target[0]
+        if self._quantized_owner(fused) is not None or self._is_stored_transposed(name):
+            return None
+        parameter = self.get_parameter(fused)
+        if parameter.ndim == 0 or parameter.numel() == 0:
+            return None
+        width = parameter.numel() // int(parameter.shape[0])
+        return fused, 0 if target is None else target[1], width
+
+    def write_rows(self, name: str, start: int, tensor: torch.Tensor) -> None:
+        """Copy rows ``start`` onwards of parameter ``name`` to the memory that owns them.
+
+        Threads may write different rows at the same time.
+        """
         store = self.weight_store
         if store is not None and store.holds(name):
             store.write_rows(name, start, tensor)
@@ -482,7 +502,8 @@ class CausalLM(nn.Module, ABC):
         if parameter.ndim == 0:
             parameter.copy_(tensor)
         else:
-            parameter[start : start + int(tensor.shape[0])].copy_(tensor)
+            rows = tensor.reshape(-1, *parameter.shape[1:])
+            parameter[start : start + int(rows.shape[0])].copy_(rows)
 
     def _load_quantized(
         self,

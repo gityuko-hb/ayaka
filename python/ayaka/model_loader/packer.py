@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import logging
-import os
 import time
 import warnings
-from concurrent.futures import ThreadPoolExecutor
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
@@ -17,8 +17,10 @@ import torch
 from ayaka.configs.device import DeviceConfig
 from ayaka.configs.model_source import ModelSourceConfig
 from ayaka.core.errors import ModelLoadError
+from ayaka.model_loader.stream import for_each_with_buffer, read_bytes, stored_view
 from ayaka.utils.dtypes import DType
 from ayaka.utils.mmap_utils import MmapLease
+from ayaka.utils.shard_file import ShardFile
 from ayaka.weights.aypk import (
     AYPK_LAYOUT_RHT_LUT3,
     AYPK_LAYOUT_ROW_MAJOR,
@@ -28,6 +30,7 @@ from ayaka.weights.aypk import (
     packed_cache_directory,
     write_aypk,
 )
+from ayaka.weights.stripes import STRIPE_BYTES
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable
@@ -52,9 +55,6 @@ type PackQuantMode = Literal["none", "rht-lut3"]
 PACK_QUANT_MODES: Final[tuple[PackQuantMode, ...]] = ("none", "rht-lut3")
 #: Name endings of the buffers that hold checkpoint data; every other buffer is computed.
 _PACKED_BUFFERS: Final = ("_scale", "lut3_codebook")
-
-#: Tensors of a packed file that are checked and copied at a time.
-_MAX_COPY_WORKERS: Final = 8
 
 logger = logging.getLogger(__name__)
 _UNWRITABLE: Final = "The given buffer is not writable"
@@ -317,7 +317,8 @@ def load_model_from_aypk(
 ) -> MmapLease | None:
     """Fill a materialized ``CausalLM`` directly from an ``AYPK01`` file.
 
-    Every tensor that is copied is checked against its checksum first, several at a time.
+    Every tensor that is copied is checked against its checksum, several at a time. Its first bytes
+    are in the model before its last ones are read, so after an error the model is of no use.
     Parameters named in ``zero_copy_host_params`` whose stored dtype matches the pageable CPU
     parameter are bound as zero-copy read-only ``mmap`` views instead. Nothing reads them here, so
     they are not checked; the log says how many bytes that is. The returned
@@ -397,32 +398,60 @@ def _fill_from_aypk(model: CausalLM, aypk: AypkFile, zero_copy_set: set[str]) ->
                 _set_parameter_by_name(model, entry.name, target)
             copies.append((entry, target))
 
-        def copy(entry: AypkTensorEntry, target: torch.Tensor | None) -> None:
-            if not aypk.verify_crc32(entry.name):
+    with ShardFile(aypk.path, size=aypk.size) as file:
+
+        def copy(item: tuple[AypkTensorEntry, torch.Tensor | None], buffer: torch.Tensor) -> None:
+            entry, target = item
+            stored = cast("torch.dtype", entry.dtype.torch_dtype)
+            rows = entry.shape[0] if entry.shape else 1
+            row_bytes = entry.nbytes // rows
+            step = max(1, buffer.numel() // row_bytes)
+            checksum = 0
+            for first in range(0, rows, step):
+                count = min(step, rows - first)
+                offset = entry.offset + first * row_bytes
+                memory = read_bytes(file, offset, count * row_bytes, buffer)
+                checksum = zlib.crc32(memoryview(memory.numpy()), checksum)
+                if target is None:
+                    cast("WeightStore", store).write_raw_rows(
+                        entry.name, first, memory, 0, memory.numel(), stored
+                    )
+                elif entry.shape:
+                    piece = stored_view(memory, stored, (count, *entry.shape[1:]))
+                    if (
+                        target.device.type == "cpu"
+                        and target.dtype == stored
+                        and target.is_contiguous()
+                        and piece.is_contiguous()
+                    ):
+                        ctypes.memmove(
+                            target.data_ptr() + first * row_bytes,
+                            piece.data_ptr(),
+                            count * row_bytes,
+                        )
+                    else:
+                        target[first : first + count].copy_(piece)
+                else:
+                    piece = stored_view(memory, stored, ())
+                    if (
+                        target.device.type == "cpu"
+                        and target.dtype == stored
+                        and target.is_contiguous()
+                        and piece.is_contiguous()
+                    ):
+                        ctypes.memmove(target.data_ptr(), piece.data_ptr(), entry.nbytes)
+                    else:
+                        target.copy_(piece)
+            if aypk.has_checksums and checksum != entry.crc32:
                 raise ModelLoadError(
                     f"{aypk.path}: the bytes of {entry.name} do not match their checksum",
                     context={"path": str(aypk.path), "parameter": entry.name},
                 )
-            view = aypk.read(entry.name)
-            source = torch.frombuffer(view, dtype=cast("torch.dtype", entry.dtype.torch_dtype))
-            with torch.no_grad():
-                if target is None:
-                    cast("WeightStore", store).write_rows(
-                        entry.name, 0, source.reshape(entry.shape)
-                    )
-                else:
-                    target.copy_(source.reshape(entry.shape))
-            del source
-            view.release()
 
-        aypk.map()  # once, before several threads ask for it
-        workers = min(_MAX_COPY_WORKERS, os.cpu_count() or 1, max(1, len(copies)))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(copy, *item) for item in copies]
-            try:
-                for future in futures:
-                    future.result()
-            except BaseException:
-                pool.shutdown(wait=True, cancel_futures=True)
-                raise
+        for_each_with_buffer(
+            copies,
+            copy,
+            buffer_bytes=min(STRIPE_BYTES, max((entry.nbytes for entry, _ in copies), default=0)),
+            page_locked=any(target is not None and target.is_cuda for _, target in copies),
+        )
     return mapped

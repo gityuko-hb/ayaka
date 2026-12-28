@@ -23,10 +23,12 @@ from ayaka.utils.dtypes import DType
 
 torch: Any = pytest.importorskip("torch")
 
+from ayaka.model_loader import loader  # noqa: E402
 from ayaka.model_loader.loader import load_model, load_weights  # noqa: E402
+from ayaka.models.base import CausalLM  # noqa: E402
 from ayaka.models.gpt2 import GPT2LMHeadModel  # noqa: E402
 from ayaka.ops.backend import load_backend  # noqa: E402
-from ayaka.weights.safetensors import SafetensorsFile  # noqa: E402
+from ayaka.utils.shard_file import ShardFile  # noqa: E402
 from gpt2_support import (  # noqa: E402  # needs the importorskip above
     hf_config_dict,
     hf_state,
@@ -208,10 +210,10 @@ class TestConvertsTheDtype:
 class TestTheCheckpointIsCheckedBeforeAnythingIsRead:
     @pytest.fixture
     def no_reads(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        def refuse(self: SafetensorsFile, name: str) -> Any:
-            raise AssertionError(f"read {name} of a checkpoint that does not match")
+        def refuse(self: ShardFile, view: memoryview, offset: int) -> None:
+            raise AssertionError(f"read {self.path} of a checkpoint that does not match")
 
-        monkeypatch.setattr(SafetensorsFile, "read", refuse)
+        monkeypatch.setattr(ShardFile, "read_into", refuse)
 
     @pytest.mark.usefixtures("no_reads")
     def test_missing_extra_and_wrong_shape_are_all_listed_at_once(self, tmp_path: Path) -> None:
@@ -318,15 +320,14 @@ class TestCorruptCheckpoints:
         config = tiny_config()
         write_checkpoint(tmp_path, hf_state(config, seed=14), config)
         model = _in_memory(hf_state(config, seed=14))
-        original = SafetensorsFile.read
         file = tmp_path / "model.safetensors"
 
-        def grow_then_read(self: SafetensorsFile, name: str) -> Any:
+        def grow_then_open(path: Path, *, size: int) -> ShardFile:
             file.write_bytes(file.read_bytes() + b"\0")
-            return original(self, name)
+            return ShardFile(path, size=size)
 
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(SafetensorsFile, "read", grow_then_read)
+            patch.setattr(loader, "ShardFile", grow_then_open)
             with pytest.raises(ModelLoadError, match="changed after it was opened"):
                 load_weights(model, tmp_path)
 
@@ -405,33 +406,34 @@ class TestStreaming:
     ) -> None:
         config = tiny_config()
         write_checkpoint(tmp_path, hf_state(config, seed=16), config, reverse=True)
-        original = SafetensorsFile.read
-        offsets: list[int] = []
+        original = CausalLM.load_weight
+        loaded: list[str] = []
 
-        def record(self: SafetensorsFile, name: str) -> Any:
-            offsets.append(self.tensors[name].offset)
-            return original(self, name)
+        def record(self: CausalLM, name: str, tensor: Any) -> None:
+            loaded.append(name)
+            original(self, name, tensor)
 
-        monkeypatch.setattr(SafetensorsFile, "read", record)
+        monkeypatch.setattr(CausalLM, "load_weight", record)
 
-        load_model(_source(tmp_path), CPU_FP32)
+        model = load_model(_source(tmp_path), CPU_FP32)
 
-        assert len(offsets) == 28
-        assert offsets == sorted(offsets)
+        bound, _ = loader._bind(model, tmp_path)
+        assert len(loaded) == 28
+        assert loaded == sorted(bound, key=lambda name: bound[name].offset)
 
     def test_shards_are_read_one_after_another(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         config = tiny_config()
         write_checkpoint(tmp_path, hf_state(config, seed=17), config, shards=3)
-        original = SafetensorsFile.read
+        original = ShardFile.read_into
         files: list[str] = []
 
-        def record(self: SafetensorsFile, name: str) -> Any:
+        def record(self: ShardFile, view: memoryview, offset: int) -> None:
             files.append(self.path.name)
-            return original(self, name)
+            original(self, view, offset)
 
-        monkeypatch.setattr(SafetensorsFile, "read", record)
+        monkeypatch.setattr(ShardFile, "read_into", record)
 
         load_model(_source(tmp_path), CPU_FP32)
 

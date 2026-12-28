@@ -7,7 +7,7 @@
     build on "meta"         the architecture, with no memory behind it
     bind                    every checkpoint tensor against every parameter, headers only
     materialise             memory on the device, tied parameters tied again
-    stream                  one tensor at a time, in file order: map, convert, copy into place
+    stream                  stripes of the files, several at a time: read, convert, copy into place
 
 The checkpoint is checked against the model **before** any tensor is read and before any
 device memory is allocated, so a wrong checkpoint fails in moments, and the error lists
@@ -16,9 +16,9 @@ parameters whose stored shape differs, parameters claimed twice, and stored dtyp
 cannot be converted. "Unexpected" tensors are what the engine does not model; "missing"
 ones are what the checkpoint does not have. Either way nothing is skipped silently.
 
-The bytes are mapped, not read: each tensor is copied from the mapped file straight into
-its parameter, converted to the compute dtype by that copy, so the process never holds a
-second copy of the model.
+Each reader has one buffer (:mod:`ayaka.model_loader.stream`) and copies from it straight into
+the parameters, converted to the compute dtype by that copy, so the process never holds a second
+copy of the model.
 
 The model, not the loader, knows its checkpoint's layout (names, transposed weights, later
 fused projections): see :mod:`ayaka.models.base`.
@@ -30,12 +30,9 @@ import contextlib
 import dataclasses
 import gc
 import logging
-import os
 import re
+import threading
 import time
-import warnings
-from concurrent.futures import ThreadPoolExecutor
-from itertools import groupby
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
 
@@ -52,20 +49,23 @@ from ayaka.model_loader.packer import (
 )
 from ayaka.model_loader.placed import ExpertSlabs, PlacedWeights
 from ayaka.model_loader.source import resolve_source
+from ayaka.model_loader.stream import for_each_with_buffer, read_bytes, stored_view
 from ayaka.models.registry import resolve_model
 from ayaka.ops.backend import load_backend
 from ayaka.utils.dtypes import DType
 from ayaka.utils.host_info import host_available_bytes, host_total_ram_bytes
 from ayaka.utils.parsing import parse_json_strict
+from ayaka.utils.shard_file import ShardFile
 from ayaka.utils.torch_utils import resolve_device
 from ayaka.weights.gguf import gguf_hf_config, read_gguf
 from ayaka.weights.manifest import WeightManifest
 from ayaka.weights.quant import read_quant_format
 from ayaka.weights.quant_plan import ModuleQuantRule, QuantPlan
 from ayaka.weights.safetensors import SafetensorsFile
+from ayaka.weights.stripes import STRIPE_BYTES, plan_stripes, split_tensor
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Iterable, Iterator, Mapping
 
     from ayaka.configs.device import DeviceConfig
     from ayaka.configs.host_memory import ExpertPinMode
@@ -77,6 +77,7 @@ if TYPE_CHECKING:
     from ayaka.ops.backend import OpsBackend
     from ayaka.weights.mapping import WeightMapping
     from ayaka.weights.quant import QuantFormat
+    from ayaka.weights.stripes import Stripe, TensorPiece
     from ayaka.weights.tensor import TensorRef
 
 __all__ = [
@@ -96,15 +97,12 @@ _CONFIG_LIMIT: Final = 16 * 2**20
 #: Stored dtypes that a copy converts correctly. Quantised and 8-bit floating formats carry
 #: scales that the copy would drop, so they load only into a parameter of their own dtype.
 _PLAIN_FLOATS: Final = (DType.FP64, DType.FP32, DType.FP16, DType.BF16)
-_UNWRITABLE: Final = "The given buffer is not writable"
 #: Most of the usable host RAM that ``expert_pin_mode="auto"`` page-locks for experts. The rest
 #: stays for the page cache the checkpoint is read through and for the other processes.
 _AUTO_PIN_MAX_FRACTION: Final = 0.65
 #: What ``"auto"`` page-locks where the host does not say how much RAM it has.
 _AUTO_PIN_MAX_UNKNOWN_HOST_BYTES: Final = 8 * 2**30
-#: Upper cap on parallel shard-reader threads to saturate NVMe without thrashing page faults.
-_MAX_STREAM_WORKERS: Final = 8
-#: Minimum total payload before auto-parallelizing shard reads (avoids tiny-model overhead).
+#: Minimum total payload before several threads read it (avoids tiny-model overhead).
 _PARALLEL_STREAM_MIN_BYTES: Final = 64 * 2**20
 
 
@@ -788,65 +786,99 @@ def _stream(
     manifest: WeightManifest | None = None,
     max_workers: int | None = None,
 ) -> None:
-    """Copy every bound tensor into its parameter in file order, parallelizing across shards."""
+    """Copy every bound tensor to the memory that owns it, reading several stripes at a time."""
     started = time.monotonic()
-    total = sum(ref.nbytes for ref in bound.values())
-    in_file_order = sorted(bound.items(), key=lambda item: (str(item[1].path), item[1].offset))
-    shard_groups: list[tuple[Path, list[tuple[str, TensorRef]]]] = [
-        (path, list(group)) for path, group in groupby(in_file_order, key=lambda item: item[1].path)
-    ]
+    for name, ref in bound.items():
+        if ref.spec.numel == 0:
+            model.load_weight(name, torch.empty(ref.shape, dtype=ref.dtype.torch_dtype))
+    targets = {name: model.row_target(name) for name in bound}
+    pieces = (
+        piece
+        for name, ref in bound.items()
+        for piece in _wanted_pieces(model, name, ref, targets[name])
+    )
+    stripes = plan_stripes(pieces, limit=STRIPE_BYTES)
+    sizes: dict[Path, int] = {}
+    for path in {stripe.path for stripe in stripes}:
+        with manifest.open_file(path) if manifest is not None else SafetensorsFile(path) as header:
+            sizes[path] = header.size
 
-    def _load_shard(shard_path: Path, items: list[tuple[str, TensorRef]]) -> None:
-        file = (
-            manifest.open_file(shard_path) if manifest is not None else SafetensorsFile(shard_path)
+    store = model.weight_store
+
+    def copy_direct(piece: TensorPiece, memory: torch.Tensor, at: int) -> bool:
+        target = targets[piece.name]
+        if target is None or store is None or not store.holds(target[0]):
+            return False
+        dtype = cast("torch.dtype", piece.ref.dtype.torch_dtype)
+        parameter, first, width = target
+        row_bytes = width * dtype.itemsize
+        store.write_raw_rows(
+            parameter, first + piece.start // row_bytes, memory, at, piece.nbytes, dtype
         )
-        try:
-            with torch.no_grad():
-                for parameter, ref in items:
-                    _copy_tensor(model, file, parameter, ref)
-        except BaseException:
-            # The traceback of the failure still holds views of the mapped file, which
-            # keeps it mapped until the traceback is dropped; do not let that mask the error.
-            with contextlib.suppress(BufferError):
-                file.close()
-            raise
-        file.close()
+        return True
 
-    if max_workers is not None:
-        workers = max(1, max_workers)
-    elif len(shard_groups) > 1 and total >= _PARALLEL_STREAM_MIN_BYTES:
-        workers = min(_MAX_STREAM_WORKERS, max(1, os.cpu_count() or 1), len(shard_groups))
-    else:
-        workers = 1
-    with warnings.catch_warnings():
-        # The mapping is read-only and nothing here writes through the tensor: it is copied.
-        warnings.filterwarnings("ignore", message=_UNWRITABLE, category=UserWarning)
-        if workers <= 1 or len(shard_groups) <= 1:
-            for shard_path, items in shard_groups:
-                _load_shard(shard_path, items)
-        else:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = [
-                    pool.submit(_load_shard, shard_path, items)
-                    for shard_path, items in shard_groups
-                ]
-                for future in futures:
-                    future.result()
+    def copy_other(piece: TensorPiece, memory: torch.Tensor, at: int) -> None:
+        stored = memory[at : at + piece.nbytes]
+        dtype = cast("torch.dtype", piece.ref.dtype.torch_dtype)
+        target = targets[piece.name]
+        if piece.is_whole or target is None:
+            model.load_weight(piece.name, stored_view(stored, dtype, piece.ref.shape))
+            return
+        parameter, first, width = target
+        row_bytes = width * dtype.itemsize
+        rows = stored_view(stored, dtype, (piece.nbytes // row_bytes, width))
+        model.write_rows(parameter, first + piece.start // row_bytes, rows)
+
+    # One thread copies non-store tensors while the others read. WeightStore writes copy straight
+    # into their host slabs with memmove, so they run in parallel without contending on this lock.
+    copying = threading.Lock()
+    total = sum(stripe.nbytes for stripe in stripes)
+    if max_workers is None and total < _PARALLEL_STREAM_MIN_BYTES:
+        max_workers = 1
+    with contextlib.ExitStack() as stack:
+        files = {path: stack.enter_context(ShardFile(path, size=sizes[path])) for path in sizes}
+
+        def load(stripe: Stripe, buffer: torch.Tensor) -> None:
+            memory = read_bytes(files[stripe.path], stripe.offset, stripe.nbytes, buffer)
+            deferred: list[TensorPiece] = []
+            for piece in stripe.pieces:
+                if not copy_direct(piece, memory, piece.offset - stripe.offset):
+                    deferred.append(piece)
+            if deferred:
+                with copying:
+                    for piece in deferred:
+                        copy_other(piece, memory, piece.offset - stripe.offset)
+
+        workers = for_each_with_buffer(
+            stripes,
+            load,
+            buffer_bytes=min(STRIPE_BYTES, max((stripe.nbytes for stripe in stripes), default=0)),
+            page_locked=any(parameter.is_cuda for parameter in model.parameters()),
+            max_workers=max_workers,
+        )
     logger.debug(
-        "copied %d tensors across %d shard(s) (%d worker(s)), %d bytes in %.2fs",
+        "copied %d tensors from %d file(s) in %d stripe(s) (%d reader(s)), %d bytes in %.2fs",
         len(bound),
-        len(shard_groups),
+        len(sizes),
+        len(stripes),
         workers,
         total,
         time.monotonic() - started,
     )
 
 
-def _copy_tensor(model: CausalLM, file: SafetensorsFile, parameter: str, ref: TensorRef) -> None:
-    stored = cast("torch.dtype", ref.dtype.torch_dtype)
-    if ref.spec.numel == 0:
-        model.load_weight(parameter, torch.empty(ref.shape, dtype=stored))
+def _wanted_pieces(
+    model: CausalLM, name: str, ref: TensorRef, target: tuple[str, int, int] | None
+) -> Iterator[TensorPiece]:
+    """The pieces of a tensor to read: not the rows that a placement leaves in the file."""
+    if target is None:
+        yield from split_tensor(name, ref, row_bytes=None)
         return
-    view = file.read(ref.name)
-    tensor = torch.frombuffer(view, dtype=stored).reshape(ref.shape)
-    model.load_weight(parameter, tensor)
+    parameter, first, width = target
+    row_bytes = width * cast("torch.dtype", ref.dtype.torch_dtype).itemsize
+    store = model.weight_store
+    held = store is not None and store.holds(parameter)
+    for piece in split_tensor(name, ref, row_bytes=row_bytes, limit=STRIPE_BYTES):
+        start, rows = first + piece.start // row_bytes, piece.nbytes // row_bytes
+        if store is None or not held or store.wants_rows(parameter, start, rows):
+            yield piece

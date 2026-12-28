@@ -922,7 +922,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):  # no
         if self.quant_format is None:
             if is_scale:
                 raise ModelLoadError(f"unexpected scale tensor {name} for unquantized MoE model")
-            self._write_rows(weight_name, 0, tensor.reshape(count * rows, cols))
+            self.write_rows(weight_name, 0, tensor.reshape(count * rows, cols))
             return
         if self.weight_store is not None:
             store_name = (
@@ -954,10 +954,11 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):  # no
                 self.get_parameter(weight_name).copy_(tensor.reshape(count * rows, cols))
             return
         # Resident FP8 experts dequantize in bounded per-expert slices to keep peak RAM low.
-        other = self._pending.pop(weight_name, None)
-        if other is None:
-            self._pending[weight_name] = tensor.clone()
-            return
+        with self._pending_lock:
+            other = self._pending.pop(weight_name, None)
+            if other is None:
+                self._pending[weight_name] = tensor.clone()
+                return
         weight, scales = (other, tensor) if is_scale else (tensor, other)
         parameter = self.get_parameter(weight_name)
         for expert in range(count):
@@ -965,6 +966,27 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):  # no
             s_e = scales[expert].float().repeat_interleave(128, 0).repeat_interleave(128, 1)
             start = expert * rows
             parameter[start : start + rows].copy_(w_e * s_e[:rows, :cols])
+
+    def row_target(self, name: str) -> tuple[str, int, int] | None:
+        weight_name = name.removesuffix("_scale")
+        if ".mlp.experts." not in name:
+            return super().row_target(name)
+        if self._stacked_experts and self._stacked_expert_shape(weight_name) is not None:
+            fused, start = weight_name, 0
+        else:
+            target = self._part_target(weight_name)
+            if target is None:
+                return None
+            fused, start, _ = target
+        width = int(self.get_parameter(fused).shape[1])
+        if self.quant_format is None:
+            return fused, start, width
+        # In 8 bits the rows are copied as they are only where the scales have rows of their own.
+        if name != weight_name:
+            fused = fused.removesuffix("_proj") + "_scale"
+            start, width = start // 128, width // 128
+        store = self.weight_store
+        return (fused, start, width) if store is not None and store.holds(fused) else None
 
     def load_weight(self, name: str, tensor: torch.Tensor) -> None:
         weight_name = name.removesuffix("_scale")
