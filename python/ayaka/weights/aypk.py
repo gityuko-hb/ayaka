@@ -459,6 +459,11 @@ class AypkFile:
         """Map the file now. :meth:`read` does so on first use, which is for one thread only."""
         self._map_file(random=random)
 
+    @property
+    def has_checksums(self) -> bool:
+        """Whether the writer stored a CRC32 with every tensor."""
+        return bool(self.flags & 1)
+
     def _map_file(self, *, random: bool = False) -> mmap.mmap:
         if self._closed:
             raise ValueError(f"{self.path}: file is closed")
@@ -485,7 +490,7 @@ class AypkFile:
 
     def verify_crc32(self, name: str) -> bool:
         """Verify stored CRC32 checksum of tensor ``name`` (returns True if CRC flag is unset)."""
-        if (self.flags & 1) == 0:
+        if not self.has_checksums:
             return True
         entry = self.tensors[name]
         view = self.read(name)

@@ -27,10 +27,10 @@ from ayaka.engine.weight_placement import measured_ranking  # noqa: E402
 from ayaka.layers.embedding.token import TokenEmbedding  # noqa: E402
 from ayaka.layers.ffn.moe import paged_experts  # noqa: E402
 from ayaka.layers.ffn.streamed import StreamedGatedMLP  # noqa: E402
-from ayaka.memory import weight_store  # noqa: E402
 from ayaka.memory.placement import WeightAccess, WeightTier  # noqa: E402
 from ayaka.model_loader.loader import describe_model, load_model  # noqa: E402
 from ayaka.models import registry  # noqa: E402
+from ayaka.utils.shard_file import ShardFile  # noqa: E402
 from placement_support import ARCHITECTURES, place, run_prompt, write_random_checkpoint  # noqa: E402
 
 pytestmark = pytest.mark.unit
@@ -179,7 +179,7 @@ def test_a_failed_read_is_named_and_can_be_retried(
     directory = write_random_checkpoint(tmp_path, "hybrid_moe")
     expected = run_prompt(_reference(directory), TOKENS, [9, 3])
     model, _ = _load(directory, resident=0.3, in_file=1.0)
-    read = weight_store._ShardFile.read_into
+    read = ShardFile.read_into
     calls = 0
 
     def failing(self: Any, view: memoryview, offset: int) -> None:
@@ -189,7 +189,7 @@ def test_a_failed_read_is_named_and_can_be_retried(
             raise OSError("the disk went away")
         read(self, view, offset)
 
-    monkeypatch.setattr(weight_store._ShardFile, "read_into", failing)
+    monkeypatch.setattr(ShardFile, "read_into", failing)
     with pytest.raises(EngineError, match=r"layers\.\d+\.mlp\.experts\.\d+ from .*safetensors"):
         run_prompt(model, TOKENS, [9, 3])
     pool = paged_experts(model)

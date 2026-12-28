@@ -12,17 +12,19 @@ The store knows units and byte ranges, not what they are for. Dense layers and e
 from __future__ import annotations
 
 import ctypes
-import os
+import sys
 import threading
 import time
 from bisect import bisect_right
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final
 
+import numpy as np
 import torch
 
 from ayaka.core.errors import EngineError, ModelLoadError
 from ayaka.memory.placement import WeightAccess, WeightTier
+from ayaka.utils.shard_file import ShardFile
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -68,44 +70,6 @@ class WeightStoreStats:
     file_seconds: float = 0.0
 
 
-class _ShardFile:
-    """One checkpoint file, open for positioned reads and refused once it changed."""
-
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        try:
-            self._file = path.open("rb", buffering=0)
-        except OSError as exc:
-            raise ModelLoadError(
-                f"{path}: cannot open the file: {exc}", context={"path": str(path)}
-            ) from exc
-        self._identity = self._state()
-        self._lock = threading.Lock()
-
-    def _state(self) -> tuple[int, int]:
-        status = os.fstat(self._file.fileno())
-        return status.st_size, status.st_mtime_ns
-
-    def read_into(self, view: memoryview, offset: int) -> None:
-        """Fill ``view`` from ``offset``; raises ``OSError`` for a short or changed file."""
-        if self._state() != self._identity:
-            raise OSError("the file changed after it was opened")
-        done = 0
-        while done < len(view):
-            if hasattr(os, "preadv"):
-                count = os.preadv(self._file.fileno(), [view[done:]], offset + done)
-            else:  # Windows has no positioned read
-                with self._lock:
-                    self._file.seek(offset + done)
-                    count = self._file.readinto(view[done:]) or 0
-            if count <= 0:
-                raise OSError(f"the file ends at byte {offset + done}")
-            done += count
-
-    def close(self) -> None:
-        self._file.close()
-
-
 def _pageable_slab(rows: int, slab_bytes: int) -> torch.Tensor:
     return torch.empty((rows, slab_bytes), dtype=torch.uint8)
 
@@ -138,7 +102,11 @@ class WeightStore:
         self._widths: dict[str, tuple[torch.dtype, int]] = {}
         self._units: dict[str, tuple[WeightUnit, WeightTier]] = {}
         self._slabs: dict[str, torch.Tensor] = {}
+        self._slab_np: dict[str, Any] = {}
         self._layer_slabs: dict[tuple[WeightAccess, int], torch.Tensor] = {}
+        self._layers: dict[tuple[WeightAccess, int], list[WeightUnit]] = {}
+        self._allocate = allocate or _pageable_slab
+        self._allocating = threading.Lock()
         #: Rows of each parameter, in order: first row, unit, slice position.
         self._rows: dict[str, list[tuple[int, str, int]]] = {}
         for unit, tier in zip(placement.units, placement.tiers, strict=True):
@@ -155,25 +123,37 @@ class WeightStore:
                 self._rows.setdefault(part.parameter, []).append((part.start, unit.name, position))
         for rows in self._rows.values():
             rows.sort()
-        self._shards: dict[Path, _ShardFile] = {}
+        self._shards: dict[Path, ShardFile] = {}
         self._ranges: dict[str, tuple[tuple[FileRows, int, int, int], ...]] = {}
-        self._allocate_host(allocate or _pageable_slab)
+        for unit, tier in self._units.values():
+            if tier is WeightTier.HOST:
+                self._layers.setdefault((unit.access, unit.layer), []).append(unit)
         try:
             self._open_files(files or {})
         except BaseException:
             self.close()
             raise
 
-    def _allocate_host(self, allocate: Callable[[int, int], torch.Tensor]) -> None:
-        """One piece of memory for the units of each layer, so that huge pages can back it."""
-        groups: dict[tuple[WeightAccess, int], list[WeightUnit]] = {}
-        for unit, tier in self._units.values():
-            if tier is WeightTier.HOST:
-                groups.setdefault((unit.access, unit.layer), []).append(unit)
-        for group, units in groups.items():
-            slab = allocate(len(units), max(unit.slab_bytes for unit in units))
-            self._layer_slabs[group] = slab
-            self._slabs.update((unit.name, slab[at]) for at, unit in enumerate(units))
+    def _memory(self, name: str) -> torch.Tensor:
+        """The slab of a unit. That of a RAM-owned unit is made when it is first asked for.
+
+        One piece of memory holds the units of a layer, so that huge pages can back it. Page-locking
+        it takes a while, which a load spends waiting for the disk anyway.
+        """
+        slab = self._slabs.get(name)
+        if slab is None:
+            unit, _ = self._units[name]
+            with self._allocating:
+                if name not in self._slabs:
+                    group = (unit.access, unit.layer)
+                    units = self._layers[group]
+                    memory = self._allocate(len(units), max(unit.slab_bytes for unit in units))
+                    self._layer_slabs[group] = memory
+                    layer_np = memory.numpy()
+                    self._slabs.update((unit.name, memory[at]) for at, unit in enumerate(units))
+                    self._slab_np.update((unit.name, layer_np[at]) for at, unit in enumerate(units))
+            slab = self._slabs[name]
+        return slab
 
     def _open_files(self, files: Mapping[str, Sequence[FileRows]]) -> None:
         for name, (unit, tier) in self._units.items():
@@ -190,7 +170,7 @@ class WeightStore:
                     pieces.append((source, position, first, last - first))
                     covered = last
                     if source.path not in self._shards:
-                        self._shards[source.path] = _ShardFile(source.path)
+                        self._shards[source.path] = ShardFile(source.path)
                 if covered != end:
                     raise ModelLoadError(
                         f"{name} was to stay in the checkpoint file, but no tensor there holds "
@@ -235,21 +215,35 @@ class WeightStore:
     def host_views(self, unit: str) -> tuple[torch.Tensor, ...] | None:
         """The matrices of a unit where the RAM owns them, or ``None`` for another owner."""
         owned, tier = self._units[unit]
-        return self._slices(owned, self._slabs[unit]) if tier is WeightTier.HOST else None
+        return self._slices(owned, self._memory(unit)) if tier is WeightTier.HOST else None
 
     def host_slab(self, unit: str) -> torch.Tensor | None:
         """Contiguous ``uint8`` slab of a RAM-owned unit, or ``None`` for another owner."""
         _, tier = self._units[unit]
-        return self._slabs[unit] if tier is WeightTier.HOST else None
+        return self._memory(unit) if tier is WeightTier.HOST else None
 
     def layer_slab(self, access: WeightAccess, layer: int) -> torch.Tensor | None:
         """``[units, bytes]`` of the RAM-owned units of one layer, in the order of the placement."""
-        return self._layer_slabs.get((access, layer))
+        units = self._layers.get((access, layer))
+        if not units:
+            return None
+        self._memory(units[0].name)
+        return self._layer_slabs[access, layer]
+
+    def wants_rows(self, parameter: str, start: int, rows: int) -> bool:
+        """Whether :meth:`write_rows` would keep any of these rows; the others stay in the file."""
+        owners = self._rows[parameter]
+        at = max(0, bisect_right(owners, start, key=lambda owner: owner[0]) - 1)
+        while at < len(owners) and owners[at][0] < start + rows:
+            if self._units[owners[at][1]][1] is not WeightTier.FILE:
+                return True
+            at += 1
+        return False
 
     def write_rows(self, parameter: str, start: int, tensor: torch.Tensor) -> None:
         """Copy rows ``start`` onwards of ``parameter`` to the memory of the units they belong to.
 
-        Rows that stay in the file are skipped, and not even read when ``tensor`` is mapped.
+        Rows that stay in the file are skipped.
         """
         dtype, width = self._widths[parameter]
         rows = tensor.reshape(-1, width)
@@ -264,7 +258,7 @@ class WeightStore:
             low, high = max(start, first), min(end, first + unit.slices[position].rows)
             if tier is not WeightTier.FILE and low < high:
                 if tier is WeightTier.HOST and same_cpu:
-                    slab = self._slabs[name]
+                    slab = self._memory(name)
                     dst_off = unit.offsets[position] + (low - first) * row_bytes
                     src_off = (low - start) * row_bytes
                     ctypes.memmove(
@@ -273,8 +267,70 @@ class WeightStore:
                         (high - low) * row_bytes,
                     )
                 else:
-                    target = self._slice(unit, self._slabs[name], position)
+                    target = self._slice(unit, self._memory(name), position)
                     target[low - first : high - first].copy_(rows[low - start : high - start])
+            at += 1
+
+    def write_raw_rows(
+        self,
+        parameter: str,
+        start: int,
+        source: torch.Tensor,
+        byte_offset: int,
+        nbytes: int,
+        source_dtype: torch.dtype,
+    ) -> None:
+        """Copy rows directly from a contiguous CPU ``uint8`` byte buffer without creating views.
+
+        Uses ``ctypes.memmove`` for matching host dtypes and a vectorized ``uint16 << 16`` shift
+        for little-endian BF16 -> FP32 conversions (such as block FP8 expert scales), falling back
+        to PyTorch ``copy_`` for device-owned units or other conversions.
+        """
+        store_dtype, width = self._widths[parameter]
+        src_row_bytes = width * source_dtype.itemsize
+        dst_row_bytes = width * store_dtype.itemsize
+        row_count = nbytes // src_row_bytes
+        end = start + row_count
+        owners = self._rows[parameter]
+        at = max(0, bisect_right(owners, start, key=lambda owner: owner[0]) - 1)
+        src_ptr = source.data_ptr()
+        src_np: Any = None
+        while at < len(owners) and owners[at][0] < end:
+            first, name, position = owners[at]
+            unit, tier = self._units[name]
+            low, high = max(start, first), min(end, first + unit.slices[position].rows)
+            if tier is not WeightTier.FILE and low < high:
+                dst_off = unit.offsets[position] + (low - first) * dst_row_bytes
+                src_off = byte_offset + (low - start) * src_row_bytes
+                if tier is WeightTier.HOST and source_dtype == store_dtype:
+                    slab = self._memory(name)
+                    ctypes.memmove(
+                        slab.data_ptr() + dst_off,
+                        src_ptr + src_off,
+                        (high - low) * dst_row_bytes,
+                    )
+                elif (
+                    tier is WeightTier.HOST
+                    and source_dtype == torch.bfloat16
+                    and store_dtype == torch.float32
+                    and sys.byteorder == "little"
+                ):
+                    self._memory(name)
+                    if src_np is None:
+                        src_np = source.numpy()
+                    n_elem = (high - low) * width
+                    u16 = np.frombuffer(src_np[src_off : src_off + n_elem * 2], dtype="<u2")
+                    dst_u32 = np.frombuffer(
+                        self._slab_np[name][dst_off : dst_off + n_elem * 4], dtype="<u4"
+                    )
+                    np.left_shift(u16.astype(np.uint32), 16, out=dst_u32)
+                else:
+                    chunk = source[src_off : src_off + (high - low) * src_row_bytes]
+                    if int(chunk.storage_offset()) % source_dtype.itemsize:
+                        chunk = chunk.clone()
+                    rows = chunk.view(source_dtype).view(high - low, width)
+                    target = self._slice(unit, self._memory(name), position)
+                    target[low - first : high - first].copy_(rows)
             at += 1
 
     def read_into(self, unit: str, memory: torch.Tensor) -> None:
@@ -287,7 +343,7 @@ class WeightStore:
         owned, tier = self._units[unit]
         started = time.perf_counter()
         if tier is not WeightTier.FILE:
-            memory[: owned.slab_bytes].copy_(self._slabs[unit][: owned.slab_bytes])
+            memory[: owned.slab_bytes].copy_(self._memory(unit)[: owned.slab_bytes])
             self.stats.host_reads += 1
             self.stats.host_bytes += owned.nbytes
             self.stats.host_seconds += time.perf_counter() - started
