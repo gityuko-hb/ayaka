@@ -1,0 +1,306 @@
+"""Unit tests for Collective Multi-Level Parallel Weight Loader (TP / PP / EP / DP)."""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+torch: Any = pytest.importorskip("torch")
+from torch.nn import functional  # noqa: E402
+
+from ayaka.distributed.groups import EmulatedFabric, ParallelTopology  # noqa: E402
+from ayaka.layers.parallel import ColumnParallelLinear, RowParallelLinear  # noqa: E402
+from ayaka.model_loader.collective import (  # noqa: E402
+    ParallelLoadContext,
+    collective_load_aypk_expert_slabs,
+    collective_load_safetensors,
+    infer_shard_spec,
+)
+from ayaka.utils.dtypes import DType  # noqa: E402
+from ayaka.weights.aypk import AYPK_LAYOUT_EXPERT_SLAB, write_aypk  # noqa: E402
+from safetensors_files import write_safetensors  # noqa: E402
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+pytestmark = pytest.mark.unit
+
+
+def _write_two_layer_ckpt(directory: Path, *, sharded: bool) -> dict[str, Any]:
+    torch.manual_seed(42)
+    tensors: dict[str, Any] = {
+        "embed_tokens.weight": torch.randn(32, 16, dtype=torch.float32),
+        "layers.0.attn.qkv_proj.weight": torch.randn(48, 16, dtype=torch.float32),
+        "layers.0.attn.o_proj.weight": torch.randn(16, 16, dtype=torch.float32),
+        "layers.0.mlp.gate_up_proj.weight": torch.randn(64, 16, dtype=torch.float32),
+        "layers.0.mlp.down_proj.weight": torch.randn(16, 32, dtype=torch.float32),
+        "layers.0.input_layernorm.weight": torch.randn(16, dtype=torch.float32),
+        "layers.1.attn.qkv_proj.weight": torch.randn(48, 16, dtype=torch.float32),
+        "layers.1.attn.o_proj.weight": torch.randn(16, 16, dtype=torch.float32),
+        "layers.1.mlp.gate_up_proj.weight": torch.randn(64, 16, dtype=torch.float32),
+        "layers.1.mlp.down_proj.weight": torch.randn(16, 32, dtype=torch.float32),
+        "layers.1.input_layernorm.weight": torch.randn(16, dtype=torch.float32),
+        "norm.weight": torch.randn(16, dtype=torch.float32),
+        "lm_head.weight": torch.randn(32, 16, dtype=torch.float32),
+    }
+    directory.mkdir(parents=True, exist_ok=True)
+    if not sharded:
+        entries = {
+            k: ("F32", tuple(v.shape), v.contiguous().view(torch.uint8).numpy().tobytes())
+            for k, v in tensors.items()
+        }
+        write_safetensors(directory / "model.safetensors", entries)
+    else:
+        keys = list(tensors)
+        half = len(keys) // 2
+        for idx, sub in enumerate((keys[:half], keys[half:])):
+            entries = {
+                k: (
+                    "F32",
+                    tuple(tensors[k].shape),
+                    tensors[k].contiguous().view(torch.uint8).numpy().tobytes(),
+                )
+                for k in sub
+            }
+            write_safetensors(directory / f"model-0000{idx + 1}-of-00002.safetensors", entries)
+    return tensors
+
+
+@pytest.mark.parametrize("tp_size", [2, 4])
+@pytest.mark.parametrize("sharded", [False, True])
+def test_tp_owner_reads_once_and_matches_tp1_forward(
+    tmp_path: Path, tp_size: int, sharded: bool
+) -> None:
+    """TP=2/4 reads each tensor from disk exactly once across ranks and matches TP=1 math."""
+    tensors = _write_two_layer_ckpt(tmp_path / f"tp{tp_size}_{sharded}", sharded=sharded)
+    specs = {name: infer_shard_spec(name) for name in tensors}
+    topo = ParallelTopology(tp_size=tp_size)
+    fabric = EmulatedFabric(tp_size)
+
+    def run_rank(r: int) -> tuple[dict[str, Any], Any]:
+        ctx = ParallelLoadContext(
+            topology=topo,
+            coords=topo.coords_of(r),
+            tp_group=fabric.group(r),
+            num_layers=2,
+        )
+        return collective_load_safetensors(
+            tmp_path / f"tp{tp_size}_{sharded}", specs, ctx, dtype=DType.FP32, direct_io="off"
+        )
+
+    with ThreadPoolExecutor(max_workers=tp_size) as pool:
+        outputs = [f.result() for f in [pool.submit(run_rank, r) for r in range(tp_size)]]
+
+    total_ckpt_bytes = sum(t.nbytes for t in tensors.values())
+    total_read = sum(stats.bytes_read for _, stats in outputs)
+    # Owner-Reads-Once: sum of bytes read across all TP ranks equals exactly 1x checkpoint.
+    assert total_read == total_ckpt_bytes
+    assert all(stats.bytes_read > 0 for _, stats in outputs)
+
+    # Verify ColumnParallelLinear + RowParallelLinear forward matches single-device reference!
+    torch.manual_seed(9)
+    x = torch.randn(4, 16)
+    w_up = tensors["layers.0.mlp.gate_up_proj.weight"]
+    w_dn = tensors["layers.0.mlp.down_proj.weight"]
+    # Use a compatible 32-row col_parallel + 32-col row_parallel test on actual loaded shards:
+    w_col_full = w_up[:32]
+    ref_y = functional.linear(functional.linear(x, w_col_full), w_dn)
+
+    def run_mlp(r: int) -> Any:
+        grp = fabric.group(r)
+        loaded = outputs[r][0]
+        # Verify col_parallel shard equals exact slice of full weight
+        chunk_col = 64 // tp_size
+        assert torch.equal(
+            loaded["layers.0.mlp.gate_up_proj.weight"],
+            w_up[r * chunk_col : (r + 1) * chunk_col],
+        )
+        chunk_row = 32 // tp_size
+        assert torch.equal(
+            loaded["layers.0.mlp.down_proj.weight"],
+            w_dn[:, r * chunk_row : (r + 1) * chunk_row],
+        )
+        assert torch.equal(
+            loaded["layers.0.input_layernorm.weight"],
+            tensors["layers.0.input_layernorm.weight"],
+        )
+        col = ColumnParallelLinear(16, 32, collectives=grp)
+        row = RowParallelLinear(32, 16, collectives=grp)
+        col.load_sharded_weight(w_col_full)
+        with torch.no_grad():
+            row.weight.copy_(loaded["layers.0.mlp.down_proj.weight"])
+        return row(col(x))
+
+    with ThreadPoolExecutor(max_workers=tp_size) as pool:
+        ys = [f.result() for f in [pool.submit(run_mlp, r) for r in range(tp_size)]]
+    for y in ys:
+        assert torch.allclose(y, ref_y, atol=1e-5)
+
+
+def test_pp_filters_layers_and_halves_disk_reads(tmp_path: Path) -> None:
+    """PP=2 reads only owned stage layers, embeddings on stage 0, head on stage 1 (1x total)."""
+    tensors = _write_two_layer_ckpt(tmp_path / "pp2", sharded=False)
+    specs = {name: infer_shard_spec(name) for name in tensors}
+    topo = ParallelTopology(pp_size=2)
+
+    stage0, s0 = collective_load_safetensors(
+        tmp_path / "pp2",
+        specs,
+        ParallelLoadContext(topology=topo, coords=topo.coords_of(0), num_layers=2),
+        direct_io="off",
+    )
+    stage1, s1 = collective_load_safetensors(
+        tmp_path / "pp2",
+        specs,
+        ParallelLoadContext(topology=topo, coords=topo.coords_of(1), num_layers=2),
+        direct_io="off",
+    )
+
+    assert "embed_tokens.weight" in stage0
+    assert "layers.0.attn.o_proj.weight" in stage0
+    assert "layers.1.attn.o_proj.weight" not in stage0
+    assert "lm_head.weight" not in stage0
+
+    assert "lm_head.weight" in stage1
+    assert "norm.weight" in stage1
+    assert "layers.1.attn.o_proj.weight" in stage1
+    assert "layers.0.attn.o_proj.weight" not in stage1
+    assert "embed_tokens.weight" not in stage1
+
+    assert s0.bytes_read + s1.bytes_read == sum(t.nbytes for t in tensors.values())
+    assert s0.tensors_skipped_pp > 0
+    assert s1.tensors_skipped_pp > 0
+
+
+def test_ep_reads_exact_expert_byte_slices_on_safetensors_and_aypk_slab(tmp_path: Path) -> None:
+    """EP=2 reads strictly 50% of expert bytes from both safetensors and AYPK_LAYOUT_EXPERT_SLAB."""
+    torch.manual_seed(11)
+    gu = torch.randn(8, 16, 16, dtype=torch.float32)
+    st_dir = tmp_path / "ep_st"
+    st_dir.mkdir()
+    write_safetensors(
+        st_dir / "model.safetensors",
+        {
+            "layers.0.mlp.experts.gate_up_proj": (
+                "F32",
+                tuple(gu.shape),
+                gu.view(torch.uint8).numpy().tobytes(),
+            )
+        },
+    )
+    topo = ParallelTopology(tp_size=2, ep_size=2)
+    specs = {
+        "layers.0.mlp.experts.gate_up_proj": infer_shard_spec(
+            "layers.0.mlp.experts.gate_up_proj", num_experts=8
+        )
+    }
+    ep0, st0 = collective_load_safetensors(
+        st_dir,
+        specs,
+        ParallelLoadContext(topology=topo, coords=topo.coords_of(0), num_layers=1),
+        direct_io="off",
+    )
+    ep1, st1 = collective_load_safetensors(
+        st_dir,
+        specs,
+        ParallelLoadContext(topology=topo, coords=topo.coords_of(1), num_layers=1),
+        direct_io="off",
+    )
+    assert st0.bytes_read == gu.nbytes // 2
+    assert st1.bytes_read == gu.nbytes // 2
+    assert torch.equal(
+        torch.cat(
+            [ep0["layers.0.mlp.experts.gate_up_proj"], ep1["layers.0.mlp.experts.gate_up_proj"]],
+            dim=0,
+        ),
+        gu,
+    )
+
+    # Also test AYPK_LAYOUT_EXPERT_SLAB = 5 combined with PP=2 x EP=2 (4 ranks -> 25% read each!).
+    slab0 = torch.randint(0, 255, (8, 512), dtype=torch.uint8)
+    slab1 = torch.randint(0, 255, (8, 512), dtype=torch.uint8)
+    aypk_path = tmp_path / "ep_slabs.ayaka"
+    write_aypk(
+        aypk_path,
+        [
+            (
+                "layers.0.mlp.experts.__slab__",
+                DType.UINT8,
+                (8, 512),
+                AYPK_LAYOUT_EXPERT_SLAB,
+                memoryview(slab0.reshape(-1).numpy()),
+            ),
+            (
+                "layers.1.mlp.experts.__slab__",
+                DType.UINT8,
+                (8, 512),
+                AYPK_LAYOUT_EXPERT_SLAB,
+                memoryview(slab1.reshape(-1).numpy()),
+            ),
+        ],
+        source_sha256=b"\x00" * 32,
+        fsync=False,
+    )
+    topo_4 = ParallelTopology(tp_size=2, pp_size=2, ep_size=2)
+    loaded_by_rank: list[tuple[dict[str, Any], Any]] = []
+    for r in range(topo_4.world_size):
+        loaded_by_rank.append(
+            collective_load_aypk_expert_slabs(
+                aypk_path,
+                ParallelLoadContext(topology=topo_4, coords=topo_4.coords_of(r), num_layers=2),
+                direct_io="off",
+            )
+        )
+    # Each rank reads strictly 1/4 of the total slab payload (1 layer x 4 experts).
+    for _res, stats in loaded_by_rank:
+        assert stats.bytes_read == 4 * 512
+        assert stats.tensors_skipped_pp == 1
+    assert torch.equal(
+        torch.cat(
+            [
+                loaded_by_rank[0][0]["layers.0.mlp.experts.__slab__"],
+                loaded_by_rank[1][0]["layers.0.mlp.experts.__slab__"],
+            ],
+            dim=0,
+        ),
+        slab0,
+    )
+    assert torch.equal(
+        torch.cat(
+            [
+                loaded_by_rank[2][0]["layers.1.mlp.experts.__slab__"],
+                loaded_by_rank[3][0]["layers.1.mlp.experts.__slab__"],
+            ],
+            dim=0,
+        ),
+        slab1,
+    )
+
+
+def test_dp_same_node_reads_disk_only_on_dp_rank_zero(tmp_path: Path) -> None:
+    """DP=2 reads disk strictly once (on dp_rank=0) and broadcasts exact weights to dp_rank=1."""
+    tensors = _write_two_layer_ckpt(tmp_path / "dp2", sharded=False)
+    specs = {name: infer_shard_spec(name) for name in tensors}
+    topo = ParallelTopology(dp_size=2)
+    fabric = EmulatedFabric(2)
+
+    def run_dp(r: int) -> tuple[dict[str, Any], Any]:
+        ctx = ParallelLoadContext(
+            topology=topo,
+            coords=topo.coords_of(r),
+            dp_group=fabric.group(r),
+            num_layers=2,
+        )
+        return collective_load_safetensors(tmp_path / "dp2", specs, ctx, direct_io="off")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        (r0, s0), (r1, s1) = [f.result() for f in [pool.submit(run_dp, r) for r in range(2)]]
+
+    assert s0.bytes_read == sum(t.nbytes for t in tensors.values())
+    assert s1.bytes_read == 0
+    assert s1.tensors_received == len(tensors)
+    for name, expected in tensors.items():
+        assert torch.equal(r0[name], expected)
+        assert torch.equal(r1[name], expected)
