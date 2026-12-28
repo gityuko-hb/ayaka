@@ -7,7 +7,7 @@ import time
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from ayaka.core.params import SamplingParams
+from ayaka.core.params import LogprobMode, SamplingParams
 from ayaka.core.request import GenerateRequest
 from ayaka.core.types import RequestId
 from ayaka.engine.llm import LLM
@@ -92,15 +92,35 @@ def _sampling_from_record(raw: Mapping[str, object]) -> SamplingParams:
     stop = tuple(str(s) for s in cast("list[object] | tuple[object, ...]", stop_raw))
     stop_ids_raw = raw.get("stop_token_ids", ())
     stop_ids = frozenset(int(x) for x in cast("list[int] | tuple[int, ...]", stop_ids_raw))
-    bias_raw = raw.get("logit_bias", {})
-    logit_bias = (
-        {int(k): float(v) for k, v in cast("dict[str, float]", bias_raw).items()}
-        if isinstance(bias_raw, dict)
-        else {}
+    bias_raw = raw.get("logit_bias")
+    logit_bias: dict[int, float] | None = None
+    if isinstance(bias_raw, dict):
+        logit_bias = {int(k): float(v) for k, v in cast("dict[str, float]", bias_raw).items()}
+    elif isinstance(bias_raw, (list, tuple)):
+        logit_bias = {
+            int(cast("int", pair[0])): float(cast("float", pair[1]))
+            for pair in cast("list[list[object]] | tuple[tuple[object, object], ...]", bias_raw)
+        }
+    allowed_raw = raw.get("allowed_token_ids")
+    allowed_token_ids = (
+        frozenset(int(x) for x in cast("list[int] | tuple[int, ...]", allowed_raw))
+        if isinstance(allowed_raw, (list, tuple))
+        else None
     )
     max_tokens_raw = raw.get("max_tokens")
     top_k_raw = raw.get("top_k", -1)
     logprobs_raw = raw.get("logprobs")
+    prompt_logprobs_raw = raw.get("prompt_logprobs")
+    logprob_ids_raw = raw.get("logprob_token_ids")
+    logprob_token_ids = (
+        tuple(int(x) for x in cast("list[int] | tuple[int, ...]", logprob_ids_raw))
+        if isinstance(logprob_ids_raw, (list, tuple))
+        else None
+    )
+    logprob_mode_raw = raw.get("logprob_mode")
+    logprob_mode = (
+        LogprobMode(str(logprob_mode_raw)) if logprob_mode_raw is not None else LogprobMode.RAW
+    )
     seed_raw = raw.get("seed")
     return SamplingParams(
         n=int(cast("int", raw.get("n", 1))),
@@ -114,20 +134,34 @@ def _sampling_from_record(raw: Mapping[str, object]) -> SamplingParams:
         max_tokens=int(cast("int", max_tokens_raw)) if max_tokens_raw is not None else None,
         min_tokens=int(cast("int", raw.get("min_tokens", 0))),
         ignore_eos=bool(raw.get("ignore_eos", False)),
+        include_stop_str_in_output=bool(raw.get("include_stop_str_in_output", False)),
         stop=stop,
         stop_token_ids=stop_ids,
         seed=int(cast("int", seed_raw)) if seed_raw is not None else None,
         logprobs=int(cast("int", logprobs_raw)) if logprobs_raw is not None else None,
+        prompt_logprobs=(
+            int(cast("int", prompt_logprobs_raw)) if prompt_logprobs_raw is not None else None
+        ),
+        logprob_token_ids=logprob_token_ids,
+        logprob_mode=logprob_mode,
+        return_sampling_support=bool(raw.get("return_sampling_support", False)),
         logit_bias=logit_bias,
+        allowed_token_ids=allowed_token_ids,
     )
 
 
-def _expected_tokens(record: RecordedRequest) -> tuple[int, ...]:
+def _expected_sequences(
+    record: RecordedRequest,
+) -> dict[int, tuple[tuple[int, ...], str | None, bool]]:
+    expected: dict[int, tuple[tuple[int, ...], str | None, bool]] = {}
     for seq in record.outputs:
-        if int(cast("int", seq.get("index", 0))) == 0:
-            raw = cast("list[int]", seq.get("token_ids", []))
-            return tuple(int(tok) for tok in raw)
-    return ()
+        idx = int(cast("int", seq.get("index", 0)))
+        raw = cast("list[int]", seq.get("token_ids", []))
+        has_reason = "finish_reason" in seq
+        reason_raw = seq.get("finish_reason")
+        reason = str(reason_raw) if reason_raw is not None else None
+        expected[idx] = (tuple(int(tok) for tok in raw), reason, has_reason)
+    return expected
 
 
 def replay_session(
@@ -149,26 +183,45 @@ def replay_session(
             )
             started = time.perf_counter()
             first_token_ms: float | None = None
-            actual: list[int] = []
+            actual_by_index: dict[int, list[int]] = {}
+            actual_reasons: dict[int, str | None] = {}
+            actual_error: str | None = None
             cached = 0
             for chunk in llm.stream(request):
                 for seq in chunk.outputs:
-                    if seq.index == 0 and seq.token_ids:
+                    seq_idx = int(seq.index)
+                    actual_by_index.setdefault(seq_idx, [])
+                    if seq.token_ids:
                         if first_token_ms is None:
                             first_token_ms = (time.perf_counter() - started) * 1000.0
-                        actual.extend(seq.token_ids)
-                if chunk.finished and chunk.usage is not None:
-                    cached = chunk.usage.cached_tokens
+                        actual_by_index[seq_idx].extend(seq.token_ids)
+                    if seq.finish_reason is not None:
+                        actual_reasons[seq_idx] = str(seq.finish_reason)
+                if chunk.finished:
+                    if chunk.usage is not None:
+                        cached = chunk.usage.cached_tokens
+                    actual_error = chunk.error.code if chunk.error is not None else None
             latency_ms = (time.perf_counter() - started) * 1000.0
-            expected = _expected_tokens(rec)
-            actual_tuple = tuple(actual)
+            expected_seqs = _expected_sequences(rec)
+            expected_primary = expected_seqs.get(0, ((), None, False))[0]
+            actual_primary = tuple(actual_by_index.get(0, ()))
+            actual_indices = set(actual_by_index) | set(actual_reasons)
+            parity = actual_error == rec.error and set(expected_seqs) == actual_indices
+            if parity:
+                for seq_idx, (exp_tokens, exp_reason, has_reason) in expected_seqs.items():
+                    if tuple(actual_by_index.get(seq_idx, ())) != exp_tokens:
+                        parity = False
+                        break
+                    if has_reason and actual_reasons.get(seq_idx) != exp_reason:
+                        parity = False
+                        break
             items.append(
                 ReplayItemResult(
                     request_id=rec.request_id,
                     prompt_tokens=len(rec.prompt_token_ids),
-                    expected_tokens=expected,
-                    actual_tokens=actual_tuple,
-                    parity=(actual_tuple == expected),
+                    expected_tokens=expected_primary,
+                    actual_tokens=actual_primary,
+                    parity=parity,
                     cached_tokens=cached,
                     ttft_ms=first_token_ms,
                     latency_ms=latency_ms,

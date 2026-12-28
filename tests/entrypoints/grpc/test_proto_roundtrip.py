@@ -153,6 +153,14 @@ def test_protobuf_roundtrip_for_requests_outputs_and_all_seven_constraints() -> 
                         top=((12, -0.1),),
                     ),
                 ),
+                token_ids_logprobs=(
+                    TokenLogprob(
+                        token_id=12,
+                        logprob=-0.1,
+                        rank=1,
+                        top=((65, -0.4), (66, -1.2)),
+                    ),
+                ),
             ),
         ),
         finished=True,
@@ -256,6 +264,7 @@ def test_error_wire_mapping_and_chat_events_roundtrip() -> None:
             completion_tokens=3,
             reasoning_tokens=1,
             cached_tokens=2,
+            cache_written_tokens=8,
             accepted_prediction_tokens=2,
             rejected_prediction_tokens=1,
         ),

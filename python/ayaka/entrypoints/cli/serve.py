@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Final
 
 from aiohttp import web
 
-from ayaka.core.errors import EngineError
+from ayaka.core.errors import ConfigError, EngineError
 from ayaka.core.params import SamplingParams
 from ayaka.core.request import GenerateRequest
 from ayaka.core.types import FinishReason, RequestId
@@ -157,9 +157,17 @@ async def serve(
 
     Raises:
         ModelLoadError, ConfigError, CapabilityError, CapacityError: If the engine cannot be
-            built; the server stops listening first.
+            built or the configuration is invalid; the server stops listening first.
         EngineError: If the warm-up request fails.
     """
+    if config.engine_grpc is not None and record is not None:
+        raise ConfigError(
+            "server.engine_grpc",
+            "INVALID_COMBINATION",
+            "--record is not supported with --engine-grpc: session recording runs inside the "
+            "local engine process",
+            context={"flags": ("--engine-grpc", "--record")},
+        )
     loop = asyncio.get_running_loop()
     stop = stop if stop is not None else asyncio.Event()
     serving = Serving(config, model_name=model_name)
