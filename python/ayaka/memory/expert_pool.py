@@ -37,7 +37,14 @@ from ayaka.utils.validation import require_int
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
-__all__ = ["ExpertPool", "ExpertSource", "PagedExpertPool", "PagedExpertStats"]
+__all__ = [
+    "ExpertPool",
+    "ExpertSource",
+    "PagedExpertPool",
+    "PagedExpertStats",
+    "alloc_pinned_slab",
+    "expert_slab_views",
+]
 
 #: Routes up to which the experts' weights are gathered into one batched product.
 _GATHER_MAX_ROUTES: Final = 32
@@ -152,7 +159,7 @@ def _strided_view(
     return flat.as_strided((rows, r2, c2), (stride0, c2, 1), offset // elem)
 
 
-def _build_slab_views_v2(
+def expert_slab_views(
     slab: torch.Tensor,
     rows: int,
     layout: ExpertSlabLayout,
@@ -228,7 +235,8 @@ class _PinnedHostBuffer:
                 native_pool.free_pinned_host(ptr)
 
 
-def _alloc_exact_pinned_slab(rows: int, slab_bytes: int) -> torch.Tensor:
+def alloc_pinned_slab(rows: int, slab_bytes: int) -> torch.Tensor:
+    """``[rows, slab_bytes]`` bytes, page-locked where the host allows it."""
     total_bytes = rows * slab_bytes
     from ayaka.memory import _native_paged_pool as native_pool
 
@@ -561,7 +569,7 @@ class PagedExpertPool:
                 self.down_scale,
                 self.gate_up_zp,
                 self.down_zp,
-            ) = _build_slab_views_v2(self._slab, self.capacity + 1, self._slab_layout)
+            ) = expert_slab_views(self._slab, self.capacity + 1, self._slab_layout)
             self.bytes_per_slot = self._slab_bytes
         else:
             self._slab = None
@@ -982,8 +990,8 @@ class PagedExpertPool:
     ]:
         """Pack one layer's host experts (+ scales/zeros) into one pinned ``uint8`` slab."""
         self._validate_host(gate_up_host, down_host, scales, zeros=zeros)
-        slab = _alloc_exact_pinned_slab(self.num_experts, self._slab_bytes)
-        gu_view, dn_view, gus_view, dns_view, guz_view, dnz_view = _build_slab_views_v2(
+        slab = alloc_pinned_slab(self.num_experts, self._slab_bytes)
+        gu_view, dn_view, gus_view, dns_view, guz_view, dnz_view = expert_slab_views(
             slab, self.num_experts, self._slab_layout
         )
         gu_view.copy_(gate_up_host)

@@ -7,6 +7,8 @@
     _stream(...)          the checkpoint is copied straight to those owners, once
     install()             the layers read their weights through the staging buffers
 
+:class:`ExpertSlabs` does the same for a paged pool that keeps every expert in host RAM.
+
 Nothing here asks which model it is: the units say which parameters move together, and the
 modules that own them are the shared ones. Format-polymorphic across FP32, BF16, FP16,
 FP8 (block-128 & channel), INT4 (group sym/asym), MXFP4 (block-32), and NVFP4 (block-16).
@@ -25,21 +27,24 @@ from ayaka.layers.embedding.token import TokenEmbedding
 from ayaka.layers.ffn.dense import GatedMLP
 from ayaka.layers.ffn.moe import MoEBlock
 from ayaka.layers.ffn.streamed import StreamedGatedMLP
-from ayaka.memory.expert_format import ExpertWeightFormat, expert_weight_format_from_quant
-from ayaka.memory.expert_pool import PagedExpertPool
-from ayaka.memory.placement import WeightAccess, WeightTier
+from ayaka.memory.expert_format import (
+    ExpertWeightFormat,
+    compute_expert_slab_layout,
+    expert_weight_format_from_quant,
+)
+from ayaka.memory.expert_pool import PagedExpertPool, alloc_pinned_slab, expert_slab_views
+from ayaka.memory.placement import StagingPlan, WeightAccess, WeightPlacement, WeightTier
 from ayaka.memory.staging import BlockStager
 from ayaka.memory.weight_store import FileRows, WeightStore
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
 
-    from ayaka.memory.placement import WeightPlacement
     from ayaka.models.base import CausalLM
     from ayaka.weights.quant import QuantFormat
     from ayaka.weights.tensor import TensorRef
 
-__all__ = ["PlacedWeights"]
+__all__ = ["ExpertSlabs", "PlacedWeights"]
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +84,103 @@ def _block_expert_quant(model: CausalLM, prefix: str) -> QuantFormat | None:
     return model.quant_format
 
 
+def _expert_format(
+    model: CausalLM, modules: Mapping[str, nn.Module], parameters: Mapping[str, torch.Tensor]
+) -> tuple[ExpertWeightFormat, int, int]:
+    """The ``(format, group size, zero-point offset)`` that the experts of every layer share."""
+    blocks = [prefix for prefix, module in modules.items() if isinstance(module, MoEBlock)]
+    if not blocks:
+        return expert_weight_format_from_quant(model.quant_format, model.compute_dtype)
+    resolved: set[tuple[ExpertWeightFormat, int, int]] = set()
+    for prefix in blocks:
+        q = _block_expert_quant(model, prefix)
+        if q is None:
+            param = parameters.get(f"{prefix}.experts.gate_up_proj")
+            comp = param.dtype if param is not None else model.compute_dtype
+            resolved.add(expert_weight_format_from_quant(None, comp))
+        else:
+            resolved.add(expert_weight_format_from_quant(q, model.compute_dtype))
+    if len(resolved) != 1:
+        raise UnsupportedFeatureError(
+            "a shared PagedExpertPool requires experts of one format across MoE layers",
+            context={
+                "features": ("weight_placement",),
+                "formats": [r[0].name for r in resolved],
+            },
+        )
+    return next(iter(resolved))
+
+
+class ExpertSlabs:
+    """The experts of a model in host RAM, one slab per layer that the checkpoint fills directly.
+
+    A paged pool copies an expert from a slab laid out like its slots. Building that slab here,
+    before the load, means that no expert is read into a matrix first and copied into it later.
+    The model must be on the meta device as far as its experts go. Until :meth:`install`, its
+    ``weight_store`` takes their rows.
+
+    Args:
+        model: Its experts are unquantized or in block FP8, the formats a paged pool takes from
+            host RAM.
+        allocate: Makes the ``[experts, bytes]`` slab of a layer; page-locked by default.
+
+    Raises:
+        ModelLoadError: If the units of the model do not cover every expert.
+    """
+
+    def __init__(
+        self,
+        model: CausalLM,
+        *,
+        allocate: Callable[[int, int], torch.Tensor] = alloc_pinned_slab,
+    ) -> None:
+        modules = dict(cast("Iterable[tuple[str, nn.Module]]", model.named_modules()))
+        parameters: dict[str, torch.Tensor] = dict(model.named_parameters())
+        self._model = model
+        self._blocks = [module for module in modules.values() if isinstance(module, MoEBlock)]
+        self._format, _, _ = _expert_format(model, modules, parameters)
+        units = tuple(unit for unit in model.weight_units() if unit.access is WeightAccess.ROUTED)
+        if len(units) != sum(block.experts.num_experts for block in self._blocks):
+            raise ModelLoadError("the weight units of the model do not cover all of its experts")
+        placement = WeightPlacement(
+            units=units,
+            tiers=(WeightTier.HOST,) * len(units),
+            staging=StagingPlan(),
+            device_bytes=0,
+            host_bytes=sum(unit.slab_bytes for unit in units),
+            file_bytes=0,
+        )
+        specs = _store_tensor_specs(model, modules, parameters)
+        self._store = WeightStore(placement, specs, allocate=allocate)
+        model.weight_store = self._store
+
+    def install(self) -> None:
+        """Give each block its slab, and the model back its ordinary way to load a weight."""
+        for layer, block in enumerate(self._blocks):
+            experts = block.experts
+            layout = compute_expert_slab_layout(
+                experts.hidden_size,
+                experts.intermediate_size,
+                self._format,
+                self._model.compute_dtype,
+            )
+            slab = self._store.layer_slab(WeightAccess.ROUTED, layer)
+            shape = (experts.num_experts, layout.slab_bytes)
+            if slab is None or tuple(slab.shape) != shape:
+                raise ModelLoadError(
+                    f"the experts of MoE layer {layer} do not fill a slab of {list(shape)} bytes",
+                    context={"layer": layer},
+                )
+            gate_up, down, gate_up_scale, down_scale, _, _ = expert_slab_views(
+                slab, experts.num_experts, layout
+            )
+            scales = (
+                None if gate_up_scale is None or down_scale is None else (gate_up_scale, down_scale)
+            )
+            experts.apply_packed_slab(slab, (gate_up, down), scales)
+        self._model.weight_store = None
+
+
 class PlacedWeights:
     """A model on the meta device, and the memory of its weights as ``placement`` divides it.
 
@@ -107,8 +209,8 @@ class PlacedWeights:
         parameters: dict[str, torch.Tensor] = dict(model.named_parameters())
         if tuple(placement.units) != model.weight_units():
             raise ModelLoadError("the weight placement was planned for another model")
-        self._expert_format, self._expert_group_size, self._expert_zp_offset = (
-            self._resolve_expert_format(parameters)
+        self._expert_format, self._expert_group_size, self._expert_zp_offset = _expert_format(
+            model, self._modules, parameters
         )
         store_tensors = _store_tensor_specs(
             model,
@@ -126,37 +228,6 @@ class PlacedWeights:
         self._allocate(parameters)
         self._pool = self._build_pool(parameters)
         model.weight_store = self.store
-
-    def _resolve_expert_format(
-        self, parameters: Mapping[str, torch.Tensor]
-    ) -> tuple[ExpertWeightFormat, int, int]:
-        blocks = [
-            (prefix, module)
-            for prefix, module in self._modules.items()
-            if isinstance(module, MoEBlock)
-        ]
-        if not blocks:
-            return expert_weight_format_from_quant(
-                self._model.quant_format, self._model.compute_dtype
-            )
-        resolved: set[tuple[ExpertWeightFormat, int, int]] = set()
-        for prefix, _ in blocks:
-            q = _block_expert_quant(self._model, prefix)
-            if q is None:
-                param = parameters.get(f"{prefix}.experts.gate_up_proj")
-                comp = param.dtype if param is not None else self._model.compute_dtype
-                resolved.add(expert_weight_format_from_quant(None, comp))
-            else:
-                resolved.add(expert_weight_format_from_quant(q, self._model.compute_dtype))
-        if len(resolved) != 1:
-            raise UnsupportedFeatureError(
-                "a shared PagedExpertPool requires experts of one format across MoE layers",
-                context={
-                    "features": ("weight_placement",),
-                    "formats": [r[0].name for r in resolved],
-                },
-            )
-        return next(iter(resolved))
 
     def _allocate(self, parameters: Mapping[str, torch.Tensor]) -> None:
         """Memory for every parameter that is not in the store, and for the buffers."""

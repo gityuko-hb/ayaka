@@ -28,7 +28,7 @@ from ayaka.weights.aypk import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Collection, Iterable
 
     from ayaka.models.base import CausalLM
     from ayaka.weights.aypk import AypkPayload
@@ -108,9 +108,12 @@ def pack_quant_tag(quant: QuantFormat | None, *, offload_experts: bool) -> str:
 
 
 def _tensor_entry(
-    name: str, tensor: torch.Tensor, layout: int
+    name: str, tensor: torch.Tensor, layout: int, *, stacked: bool = False
 ) -> tuple[str, DType, tuple[int, ...], int, AypkPayload]:
-    """One entry of the packed file; its bytes are read only when the writer asks for them."""
+    """One entry of the packed file; its bytes are read only when the writer asks for them.
+
+    ``stacked`` says that ``tensor`` is ``[experts, rows, columns]`` of a matrix stored by rows.
+    """
     dtype = _TORCH_TO_DTYPE.get(tensor.dtype)
     if dtype is None:
         raise ModelLoadError(f"cannot pack tensor of unsupported dtype {tensor.dtype}")
@@ -122,7 +125,31 @@ def _tensor_entry(
         # A view of the tensor's own memory, flat: nothing is copied for a tensor on the CPU.
         return memoryview(host.reshape(-1).view(torch.uint8).numpy())
 
-    return name, dtype, tuple(int(d) for d in tensor.shape), layout, payload
+    shape = tuple(int(d) for d in tensor.shape)
+    if stacked:
+        shape = (shape[0] * shape[1], *shape[2:])
+    return name, dtype, shape, layout, payload
+
+
+def _slab_tensors(model: CausalLM) -> dict[str, torch.Tensor]:
+    """The experts that live in a slab, by parameter and buffer name, each as the matrix it was.
+
+    Their parameters are empty. These are strided views of the slab: nothing is copied here.
+    """
+    from ayaka.layers.ffn.moe import MoEBlock
+
+    found: dict[str, torch.Tensor] = {}
+    for prefix, module in cast("Iterable[tuple[str, torch.nn.Module]]", model.named_modules()):
+        if not isinstance(module, MoEBlock) or module.experts.host_slab is None:
+            continue
+        gate_up, down = module.experts.stacked()
+        found[f"{prefix}.experts.gate_up_proj"] = gate_up
+        found[f"{prefix}.experts.down_proj"] = down
+        if module.experts.packed_scales is not None:
+            gate_up_scale, down_scale = module.experts.packed_scales
+            found[f"{prefix}.experts.gate_up_scale"] = gate_up_scale
+            found[f"{prefix}.experts.down_scale"] = down_scale
+    return found
 
 
 def pack_loaded_model(
@@ -139,7 +166,13 @@ def pack_loaded_model(
     seen_storage: set[int] = set()
     entries: list[tuple[str, DType, tuple[int, ...], int, AypkPayload]] = []
 
+    in_slabs = _slab_tensors(model)
+    for name, tensor in in_slabs.items():
+        layout = AYPK_LAYOUT_ROW_MAJOR if name.endswith("_scale") else AYPK_LAYOUT_STACKED_3D
+        entries.append(_tensor_entry(name, tensor, layout, stacked=True))
     for name, param in model.named_parameters():
+        if name in in_slabs:
+            continue
         # Preserve tied weights once under their canonical first name.
         if id(param) in seen_storage:
             continue
@@ -153,7 +186,7 @@ def pack_loaded_model(
 
     # Also persist non-ephemeral scale / codebook buffers (e.g. FP8 or LUT3 expert scales).
     for name, buf in model.named_buffers():
-        if not name.endswith(_PACKED_BUFFERS) or id(buf) in seen_storage:
+        if not name.endswith(_PACKED_BUFFERS) or name in in_slabs or id(buf) in seen_storage:
             continue
         seen_storage.add(id(buf))
         entries.append(_tensor_entry(name, buf, AYPK_LAYOUT_ROW_MAJOR))

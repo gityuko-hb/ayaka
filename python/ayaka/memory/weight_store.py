@@ -24,7 +24,7 @@ from ayaka.core.errors import EngineError, ModelLoadError
 from ayaka.memory.placement import WeightAccess, WeightTier
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
     from pathlib import Path
 
     from ayaka.memory.placement import WeightPlacement, WeightUnit
@@ -105,6 +105,10 @@ class _ShardFile:
         self._file.close()
 
 
+def _pageable_slab(rows: int, slab_bytes: int) -> torch.Tensor:
+    return torch.empty((rows, slab_bytes), dtype=torch.uint8)
+
+
 class WeightStore:
     """Every staged unit of a placement: written once by the loader, then copied to buffers.
 
@@ -113,6 +117,8 @@ class WeightStore:
         parameters: The model's parameters by name, for their shapes and dtypes. They may be on
             the meta device: the store never reads them.
         files: For each parameter with a unit in the file tier, the ranges that hold its rows.
+        allocate: Makes the ``[units, bytes]`` slab of a layer in host RAM; ordinary RAM when
+            ``None``.
 
     Raises:
         ModelLoadError: If a file cannot be opened, or a unit of the file tier has rows that no
@@ -124,11 +130,14 @@ class WeightStore:
         placement: WeightPlacement,
         parameters: Mapping[str, torch.Tensor],
         files: Mapping[str, Sequence[FileRows]] | None = None,
+        *,
+        allocate: Callable[[int, int], torch.Tensor] | None = None,
     ) -> None:
         self.stats = WeightStoreStats()
         self._widths: dict[str, tuple[torch.dtype, int]] = {}
         self._units: dict[str, tuple[WeightUnit, WeightTier]] = {}
         self._slabs: dict[str, torch.Tensor] = {}
+        self._layer_slabs: dict[tuple[WeightAccess, int], torch.Tensor] = {}
         #: Rows of each parameter, in order: first row, unit, slice position.
         self._rows: dict[str, list[tuple[int, str, int]]] = {}
         for unit, tier in zip(placement.units, placement.tiers, strict=True):
@@ -147,22 +156,22 @@ class WeightStore:
             rows.sort()
         self._shards: dict[Path, _ShardFile] = {}
         self._ranges: dict[str, tuple[tuple[FileRows, int, int, int], ...]] = {}
-        self._allocate_host()
+        self._allocate_host(allocate or _pageable_slab)
         try:
             self._open_files(files or {})
         except BaseException:
             self.close()
             raise
 
-    def _allocate_host(self) -> None:
+    def _allocate_host(self, allocate: Callable[[int, int], torch.Tensor]) -> None:
         """One piece of memory for the units of each layer, so that huge pages can back it."""
         groups: dict[tuple[WeightAccess, int], list[WeightUnit]] = {}
         for unit, tier in self._units.values():
             if tier is WeightTier.HOST:
                 groups.setdefault((unit.access, unit.layer), []).append(unit)
-        for units in groups.values():
-            size = max(unit.slab_bytes for unit in units)
-            slab = torch.empty((len(units), size), dtype=torch.uint8)
+        for group, units in groups.items():
+            slab = allocate(len(units), max(unit.slab_bytes for unit in units))
+            self._layer_slabs[group] = slab
             self._slabs.update((unit.name, slab[at]) for at, unit in enumerate(units))
 
     def _open_files(self, files: Mapping[str, Sequence[FileRows]]) -> None:
@@ -224,6 +233,10 @@ class WeightStore:
         """Contiguous ``uint8`` slab of a RAM-owned unit, or ``None`` for another owner."""
         _, tier = self._units[unit]
         return self._slabs[unit] if tier is WeightTier.HOST else None
+
+    def layer_slab(self, access: WeightAccess, layer: int) -> torch.Tensor | None:
+        """``[units, bytes]`` of the RAM-owned units of one layer, in the order of the placement."""
+        return self._layer_slabs.get((access, layer))
 
     def write_rows(self, parameter: str, start: int, tensor: torch.Tensor) -> None:
         """Copy rows ``start`` onwards of ``parameter`` to the memory of the units they belong to.

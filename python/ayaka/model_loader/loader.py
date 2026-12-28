@@ -49,7 +49,7 @@ from ayaka.model_loader.packer import (
     pack_loaded_model,
     pack_quant_tag,
 )
-from ayaka.model_loader.placed import PlacedWeights
+from ayaka.model_loader.placed import ExpertSlabs, PlacedWeights
 from ayaka.model_loader.source import resolve_source
 from ayaka.models.registry import resolve_model
 from ayaka.ops.backend import load_backend
@@ -173,10 +173,11 @@ def _materialize_model(
     offload_embed_to_cpu: bool = False,
     expert_pin_mode: ExpertPinMode = "auto",
     zero_copy_host: bool = False,
-) -> bool:
+) -> ExpertSlabs | None:
     """Materialise parameters on ``target``, keeping offloaded MoE/MLP/embed submodules on CPU.
 
-    Returns ``True`` when host-offloaded parameters were allocated pinned, ``False`` otherwise.
+    Returns the page-locked slabs that the experts are to be streamed into, or ``None`` when the
+    experts have parameters of their own. The caller installs the slabs once they are filled.
     When ``zero_copy_host=True`` and host tensors are not pinned, skips allocating full CPU
     storage for those parameters so ``load_model_from_aypk`` can bind zero-copy ``mmap`` views.
     """
@@ -194,13 +195,13 @@ def _materialize_model(
                     )
                 for name, buf in list(module.named_buffers(recurse=False)):
                     module.register_buffer(name, torch.empty_like(buf, device="cpu"))
-            return False
+            return None
         model.to_empty(device=target)
-        return False
+        return None
 
     if not offload_experts_to_cpu and not offload_dense_mlp_to_cpu and not offload_embed_to_cpu:
         model.to_empty(device=target)
-        return False
+        return None
 
     from ayaka.utils.torch_memory import empty_host_tensor
 
@@ -244,7 +245,7 @@ def _materialize_model(
 
     if not host_params and not expert_host_params and not embed_host_params:
         model.to_empty(device=target)
-        return False
+        return None
 
     total_host_bytes = sum(
         (
@@ -262,9 +263,11 @@ def _materialize_model(
         else should_pin_host_experts(total_host_bytes, target.type == "cuda", expert_pin_mode)
     )
     # Decided while the host RAM is still free: once the experts are read, they take up the very RAM
-    # that the rule looks at. The pool packs the experts later, by this decision.
+    # that the rule looks at. The pool pages the experts by this decision.
     for experts in routed_experts:
         experts.page_lock = pin_host
+    # The formats a paged pool reads from a slab. Other quantized experts are expanded as they load.
+    fill_slabs = pin_host and bool(routed_experts) and (fp8_experts or model.quant_format is None)
     logger.debug(
         "materialising %d bytes of host offloaded weights (pin_host=%s, mode=%s, zero_copy=%s)",
         total_host_bytes,
@@ -280,7 +283,11 @@ def _materialize_model(
                     if fp8_experts and name in ("gate_up_proj", "down_proj")
                     else param.dtype
                 )
-                if zero_copy_host and not pin_host:
+                if fill_slabs and id(param) in expert_host_params:
+                    # No memory of its own: its rows go to the slab of the layer.
+                    shell = torch.empty(param.shape, dtype=p_dtype, device="meta")
+                    module.register_parameter(name, torch.nn.Parameter(shell, requires_grad=False))
+                elif zero_copy_host and not pin_host:
                     # 0-byte strided placeholder on CPU with matching logical shape & dtype;
                     # replaced in place by zero-copy mmap view in load_model_from_aypk.
                     placeholder = torch.empty((), dtype=p_dtype, device="cpu").expand(param.shape)
@@ -318,6 +325,8 @@ def _materialize_model(
                 )
         for name, buf in list(module.named_buffers(recurse=False)):
             module.register_buffer(name, torch.empty_like(buf, device=target))
+    if fill_slabs:
+        return ExpertSlabs(model)
     for exp_mod in fp8_experts_mods:
         for sname, pname in (("gate_up_scale", "gate_up_proj"), ("down_scale", "down_proj")):
             weight = exp_mod.get_parameter(pname)
@@ -328,7 +337,7 @@ def _materialize_model(
                 allow_pageable=True,
             )
             exp_mod.register_buffer(sname, scale_t)
-    return pin_host
+    return None
 
 
 def load_model(
@@ -460,7 +469,7 @@ def load_model(
         placed.install()
     elif not loaded_from_pack:
         bound, manifest = _bind(model, directory)
-        _materialize_model(
+        slabs = _materialize_model(
             model,
             target,
             offload_experts_to_cpu=offload_experts_to_cpu,
@@ -471,6 +480,8 @@ def load_model(
         model.tie_weights()
         model.initialize_buffers()
         _stream(model, bound, manifest=manifest, max_workers=max_workers)
+        if slabs is not None:
+            slabs.install()
         if source.pack_cache == "auto" and pack_path is not None and pack_sha is not None:
             try:
                 pack_loaded_model(

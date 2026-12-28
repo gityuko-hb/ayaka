@@ -384,7 +384,7 @@ def test_cli_ayaka_pack_subcommand_and_pack_cache_flag(
 def test_aypk_zero_copy_moe_offload_staging_ring_bit_exact_on_cuda(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Zero-copy mmap host experts + staging ring match pinned safetensors bit-exact on CUDA."""
+    """Mapped experts give the logits of pageable ones, both through the staging ring on CUDA."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA unavailable")
 
@@ -405,11 +405,13 @@ def test_aypk_zero_copy_moe_offload_staging_ring_bit_exact_on_cuda(
         ModelSourceConfig(str(ckpt), offline=True, pack_cache="off"),
         dev,
         offload_experts_to_cpu=True,
+        expert_pin_mode="staging",
     )
     packed = load_model(
         ModelSourceConfig(str(ckpt), offline=True, pack_cache="require"),
         dev,
         offload_experts_to_cpu=True,
+        expert_pin_mode="staging",
     )
 
     lease = cast("MmapLease | None", getattr(packed, "_aypk_mmap_lease", None))
