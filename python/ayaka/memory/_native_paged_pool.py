@@ -30,6 +30,7 @@ __all__ = [
     "copy_i32",
     "expert_dma_create",
     "expert_dma_destroy",
+    "expert_dma_set_bounce",
     "expert_dma_set_host",
     "expert_dma_stats",
     "float_indexed_moe",
@@ -266,6 +267,9 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         lib.ayaka_host_experts_run.restype = c_i32
         lib.ayaka_expert_dma_set_host.argtypes = [c_vp, c_vp]
         lib.ayaka_expert_dma_set_host.restype = None
+    if hasattr(lib, "ayaka_expert_dma_set_bounce"):
+        lib.ayaka_expert_dma_set_bounce.argtypes = [c_vp, c_i32]
+        lib.ayaka_expert_dma_set_bounce.restype = c_i32
 
     if hasattr(lib, "ayaka_mono_replay_run"):
         lib.ayaka_mono_stage_route.argtypes = [
@@ -764,6 +768,14 @@ def host_experts_run(handle: int, slabs: Tensor, rows: Tensor) -> Tensor:
 def expert_dma_set_host(dma: int, host_experts: int | None) -> None:
     """Let the replays of ``dma`` evaluate missing experts on ``host_experts``."""
     _require_lib().ayaka_expert_dma_set_host(ctypes.c_void_p(dma), ctypes.c_void_p(host_experts))
+
+
+def expert_dma_set_bounce(dma: int, enable: bool) -> bool:
+    """Enable or disable the 2-chunk pinned bounce buffer for unpinned ``host_slab`` reads."""
+    lib = _load_bound()
+    if lib is None or not hasattr(lib, "ayaka_expert_dma_set_bounce") or not dma:
+        return False
+    return int(lib.ayaka_expert_dma_set_bounce(ctypes.c_void_p(dma), 1 if enable else 0)) == 0
 
 
 def merge_host_rows(

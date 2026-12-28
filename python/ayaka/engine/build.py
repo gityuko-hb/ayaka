@@ -868,6 +868,7 @@ def build_engine(
     from ayaka.engine.memory_setup import configure_weight_offload
     from ayaka.engine.speculation import build_speculation
     from ayaka.execution.runner import ModelRunner
+    from ayaka.model_loader.aypk_builder import AypkBuildHandle
     from ayaka.model_loader.loader import load_model
 
     config = placement_config(config)
@@ -903,30 +904,42 @@ def build_engine(
         offload_dense_mlp_to_cpu=(config.host_memory.mlp_vram_fraction < 1.0),
         offload_embed_to_cpu=engine_plan.embed_offloaded,
         expert_pin_mode=config.host_memory.expert_pin_mode,
+        weight_residency=config.host_memory.weight_residency,
         config_override=engine_plan.model_config if has_rope_override else None,
         placement=engine_plan.placement,
     )
-    if device.pruned_head:
-        model.build_pruned_head()
-    offload = configure_weight_offload(
-        model,
-        config,
-        ops=ops,
-        device=device.device,
-        extra_layers=1 if (mtp_active and model_config.is_moe) else 0,
-    )
-    if engine_plan.placement is not None:
-        choose_host_rows(model, config)
-    logger.info(
-        "memory plan: %d KV blocks fit across %d group(s), %d allocated for up to %d running "
-        "requests (%d tokens each at most)",
-        plan.kv_blocks[0],
-        len(groups),
-        blocks,
-        running,
-        engine_plan.max_context_tokens,
-    )
-    storage = _kv_storage(config, engine_plan, mtp_active=mtp_active)
+    raw_tee = getattr(model, "_aypk_build_handle", None)
+    tee_handle: AypkBuildHandle | None = raw_tee if isinstance(raw_tee, AypkBuildHandle) else None
+    if tee_handle is not None:
+        # Pause background Tee-Pack disk writes while offload, tokenizer load, and startup warmup
+        # read small files from disk so startup latency stays uncontended.
+        tee_handle.pause()
+    try:
+        if device.pruned_head:
+            model.build_pruned_head()
+        offload = configure_weight_offload(
+            model,
+            config,
+            ops=ops,
+            device=device.device,
+            extra_layers=1 if (mtp_active and model_config.is_moe) else 0,
+        )
+        if engine_plan.placement is not None:
+            choose_host_rows(model, config)
+        logger.info(
+            "memory plan: %d KV blocks fit across %d group(s), %d allocated for up to %d running "
+            "requests (%d tokens each at most)",
+            plan.kv_blocks[0],
+            len(groups),
+            blocks,
+            running,
+            engine_plan.max_context_tokens,
+        )
+        storage = _kv_storage(config, engine_plan, mtp_active=mtp_active)
+    except BaseException:
+        if tee_handle is not None:
+            tee_handle.cancel()
+        raise
     kv, pools, state_pool = storage.kv, storage.pools, storage.state_pool
     state_checkpoints = storage.state_checkpoints
     sealkv_manager = None
@@ -1207,7 +1220,7 @@ def build_engine(
                 stat_logger.registry.register(collector)
                 registered_collectors.append((stat_logger.registry, collector))
         try:
-            return EngineCore(
+            engine = EngineCore(
                 scheduler=scheduler,
                 runner=runner,
                 kv=kv,
@@ -1234,12 +1247,17 @@ def build_engine(
                 cuda_graph=bool(startup and startup.graphs),
                 metric_collectors=tuple(registered_collectors),
             )
+            if tee_handle is not None:
+                tee_handle.resume()
+            return engine
         except BaseException:
             for registry, collector in registered_collectors:
                 with contextlib.suppress(KeyError):
                     registry.unregister(collector)
             raise
     except BaseException:
+        if tee_handle is not None:
+            tee_handle.cancel()
         if sealkv_manager is not None:
             sealkv_manager.close()
         if kv.disk_prefix is not None:

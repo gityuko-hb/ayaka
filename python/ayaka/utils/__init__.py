@@ -53,6 +53,9 @@ if TYPE_CHECKING:
     )
     from ayaka.utils.mmap_utils import (
         MmapLease,
+        advise_dontneed,
+        advise_dontneed_range,
+        advise_normal,
         advise_random,
         advise_sequential,
         advise_willneed,
@@ -150,6 +153,9 @@ __all__ = [
     "RWLock",
     "RequestTiming",
     "Timestamp",
+    "advise_dontneed",
+    "advise_dontneed_range",
+    "advise_normal",
     "advise_random",
     "advise_sequential",
     "advise_willneed",
@@ -270,7 +276,15 @@ _EXPORTS = {
     "lazy_exports": ("build_lazy_exports",),
     "logging": ("init_logger",),
     "math_utils": ("align_down", "align_up", "div_ceil", "next_power_of_2", "percentiles"),
-    "mmap_utils": ("MmapLease", "advise_random", "advise_sequential", "advise_willneed"),
+    "mmap_utils": (
+        "MmapLease",
+        "advise_dontneed",
+        "advise_dontneed_range",
+        "advise_normal",
+        "advise_random",
+        "advise_sequential",
+        "advise_willneed",
+    ),
     "nvml_utils": (
         "NvmlDeviceRaw",
         "get_attribute_int",

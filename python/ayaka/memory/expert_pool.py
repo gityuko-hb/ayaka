@@ -554,8 +554,10 @@ class PagedExpertPool:
         zp_offset: int = 0,
         gate_up_global_scale: float = 1.0,
         down_global_scale: float = 1.0,
+        on_expert_resident: Callable[[int, int], None] | None = None,
     ) -> None:
         self.capacity = require_int(slots, "slots", minimum=1)
+        self._on_expert_resident = on_expert_resident
         self.num_layers = require_int(num_layers, "num_layers", minimum=1)
         self.num_experts = require_int(num_experts, "num_experts", minimum=1)
         self.hidden_size = require_int(hidden_size, "hidden_size", minimum=1)
@@ -663,6 +665,7 @@ class PagedExpertPool:
         # The copies of the native replay, on the same stream. `_replay_copies` is set while some of
         # them may still be running, for the steps that do not go through the native replay.
         self._expert_dma: int | None = None
+        self._bounce_enabled = False
         self._replay_copies = False
         if self._cpp_pool is not None and self._slab is not None:
             from ayaka.memory import _native_paged_pool as native_pool
@@ -1277,6 +1280,14 @@ class PagedExpertPool:
         self._evictions += 1
         return slot
 
+    def _ensure_bounce_for_slab(self, host_slab: torch.Tensor) -> None:
+        if self._expert_dma is None or host_slab.is_pinned() or self._bounce_enabled:
+            return
+        from ayaka.memory import _native_paged_pool as native_pool
+
+        if native_pool.expert_dma_set_bounce(self._expert_dma, True):
+            self._bounce_enabled = True
+
     def _copy_slots_from_slab(
         self,
         slots: Sequence[int],
@@ -1680,6 +1691,9 @@ class PagedExpertPool:
                 host_slab,
                 on_dma_stream=async_dma,
             )
+            if self._on_expert_resident is not None:
+                for eid in copied_eids:
+                    self._on_expert_resident(layer_idx, eid)
         uploaded = len(copied_slots)
         if uploaded > 0 and async_dma and self._dma_stream is not None:
             ev = torch.cuda.Event()
@@ -1886,6 +1900,8 @@ class PagedExpertPool:
         routed_view, chosen_view = routed.numpy(), chosen.numpy()
         stage_data: PagedStage | None = None
         if native and (host_slab is not None or placed_ptrs is not None):
+            if host_slab is not None and not host_slab.is_pinned():
+                self._ensure_bounce_for_slab(host_slab)
             if host_routes is not None:  # before the ids: the host reads them once those are there
                 self._copy_ids(rows.view(torch.int32), host_routes.rows.view(torch.int32))
             self._copy_ids(ids.reshape(-1), routed)
@@ -2797,6 +2813,9 @@ class PagedExpertPool:
                     host_slab,
                     on_dma_stream=on_dma,
                 )
+                if self._on_expert_resident is not None:
+                    for eid in staged_eids:
+                        self._on_expert_resident(layer_idx, eid)
             if on_dma and self._dma_stream is not None:
                 ev = self._dma_events[ev_slot & 1]
                 ev.record(self._dma_stream)

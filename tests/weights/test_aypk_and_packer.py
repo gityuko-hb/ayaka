@@ -138,6 +138,29 @@ def _param_sha256_map(model: Any) -> dict[str, str]:
     for name, p in model.named_parameters():
         raw = p.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()
         result[name] = hashlib.sha256(raw).hexdigest()
+    for prefix, mod in model.named_modules():
+        if isinstance(mod, MoEBlock) and mod.experts.host_slab is not None:
+            gu, dn = mod.experts.stacked()
+            gu_raw = (
+                gu.reshape(-1, mod.experts.hidden_size)
+                .detach()
+                .cpu()
+                .contiguous()
+                .view(torch.uint8)
+                .numpy()
+                .tobytes()
+            )
+            dn_raw = (
+                dn.reshape(-1, mod.experts.intermediate_size)
+                .detach()
+                .cpu()
+                .contiguous()
+                .view(torch.uint8)
+                .numpy()
+                .tobytes()
+            )
+            result[f"{prefix}.experts.gate_up_proj"] = hashlib.sha256(gu_raw).hexdigest()
+            result[f"{prefix}.experts.down_proj"] = hashlib.sha256(dn_raw).hexdigest()
     return result
 
 
@@ -342,8 +365,11 @@ def test_pack_cache_auto_self_heals_corrupt_cache(
     ckpt = write_tiny_gpt2(tmp_path / "tiny_gpt2").directory
     dev = DeviceConfig(device="cpu", dtype=DType.FP32, backends=("torch",))
 
-    # First auto load creates cache automatically.
+    # First auto load creates cache automatically (background Tee-Pack).
     m1 = load_model(ModelSourceConfig(str(ckpt), offline=True, pack_cache="auto"), dev)
+    h1 = getattr(m1, "_aypk_build_handle", None)
+    if h1 is not None:
+        h1.wait(timeout=10.0)
     cache_path, sha = aypk_cache_path(ckpt, compute_dtype=DType.FP32)
     assert cache_path.is_file()
     sha1 = _param_sha256_map(m1)
@@ -355,6 +381,9 @@ def test_pack_cache_auto_self_heals_corrupt_cache(
         load_model(ModelSourceConfig(str(ckpt), offline=True, pack_cache="require"), dev)
 
     m2 = load_model(ModelSourceConfig(str(ckpt), offline=True, pack_cache="auto"), dev)
+    h2 = getattr(m2, "_aypk_build_handle", None)
+    if h2 is not None:
+        h2.wait(timeout=10.0)
     assert _param_sha256_map(m2) == sha1
     with AypkFile(cache_path, expected_source_sha256=sha) as repaired:
         assert len(repaired.tensors) > 0
@@ -550,13 +579,25 @@ def test_ayaka_pack_writes_the_file_a_paged_fp8_engine_looks_for(
     scales = {n: b for n, b in expected.named_buffers() if n.endswith("_scale")}
     assert scales
     restored = dict(packed.named_buffers())
+    mod: Any = None
+    e_scales: Any = None
+    for prefix, mod in packed.named_modules():
+        if isinstance(mod, MoEBlock) and mod.experts.host_slab is not None:
+            e_scales = mod.expert_scales()
+            if e_scales is not None:
+                restored[f"{prefix}.experts.gate_up_scale"] = e_scales[0].reshape(
+                    -1, e_scales[0].shape[-1]
+                )
+                restored[f"{prefix}.experts.down_scale"] = e_scales[1].reshape(
+                    -1, e_scales[1].shape[-1]
+                )
     assert all(torch.equal(restored[name], scale) for name, scale in scales.items())
     expert_bytes = sum(p.nbytes for n, p in expected.named_parameters() if ".experts." in n)
     expert_values = sum(p.numel() for n, p in expected.named_parameters() if ".experts." in n)
     assert expert_bytes == expert_values  # one byte each: not expanded to 16 bits
     assert report.source_sha256_hex[:24] == report.output_path.stem
     lease = cast("Any", packed)._aypk_mmap_lease
-    del packed, restored
+    del packed, restored, mod, e_scales
     gc.collect()
     lease.close()
 

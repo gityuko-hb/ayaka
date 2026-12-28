@@ -1445,6 +1445,10 @@ AYAKA_API void ayaka_expert_dma_destroy(void* handle);
  * an expert that is used less. */
 AYAKA_API void ayaka_expert_dma_set_host(void* handle, void* host_experts);
 
+/* Enables or disables a 2-chunk pinned host bounce buffer for unpinned (mmap) host slabs.
+ * Returns 0 on success, non-zero if pinned buffer or event allocation fails. */
+AYAKA_API int32_t ayaka_expert_dma_set_bounce(void* handle, int32_t enable);
+
 /* Of all replays: runs, ns waiting for ids, ns from ids to launch, stages that waited for a copy;
  * experts copied ahead, of these used, of these late, evicted unused; experts evaluated on the
  * host, ns spent on them, experts copied in the background after that.

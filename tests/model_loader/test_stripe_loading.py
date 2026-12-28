@@ -48,7 +48,19 @@ def _write(directory: Path, name: str, stacked: bool) -> ModelSourceConfig:
 
 
 def _weights(model: Any) -> dict[str, Any]:
-    return {name: parameter.clone() for name, parameter in model.named_parameters()}
+    from ayaka.layers.ffn.moe import MoEBlock
+
+    found = {name: parameter.clone() for name, parameter in model.named_parameters()}
+    for prefix, mod in model.named_modules():
+        if isinstance(mod, MoEBlock) and mod.experts.host_slab is not None:
+            gu, dn = mod.experts.stacked()
+            found[f"{prefix}.experts.gate_up_proj"] = gu.reshape(
+                -1, mod.experts.hidden_size
+            ).clone()
+            found[f"{prefix}.experts.down_proj"] = dn.reshape(
+                -1, mod.experts.intermediate_size
+            ).clone()
+    return found
 
 
 def _assert_equal(actual: dict[str, Any], expected: dict[str, Any]) -> None:

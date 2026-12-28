@@ -19,9 +19,10 @@ from ayaka.configs.model_source import ModelSourceConfig
 from ayaka.core.errors import ModelLoadError
 from ayaka.model_loader.stream import for_each_with_buffer, read_bytes, stored_view
 from ayaka.utils.dtypes import DType
-from ayaka.utils.mmap_utils import MmapLease
+from ayaka.utils.mmap_utils import MmapLease, advise_normal, advise_willneed
 from ayaka.utils.shard_file import ShardFile
 from ayaka.weights.aypk import (
+    AYPK_LAYOUT_EXPERT_SLAB,
     AYPK_LAYOUT_RHT_LUT3,
     AYPK_LAYOUT_ROW_MAJOR,
     AYPK_LAYOUT_STACKED_3D,
@@ -35,6 +36,8 @@ from ayaka.weights.stripes import STRIPE_BYTES
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable
 
+    from ayaka.configs.host_memory import WeightResidencyMode
+    from ayaka.configs.model_source import PackVerifyMode
     from ayaka.memory.weight_store import WeightStore
     from ayaka.models.base import CausalLM
     from ayaka.weights.aypk import AypkPayload, AypkTensorEntry
@@ -237,12 +240,13 @@ def pack_checkpoint(
     quant_mode: PackQuantMode = "none",
     fsync: bool = True,
     offload_experts: bool | None = None,
+    expert_slab: bool = True,
 ) -> PackReport:
-    """Load a safetensors checkpoint once on CPU and pack it into an ``AYPK01`` file.
+    """Pack a safetensors checkpoint into an ``AYPK01`` file.
 
-    ``offload_experts`` packs the experts of a quantized MoE checkpoint the way an engine with
-    ``paged_expert_slots`` holds them (8 bit); ``None`` does so for every FP8 MoE checkpoint. The
-    file is found again only by an engine that holds them the same way.
+    When ``quant_mode == "none"``, streams directly from the ``meta`` model via
+    :func:`~ayaka.model_loader.aypk_builder.start_aypk_build` (bounded temp RAM <= 2 GiB, emitting
+    ``AYPK_LAYOUT_EXPERT_SLAB = 5`` when ``expert_slab=True``).
     """
     from ayaka.model_loader.loader import load_model, stored_quant_format
 
@@ -252,6 +256,18 @@ def pack_checkpoint(
         offload_experts = is_moe and quant is not None and quant.producer == "fp8"
     if quant_mode not in PACK_QUANT_MODES:
         raise ValueError(f"quant_mode must be one of {list(PACK_QUANT_MODES)}, got {quant_mode!r}")
+
+    if quant_mode == "none":
+        from ayaka.model_loader.aypk_builder import start_aypk_build
+
+        return start_aypk_build(
+            src_path,
+            output_path,
+            compute_dtype=compute_dtype,
+            fsync=fsync,
+            expert_slab=expert_slab,
+            offload_experts=offload_experts,
+        ).wait()
 
     model = load_model(
         ModelSourceConfig(str(src_path), offline=True, pack_cache="off"),
@@ -285,10 +301,7 @@ def pack_checkpoint(
             if isinstance(mod, MoEBlock):
                 cast("Any", mod.experts).quantize_to_lut3(recipe, refine_iters=2)
 
-    tag = pack_quant_tag(quant, offload_experts=offload_experts)
-    default_path, sha = aypk_cache_path(
-        src_path, compute_dtype=compute_dtype, quant_tag=tag if quant_mode == "none" else quant_mode
-    )
+    default_path, sha = aypk_cache_path(src_path, compute_dtype=compute_dtype, quant_tag=quant_mode)
     dest = Path(output_path) if output_path is not None else default_path
     return pack_loaded_model(
         model,
@@ -314,30 +327,45 @@ def load_model_from_aypk(
     *,
     expected_source_sha256: bytes | None = None,
     zero_copy_host_params: Collection[str] = (),
+    pack_verify: PackVerifyMode = "auto",
+    weight_residency: WeightResidencyMode = "auto",
 ) -> MmapLease | None:
     """Fill a materialized ``CausalLM`` directly from an ``AYPK01`` file.
 
-    Every tensor that is copied is checked against its checksum, several at a time. Its first bytes
-    are in the model before its last ones are read, so after an error the model is of no use.
-    Parameters named in ``zero_copy_host_params`` whose stored dtype matches the pageable CPU
-    parameter are bound as zero-copy read-only ``mmap`` views instead. Nothing reads them here, so
-    they are not checked; the log says how many bytes that is. The returned
-    :class:`~ayaka.utils.mmap_utils.MmapLease` keeps the mapping alive until shutdown.
+    ``pack_verify`` controls CRC32 checks: ``"auto"`` checks every copied tensor, ``"header"``
+    skips payload checksums, and ``"full"`` verifies every tensor including zero-copy ``mmap``
+    views before returning the lease. ``weight_residency`` chooses random-access ``mmap``
+    (``"mmap"``) or bounded sliding-window read-ahead (``"prefetch"``).
+    The returned :class:`~ayaka.utils.mmap_utils.MmapLease` keeps the mapping alive until shutdown.
 
     Raises:
         ModelLoadError: If the file does not fit the model or a checksum does not match.
     """
     zero_copy_set = set(zero_copy_host_params)
     aypk = AypkFile(aypk_path, expected_source_sha256=expected_source_sha256)
+    slab_regions: list[tuple[int, int, int]] = []
     try:
-        mapped = _fill_from_aypk(model, aypk, zero_copy_set)
+        mapped = _fill_from_aypk(
+            model,
+            aypk,
+            zero_copy_set,
+            pack_verify=pack_verify,
+            weight_residency=weight_residency,
+            slab_regions_out=slab_regions,
+        )
         if mapped:
-            logger.info(
-                "%s: %d bytes stay mapped from the file, without a check of their checksums",
-                aypk_path,
-                mapped,
-            )
-            lease = MmapLease([aypk.detach_mapping()])
+            if pack_verify == "full":
+                logger.info("%s: verified checksums of %d mapped bytes", aypk_path, mapped)
+            else:
+                logger.info(
+                    "%s: %d bytes stay mapped from the file, without a check of their checksums",
+                    aypk_path,
+                    mapped,
+                )
+            detached = aypk.detach_mapping()
+            lease = MmapLease([detached])
+            for layer_idx, base_offset, slab_bytes in slab_regions:
+                lease.register_expert_slab_region(layer_idx, detached, base_offset, slab_bytes)
             cast("Any", model)._aypk_mmap_lease = lease
             return lease
         aypk.close()
@@ -348,24 +376,143 @@ def load_model_from_aypk(
         raise
 
 
-def _fill_from_aypk(model: CausalLM, aypk: AypkFile, zero_copy_set: set[str]) -> int:
+def _verify_mapped_entries(aypk: AypkFile, entries: list[AypkTensorEntry]) -> None:
+    """Verify CRC32 of mapped entries in parallel over positioned reads."""
+    if not aypk.has_checksums or not entries:
+        return
+    with ShardFile(aypk.path, size=aypk.size) as file:
+
+        def check(entry: AypkTensorEntry, buffer: torch.Tensor) -> None:
+            checksum = 0
+            pos = 0
+            while pos < entry.nbytes:
+                take = min(buffer.numel(), entry.nbytes - pos)
+                memory = read_bytes(file, entry.offset + pos, take, buffer)
+                checksum = zlib.crc32(memoryview(memory.numpy()), checksum)
+                pos += take
+            if (checksum & 0xFFFFFFFF) != entry.crc32:
+                raise ModelLoadError(
+                    f"{aypk.path}: the bytes of {entry.name} do not match their checksum",
+                    context={"path": str(aypk.path), "parameter": entry.name},
+                )
+
+        for_each_with_buffer(
+            entries,
+            check,
+            buffer_bytes=min(STRIPE_BYTES, max(entry.nbytes for entry in entries)),
+            page_locked=False,
+        )
+
+
+def _fill_from_aypk(
+    model: CausalLM,
+    aypk: AypkFile,
+    zero_copy_set: set[str],
+    *,
+    pack_verify: PackVerifyMode = "auto",
+    weight_residency: WeightResidencyMode = "auto",
+    slab_regions_out: list[tuple[int, int, int]] | None = None,
+) -> int:
     """Copy or map every tensor of ``aypk`` that ``model`` has; the bytes that were mapped."""
+    from ayaka.layers.ffn.moe import MoEBlock
+    from ayaka.memory.expert_pool import alloc_pinned_slab, expert_slab_views
+    from ayaka.memory.placement import WeightAccess
+    from ayaka.model_loader.aypk_builder import (
+        _MoeSlabInfo,  # pyright: ignore[reportPrivateUsage]
+        model_moe_slab_specs,
+        validate_expert_slab_spec,
+    )
+
     targets: dict[str, torch.Tensor] = dict(model.named_parameters())
     # The scales of 8-bit experts are buffers. Without them the weights would load and be wrong.
     targets |= {n: b for n, b in model.named_buffers() if n.endswith(_PACKED_BUFFERS)}
     store = model.weight_store
     in_store = frozenset[str]() if store is None else store.parameters
-    missing = sorted((targets.keys() | in_store).difference(aypk.tensors))
+
+    slab_infos = model_moe_slab_specs(model)
+    has_slab_entries = bool(slab_infos) and any(
+        (e := aypk.tensors.get(info.slab_name)) is not None and e.layout == AYPK_LAYOUT_EXPERT_SLAB
+        for info in slab_infos
+    )
+    slab_by_name: dict[str, _MoeSlabInfo] = {}
+    slab_owned: set[str] = set()
+    moe_blocks: list[MoEBlock] = []
+    if has_slab_entries:
+        validate_expert_slab_spec(aypk.path, aypk.metadata, slab_infos[0].layout)
+        moe_blocks = [m for m in model.modules() if isinstance(m, MoEBlock)]
+        for info in slab_infos:
+            entry = aypk.tensors.get(info.slab_name)
+            if entry is None or entry.layout != AYPK_LAYOUT_EXPERT_SLAB:
+                raise ModelLoadError(
+                    f"{aypk.path}: missing AYPK_LAYOUT_EXPERT_SLAB entry {info.slab_name!r}",
+                    context={"path": str(aypk.path), "parameter": info.slab_name},
+                )
+            want_shape = (info.num_experts, info.layout.slab_bytes)
+            if tuple(entry.shape) != want_shape or entry.dtype is not DType.UINT8:
+                raise ModelLoadError(
+                    f"{aypk.path}: {info.slab_name} has shape {list(entry.shape)} "
+                    f"{entry.dtype.label}, expected {list(want_shape)} uint8",
+                    context={"path": str(aypk.path), "parameter": info.slab_name},
+                )
+            slab_by_name[info.slab_name] = info
+            slab_owned.update(info.owned_names)
+
+    required = (targets.keys() | in_store).difference(slab_owned)
+    missing = sorted(required.difference(aypk.tensors))
     if missing:
         raise ModelLoadError(
             f"{aypk.path}: missing {len(missing)} parameter(s): {missing[:8]}",
             context={"missing": missing},
         )
     copies: list[tuple[AypkTensorEntry, torch.Tensor | None]] = []
+    mapped_entries: list[AypkTensorEntry] = []
     mapped = 0
+    verify_crc = pack_verify != "header"
     with torch.no_grad(), warnings.catch_warnings():
         warnings.filterwarnings("ignore", message=_UNWRITABLE, category=UserWarning)
         for entry in sorted(aypk.tensors.values(), key=lambda e: e.offset):
+            if entry.name in slab_by_name:
+                info = slab_by_name[entry.name]
+                block: MoEBlock = moe_blocks[info.layer_idx]
+                use_mmap = weight_residency in ("mmap", "prefetch") or (
+                    weight_residency == "auto"
+                    and bool(info.owned_names & zero_copy_set)
+                    and not block.experts.page_lock
+                )
+                if use_mmap:
+                    aypk.map(random=(weight_residency != "prefetch"))
+                    slab_view = torch.frombuffer(aypk.read(entry.name), dtype=torch.uint8).reshape(
+                        info.num_experts, info.layout.slab_bytes
+                    )
+                    gu_v, dn_v, gus_v, dns_v, _, _ = expert_slab_views(
+                        slab_view, info.num_experts, info.layout
+                    )
+                    scales = None if gus_v is None or dns_v is None else (gus_v, dns_v)
+                    block.experts.apply_packed_slab(slab_view, (gu_v, dn_v), scales)
+                    mapped += entry.nbytes
+                    mapped_entries.append(entry)
+                    if slab_regions_out is not None:
+                        slab_regions_out.append(
+                            (info.layer_idx, entry.offset, info.layout.slab_bytes)
+                        )
+                    continue
+                if store is not None:
+                    dest_slab = store.layer_slab(WeightAccess.ROUTED, info.layer_idx)
+                    if dest_slab is None:
+                        raise ModelLoadError(
+                            f"{aypk.path}: WeightStore has no slab for MoE layer {info.layer_idx}"
+                        )
+                else:
+                    dest_slab = alloc_pinned_slab(info.num_experts, info.layout.slab_bytes)
+                    gu_v, dn_v, gus_v, dns_v, _, _ = expert_slab_views(
+                        dest_slab, info.num_experts, info.layout
+                    )
+                    scales = None if gus_v is None or dns_v is None else (gus_v, dns_v)
+                    block.experts.apply_packed_slab(dest_slab, (gu_v, dn_v), scales)
+                copies.append((entry, dest_slab))
+                continue
+            if entry.name in slab_owned:
+                continue
             target = targets.get(entry.name)
             if entry.name in in_store:
                 target = None  # the store knows where its rows go
@@ -388,15 +535,24 @@ def _fill_from_aypk(model: CausalLM, aypk: AypkFile, zero_copy_set: set[str]) ->
                 and not target.is_pinned()
             ):
                 if target.dtype == stored:
-                    aypk.map(random=True)
+                    aypk.map(random=(weight_residency != "prefetch"))
                     view = torch.frombuffer(aypk.read(entry.name), dtype=stored)
                     _set_parameter_by_name(model, entry.name, view.reshape(entry.shape))
                     mapped += entry.nbytes
+                    mapped_entries.append(entry)
                     continue
                 # Converted, so it needs memory: the parameter may be a placeholder without any.
                 target = torch.empty(entry.shape, dtype=target.dtype)
                 _set_parameter_by_name(model, entry.name, target)
             copies.append((entry, target))
+
+    if mapped_entries and pack_verify == "full":
+        _verify_mapped_entries(aypk, mapped_entries)
+    if mapped_entries and weight_residency == "prefetch":
+        mapping = aypk.mapping()
+        for entry in mapped_entries[:4]:
+            advise_willneed(mapping, entry.offset, entry.nbytes)
+        advise_normal(mapping)
 
     with ShardFile(aypk.path, size=aypk.size) as file:
 
@@ -411,7 +567,8 @@ def _fill_from_aypk(model: CausalLM, aypk: AypkFile, zero_copy_set: set[str]) ->
                 count = min(step, rows - first)
                 offset = entry.offset + first * row_bytes
                 memory = read_bytes(file, offset, count * row_bytes, buffer)
-                checksum = zlib.crc32(memoryview(memory.numpy()), checksum)
+                if verify_crc:
+                    checksum = zlib.crc32(memoryview(memory.numpy()), checksum)
                 if target is None:
                     cast("WeightStore", store).write_raw_rows(
                         entry.name, first, memory, 0, memory.numel(), stored
@@ -442,7 +599,7 @@ def _fill_from_aypk(model: CausalLM, aypk: AypkFile, zero_copy_set: set[str]) ->
                         ctypes.memmove(target.data_ptr(), piece.data_ptr(), entry.nbytes)
                     else:
                         target.copy_(piece)
-            if aypk.has_checksums and checksum != entry.crc32:
+            if verify_crc and aypk.has_checksums and (checksum & 0xFFFFFFFF) != entry.crc32:
                 raise ModelLoadError(
                     f"{aypk.path}: the bytes of {entry.name} do not match their checksum",
                     context={"path": str(aypk.path), "parameter": entry.name},

@@ -14,17 +14,20 @@ __all__ = [
     "SUPPORTED_EXPERT_WARMUP_MODES",
     "SUPPORTED_HOST_CODECS",
     "SUPPORTED_WEIGHT_PLACEMENTS",
+    "SUPPORTED_WEIGHT_RESIDENCY_MODES",
     "ExpertPinMode",
     "ExpertWarmupMode",
     "HostCodecName",
     "HostMemoryConfig",
     "WeightPlacementMode",
+    "WeightResidencyMode",
 ]
 
 type HostCodecName = Literal["raw", "fp8", "wht_int4"]
 type ExpertPinMode = Literal["auto", "staging", "all"]
 type ExpertWarmupMode = Literal["async", "lazy", "none"]
 type WeightPlacementMode = Literal["off", "auto"]
+type WeightResidencyMode = Literal["auto", "resident", "prefetch", "mmap"]
 
 #: Supported host-RAM KV codec names.
 SUPPORTED_HOST_CODECS: Final[tuple[HostCodecName, ...]] = ("raw", "fp8", "wht_int4")
@@ -34,6 +37,13 @@ SUPPORTED_EXPERT_PIN_MODES: Final[tuple[ExpertPinMode, ...]] = ("auto", "staging
 SUPPORTED_EXPERT_WARMUP_MODES: Final[tuple[ExpertWarmupMode, ...]] = ("async", "lazy", "none")
 #: Supported ways to decide which memory owns each weight.
 SUPPORTED_WEIGHT_PLACEMENTS: Final[tuple[WeightPlacementMode, ...]] = ("off", "auto")
+#: Supported host residency strategies when loading packed weights (AYPK01).
+SUPPORTED_WEIGHT_RESIDENCY_MODES: Final[tuple[WeightResidencyMode, ...]] = (
+    "auto",
+    "resident",
+    "prefetch",
+    "mmap",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +109,7 @@ class HostMemoryConfig(ConfigMixin):
     expert_host_compute_max_rows: int = 1
     expert_pin_mode: ExpertPinMode = "auto"
     expert_warmup: ExpertWarmupMode = "async"
+    weight_residency: WeightResidencyMode = "auto"
     mlp_vram_fraction: float = 1.0
     mlp_stream_chunks: int = 2
     offload_embed_to_host: bool | None = None
@@ -208,6 +219,15 @@ class HostMemoryConfig(ConfigMixin):
                 "INVALID_VALUE",
                 f"expert_warmup must be one of {list(SUPPORTED_EXPERT_WARMUP_MODES)}, "
                 f"got {self.expert_warmup!r}",
+            )
+        if not isinstance(cast("object", self.weight_residency), str):
+            raise TypeError("host_memory.weight_residency must be a str")
+        if self.weight_residency not in SUPPORTED_WEIGHT_RESIDENCY_MODES:
+            raise ConfigError(
+                "host_memory.weight_residency",
+                "INVALID_VALUE",
+                f"weight_residency must be one of {list(SUPPORTED_WEIGHT_RESIDENCY_MODES)}, "
+                f"got {self.weight_residency!r}",
             )
         mlp_frac = require_number(self.mlp_vram_fraction, "host_memory.mlp_vram_fraction")
         if not 0.0 <= mlp_frac <= 1.0:

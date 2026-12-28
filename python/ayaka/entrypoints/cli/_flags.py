@@ -404,6 +404,21 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         "(off)",
     )
     where.add_argument(
+        "--pack-verify",
+        choices=("auto", "header", "full"),
+        default="auto",
+        help="AYPK01 integrity check level: auto (CRC32 on copied tensors), header (skip payload "
+        "CRC32), full (verify CRC32 on every tensor including mmap views) (auto)",
+    )
+    where.add_argument(
+        "--weight-residency",
+        choices=("auto", "resident", "prefetch", "mmap"),
+        default="auto",
+        help="host residency mode for offloaded packed weights: auto (follow --expert-pin-mode), "
+        "resident (pinned host slabs), prefetch (mmap with bounded willneed window), mmap "
+        "(zero-copy mmap with random access and MADV_DONTNEED) (auto)",
+    )
+    where.add_argument(
         "--host-kv",
         action="store_true",
         help="enable opt-in host-RAM KV cache offloading and promotion",

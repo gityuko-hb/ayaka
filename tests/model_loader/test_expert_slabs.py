@@ -194,7 +194,10 @@ def test_a_pack_written_from_slabs_is_the_one_written_from_matrices(
         monkeypatch.setenv("AYAKA_CACHE_DIR", str(cache))
         monkeypatch.setattr(loader, "should_pin_host_experts", lambda *_, pin=pinned: pin)
         packing = ModelSourceConfig(source.model, offline=True, pack_cache="auto")
-        load_model(packing, DeviceConfig(), offload_experts_to_cpu=True)
+        loaded = load_model(packing, DeviceConfig(), offload_experts_to_cpu=True)
+        handle = getattr(loaded, "_aypk_build_handle", None)
+        if handle is not None:
+            handle.wait()
         files += (cache / "packed").glob("*.ayaka")
     with AypkFile(files[0]) as matrices, AypkFile(files[1]) as slabs:
         assert set(slabs.tensors) == set(matrices.tensors)
@@ -291,12 +294,14 @@ def test_weight_store_concurrent_write_rows(tmp_path: Path) -> None:
 
 
 def _packed_source(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: Any
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: Any, *, expert_slab: bool = True
 ) -> tuple[ModelSourceConfig, Path]:
     """An FP8 checkpoint with its packed file, on a machine that page-locks the experts."""
     monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
     source = _write_fp8(tmp_path / "ckpt")
-    path = pack_checkpoint(source.model, compute_dtype=DType.FP32, fsync=False).output_path
+    path = pack_checkpoint(
+        source.model, compute_dtype=DType.FP32, fsync=False, expert_slab=expert_slab
+    ).output_path
     monkeypatch.setattr(loader, "should_pin_host_experts", lambda *_: True)
     return ModelSourceConfig(source.model, offline=True, pack_cache=mode), path
 
@@ -341,7 +346,7 @@ def test_page_locked_experts_come_out_of_a_pack_into_their_slabs(
 def test_a_flipped_byte_in_an_expert_is_never_loaded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
-    source, path = _packed_source(tmp_path, monkeypatch, "require")
+    source, path = _packed_source(tmp_path, monkeypatch, "require", expert_slab=False)
     with AypkFile(path) as packed:
         entry = packed.tensors[f"layers.0.mlp.experts.{name}"]
     _flip(path, entry.offset + entry.nbytes // 2)
@@ -373,7 +378,10 @@ def test_a_refused_pack_gives_its_slabs_back_before_the_checkpoint_loads(
     """Two sets of slabs at a time would not fit: one alone may take most of the RAM."""
     source, path = _packed_source(tmp_path, monkeypatch, "auto")
     with AypkFile(path) as packed:
-        entry = max(packed.tensors.values(), key=lambda item: item.offset)
+        entry = max(
+            (item for item in packed.tensors.values() if item.name.endswith(".__slab__")),
+            key=lambda item: item.offset,
+        )
     _flip(path, entry.offset + entry.nbytes - 1)
     alive: list[weakref.ref[Any]] = []
     most = 0
@@ -400,7 +408,7 @@ def test_a_refused_pack_gives_its_slabs_back_before_the_checkpoint_loads(
 def test_a_pack_without_the_scales_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    source, path = _packed_source(tmp_path, monkeypatch, "require")
+    source, path = _packed_source(tmp_path, monkeypatch, "require", expert_slab=False)
     with AypkFile(path) as packed:
         entries = [
             (e.name, e.dtype, e.shape, e.layout, bytes(packed.read(e.name)))
@@ -447,6 +455,344 @@ def test_non_resident_placement_skips_pack_cache(
         raise AssertionError("AYPK01 cache must be skipped for non-resident placements")
 
     monkeypatch.setattr(loader, "load_model_from_aypk", forbid_pack)
-    monkeypatch.setattr(loader, "pack_loaded_model", forbid_pack)
+    monkeypatch.setattr(loader, "TeePackWriter", forbid_pack)
     model = load_model(source, DeviceConfig(), placement=placement)
     assert model is not None
+
+
+@pytest.mark.unit
+def test_residency_and_pack_verify_configs_and_cli() -> None:
+    """HostMemoryConfig/ModelSourceConfig validate new modes and CLI exposes both flags."""
+    from ayaka.configs.host_memory import HostMemoryConfig
+    from ayaka.core.errors import ConfigError
+    from ayaka.entrypoints.cli._flags import build_parser
+
+    for mode in ("auto", "resident", "prefetch", "mmap"):
+        assert HostMemoryConfig(weight_residency=cast("Any", mode)).weight_residency == mode
+    with pytest.raises(ConfigError):
+        HostMemoryConfig(weight_residency=cast("Any", "invalid"))
+    for verify in ("auto", "header", "full"):
+        assert ModelSourceConfig("m", pack_verify=cast("Any", verify)).pack_verify == verify
+    with pytest.raises(ConfigError):
+        ModelSourceConfig("m", pack_verify=cast("Any", "invalid"))
+
+    args = build_parser().parse_args(
+        ["run", "some/model", "--weight-residency", "mmap", "--pack-verify", "full"]
+    )
+    assert args.weight_residency == "mmap"
+    assert args.pack_verify == "full"
+
+
+@pytest.mark.unit
+def test_advise_dontneed_range_shrinks_inward(monkeypatch: pytest.MonkeyPatch) -> None:
+    """4 KiB inward shrinking drops only complete pages strictly inside an expert slab."""
+    from ayaka.utils import mmap_utils
+
+    calls: list[tuple[int, int]] = []
+
+    def fake_dontneed(_mapping: Any, offset: int = 0, length: int = 0) -> bool:
+        calls.append((offset, length))
+        return True
+
+    monkeypatch.setattr(mmap_utils, "advise_dontneed", fake_dontneed)
+    slab_bytes = 3_146_496  # Qwen3.6-35B-A3B-FP8 expert slab (% 4096 = 768)
+    # Expert 0 at offset 0: [0, 3_146_496) -> [0, 3_145_728) = 768 pages
+    assert mmap_utils.advise_dontneed_range(cast("Any", object()), 0, slab_bytes) == 768 * 4096
+    # Expert 1 at offset 3_146_496: [3_146_496, 6_292_992) -> [3_149_824, 6_291_456) = 767 pages
+    assert (
+        mmap_utils.advise_dontneed_range(cast("Any", object()), slab_bytes, 2 * slab_bytes)
+        == 767 * 4096
+    )
+    # Sub-page range releases nothing and never calls madvise.
+    assert mmap_utils.advise_dontneed_range(cast("Any", object()), 100, 3900) == 0
+    assert calls == [(0, 768 * 4096), (3_149_824, 767 * 4096)]
+
+
+@pytest.mark.unit
+def test_pack_verify_modes_and_weight_residency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """pack_verify='full' checks mmap views, 'header' skips CRC, and residency selects mode."""
+    monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
+    directory = write_random_checkpoint(tmp_path / "ckpt", "hybrid_moe", dtype=torch.bfloat16)
+    path = pack_checkpoint(directory, compute_dtype=DType.FP32, fsync=False).output_path
+
+    # Load clean mmap + prefetch modes.
+    mmap_model = load_model(
+        ModelSourceConfig(str(directory), offline=True, pack_cache="require", pack_verify="full"),
+        DeviceConfig(),
+        weight_residency="mmap",
+    )
+    assert getattr(mmap_model, "_aypk_mmap_lease", None) is not None
+    prefetch_model = load_model(
+        ModelSourceConfig(str(directory), offline=True, pack_cache="require", pack_verify="auto"),
+        DeviceConfig(),
+        weight_residency="prefetch",
+    )
+    assert getattr(prefetch_model, "_aypk_mmap_lease", None) is not None
+    resident_model = load_model(
+        ModelSourceConfig(str(directory), offline=True, pack_cache="require", pack_verify="auto"),
+        DeviceConfig(),
+        weight_residency="resident",
+    )
+    assert getattr(resident_model, "_aypk_mmap_lease", None) is None
+
+    # Corrupt 1 byte in a payload tensor.
+    with AypkFile(path) as packed:
+        entry = max(packed.tensors.values(), key=lambda e: e.nbytes)
+    _flip(path, entry.offset + entry.nbytes // 2)
+
+    # full detects corruption even in mmap mode.
+    with pytest.raises(ModelLoadError, match="do not match their checksum"):
+        load_model(
+            ModelSourceConfig(
+                str(directory), offline=True, pack_cache="require", pack_verify="full"
+            ),
+            DeviceConfig(),
+            weight_residency="mmap",
+        )
+    # header skips payload CRC32 even in resident mode.
+    del mmap_model, prefetch_model, resident_model
+    loaded_unchecked = load_model(
+        ModelSourceConfig(str(directory), offline=True, pack_cache="require", pack_verify="header"),
+        DeviceConfig(),
+        weight_residency="resident",
+    )
+    assert loaded_unchecked is not None
+
+
+@pytest.mark.unit
+def test_expert_slab_roundtrip_and_spec_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AYPK_LAYOUT_EXPERT_SLAB = 5 loads bit-exact in resident & mmap modes and rejects drift."""
+    from ayaka.weights.aypk import AYPK_LAYOUT_EXPERT_SLAB, EXPERT_SLAB_SUFFIX
+
+    monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
+    source = _write_fp8(tmp_path / "ckpt")
+    report = pack_checkpoint(source.model, compute_dtype=DType.FP32, fsync=False, expert_slab=True)
+    with AypkFile(report.output_path) as packed:
+        slab_entries = [e for e in packed.tensors.values() if e.name.endswith(EXPERT_SLAB_SUFFIX)]
+        assert slab_entries
+        assert all(e.layout == AYPK_LAYOUT_EXPERT_SLAB for e in slab_entries)
+        assert isinstance(packed.metadata.get("expert_slab_spec"), dict)
+
+    direct = load_model(source, DeviceConfig(), offload_experts_to_cpu=True)
+    for residency in ("resident", "mmap"):
+        loaded = load_model(
+            ModelSourceConfig(source.model, offline=True, pack_cache="require"),
+            DeviceConfig(),
+            offload_experts_to_cpu=True,
+            weight_residency=cast("Any", residency),
+        )
+        _assert_same_experts(loaded, direct)
+        for ours, ref in zip(_blocks(loaded), _blocks(direct), strict=True):
+            assert ours.experts.host_slab is not None
+            ours_s, ref_s = ours.expert_scales(), ref.expert_scales()
+            assert ours_s is not None
+            assert ref_s is not None
+            for left, right in zip(ours_s, ref_s, strict=True):
+                assert torch.equal(left, right)
+
+    # Flip 1 byte in slab entry -> resident CRC check refuses it.
+    with AypkFile(report.output_path) as packed:
+        first_slab = next(e for e in packed.tensors.values() if e.name.endswith(EXPERT_SLAB_SUFFIX))
+    _flip(report.output_path, first_slab.offset + first_slab.nbytes // 2)
+    with pytest.raises(ModelLoadError, match="do not match their checksum"):
+        load_model(
+            ModelSourceConfig(source.model, offline=True, pack_cache="require"),
+            DeviceConfig(),
+            offload_experts_to_cpu=True,
+            weight_residency="resident",
+        )
+
+    # Rewrite with corrupted expert_slab_spec metadata -> rejected before binding.
+    bad_path = tmp_path / "bad_spec.ayaka"
+    with AypkFile(report.output_path) as packed:
+        entries = [
+            (e.name, e.dtype, e.shape, e.layout, bytes(packed.read(e.name)))
+            for e in packed.tensors.values()
+        ]
+        bad_meta = dict(packed.metadata)
+        bad_spec = dict(bad_meta["expert_slab_spec"])
+        bad_spec["slab_bytes"] = int(bad_spec["slab_bytes"]) + 64
+        bad_meta["expert_slab_spec"] = bad_spec
+        key = packed.source_sha256
+    write_aypk(bad_path, entries, source_sha256=key, metadata=bad_meta, fsync=False)
+    _, model = describe_model(source, DeviceConfig())
+    ExpertSlabs(model, allocate=_pageable)
+    store = model.weight_store
+    assert store is not None
+    _materialize_others(model, store)
+    with pytest.raises(ModelLoadError, match="expert_slab_spec"):
+        load_model_from_aypk(model, bad_path)
+
+
+@pytest.mark.unit
+def test_aypk_build_handle_progress_and_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AypkBuildHandle reports progress and cancels cleanly without leaving corrupt artifacts."""
+    from ayaka.core.errors import CancelledError
+    from ayaka.model_loader.aypk_builder import start_aypk_build
+
+    monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
+    source = _write_fp8(tmp_path / "ckpt")
+    out = tmp_path / "out.ayaka"
+    handle = start_aypk_build(source.model, out, compute_dtype=DType.FP32, fsync=False)
+    report = handle.wait()
+    prog = handle.progress()
+    assert prog.state == "done"
+    assert prog.tensors_done == prog.tensors_total > 0
+    assert report.output_path == out
+    assert out.is_file()
+
+    out2 = tmp_path / "cancelled.ayaka"
+    handle2 = start_aypk_build(source.model, out2, compute_dtype=DType.FP32, fsync=False)
+    handle2.cancel()
+    import contextlib
+
+    with contextlib.suppress(CancelledError, ModelLoadError):
+        handle2.wait()
+    assert not list(tmp_path.glob("*.part"))
+
+
+@pytest.mark.unit
+def test_streaming_tee_pack_matches_standalone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Streaming Tee-Pack produces a valid cache readable by pack_cache='require'."""
+    monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
+    source = _write_fp8(tmp_path / "ckpt")
+    auto_src = ModelSourceConfig(source.model, offline=True, pack_cache="auto")
+    first = load_model(auto_src, DeviceConfig(), offload_experts_to_cpu=True)
+    handle = getattr(first, "_aypk_build_handle", None)
+    assert handle is not None
+    report = handle.wait()
+    assert report.output_path.is_file()
+    second = load_model(
+        ModelSourceConfig(source.model, offline=True, pack_cache="require"),
+        DeviceConfig(),
+        offload_experts_to_cpu=True,
+        weight_residency="mmap",
+    )
+    _assert_same_experts(second, first)
+
+
+@pytest.mark.unit
+def test_tee_pack_finalize_is_non_blocking_with_sliced_pieces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TeePackWriter hands off slabs without blocking load_model even under slow disk writes."""
+    import threading
+    import time
+
+    from ayaka.model_loader import aypk_builder
+
+    monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setattr(loader, "STRIPE_BYTES", 2048)
+    source = _write_fp8(tmp_path / "ckpt")
+    gate = threading.Event()
+    orig_pwrite = aypk_builder._pwrite_all  # pyright: ignore[reportPrivateUsage]
+    blocked_once = False
+
+    def gated_pwrite(fd: int, data: memoryview, offset: int, **kwargs: Any) -> None:
+        nonlocal blocked_once
+        # Block only when the background writer starts flushing a MoE slab (> 64 KiB).
+        if data.nbytes >= 65536 and not blocked_once:
+            blocked_once = True
+            gate.wait(timeout=5.0)
+        orig_pwrite(fd, data, offset, **kwargs)
+
+    monkeypatch.setattr(aypk_builder, "_pwrite_all", gated_pwrite)
+    auto_src = ModelSourceConfig(source.model, offline=True, pack_cache="auto")
+    t0 = time.monotonic()
+    first = load_model(auto_src, DeviceConfig(), offload_experts_to_cpu=True)
+    load_elapsed = time.monotonic() - t0
+    handle = getattr(first, "_aypk_build_handle", None)
+    assert handle is not None
+    # load_model returned without waiting on the blocked background slab write.
+    assert load_elapsed < 2.0
+    gate.set()
+    report = handle.wait(timeout=10.0)
+    assert blocked_once
+    assert report.output_path.is_file()
+    second = load_model(
+        ModelSourceConfig(source.model, offline=True, pack_cache="require", pack_verify="full"),
+        DeviceConfig(),
+        offload_experts_to_cpu=True,
+        weight_residency="resident",
+    )
+    _assert_same_experts(second, first)
+
+
+@pytest.mark.unit
+def test_tee_pack_pause_resume_and_error_unblocks_enqueue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pause/resume gates writes cleanly and writer failure never deadlocks _stream()."""
+    from ayaka.model_loader import aypk_builder
+
+    monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
+    source = _write_fp8(tmp_path / "ckpt")
+    auto_src = ModelSourceConfig(source.model, offline=True, pack_cache="auto")
+
+    # 1. Writer error during streaming unblocks _enqueue() and leaves no corrupt cache file.
+    def boom_pwrite(fd: int, data: memoryview, offset: int, **kwargs: Any) -> None:
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr(aypk_builder, "_pwrite_all", boom_pwrite)
+    loaded = load_model(auto_src, DeviceConfig(), offload_experts_to_cpu=True)
+    handle = getattr(loaded, "_aypk_build_handle", None)
+    assert handle is not None
+    with pytest.raises(OSError, match="simulated disk full"):
+        handle.wait(timeout=5.0)
+    assert handle.progress().state == "failed"
+    assert not list((tmp_path / "cache" / "packed").glob("*.ayaka"))
+
+    # 2. Pause/resume: wait() automatically resumes a paused handle without deadlocking.
+    monkeypatch.undo()
+    monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache2"))
+    model = load_model(auto_src, DeviceConfig(), offload_experts_to_cpu=True)
+    handle2 = getattr(model, "_aypk_build_handle", None)
+    assert handle2 is not None
+    handle2.pause()
+    report = handle2.wait(timeout=10.0)
+    assert report.output_path.is_file()
+
+
+@pytest.mark.gpu
+def test_expert_dma_bounce_buffer_unpinned_mmap_slab(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unpinned mmap host_slab activates ExpertDma 2-chunk bounce buffer cleanly on CUDA."""
+    from ayaka.memory import _native_paged_pool as native_pool
+
+    if not torch.cuda.is_available() or not native_pool.replay_available():
+        pytest.skip("CUDA or native replay library unavailable")
+    monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
+    source = _write_fp8(tmp_path / "ckpt")
+    pack_checkpoint(source.model, compute_dtype=DType.BF16, fsync=False, expert_slab=True)
+    dev = DeviceConfig(device="cuda", dtype=DType.BF16, backends=("torch",))
+    mmap_model = load_model(
+        ModelSourceConfig(source.model, offline=True, pack_cache="require"),
+        dev,
+        offload_experts_to_cpu=True,
+        weight_residency="mmap",
+    )
+    pinned_model = load_model(
+        ModelSourceConfig(source.model, offline=True, pack_cache="require"),
+        dev,
+        offload_experts_to_cpu=True,
+        weight_residency="resident",
+    )
+    m_block = _blocks(mmap_model)[0]
+    p_block = _blocks(pinned_model)[0]
+    assert m_block.experts.host_slab is not None
+    assert not m_block.experts.host_slab.is_pinned()
+    assert p_block.experts.host_slab is not None
+    assert p_block.experts.host_slab.is_pinned()
+    pool = _fp8_pool(_blocks(mmap_model), "cuda", torch.bfloat16)
+    assert pool._expert_dma is not None  # pyright: ignore[reportPrivateUsage]
+    assert native_pool.expert_dma_set_bounce(pool._expert_dma, True)  # pyright: ignore[reportPrivateUsage]
+    assert native_pool.expert_dma_set_bounce(pool._expert_dma, False)  # pyright: ignore[reportPrivateUsage]
