@@ -696,13 +696,13 @@ def test_tee_pack_finalize_is_non_blocking_with_sliced_pieces(
     orig_pwrite = aypk_builder._pwrite_all  # pyright: ignore[reportPrivateUsage]
     blocked_once = False
 
-    def gated_pwrite(fd: int, data: memoryview, offset: int) -> None:
+    def gated_pwrite(fd: int, data: memoryview, offset: int, **kwargs: Any) -> None:
         nonlocal blocked_once
         # Block only when the background writer starts flushing a MoE slab (> 64 KiB).
         if data.nbytes >= 65536 and not blocked_once:
             blocked_once = True
             gate.wait(timeout=5.0)
-        orig_pwrite(fd, data, offset)
+        orig_pwrite(fd, data, offset, **kwargs)
 
     monkeypatch.setattr(aypk_builder, "_pwrite_all", gated_pwrite)
     auto_src = ModelSourceConfig(source.model, offline=True, pack_cache="auto")
@@ -724,6 +724,41 @@ def test_tee_pack_finalize_is_non_blocking_with_sliced_pieces(
         weight_residency="resident",
     )
     _assert_same_experts(second, first)
+
+
+@pytest.mark.unit
+def test_tee_pack_pause_resume_and_error_unblocks_enqueue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pause/resume gates writes cleanly and writer failure never deadlocks _stream()."""
+    from ayaka.model_loader import aypk_builder
+
+    monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
+    source = _write_fp8(tmp_path / "ckpt")
+    auto_src = ModelSourceConfig(source.model, offline=True, pack_cache="auto")
+
+    # 1. Writer error during streaming unblocks _enqueue() and leaves no corrupt cache file.
+    def boom_pwrite(fd: int, data: memoryview, offset: int, **kwargs: Any) -> None:
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr(aypk_builder, "_pwrite_all", boom_pwrite)
+    loaded = load_model(auto_src, DeviceConfig(), offload_experts_to_cpu=True)
+    handle = getattr(loaded, "_aypk_build_handle", None)
+    assert handle is not None
+    with pytest.raises(OSError, match="simulated disk full"):
+        handle.wait(timeout=5.0)
+    assert handle.progress().state == "failed"
+    assert not list((tmp_path / "cache" / "packed").glob("*.ayaka"))
+
+    # 2. Pause/resume: wait() automatically resumes a paused handle without deadlocking.
+    monkeypatch.undo()
+    monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache2"))
+    model = load_model(auto_src, DeviceConfig(), offload_experts_to_cpu=True)
+    handle2 = getattr(model, "_aypk_build_handle", None)
+    assert handle2 is not None
+    handle2.pause()
+    report = handle2.wait(timeout=10.0)
+    assert report.output_path.is_file()
 
 
 @pytest.mark.gpu

@@ -15,12 +15,14 @@ Two build paths share one cancellable :class:`AypkBuildHandle` contract:
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import hashlib
 import json
 import logging
 import os
 import queue
 import struct
+import sys
 import threading
 import time
 import uuid
@@ -315,19 +317,119 @@ def _preallocate_file(fd: int, total_size: int) -> None:
     os.ftruncate(fd, total_size)
 
 
-def _pwrite_all(fd: int, data: memoryview, offset: int) -> None:
+_PWRITE_CHUNK_BYTES: Final[int] = 8 * 2**20
+_SYNC_WINDOW_BYTES: Final[int] = 32 * 2**20
+_SYNC_FILE_RANGE_WAIT_BEFORE: Final[int] = 1
+_SYNC_FILE_RANGE_WRITE: Final[int] = 2
+_SYNC_FILE_RANGE_WAIT_AFTER: Final[int] = 4
+
+_libc_sync_file_range: Any = None
+_libc_sync_checked = False
+
+
+def _get_sync_file_range() -> Any:
+    global _libc_sync_file_range, _libc_sync_checked
+    if _libc_sync_checked:
+        return _libc_sync_file_range
+    _libc_sync_checked = True
+    if sys.platform != "linux":
+        return None
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        fn = getattr(libc, "sync_file_range", None)
+        if fn is not None:
+            fn.argtypes = [ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_uint]
+            fn.restype = ctypes.c_int
+            _libc_sync_file_range = fn
+    except OSError:
+        _libc_sync_file_range = None
+    return _libc_sync_file_range
+
+
+class _StreamingWriteWindow:
+    """Sliding writeback + ``POSIX_FADV_DONTNEED`` evictor capping dirty pages to <= 64 MiB."""
+
+    def __init__(self, fd: int, *, window_bytes: int = _SYNC_WINDOW_BYTES) -> None:
+        self._fd = fd
+        self._window_bytes = window_bytes
+        self._sync_fn = _get_sync_file_range()
+        self._fadvise = getattr(os, "posix_fadvise", None)
+        self._dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+        self._pending: list[tuple[int, int]] = []
+        self._pending_bytes = 0
+        self._inflight: list[tuple[int, int]] = []
+
+    def record(self, offset: int, nbytes: int) -> None:
+        if nbytes <= 0 or (self._sync_fn is None and self._fadvise is None):
+            return
+        self._pending.append((offset, nbytes))
+        self._pending_bytes += nbytes
+        if self._pending_bytes >= self._window_bytes:
+            self._advance()
+
+    def _evict(self, spans: list[tuple[int, int]]) -> None:
+        wait_flags = (
+            _SYNC_FILE_RANGE_WAIT_BEFORE | _SYNC_FILE_RANGE_WRITE | _SYNC_FILE_RANGE_WAIT_AFTER
+        )
+        for off, sz in spans:
+            if self._sync_fn is not None:
+                self._sync_fn(self._fd, off, sz, wait_flags)
+            if self._fadvise is not None and self._dontneed is not None:
+                with contextlib.suppress(OSError):
+                    self._fadvise(self._fd, off, sz, self._dontneed)
+
+    def _advance(self) -> None:
+        if self._inflight:
+            self._evict(self._inflight)
+            self._inflight = []
+        if self._pending:
+            if self._sync_fn is not None:
+                for off, sz in self._pending:
+                    self._sync_fn(self._fd, off, sz, _SYNC_FILE_RANGE_WRITE)
+            self._inflight = self._pending
+            self._pending = []
+            self._pending_bytes = 0
+
+    def flush(self) -> None:
+        if self._inflight:
+            self._evict(self._inflight)
+            self._inflight = []
+        if self._pending:
+            self._evict(self._pending)
+            self._pending = []
+            self._pending_bytes = 0
+
+
+def _pwrite_all(
+    fd: int,
+    data: memoryview,
+    offset: int,
+    *,
+    cancel_event: threading.Event | None = None,
+    write_gate: threading.Event | None = None,
+    window: _StreamingWriteWindow | None = None,
+) -> None:
     buf = data if data.ndim == 1 and data.itemsize == 1 else data.cast("B")
     done = 0
     total = len(buf)
     while done < total:
-        if hasattr(os, "pwrite"):
-            written = os.pwrite(fd, buf[done:], offset + done)
-        else:
-            os.lseek(fd, offset + done, os.SEEK_SET)
-            written = os.write(fd, buf[done:])
-        if written <= 0:
-            raise OSError(f"short write at offset {offset + done}")
-        done += written
+        if write_gate is not None:
+            write_gate.wait()
+        if cancel_event is not None and cancel_event.is_set():
+            raise CancelledError("AYPK write was cancelled")
+        end = min(done + _PWRITE_CHUNK_BYTES, total)
+        chunk_start = done
+        while done < end:
+            if hasattr(os, "pwrite"):
+                written = os.pwrite(fd, buf[done:end], offset + done)
+            else:
+                os.lseek(fd, offset + done, os.SEEK_SET)
+                written = os.write(fd, buf[done:end])
+            if written <= 0:
+                raise OSError(f"short write at offset {offset + done}")
+            done += written
+        if window is not None:
+            window.record(offset + chunk_start, done - chunk_start)
 
 
 def _plan_container(
@@ -447,6 +549,8 @@ class _BuildControl:
         self.tensors_total = tensors_total
         self.bytes_total = bytes_total
         self.cancel_event = cancel_event
+        self.write_gate = threading.Event()
+        self.write_gate.set()
         self._lock = threading.Lock()
         self._tensors_done = 0
         self._bytes_written = 0
@@ -485,10 +589,18 @@ class _BuildControl:
                 error=None if self._error is None else str(self._error),
             )
 
+    def pause(self) -> None:
+        self.write_gate.clear()
+
+    def resume(self) -> None:
+        self.write_gate.set()
+
     def cancel(self) -> None:
         self.cancel_event.set()
+        self.write_gate.set()
 
     def wait(self, timeout: float | None = None) -> PackReport:
+        self.resume()
         if self._thread is not None:
             self._thread.join(timeout=timeout)
             if self._thread.is_alive():
@@ -510,6 +622,14 @@ class AypkBuildHandle:
     def progress(self) -> AypkBuildProgress:
         """Return a thread-safe snapshot of build progress."""
         return self._control.snapshot()
+
+    def pause(self) -> None:
+        """Temporarily pause background disk writes (e.g. during startup warmup)."""
+        self._control.pause()
+
+    def resume(self) -> None:
+        """Resume background disk writes after a :meth:`pause`."""
+        self._control.resume()
 
     def cancel(self) -> None:
         """Request cooperative cancellation and removal of the temporary ``.part`` file."""
@@ -866,6 +986,7 @@ def start_aypk_build(
                 fd = os.open(tmp_path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
                 stack.callback(os.close, fd)
                 _preallocate_file(fd, total_size)
+                write_window = _StreamingWriteWindow(fd)
                 sizes: dict[Path, int] = {}
                 shards: dict[Path, ShardFile] = {}
                 for ref in bound.values():
@@ -971,7 +1092,14 @@ def start_aypk_build(
                                 load_part(part)
                         _zero_slab_padding(layer_slab, info.layout)
                         view = memoryview(layer_np)
-                        _pwrite_all(fd, view, entry.offset)
+                        _pwrite_all(
+                            fd,
+                            view,
+                            entry.offset,
+                            cancel_event=cancel_event,
+                            write_gate=control.write_gate,
+                            window=write_window,
+                        )
                         crcs[entry.name] = zlib.crc32(view) & 0xFFFFFFFF
                         control.record_progress(entry.nbytes)
                         continue
@@ -1026,6 +1154,7 @@ def start_aypk_build(
 
                 if cancel_event.is_set():
                     raise CancelledError(f"AYPK build for {dest} was cancelled")
+                write_window.flush()
                 _write_header_and_dir(
                     fd,
                     planned=planned,
@@ -1148,6 +1277,7 @@ class TeePackWriter:
         )
         self._fd = os.open(self._tmp_path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
         _preallocate_file(self._fd, self._total_size)
+        self._write_window = _StreamingWriteWindow(self._fd)
         self._control = _BuildControl(
             source_dir=source_dir,
             output_path=output_path,
@@ -1157,6 +1287,7 @@ class TeePackWriter:
             bytes_total=self._total_size,
             cancel_event=self._cancel,
         )
+        self._write_gate = self._control.write_gate
         self.handle = AypkBuildHandle(self._control)
         self._started = time.monotonic()
         self._thread = threading.Thread(target=self._run, name="ayaka-tee-pack", daemon=True)
@@ -1275,6 +1406,7 @@ class TeePackWriter:
     def abort(self) -> None:
         """Cancel the background writer and delete the temporary ``.part`` file."""
         self._cancel.set()
+        self._write_gate.set()
         self._stream_done.set()
         with contextlib.suppress(queue.Full):
             self._queue.put_nowait(None)
@@ -1327,7 +1459,14 @@ class TeePackWriter:
                 name, rel_off, data = item
                 entry = self._by_name[name]
                 mv = data if isinstance(data, memoryview) else memoryview(data)
-                _pwrite_all(self._fd, mv, entry.offset + rel_off)
+                _pwrite_all(
+                    self._fd,
+                    mv,
+                    entry.offset + rel_off,
+                    cancel_event=self._cancel,
+                    write_gate=self._write_gate,
+                    window=self._write_window,
+                )
                 if len(mv) == entry.nbytes and rel_off == 0:
                     crcs[name] = zlib.crc32(mv) & 0xFFFFFFFF
                     self._control.record_progress(entry.nbytes)
@@ -1347,27 +1486,44 @@ class TeePackWriter:
                         need_fd_crc.add(name)
 
             for info, slab in self._deferred_slabs:
+                self._write_gate.wait()
                 if self._cancel.is_set():
                     raise CancelledError(f"Tee-Pack for {self._output_path} was cancelled")
                 entry = self._by_name[info.slab_name]
                 _zero_slab_padding(slab, info.layout)
                 mv = memoryview(slab.reshape(-1).numpy())
-                _pwrite_all(self._fd, mv, entry.offset)
+                _pwrite_all(
+                    self._fd,
+                    mv,
+                    entry.offset,
+                    cancel_event=self._cancel,
+                    write_gate=self._write_gate,
+                    window=self._write_window,
+                )
                 crcs[info.slab_name] = zlib.crc32(mv) & 0xFFFFFFFF
                 self._control.record_progress(entry.nbytes)
             self._deferred_slabs.clear()
 
             for name, raw_bytes in self._deferred_tensors:
+                self._write_gate.wait()
                 if self._cancel.is_set():
                     raise CancelledError(f"Tee-Pack for {self._output_path} was cancelled")
                 entry = self._by_name[name]
                 mv = memoryview(raw_bytes)
-                _pwrite_all(self._fd, mv, entry.offset)
+                _pwrite_all(
+                    self._fd,
+                    mv,
+                    entry.offset,
+                    cancel_event=self._cancel,
+                    write_gate=self._write_gate,
+                    window=self._write_window,
+                )
                 crcs[name] = zlib.crc32(mv) & 0xFFFFFFFF
                 self._control.record_progress(entry.nbytes)
             self._deferred_tensors.clear()
 
             for name in sorted(need_fd_crc | set(crc_cursor)):
+                self._write_gate.wait()
                 if self._cancel.is_set():
                     raise CancelledError(f"Tee-Pack for {self._output_path} was cancelled")
                 if name in crcs:
@@ -1381,6 +1537,7 @@ class TeePackWriter:
             for entry in self._planned:
                 if entry.nbytes == 0:
                     crcs.setdefault(entry.name, 0)
+            self._write_window.flush()
             _write_header_and_dir(
                 self._fd,
                 planned=self._planned,
@@ -1409,6 +1566,13 @@ class TeePackWriter:
                 )
             )
         except BaseException as exc:
+            self._cancel.set()
+            self._write_gate.set()
+            while True:
+                try:
+                    self._queue.get_nowait()
+                except queue.Empty:
+                    break
             if self._fd >= 0:
                 with contextlib.suppress(OSError):
                     os.close(self._fd)
