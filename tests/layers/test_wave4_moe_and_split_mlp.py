@@ -560,3 +560,92 @@ def test_a_paged_prefill_multiplies_each_expert_once_like_the_resident_path(
     ops.moe.experts(x, gu, down, weights, ids, resident)
     # The same products over the same rows, so nothing may differ, not even by rounding.
     torch.testing.assert_close(paged, resident, atol=0, rtol=0)
+
+
+def test_split_gated_mlp_rejects_quantized_and_biased_projections() -> None:
+    from ayaka.layers.quantization.fp8 import Fp8Method
+    from ayaka.layers.quantization.lut2 import Lut2Method
+    from ayaka.layers.quantization.lut3 import Lut3Method
+    from ayaka.layers.quantization.w4a16 import W4A16Method
+    from ayaka.weights.quant import QuantFormat
+
+    ops = load_backend(("torch",), device="cpu", dtype=DType.FP32)
+    fp8_fmt = QuantFormat(
+        producer="fp8",
+        weight_dtype=DType.FP8_E4M3,
+        scale_layout="block",
+        block=(16, 16),
+        scale_name="weight_scale_inv",
+    )
+    w4_fmt = QuantFormat(
+        producer="awq",
+        weight_dtype=DType.INT4,
+        scale_layout="group",
+        block=None,
+        scale_name="scales",
+        group_size=32,
+        weight_name="qweight",
+        zero_point_name="qzeros",
+        symmetric=False,
+        packing="awq",
+    )
+    lut2_fmt = QuantFormat(
+        producer="lut2",
+        weight_dtype=DType.INT2,
+        scale_layout="group",
+        block=None,
+        scale_name="weight_scale",
+        group_size=32,
+        weight_name="weight_packed",
+        packing="lut2",
+    )
+    lut3_fmt = QuantFormat(
+        producer="lut3",
+        weight_dtype=DType.INT3,
+        scale_layout="group",
+        block=None,
+        scale_name="weight_scale",
+        group_size=32,
+        weight_name="weight_packed",
+        packing="lut3",
+    )
+
+    with pytest.raises(ValueError, match="unquantized"):
+        SplitGatedMLP(
+            32,
+            64,
+            vram_channels=32,
+            ops=ops,
+            dtype=torch.float32,
+            quant=Fp8Method(fp8_fmt),
+        )
+    with pytest.raises(ValueError, match="unquantized"):
+        SplitGatedMLP(
+            32,
+            64,
+            vram_channels=32,
+            ops=ops,
+            dtype=torch.float32,
+            down_quant=Fp8Method(fp8_fmt),
+        )
+
+    for method in (
+        Fp8Method(fp8_fmt),
+        W4A16Method(w4_fmt),
+        Lut2Method(lut2_fmt),
+        Lut3Method(lut3_fmt),
+    ):
+        quant_mlp = GatedMLP(
+            32,
+            64,
+            ops=ops,
+            dtype=torch.float32,
+            device="cpu",
+            quant=method,
+        )
+        with pytest.raises(ValueError, match="unquantized"):
+            SplitGatedMLP.from_gated_mlp(quant_mlp, vram_channels=32, ops=ops)
+
+    biased = GatedMLP(32, 64, bias=True, ops=ops, dtype=torch.float32, device="cpu")
+    with pytest.raises(ValueError, match="bias-free"):
+        SplitGatedMLP.from_gated_mlp(biased, vram_channels=32, ops=ops)

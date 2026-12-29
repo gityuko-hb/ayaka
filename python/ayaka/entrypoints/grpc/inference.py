@@ -223,7 +223,8 @@ class InferenceGrpcServer:
 
     async def _health(self, payload: dict[str, object], context: Any) -> dict[str, object]:
         _ = payload, context
-        return encode_engine_health(self._engine.health())
+        health = self._engine.health()
+        return encode_engine_health(health, observed_at=time.monotonic())
 
     async def _get_info(self, payload: dict[str, object], context: Any) -> dict[str, object]:
         _ = payload, context
@@ -242,10 +243,11 @@ class InferenceGrpcServer:
             snap_key = (health, info)
             if snap_key != last:
                 last = snap_key
+                observed_at = time.monotonic()
                 yield {
-                    "health": encode_engine_health(health),
+                    "health": encode_engine_health(health, observed_at=observed_at),
                     "info": encode_engine_info(info),
-                    "observed_at": time.monotonic(),
+                    "observed_at": observed_at,
                 }
             with contextlib.suppress(TimeoutError):
                 await asyncio.sleep(interval)

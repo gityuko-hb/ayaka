@@ -215,6 +215,12 @@ def test_protobuf_roundtrip_for_requests_outputs_and_all_seven_constraints() -> 
         decode_engine_health(deserialize_proto(serialize_proto(encode_engine_health(health))))
         == health
     )
+    observed_payload = deserialize_proto(
+        serialize_proto(encode_engine_health(health, observed_at=20.0))
+    )
+    assert observed_payload["observed_at"] == 20.0
+    assert observed_payload["progress_age_seconds"] == 7.5
+    assert decode_engine_health(observed_payload) == health
     info = EngineInfo(
         max_model_len=8192,
         max_context_tokens=4096,

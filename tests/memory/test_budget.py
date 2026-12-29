@@ -354,6 +354,48 @@ def test_the_plan_never_spends_more_than_it_may_and_leaves_no_whole_block_unused
         assert plan.usable_bytes - used < BLOCK_BYTES + 16 * 2048
 
 
+def test_draft_bytes_per_request_scales_with_max_running_and_stays_in_budget() -> None:
+    per_req_bytes = 25 * MIB
+    fixed_bytes = 20 * MIB
+    draft = DraftCost("dflash", fixed_bytes=fixed_bytes, bytes_per_request=per_req_bytes)
+
+    previous = None
+    for baseline in BASELINES:
+        plan = plan_budget(_inputs(baseline_bytes=baseline, drafts=(draft,)))
+        assert plan.loaded_drafts == ("dflash",)
+        assert plan.draft_bytes == fixed_bytes + plan.max_running * per_req_bytes
+        used = WEIGHTS_FP16 + plan.kv_bytes + plan.draft_bytes + plan.expert_bytes
+        assert used <= plan.usable_bytes
+        if previous is not None:
+            assert plan.kv_tokens >= previous.kv_tokens
+            assert plan.max_running >= previous.max_running
+        previous = plan
+
+    capped = plan_budget(_inputs(baseline_bytes=BASELINES[-1], drafts=(draft,), max_running_cap=4))
+    assert capped.max_running == 4
+    assert capped.draft_bytes == fixed_bytes + 4 * per_req_bytes
+    assert WEIGHTS_FP16 + capped.kv_bytes + capped.draft_bytes <= capped.usable_bytes
+
+    too_big = DraftCost("dflash", fixed_bytes=fixed_bytes, bytes_per_request=50 * 1024 * MIB)
+    skipped = plan_budget(_inputs(baseline_bytes=BASELINES[0], drafts=(too_big,)))
+    assert skipped.loaded_drafts == ()
+    assert any(name == "dflash" for name, _ in skipped.skipped)
+
+
+def test_allow_skip_graph_false_raises_capacity_error() -> None:
+    inputs = _inputs(
+        graph_bytes_estimate=400 * MIB,
+        activation_bytes_per_token=MIB,
+        allow_skip_graph=True,
+    )
+    auto_plan = plan_budget(inputs)
+    assert auto_plan.graph_bytes == 0
+    assert any(name == "graph" for name, _ in auto_plan.skipped)
+
+    with pytest.raises(CapacityError, match="headroom for one prefill block"):
+        plan_budget(replace(inputs, allow_skip_graph=False))
+
+
 # -- input validation ---------------------------------------------------------------------------
 
 

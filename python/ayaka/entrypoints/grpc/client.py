@@ -97,6 +97,7 @@ class GrpcEngineClient:
         self._watch_rpc: Any = None
         self._info: EngineInfo | None = None
         self._health = EngineHealth(state=EngineState.STOPPED, progress_at=0.0, busy=False)
+        self._last_remote_progress_at: float | None = None
         self._streams: dict[RequestId, tuple[RequestStream, asyncio.Task[None], Any]] = {}
         self._watch_task: asyncio.Task[None] | None = None
         self._bg_tasks: set[asyncio.Task[None]] = set()
@@ -141,7 +142,7 @@ class GrpcEngineClient:
         )
         try:
             self._info = decode_engine_info(await self._info_rpc({}))
-            self._health = decode_engine_health(await self._health_rpc({}))
+            self._apply_remote_health(await self._health_rpc({}))
         except grpc.aio.AioRpcError as exc:
             await channel.close()
             raise error_from_rpc(exc) from None
@@ -164,7 +165,44 @@ class GrpcEngineClient:
         """Query engine health immediately over RPC and update the cached snapshot."""
         if self._health_rpc is None:
             raise EngineError("GrpcEngineClient is not connected")
-        self._health = decode_engine_health(await self._health_rpc({}))
+        return self._apply_remote_health(await self._health_rpc({}))
+
+    def _apply_remote_health(
+        self,
+        raw_payload: dict[str, object],
+        *,
+        snapshot_observed_at: float | None = None,
+    ) -> EngineHealth:
+        """Rebase a remote monotonic health snapshot onto this process's monotonic clock."""
+        local_now = time.monotonic()
+        raw = decode_engine_health(raw_payload)
+        age_raw = raw_payload.get("progress_age_seconds")
+        obs_raw = raw_payload.get("observed_at")
+        if isinstance(age_raw, (int, float)) and not isinstance(age_raw, bool):
+            age = max(0.0, float(age_raw))
+            local_progress_at = local_now - age
+        elif isinstance(obs_raw, (int, float)) and not isinstance(obs_raw, bool):
+            age = max(0.0, float(obs_raw) - raw.progress_at)
+            local_progress_at = local_now - age
+        elif snapshot_observed_at is not None:
+            age = max(0.0, snapshot_observed_at - raw.progress_at)
+            local_progress_at = local_now - age
+        elif (
+            raw.busy
+            and raw.state is EngineState.RUNNING
+            and self._last_remote_progress_at == raw.progress_at
+            and self._health.busy
+            and self._health.state is EngineState.RUNNING
+        ):
+            local_progress_at = self._health.progress_at
+        else:
+            local_progress_at = local_now
+        self._last_remote_progress_at = raw.progress_at
+        self._health = EngineHealth(
+            state=raw.state,
+            progress_at=local_progress_at,
+            busy=raw.busy,
+        )
         return self._health
 
     async def add(self, request: GenerateRequest) -> RequestStream:
@@ -332,9 +370,18 @@ class GrpcEngineClient:
         call = self._watch_rpc({"poll_interval_seconds": self._watch_interval})
         try:
             async for snap in call:
+                obs_raw = snap.get("observed_at")
+                snap_obs = (
+                    float(obs_raw)
+                    if isinstance(obs_raw, (int, float)) and not isinstance(obs_raw, bool)
+                    else None
+                )
                 h_raw = snap.get("health")
                 if isinstance(h_raw, dict):
-                    self._health = decode_engine_health(cast("dict[str, object]", h_raw))
+                    self._apply_remote_health(
+                        cast("dict[str, object]", h_raw),
+                        snapshot_observed_at=snap_obs,
+                    )
                 i_raw = snap.get("info")
                 if isinstance(i_raw, dict):
                     self._info = decode_engine_info(cast("dict[str, object]", i_raw))
@@ -342,6 +389,7 @@ class GrpcEngineClient:
             raise
         except Exception:
             if not self._closed:
+                self._last_remote_progress_at = None
                 self._health = EngineHealth(
                     state=EngineState.DEAD, progress_at=time.monotonic(), busy=False
                 )
