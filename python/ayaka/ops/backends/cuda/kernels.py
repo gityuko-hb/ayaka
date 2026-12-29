@@ -4458,16 +4458,21 @@ def post_combine_rmsnorm(
     return rc == 0
 
 
-def _tiered_output(name: str, value: Tensor, shape: tuple[int, ...], reference: Tensor,
-                   *, fp32: bool = True) -> None:
+def _tiered_output(
+    name: str, value: Tensor, shape: tuple[int, ...], reference: Tensor, *, fp32: bool = True
+) -> None:
     torch = require_torch(capability="ops.cuda")
     if (
-        not value.is_cuda or value.device != reference.device
-        or tuple(value.shape) != shape or not value.is_contiguous()
+        not value.is_cuda
+        or value.device != reference.device
+        or tuple(value.shape) != shape
+        or not value.is_contiguous()
         or (fp32 and value.dtype != torch.float32)
     ):
-        raise ValueError(f"{name} must be contiguous with shape {shape}, the expected dtype "
-                         "and the same CUDA device as the input")
+        raise ValueError(
+            f"{name} must be contiguous with shape {shape}, the expected dtype "
+            "and the same CUDA device as the input"
+        )
     if not fp32:
         _dtype_code(value)
 
@@ -4496,15 +4501,23 @@ def sealkv_tiered_build_group_index(
     if not sealed_k.is_cuda or index_entries.ndim != 3:
         raise ValueError("expected a CUDA cache and [heads, slots, bytes] index")
     heads, capacity, width = index_entries.shape
-    if (not index_entries.is_contiguous() or index_entries.device != sealed_k.device
-        or index_entries.dtype != torch.uint8 or heads < 1 or capacity < 2
-        or width not in (head_dim + 16, 3 * (head_dim // 2) + 32, 2 * head_dim + 32)):
+    if (
+        not index_entries.is_contiguous()
+        or index_entries.device != sealed_k.device
+        or index_entries.dtype != torch.uint8
+        or heads < 1
+        or capacity < 2
+        or width not in (head_dim + 16, 3 * (head_dim // 2) + 32, 2 * head_dim + 32)
+    ):
         raise ValueError("invalid index_entries device, dtype, stride or entry size")
     if sealed_k.ndim != 3 or signs.shape != (head_dim,):
         raise ValueError("invalid sealed cache or signs shape")
-    for records, fmt in ((sealed_k,k_format), (sealed_v,v_format)):
-        if (records.device != sealed_k.device or records.dtype != torch.uint8
-            or records.shape != (sealed_k.shape[0],heads,sealkv_block_bytes(head_dim,fmt % 100))):
+    for records, fmt in ((sealed_k, k_format), (sealed_v, v_format)):
+        if (
+            records.device != sealed_k.device
+            or records.dtype != torch.uint8
+            or records.shape != (sealed_k.shape[0], heads, sealkv_block_bytes(head_dim, fmt % 100))
+        ):
             raise ValueError("invalid sealed record shape, device or dtype")
     sk = sealed_k.contiguous()
     sv = sealed_v.contiguous()
@@ -4513,8 +4526,9 @@ def sealkv_tiered_build_group_index(
     slots = dst_index_slots.to(device=sk.device).contiguous()
     counts = group_tok_counts.to(device=sk.device).contiguous()
     dcas = group_dca_chunks.to(device=sk.device).contiguous()
-    validate_group_index_inputs(blks, slots, counts, dcas, max_slots=capacity,
-                                 num_blocks=sk.shape[0])
+    validate_group_index_inputs(
+        blks, slots, counts, dcas, max_slots=capacity, num_blocks=sk.shape[0]
+    )
     blks, slots, counts, dcas = blks.int(), slots.int(), counts.to(torch.uint16), dcas.int()
     num_groups = int(blks.shape[0])
     num_kv_heads = int(index_entries.shape[0])
@@ -4573,8 +4587,8 @@ def sealkv_tiered_slab_decode_partial(
     prefix = (q.shape[0], num_kv_heads, slab_k.shape[2])
     if group_tok_counts.shape != prefix:
         raise ValueError("group_tok_counts must match the slab batch, heads and groups")
-    for slab, fmt in ((slab_k,k_format),(slab_v,v_format)):
-        width = 8 * sealkv_block_bytes(q.shape[-1],fmt % 100)
+    for slab, fmt in ((slab_k, k_format), (slab_v, v_format)):
+        width = 8 * sealkv_block_bytes(q.shape[-1], fmt % 100)
         if slab.device != q.device or slab.dtype != torch.uint8 or slab.shape != (*prefix, width):
             raise ValueError("invalid slab shape, device or dtype")
     qc = q.contiguous()
@@ -4599,9 +4613,9 @@ def sealkv_tiered_slab_decode_partial(
         if out_l is not None
         else torch.empty((batch, num_heads), dtype=torch.float32, device=qc.device)
     )
-    _tiered_output("out_u",u_t,(batch,num_heads,head_dim),q)
-    _tiered_output("out_m",m_t,(batch,num_heads),q)
-    _tiered_output("out_l",l_t,(batch,num_heads),q)
+    _tiered_output("out_u", u_t, (batch, num_heads, head_dim), q)
+    _tiered_output("out_m", m_t, (batch, num_heads), q)
+    _tiered_output("out_l", l_t, (batch, num_heads), q)
     if len({u_t.data_ptr(), m_t.data_ptr(), l_t.data_ptr()}) != 3:
         raise ValueError("partial outputs must not alias")
     rc = int(
@@ -4647,10 +4661,14 @@ def sealkv_tiered_merge_partials(
     shape = tuple(parts[0].u.shape)
     if len(shape) != 3:
         raise ValueError("partial numerator must have shape [batch, heads, dim]")
-    _tiered_output("out",out,shape,parts[0].u,fp32=False)
+    _tiered_output("out", out, shape, parts[0].u, fp32=False)
     for p in parts:
-        if (p.u.shape != shape or p.m.shape != shape[:2] or p.l.shape != shape[:2]
-            or any(t.device != out.device for t in (p.u,p.m,p.l))):
+        if (
+            p.u.shape != shape
+            or p.m.shape != shape[:2]
+            or p.l.shape != shape[:2]
+            or any(t.device != out.device for t in (p.u, p.m, p.l))
+        ):
             raise ValueError("partial shapes and devices must agree")
     if sinks is not None and sinks.shape != (shape[1],):
         raise ValueError("sinks must contain one logit per query head")

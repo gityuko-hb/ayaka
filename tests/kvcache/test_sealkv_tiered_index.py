@@ -335,6 +335,16 @@ def test_singleton_chunk_metadata_and_actual_staging_bytes() -> None:
     assert counts.item() == chunks.item() == 0
 
 
+def test_sealed_index_rejects_invalid_slots_and_record_ids_on_cpu() -> None:
+    spec = SealKVSpec(1, 1, 64, DType.BF16, codec=SEALKV_K4V2_CODEC)
+    buf = SealKVPool(spec, 9, 9, device="cpu").buffers(0)
+    index = GroupIndexPool(spec, max_slots=3)
+    ids = torch.arange(1, 9).reshape(1, 8)
+    for slots, blocks in (([0], ids), ([3], ids), ([1], ids + 1), ([1], ids - 1)):
+        with pytest.raises(ValueError, match="invalid group index"):
+            index.build_from_sealed(0, slots, buf.sealed_k, buf.sealed_v, buf.signs, blocks)
+
+
 def test_guard_escalation_preserves_previously_selected_heads() -> None:
     spec = SealKVSpec(1, 2, 64, DType.BF16, codec=SEALKV_K4V2_CODEC)
     idx = GroupIndexPool(spec, max_slots=4)

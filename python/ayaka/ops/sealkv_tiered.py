@@ -44,8 +44,13 @@ class PartialAttentionState(NamedTuple):
 
 
 def validate_group_index_inputs(
-    block_ids: Tensor, slots: Tensor, counts: Tensor, chunks: Tensor,
-    *, max_slots: int, num_blocks: int,
+    block_ids: Tensor,
+    slots: Tensor,
+    counts: Tensor,
+    chunks: Tensor,
+    *,
+    max_slots: int,
+    num_blocks: int,
 ) -> None:
     """Check logical IDs before narrowing to the native int32/uint16 ABI."""
     torch = require_torch(capability="sealkv_tiered")

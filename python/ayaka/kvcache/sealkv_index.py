@@ -477,17 +477,25 @@ class GroupIndexPool:
             return
         if sealed_k.ndim != 3 or signs.shape != (self._spec.head_dim,):
             raise ValueError("invalid sealed cache or signs shape")
-        for records, width in ((sealed_k, self._spec.k_record_bytes),
-                               (sealed_v, self._spec.v_record_bytes)):
-            if (records.shape != (sealed_k.shape[0], self._spec.num_kv_heads, width)
-                or records.dtype != torch.uint8 or records.device != sealed_k.device):
+        for records, width in (
+            (sealed_k, self._spec.k_record_bytes),
+            (sealed_v, self._spec.v_record_bytes),
+        ):
+            if (
+                records.shape != (sealed_k.shape[0], self._spec.num_kv_heads, width)
+                or records.dtype != torch.uint8
+                or records.device != sealed_k.device
+            ):
                 raise ValueError("invalid sealed cache records")
 
         def metadata(value: Sequence[int] | Tensor | None, default: int) -> Tensor:
             if value is None:
                 return torch.full((num_groups,), default, device=self._device, dtype=torch.int32)
-            return (torch.tensor(list(value), device=self._device) if isinstance(value, Sequence)
-                    else value.to(device=self._device).contiguous())
+            return (
+                torch.tensor(list(value), device=self._device)
+                if isinstance(value, Sequence)
+                else value.to(device=self._device).contiguous()
+            )
 
         slot_t = metadata(slots, 0)
         counts_t = metadata(tok_counts, SEALKV_TIERED_GROUP_TOKENS)
@@ -514,8 +522,14 @@ class GroupIndexPool:
                 return
 
         # Pure PyTorch fallback: exact unseal of the 8 blocks per group, then pack index.
-        validate_group_index_inputs(block_ids,slot_t,counts_t,dca_t,
-                                   max_slots=self._max_slots,num_blocks=sealed_k.shape[0])
+        validate_group_index_inputs(
+            block_ids,
+            slot_t,
+            counts_t,
+            dca_t,
+            max_slots=self._max_slots,
+            num_blocks=sealed_k.shape[0],
+        )
         flat_ids = block_ids.reshape(-1).long()
         k_rec = sealkv_unseal_reference(
             sealed_k[flat_ids],
