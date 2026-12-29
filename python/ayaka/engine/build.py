@@ -336,11 +336,21 @@ def _draft_groups(
         dflash_cfg = DFlashConfig.from_directory(draft_dir)
         kv_per_tok = describe_dflash_kv_bytes_per_token(dflash_cfg, dtype=dtype)
         fixed = describe_dflash_bytes(dflash_cfg, dtype=dtype)
+        bytes_per_request = 0
         if spec.draft_context_cap > 0:
-            est_running = max(config.scheduler.max_running or 1, 1)
-            fixed += spec.draft_context_cap * kv_per_tok * est_running
+            if config.scheduler.max_running is not None:
+                fixed += spec.draft_context_cap * kv_per_tok * config.scheduler.max_running
+            else:
+                bytes_per_request = spec.draft_context_cap * kv_per_tok
             kv_per_tok = 0
-        return groups, (DraftCost(name="dflash", fixed_bytes=fixed, bytes_per_kv_token=kv_per_tok),)
+        return groups, (
+            DraftCost(
+                name="dflash",
+                fixed_bytes=fixed,
+                bytes_per_kv_token=kv_per_tok,
+                bytes_per_request=bytes_per_request,
+            ),
+        )
     return groups, ()
 
 

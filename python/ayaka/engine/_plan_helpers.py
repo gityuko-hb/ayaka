@@ -197,6 +197,11 @@ def compute_budget(
     state_cost = _state_cost(
         config, state_group, kv_costs, approx_usable, reserve_tokens, groups[0].spec.block_size
     )
+    running_cap = (
+        _HOST_MAX_RUNNING
+        if config.scheduler.max_running is None and config.device.device_type == "cpu"
+        else None
+    )
     return plan_budget(
         BudgetInputs(
             baseline_bytes=baseline,
@@ -207,6 +212,8 @@ def compute_budget(
             state=state_cost,
             kv_reserve_tokens=reserve_tokens,
             kv_blocks_override=config.cache.num_blocks,
+            max_running_cap=running_cap,
+            allow_skip_graph=(config.device.cuda_graph is None),
             late_alloc_bytes=late_alloc_bytes,
             activation_bytes_per_token=previous.activation_bytes_per_token if previous else 0,
             # The widest sampling step's peak is kept free next to the workspace.
