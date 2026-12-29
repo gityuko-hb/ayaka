@@ -7,10 +7,12 @@ from typing import TYPE_CHECKING, Literal
 import torch
 from torch import nn
 
+from ayaka.core.errors import EngineError
 from ayaka.layers.linear import Linear
 from ayaka.layers.norm import RMSNorm
 
 if TYPE_CHECKING:
+    from ayaka.configs.model import DualChunkAttentionConfig
     from ayaka.layers.context import ForwardContext
     from ayaka.layers.quantization.method import QuantMethod
     from ayaka.layers.rope import RotaryEmbedding
@@ -78,6 +80,7 @@ class Attention(nn.Module):
         bias: bool = True,
         out_bias: bool | None = None,
         rotary: RotaryEmbedding | None = None,
+        dca: DualChunkAttentionConfig | None = None,
         qk_norm: QKNorm | None = None,
         norm_eps: float = 1e-6,
         window: int | None = None,
@@ -129,6 +132,7 @@ class Attention(nn.Module):
         # Every layer of a model holds the same module; it has no parameters and its table is
         # a non-persistent buffer, so sharing it adds nothing to a checkpoint.
         self.rotary = rotary
+        self.dca = dca
         self.sinks: nn.Parameter | None = (
             nn.Parameter(
                 torch.empty(num_heads, dtype=sink_dtype or dtype, device=device),
@@ -157,7 +161,14 @@ class Attention(nn.Module):
 
         # Wave P1 Fast-Path: collapse 3x contiguous split + Q-RMSNorm + K-RMSNorm + RoPE +
         # KV cache store (7 launches + 5 HBM round-trips) into ONE single CUDA kernel launch!
-        if qkv.is_cuda and self.qk_norm in (None, "head") and self.head_dim <= 256:
+        # Dual Chunk Attention requires chunk-modulo key rotation and 3-domain query rotation,
+        # so skip the absolute-position fused fast-path when DCA is active.
+        if (
+            self.dca is None
+            and qkv.is_cuda
+            and self.qk_norm in (None, "head")
+            and self.head_dim <= 256
+        ):
             from ayaka.ops.backends.cuda import kernels as cuda_kernels
             from ayaka.ops.kvcache import FP8_E4M3_CODEC, RAW_CODEC
 
@@ -284,6 +295,9 @@ class Attention(nn.Module):
         v = v.reshape(rows, self.num_kv_heads, self.head_dim).contiguous()
         if self.q_norm is not None and self.k_norm is not None and self.qk_norm == "head":
             q, k = self.q_norm(q), self.k_norm(k)
+        if self.dca is not None and self.rotary is not None:
+            attended = self._forward_dca(q, k, v, context)
+            return self.o_proj(attended.reshape(rows, q_width))
         if self.rotary is not None:
             self.rotary(context.positions, q, k)
 
@@ -312,3 +326,132 @@ class Attention(nn.Module):
                 sinks=self.sinks,
             )
         return self.o_proj(attended.reshape(rows, q_width))
+
+    def _forward_dca(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        context: ForwardContext,
+    ) -> torch.Tensor:
+        """Execute Dual Chunk Attention over paged raw or SealKV caches."""
+        from ayaka.core.types import KVLayoutKind
+        from ayaka.layers.dca import (
+            dca_attention_reference,
+            dca_key_positions,
+            dca_query_positions,
+        )
+
+        dca = self.dca
+        rotary = self.rotary
+        if dca is None or rotary is None:
+            raise EngineError("_forward_dca requires both dca and rotary")
+        positions = context.positions
+        k_pos = dca_key_positions(positions, dca)
+        q_intra_pos, q_succ_pos, q_inter_pos = dca_query_positions(positions, dca)
+
+        k_rot = rotary.rotate_tensor(k_pos, k)
+        q_intra = rotary.rotate_tensor(q_intra_pos, q)
+        q_succ = rotary.rotate_tensor(q_succ_pos, q)
+        q_inter = rotary.rotate_tensor(q_inter_pos, q)
+
+        if context.sealkv is not None and context.sealkv.has_layer(self.layer_id):
+            context.sealkv.store_raw(self.layer_id, k_rot, v)
+            dca_attend = getattr(context.sealkv, "attend_dca", None)
+            if callable(dca_attend):
+                attended = torch.empty_like(q)
+                dca_attend(
+                    self.layer_id,
+                    q_intra,
+                    q_succ,
+                    q_inter,
+                    dca,
+                    attended,
+                    scale=self.scale,
+                    sinks=self.sinks,
+                )
+                return attended
+            if int(positions.max().item()) < dca.chunk_len:
+                attended = torch.empty_like(q)
+                context.sealkv.attend(
+                    self.layer_id,
+                    q_intra,
+                    attended,
+                    scale=self.scale,
+                    window=self.window,
+                    sinks=self.sinks,
+                )
+                return attended
+            raise EngineError(
+                "SealKV DCA attention past chunk_len requires a SealKV Tiered step view with "
+                "attend_dca support"
+            )
+
+        buffers = context.buffers(self.layer_id)
+        meta = context.attention_for(self.layer_id)
+        self._kvcache.store(k_rot, v, buffers, meta)
+
+        max_pos = int(positions.max().item()) if positions.numel() > 0 else 0
+        if max_pos < dca.chunk_len:
+            attended = torch.empty_like(q)
+            self._attention.attend(
+                q_intra,
+                buffers,
+                meta,
+                attended,
+                scale=self.scale,
+                window=self.window,
+                sinks=self.sinks,
+            )
+            return attended
+
+        block_table = meta.block_table
+        if not isinstance(block_table, torch.Tensor):
+            raise EngineError("DCA attention requires a tensor block_table in AttentionMetadata")
+        kv_lengths = meta.kv_lengths
+        req_of_row = meta.request_of_row
+        block_size = buffers.block_size
+        attended = torch.zeros_like(q)
+
+        num_requests = int(kv_lengths.shape[0])
+        for req in range(num_requests):
+            kv_len = int(kv_lengths[req].item())
+            if kv_len <= 0:
+                continue
+            row_mask = req_of_row == req
+            row_idx = row_mask.nonzero(as_tuple=False).flatten()
+            if row_idx.numel() == 0:
+                continue
+            num_blks = (kv_len + block_size - 1) // block_size
+            blk_ids = block_table[req, :num_blks].long()
+            if buffers.layout is KVLayoutKind.NHD:
+                k_req = buffers.k[blk_ids].reshape(
+                    num_blks * block_size, self.num_kv_heads, self.head_dim
+                )[:kv_len]
+                v_req = buffers.v[blk_ids].reshape(
+                    num_blks * block_size, self.num_kv_heads, self.head_dim
+                )[:kv_len]
+            else:
+                k_req = (
+                    buffers.k[blk_ids]
+                    .permute(0, 2, 1, 3)
+                    .reshape(num_blks * block_size, self.num_kv_heads, self.head_dim)[:kv_len]
+                )
+                v_req = (
+                    buffers.v[blk_ids]
+                    .permute(0, 2, 1, 3)
+                    .reshape(num_blks * block_size, self.num_kv_heads, self.head_dim)[:kv_len]
+                )
+            out_req = dca_attention_reference(
+                q_intra[row_idx],
+                q_succ[row_idx],
+                q_inter[row_idx],
+                k_req,
+                v_req,
+                positions[row_idx],
+                dca,
+                scale=self.scale,
+                sinks=self.sinks,
+            )
+            attended[row_idx] = out_req
+        return attended
