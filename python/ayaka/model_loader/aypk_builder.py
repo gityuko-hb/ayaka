@@ -1095,7 +1095,11 @@ def start_aypk_build(
         crcs: dict[str, int] = {}
         try:
             with contextlib.ExitStack() as stack:
-                fd = os.open(tmp_path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+                fd = os.open(
+                    tmp_path,
+                    os.O_RDWR | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0),
+                    0o644,
+                )
                 stack.callback(os.close, fd)
                 _preallocate_file(fd, total_size)
                 write_window = _StreamingWriteWindow(fd)
@@ -1407,7 +1411,11 @@ class TeePackWriter:
         self._queue: queue.Queue[tuple[str, int, bytes | memoryview] | None] = queue.Queue(
             maxsize=_TEE_QUEUE_DEPTH
         )
-        self._fd = os.open(self._tmp_path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+        self._fd = os.open(
+            self._tmp_path,
+            os.O_RDWR | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0),
+            0o644,
+        )
         _preallocate_file(self._fd, self._total_size)
         self._write_window = _StreamingWriteWindow(self._fd)
         self._control = _BuildControl(
