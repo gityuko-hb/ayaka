@@ -346,6 +346,7 @@ class GptOssForCausalLM(CausalLM):
     checkpoint_renames: ClassVar[tuple[tuple[str, str], ...]] = _RENAMES
     quantizable: ClassVar[bool] = True
     supported_quants: ClassVar[tuple[str, ...]] = ("mxfp4",)
+    supports_sealkv: ClassVar[bool] = False
 
     def __init__(
         self,

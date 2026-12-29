@@ -164,9 +164,16 @@ def _collect_host_param_names(
                     names.add(f"{prefix}{p_name}")
     if offload_dense_mlp_to_cpu and target.type != "cpu":
         from ayaka.layers.ffn.dense import GatedMLP
+        from ayaka.layers.quantization.method import UNQUANTIZED
 
         for mod_name, module in mod_list:
-            if isinstance(module, GatedMLP) and module.gate_up_proj.bias is None:
+            if (
+                isinstance(module, GatedMLP)
+                and module.gate_up_proj.bias is None
+                and module.down_proj.bias is None
+                and module.gate_up_proj.method is UNQUANTIZED
+                and module.down_proj.method is UNQUANTIZED
+            ):
                 prefix = f"{mod_name}." if mod_name else ""
                 for p_name, _ in module.named_parameters():
                     names.add(f"{prefix}{p_name}")
@@ -247,9 +254,16 @@ def _materialize_model(
                     expert_host_params.add(id(param))
     if offload_dense_mlp_to_cpu and target.type != "cpu":
         from ayaka.layers.ffn.dense import GatedMLP
+        from ayaka.layers.quantization.method import UNQUANTIZED
 
         for module in model.modules():
-            if isinstance(module, GatedMLP) and module.gate_up_proj.bias is None:
+            if (
+                isinstance(module, GatedMLP)
+                and module.gate_up_proj.bias is None
+                and module.down_proj.bias is None
+                and module.gate_up_proj.method is UNQUANTIZED
+                and module.down_proj.method is UNQUANTIZED
+            ):
                 for param in module.parameters():
                     host_params.add(id(param))
     if offload_embed_to_cpu and target.type != "cpu" and not model.config.tie_word_embeddings:

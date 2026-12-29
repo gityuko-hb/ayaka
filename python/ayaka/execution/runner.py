@@ -452,13 +452,19 @@ class ModelRunner:
             self._spec.verify_graphs_captured(graph.max_verify_rows)
         return captured
 
-    def rebind_kv_pools(self, pools: Sequence[KVPool]) -> None:
+    def rebind_kv_pools(self, pools: Sequence[KVPool | LatentKVPool]) -> None:
         """Point the runner at freshly reallocated KV pools and drop stale graph/table caches."""
         buffers: dict[int, KVBuffers] = {}
+        latent_buffers: dict[int, LatentKVBuffers] = {}
         for pool in pools:
-            for layer_id in pool.group.layer_ids:
-                buffers[layer_id] = pool.buffers(layer_id)
+            if isinstance(pool, LatentKVPool):
+                for layer_id in pool.group.layer_ids:
+                    latent_buffers[layer_id] = pool.buffers(layer_id)
+            else:
+                for layer_id in pool.group.layer_ids:
+                    buffers[layer_id] = pool.buffers(layer_id)
         self._buffers = buffers
+        self._latent_buffers = latent_buffers
         if self._graph is not None:
             self._graph.release()
             self._graph = None

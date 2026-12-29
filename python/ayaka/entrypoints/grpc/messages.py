@@ -469,8 +469,18 @@ def decode_request_output(
     )
 
 
-def encode_engine_health(health: EngineHealth) -> dict[str, object]:
-    return {"state": str(health.state), "progress_at": health.progress_at, "busy": health.busy}
+def encode_engine_health(
+    health: EngineHealth, *, observed_at: float | None = None
+) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "state": str(health.state),
+        "progress_at": health.progress_at,
+        "busy": health.busy,
+    }
+    if observed_at is not None:
+        payload["observed_at"] = observed_at
+        payload["progress_age_seconds"] = max(0.0, observed_at - health.progress_at)
+    return payload
 
 
 def decode_engine_health(data: dict[str, object]) -> EngineHealth:

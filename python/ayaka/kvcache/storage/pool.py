@@ -232,6 +232,22 @@ class LatentKVPool:
         self._ckv[:, block_id].copy_(ckv_src, non_blocking=non_blocking)
         self._kpe[:, block_id].copy_(kpe_src, non_blocking=non_blocking)
 
+    def reallocate(self, new_num_blocks: int, remap: Mapping[int, int]) -> LatentKVPool:
+        """Allocate a new latent pool of ``new_num_blocks`` and copy ``old_id -> new_id`` slices.
+
+        Allocates destination tensors before modifying anything on ``self``; if allocation
+        fails (for example with an out-of-memory error), ``self`` remains untouched.
+        """
+        new_pool = LatentKVPool(self._group, new_num_blocks, device=self.device)
+        for old_id, new_id in remap.items():
+            if old_id <= 0 or old_id >= self._num_blocks:
+                raise ValueError(f"source block id {old_id} out of range 1..{self._num_blocks - 1}")
+            if new_id <= 0 or new_id >= new_num_blocks:
+                raise ValueError(f"target block id {new_id} out of range 1..{new_num_blocks - 1}")
+            new_pool._ckv[:, new_id].copy_(self._ckv[:, old_id])
+            new_pool._kpe[:, new_id].copy_(self._kpe[:, old_id])
+        return new_pool
+
 
 class RecurrentStatePool:
     """Fixed per-request recurrent SSM and causal conv1d state pool for linear-attention layers.

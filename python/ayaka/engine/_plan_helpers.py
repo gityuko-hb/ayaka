@@ -186,16 +186,21 @@ def compute_budget(
         KVCost(
             bytes_per_block=group.spec.bytes_per_block(),
             fixed_bytes=group.spec.fixed_bytes()
-            + (sealkv_fixed_bytes if getattr(group.spec, "is_sealkv", False) else 0),
+            + (sealkv_fixed_bytes if idx == 0 and getattr(group.spec, "is_sealkv", False) else 0),
             block_size=group.spec.block_size,
         )
-        for group in groups
+        for idx, group in enumerate(groups)
     )
     approx_usable = max(
         0, int(baseline * config.cache.memory_ratio) - weights - late_alloc_bytes - rotary_bytes
     )
     state_cost = _state_cost(
         config, state_group, kv_costs, approx_usable, reserve_tokens, groups[0].spec.block_size
+    )
+    running_cap = (
+        _HOST_MAX_RUNNING
+        if config.scheduler.max_running is None and config.device.device_type == "cpu"
+        else None
     )
     return plan_budget(
         BudgetInputs(
@@ -207,6 +212,8 @@ def compute_budget(
             state=state_cost,
             kv_reserve_tokens=reserve_tokens,
             kv_blocks_override=config.cache.num_blocks,
+            max_running_cap=running_cap,
+            allow_skip_graph=(config.device.cuda_graph is None),
             late_alloc_bytes=late_alloc_bytes,
             activation_bytes_per_token=previous.activation_bytes_per_token if previous else 0,
             # The widest sampling step's peak is kept free next to the workspace.
@@ -439,10 +446,17 @@ def device_weights_bytes(model: CausalLM, config: EngineConfig) -> int:
             pool_bytes += len(moe_blocks) * first.num_experts * 4
     if host_cfg.mlp_vram_fraction < 1.0:
         from ayaka.layers.ffn.dense import GatedMLP
+        from ayaka.layers.quantization.method import UNQUANTIZED
 
         host_frac = max(0.0, min(1.0, 1.0 - host_cfg.mlp_vram_fraction))
         for mod in model.modules():
-            if isinstance(mod, GatedMLP) and mod.gate_up_proj.bias is None:
+            if (
+                isinstance(mod, GatedMLP)
+                and mod.gate_up_proj.bias is None
+                and mod.down_proj.bias is None
+                and mod.gate_up_proj.method is UNQUANTIZED
+                and mod.down_proj.method is UNQUANTIZED
+            ):
                 mlp_bytes = sum(p.numel() * p.element_size() for p in mod.parameters())
                 saved += int(mlp_bytes * host_frac)
     return max(0, total - saved) + pool_bytes
