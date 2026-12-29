@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from ayaka.kvcache.host_store import HostKVStore
     from ayaka.kvcache.prefix.base import PrefixCache
     from ayaka.kvcache.sealkv_manager import SealKVSessionManager
-    from ayaka.kvcache.storage.pool import KVPool
+    from ayaka.kvcache.storage.pool import KVPool, LatentKVPool
 
 __all__ = ["KVCacheManager", "KVCacheStats", "PrefixTierStats"]
 
@@ -123,7 +123,7 @@ class KVCacheManager:
         max_blocks_per_request: int,
         prefix: PrefixCache | None = None,
         host_store: HostKVStore | None = None,
-        pools: Sequence[KVPool] | None = None,
+        pools: Sequence[KVPool | LatentKVPool] | None = None,
         state_slots: StateSlotPool | None = None,
         state_checkpoints: StateCheckpointStore | None = None,
     ) -> None:
@@ -154,7 +154,9 @@ class KVCacheManager:
                 f"fewer than max_requests={max_requests}"
             )
         self._pools = tuple(BlockPool(count) for count in num_blocks)
-        self._storage_pools: tuple[KVPool, ...] | None = tuple(pools) if pools is not None else None
+        self._storage_pools: tuple[KVPool | LatentKVPool, ...] | None = (
+            tuple(pools) if pools is not None else None
+        )
         self._host_store: HostKVStore | None = host_store
         self._disk: DiskPrefix | None = None
         self._sealkv: SealKVSessionManager | None = None
@@ -196,7 +198,7 @@ class KVCacheManager:
                 block_id: int,
                 digest: bytes,
                 g: int = group_idx,
-                src: KVPool = kv_pool,
+                src: KVPool | LatentKVPool = kv_pool,
             ) -> None:
                 host_store.offload(g, block_id, digest, src)
 
@@ -204,7 +206,7 @@ class KVCacheManager:
 
     def attach_storage(
         self,
-        pools: Sequence[KVPool],
+        pools: Sequence[KVPool | LatentKVPool],
         host_store: HostKVStore | None = None,
         *,
         sealed_budget_bytes: int | None = None,
@@ -218,6 +220,10 @@ class KVCacheManager:
         if self._sealkv is not None:
             # Generic swap works on logical IDs and must never index the physical raw ring.
             if host_store is not None:
+                from ayaka.kvcache.storage.pool import KVPool
+
+                if not isinstance(pools[0], KVPool):
+                    raise TypeError("SealKV host tier requires a standard KVPool")
                 self._sealkv.attach_host(
                     host_store, pools[0], sealed_budget_bytes=sealed_budget_bytes
                 )
@@ -321,7 +327,7 @@ class KVCacheManager:
         return self._host_store
 
     @property
-    def storage_pools(self) -> tuple[KVPool, ...] | None:
+    def storage_pools(self) -> tuple[KVPool | LatentKVPool, ...] | None:
         """Attached tensor storage pools, or ``None`` for bookkeeping-only instances."""
         return self._storage_pools
 
@@ -684,7 +690,7 @@ class KVCacheManager:
     def _promote_prefetched_chunk(
         self,
         disk: DiskPrefix,
-        storage: Sequence[KVPool],
+        storage: Sequence[KVPool | LatentKVPool],
         chunk: Sequence[bytes],
     ) -> int:
         held: list[tuple[BlockPool, int]] = []
@@ -998,7 +1004,7 @@ class KVCacheManager:
     def _flush_disk_batch(
         self,
         disk: DiskPrefix,
-        storage: Sequence[KVPool],
+        storage: Sequence[KVPool | LatentKVPool],
         entries: Sequence[tuple[bytes, bytes, list[int]]],
         matched: list[list[int]],
     ) -> bool:
@@ -1339,7 +1345,7 @@ class KVCacheManager:
         del self._committed[request_id]
         self._chains.pop(request_id, None)
 
-    def resize(self, new_num_blocks_per_group: Sequence[int]) -> tuple[KVPool, ...]:
+    def resize(self, new_num_blocks_per_group: Sequence[int]) -> tuple[KVPool | LatentKVPool, ...]:
         """Atomically grow or compact-shrink every KV group to ``new_num_blocks_per_group``."""
         self.require_local_ledger("resize")
         if len(new_num_blocks_per_group) != len(self._pools):
@@ -1353,7 +1359,7 @@ class KVCacheManager:
         ]
         if self._storage_pools is not None and self._host_store is not None:
             offload_evicted(plans, self._storage_pools, self._host_store)
-        new_pools: tuple[KVPool, ...] = ()
+        new_pools: tuple[KVPool | LatentKVPool, ...] = ()
         if self._storage_pools is not None:
             new_pools = reallocate_storage(self._storage_pools, plans)
 

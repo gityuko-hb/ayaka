@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
     from ayaka.kvcache.blocks import BlockPool
     from ayaka.kvcache.host_store import HostKVStore
-    from ayaka.kvcache.storage.pool import KVPool
+    from ayaka.kvcache.storage.pool import KVPool, LatentKVPool
 
 __all__ = ["ResizePlan", "offload_evicted", "plan_pool_resize", "reallocate_storage"]
 
@@ -101,7 +101,9 @@ def plan_pool_resize(pool: BlockPool, new_num_blocks: int) -> ResizePlan:
 
 
 def offload_evicted(
-    plans: Sequence[ResizePlan], storage_pools: Sequence[KVPool], host_store: HostKVStore
+    plans: Sequence[ResizePlan],
+    storage_pools: Sequence[KVPool | LatentKVPool],
+    host_store: HostKVStore,
 ) -> None:
     """Write the cached blocks a shrink drops to the host tier, before their tensors go."""
     any_evicted = False
@@ -114,14 +116,14 @@ def offload_evicted(
 
 
 def reallocate_storage(
-    storage_pools: Sequence[KVPool], plans: Sequence[ResizePlan]
-) -> tuple[KVPool, ...]:
+    storage_pools: Sequence[KVPool | LatentKVPool], plans: Sequence[ResizePlan]
+) -> tuple[KVPool | LatentKVPool, ...]:
     """New storage for every group, per its plan; the old pools stay intact if any fails.
 
     Raises:
         OutOfMemoryError: If the device has no room for the new pools.
     """
-    allocated: list[KVPool] = []
+    allocated: list[KVPool | LatentKVPool] = []
     try:
         for kv_pool, plan in zip(storage_pools, plans, strict=True):
             allocated.append(kv_pool.reallocate(plan.new_num_blocks, plan.remap))

@@ -437,3 +437,104 @@ def test_serve_render_grpc_closes_service_and_restores_signals_if_shutdown_raise
     assert closed is True
     assert signal.getsignal(signal.SIGINT) is orig_int
     assert signal.getsignal(signal.SIGTERM) is orig_term
+
+
+def test_render_server_preserves_tool_descriptions_and_usage_fields(grpc_run: GrpcRun) -> None:
+    pytest.importorskip("grpc")
+    pytest.importorskip("google.protobuf")
+
+    class _DescToolTokenizer(ToolTokenizer):
+        def apply_chat_template(
+            self,
+            messages: Sequence[Mapping[str, Any]],
+            *,
+            tools: Sequence[Mapping[str, Any]] | None = None,
+            add_generation_prompt: bool = True,
+            chat_template: str | None = None,
+            **kwargs: Any,
+        ) -> str:
+            _ = add_generation_prompt, chat_template, kwargs
+            tool_desc = "|".join(
+                f"{t['function']['name']}:{t['function'].get('description', '')}"
+                for t in (tools or ())
+            )
+            body = "|".join(f"{m['role']}:{m['content']}" for m in messages)
+            return f"{tool_desc}||{body}"
+
+    async def main() -> None:
+        tok = _DescToolTokenizer(stream=False)
+        service = TokenizerService(
+            TokenizerConfig(tokenizer="desc-tool", skip_tokenizer_init=False),
+            max_model_len=512,
+            model_vocab_size=tok.vocab_size,
+            loaded=loaded_for(tok, stream=False),
+        )
+        server = RenderGrpcServer(
+            service,
+            model_name="desc-tool",
+            reasoning_parser="think",
+            tool_call_parser="qwen3_coder",
+            target="127.0.0.1:0",
+        )
+        bound = await server.start()
+        client = await RenderGrpcClient(bound).connect()
+        try:
+            builder = ConversationBuilder()
+            builder.user("weather")
+            builder.tool(
+                ToolSpec(
+                    name="get_weather",
+                    description="Lookup current weather for a city",
+                    parameters={"type": "object", "properties": {"city": {"type": "string"}}},
+                )
+            )
+            conv = builder.build()
+
+            remote = await client.render_chat(conv)
+            local = PromptRenderer(service, model_name="desc-tool").render(
+                RenderRequest(conversation=conv)
+            )
+            assert remote.input_ids == local.token_ids
+
+            chunks = [
+                {
+                    "call_id_prefix": "call_0",
+                    "gate": {
+                        "force_reasoning": remote.force_reasoning,
+                        "previous_content": remote.previous_content,
+                        "stream_reasoning": remote.stream_reasoning,
+                    },
+                    "tools": [
+                        {
+                            "name": t.name,
+                            "description": t.description,
+                            "parameters": dict(t.parameters),
+                        }
+                        for t in conv.tools
+                    ],
+                    "token_ids": [65],
+                    "text": "ok",
+                    "finished": True,
+                    "finish_reason": str(FinishReason.STOP),
+                    "usage": {
+                        "prompt_tokens": len(local.token_ids),
+                        "completion_tokens": 1,
+                        "cached_tokens": 2,
+                        "cache_written_tokens": 8,
+                        "accepted_prediction_tokens": 5,
+                        "rejected_prediction_tokens": 3,
+                    },
+                }
+            ]
+            events = [ev async for ev in client.parse_output(chunks)]
+            usage_events = [ev for ev in events if isinstance(ev, UsageEvent)]
+            assert len(usage_events) == 1
+            assert usage_events[0].cache_written_tokens == 8
+            assert usage_events[0].accepted_prediction_tokens == 5
+            assert usage_events[0].rejected_prediction_tokens == 3
+        finally:
+            await client.close()
+            await server.shutdown()
+            service.close()
+
+    grpc_run(main())
