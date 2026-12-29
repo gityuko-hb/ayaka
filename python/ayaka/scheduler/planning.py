@@ -149,10 +149,15 @@ def build_step_input(
             ckpt_targets = tuple(target_list)
     has_vision = any(r.images for r, _, _, _ in entries)
     targets: tuple[tuple[TokenId, ...], ...] = ()
-    if mode is ForwardMode.PREFILL and any(
-        r.params.prompt_logprobs is not None for r, _, _, _ in entries
+    if mode in (ForwardMode.PREFILL, ForwardMode.MIXED) and any(
+        r.params.prompt_logprobs is not None for r, _, _, _ in entries[:resolved_prefill]
     ):
-        targets = tuple(prompt_targets(r, rows) for r, rows, _, _ in entries)
+        raw_targets = tuple(
+            prompt_targets(r, rows) if index < resolved_prefill else ()
+            for index, (r, rows, _, _) in enumerate(entries)
+        )
+        if any(raw_targets):
+            targets = raw_targets
     return StepInput(
         step_id=step_id,
         mode=mode,

@@ -949,10 +949,10 @@ class Scheduler:
                 self._effective_budget = max(self._kv.block_size, max(flight.rows) // 2)
         elif (
             len(self._running) == 1
-            and flight.mode is ForwardMode.PREFILL
-            and flight.rows[0] > self._kv.block_size
+            and flight.mode in (ForwardMode.PREFILL, ForwardMode.MIXED)
+            and max(flight.rows) > self._kv.block_size
         ):
-            self._effective_budget = max(self._kv.block_size, flight.rows[0] // 2)
+            self._effective_budget = max(self._kv.block_size, max(flight.rows) // 2)
         elif self._oom_retried != flight.request_ids:
             self._oom_retried = flight.request_ids  # once: the next OOM of this step fails it
         else:

@@ -803,7 +803,7 @@ class ModelRunner:
                         # input buffers may still be in flight when the next step reuses them.
                         self._readback.staged()
                         h2d_fenced = True
-                    if async_readback and ring is not None:
+                    if async_readback and ring is not None and not step.prompt_targets:
                         count, logprobs, step_hidden = self._forward_logits(step, inputs)
                         pending_eager = ring.copy_sampled_into_slot(
                             ring.slot_index(step.step_id), inputs.sampled, count
@@ -1052,7 +1052,7 @@ class ModelRunner:
                 if slot > 0:
                     self._slot_by_request[rid] = slot
         if (
-            step.mode is ForwardMode.PREFILL
+            step.mode in (ForwardMode.PREFILL, ForwardMode.MIXED)
             and self._verify_scratch is not None
             and self._verify_scratch.has_any_pending
         ):
