@@ -207,14 +207,22 @@ def replay_session(
             actual_primary = tuple(actual_by_index.get(0, ()))
             actual_indices = set(actual_by_index) | set(actual_reasons)
             parity = actual_error == rec.error and set(expected_seqs) == actual_indices
+            legacy_partial_reasons = (
+                rec.error is None
+                and len(expected_seqs) > 1
+                and any(reason is not None for _, reason, _ in expected_seqs.values())
+            )
             if parity:
                 for seq_idx, (exp_tokens, exp_reason, has_reason) in expected_seqs.items():
                     if tuple(actual_by_index.get(seq_idx, ())) != exp_tokens:
                         parity = False
                         break
-                    if has_reason and actual_reasons.get(seq_idx) != exp_reason:
-                        parity = False
-                        break
+                    if has_reason:
+                        if exp_reason is None and legacy_partial_reasons:
+                            continue
+                        if actual_reasons.get(seq_idx) != exp_reason:
+                            parity = False
+                            break
             items.append(
                 ReplayItemResult(
                     request_id=rec.request_id,

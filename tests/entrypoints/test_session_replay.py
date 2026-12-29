@@ -221,3 +221,73 @@ def test_replay_restores_logit_bias_allowed_ids_and_checks_all_choices_and_reaso
     )
     assert not bad_reason_report.ok
     assert bad_reason_report.parity_mismatched == 1
+
+
+@pytest.mark.parametrize("n", [2, 3])
+@pytest.mark.parametrize("seed", [1, 7, 19])
+def test_replay_matches_streaming_multi_choice_and_legacy_null_reasons(
+    tmp_path: Path,
+    checkpoint: TinyCheckpoint,
+    n: int,
+    seed: int,
+) -> None:
+    from ayaka.core.request import GenerateRequest
+    from ayaka.core.types import RequestId
+    from ayaka.engine.recorder import read_session
+
+    rec_dir = tmp_path / f"rec-n{n}-s{seed}"
+    recorder = SessionRecorder(rec_dir, name="stream-multi.jsonl")
+    cfg = tiny_engine_config(checkpoint.directory)
+    prompt = tuple(prompt_ids("streaming multi choice replay check"))
+    req = GenerateRequest(
+        request_id=RequestId(f"n{n}-s{seed}"),
+        prompt=prompt,
+        sampling=SamplingParams(
+            n=n, temperature=0.8, top_k=4, seed=seed, max_tokens=5, ignore_eos=True
+        ),
+    )
+    with LLM.from_config(cfg, tokenizer=tiny_tokenizer(), recorder=recorder) as llm:
+        chunks = list(llm.stream(req))
+        assert chunks[-1].finished is True
+
+    [recorded] = read_session(recorder.path)
+    assert len(recorded.outputs) == n
+    assert [o["finish_reason"] for o in recorded.outputs] == ["length"] * n
+
+    report = replay_session(
+        recorder.path,
+        cfg,
+        engine_factory=lambda c: LLM.from_config(c, tokenizer=tiny_tokenizer()),
+    )
+    assert report.ok
+    assert report.parity_matched == 1
+
+    # Backward compatibility: legacy multi-choice recordings that only kept the last
+    # fragment's finish_reason (e.g. [null, ..., "length"]) still match when tokens match,
+    # while corrupting tokens or the recorded non-null reason still fails.
+    raw_lines = recorder.path.read_text(encoding="utf-8").splitlines()
+    legacy_entry = json.loads(raw_lines[1])
+    for idx in range(n - 1):
+        legacy_entry["request"]["outputs"][idx]["finish_reason"] = None
+    legacy_path = tmp_path / f"legacy-n{n}-s{seed}.jsonl"
+    legacy_path.write_text(
+        "\n".join([raw_lines[0], json.dumps(legacy_entry)]) + "\n", encoding="utf-8"
+    )
+    legacy_report = replay_session(
+        legacy_path,
+        cfg,
+        engine_factory=lambda c: LLM.from_config(c, tokenizer=tiny_tokenizer()),
+    )
+    assert legacy_report.ok
+
+    corrupt_reason = json.loads(json.dumps(legacy_entry))
+    corrupt_reason["request"]["outputs"][n - 1]["finish_reason"] = "stop"
+    corrupt_reason_path = tmp_path / f"legacy-bad-reason-n{n}-s{seed}.jsonl"
+    corrupt_reason_path.write_text(
+        "\n".join([raw_lines[0], json.dumps(corrupt_reason)]) + "\n", encoding="utf-8"
+    )
+    assert not replay_session(
+        corrupt_reason_path,
+        cfg,
+        engine_factory=lambda c: LLM.from_config(c, tokenizer=tiny_tokenizer()),
+    ).ok

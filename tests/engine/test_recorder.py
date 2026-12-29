@@ -72,6 +72,7 @@ def test_a_request_round_trips_with_its_tokens_and_cache_stats(
     assert all(len(tokens) == 6 for tokens in produced.values())
     assert record.sampling["max_tokens"] == 6
     assert record.sampling["n"] == 2
+    assert all(o["finish_reason"] == "length" for o in record.outputs)
     assert record.completion_tokens == final.usage.completion_tokens
     assert record.prompt_tokens == final.usage.prompt_tokens
     assert record.first_token is not None
@@ -97,3 +98,57 @@ def test_another_format_is_refused(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match=r"not ayaka\.session/1"):
         read_session(path)
+
+
+def test_recorder_accumulates_finish_reasons_across_streaming_fragments(tmp_path: Path) -> None:
+    from ayaka.core.outputs import CompletionOutput, RequestOutput, Usage
+    from ayaka.core.request import TokenizedRequest
+    from ayaka.core.types import FinishReason
+
+    recorder = SessionRecorder(tmp_path, name="multi-choice.jsonl")
+    req_id = RequestId("multi-3")
+    recorder.admitted(
+        TokenizedRequest(
+            request_id=req_id,
+            prompt_token_ids=(1, 2, 3),
+            sampling=SamplingParams(n=3, max_tokens=2, temperature=0.7, seed=11),
+        )
+    )
+    # Choice 0 finishes on fragment 1, choice 1 on fragment 2, choice 2 on final fragment 3.
+    recorder.observed(
+        RequestOutput(
+            request_id=req_id,
+            outputs=(
+                CompletionOutput(index=0, token_ids=(10, 11), finish_reason=FinishReason.LENGTH),
+                CompletionOutput(index=1, token_ids=(20,), finish_reason=None),
+                CompletionOutput(index=2, token_ids=(30,), finish_reason=None),
+            ),
+            finished=False,
+        )
+    )
+    recorder.observed(
+        RequestOutput(
+            request_id=req_id,
+            outputs=(
+                CompletionOutput(index=1, token_ids=(21,), finish_reason=FinishReason.STOP),
+                CompletionOutput(index=2, token_ids=(31,), finish_reason=None),
+            ),
+            finished=False,
+        )
+    )
+    recorder.observed(
+        RequestOutput(
+            request_id=req_id,
+            outputs=(
+                CompletionOutput(index=2, token_ids=(32,), finish_reason=FinishReason.LENGTH),
+            ),
+            finished=True,
+            usage=Usage(prompt_tokens=3, completion_tokens=7),
+        )
+    )
+    recorder.close()
+
+    [record] = read_session(recorder.path)
+    assert [o["index"] for o in record.outputs] == [0, 1, 2]
+    assert [o["token_ids"] for o in record.outputs] == [[10, 11], [20, 21], [30, 31, 32]]
+    assert [o["finish_reason"] for o in record.outputs] == ["length", "stop", "length"]
