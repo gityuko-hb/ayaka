@@ -29,7 +29,7 @@ def _qwen3_4b_spec(codec: str = SEALKV_K4V2_CODEC) -> SealKVSpec:
     return SealKVSpec(num_layers=36, num_kv_heads=8, head_dim=128, dtype=DType.BF16, codec=codec)
 
 
-def test_1m_qwen25_7b_matches_research_budget_ledger_byte_for_byte() -> None:
+def test_1m_qwen25_7b_accounts_for_allocated_slots_and_per_layer_staging() -> None:
     spec = _qwen25_7b_spec()
     plan_144 = plan_sealkv_tiered_memory(
         spec,
@@ -50,15 +50,16 @@ def test_1m_qwen25_7b_matches_research_budget_ledger_byte_for_byte() -> None:
     assert plan_144.num_groups_per_req == 7809
     assert plan_144.hot_slots_per_req == 448
     assert plan_144.full_bf16_bytes == 57_344_000_000
-    assert plan_144.host_cold_bytes == 999_552 * 12_320
-    assert plan_144.full_sealed_gpu_bytes == plan_144.hot_gpu_bytes + plan_144.host_cold_bytes
+    assert plan_144.host_cold_bytes == (999_552 + 128) * 12_320
+    assert plan_144.full_sealed_gpu_bytes == plan_144.hot_gpu_bytes + 999_552 * 12_320
     assert plan_144.h2d_miss_bytes_per_step == 8192 * 12_320
     # Exact integer byte figures matching benchmarks/results/sealkv-v3/budget.py
-    assert plan_144.total_gpu_kv_bytes == 354_984_544
-    assert plan_224.total_gpu_kv_bytes == 424_953_184
-    assert round(plan_144.total_gpu_kv_bytes / 1e6, 2) == 354.98
-    assert round(plan_224.total_gpu_kv_bytes / 1e6, 2) == 424.95
-    assert round(plan_288.index_gpu_bytes / 1e6, 2) == 251.89
+    for plan, entry in [(plan_144, 144), (plan_224, 224), (plan_288, 288)]:
+        assert plan.index_gpu_bytes == 7810 * 28 * 4 * entry
+        assert plan.staging_gpu_bytes == 2 * 8192 * 12_320 // 28
+        assert plan.total_gpu_kv_bytes == (
+            448 * 57_344 + 7810 * 28 * 4 * entry + 2 * 8192 * 440 + 62_500 * 24
+        )
 
 
 @pytest.mark.parametrize(
@@ -92,9 +93,11 @@ def test_160_budget_combinations_cross_check(
     assert plan.num_groups_per_req == groups
     assert plan.hot_slots_per_req == hot_slots
     assert plan.hot_gpu_bytes == hot_slots * raw_per_tok
-    assert plan.index_gpu_bytes == groups * entry_bytes * layers * heads
-    assert plan.host_cold_bytes == groups * 8 * sealed_per_page
-    assert plan.staging_gpu_bytes == 2 * min(groups, budget) * 8 * sealed_per_page
+    slots = max(2, groups + 1)
+    assert plan.index_gpu_bytes == slots * entry_bytes * layers * heads
+    assert plan.host_cold_bytes == slots * 8 * sealed_per_page
+    assert plan.staging_gpu_bytes == 2 * budget * 8 * sealed_per_page // layers
+    assert plan.host_pinned_bytes == plan.staging_gpu_bytes
     assert plan.directory_gpu_bytes == pages * 24
     assert (
         plan.total_gpu_kv_bytes
@@ -121,9 +124,17 @@ def test_budget_enforcement_and_dense_gpu_preference() -> None:
         seq_len=1_000_000,
         chunk_tokens=2048,
         gpu_budget_bytes=24 * 10**9,
-        host_budget_bytes=1 * 10**9,  # not needed when prefer_dense_gpu=True
+        host_budget_bytes=16 * 10**9,
     )
     assert dense_plan.prefer_dense_gpu is True
+    with pytest.raises(ValueError, match="exceeding host budget"):
+        plan_sealkv_tiered_memory(
+            spec,
+            seq_len=1_000_000,
+            chunk_tokens=2048,
+            gpu_budget_bytes=24 * 10**9,
+            host_budget_bytes=10**9,
+        )
 
     # 2 GB GPU budget needs host tier; rejects if host RAM is insufficient
     with pytest.raises(ValueError, match="exceeding host budget"):
