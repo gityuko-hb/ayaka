@@ -329,14 +329,24 @@ class CudaIpcTransport:
         if stream is not None:
             with torch.cuda.stream(stream):
                 _do_copy()
-        elif dst_pool_k.is_cuda:
-            dev = (
-                self._src_device
-                if torch.cuda.device_count() > self._src_device
-                else dst_pool_k.device
+            if src_pool_k.is_cuda:
+                src_pool_k.record_stream(stream)
+            if dst_pool_k.is_cuda:
+                dst_pool_k.record_stream(stream)
+        elif dst_pool_k.is_cuda or src_pool_k.is_cuda:
+            target_dev = dst_pool_k.device if dst_pool_k.is_cuda else src_pool_k.device
+            copy_stream = torch.cuda.current_stream(target_dev)
+            cross_device = (
+                src_pool_k.is_cuda and dst_pool_k.is_cuda and src_pool_k.device != dst_pool_k.device
             )
-            with torch.cuda.stream(torch.cuda.Stream(device=dev)):
+            src_cur = torch.cuda.current_stream(src_pool_k.device) if cross_device else None
+            if src_cur is not None:
+                copy_stream.wait_stream(src_cur)
+            with torch.cuda.stream(copy_stream):
                 _do_copy()
+            if src_cur is not None:
+                src_pool_k.record_stream(copy_stream)
+                src_cur.wait_stream(copy_stream)
         else:
             _do_copy()
 

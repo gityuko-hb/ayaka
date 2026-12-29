@@ -312,3 +312,41 @@ def test_cuda_ipc_copy_peer_blocks_gpu_tensor_indices() -> None:
     torch.testing.assert_close(dst[:, 0], src[:, 1])
     torch.testing.assert_close(dst[:, 1], torch.zeros(2, 2, device="cuda"))
     torch.testing.assert_close(dst[:, 3], torch.zeros(2, 2, device="cuda"))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("use_tensor", [False, True])
+@pytest.mark.parametrize("pass_stream", [False, True])
+def test_cuda_ipc_copy_peer_blocks_gpu_stream_ordering(use_tensor: bool, pass_stream: bool) -> None:
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for GPU CudaIpcTransport stream-ordering test")
+    from ayaka.cluster.transport import CudaIpcTransport
+
+    transport = object.__new__(CudaIpcTransport)
+    transport._src_device = 0
+    transport._dst_device = 0
+
+    # Large enough producer work to expose cross-stream races when stream=None.
+    big = torch.randn((256, 256), device="cuda", dtype=torch.float32)
+    src_ids: object = (
+        torch.tensor([3, 1, 2, 0], dtype=torch.int64, device="cuda") if use_tensor else slice(0, 4)
+    )
+    dst_ids: object = (
+        torch.tensor([2, 0, 3, 1], dtype=torch.int64, device="cuda") if use_tensor else slice(0, 4)
+    )
+
+    for step in range(10):
+        src = torch.zeros((2, 4, 64), dtype=torch.float32, device="cuda")
+        dst = torch.full_like(src, -1.0)
+        # Queue heavy work followed by in-place update on the current stream.
+        val = (big @ big).mean() * 0.0 + float(step + 1)
+        src.fill_(1.0)
+        src.mul_(val)
+        cur = torch.cuda.current_stream() if pass_stream else None
+        transport.copy_peer_blocks(src, dst, src_ids, dst_ids, stream=cur)
+        # Immediately verify on the current stream (no manual sync before read).
+        observed = dst.clone()
+        torch.cuda.synchronize()
+        expected = torch.full_like(src, float(step + 1))
+        torch.testing.assert_close(observed, expected)

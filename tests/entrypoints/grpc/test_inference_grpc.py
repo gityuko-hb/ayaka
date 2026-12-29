@@ -1041,3 +1041,74 @@ def test_serve_remote_closes_owned_tokenizer_on_exit_and_warmup_failure(
 
     grpc_run(warmup_failure())
     assert closed_calls == 2
+
+
+def test_serve_engine_grpc_shuts_down_llm_and_restores_signals_if_server_shutdown_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, grpc_run: GrpcRun
+) -> None:
+    pytest.importorskip("grpc")
+    pytest.importorskip("google.protobuf")
+    import signal
+
+    import ayaka.engine.async_llm as async_llm_mod
+    import ayaka.engine.build as build_mod
+    import ayaka.entrypoints.grpc.runners as runners_mod
+
+    llm_shutdown_called = False
+
+    class _FakeCore:
+        info = EngineInfo(
+            max_model_len=128,
+            max_context_tokens=128,
+            prefix_caching=False,
+            device="cpu",
+            dtype="fp32",
+        )
+
+    class _FakeAsyncLLM:
+        def __init__(self, _core: object) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        async def shutdown(self, _drain: float = 0.0) -> None:
+            nonlocal llm_shutdown_called
+            _ = _drain
+            llm_shutdown_called = True
+
+    class _BoomInferenceServer:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        async def start(self) -> str:
+            return "127.0.0.1:0"
+
+        async def shutdown(self, grace: float = 5.0) -> None:
+            _ = grace
+            raise RuntimeError("inference server shutdown boom")
+
+    monkeypatch.setattr(build_mod, "build_engine", lambda _cfg: _FakeCore())
+    monkeypatch.setattr(async_llm_mod, "AsyncLLM", _FakeAsyncLLM)
+    monkeypatch.setattr(runners_mod, "InferenceGrpcServer", _BoomInferenceServer)
+
+    orig_int = signal.getsignal(signal.SIGINT)
+    orig_term = signal.getsignal(signal.SIGTERM)
+    stop = asyncio.Event()
+    stop.set()
+
+    with pytest.raises(RuntimeError, match="inference server shutdown boom"):
+        grpc_run(
+            runners_mod.serve_engine_grpc(
+                EngineConfig(
+                    source=ModelSourceConfig(str(tmp_path)),
+                    device=DeviceConfig(device="cpu", dtype=DType.FP32),
+                ),
+                listen="127.0.0.1:0",
+                stop=stop,
+            )
+        )
+
+    assert llm_shutdown_called is True
+    assert signal.getsignal(signal.SIGINT) is orig_int
+    assert signal.getsignal(signal.SIGTERM) is orig_term

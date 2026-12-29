@@ -70,12 +70,16 @@ async def serve_engine_grpc(
         say(f"gRPC inference server ready on {bound}{where}")
         await stop_event.wait()
     finally:
-        if server is not None:
-            await server.shutdown(grace=5.0)
-        if llm is not None:
-            await llm.shutdown(0.0)
-        signal.signal(signal.SIGINT, prev_int)
-        signal.signal(signal.SIGTERM, prev_term)
+        try:
+            try:
+                if server is not None:
+                    await server.shutdown(grace=5.0)
+            finally:
+                if llm is not None:
+                    await llm.shutdown(0.0)
+        finally:
+            signal.signal(signal.SIGINT, prev_int)
+            signal.signal(signal.SIGTERM, prev_term)
 
 
 async def serve_render_grpc(
@@ -117,9 +121,13 @@ async def serve_render_grpc(
         say(f"gRPC render server ready on {bound} (fingerprint: {server.fingerprint})")
         await stop_event.wait()
     finally:
-        if server is not None:
-            await server.shutdown(grace=5.0)
-        if service is not None:
-            service.close()
-        signal.signal(signal.SIGINT, prev_int)
-        signal.signal(signal.SIGTERM, prev_term)
+        try:
+            try:
+                if server is not None:
+                    await server.shutdown(grace=5.0)
+            finally:
+                if service is not None:
+                    service.close()
+        finally:
+            signal.signal(signal.SIGINT, prev_int)
+            signal.signal(signal.SIGTERM, prev_term)

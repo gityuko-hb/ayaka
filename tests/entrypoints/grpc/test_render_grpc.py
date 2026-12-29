@@ -370,3 +370,70 @@ def test_serve_render_grpc_restores_signals_and_closes_service_on_setup_failure(
     assert closed is True
     assert signal.getsignal(signal.SIGINT) is orig_int
     assert signal.getsignal(signal.SIGTERM) is orig_term
+
+
+def test_serve_render_grpc_closes_service_and_restores_signals_if_shutdown_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, grpc_run: GrpcRun
+) -> None:
+    pytest.importorskip("grpc")
+    pytest.importorskip("google.protobuf")
+    import asyncio
+    import signal
+
+    import ayaka.entrypoints.grpc.runners as runners_mod
+    from ayaka.configs.model_source import ModelSourceConfig
+    from ayaka.configs.server import ServerConfig
+
+    tok = ToolTokenizer(stream=False)
+    service = TokenizerService(
+        TokenizerConfig(tokenizer="fail-shutdown", skip_tokenizer_init=False),
+        max_model_len=128,
+        model_vocab_size=tok.vocab_size,
+        loaded=loaded_for(tok, stream=False),
+    )
+    closed = False
+    orig_close = service.close
+
+    def spy_close() -> None:
+        nonlocal closed
+        closed = True
+        orig_close()
+
+    monkeypatch.setattr(service, "close", spy_close)
+    monkeypatch.setattr(runners_mod, "_build_tokenizer_service", lambda _cfg, **_kw: service)
+
+    class _BoomShutdownServer:
+        fingerprint = "fp-test"
+
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        async def start(self) -> str:
+            return "127.0.0.1:0"
+
+        async def shutdown(self, grace: float = 5.0) -> None:
+            _ = grace
+            raise RuntimeError("render server shutdown boom")
+
+    monkeypatch.setattr(runners_mod, "RenderGrpcServer", _BoomShutdownServer)
+
+    orig_int = signal.getsignal(signal.SIGINT)
+    orig_term = signal.getsignal(signal.SIGTERM)
+    stop = asyncio.Event()
+    stop.set()
+
+    with pytest.raises(RuntimeError, match="render server shutdown boom"):
+        grpc_run(
+            runners_mod.serve_render_grpc(
+                ModelSourceConfig(str(tmp_path)),
+                TokenizerConfig(tokenizer="fail-shutdown", skip_tokenizer_init=False),
+                ServerConfig(port=0),
+                model_name="fail-shutdown",
+                listen="127.0.0.1:0",
+                stop=stop,
+            )
+        )
+
+    assert closed is True
+    assert signal.getsignal(signal.SIGINT) is orig_int
+    assert signal.getsignal(signal.SIGTERM) is orig_term
