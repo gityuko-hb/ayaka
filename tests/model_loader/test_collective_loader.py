@@ -10,7 +10,7 @@ import pytest
 torch: Any = pytest.importorskip("torch")
 from torch.nn import functional  # noqa: E402
 
-from ayaka.distributed.groups import EmulatedFabric, ParallelTopology  # noqa: E402
+from ayaka.distributed.groups import EmulatedFabric, ParallelTopology, TorchProcessGroup  # noqa: E402
 from ayaka.layers.parallel import ColumnParallelLinear, RowParallelLinear  # noqa: E402
 from ayaka.model_loader.collective import (  # noqa: E402
     ParallelLoadContext,
@@ -104,19 +104,19 @@ def test_tp_owner_reads_once_and_matches_tp1_forward(
     x = torch.randn(4, 16)
     w_up = tensors["layers.0.mlp.gate_up_proj.weight"]
     w_dn = tensors["layers.0.mlp.down_proj.weight"]
-    # Use a compatible 32-row col_parallel + 32-col row_parallel test on actual loaded shards:
-    w_col_full = w_up[:32]
-    ref_y = functional.linear(functional.linear(x, w_col_full), w_dn)
+    gate, up = functional.linear(x, w_up).chunk(2, -1)
+    ref_y = functional.linear(functional.silu(gate) * up, w_dn)
 
     def run_mlp(r: int) -> Any:
         grp = fabric.group(r)
         loaded = outputs[r][0]
-        # Verify col_parallel shard equals exact slice of full weight
-        chunk_col = 64 // tp_size
-        assert torch.equal(
-            loaded["layers.0.mlp.gate_up_proj.weight"],
-            w_up[r * chunk_col : (r + 1) * chunk_col],
-        )
+        for key, parts in (
+            ("layers.0.mlp.gate_up_proj.weight", 2),
+            ("layers.0.attn.qkv_proj.weight", 3),
+        ):
+            expected = torch.cat([p.chunk(tp_size)[r] for p in tensors[key].chunk(parts)])
+            assert torch.equal(loaded[key], expected)
+            assert loaded[key].untyped_storage().nbytes() == loaded[key].nbytes
         chunk_row = 32 // tp_size
         assert torch.equal(
             loaded["layers.0.mlp.down_proj.weight"],
@@ -126,17 +126,18 @@ def test_tp_owner_reads_once_and_matches_tp1_forward(
             loaded["layers.0.input_layernorm.weight"],
             tensors["layers.0.input_layernorm.weight"],
         )
-        col = ColumnParallelLinear(16, 32, collectives=grp)
+        col = ColumnParallelLinear(16, 64, collectives=grp)
         row = RowParallelLinear(32, 16, collectives=grp)
-        col.load_sharded_weight(w_col_full)
         with torch.no_grad():
+            col.weight.copy_(loaded["layers.0.mlp.gate_up_proj.weight"])
             row.weight.copy_(loaded["layers.0.mlp.down_proj.weight"])
-        return row(col(x))
+        local_gate, local_up = col(x).chunk(2, -1)
+        return row(functional.silu(local_gate) * local_up)
 
     with ThreadPoolExecutor(max_workers=tp_size) as pool:
         ys = [f.result() for f in [pool.submit(run_mlp, r) for r in range(tp_size)]]
     for y in ys:
-        assert torch.allclose(y, ref_y, atol=1e-5)
+        torch.testing.assert_close(y, ref_y, atol=1e-4, rtol=1e-5)
 
 
 def test_pp_filters_layers_and_halves_disk_reads(tmp_path: Path) -> None:
@@ -304,3 +305,82 @@ def test_dp_same_node_reads_disk_only_on_dp_rank_zero(tmp_path: Path) -> None:
     for name, expected in tensors.items():
         assert torch.equal(r0[name], expected)
         assert torch.equal(r1[name], expected)
+
+
+def test_experts_shared_only_across_matching_replicas(tmp_path: Path) -> None:
+    experts = torch.arange(24, dtype=torch.float32).reshape(4, 3, 2)
+    prefix = "layers.0.mlp.experts."
+    stacked = prefix + "gate_up_proj"
+    tensors = {prefix + f"{i}.up_proj.weight": experts[i] for i in range(4)}
+    tensors[stacked] = experts
+    tensors["norm.weight"] = experts[0]
+    write_safetensors(
+        tmp_path / "model.safetensors",
+        {key: ("F32", tuple(w.shape), w.numpy().tobytes()) for key, w in tensors.items()},
+    )
+    specs = {key: infer_shard_spec(key) for key in tensors}
+    topo = ParallelTopology(dp_size=4, ep_size=2)
+    fabric = EmulatedFabric(4)
+
+    def load(r: int) -> tuple[dict[str, Any], Any]:
+        ctx = ParallelLoadContext(topo, topo.coords_of(r), dp_group=fabric.group(r))
+        return collective_load_safetensors(tmp_path, specs, ctx, direct_io="off")
+
+    with ThreadPoolExecutor(4) as pool:
+        outputs = list(pool.map(load, range(4)))
+    assert sum(stats.bytes_read for _, stats in outputs) == sum(w.nbytes for w in tensors.values())
+    for rank, (loaded, stats) in enumerate(outputs):
+        assert (stats.bytes_read == 0) == (rank >= 2)
+        start = 2 * (rank % 2)
+        assert torch.equal(loaded[stacked], experts[start : start + 2])
+        assert torch.equal(loaded["norm.weight"], experts[0])
+        for i in range(4):
+            key = prefix + f"{i}.up_proj.weight"
+            if start <= i < start + 2:
+                assert torch.equal(loaded[key], experts[i])
+            else:
+                assert key not in loaded
+
+
+def test_grouped_query_bias_and_column_storage(tmp_path: Path) -> None:
+    bias = torch.arange(12, dtype=torch.float32)
+    weight = torch.arange(32, dtype=torch.float32).reshape(8, 4)
+    key = "layers.0.attn.qkv_proj.bias"
+    proj = "layers.0.attn.q_proj.weight"
+    write_safetensors(
+        tmp_path / "model.safetensors",
+        {k: ("F32", tuple(w.shape), w.numpy().tobytes()) for k, w in [(key, bias), (proj, weight)]},
+    )
+    specs = {
+        key: infer_shard_spec(key, qkv_widths=(8, 2, 2), head_dim=2),
+        proj: infer_shard_spec(proj),
+    }
+    topo = ParallelTopology(tp_size=4)
+    fabric = EmulatedFabric(4)
+
+    def load(r: int) -> dict[str, Any]:
+        ctx = ParallelLoadContext(topo, topo.coords_of(r), tp_group=fabric.group(r))
+        return collective_load_safetensors(tmp_path, specs, ctx, direct_io="off")[0]
+
+    with ThreadPoolExecutor(4) as pool:
+        for r, loaded in enumerate(pool.map(load, range(4))):
+            assert torch.equal(loaded[key], torch.cat([bias[2 * r : 2 * r + 2], bias[8:]]))
+            assert loaded[proj].untyped_storage().nbytes() == weight.nbytes // 4
+
+
+def test_subgroup_uses_group_relative_peers(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    dist = torch.distributed
+    group = object()
+    for name, result in [("is_initialized", True), ("get_world_size", 2), ("get_rank", 0)]:
+        monkeypatch.setattr(dist, name, Mock(return_value=result))
+    send, recv = Mock(), Mock()
+    monkeypatch.setattr(dist, "send", send)
+    monkeypatch.setattr(dist, "recv", recv)
+    wrapper = TorchProcessGroup(group)
+    tensor = torch.ones(1)
+    wrapper.send(tensor, 1)
+    buf = wrapper.recv(1, like=tensor)
+    send.assert_called_once_with(tensor, group_dst=1, group=group)
+    recv.assert_called_once_with(buf, group_src=1, group=group)

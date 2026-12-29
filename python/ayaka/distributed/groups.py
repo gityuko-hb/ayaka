@@ -248,11 +248,11 @@ class TorchProcessGroup:
         return outs
 
     def send(self, tensor: Tensor, dst: int) -> None:
-        self._dist.send(tensor.contiguous(), dst=dst, group=self._group)
+        self._dist.send(tensor.contiguous(), group_dst=dst, group=self._group)
 
     def recv(self, src: int, *, like: Tensor) -> Tensor:
         buf = torch.empty_like(like)
-        self._dist.recv(buf, src=src, group=self._group)
+        self._dist.recv(buf, group_src=src, group=self._group)
         return buf
 
     def barrier(self) -> None:

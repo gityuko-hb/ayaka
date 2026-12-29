@@ -11,8 +11,8 @@ Implements Owner-Reads-Once checkpoint loading across all 4 parallelism dimensio
 - **Expert Parallelism (EP):** Each ``ep_rank`` reads only its owned expert byte range
   ``[e_start, e_end)`` directly from safetensors or ``AYPK_LAYOUT_EXPERT_SLAB = 5`` files
   (zero redundant disk reads).
-- **Data Parallelism (DP):** Within a DP replica group, ``dp_rank == 0`` reads from disk once
-  and distributes local shards to ``dp_rank > 0`` via ``dp_group``.
+- **Data Parallelism (DP):** Only ranks with identical local shards share disk reads.
+  Experts may differ within a DP group when EP spans multiple TP groups.
 
 Testable on CPU / 1 GPU via :class:`~ayaka.distributed.groups.EmulatedFabric`.
 """
@@ -20,6 +20,7 @@ Testable on CPU / 1 GPU via :class:`~ayaka.distributed.groups.EmulatedFabric`.
 from __future__ import annotations
 
 import contextlib
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,11 +36,32 @@ from ayaka.weights.manifest import WeightManifest
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from typing import Protocol
 
     from ayaka.configs.model_source import DirectIoMode
-    from ayaka.distributed.groups import ParallelTopology, RankCoords
     from ayaka.ops.collectives import CollectiveOps
     from ayaka.utils.dtypes import DType
+
+    class _Topology(Protocol):
+        @property
+        def tp_size(self) -> int: ...
+        @property
+        def pp_size(self) -> int: ...
+        @property
+        def ep_size(self) -> int: ...
+        @property
+        def dp_size(self) -> int: ...
+
+    class _Coords(Protocol):
+        @property
+        def tp_rank(self) -> int: ...
+        @property
+        def pp_rank(self) -> int: ...
+        @property
+        def ep_rank(self) -> int: ...
+        @property
+        def dp_rank(self) -> int: ...
+
 
 __all__ = [
     "CollectiveLoadStats",
@@ -54,6 +76,7 @@ __all__ = [
 type ShardMode = Literal["replicated", "col_parallel", "row_parallel", "expert_parallel"]
 
 _LAYER_RE = re.compile(r"(?:^|\.)(?:layers|h)\.(\d+)\.")
+_EXPERT_RE = re.compile(r"^((?:.*\.)?experts\.)(\d+)\.")
 _COL_SUFFIXES = (
     ".q_proj.weight",
     ".k_proj.weight",
@@ -84,6 +107,10 @@ class TensorShardSpec:
     mode: ShardMode = "replicated"
     layer_id: int | None = None
     num_experts: int | None = None
+    # Fused projections default to equal Q,K,V widths. GQA checkpoints supply
+    # their three row counts and, for replicated KV heads, the head dimension.
+    qkv_widths: tuple[int, int, int] | None = None
+    head_dim: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,8 +127,8 @@ class CollectiveLoadStats:
 class ParallelLoadContext:
     """Rank-local parallelism coordinates and collective groups for weight loading."""
 
-    topology: ParallelTopology
-    coords: RankCoords
+    topology: _Topology
+    coords: _Coords
     tp_group: CollectiveOps | None = None
     ep_group: CollectiveOps | None = None
     dp_group: CollectiveOps | None = None
@@ -152,19 +179,55 @@ def infer_shard_spec(
     *,
     default_mode: ShardMode = "replicated",
     num_experts: int | None = None,
+    qkv_widths: tuple[int, int, int] | None = None,
+    head_dim: int | None = None,
 ) -> TensorShardSpec:
     """Infer a standard Megatron/TP/EP/PP :class:`TensorShardSpec` from a tensor name."""
     match = _LAYER_RE.search(name)
     layer_id = int(match.group(1)) if match is not None else None
-    if ".experts." in name:
+    if ".experts." in name or name.startswith("experts."):
         return TensorShardSpec(
             name=name, mode="expert_parallel", layer_id=layer_id, num_experts=num_experts
         )
     if name.endswith(_COL_SUFFIXES):
-        return TensorShardSpec(name=name, mode="col_parallel", layer_id=layer_id)
+        return TensorShardSpec(
+            name=name,
+            mode="col_parallel",
+            layer_id=layer_id,
+            qkv_widths=qkv_widths,
+            head_dim=head_dim,
+        )
     if name.endswith(_ROW_SUFFIXES):
         return TensorShardSpec(name=name, mode="row_parallel", layer_id=layer_id)
     return TensorShardSpec(name=name, mode=default_mode, layer_id=layer_id)
+
+
+def _column_slices(rows: int, spec: TensorShardSpec, tp: int, rank: int) -> list[tuple[int, int]]:
+    """Return (start, length) for each component, preserving the local fusion order."""
+    widths: tuple[int, ...] = (rows,)
+    if spec.name.endswith((".gate_up_proj.weight", ".gate_up_proj.bias")):
+        widths = (rows // 2,) * 2
+    elif spec.name.endswith((".qkv_proj.weight", ".qkv_proj.bias")):
+        widths = spec.qkv_widths or (rows // 3,) * 3
+    if sum(widths) != rows or min(widths) <= 0:
+        raise ModelLoadError(f"{spec.name}: invalid component widths {widths} for {rows} rows")
+    result: list[tuple[int, int]] = []
+    offset = 0
+    for i, width in enumerate(widths):
+        unit = spec.head_dim if len(widths) == 3 and spec.head_dim is not None else 1
+        if unit <= 0 or width % unit:
+            raise ModelLoadError(f"{spec.name}: invalid head dimension {unit} for width {width}")
+        heads = width // unit
+        if len(widths) == 3 and i > 0 and spec.head_dim and heads < tp and tp % heads == 0:
+            result.append((offset + (rank // (tp // heads)) * unit, unit))
+        elif heads % tp == 0:
+            result.append((offset + rank * (width // tp), width // tp))
+        else:
+            raise ModelLoadError(
+                f"{spec.name}: component width {width} cannot be sharded over TP={tp}"
+            )
+        offset += width
+    return result
 
 
 def _local_shape(
@@ -172,13 +235,12 @@ def _local_shape(
     spec: TensorShardSpec,
     ctx: ParallelLoadContext,
 ) -> tuple[int, ...]:
-    tp = ctx.topology.tp_size
+    tp = ctx.topology.tp_size if ctx.tp_group is not None else 1
     if spec.mode == "col_parallel" and tp > 1:
-        if not full_shape or full_shape[0] % tp != 0:
-            raise ModelLoadError(
-                f"{spec.name}: shape {list(full_shape)} dim 0 not divisible by tp_size={tp}"
-            )
-        return (full_shape[0] // tp, *full_shape[1:])
+        if not full_shape:
+            raise ModelLoadError(f"{spec.name}: expected a column axis")
+        slices = _column_slices(full_shape[0], spec, tp, ctx.coords.tp_rank)
+        return (sum(length for _, length in slices), *full_shape[1:])
     if spec.mode == "row_parallel" and tp > 1:
         if len(full_shape) < 2 or full_shape[1] % tp != 0:
             raise ModelLoadError(
@@ -187,9 +249,16 @@ def _local_shape(
         return (full_shape[0], full_shape[1] // tp, *full_shape[2:])
     if spec.mode == "expert_parallel" and ctx.topology.ep_size > 1:
         ep = ctx.topology.ep_size
-        if not full_shape or full_shape[0] % ep != 0:
+        if _EXPERT_RE.match(spec.name):
+            return full_shape
+        if (
+            not full_shape
+            or not full_shape[0]
+            or full_shape[0] % ep
+            or (spec.num_experts is not None and spec.num_experts != full_shape[0])
+        ):
             raise ModelLoadError(
-                f"{spec.name}: shape {list(full_shape)} dim 0 not divisible by ep_size={ep}"
+                f"{spec.name}: invalid expert axis {full_shape} for num_experts and EP={ep}"
             )
         return (full_shape[0] // ep, *full_shape[1:])
     return full_shape
@@ -197,18 +266,19 @@ def _local_shape(
 
 def _slice_for_tp_rank(
     full: torch.Tensor,
-    mode: ShardMode,
+    spec: TensorShardSpec,
     rank: int,
     tp_size: int,
 ) -> torch.Tensor:
-    if tp_size <= 1 or mode == "replicated":
+    if tp_size <= 1 or spec.mode == "replicated":
         return full
-    if mode == "col_parallel":
-        chunk = int(full.shape[0]) // tp_size
-        return full[rank * chunk : (rank + 1) * chunk].contiguous()
-    if mode == "row_parallel":
+    if spec.mode == "col_parallel":
+        slices = _column_slices(full.shape[0], spec, tp_size, rank)
+        # contiguous() may alias the owner's full allocation, even for a narrow slice.
+        return torch.cat([full.narrow(0, start, size) for start, size in slices], dim=0)
+    if spec.mode == "row_parallel":
         chunk = int(full.shape[1]) // tp_size
-        return full[:, rank * chunk : (rank + 1) * chunk].contiguous()
+        return full.narrow(1, rank * chunk, chunk).clone(memory_format=torch.contiguous_format)
     return full
 
 
@@ -252,7 +322,13 @@ def collective_load_safetensors(
 
     owned_items: list[tuple[str, TensorShardSpec]] = []
     skipped_pp = 0
-    for name in sorted(specs, key=lambda n: (str(manifest[n].path), manifest[n].offset)):
+    expert_counts: dict[str, int] = {}
+    if ctx.topology.ep_size > 1:
+        for key in manifest:
+            if match := _EXPERT_RE.match(key):
+                prefix = match[1]
+                expert_counts[prefix] = max(expert_counts.get(prefix, 0), int(match[2]) + 1)
+    for name in specs:
         if name not in manifest:
             raise ModelLoadError(
                 f"{source_dir}: missing tensor {name!r} requested by collective loader",
@@ -262,7 +338,20 @@ def collective_load_safetensors(
         if not ctx.owns_layer(spec.layer_id, name):
             skipped_pp += 1
             continue
+        if (
+            spec.mode == "expert_parallel"
+            and ctx.topology.ep_size > 1
+            and (match := _EXPERT_RE.match(name))
+        ):
+            count = expert_counts[match[1]] if spec.num_experts is None else spec.num_experts
+            if int(match[2]) >= count:
+                raise ModelLoadError(f"{name}: expert index exceeds num_experts={count}")
+            start, stop = ctx.ep_expert_range(count)
+            if not start <= int(match[2]) < stop:
+                continue
+        _local_shape(manifest[name].shape, spec, ctx)
         owned_items.append((name, spec))
+    owned_items.sort(key=lambda item: (str(manifest[item[0]].path), manifest[item[0]].offset))
 
     result: dict[str, torch.Tensor] = {}
     bytes_read = 0
@@ -270,23 +359,6 @@ def collective_load_safetensors(
 
     dp_size = ctx.topology.dp_size
     dp_group = ctx.dp_group
-    is_dp_replica = dp_size > 1 and dp_group is not None and ctx.coords.dp_rank > 0
-
-    if is_dp_replica and dp_group is not None:
-        for name, spec in owned_items:
-            ref = manifest[name]
-            t_dtype = target_torch_dtype or cast("torch.dtype", ref.dtype.torch_dtype)
-            lshape = _local_shape(ref.shape, spec, ctx)
-            template = torch.empty(lshape, dtype=t_dtype, device=target_device)
-            result[name] = dp_group.recv(0, like=template)
-            tensors_received += 1
-        return result, CollectiveLoadStats(
-            bytes_read=0,
-            tensors_loaded=len(result),
-            tensors_received=tensors_received,
-            tensors_skipped_pp=skipped_pp,
-        )
-
     tp_size = ctx.topology.tp_size
     tp_rank = ctx.coords.tp_rank
     tp_group = ctx.tp_group
@@ -294,11 +366,8 @@ def collective_load_safetensors(
     total_owned_bytes = sum(manifest[n].nbytes for n, _ in owned_items)
     use_direct, drop_cache = resolve_direct_io(direct_io, total_owned_bytes)
 
-    comm_stream = (
-        torch.cuda.Stream(device=target_device)
-        if target_device.type == "cuda" and torch.cuda.is_available() and tp_size > 1
-        else None
-    )
+    # ep_rank = (dp_rank * tp_size + tp_rank) % ep_size at fixed TP rank.
+    ep_period = ep_size // math.gcd(tp_size, ep_size)
 
     with contextlib.ExitStack() as stack:
         open_files: dict[Path, ShardFile] = {}
@@ -320,82 +389,58 @@ def collective_load_safetensors(
             stored_dt = cast("torch.dtype", ref.dtype.torch_dtype)
             out_dt = target_torch_dtype or stored_dt
 
-            if spec.mode == "expert_parallel" and ep_size > 1:
-                num_e = spec.num_experts or (int(ref.shape[0]) if ref.shape else ep_size)
-                e_start, e_end = ctx.ep_expert_range(num_e)
-                local_shape = _local_shape(ref.shape, spec, ctx)
-                e_bytes = ref.nbytes // num_e
-                slice_offset = ref.offset + e_start * e_bytes
-                slice_nbytes = (e_end - e_start) * e_bytes
-                tensor = _read_tensor_slice(
+            is_expert = spec.mode == "expert_parallel" and ep_size > 1
+            period = ep_period if is_expert else 1
+            dp_owner = ctx.coords.dp_rank % period
+            local_shape = _local_shape(ref.shape, spec, ctx)
+            if dp_group is not None and ctx.coords.dp_rank != dp_owner:
+                template = torch.empty(local_shape, dtype=out_dt, device=target_device)
+                result[name] = dp_group.recv(dp_owner, like=template)
+                tensors_received += 1
+                continue
+
+            if is_expert or tp_size == 1 or tp_group is None:
+                offset, nbytes = ref.offset, ref.nbytes
+                if is_expert and not _EXPERT_RE.match(name):
+                    nbytes //= ep_size
+                    offset += ctx.coords.ep_rank * nbytes
+                result[name] = _read_tensor_slice(
                     get_file(ref.path),
-                    slice_offset,
-                    slice_nbytes,
+                    offset,
+                    nbytes,
                     stored_dt,
                     local_shape,
                     out_dt,
                     target_device,
                 )
-                bytes_read += slice_nbytes
-                result[name] = tensor
-                continue
-
-            if tp_size <= 1 or tp_group is None:
-                tensor = _read_tensor_slice(
-                    get_file(ref.path),
-                    ref.offset,
-                    ref.nbytes,
-                    stored_dt,
-                    ref.shape,
-                    out_dt,
-                    target_device,
-                )
-                bytes_read += ref.nbytes
-                result[name] = tensor
-                continue
-
-            owner = tp_idx % tp_size
-            tp_idx += 1
-            if tp_rank == owner:
-                full = _read_tensor_slice(
-                    get_file(ref.path),
-                    ref.offset,
-                    ref.nbytes,
-                    stored_dt,
-                    ref.shape,
-                    out_dt,
-                    target_device,
-                )
-                bytes_read += ref.nbytes
-                if comm_stream is not None:
-                    ready = torch.cuda.Event()
-                    ready.record(torch.cuda.current_stream(target_device))
-                    with torch.cuda.stream(comm_stream):
-                        comm_stream.wait_event(ready)
-                        for peer in range(tp_size):
-                            if peer != tp_rank:
-                                tp_group.send(
-                                    _slice_for_tp_rank(full, spec.mode, peer, tp_size), peer
-                                )
-                else:
+                bytes_read += nbytes
+            else:
+                owner = tp_idx % tp_size
+                tp_idx += 1
+                if tp_rank == owner:
+                    full = _read_tensor_slice(
+                        get_file(ref.path),
+                        ref.offset,
+                        ref.nbytes,
+                        stored_dt,
+                        ref.shape,
+                        out_dt,
+                        target_device,
+                    )
+                    bytes_read += ref.nbytes
                     for peer in range(tp_size):
                         if peer != tp_rank:
-                            tp_group.send(_slice_for_tp_rank(full, spec.mode, peer, tp_size), peer)
-                result[name] = _slice_for_tp_rank(full, spec.mode, tp_rank, tp_size)
-            else:
-                lshape = _local_shape(ref.shape, spec, ctx)
-                template = torch.empty(lshape, dtype=out_dt, device=target_device)
-                result[name] = tp_group.recv(owner, like=template)
-                tensors_received += 1
+                            tp_group.send(_slice_for_tp_rank(full, spec, peer, tp_size), peer)
+                    result[name] = _slice_for_tp_rank(full, spec, tp_rank, tp_size)
+                    del full
+                else:
+                    template = torch.empty(local_shape, dtype=out_dt, device=target_device)
+                    result[name] = tp_group.recv(owner, like=template)
+                    tensors_received += 1
 
-    if comm_stream is not None:
-        torch.cuda.current_stream(target_device).wait_stream(comm_stream)
-
-    if dp_size > 1 and dp_group is not None and ctx.coords.dp_rank == 0:
-        for name, _spec in owned_items:
-            local_t = result[name]
-            for dst_dp in range(1, dp_size):
-                dp_group.send(local_t, dst_dp)
+            if dp_group is not None:
+                for peer in range(dp_owner + period, dp_size, period):
+                    dp_group.send(result[name], peer)
 
     return result, CollectiveLoadStats(
         bytes_read=bytes_read,
