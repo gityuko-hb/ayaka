@@ -26,7 +26,6 @@ from ayaka.kvcache.sealkv_tiered_memory import (
     SEALKV_TIERED_GROUP_TOKENS,
 )
 from ayaka.layers.dca import dca_attention_reference, dca_key_positions, dca_query_positions
-from ayaka.layers.rope import RotaryEmbedding
 from ayaka.ops.backend import load_backend
 from ayaka.ops.sealkv_tiered import (
     empty_partial,
@@ -37,6 +36,8 @@ from ayaka.ops.sealkv_tiered import (
 from ayaka.utils.dtypes import DType
 
 torch: Any = pytest.importorskip("torch")
+
+from ayaka.layers.rope import RotaryEmbedding  # noqa: E402
 
 pytestmark = pytest.mark.unit
 
@@ -311,3 +312,74 @@ def test_tiered_executor_with_dca_3_domains_matches_dca_reference() -> None:
         dca=dca,
     )
     torch.testing.assert_close(out.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+
+def test_singleton_chunk_metadata_and_actual_staging_bytes() -> None:
+    from ayaka.kvcache.sealkv_tiered_memory import plan_sealkv_tiered_memory
+
+    spec = SealKVSpec(3, 1, 64, DType.BF16, codec=SEALKV_K4V2_CODEC)
+    plan = plan_sealkv_tiered_memory(
+        spec,
+        seq_len=512,
+        max_running=2,
+        group_budget=8,
+        index_entry_bytes=sealkv_tiered_index_entry_bytes(64, "guard_box4"),
+    )
+    slots = 2 * plan.num_groups_per_req + 1
+    host = ActiveColdSlabStore(spec, max_slots=slots, max_stage_groups=8, max_batch=2)
+    assert host.stats().gpu_staging_bytes == plan.staging_gpu_bytes
+    assert host.stats().host_pinned_bytes == plan.host_pinned_bytes
+    assert host.stats().host_cold_bytes == plan.host_cold_bytes
+    idx = GroupIndexPool(spec, max_slots=slots)
+    counts, chunks = idx.unpack_metadata(0, torch.tensor([[0]]))
+    assert counts.item() == chunks.item() == 0
+
+
+def test_sealed_index_rejects_invalid_slots_and_record_ids_on_cpu() -> None:
+    spec = SealKVSpec(1, 1, 64, DType.BF16, codec=SEALKV_K4V2_CODEC)
+    buf = SealKVPool(spec, 9, 9, device="cpu").buffers(0)
+    index = GroupIndexPool(spec, max_slots=3)
+    ids = torch.arange(1, 9).reshape(1, 8)
+    for slots, blocks in (([0], ids), ([3], ids), ([1], ids + 1), ([1], ids - 1)):
+        with pytest.raises(ValueError, match="invalid group index"):
+            index.build_from_sealed(0, slots, buf.sealed_k, buf.sealed_v, buf.signs, blocks)
+
+
+def test_guard_escalation_preserves_previously_selected_heads() -> None:
+    spec = SealKVSpec(1, 2, 64, DType.BF16, codec=SEALKV_K4V2_CODEC)
+    idx = GroupIndexPool(spec, max_slots=4)
+    host = ActiveColdSlabStore(spec, max_slots=4, max_stage_groups=2, max_batch=2)
+    pool = SealKVPool(spec, 17, 17, device="cpu")
+    buf = pool.buffers(0)
+    buf.raw_k.zero_()
+    buf.raw_v.zero_()
+    buf.raw_k[1:9, :, 0, 0] = 4
+    buf.raw_v[1:9, :, 0, 0] = 10
+    b = torch.arange(1, 17, dtype=torch.int32)
+    pool.seal_blocks(0, b, b)
+    host.store_groups_all_layers([1, 2], pool.sealed_k_tensor, pool.sealed_v_tensor, b.view(2, 8))
+    idx.build_from_sealed(0, [1, 2], buf.sealed_k, buf.sealed_v, buf.signs, b.view(2, 8))
+    ex = TieredSealKVExecutor(spec, host, idx, buf.signs)
+    q = torch.zeros((1, 2, 64))
+    q[0, 0, 0] = 1
+    hot = empty_partial(1, 2, 64, device="cpu")
+    slots = torch.tensor([[1, 2]])
+    full, _ = ex.attend_layer(0, q, hot, slots, budget=1, scale=1, mode="full")
+    guarded, stats = ex.attend_layer(
+        0, q, hot, slots, budget=1, scale=1, mode="guard", guard_policy="calibrated", eps=0.05
+    )
+    assert stats.escalations > 0
+    torch.testing.assert_close(guarded, full, rtol=1e-4, atol=1e-4)
+    assert stats.groups_read_total == 3
+    assert stats.groups_requested_total == 4
+    _, padded = ex.attend_layer(
+        0,
+        q.expand(2, -1, -1),
+        empty_partial(2, 2, 64, device="cpu"),
+        torch.tensor([[1, 2, 0], [2, 0, 0]]),
+        budget=1,
+        scale=1,
+        mode="full",
+    )
+    assert padded.groups_requested_total == padded.groups_read_total == 6
+    assert padded.groups_read_max == 2

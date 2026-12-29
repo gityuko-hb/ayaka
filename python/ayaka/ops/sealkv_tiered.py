@@ -43,6 +43,44 @@ class PartialAttentionState(NamedTuple):
     l: Tensor  # noqa: E741
 
 
+def validate_group_index_inputs(
+    block_ids: Tensor,
+    slots: Tensor,
+    counts: Tensor,
+    chunks: Tensor,
+    *,
+    max_slots: int,
+    num_blocks: int,
+) -> None:
+    """Check logical IDs before narrowing to the native int32/uint16 ABI."""
+    torch = require_torch(capability="sealkv_tiered")
+    if block_ids.ndim != 2 or block_ids.shape[1] != 8:
+        raise ValueError("expected block_ids shape [groups, 8]")
+    groups = block_ids.shape[0]
+    integers = (torch.int16, torch.int32, torch.int64, torch.uint16, torch.uint8)
+    for name, value in (("slots", slots), ("tok_counts", counts), ("dca_chunk_ids", chunks)):
+        if value.shape != (groups,):
+            raise ValueError(f"{name} length must match num_groups")
+        if value.dtype not in integers:
+            raise ValueError(f"{name} must contain integer values")
+    if block_ids.dtype not in integers:
+        raise ValueError("block_ids must contain integer values")
+    if groups == 0:
+        return
+    slot_ids, n, ids, dca = slots.long(), counts.long(), block_ids.long(), chunks.long()
+    valid = (
+        ((slot_ids > 0) & (slot_ids < max_slots)).all()
+        & ((n > 0) & (n <= 128)).all()
+        & ((ids > 0) & (ids < num_blocks)).all()
+        & ((dca >= 0) & (dca <= 0x7FFF_FFFF)).all()
+    )
+    message = "invalid group index slot, block_ids, tok_counts or dca_chunk_ids"
+    if valid.is_cuda and torch.cuda.is_current_stream_capturing():
+        torch._assert_async(valid, message)
+    elif not bool(valid.item()):
+        raise ValueError(message)
+
+
 def empty_partial(
     batch: int, num_heads: int, head_dim: int, *, device: object
 ) -> PartialAttentionState:

@@ -335,12 +335,12 @@ class Attention(nn.Module):
         context: ForwardContext,
     ) -> torch.Tensor:
         """Execute Dual Chunk Attention over paged raw or SealKV caches."""
-        from ayaka.core.types import KVLayoutKind
         from ayaka.layers.dca import (
-            dca_attention_reference,
             dca_key_positions,
             dca_query_positions,
+            scale_dca_queries,
         )
+        from ayaka.ops.attention_tiles import attention_partial, paged_kv_tiles
 
         dca = self.dca
         rotary = self.rotary
@@ -354,6 +354,7 @@ class Attention(nn.Module):
         q_intra = rotary.rotate_tensor(q_intra_pos, q)
         q_succ = rotary.rotate_tensor(q_succ_pos, q)
         q_inter = rotary.rotate_tensor(q_inter_pos, q)
+        q_intra, q_succ, q_inter = scale_dca_queries(q_intra, q_succ, q_inter, positions, dca)
 
         if context.sealkv is not None and context.sealkv.has_layer(self.layer_id):
             context.sealkv.store_raw(self.layer_id, k_rot, v)
@@ -410,7 +411,6 @@ class Attention(nn.Module):
             raise EngineError("DCA attention requires a tensor block_table in AttentionMetadata")
         kv_lengths = meta.kv_lengths
         req_of_row = meta.request_of_row
-        block_size = buffers.block_size
         attended = torch.zeros_like(q)
 
         num_requests = int(kv_lengths.shape[0])
@@ -422,36 +422,16 @@ class Attention(nn.Module):
             row_idx = row_mask.nonzero(as_tuple=False).flatten()
             if row_idx.numel() == 0:
                 continue
-            num_blks = (kv_len + block_size - 1) // block_size
-            blk_ids = block_table[req, :num_blks].long()
-            if buffers.layout is KVLayoutKind.NHD:
-                k_req = buffers.k[blk_ids].reshape(
-                    num_blks * block_size, self.num_kv_heads, self.head_dim
-                )[:kv_len]
-                v_req = buffers.v[blk_ids].reshape(
-                    num_blks * block_size, self.num_kv_heads, self.head_dim
-                )[:kv_len]
-            else:
-                k_req = (
-                    buffers.k[blk_ids]
-                    .permute(0, 2, 1, 3)
-                    .reshape(num_blks * block_size, self.num_kv_heads, self.head_dim)[:kv_len]
-                )
-                v_req = (
-                    buffers.v[blk_ids]
-                    .permute(0, 2, 1, 3)
-                    .reshape(num_blks * block_size, self.num_kv_heads, self.head_dim)[:kv_len]
-                )
-            out_req = dca_attention_reference(
+            u, _, mass = attention_partial(
                 q_intra[row_idx],
-                q_succ[row_idx],
-                q_inter[row_idx],
-                k_req,
-                v_req,
                 positions[row_idx],
-                dca,
+                paged_kv_tiles(buffers, block_table[req], kv_len),
                 scale=self.scale,
                 sinks=self.sinks,
+                window=self.window,
+                dca=dca,
+                q_succ=q_succ[row_idx],
+                q_inter=q_inter[row_idx],
             )
-            attended[row_idx] = out_req
+            attended[row_idx] = (u / mass.clamp_min(1e-30).unsqueeze(-1)).to(q.dtype)
         return attended

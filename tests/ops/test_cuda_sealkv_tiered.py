@@ -393,3 +393,85 @@ def test_cuda_tiered_executor_end_to_end_qwen25_7b_layer_shape() -> None:
     # Cluster head 0 must match closely with calibrated guard
     torch.testing.assert_close(out_cal[0, 0].float(), out_full[0, 0].float(), rtol=2e-2, atol=5e-2)
     assert st_cal.groups_read_max <= num_groups
+
+
+def test_native_outputs_reject_incompatible_buffers() -> None:
+    _require_cuda_v3()
+    spec = SealKVSpec(1, 1, 64, DType.BF16, codec=SEALKV_K4V2_CODEC)
+    q = torch.zeros((1, 2, 64), device="cuda")
+    part = empty_partial(1, 2, 64, device="cuda")
+    transposed = torch.empty((1, 64, 2), device="cuda").transpose(1, 2)
+    for out in (transposed, q[..., :32], q.cpu(), torch.empty((2, 64), device="cuda")):
+        with pytest.raises(ValueError, match="out"):
+            kernels.sealkv_tiered_merge_partials((part,), out)
+    for name, buf in (("out_u", transposed), ("out_m", part.m.half()), ("out_l", part.l.cpu())):
+        with pytest.raises(ValueError, match=name):
+            kernels.sealkv_tiered_slab_decode_partial(
+                q,
+                torch.zeros((1, 1, 1, 8 * spec.k_record_bytes), device="cuda", dtype=torch.uint8),
+                torch.zeros((1, 1, 1, 8 * spec.v_record_bytes), device="cuda", dtype=torch.uint8),
+                torch.tensor([[[128]]], device="cuda"),
+                torch.ones(64, device="cuda"),
+                num_kv_heads=1,
+                k_format=4,
+                v_format=2,
+                scale=1.0,
+                **{name: buf},
+            )
+
+
+def test_index_bounds_and_graph_replay() -> None:
+    _require_cuda_v3()
+    spec = SealKVSpec(1, 1, 64, DType.BF16, codec=SEALKV_K4V2_CODEC)
+    pool = SealKVPool(spec, 9, 9, device="cuda")
+    buf = pool.buffers(0)
+    ids = torch.arange(1, 9, device="cuda", dtype=torch.int32)
+    buf.raw_k.zero_()
+    buf.raw_v.zero_()
+    pool.seal_blocks(0, ids, ids)
+    index = GroupIndexPool(spec, max_slots=3, device="cuda")
+    slots = torch.tensor([1], device="cuda", dtype=torch.int32)
+    counts = torch.tensor([115], device="cuda")
+    chunks = torch.tensor([7], device="cuda")
+    for dest, blocks, n, c in (
+        ([0], ids, [128], [0]),
+        ([3], ids, [128], [0]),
+        ([1, 2], ids, [128], [0]),
+        ([1], ids + 1, [128], [0]),
+        ([1], ids, [129], [0]),
+        ([1], ids, [65537], [0]),
+        ([1], ids, [128], [0, 1]),
+    ):
+        with pytest.raises(ValueError, match=r"invalid group index|length must match"):
+            index.build_from_sealed(
+                0,
+                dest,
+                buf.sealed_k,
+                buf.sealed_v,
+                buf.signs,
+                blocks.view(1, 8),
+                tok_counts=n,
+                dca_chunk_ids=c,
+            )
+
+    def build() -> None:
+        index.build_from_sealed(
+            0,
+            slots,
+            buf.sealed_k,
+            buf.sealed_v,
+            buf.signs,
+            ids.view(1, 8),
+            tok_counts=counts,
+            dca_chunk_ids=chunks,
+        )
+
+    build()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        build()
+    chunks.fill_(9)
+    graph.replay()
+    n_out, c_out = index.unpack_metadata(0, slots.view(1, 1))
+    assert n_out.item() == 115
+    assert c_out.item() == 9

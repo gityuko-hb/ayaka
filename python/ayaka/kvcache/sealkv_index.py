@@ -216,6 +216,9 @@ class TieredAttendStats:
     guard_policy: GuardPolicy
     groups_total: int
     groups_read_max: int
+    # Totals count (request row, KV head, group) triples, excluding padding.
+    groups_requested_total: int
+    groups_read_total: int
     escalations: int
     full_fallback: bool
     max_mass_hi: float
@@ -462,41 +465,42 @@ class GroupIndexPool:
         Uses the fused CUDA ``ayaka_sealkv_tiered_build_group_index`` kernel when built and running
         on CUDA, falling back to exact PyTorch unseal + pack otherwise.
         """
+        from ayaka.ops.sealkv_tiered import validate_group_index_inputs
+
         torch = self._torch
+        if not 0 <= layer_idx < self._spec.num_layers:
+            raise ValueError("layer_idx out of range")
+        if block_ids.ndim != 2 or block_ids.shape[1] != SEALKV_TIERED_GROUP_BLOCKS:
+            raise ValueError("expected block_ids shape [groups, 8]")
         num_groups = int(block_ids.shape[0])
         if num_groups == 0:
             return
-        if block_ids.shape != (num_groups, SEALKV_TIERED_GROUP_BLOCKS):
-            raise ValueError(
-                f"expected block_ids shape ({num_groups}, {SEALKV_TIERED_GROUP_BLOCKS}), "
-                f"got {tuple(block_ids.shape)}"
+        if sealed_k.ndim != 3 or signs.shape != (self._spec.head_dim,):
+            raise ValueError("invalid sealed cache or signs shape")
+        for records, width in (
+            (sealed_k, self._spec.k_record_bytes),
+            (sealed_v, self._spec.v_record_bytes),
+        ):
+            if (
+                records.shape != (sealed_k.shape[0], self._spec.num_kv_heads, width)
+                or records.dtype != torch.uint8
+                or records.device != sealed_k.device
+            ):
+                raise ValueError("invalid sealed cache records")
+
+        def metadata(value: Sequence[int] | Tensor | None, default: int) -> Tensor:
+            if value is None:
+                return torch.full((num_groups,), default, device=self._device, dtype=torch.int32)
+            return (
+                torch.tensor(list(value), device=self._device)
+                if isinstance(value, Sequence)
+                else value.to(device=self._device).contiguous()
             )
 
-        slot_t: Tensor = (
-            torch.tensor(list(slots), device=self._device, dtype=torch.int32)
-            if isinstance(slots, Sequence)
-            else slots.to(device=self._device, dtype=torch.int32).contiguous()
-        )
-        counts_t: Tensor = (
-            torch.full(
-                (num_groups,), SEALKV_TIERED_GROUP_TOKENS, dtype=torch.uint16, device=self._device
-            )
-            if tok_counts is None
-            else (
-                torch.tensor(list(tok_counts), device=self._device, dtype=torch.uint16)
-                if isinstance(tok_counts, Sequence)
-                else tok_counts.to(device=self._device, dtype=torch.uint16).contiguous()
-            )
-        )
-        dca_t: Tensor = (
-            torch.zeros((num_groups,), dtype=torch.int32, device=self._device)
-            if dca_chunk_ids is None
-            else (
-                torch.tensor(list(dca_chunk_ids), device=self._device, dtype=torch.int32)
-                if isinstance(dca_chunk_ids, Sequence)
-                else dca_chunk_ids.to(device=self._device, dtype=torch.int32).contiguous()
-            )
-        )
+        slot_t = metadata(slots, 0)
+        counts_t = metadata(tok_counts, SEALKV_TIERED_GROUP_TOKENS)
+        dca_t = metadata(dca_chunk_ids, 0)
+        block_ids = block_ids.to(device=self._device)
 
         if self._device.type == "cuda" and sealed_k.is_cuda:
             from ayaka.ops.backends.cuda import kernels as cuda_kernels
@@ -506,7 +510,7 @@ class GroupIndexPool:
                     sealed_k,
                     sealed_v,
                     signs,
-                    block_ids.to(device=self._device, dtype=torch.int32).contiguous(),
+                    block_ids,
                     slot_t,
                     counts_t,
                     dca_t,
@@ -518,6 +522,14 @@ class GroupIndexPool:
                 return
 
         # Pure PyTorch fallback: exact unseal of the 8 blocks per group, then pack index.
+        validate_group_index_inputs(
+            block_ids,
+            slot_t,
+            counts_t,
+            dca_t,
+            max_slots=self._max_slots,
+            num_blocks=sealed_k.shape[0],
+        )
         flat_ids = block_ids.reshape(-1).long()
         k_rec = sealkv_unseal_reference(
             sealed_k[flat_ids],
@@ -627,7 +639,12 @@ class GroupIndexPool:
             .contiguous()
         )
         tok_counts = meta[..., 0:2].contiguous().view(torch.uint16).squeeze(-1).to(torch.int32)
-        dca_chunk_id = meta[..., 2:6].contiguous().view(torch.int32).squeeze(-1)
+        dca_chunk_id = (
+            meta[..., 2:6]
+            .clone(memory_format=torch.contiguous_format)
+            .view(torch.int32)
+            .squeeze(-1)
+        )
         return tok_counts, dca_chunk_id
 
     def score_and_select(
@@ -1109,6 +1126,8 @@ class TieredSealKVExecutor:
                 guard_policy=guard_policy,
                 groups_total=0,
                 groups_read_max=0,
+                groups_requested_total=0,
+                groups_read_total=0,
                 escalations=0,
                 full_fallback=False,
                 max_mass_hi=0.0,
@@ -1118,6 +1137,8 @@ class TieredSealKVExecutor:
 
         slots_dev = candidate_slots.to(device=q.device, dtype=torch.int32)
         decoded_counts, decoded_dca = self._index.unpack_metadata(layer_idx, slots_dev)
+        valid_kv = (slots_dev[:, None, :] > 0) & (decoded_counts > 0)
+        requested = int(valid_kv.sum().item())
 
         def _scan_with_dca(
             sel_slots: Tensor, sel_counts: Tensor, sel_dca: Tensor
@@ -1139,7 +1160,13 @@ class TieredSealKVExecutor:
                     continue
                 masked_counts = torch.where(dom_mask, sel_counts, torch.zeros_like(sel_counts))
                 dom_parts.append(
-                    self._scan_slot_batches(layer_idx, dom_q, sel_slots, masked_counts, scale=scale)
+                    self._scan_slot_batches(
+                        layer_idx,
+                        dom_q,
+                        sel_slots.masked_fill(~dom_mask, 0),
+                        masked_counts,
+                        scale=scale,
+                    )
                 )
             if not dom_parts:
                 return empty_partial(batch, int(q.shape[1]), int(q.shape[2]), device=q.device)
@@ -1154,7 +1181,9 @@ class TieredSealKVExecutor:
                 mode=mode,
                 guard_policy=guard_policy,
                 groups_total=m_cnt,
-                groups_read_max=m_cnt,
+                groups_read_max=int(valid_kv.sum(-1).max().item()),
+                groups_requested_total=requested,
+                groups_read_total=requested,
                 escalations=0,
                 full_fallback=False,
                 max_mass_hi=0.0,
@@ -1200,7 +1229,9 @@ class TieredSealKVExecutor:
                 mode=mode,
                 guard_policy=guard_policy,
                 groups_total=m_cnt,
-                groups_read_max=int(sel.selected_slots.shape[2]),
+                groups_read_max=int(selected_mask_kv.sum(-1).max().item()),
+                groups_requested_total=requested,
+                groups_read_total=int(selected_mask_kv.sum().item()),
                 escalations=0,
                 full_fallback=False,
                 max_mass_hi=float(decision.mass_hi.max().item()),
@@ -1223,7 +1254,9 @@ class TieredSealKVExecutor:
                 mode=mode,
                 guard_policy=guard_policy,
                 groups_total=m_cnt,
-                groups_read_max=int(sel.selected_slots.shape[2]),
+                groups_read_max=int(selected_mask_kv.sum(-1).max().item()),
+                groups_requested_total=requested,
+                groups_read_total=int(selected_mask_kv.sum().item()),
                 escalations=0,
                 full_fallback=False,
                 max_mass_hi=float(decision.mass_hi.max().item()),
@@ -1257,7 +1290,6 @@ class TieredSealKVExecutor:
                     ok_q = ok_q | (torch.isfinite(dec.err_tail_hi) & (dec.err_tail_hi <= eps_val))
             return (~ok_q).reshape(batch, h_kv, group_size).any(dim=2)  # [B, Hkv]
 
-        valid_kv = (slots_dev[:, None, :] > 0) & (decoded_counts > 0)
         if not decision.passed:
             for mult in escalation_multipliers:
                 target_b = min(m_cnt, budget * mult)
@@ -1287,7 +1319,9 @@ class TieredSealKVExecutor:
                 extra_dca = decoded_dca.gather(2, extra_pos)
                 extra_part = _scan_with_dca(extra_slots, extra_counts, extra_dca)
                 kept_state = merge_partials_fp32((kept_state, extra_part))
-                selected_mask_kv.scatter_(2, extra_pos, extra_slots > 0)
+                # A passing head can have a previously read slot at a padded top-k position.
+                already_read = selected_mask_kv.gather(2, extra_pos)
+                selected_mask_kv.scatter_(2, extra_pos, already_read | (extra_slots > 0))
                 groups_read = int(selected_mask_kv.sum(dim=-1).max().item())
                 escalations += 1
 
@@ -1358,7 +1392,9 @@ class TieredSealKVExecutor:
             mode=mode,
             guard_policy=guard_policy,
             groups_total=m_cnt,
-            groups_read_max=groups_read,
+            groups_read_max=int(selected_mask_kv.sum(-1).max().item()),
+            groups_requested_total=requested,
+            groups_read_total=int(selected_mask_kv.sum().item()),
             escalations=escalations,
             full_fallback=full_fallback,
             max_mass_hi=float(decision.mass_hi.max().item()),
