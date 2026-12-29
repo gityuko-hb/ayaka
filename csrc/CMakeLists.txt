@@ -17,11 +17,13 @@ add_library(ayaka_cuda_kernels SHARED
     kvcache/sphere_index_kernel.cu
     kvcache/sealkv_kernel.cu
     kvcache/sealkv_fused_smem_attn.cu
+    kvcache/sealkv_tiered_index_kernel.cu
     kvcache/flashcore_ops.cu
     attention/paged_decode_splitkv.cu
     attention/paged_ragged_attention.cu
     attention/sealkv_paged_decode.cu
     attention/sealkv_paged_ragged.cu
+    attention/sealkv_tiered_decode.cu
     attention/build_metadata.cu
     gemm/lut3_gemm.cu
     gemm/lut2_4d_gemm.cu
@@ -118,6 +120,12 @@ target_compile_options(ayaka_cuda_kernels PRIVATE
 )
 # MXFP4 with UE8M0=0 can produce BF16 subnormal weights and results.
 set_source_files_properties(gemm/mxfp4_gemm.cu PROPERTIES COMPILE_OPTIONS "--ftz=false")
+# SealKV Tiered index builder computes certified conservative upper bounds (round-up FP16/UINT4)
+# and requires IEEE-accurate sqrt/div/subnormals rather than --use_fast_math approximations.
+set_source_files_properties(
+    kvcache/sealkv_tiered_index_kernel.cu
+    PROPERTIES COMPILE_OPTIONS "--ftz=false;--prec-sqrt=true;--prec-div=true"
+)
 
 if(MSVC)
     target_compile_options(ayaka_cuda_kernels PRIVATE

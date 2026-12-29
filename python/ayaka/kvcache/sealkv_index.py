@@ -457,7 +457,11 @@ class GroupIndexPool:
         tok_counts: Sequence[int] | Tensor | None = None,
         dca_chunk_ids: Sequence[int] | Tensor | None = None,
     ) -> None:
-        """Build resident index entries directly from sealed SealKV K/V records."""
+        """Build resident index entries directly from sealed SealKV K/V records.
+
+        Uses the fused CUDA ``ayaka_sealkv_tiered_build_group_index`` kernel when built and running
+        on CUDA, falling back to exact PyTorch unseal + pack otherwise.
+        """
         torch = self._torch
         num_groups = int(block_ids.shape[0])
         if num_groups == 0:
@@ -494,7 +498,26 @@ class GroupIndexPool:
             )
         )
 
-        # Unseal the 8 blocks per group in exact reference space, then pack the index entry.
+        if self._device.type == "cuda" and sealed_k.is_cuda:
+            from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+            if cuda_kernels.has_sealkv_tiered():
+                cuda_kernels.sealkv_tiered_build_group_index(
+                    sealed_k,
+                    sealed_v,
+                    signs,
+                    block_ids.to(device=self._device, dtype=torch.int32).contiguous(),
+                    slot_t,
+                    counts_t,
+                    dca_t,
+                    self._entries[layer_idx],
+                    head_dim=self._spec.head_dim,
+                    k_format=self._spec.native_format(self._spec.k_bits),
+                    v_format=self._spec.native_format(self._spec.v_bits),
+                )
+                return
+
+        # Pure PyTorch fallback: exact unseal of the 8 blocks per group, then pack index.
         flat_ids = block_ids.reshape(-1).long()
         k_rec = sealkv_unseal_reference(
             sealed_k[flat_ids],
@@ -969,6 +992,21 @@ class TieredSealKVExecutor:
         *,
         scale: float,
     ) -> PartialAttentionState:
+        if q.is_cuda and slab_k.is_cuda:
+            from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+            if cuda_kernels.has_sealkv_tiered():
+                return cuda_kernels.sealkv_tiered_slab_decode_partial(
+                    q,
+                    slab_k,
+                    slab_v,
+                    tok_counts,
+                    self._signs,
+                    num_kv_heads=self._spec.num_kv_heads,
+                    k_format=self._spec.native_format(self._spec.k_bits),
+                    v_format=self._spec.native_format(self._spec.v_bits),
+                    scale=scale,
+                )
         return sealkv_tiered_slab_decode_reference(
             q,
             slab_k,
