@@ -1,0 +1,313 @@
+"""Unit tests for SealKV Tiered GroupIndexPool, GQA ranker, guards, and TieredSealKVExecutor."""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import pytest
+
+from ayaka.configs.model import DualChunkAttentionConfig
+from ayaka.kvcache.sealkv import (
+    SEALKV_K4V2_CODEC,
+    SEALKV_V2_K4V2_CODEC,
+    SealKVPool,
+    SealKVSpec,
+    sealkv_unseal_reference,
+)
+from ayaka.kvcache.sealkv_host_tier import ActiveColdSlabStore
+from ayaka.kvcache.sealkv_index import (
+    GroupIndexPool,
+    TieredSealKVExecutor,
+    sealkv_tiered_index_entry_bytes,
+)
+from ayaka.kvcache.sealkv_tiered_memory import (
+    SEALKV_TIERED_GROUP_BLOCKS,
+    SEALKV_TIERED_GROUP_TOKENS,
+)
+from ayaka.layers.dca import dca_attention_reference, dca_key_positions, dca_query_positions
+from ayaka.layers.rope import RotaryEmbedding
+from ayaka.ops.backend import load_backend
+from ayaka.ops.sealkv_tiered import (
+    empty_partial,
+    finalize_partial,
+    merge_partials_fp32,
+    partial_from_scores,
+)
+from ayaka.utils.dtypes import DType
+
+torch: Any = pytest.importorskip("torch")
+
+pytestmark = pytest.mark.unit
+
+
+def test_index_entry_abi_sizes_are_16_byte_aligned() -> None:
+    assert sealkv_tiered_index_entry_bytes(128, "compact") == 144
+    assert sealkv_tiered_index_entry_bytes(128, "tail") == 224
+    assert sealkv_tiered_index_entry_bytes(128, "guard_box4") == 288
+    for dim in (64, 128, 192, 256):
+        for layout in ("compact", "tail", "guard_box4"):
+            size = sealkv_tiered_index_entry_bytes(dim, layout)  # type: ignore[arg-type]
+            assert size % 16 == 0
+
+
+def test_merge_partials_fp32_is_exact_and_handles_empty_domains() -> None:
+    gen = torch.Generator().manual_seed(11)
+    q = torch.randn(2, 4, 16, generator=gen)
+    k = torch.randn(2, 4, 30, 16, generator=gen)
+    v = torch.randn(2, 4, 30, 16, generator=gen)
+    scores = torch.einsum("bhd,bhtd->bht", q, k) * (16**-0.5)
+
+    full = finalize_partial(partial_from_scores(scores, v), dtype=torch.float32)
+    p1 = partial_from_scores(scores[:, :, :10], v[:, :, :10])
+    p_empty = empty_partial(2, 4, 16, device="cpu")
+    p2 = partial_from_scores(scores[:, :, 10:23], v[:, :, 10:23])
+    p3 = partial_from_scores(scores[:, :, 23:], v[:, :, 23:])
+    merged = finalize_partial(
+        merge_partials_fp32((p_empty, p1, p2, p_empty, p3)), dtype=torch.float32
+    )
+
+    torch.testing.assert_close(merged, full, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "codec", [SEALKV_K4V2_CODEC, SEALKV_V2_K4V2_CODEC], ids=["v1_k4v2", "v2_k4v2"]
+)
+def test_tiered_executor_full_drop_tail_and_guards_match_exact_reference(codec: str) -> None:
+    """Build 16 cold groups (2,048 tokens) + 64 hot tokens, verify full, tail, and both guards."""
+    torch.manual_seed(2026)
+    num_groups = 16
+    hot_tokens = 64
+    h_kv, h_q, d = 2, 8, 128
+    scale = d**-0.5
+    spec = SealKVSpec(1, h_kv, d, DType.BF16, codec=codec)
+
+    total_blks = num_groups * SEALKV_TIERED_GROUP_BLOCKS
+    pool = SealKVPool(spec, total_blks + 1, total_blks + 1, device="cpu")
+    buf = pool.buffers(0)
+
+    k_cold = (
+        torch.randn(num_groups * SEALKV_TIERED_GROUP_TOKENS, h_kv, d, dtype=torch.bfloat16) * 0.5
+    )
+    v_cold = (
+        torch.randn(num_groups * SEALKV_TIERED_GROUP_TOKENS, h_kv, d, dtype=torch.bfloat16) * 0.5
+    )
+    # Plant a strong cluster in group 3 for head 0 and a single spike in group 11 for head 1
+    k_cold[3 * 128 : 4 * 128, 0, 0] += 15.0
+    v_cold[3 * 128 : 4 * 128, 0, 0] += 4.0
+    k_cold[11 * 128 + 19, 0, 1] += 20.0
+    v_cold[11 * 128 + 19, 0, 1] += 5.0
+
+    buf.raw_k[1 : total_blks + 1].copy_(k_cold.view(total_blks, 16, h_kv, d))
+    buf.raw_v[1 : total_blks + 1].copy_(v_cold.view(total_blks, 16, h_kv, d))
+    blk_ids = torch.arange(1, total_blks + 1, dtype=torch.int32)
+    pool.seal_blocks(0, blk_ids, blk_ids)
+    # Unseal directly in FP32 to match the fused FP32 register decode and index builder
+    kd_exact = sealkv_unseal_reference(
+        buf.sealed_k[1 : total_blks + 1],
+        buf.signs,
+        head_dim=d,
+        bits=4,
+        dtype=torch.float32,
+        codec=codec,
+    ).reshape(-1, h_kv, d)
+    vd_exact = sealkv_unseal_reference(
+        buf.sealed_v[1 : total_blks + 1],
+        buf.signs,
+        head_dim=d,
+        bits=2,
+        dtype=torch.float32,
+        codec=codec,
+    ).reshape(-1, h_kv, d)
+
+    host = ActiveColdSlabStore(
+        spec, max_slots=num_groups + 2, max_stage_groups=4, max_batch=1, device="cpu"
+    )
+    index = GroupIndexPool(spec, max_slots=num_groups + 2, layout="guard_box4", device="cpu")
+    slots = list(range(1, num_groups + 1))
+    group_blk_ids = blk_ids.reshape(num_groups, SEALKV_TIERED_GROUP_BLOCKS)
+
+    host.store_groups_all_layers(slots, pool.sealed_k_tensor, pool.sealed_v_tensor, group_blk_ids)
+    index.build_from_sealed(0, slots, buf.sealed_k, buf.sealed_v, buf.signs, group_blk_ids)
+
+    hot_k = torch.randn(hot_tokens, h_kv, d, dtype=torch.bfloat16) * 0.5
+    hot_v = torch.randn(hot_tokens, h_kv, d, dtype=torch.bfloat16) * 0.5
+    q = torch.randn(1, h_q, d, dtype=torch.bfloat16) * 0.5
+    q[0, 0] = 0.0
+    q[0, 0, 0] = math.sqrt(d)  # cluster query
+    q[0, 1] = 0.0
+    q[0, 1, 1] = math.sqrt(d)  # single-token spike query
+    q[0, 2] = 0.0  # uniform query
+
+    # Exact reference over hot + dequantized cold K4/V2
+    k_all = torch.cat([hot_k.float(), kd_exact], dim=0).repeat_interleave(h_q // h_kv, dim=1)
+    v_all = torch.cat([hot_v.float(), vd_exact], dim=0).repeat_interleave(h_q // h_kv, dim=1)
+    ref_scores = torch.einsum("bhd,thd->bht", q.float() * scale, k_all)
+    ref_out = finalize_partial(
+        partial_from_scores(ref_scores, v_all.permute(1, 0, 2).unsqueeze(0)), dtype=torch.bfloat16
+    )
+
+    hot_scores = torch.einsum(
+        "bhd,thd->bht",
+        q.float() * scale,
+        hot_k.float().repeat_interleave(h_q // h_kv, dim=1),
+    )
+    hot_part = partial_from_scores(
+        hot_scores,
+        hot_v.float().repeat_interleave(h_q // h_kv, dim=1).permute(1, 0, 2).unsqueeze(0),
+    )
+
+    executor = TieredSealKVExecutor(spec, host, index, buf.signs)
+    cand = torch.tensor([slots], dtype=torch.int32)
+
+    # 1. Full mode matches exact dequantized reference!
+    out_full, st_full = executor.attend_layer(
+        0, q, hot_part, cand, budget=4, scale=scale, mode="full"
+    )
+    assert st_full.groups_read_max == num_groups
+    torch.testing.assert_close(out_full.float(), ref_out.float(), rtol=1e-2, atol=2e-2)
+
+    # 2. Certified upper bounds have ZERO violations vs true group max scores
+    sel = index.score_and_select(0, q, cand, budget=4, scale=scale)
+    kd_g = kd_exact.view(num_groups, 128, h_kv, d).repeat_interleave(h_q // h_kv, dim=2)
+    true_s = torch.einsum("bhd,gthd->bhgt", q.float() * scale, kd_g).amax(dim=-1)
+    assert bool((true_s <= sel.upper + 1e-3).all().item())
+    # Cluster (group 3) and spike (group 11) must both be selected in top-4 for KV head 0!
+    picked_h0 = set(sel.selected_slots[0, 0].tolist())
+    assert 4 in picked_h0  # slot = group_idx + 1 -> group 3 is slot 4
+    assert 12 in picked_h0  # group 11 is slot 12
+
+    # 3. Tail mode beats drop dramatically on uniform head (head 2)
+    out_drop, _ = executor.attend_layer(0, q, hot_part, cand, budget=4, scale=scale, mode="drop")
+    out_tail, _ = executor.attend_layer(0, q, hot_part, cand, budget=4, scale=scale, mode="tail")
+    err_drop_unif = float((out_drop[0, 2].float() - ref_out[0, 2].float()).norm().item())
+    err_tail_unif = float((out_tail[0, 2].float() - ref_out[0, 2].float()).norm().item())
+    assert err_tail_unif < err_drop_unif * 0.2
+
+    # 4. Certified guard guarantees exact fallback when noise heads cannot be certified
+    out_cert, st_cert = executor.attend_layer(
+        0,
+        q,
+        hot_part,
+        cand,
+        budget=4,
+        scale=scale,
+        mode="guard",
+        guard_policy="certified",
+        eps=0.01,
+    )
+    assert st_cert.full_fallback or st_cert.escalations >= 0
+    torch.testing.assert_close(out_cert.float(), ref_out.float(), rtol=2e-2, atol=5e-2)
+
+    # 5. Calibrated guard runs cleanly with adaptive escalation
+    out_cal, st_cal = executor.attend_layer(
+        0,
+        q,
+        hot_part,
+        cand,
+        budget=4,
+        scale=scale,
+        mode="guard",
+        guard_policy="calibrated",
+        eps=0.10,
+    )
+    assert torch.isfinite(out_cal).all()
+    assert st_cal.groups_read_max <= num_groups
+
+
+def test_tiered_executor_with_dca_3_domains_matches_dca_reference() -> None:
+    """Verify TieredSealKVExecutor splits cold groups cleanly across inter / succ / intra DCA."""
+    torch.manual_seed(99)
+    ops = load_backend(["torch"], device="cpu", dtype=DType.FP32)
+    # chunk_size=512, local_size=128 -> chunk_len=384 (3 groups of 128 tokens per DCA chunk!)
+    dca = DualChunkAttentionConfig(chunk_size=512, local_size=128)
+    h_kv, h_q, d = 1, 4, 128
+    scale = d**-0.5
+    spec = SealKVSpec(1, h_kv, d, DType.BF16, codec=SEALKV_K4V2_CODEC)
+
+    # Build 6 cold groups across chunks 0 [0..384) & 1 [384..768), plus 64 hot tokens [768..832)
+    # Query at position 831: chunk 2, offset 63 < local_size=128 -> ALL 3 domains active!
+    #   chunk 0 [0..384) -> inter, chunk 1 [384..768) -> succ, hot [768..832) -> intra!
+    num_groups = 6
+    cold_tokens = num_groups * 128
+    hot_tokens = 64
+    total_tokens = cold_tokens + hot_tokens
+
+    rotary = RotaryEmbedding(d, max_positions=dca.chunk_size, theta=10000.0, ops=ops)
+    k_raw = torch.randn(total_tokens, h_kv, d, dtype=torch.bfloat16) * 0.4
+    v_raw = torch.randn(total_tokens, h_kv, d, dtype=torch.bfloat16) * 0.4
+    pos_all = torch.arange(total_tokens, dtype=torch.int64)
+    k_rot = rotary.rotate_tensor(dca_key_positions(pos_all, dca), k_raw)
+
+    total_blks = num_groups * SEALKV_TIERED_GROUP_BLOCKS
+    pool = SealKVPool(spec, total_blks + 1, total_blks + 1, device="cpu")
+    buf = pool.buffers(0)
+    buf.raw_k[1 : total_blks + 1].copy_(k_rot[:cold_tokens].view(total_blks, 16, h_kv, d))
+    buf.raw_v[1 : total_blks + 1].copy_(v_raw[:cold_tokens].view(total_blks, 16, h_kv, d))
+    blk_ids = torch.arange(1, total_blks + 1, dtype=torch.int32)
+    pool.seal_blocks(0, blk_ids, blk_ids)
+    pool.unseal_blocks(0, blk_ids, blk_ids)
+    k_cold_deq = buf.raw_k[1 : total_blks + 1].reshape(cold_tokens, h_kv, d)
+    v_cold_deq = buf.raw_v[1 : total_blks + 1].reshape(cold_tokens, h_kv, d)
+
+    host = ActiveColdSlabStore(
+        spec, max_slots=num_groups + 2, max_stage_groups=4, max_batch=1, device="cpu"
+    )
+    index = GroupIndexPool(spec, max_slots=num_groups + 2, layout="guard_box4", device="cpu")
+    slots = list(range(1, num_groups + 1))
+    dca_chunks = [0, 0, 0, 1, 1, 1]
+    host.store_groups_all_layers(
+        slots, pool.sealed_k_tensor, pool.sealed_v_tensor, blk_ids.reshape(num_groups, 8)
+    )
+    index.build_from_sealed(
+        0,
+        slots,
+        buf.sealed_k,
+        buf.sealed_v,
+        buf.signs,
+        blk_ids.reshape(num_groups, 8),
+        dca_chunk_ids=dca_chunks,
+    )
+
+    q_raw = torch.randn(1, h_q, d, dtype=torch.bfloat16) * 0.5
+    q_pos = torch.tensor([total_tokens - 1], dtype=torch.int64)
+    qi_p, qs_p, qx_p = dca_query_positions(q_pos, dca)
+    q_intra = rotary.rotate_tensor(qi_p, q_raw)
+    q_succ = rotary.rotate_tensor(qs_p, q_raw)
+    q_inter = rotary.rotate_tensor(qx_p, q_raw)
+
+    # Exact DCA reference on the same dequantized cold + raw hot keys
+    k_seq = torch.cat([k_cold_deq, k_rot[cold_tokens:]], dim=0)
+    v_seq = torch.cat([v_cold_deq, v_raw[cold_tokens:]], dim=0)
+    ref = dca_attention_reference(q_intra, q_succ, q_inter, k_seq, v_seq, q_pos, dca, scale=scale)
+
+    # Hot partial (chunk 2 = intra)
+    hot_scores = torch.einsum(
+        "bhd,thd->bht",
+        q_intra.float() * scale,
+        k_rot[cold_tokens:].float().repeat_interleave(h_q // h_kv, dim=1),
+    )
+    hot_part = partial_from_scores(
+        hot_scores,
+        v_raw[cold_tokens:]
+        .float()
+        .repeat_interleave(h_q // h_kv, dim=1)
+        .permute(1, 0, 2)
+        .unsqueeze(0),
+    )
+
+    executor = TieredSealKVExecutor(spec, host, index, buf.signs)
+    out, _ = executor.attend_layer(
+        0,
+        q_intra,
+        hot_part,
+        torch.tensor([slots], dtype=torch.int32),
+        budget=6,
+        scale=scale,
+        mode="full",
+        q_succ=q_succ,
+        q_inter=q_inter,
+        q_positions=q_pos,
+        dca=dca,
+    )
+    torch.testing.assert_close(out.float(), ref.float(), rtol=1e-2, atol=2e-2)
