@@ -440,7 +440,39 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
     directory, model = describe_model(config.source, device, ops=ops, config_override=override)
     model_config = model.config
     quant = model.quant_format
+    if config.host_memory.mlp_vram_fraction < 1.0:
+        from ayaka.layers.ffn.dense import GatedMLP
+        from ayaka.layers.quantization.method import UNQUANTIZED
+
+        for mod in model.modules():
+            if (
+                isinstance(mod, GatedMLP)
+                and mod.gate_up_proj.bias is None
+                and mod.down_proj.bias is None
+                and (
+                    mod.gate_up_proj.method is not UNQUANTIZED
+                    or mod.down_proj.method is not UNQUANTIZED
+                )
+            ):
+                raise ConfigError(
+                    "host_memory.mlp_vram_fraction",
+                    "QUANTIZED_MLP_SPLIT_UNSUPPORTED",
+                    "mlp_vram_fraction < 1.0 is not supported for quantized GatedMLP layers; "
+                    "set mlp_vram_fraction=1.0",
+                )
     kv_codec, kv_scale = resolve_kv_codec(config)
+    is_sealkv_codec = False
+    if kv_codec != RAW_CODEC:
+        from ayaka.kvcache.sealkv import SEALKV_CODECS
+
+        is_sealkv_codec = kv_codec in SEALKV_CODECS
+    if is_sealkv_codec and not model.supports_sealkv:
+        raise ConfigError(
+            "cache.kv_dtype",
+            "SEALKV_UNSUPPORTED",
+            f"SealKV ({kv_codec}) is not supported for {model_config.architecture}; "
+            "use raw or fp8_e4m3 KV cache instead",
+        )
 
     plain_groups = model.kv_specs(
         block_size=config.cache.block_size,
@@ -452,6 +484,17 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
         raise ModelLoadError(
             f"{model_config.architecture} declared zero KV cache groups",
             context={"groups": 0},
+        )
+    if is_sealkv_codec and (
+        len(plain_groups) != 1
+        or not isinstance(plain_groups[0], KVGroup)
+        or plain_groups[0].loop_binding is not None
+    ):
+        raise ConfigError(
+            "cache.kv_dtype",
+            "SEALKV_UNSUPPORTED",
+            f"SealKV ({kv_codec}) requires a single non-looped standard KV group; "
+            f"{model_config.architecture} declared {len(plain_groups)} group(s)",
         )
     groups, draft_costs = _draft_groups(config, model_config, plain_groups, quant=quant)
     group = groups[0]
@@ -772,11 +815,13 @@ def _kv_storage(config: EngineConfig, plan: EnginePlan, *, mtp_active: bool) -> 
     is_sealkv = any(isinstance(grp, KVGroup) and grp.spec.is_sealkv for grp in groups)
     if len(kv_pools) == len(pools) and not is_sealkv:
         configure_host_kv(kv, kv_pools, config)
-    elif config.host_memory.enabled and not is_sealkv:
-        raise UnsupportedFeatureError(
-            "host KV tiering is not supported for MLA latent KV caches yet",
-            context={"features": ("host_kv",)},
-        )
+    elif not is_sealkv:
+        if config.host_memory.enabled:
+            raise UnsupportedFeatureError(
+                "host KV tiering is not supported for MLA latent KV caches yet",
+                context={"features": ("host_kv",)},
+            )
+        kv.attach_storage(pools)
     try:
         if config.host_memory.disk_kv_dir is not None and not (
             is_sealkv and config.host_memory.flashcore_arena
