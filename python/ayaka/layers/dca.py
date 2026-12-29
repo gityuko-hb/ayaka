@@ -43,6 +43,7 @@ __all__ = [
     "dca_group_chunk_id",
     "dca_key_positions",
     "dca_query_positions",
+    "scale_dca_queries",
 ]
 
 type DcaDomainKind = Literal["inter", "succ", "intra"]
@@ -158,6 +159,30 @@ def dca_group_chunk_id(token_start: int, token_end: int, config: DualChunkAttent
     return start_chunk
 
 
+def scale_dca_queries(
+    q_intra: Tensor,
+    q_succ: Tensor,
+    q_inter: Tensor,
+    positions: Tensor,
+    config: DualChunkAttentionConfig,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Apply Qwen's length-dependent temperature to all domains of each causal row.
+
+    Fold both Q and K factors into Q. Cached keys remain reusable at every future
+    query length, independent of how a prompt was split across prefill steps.
+    """
+    original = config.original_max_position_embeddings
+    if original is None:
+        return q_intra, q_succ, q_inter
+    ratio = (positions.float() + 1) / original
+    factor = (1 + 0.1 * ratio.clamp_min(1).log()).square()[:, None, None]
+    return (
+        (q_intra * factor).to(q_intra.dtype),
+        (q_succ * factor).to(q_succ.dtype),
+        (q_inter * factor).to(q_inter.dtype),
+    )
+
+
 def dca_attention_reference(
     q_intra: Tensor,
     q_succ: Tensor,
@@ -183,57 +208,17 @@ def dca_attention_reference(
     Returns:
         ``[T_q, H_q, D]`` attention output in ``q_intra.dtype``.
     """
-    torch = require_torch(capability="dca")
-    t_q, num_heads, head_dim = q_intra.shape
-    t_kv, num_kv_heads, _ = k_seq.shape
-    group_size = num_heads // num_kv_heads
+    from ayaka.ops.attention_tiles import attention_partial, kv_tiles
 
-    k_exp = k_seq.float().repeat_interleave(group_size, dim=1)  # [T_kv, H_q, D]
-    v_exp = v_seq.float().repeat_interleave(group_size, dim=1)  # [T_kv, H_q, D]
-    out = torch.zeros((t_q, num_heads, head_dim), dtype=torch.float32, device=q_intra.device)
-
-    q_by_kind = {
-        "intra": q_intra.float() * scale,
-        "succ": q_succ.float() * scale,
-        "inter": q_inter.float() * scale,
-    }
-    pos_cpu = q_positions.detach().cpu()
-    pos_list = [int(pos_cpu[i].item()) for i in range(int(pos_cpu.numel()))]
-
-    for row, q_pos in enumerate(pos_list):
-        domains = dca_domain_slices(q_pos, t_kv, config)
-        if not domains:
-            continue
-        m_acc = torch.full((num_heads,), float("-inf"), dtype=torch.float32, device=q_intra.device)
-        l_acc = torch.zeros((num_heads,), dtype=torch.float32, device=q_intra.device)
-        u_acc = torch.zeros((num_heads, head_dim), dtype=torch.float32, device=q_intra.device)
-
-        for dom in domains:
-            q_r = q_by_kind[dom.kind][row]  # [H_q, D]
-            k_d = k_exp[dom.start : dom.stop]  # [L_d, H_q, D]
-            v_d = v_exp[dom.start : dom.stop]  # [L_d, H_q, D]
-            scores = torch.einsum("hd,thd->ht", q_r, k_d)  # [H_q, L_d]
-            m_d = scores.amax(dim=-1)
-            w_d = (scores - m_d.unsqueeze(-1)).exp()
-            l_d = w_d.sum(dim=-1)
-            u_d = torch.einsum("ht,thd->hd", w_d, v_d)
-
-            m_new = torch.maximum(m_acc, m_d)
-            alpha = torch.where(l_acc > 0, (m_acc - m_new).exp(), torch.zeros_like(m_acc))
-            beta = (m_d - m_new).exp()
-            l_acc = alpha * l_acc + beta * l_d
-            u_acc = alpha.unsqueeze(-1) * u_acc + beta.unsqueeze(-1) * u_d
-            m_acc = m_new
-
-        if sinks is not None:
-            s_f = sinks.float().to(q_intra.device)
-            m_new = torch.maximum(m_acc, s_f)
-            alpha = torch.where(l_acc > 0, (m_acc - m_new).exp(), torch.zeros_like(m_acc))
-            beta = (s_f - m_new).exp()
-            l_acc = alpha * l_acc + beta
-            u_acc = alpha.unsqueeze(-1) * u_acc
-            m_acc = m_new
-
-        out[row] = u_acc / l_acc.clamp_min(1e-30).unsqueeze(-1)
-
-    return out.to(q_intra.dtype)
+    qi, qs, qx = scale_dca_queries(q_intra, q_succ, q_inter, q_positions, config)
+    u, _, mass = attention_partial(
+        qi,
+        q_positions,
+        kv_tiles(k_seq, v_seq),
+        scale=scale,
+        sinks=sinks,
+        dca=config,
+        q_succ=qs,
+        q_inter=qx,
+    )
+    return (u / mass.clamp_min(1e-30).unsqueeze(-1)).to(q_intra.dtype)

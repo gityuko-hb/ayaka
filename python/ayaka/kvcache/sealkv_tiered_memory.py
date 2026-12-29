@@ -1,8 +1,7 @@
 """Two-tier (GPU VRAM + Host RAM) byte ledger for SealKV Tiered long-context planning.
 
-Mirrors the exact byte accounting verified against ``benchmarks/results/sealkv-v3/budget.py``
-and extends it with engine-level prefill chunk buffers, pinned staging, fallback headroom,
-and admission checks for sequences up to 1,010,000 tokens (Qwen2.5-7B-Instruct-1M).
+Accounts for per-layer staging, sentinel slots and the prefill chunk separately
+from the logical amount of data transferred during one complete model step.
 
 Importing this module does not import torch.
 """
@@ -119,8 +118,8 @@ def plan_sealkv_tiered_memory(
 ) -> SealKVTieredPlan:
     """Compute exact two-tier GPU and Host RAM byte requirements for SealKV Tiered.
 
-    When ``max_running == 1`` and ``chunk_tokens == 0``, ``total_gpu_kv_bytes`` and
-    ``host_cold_bytes`` match ``benchmarks/results/sealkv-v3/budget.py`` byte-for-byte.
+    Staging buffers are reused across layers and allocated for the full group
+    budget, even when a short request will transfer fewer groups.
 
     Raises:
         ValueError: If parameters are out of range or if explicit GPU/Host budgets cannot fit
@@ -146,11 +145,11 @@ def plan_sealkv_tiered_memory(
     sealed_bytes_per_group = SEALKV_TIERED_GROUP_BLOCKS * sealed_bytes_per_block
 
     hot_gpu_bytes = max_running * hot_slots * raw_bytes_per_token
-    index_gpu_bytes = max_running * groups * spec.num_layers * spec.num_kv_heads * index_entry_bytes
-    active_groups_per_step = min(groups, group_budget) if groups > 0 else group_budget
-    h2d_miss_bytes_per_step = active_groups_per_step * sealed_bytes_per_group
-    # Double-buffered Slab A + Slab B sized for worst-case active batch staging
-    staging_gpu_bytes = 2 * max_running * h2d_miss_bytes_per_step
+    slots = max(2, max_running * groups + 1)  # slot zero is the padding sentinel
+    index_gpu_bytes = slots * spec.num_layers * spec.num_kv_heads * index_entry_bytes
+    h2d_miss_bytes_per_step = min(groups, group_budget) * sealed_bytes_per_group
+    # ActiveColdSlabStore reuses two single-layer slabs for the entire model.
+    staging_gpu_bytes = 2 * max_running * group_budget * (sealed_bytes_per_group // spec.num_layers)
     directory_gpu_bytes = max_running * pages * SEALKV_TIERED_DIRECTORY_BYTES_PER_PAGE
     chunk_blocks = div_ceil(chunk_tokens, SEALKV_BLOCK_SIZE) if chunk_tokens > 0 else 0
     # Two raw chunk buffers (active prefill chunk + sealing scratch) when chunk_tokens > 0
@@ -159,13 +158,12 @@ def plan_sealkv_tiered_memory(
     total_gpu_kv_bytes = hot_gpu_bytes + index_gpu_bytes + staging_gpu_bytes + directory_gpu_bytes
     total_gpu_bytes_with_chunk = total_gpu_kv_bytes + chunk_raw_gpu_bytes
 
-    host_cold_bytes = max_running * groups * sealed_bytes_per_group
-    # Two pinned staging buffers for overlapped H2D/D2H copy without pinning the entire cold store
-    host_pinned_bytes = 2 * max_running * h2d_miss_bytes_per_step
+    host_cold_bytes = slots * sealed_bytes_per_group
+    host_pinned_bytes = staging_gpu_bytes
     total_host_bytes = host_cold_bytes + host_pinned_bytes
 
     full_bf16_bytes = max_running * pages * SEALKV_BLOCK_SIZE * raw_bytes_per_token
-    full_sealed_gpu_bytes = hot_gpu_bytes + host_cold_bytes
+    full_sealed_gpu_bytes = hot_gpu_bytes + max_running * groups * sealed_bytes_per_group
     prefer_dense_gpu = (
         gpu_budget_bytes is not None
         and full_sealed_gpu_bytes + chunk_raw_gpu_bytes <= gpu_budget_bytes
@@ -181,7 +179,8 @@ def plan_sealkv_tiered_memory(
                 f"dir={directory_gpu_bytes}, chunk={chunk_raw_gpu_bytes}), exceeding GPU budget "
                 f"{gpu_budget_bytes} by {deficit} bytes"
             )
-    if host_budget_bytes is not None and not prefer_dense_gpu:
+    # Dense preference is advisory. An explicitly tiered engine still allocates RAM.
+    if host_budget_bytes is not None:
         require_int(host_budget_bytes, "host_budget_bytes", minimum=0)
         if total_host_bytes > host_budget_bytes:
             deficit = total_host_bytes - host_budget_bytes
