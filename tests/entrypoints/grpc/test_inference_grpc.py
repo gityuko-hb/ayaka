@@ -15,6 +15,7 @@ from ayaka.configs.engine import EngineConfig
 from ayaka.configs.model_source import ModelSourceConfig
 from ayaka.configs.server import ServerConfig
 from ayaka.core.errors import (
+    ConfigError,
     EngineError,
     InvalidRequestError,
     OverloadedError,
@@ -953,6 +954,41 @@ def test_grpc_client_pump_finally_checks_stream_identity_before_popping(
         assert entry[0] is new_stream
 
     grpc_run(main())
+
+
+def test_serve_rejects_record_with_engine_grpc(tmp_path: Path, grpc_run: GrpcRun) -> None:
+    pytest.importorskip("aiohttp")
+    from ayaka.entrypoints.cli.command import main as cli_main
+    from ayaka.entrypoints.cli.serve import serve
+
+    exit_code = cli_main(
+        [
+            "serve",
+            str(tmp_path),
+            "--engine-grpc",
+            "127.0.0.1:50051",
+            "--record",
+            str(tmp_path / "rec"),
+        ]
+    )
+    assert exit_code != 0
+
+    async def call_serve() -> None:
+        cfg = EngineConfig(
+            source=ModelSourceConfig(str(tmp_path)),
+            device=DeviceConfig(device="cpu", dtype=DType.FP32),
+        )
+        await serve(
+            ServerConfig(port=0, engine_grpc="127.0.0.1:50051"),
+            cfg,
+            model_name="m",
+            handle_signals=False,
+            record=tmp_path / "rec",
+        )
+
+    with pytest.raises(ConfigError, match="--record is not supported with --engine-grpc") as info:
+        grpc_run(call_serve())
+    assert info.value.code == "INVALID_COMBINATION"
 
 
 def test_grpc_health_rebases_remote_monotonic_clock_across_offsets(

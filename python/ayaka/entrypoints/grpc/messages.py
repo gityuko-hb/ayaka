@@ -336,6 +336,11 @@ def encode_request_output(
                 "stop_reason": c.stop_reason,
                 "cumulative_logprob": c.cumulative_logprob,
                 "logprobs": [encode_logprob(lp) for lp in c.logprobs] if c.logprobs else None,
+                "token_ids_logprobs": (
+                    [encode_logprob(lp) for lp in c.token_ids_logprobs]
+                    if c.token_ids_logprobs
+                    else None
+                ),
             }
             for c in output.outputs
         ],
@@ -406,6 +411,14 @@ def decode_request_output(
                     decode_logprob(lp) for lp in cast("list[dict[str, object]]", item["logprobs"])
                 )
                 if isinstance(item.get("logprobs"), list)
+                else None
+            ),
+            token_ids_logprobs=(
+                tuple(
+                    decode_logprob(lp)
+                    for lp in cast("list[dict[str, object]]", item["token_ids_logprobs"])
+                )
+                if isinstance(item.get("token_ids_logprobs"), list)
                 else None
             ),
         )
@@ -548,6 +561,7 @@ def encode_chat_event(event: OutputEvent) -> dict[str, object]:
             "completion_tokens": event.completion_tokens,
             "reasoning_tokens": event.reasoning_tokens,
             "cached_tokens": event.cached_tokens,
+            "cache_written_tokens": event.cache_written_tokens,
             "accepted_prediction_tokens": event.accepted_prediction_tokens,
             "rejected_prediction_tokens": event.rejected_prediction_tokens,
         }
@@ -586,6 +600,7 @@ def decode_chat_event(data: dict[str, object]) -> OutputEvent | None:
             completion_tokens=as_int(data["completion_tokens"], 0),
             reasoning_tokens=as_int(data.get("reasoning_tokens"), 0),
             cached_tokens=as_int(data.get("cached_tokens"), 0),
+            cache_written_tokens=as_int(data.get("cache_written_tokens"), 0),
             accepted_prediction_tokens=as_int(data.get("accepted_prediction_tokens"), 0),
             rejected_prediction_tokens=as_int(data.get("rejected_prediction_tokens"), 0),
         )
