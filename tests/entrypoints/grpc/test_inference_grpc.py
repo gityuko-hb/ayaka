@@ -953,3 +953,115 @@ def test_grpc_client_pump_finally_checks_stream_identity_before_popping(
         assert entry[0] is new_stream
 
     grpc_run(main())
+
+
+def test_grpc_health_rebases_remote_monotonic_clock_across_offsets(
+    monkeypatch: pytest.MonkeyPatch, grpc_run: GrpcRun
+) -> None:
+    pytest.importorskip("grpc")
+    pytest.importorskip("google.protobuf")
+    pytest.importorskip("aiohttp")
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from ayaka.entrypoints.grpc import client as grpc_client_mod
+    from ayaka.entrypoints.grpc import inference as grpc_inference_mod
+    from ayaka.entrypoints.server import serving as server_serving_mod
+    from ayaka.entrypoints.server.http import create_app
+    from ayaka.entrypoints.server.serving import Serving
+
+    info = EngineInfo(max_model_len=1024, max_context_tokens=1024, prefix_caching=True)
+
+    # Independent fake monotonic clocks for the engine server host and HTTP gateway host.
+    clocks = {"server": 100.0, "client": 3700.0}
+
+    class _Clock:
+        def __init__(self, key: str) -> None:
+            self._key = key
+
+        def monotonic(self) -> float:
+            return clocks[self._key]
+
+        def time(self) -> float:
+            return 1_700_000_000.0
+
+    monkeypatch.setattr(grpc_inference_mod, "time", _Clock("server"))
+    monkeypatch.setattr(grpc_client_mod, "time", _Clock("client"))
+    monkeypatch.setattr(server_serving_mod, "time", _Clock("client"))
+
+    class _ClockedFakeEngine(FakeEngine):
+        def __init__(self, engine_info: EngineInfo, initial_health: EngineHealth) -> None:
+            super().__init__(engine_info, [])
+            self.current_health = initial_health
+
+        def health(self) -> EngineHealth:
+            return self.current_health
+
+    async def main() -> None:
+        # Remote server clock is 3600s behind client, engine made progress 1s ago.
+        fake = _ClockedFakeEngine(
+            info,
+            EngineHealth(state=EngineState.RUNNING, progress_at=99.0, busy=True),
+        )
+        server = InferenceGrpcServer(fake, target="127.0.0.1:0")
+        bound = await server.start()
+        remote = await GrpcEngineClient(bound, watch_interval_seconds=0.02).connect()
+        recovered = asyncio.Event()
+        orig_apply = remote._apply_remote_health  # pyright: ignore[reportPrivateUsage]
+
+        def _spy_apply(
+            raw_payload: dict[str, object], *, snapshot_observed_at: float | None = None
+        ) -> EngineHealth:
+            updated = orig_apply(raw_payload, snapshot_observed_at=snapshot_observed_at)
+            if clocks["server"] == 100_125.0 and updated.progress_at == pytest.approx(14.5):
+                recovered.set()
+            return updated
+
+        monkeypatch.setattr(remote, "_apply_remote_health", _spy_apply)
+        service = make_service()
+        serving = Serving(ServerConfig(stall_seconds=60.0), model_name="tiny-remote")
+        serving.attach(remote, service)
+        http_server = TestServer(create_app(serving), handler_cancellation=True)
+        try:
+            async with TestClient(http_server) as http_client:
+                # 1. Remote clock far behind (-3600s): 1s progress age must NOT false-stall.
+                assert serving.progress_age() == pytest.approx(1.0)
+                resp_ok = await http_client.get("/health")
+                assert resp_ok.status == 200
+                assert (await resp_ok.json())["status"] == "ready"
+
+                # 2. Remote clock far ahead (+100000s), local uptime only 10s, stalled 120s.
+                clocks["server"] = 100_120.0
+                clocks["client"] = 10.0
+                fake.current_health = EngineHealth(
+                    state=EngineState.RUNNING, progress_at=100_000.0, busy=True
+                )
+                await remote.fetch_health()
+                assert serving.progress_age() == pytest.approx(120.0)
+                resp_stalled = await http_client.get("/health")
+                assert resp_stalled.status == 503
+                assert (await resp_stalled.json())["status"] == "stalled"
+
+                # 3. WatchEngineState stream update recovers when server makes fresh progress.
+                clocks["server"] = 100_125.0
+                clocks["client"] = 15.0
+                fake.current_health = EngineHealth(
+                    state=EngineState.RUNNING, progress_at=100_124.5, busy=True
+                )
+                await asyncio.wait_for(recovered.wait(), timeout=2.0)
+                assert serving.progress_age() == pytest.approx(0.5)
+                resp_recovered = await http_client.get("/health")
+                assert resp_recovered.status == 200
+
+                # 4. Legacy server payload without observed_at / progress_age_seconds.
+                clocks["client"] = 50.0
+                orig_apply({"state": "running", "progress_at": 999_999.0, "busy": True})
+                assert serving.progress_age() == pytest.approx(0.0)
+                clocks["client"] = 120.0
+                orig_apply({"state": "running", "progress_at": 999_999.0, "busy": True})
+                assert serving.progress_age() == pytest.approx(70.0)
+        finally:
+            await serving.shutdown(0.0)
+            await server.shutdown()
+            service.close()
+
+    grpc_run(main())
