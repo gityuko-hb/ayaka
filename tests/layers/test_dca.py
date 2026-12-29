@@ -221,7 +221,9 @@ class TestDcaExactEquivalenceAndPagedExecution:
     ) -> None:
         """Multi-chunk sequence (2.5 chunks, crossing inter/succ/intra) matches reference."""
         ops = load_backend(["torch"], device="cpu", dtype=DType.FP32)
-        cfg = DualChunkAttentionConfig(chunk_size=48, local_size=16)  # chunk_len = 32
+        cfg = DualChunkAttentionConfig(
+            chunk_size=48, local_size=16, original_max_position_embeddings=48
+        )  # chunk_len = 32
         block_size = 8
         head_dim = 16
         heads, kv_heads, hidden = 4, 2, 32
@@ -321,3 +323,42 @@ class TestDcaExactEquivalenceAndPagedExecution:
         assert model.rotary.max_positions == 128
         assert model.rotary.cache.shape == (128, 8)
         assert model.decoder_blocks()[0].attn.dca == cfg.dual_chunk_attention
+
+
+def test_length_scaling_and_tiled_gqa_match_explicit_softmax() -> None:
+    cfg = DualChunkAttentionConfig(
+        chunk_size=96, local_size=32, original_max_position_embeddings=96
+    )
+    gen = torch.Generator().manual_seed(27)
+    k, v = torch.randn(2, 1041, 2, 8, generator=gen)
+    qi, qs, qx = torch.randn(3, 3, 6, 8, generator=gen)
+    pos = torch.tensor([95, 1024, 1040])
+    sinks = torch.randn(6, generator=gen)
+    got = dca_attention_reference(qi, qs, qx, k, v, pos, cfg, scale=0.25, sinks=sinks)
+    for r, p in enumerate(pos.tolist()):
+        domains = dca_domain_slices(p, k.shape[0], cfg)
+        logits = []
+        for domain in domains:
+            query = {"intra": qi, "succ": qs, "inter": qx}[domain.kind][r]
+            keys = k[domain.start : domain.stop].repeat_interleave(3, 1)
+            logits.append(torch.einsum("hd,thd->ht", query, keys))
+        factor = (1 + 0.1 * torch.tensor((p + 1) / 96).log().clamp_min(0)) ** 2
+        scores = torch.cat(logits, -1) * (0.25 * factor)
+        weights = torch.cat([scores, sinks[:, None]], -1).softmax(-1)[:, :-1]
+        ref = torch.einsum("ht,thd->hd", weights, v[: p + 1].repeat_interleave(3, 1))
+        torch.testing.assert_close(got[r], ref)
+
+
+@pytest.mark.parametrize("layout", [KVLayoutKind.NHD, KVLayoutKind.HND])
+def test_paged_fp8_tiles_restore_key_and_value_scales(layout: KVLayoutKind) -> None:
+    from ayaka.ops.attention_tiles import paged_kv_tiles
+    from ayaka.ops.kvcache import FP8_E4M3_CODEC
+
+    data = torch.arange(32, dtype=torch.float32).reshape(2, 8, 2, 1).to(torch.float8_e4m3fn)
+    physical = data if layout is KVLayoutKind.NHD else data.transpose(1, 2).contiguous()
+    buffers = KVBuffers(physical, physical, layout, FP8_E4M3_CODEC, k_scale=2, v_scale=4)
+    k, v, pos = next(paged_kv_tiles(buffers, torch.tensor([1, 0]), 11))
+    ref = data.float().flip(0).flatten(0, 1)[:11]
+    torch.testing.assert_close(k, ref * 2)
+    torch.testing.assert_close(v, ref * 4)
+    torch.testing.assert_close(pos, torch.arange(11))
