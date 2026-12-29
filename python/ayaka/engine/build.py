@@ -88,6 +88,7 @@ if TYPE_CHECKING:
     from ayaka.device.info import DeviceInfo
     from ayaka.engine.profile import StartupProfile
     from ayaka.engine.recorder import SessionRecorder
+    from ayaka.execution.runner import ModelRunner
     from ayaka.kvcache.storage.pool import KVPool, LatentKVPool, RecurrentStatePool
     from ayaka.memory.budget import BudgetPlan
     from ayaka.memory.placement import WeightPlacement
@@ -95,6 +96,7 @@ if TYPE_CHECKING:
     from ayaka.ops.backend import OpsBackend
     from ayaka.scheduler.native import NativeScheduler
     from ayaka.tokenizers.contracts import LoadedTokenizer
+    from ayaka.tokenizers.service import TokenizerService
     from ayaka.weights.quant import QuantFormat
 
 __all__ = ["STATS_LOG_INTERVAL", "EnginePlan", "build_engine", "plan_engine"]
@@ -998,6 +1000,8 @@ def build_engine(
     kv, pools, state_pool = storage.kv, storage.pools, storage.state_pool
     state_checkpoints = storage.state_checkpoints
     sealkv_manager = None
+    service: TokenizerService | None = None
+    runner: ModelRunner | None = None
     try:
         service = tokenizer_service(config, model_config.vocab_size, context, tokenizer)
         speculation = build_speculation(
@@ -1313,6 +1317,11 @@ def build_engine(
     except BaseException:
         if tee_handle is not None:
             tee_handle.cancel()
+        if runner is not None:
+            with contextlib.suppress(Exception):
+                runner.release_all_speculative()
+            with contextlib.suppress(Exception):
+                runner.release()
         if sealkv_manager is not None:
             sealkv_manager.close()
         if kv.disk_prefix is not None:
@@ -1320,4 +1329,6 @@ def build_engine(
         if kv.host_store is not None:
             kv.host_store.close()
         kv.detach_storage()
+        if service is not None:
+            service.close()
         raise

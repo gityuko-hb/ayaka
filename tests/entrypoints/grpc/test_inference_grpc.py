@@ -956,6 +956,165 @@ def test_grpc_client_pump_finally_checks_stream_identity_before_popping(
     grpc_run(main())
 
 
+def test_serve_remote_closes_owned_tokenizer_on_exit_and_warmup_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, grpc_run: GrpcRun
+) -> None:
+    pytest.importorskip("grpc")
+    pytest.importorskip("google.protobuf")
+    pytest.importorskip("aiohttp")
+    from ayaka.entrypoints.cli.serve import serve
+    from ayaka.tokenizers.service import TokenizerService
+
+    local_defaults = EngineConfig(
+        source=ModelSourceConfig(str(tmp_path)),
+        device=DeviceConfig(device="cpu", dtype=DType.FP32),
+    )
+    remote_info = EngineInfo(
+        max_model_len=512,
+        max_context_tokens=512,
+        prefix_caching=True,
+        device="cpu",
+        dtype="fp32",
+        backends=("torch",),
+        cuda_graph=False,
+    )
+    closed_calls = 0
+    orig_close = TokenizerService.close
+
+    def spy_close(self: TokenizerService) -> None:
+        nonlocal closed_calls
+        closed_calls += 1
+        orig_close(self)
+
+    monkeypatch.setattr(
+        DefaultTokenizerFactory,
+        "from_config",
+        staticmethod(lambda _cfg: loaded_for(FakeTokenizer())),
+    )
+    monkeypatch.setattr(TokenizerService, "close", spy_close)
+
+    async def clean_shutdown() -> None:
+        fake = FakeEngine(remote_info, [script("ok")])
+        grpc_server = InferenceGrpcServer(fake, target="127.0.0.1:0")
+        bound = await grpc_server.start()
+        stop = asyncio.Event()
+        ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+        def on_ready(_host: str, _port: int) -> None:
+            if not ready.done():
+                ready.set_result(None)
+
+        task = asyncio.create_task(
+            serve(
+                ServerConfig(port=0, engine_grpc=bound),
+                local_defaults,
+                model_name="remote-model",
+                stop=stop,
+                handle_signals=False,
+                on_ready=on_ready,
+            )
+        )
+        try:
+            await asyncio.wait_for(ready, timeout=15)
+        finally:
+            stop.set()
+            await asyncio.wait_for(task, timeout=15)
+            await grpc_server.shutdown()
+
+    grpc_run(clean_shutdown())
+    assert closed_calls == 1
+
+    # Also verify tokenizer.close() runs when _warm_up raises.
+    async def warmup_failure() -> None:
+        fake = FakeEngine(remote_info, [EngineError("warm-up failed")])
+        grpc_server = InferenceGrpcServer(fake, target="127.0.0.1:0")
+        bound = await grpc_server.start()
+        try:
+            with pytest.raises(EngineError, match="warm-up failed"):
+                await serve(
+                    ServerConfig(port=0, engine_grpc=bound),
+                    local_defaults,
+                    model_name="remote-model",
+                    handle_signals=False,
+                )
+        finally:
+            await grpc_server.shutdown()
+
+    grpc_run(warmup_failure())
+    assert closed_calls == 2
+
+
+def test_serve_engine_grpc_shuts_down_llm_and_restores_signals_if_server_shutdown_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, grpc_run: GrpcRun
+) -> None:
+    pytest.importorskip("grpc")
+    pytest.importorskip("google.protobuf")
+    import signal
+
+    import ayaka.engine.async_llm as async_llm_mod
+    import ayaka.engine.build as build_mod
+    import ayaka.entrypoints.grpc.runners as runners_mod
+
+    llm_shutdown_called = False
+
+    class _FakeCore:
+        info = EngineInfo(
+            max_model_len=128,
+            max_context_tokens=128,
+            prefix_caching=False,
+            device="cpu",
+            dtype="fp32",
+        )
+
+    class _FakeAsyncLLM:
+        def __init__(self, _core: object) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        async def shutdown(self, _drain: float = 0.0) -> None:
+            nonlocal llm_shutdown_called
+            _ = _drain
+            llm_shutdown_called = True
+
+    class _BoomInferenceServer:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        async def start(self) -> str:
+            return "127.0.0.1:0"
+
+        async def shutdown(self, grace: float = 5.0) -> None:
+            _ = grace
+            raise RuntimeError("inference server shutdown boom")
+
+    monkeypatch.setattr(build_mod, "build_engine", lambda _cfg: _FakeCore())
+    monkeypatch.setattr(async_llm_mod, "AsyncLLM", _FakeAsyncLLM)
+    monkeypatch.setattr(runners_mod, "InferenceGrpcServer", _BoomInferenceServer)
+
+    orig_int = signal.getsignal(signal.SIGINT)
+    orig_term = signal.getsignal(signal.SIGTERM)
+    stop = asyncio.Event()
+    stop.set()
+
+    with pytest.raises(RuntimeError, match="inference server shutdown boom"):
+        grpc_run(
+            runners_mod.serve_engine_grpc(
+                EngineConfig(
+                    source=ModelSourceConfig(str(tmp_path)),
+                    device=DeviceConfig(device="cpu", dtype=DType.FP32),
+                ),
+                listen="127.0.0.1:0",
+                stop=stop,
+            )
+        )
+
+    assert llm_shutdown_called is True
+    assert signal.getsignal(signal.SIGINT) is orig_int
+    assert signal.getsignal(signal.SIGTERM) is orig_term
+
+
 def test_serve_rejects_record_with_engine_grpc(tmp_path: Path, grpc_run: GrpcRun) -> None:
     pytest.importorskip("aiohttp")
     from ayaka.entrypoints.cli.command import main as cli_main

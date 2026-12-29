@@ -10,14 +10,16 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import os
+import sys
 import threading
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 
 from ayaka.core.errors import ModelLoadError
 from ayaka.utils.math_utils import align_up
 from ayaka.utils.native_lib import load_native_kernels
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
     from types import TracebackType
 
@@ -26,6 +28,18 @@ __all__ = ["ShardFile"]
 _PAGE_ALIGN: Final = 4096
 _PAGE_MASK: Final = _PAGE_ALIGN - 1
 _ARENA_QUEUE_DEPTH: Final = 64
+
+
+def _preadv(fd: int, buffers: list[memoryview], offset: int) -> int | None:
+    """Positioned vectored read when supported by the OS, else ``None``."""
+    if sys.platform != "win32":
+        fn = cast(
+            "Callable[[int, list[memoryview], int], int] | None",
+            getattr(os, "preadv", None),
+        )
+        if fn is not None:
+            return fn(fd, buffers, offset)
+    return None
 
 
 class _AyakaIoBatchDesc(ctypes.Structure):
@@ -208,9 +222,8 @@ class ShardFile:
             raise OSError("the file changed after it was opened")
         done = 0
         while done < len(view):
-            if hasattr(os, "preadv"):
-                count = os.preadv(self._file.fileno(), [view[done:]], offset + done)
-            else:  # Windows has no positioned read
+            count = _preadv(self._file.fileno(), [view[done:]], offset + done)
+            if count is None:  # Windows has no positioned read
                 with self._lock:
                     self._file.seek(offset + done)
                     count = self._file.readinto(view[done:]) or 0
@@ -237,14 +250,17 @@ class ShardFile:
                 )
             )
             return rc == 0
-        if self._direct_fd >= 0 and hasattr(os, "preadv"):
+        if self._direct_fd >= 0:
             done = 0
             while done < nbytes:
-                count = os.preadv(self._direct_fd, [view[done:]], offset + done)
+                count = _preadv(self._direct_fd, [view[done:]], offset + done)
+                if count is None:
+                    break
                 if count <= 0:
                     raise OSError(f"the file ends at byte {offset + done}")
                 done += count
-            return True
+            else:
+                return True
         if self._direct_lib is not None:
             rc = int(
                 self._direct_lib.ayaka_direct_read_aligned(
