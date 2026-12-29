@@ -235,6 +235,11 @@ class KVCacheManager:
             return None
         return self._sealkv.sealed_block_bytes
 
+    @property
+    def sealkv_manager(self) -> SealKVSessionManager | None:
+        """Attached VRAM SealKV lifecycle manager, when SealKV compression is active."""
+        return self._sealkv
+
     def attach_sealkv(
         self, manager: SealKVSessionManager, *, chunk_tokens: int, whole_chunks: bool = False
     ) -> None:

@@ -183,6 +183,10 @@ class EnginePlan:
     displaced_kv_basis: str = ""
     context_tokens: int = 0
     sealkv_fixed_bytes: int = 0
+    sealkv_tiered: bool = False
+    sealkv_tiered_index_bytes: int = 0
+    sealkv_tiered_total_groups: int = 0
+    host_cold_kv_bytes: int = 0
     embed_offloaded: bool = False
     rotary_bytes: int = 0
     placement: WeightPlacement | None = field(default=None, repr=False)
@@ -529,7 +533,11 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
     weights += pruned_head_bytes(model, config)
     rotary_bytes = rotary_buffer_bytes(model)
     is_sealkv = isinstance(group, KVGroup) and group.spec.is_sealkv
+    is_sealkv_tiered = is_sealkv and config.cache.sealkv_tiered
     sealkv_fixed = 0
+    sealkv_tiered_index_bytes = 0
+    sealkv_tiered_total_groups = 0
+    host_cold_kv_bytes = 0
 
     def budget_for(
         planned: tuple[KVGroup | LatentKVGroup, ...],
@@ -537,6 +545,7 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
         drafts: tuple[DraftCost, ...],
         *,
         extra_sealkv_fixed: int = 0,
+        gpu_reserve_tokens: int = reserve_tokens,
     ) -> BudgetPlan:
         return compute_budget(
             config,
@@ -544,7 +553,7 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
             state_group,
             weights,
             baseline,
-            reserve_tokens,
+            gpu_reserve_tokens,
             profile,
             initial_runtime_bytes=initial_runtime_bytes,
             drafts=drafts,
@@ -557,7 +566,78 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
     host_room = 0
 
     try:
-        if is_sealkv and isinstance(group, KVGroup):
+        if is_sealkv_tiered and isinstance(group, KVGroup):
+            from ayaka.kvcache.sealkv import SealKVSpec, sealkv_fixed_device_bytes
+            from ayaka.kvcache.sealkv_index import sealkv_tiered_index_entry_bytes
+            from ayaka.kvcache.sealkv_tiered_memory import (
+                SEALKV_TIERED_GROUP_TOKENS,
+                plan_sealkv_tiered_memory,
+            )
+            from ayaka.utils.host_info import host_available_bytes
+
+            skv_spec = SealKVSpec.from_kv_spec(group.spec)
+            est_running = max(1, config.scheduler.max_running or 1)
+            est_chunk = config.scheduler.max_tokens_per_step
+            avail_gpu = max(
+                0,
+                int(baseline * config.cache.memory_ratio)
+                - weights
+                - rotary_bytes
+                - initial_runtime_bytes,
+            )
+            avail_host = host_available_bytes()
+            entry_bytes = sealkv_tiered_index_entry_bytes(
+                skv_spec.head_dim, config.cache.sealkv_index_layout
+            )
+            try:
+                tiered_plan = plan_sealkv_tiered_memory(
+                    skv_spec,
+                    seq_len=context,
+                    group_budget=config.cache.sealkv_group_budget,
+                    index_entry_bytes=entry_bytes,
+                    max_running=est_running,
+                    chunk_tokens=est_chunk,
+                    gpu_budget_bytes=avail_gpu,
+                    host_budget_bytes=avail_host,
+                )
+            except ValueError as exc:
+                raise CapacityError(
+                    str(exc),
+                    context={
+                        "what": "SealKV Tiered two-tier KV cache",
+                        "need": 0,
+                        "have": avail_gpu,
+                        "short": 0,
+                    },
+                ) from exc
+            if tiered_plan.prefer_dense_gpu:
+                logger.info(
+                    "sealkv_tiered: dense SealKV fits GPU (%d MiB); "
+                    "keeping tiered mode as requested",
+                    tiered_plan.full_sealed_gpu_bytes // (1024 * 1024),
+                )
+            sealkv_tiered_index_bytes = tiered_plan.index_gpu_bytes
+            sealkv_tiered_total_groups = tiered_plan.num_groups_per_req * est_running
+            host_cold_kv_bytes = tiered_plan.total_host_bytes
+            sealkv_fixed = (
+                sealkv_fixed_device_bytes(skv_spec, max_running=est_running, chunk_tokens=est_chunk)
+                + tiered_plan.index_gpu_bytes
+                + tiered_plan.staging_gpu_bytes
+                + tiered_plan.directory_gpu_bytes
+            )
+            # Only hot + 1 in-flight chunk needs GPU sealed scratch; cold groups live in RAM.
+            gpu_res_toks = min(
+                reserve_tokens,
+                max(tiered_plan.hot_slots_per_req, est_chunk) + SEALKV_TIERED_GROUP_TOKENS,
+            )
+            budget = budget_for(
+                groups,
+                previous,
+                draft_costs,
+                extra_sealkv_fixed=sealkv_fixed,
+                gpu_reserve_tokens=gpu_res_toks,
+            )
+        elif is_sealkv and isinstance(group, KVGroup):
             from ayaka.kvcache.sealkv import SealKVSpec, sealkv_fixed_device_bytes
 
             skv_spec = SealKVSpec.from_kv_spec(group.spec)
@@ -674,6 +754,10 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
         displaced_kv_basis=displaced_basis,
         context_tokens=context if config.max_model_len is not None else 0,
         sealkv_fixed_bytes=sealkv_fixed,
+        sealkv_tiered=is_sealkv_tiered,
+        sealkv_tiered_index_bytes=sealkv_tiered_index_bytes,
+        sealkv_tiered_total_groups=sealkv_tiered_total_groups,
+        host_cold_kv_bytes=host_cold_kv_bytes,
         embed_offloaded=embed_offloaded,
         rotary_bytes=rotary_bytes,
         placement=placement,
@@ -1028,7 +1112,13 @@ def build_engine(
 
             sealkv_spec = SealKVSpec.from_kv_spec(group.spec)
             raw_cap = sealkv_raw_ring_blocks(sealkv_spec, running, scheduler.token_budget)
-            sealed_cap = max(2, blocks)
+            if config.cache.sealkv_tiered:
+                sealed_cap = max(
+                    16,
+                    running * (div_ceil(scheduler.token_budget, kv.block_size) + 16),
+                )
+            else:
+                sealed_cap = max(2, blocks)
             sealkv_pool = SealKVPool(
                 sealkv_spec,
                 num_raw_blocks=raw_cap,
@@ -1154,6 +1244,36 @@ def build_engine(
                 flashcore_pager=flashcore_pager,
                 auto_spill_to_arena=(arena_log is not None or flashcore_pager is not None),
             )
+            if config.cache.sealkv_tiered:
+                from ayaka.kvcache.sealkv_groups import GroupDirectory
+                from ayaka.kvcache.sealkv_host_tier import ActiveColdSlabStore
+                from ayaka.kvcache.sealkv_index import GroupIndexPool
+
+                cold_slot_cap = max(2, engine_plan.sealkv_tiered_total_groups + 1)
+                tiered_dir = GroupDirectory(cold_slot_cap)
+                tiered_host = ActiveColdSlabStore(
+                    sealkv_spec,
+                    max_slots=cold_slot_cap,
+                    max_batch=max(1, running),
+                    max_stage_groups=config.cache.sealkv_group_budget,
+                    device=device.device,
+                )
+                tiered_idx = GroupIndexPool(
+                    sealkv_spec,
+                    max_slots=cold_slot_cap,
+                    layout=config.cache.sealkv_index_layout,
+                    device=device.device,
+                )
+                sealkv_manager.attach_tiered(
+                    directory=tiered_dir,
+                    host_store=tiered_host,
+                    index_pool=tiered_idx,
+                    group_budget=config.cache.sealkv_group_budget,
+                    read_mode=config.cache.sealkv_read_mode,
+                    guard_policy=config.cache.sealkv_guard_policy,
+                    guard_eps=config.cache.sealkv_guard_eps,
+                    dca=model_config.dual_chunk_attention,
+                )
             kv.attach_sealkv(
                 sealkv_manager,
                 chunk_tokens=scheduler.token_budget,

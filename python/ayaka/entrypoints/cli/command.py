@@ -23,7 +23,13 @@ import logging
 import sys
 from typing import TYPE_CHECKING, Any, Final, TextIO, cast
 
-from ayaka.configs.cache import CacheConfig, StateCheckpointPolicy
+from ayaka.configs.cache import (
+    CacheConfig,
+    SealKVGuardPolicy,
+    SealKVIndexLayout,
+    SealKVReadMode,
+    StateCheckpointPolicy,
+)
 from ayaka.configs.device import DeviceConfig
 from ayaka.configs.engine import EngineConfig, check_removed_flags
 from ayaka.configs.host_memory import (
@@ -348,6 +354,16 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
         state_checkpoint_max_bytes=args.state_checkpoint_max_mb * 1024 * 1024,
         state_checkpoint_policy=cast(
             "StateCheckpointPolicy", getattr(args, "state_checkpoint_policy", "adaptive")
+        ),
+        sealkv_tiered=bool(getattr(args, "sealkv_tiered", False)),
+        sealkv_group_budget=int(getattr(args, "sealkv_group_budget", 64)),
+        sealkv_read_mode=cast("SealKVReadMode", getattr(args, "sealkv_read_mode", "guard")),
+        sealkv_guard_policy=cast(
+            "SealKVGuardPolicy", getattr(args, "sealkv_guard_policy", "calibrated")
+        ),
+        sealkv_guard_eps=float(getattr(args, "sealkv_guard_eps", 0.05)),
+        sealkv_index_layout=cast(
+            "SealKVIndexLayout", getattr(args, "sealkv_index_layout", "guard_box4")
         ),
     )
     if args.memory_ratio is not None:

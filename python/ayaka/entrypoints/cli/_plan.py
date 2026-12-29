@@ -75,6 +75,9 @@ def plan_report(plan: EnginePlan, model: str) -> dict[str, object]:
             "vision_activation_bytes": plan.vision_activation_bytes,
             "vision_load": plan.vision_load,
             "graph_bytes": budget.graph_bytes,
+            "sealkv_tiered": plan.sealkv_tiered,
+            "sealkv_tiered_index_bytes": plan.sealkv_tiered_index_bytes,
+            "host_cold_kv_bytes": plan.host_cold_kv_bytes,
         },
         "drafts": {
             "loaded": list(budget.loaded_drafts),
@@ -222,6 +225,12 @@ def plan_lines(plan: EnginePlan, model: str) -> list[str]:
         extra_mem.append(
             f"  vision   {_mib(plan.vision_weights_bytes)} "
             f"({plan.vision_load}; ~{_mib(plan.vision_activation_bytes)} workspace per image)"
+        )
+    if plan.sealkv_tiered:
+        extra_mem.append(
+            f"  cold RAM {_mib(plan.host_cold_kv_bytes)} "
+            f"(SealKV Tiered host slab store; GPU index {_mib(plan.sealkv_tiered_index_bytes)}, "
+            f"{plan.sealkv_tiered_total_groups:,} cold groups)"
         )
     lines = [
         f"machine    {plan.capabilities.describe()}",

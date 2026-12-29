@@ -20,12 +20,28 @@ from ayaka.core.errors import ConfigError
 from ayaka.utils.math_utils import div_ceil
 from ayaka.utils.validation import require_bool, require_int, require_number
 
-__all__ = ["CacheConfig", "KVDtypeMode", "StateCheckpointPolicy"]
+__all__ = [
+    "CacheConfig",
+    "KVDtypeMode",
+    "SealKVGuardPolicy",
+    "SealKVIndexLayout",
+    "SealKVReadMode",
+    "StateCheckpointPolicy",
+]
 
 type KVDtypeMode = Literal[
     "auto", "fp8", "sealkv_k4v4", "sealkv_k4v2", "sealkv_k2v2", "sealkv_v2_k4v2"
 ]
 """KV cache storage dtype policy: ``"auto"``, ``"fp8"``, or SealKV 4/2-bit codecs."""
+
+type SealKVReadMode = Literal["full", "guard", "tail", "drop"]
+"""Cold host-RAM read policy for SealKV Tiered mode."""
+
+type SealKVGuardPolicy = Literal["certified", "calibrated"]
+"""Guard bound policy for SealKV Tiered ``guard`` mode."""
+
+type SealKVIndexLayout = Literal["compact", "tail", "guard_box4"]
+"""Resident GPU index entry layout for SealKV Tiered."""
 
 type StateCheckpointPolicy = Literal["fixed", "adaptive"]
 """Recurrent state checkpoint placement policy: ``"fixed"`` stride or ``"adaptive"``."""
@@ -38,6 +54,9 @@ _KV_DTYPE_MODES: Final = (
     "sealkv_k2v2",
     "sealkv_v2_k4v2",
 )
+_SEALKV_READ_MODES: Final = ("full", "guard", "tail", "drop")
+_SEALKV_GUARD_POLICIES: Final = ("certified", "calibrated")
+_SEALKV_INDEX_LAYOUTS: Final = ("compact", "tail", "guard_box4")
 _STATE_CHECKPOINT_POLICIES: Final = ("fixed", "adaptive")
 
 
@@ -76,10 +95,50 @@ class CacheConfig(ConfigMixin):
     state_checkpoint_stride: int = 64
     state_checkpoint_max_bytes: int = 512 * 1024 * 1024
     state_checkpoint_policy: StateCheckpointPolicy = "adaptive"
+    sealkv_tiered: bool = False
+    sealkv_group_budget: int = 64
+    sealkv_read_mode: SealKVReadMode = "guard"
+    sealkv_guard_policy: SealKVGuardPolicy = "calibrated"
+    sealkv_guard_eps: float = 0.05
+    sealkv_index_layout: SealKVIndexLayout = "guard_box4"
 
     def __post_init__(self) -> None:
         require_int(self.block_size, "cache.block_size", minimum=1)
         require_bool(self.prefix_cache, "cache.prefix_cache")
+        require_bool(self.sealkv_tiered, "cache.sealkv_tiered")
+        require_int(self.sealkv_group_budget, "cache.sealkv_group_budget", minimum=1)
+        if self.sealkv_read_mode not in _SEALKV_READ_MODES:
+            raise ConfigError(
+                "cache.sealkv_read_mode",
+                "INVALID_CHOICE",
+                f"must be one of {list(_SEALKV_READ_MODES)}, got {self.sealkv_read_mode!r}",
+            )
+        if self.sealkv_guard_policy not in _SEALKV_GUARD_POLICIES:
+            raise ConfigError(
+                "cache.sealkv_guard_policy",
+                "INVALID_CHOICE",
+                f"must be one of {list(_SEALKV_GUARD_POLICIES)}, got {self.sealkv_guard_policy!r}",
+            )
+        guard_eps = require_number(self.sealkv_guard_eps, "cache.sealkv_guard_eps")
+        if not math.isfinite(guard_eps) or not (0.0 < guard_eps < 1.0):
+            raise ConfigError(
+                "cache.sealkv_guard_eps",
+                "INVALID_RANGE",
+                f"must be finite and in (0, 1), got {guard_eps}",
+            )
+        object.__setattr__(self, "sealkv_guard_eps", float(guard_eps))
+        if self.sealkv_index_layout not in _SEALKV_INDEX_LAYOUTS:
+            raise ConfigError(
+                "cache.sealkv_index_layout",
+                "INVALID_CHOICE",
+                f"must be one of {list(_SEALKV_INDEX_LAYOUTS)}, got {self.sealkv_index_layout!r}",
+            )
+        if self.sealkv_read_mode == "tail" and self.sealkv_index_layout == "compact":
+            raise ConfigError(
+                "cache.sealkv_index_layout",
+                "SEALKV_TIERED_TAIL_NEEDS_MEAN_V",
+                "sealkv_read_mode='tail' requires sealkv_index_layout 'tail' or 'guard_box4'",
+            )
         if self.kv_dtype not in _KV_DTYPE_MODES:
             raise ConfigError(
                 "cache.kv_dtype",
