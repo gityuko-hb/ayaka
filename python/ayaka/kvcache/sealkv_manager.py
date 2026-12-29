@@ -47,10 +47,8 @@ from ayaka.kvcache.sealkv_tiered_memory import (
 )
 from ayaka.ops.sealkv_tiered import (
     PartialAttentionState,
-    empty_partial,
     finalize_partial,
     merge_partials_fp32,
-    partial_from_scores,
 )
 from ayaka.utils.math_utils import div_ceil
 from ayaka.utils.torch_utils import require_torch
@@ -479,6 +477,9 @@ class SealKVSessionManager:
     ) -> None:
         """Attach opt-in SealKV Tiered two-tier host-RAM cold slabs and resident GPU index."""
         from ayaka.kvcache.sealkv_index import TieredSealKVExecutor
+
+        if dca is not None and dca.chunk_len % SEALKV_TIERED_GROUP_TOKENS:
+            raise ValueError("SealKV Tiered requires DCA chunk_len to be a multiple of 128")
 
         executor = TieredSealKVExecutor(self._spec, host_store, index_pool, self._pool.signs_tensor)
         self._tiered = _SealKVTierState(
@@ -2538,64 +2539,20 @@ def _hot_partial_for_rows(
     dca: DualChunkAttentionConfig | None = None,
 ) -> PartialAttentionState:
     """Compute FP32 ``PartialAttentionState`` for rows ``[R, Hq, D]`` over hot tokens."""
-    torch = require_torch(capability="sealkv")
-    num_rows, num_heads, head_dim = (
-        int(q_intra.shape[0]),
-        int(q_intra.shape[1]),
-        int(q_intra.shape[2]),
-    )
-    if tok_pos.numel() == 0:
-        return empty_partial(num_rows, num_heads, head_dim, device=q_intra.device)
-    h_kv = int(k_hot.shape[1])
-    group_size = num_heads // h_kv
-    t_hot = int(tok_pos.shape[0])
+    from ayaka.ops.attention_tiles import attention_partial, kv_tiles
 
-    rp = row_pos.to(device=q_intra.device, dtype=torch.int64)[:, None]  # [R, 1]
-    tp = tok_pos.to(device=q_intra.device, dtype=torch.int64)[None, :]  # [1, T]
-    causal = tp <= rp
-    if window is not None and window > 0:
-        causal = causal & (tp >= (rp + 1 - window))
-
-    if dca is None or q_succ is None or q_inter is None:
-        qf = q_intra.float().reshape(num_rows, h_kv, group_size, head_dim) * scale
-        scores = torch.einsum("rhgd,thd->rhgt", qf, k_hot).reshape(num_rows, num_heads, t_hot)
-    else:
-        q_chk = rp // dca.chunk_len
-        q_off = rp % dca.chunk_len
-        k_chk = tp // dca.chunk_len
-        is_intra = k_chk == q_chk
-        is_succ = (q_off < dca.local_size) & (k_chk == (q_chk - 1))
-        is_inter = (k_chk < q_chk) & (~is_succ)
-
-        s_intra = torch.einsum(
-            "rhgd,thd->rhgt",
-            q_intra.float().reshape(num_rows, h_kv, group_size, head_dim) * scale,
-            k_hot,
-        ).reshape(num_rows, num_heads, t_hot)
-        s_succ = torch.einsum(
-            "rhgd,thd->rhgt",
-            q_succ.float().reshape(num_rows, h_kv, group_size, head_dim) * scale,
-            k_hot,
-        ).reshape(num_rows, num_heads, t_hot)
-        s_inter = torch.einsum(
-            "rhgd,thd->rhgt",
-            q_inter.float().reshape(num_rows, h_kv, group_size, head_dim) * scale,
-            k_hot,
-        ).reshape(num_rows, num_heads, t_hot)
-        scores = torch.where(
-            is_intra[:, None, :],
-            s_intra,
-            torch.where(
-                is_succ[:, None, :],
-                s_succ,
-                torch.where(is_inter[:, None, :], s_inter, torch.full_like(s_intra, float("-inf"))),
-            ),
+    return PartialAttentionState(
+        *attention_partial(
+            q_intra,
+            row_pos,
+            kv_tiles(k_hot, v_hot, tok_pos),
+            scale=scale,
+            window=window,
+            q_succ=q_succ,
+            q_inter=q_inter,
+            dca=dca,
         )
-
-    scores = torch.where(causal[:, None, :], scores, torch.full_like(scores, float("-inf")))
-    v_exp = v_hot.repeat_interleave(group_size, dim=1).unsqueeze(0).expand(num_rows, -1, -1, -1)
-    # partial_from_scores expects [batch, Hq, T] and [batch, Hq, T, D]
-    return partial_from_scores(scores, v_exp.transpose(1, 2).contiguous())
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -2710,8 +2667,8 @@ class SealKVStepAdapter:
                 q_positions=self.row_positions if dca is not None else None,
                 dca=dca,
             )
-            tier.groups_requested_total += stats.groups_total
-            tier.groups_read_total += stats.groups_read_max
+            tier.groups_requested_total += stats.groups_requested_total
+            tier.groups_read_total += stats.groups_read_total
             tier.guard_escalations_total += stats.escalations
             tier.guard_full_fallbacks_total += int(stats.full_fallback)
             out.copy_(res)
@@ -2780,8 +2737,8 @@ class SealKVStepAdapter:
                         q_positions=r_pos[r0:r1] if dca is not None else None,
                         dca=dca,
                     )
-                    tier.groups_requested_total += stats_b.groups_total
-                    tier.groups_read_total += stats_b.groups_read_max
+                    tier.groups_requested_total += stats_b.groups_requested_total
+                    tier.groups_read_total += stats_b.groups_read_total
                     tier.guard_escalations_total += stats_b.escalations
                     tier.guard_full_fallbacks_total += int(stats_b.full_fallback)
                     out[row_idx[r0:r1]] = res_sub
@@ -2815,8 +2772,8 @@ class SealKVStepAdapter:
                         q_positions=r_pos[local_r : local_r + 1] if dca is not None else None,
                         dca=dca,
                     )
-                    tier.groups_requested_total += stats_r.groups_total
-                    tier.groups_read_total += stats_r.groups_read_max
+                    tier.groups_requested_total += stats_r.groups_requested_total
+                    tier.groups_read_total += stats_r.groups_read_total
                     tier.guard_escalations_total += stats_r.escalations
                     tier.guard_full_fallbacks_total += int(stats_r.full_fallback)
                     out[row_idx[local_r]] = res_r[0]

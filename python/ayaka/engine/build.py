@@ -124,7 +124,8 @@ class EnginePlan:
             scales for a quantized checkpoint), a shared tensor counted once.
         budget: The memory plan (the same function the engine uses, with the last start-up
             profile measured for this machine and model when there is one).
-        kv_blocks: KV blocks the engine allocates (on the CPU, sized for the requests that run).
+        kv_blocks: Logical block capacity including the padding block. With tiering,
+            GPU scratch is tracked separately from the host-backed logical sequence.
         max_running: Requests that run at once.
         max_blocks_per_request: Blocks of one request's longest context.
         reserve_tokens: Tokens of KV one request must be able to hold.
@@ -186,6 +187,7 @@ class EnginePlan:
     sealkv_tiered: bool = False
     sealkv_tiered_index_bytes: int = 0
     sealkv_tiered_total_groups: int = 0
+    sealkv_tiered_scratch_blocks: int = 0
     host_cold_kv_bytes: int = 0
     embed_offloaded: bool = False
     rotary_bytes: int = 0
@@ -207,7 +209,13 @@ class EnginePlan:
         """Bytes of the KV/latent-KV pools the engine allocates."""
         return (
             sum(
-                self.kv_blocks * group.spec.bytes_per_block() + group.spec.fixed_bytes()
+                (
+                    self.sealkv_tiered_scratch_blocks
+                    if self.sealkv_tiered and isinstance(group, KVGroup) and group.spec.is_sealkv
+                    else self.kv_blocks
+                )
+                * group.spec.bytes_per_block()
+                + group.spec.fixed_bytes()
                 for group in (self.groups or (self.group,))
             )
             + self.sealkv_fixed_bytes
@@ -551,6 +559,7 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
     sealkv_fixed = 0
     sealkv_tiered_index_bytes = 0
     sealkv_tiered_total_groups = 0
+    tiered_scratch = 0
     host_cold_kv_bytes = 0
 
     def budget_for(
@@ -560,9 +569,15 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
         *,
         extra_sealkv_fixed: int = 0,
         gpu_reserve_tokens: int = reserve_tokens,
+        tiered_running: int | None = None,
     ) -> BudgetPlan:
+        budget_config = config
+        if tiered_running is not None:
+            budget_config = replace(
+                config, scheduler=replace(config.scheduler, max_running=tiered_running)
+            )
         return compute_budget(
-            config,
+            budget_config,
             planned,
             state_group,
             weights,
@@ -585,12 +600,19 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
             from ayaka.kvcache.sealkv_index import sealkv_tiered_index_entry_bytes
             from ayaka.kvcache.sealkv_tiered_memory import (
                 SEALKV_TIERED_GROUP_TOKENS,
+                SealKVTieredPlan,
                 plan_sealkv_tiered_memory,
             )
             from ayaka.utils.host_info import host_available_bytes
 
             skv_spec = SealKVSpec.from_kv_spec(group.spec)
-            est_running = max(1, config.scheduler.max_running or 1)
+            dca = model_config.dual_chunk_attention
+            if dca is not None and dca.chunk_len % SEALKV_TIERED_GROUP_TOKENS:
+                raise ConfigError(
+                    "model.dual_chunk_attention",
+                    "DCA_GROUP_ALIGNMENT",
+                    "SealKV Tiered requires DCA chunk_len to be a multiple of 128 tokens",
+                )
             est_chunk = config.scheduler.max_tokens_per_step
             avail_gpu = max(
                 0,
@@ -603,27 +625,65 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
             entry_bytes = sealkv_tiered_index_entry_bytes(
                 skv_spec.head_dim, config.cache.sealkv_index_layout
             )
-            try:
-                tiered_plan = plan_sealkv_tiered_memory(
-                    skv_spec,
-                    seq_len=context,
-                    group_budget=config.cache.sealkv_group_budget,
-                    index_entry_bytes=entry_bytes,
-                    max_running=est_running,
-                    chunk_tokens=est_chunk,
-                    gpu_budget_bytes=avail_gpu,
-                    host_budget_bytes=avail_host,
+
+            def size_tiers(count: int) -> tuple[SealKVTieredPlan, int, int, BudgetPlan]:
+                # Reprice both tiers for the same batch. The physical cache is scratch
+                # for one step plus up to two incomplete groups per running request.
+                scratch = count * (div_ceil(est_chunk, block_size) + 16)
+                try:
+                    tiers = plan_sealkv_tiered_memory(
+                        skv_spec,
+                        seq_len=context,
+                        group_budget=config.cache.sealkv_group_budget,
+                        index_entry_bytes=entry_bytes,
+                        max_running=count,
+                        chunk_tokens=est_chunk,
+                        gpu_budget_bytes=avail_gpu,
+                        host_budget_bytes=avail_host,
+                    )
+                except ValueError as exc:
+                    raise CapacityError(
+                        str(exc),
+                        context={"what": "SealKV Tiered two-tier KV cache", "have": avail_gpu},
+                    ) from exc
+                fixed = (
+                    sealkv_fixed_device_bytes(skv_spec, max_running=count, chunk_tokens=est_chunk)
+                    + tiers.index_gpu_bytes
+                    + tiers.staging_gpu_bytes
+                    + tiers.directory_gpu_bytes
                 )
-            except ValueError as exc:
-                raise CapacityError(
-                    str(exc),
-                    context={
-                        "what": "SealKV Tiered two-tier KV cache",
-                        "need": 0,
-                        "have": avail_gpu,
-                        "short": 0,
-                    },
-                ) from exc
+                priced = budget_for(
+                    groups,
+                    previous,
+                    draft_costs,
+                    extra_sealkv_fixed=fixed,
+                    gpu_reserve_tokens=(scratch - 1) * block_size,
+                    tiered_running=count,
+                )
+                # The KV floor above already covers *all* count requests. Its
+                # quotient in the generic planner counts batches, not sequences.
+                return tiers, fixed, scratch, replace(priced, max_running=count)
+
+            est_running = config.scheduler.max_running or 1
+            sized = size_tiers(est_running)
+            if config.scheduler.max_running is None:
+                # One decode row costs at least one token of the step budget.
+                _, _, per_request_scratch, first_budget = sized
+                high = min(
+                    est_chunk,
+                    first_budget.max_chunk_tokens,
+                    first_budget.kv_blocks[0] // per_request_scratch,
+                )
+                while est_running < high:
+                    mid = (est_running + high + 1) // 2
+                    try:
+                        trial = size_tiers(mid)
+                    except CapacityError:
+                        high = mid - 1
+                    else:
+                        sized = trial
+                        est_running = mid
+            tiered_plan, sealkv_fixed, tiered_scratch, budget = sized
             if tiered_plan.prefer_dense_gpu:
                 logger.info(
                     "sealkv_tiered: dense SealKV fits GPU (%d MiB); "
@@ -633,24 +693,6 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
             sealkv_tiered_index_bytes = tiered_plan.index_gpu_bytes
             sealkv_tiered_total_groups = tiered_plan.num_groups_per_req * est_running
             host_cold_kv_bytes = tiered_plan.total_host_bytes
-            sealkv_fixed = (
-                sealkv_fixed_device_bytes(skv_spec, max_running=est_running, chunk_tokens=est_chunk)
-                + tiered_plan.index_gpu_bytes
-                + tiered_plan.staging_gpu_bytes
-                + tiered_plan.directory_gpu_bytes
-            )
-            # Only hot + 1 in-flight chunk needs GPU sealed scratch; cold groups live in RAM.
-            gpu_res_toks = min(
-                reserve_tokens,
-                max(tiered_plan.hot_slots_per_req, est_chunk) + SEALKV_TIERED_GROUP_TOKENS,
-            )
-            budget = budget_for(
-                groups,
-                previous,
-                draft_costs,
-                extra_sealkv_fixed=sealkv_fixed,
-                gpu_reserve_tokens=gpu_res_toks,
-            )
         elif is_sealkv and isinstance(group, KVGroup):
             from ayaka.kvcache.sealkv import SealKVSpec, sealkv_fixed_device_bytes
 
@@ -726,7 +768,11 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
     max_blocks = div_ceil(context, block_size)
     running = max_running(config, budget.max_running)
     blocks = budget.kv_blocks[0]
-    if config.cache.num_blocks is None:
+    if is_sealkv_tiered:
+        # Host groups back the full logical sequence, including pages no longer
+        # resident in the bounded sealed GPU scratch pool.
+        blocks = 1 + running * max_blocks
+    elif config.cache.num_blocks is None:
         floor = 1 + div_ceil(reserve_tokens, block_size)
         blocks = min(blocks, max(1 + running * max_blocks, floor))
     latent_bytes = sum(
@@ -771,6 +817,7 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
         sealkv_tiered=is_sealkv_tiered,
         sealkv_tiered_index_bytes=sealkv_tiered_index_bytes,
         sealkv_tiered_total_groups=sealkv_tiered_total_groups,
+        sealkv_tiered_scratch_blocks=tiered_scratch,
         host_cold_kv_bytes=host_cold_kv_bytes,
         embed_offloaded=embed_offloaded,
         rotary_bytes=rotary_bytes,
@@ -1128,10 +1175,7 @@ def build_engine(
             sealkv_spec = SealKVSpec.from_kv_spec(group.spec)
             raw_cap = sealkv_raw_ring_blocks(sealkv_spec, running, scheduler.token_budget)
             if config.cache.sealkv_tiered:
-                sealed_cap = max(
-                    16,
-                    running * (div_ceil(scheduler.token_budget, kv.block_size) + 16),
-                )
+                sealed_cap = engine_plan.sealkv_tiered_scratch_blocks
             else:
                 sealed_cap = max(2, blocks)
             sealkv_pool = SealKVPool(

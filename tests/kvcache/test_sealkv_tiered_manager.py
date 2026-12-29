@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING
 
 import pytest
-import torch
 
 from ayaka.configs.model import DualChunkAttentionConfig
 from ayaka.core.types import KVLayoutKind
@@ -23,9 +23,15 @@ from ayaka.kvcache.sealkv_index import GroupIndexPool, ReadMode
 from ayaka.kvcache.sealkv_manager import SealKVSessionManager
 from ayaka.kvcache.storage.spec import KVGroup, KVSpec
 from ayaka.layers.dca import dca_attention_reference, dca_key_positions, dca_query_positions
-from ayaka.layers.rope import RotaryEmbedding
 from ayaka.ops.backend import load_backend
 from ayaka.utils.dtypes import DType
+
+if TYPE_CHECKING:
+    import torch
+else:
+    torch = pytest.importorskip("torch")
+
+from ayaka.layers.rope import RotaryEmbedding
 
 pytestmark = pytest.mark.unit
 
@@ -193,8 +199,10 @@ def test_chunked_prefill_offload_decode_parity_and_reclaim() -> None:
 
     # Check telemetry incremented for the decode step (+2 groups per layer)
     tiered_after = mgr.tiered_stats()
-    assert tiered_after.groups_requested_total - tiered_st.groups_requested_total == 2 * num_layers
-    assert tiered_after.groups_read_total - tiered_st.groups_read_total == 2 * num_layers
+    # Each layer requests two groups independently for every KV head.
+    expected_groups = 2 * num_layers * h_kv
+    assert tiered_after.groups_requested_total - tiered_st.groups_requested_total == expected_groups
+    assert tiered_after.groups_read_total - tiered_st.groups_read_total == expected_groups
     assert tiered_after.h2d_bytes_total > tiered_st.h2d_bytes_total
 
     # Prefix deduplication: second request with identical prompt hits the 2 cold groups cleanly
@@ -220,6 +228,32 @@ def test_chunked_prefill_offload_decode_parity_and_reclaim() -> None:
     assert mgr.tiered_stats().groups_live == 0
     assert mgr.tiered_stats().groups_retired_total == 2
     directory.check_integrity()
+
+
+def test_hot_gqa_spans_tiles_with_sparse_keys_and_window() -> None:
+    from ayaka.kvcache.sealkv_manager import _hot_partial_for_rows
+    from ayaka.ops.sealkv_tiered import finalize_partial
+
+    gen = torch.Generator().manual_seed(88)
+    q = torch.randn((35, 8, 16), generator=gen)
+    k, v = torch.randn((2, 1100, 2, 16), generator=gen)
+    kp = torch.arange(1100) * 2
+    rp = torch.arange(35) + 2080
+    part = _hot_partial_for_rows(q, k, v, kp, rp, scale=0.25, window=128)
+    out = finalize_partial(part, dtype=q.dtype)
+    mask = (kp <= rp[:, None]) & (kp > rp[:, None] - 128)
+    ref = torch.nn.functional.scaled_dot_product_attention(
+        q.transpose(0, 1),
+        k.repeat_interleave(4, 1).transpose(0, 1),
+        v.repeat_interleave(4, 1).transpose(0, 1),
+        attn_mask=mask,
+    )
+    torch.testing.assert_close(out, ref.transpose(0, 1))
+
+
+def test_unaligned_dca_cannot_strand_cold_groups_on_gpu() -> None:
+    with pytest.raises(ValueError, match="multiple of 128"):
+        _make_tiered_manager(dca=DualChunkAttentionConfig(chunk_size=128, local_size=32))
 
 
 def test_tiered_dca_attend_matches_dca_attention_reference() -> None:
@@ -291,7 +325,11 @@ def test_tiered_dca_attend_matches_dca_attention_reference() -> None:
     )
     v_dec.store_raw(0, k_rot[prompt_len:seq_len], v_raw[prompt_len:seq_len])
     out_tiered = torch.empty_like(q_raw)
-    v_dec.attend_dca(0, q_intra, q_succ, q_inter, dca, out_tiered, scale=scale)
+    # The layer passes temperature-adjusted, rotated queries into the step view.
+    from ayaka.layers.dca import scale_dca_queries
+
+    qi, qs, qx = scale_dca_queries(q_intra, q_succ, q_inter, q_pos_t, dca)
+    v_dec.attend_dca(0, qi, qs, qx, dca, out_tiered, scale=scale)
 
     # Build post-seal exact K/V sequence for exact DCA reference
     from ayaka.kvcache.sealkv import sealkv_seal_reference

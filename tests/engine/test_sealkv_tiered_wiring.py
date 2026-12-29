@@ -137,6 +137,50 @@ def test_gpu_plan_engine_and_cli_report_include_sealkv_tiereds(tmp_path: Path) -
 
 
 @pytest.mark.gpu
+def test_auto_concurrency_reserves_matching_host_and_gpu_capacity(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from ayaka.kvcache.sealkv_tiered_memory import sealkv_tiered_group_count
+
+    _require_cuda()
+    ckpt = _write_tiny_sealkv_llama(tmp_path / "llama-auto", with_dca=True)
+    cfg = EngineConfig(
+        source=ModelSourceConfig(str(ckpt)),
+        device=DeviceConfig(device="cuda", dtype=DType.BF16),
+        cache=CacheConfig(
+            block_size=16,
+            kv_dtype="sealkv_k4v2",
+            sealkv_tiered=True,
+            sealkv_group_budget=4,
+            num_blocks=65,
+        ),
+        scheduler=SchedulerConfig(max_tokens_per_step=128),
+    )
+    plan = plan_engine(cfg)
+    assert plan.max_running == 2
+    auto = plan_engine(replace(cfg, cache=replace(cfg.cache, num_blocks=None)))
+    assert 1 <= auto.max_running <= 128
+    assert auto.sealkv_tiered_total_groups == auto.max_running * sealkv_tiered_group_count(1024)
+    assert auto.sealkv_tiered_scratch_blocks <= auto.budget.kv_blocks[0]
+    assert plan.sealkv_tiered_total_groups == plan.max_running * sealkv_tiered_group_count(1024)
+    assert plan.kv_blocks == 1 + plan.max_running * 64
+    assert plan.sealkv_tiered_scratch_blocks <= 65
+    fixed = plan_engine(
+        replace(cfg, scheduler=replace(cfg.scheduler, max_running=plan.max_running))
+    )
+    assert fixed.host_cold_kv_bytes == plan.host_cold_kv_bytes
+    assert fixed.sealkv_fixed_bytes == plan.sealkv_fixed_bytes
+    with pytest.raises(ConfigError, match="eager"):
+        plan_engine(replace(cfg, device=replace(cfg.device, cuda_graph=True)))
+    cfg_path = ckpt / "config.json"
+    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    raw["dual_chunk_attention_config"] = {"chunk_size": 128, "local_size": 32}
+    cfg_path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(ConfigError, match="multiple of 128"):
+        plan_engine(cfg)
+
+
+@pytest.mark.gpu
 def test_gpu_build_engine_and_llm_generate_end_to_end_sealkv_tiered_with_dca(
     tmp_path: Path,
 ) -> None:
@@ -144,9 +188,10 @@ def test_gpu_build_engine_and_llm_generate_end_to_end_sealkv_tiered_with_dca(
     ckpt = _write_tiny_sealkv_llama(tmp_path / "llama-tiered-dca-gpu", with_dca=True)
     cfg = EngineConfig(
         source=ModelSourceConfig(str(ckpt)),
-        device=DeviceConfig(device="cuda", dtype=DType.BF16, cuda_graph=False),
+        device=DeviceConfig(device="cuda", dtype=DType.BF16),
         cache=CacheConfig(
             block_size=16,
+            num_blocks=33,
             kv_dtype="sealkv_k4v2",
             sealkv_tiered=True,
             sealkv_group_budget=4,
@@ -164,9 +209,9 @@ def test_gpu_build_engine_and_llm_generate_end_to_end_sealkv_tiered_with_dca(
         assert sealkv_mgr is not None
         assert sealkv_mgr.tiered_active is True
 
-        # Default SealKV window is 16 blocks (256 tokens) + 4 sink blocks (64 tokens), so a
-        # ~720-token prompt (> 44 blocks) seals blocks 4..27 -> cold groups 8..15 and 16..23
-        # across DCA chunk boundaries (chunk_len=256) on CUDA!
+        # The 33-block physical GPU allowance is smaller than the 720-token
+        # prompt. Admission follows the logical length backed by host groups.
+        assert core.kv.max_context_tokens == 1024
         prompt = "The quick brown fox jumps over the lazy dog. " * 16  # 720 bytes
         with LLM(core) as llm:
             out = llm.generate(prompt, SamplingParams(max_tokens=4, temperature=0.0))
