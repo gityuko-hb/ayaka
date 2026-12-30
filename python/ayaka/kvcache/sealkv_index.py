@@ -470,44 +470,76 @@ class GroupIndexPool:
         tok_counts: Sequence[int] | Tensor | None = None,
         dca_chunk_ids: Sequence[int] | Tensor | None = None,
     ) -> None:
-        """Build resident index entries directly from sealed SealKV K/V records."""
+        """Build resident index entries directly from sealed SealKV K/V records.
+
+        Uses the fused CUDA ``ayaka_sealkv_tiered_build_group_index`` kernel when built and running
+        on CUDA, falling back to exact PyTorch unseal + pack otherwise.
+        """
+        from ayaka.ops.sealkv_tiered import validate_group_index_inputs
+
         torch = self._torch
+        if not 0 <= layer_idx < self._spec.num_layers:
+            raise ValueError("layer_idx out of range")
+        if block_ids.ndim != 2 or block_ids.shape[1] != SEALKV_TIERED_GROUP_BLOCKS:
+            raise ValueError("expected block_ids shape [groups, 8]")
         num_groups = int(block_ids.shape[0])
         if num_groups == 0:
             return
-        if block_ids.shape != (num_groups, SEALKV_TIERED_GROUP_BLOCKS):
-            raise ValueError(
-                f"expected block_ids shape ({num_groups}, {SEALKV_TIERED_GROUP_BLOCKS}), "
-                f"got {tuple(block_ids.shape)}"
+        if sealed_k.ndim != 3 or signs.shape != (self._spec.head_dim,):
+            raise ValueError("invalid sealed cache or signs shape")
+        for records, width in (
+            (sealed_k, self._spec.k_record_bytes),
+            (sealed_v, self._spec.v_record_bytes),
+        ):
+            if (
+                records.shape != (sealed_k.shape[0], self._spec.num_kv_heads, width)
+                or records.dtype != torch.uint8
+                or records.device != sealed_k.device
+            ):
+                raise ValueError("invalid sealed cache records")
+
+        def metadata(value: Sequence[int] | Tensor | None, default: int) -> Tensor:
+            if value is None:
+                return torch.full((num_groups,), default, device=self._device, dtype=torch.int32)
+            return (
+                torch.tensor(list(value), device=self._device)
+                if isinstance(value, Sequence)
+                else value.to(device=self._device).contiguous()
             )
 
-        slot_t: Tensor = (
-            torch.tensor(list(slots), device=self._device, dtype=torch.int32)
-            if isinstance(slots, Sequence)
-            else slots.to(device=self._device, dtype=torch.int32).contiguous()
-        )
-        counts_t: Tensor = (
-            torch.full(
-                (num_groups,), SEALKV_TIERED_GROUP_TOKENS, dtype=torch.uint16, device=self._device
-            )
-            if tok_counts is None
-            else (
-                torch.tensor(list(tok_counts), device=self._device, dtype=torch.uint16)
-                if isinstance(tok_counts, Sequence)
-                else tok_counts.to(device=self._device, dtype=torch.uint16).contiguous()
-            )
-        )
-        dca_t: Tensor = (
-            torch.zeros((num_groups,), dtype=torch.int32, device=self._device)
-            if dca_chunk_ids is None
-            else (
-                torch.tensor(list(dca_chunk_ids), device=self._device, dtype=torch.int32)
-                if isinstance(dca_chunk_ids, Sequence)
-                else dca_chunk_ids.to(device=self._device, dtype=torch.int32).contiguous()
-            )
-        )
+        slot_t = metadata(slots, 0)
+        counts_t = metadata(tok_counts, SEALKV_TIERED_GROUP_TOKENS)
+        dca_t = metadata(dca_chunk_ids, 0)
+        block_ids = block_ids.to(device=self._device)
 
-        # Unseal the 8 blocks per group in exact reference space, then pack the index entry.
+        if self._device.type == "cuda" and sealed_k.is_cuda:
+            from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+            if cuda_kernels.has_sealkv_tiered():
+                cuda_kernels.sealkv_tiered_build_group_index(
+                    sealed_k,
+                    sealed_v,
+                    signs,
+                    block_ids,
+                    slot_t,
+                    counts_t,
+                    dca_t,
+                    self._entries[layer_idx],
+                    head_dim=self._spec.head_dim,
+                    k_format=self._spec.native_format(self._spec.k_bits),
+                    v_format=self._spec.native_format(self._spec.v_bits),
+                )
+                return
+
+        # Pure PyTorch fallback: exact unseal of the 8 blocks per group, then pack index.
+        validate_group_index_inputs(
+            block_ids,
+            slot_t,
+            counts_t,
+            dca_t,
+            max_slots=self._max_slots,
+            num_blocks=sealed_k.shape[0],
+        )
         flat_ids = block_ids.reshape(-1).long()
         k_rec = sealkv_unseal_reference(
             sealed_k[flat_ids],
@@ -1025,6 +1057,21 @@ class TieredSealKVExecutor:
         *,
         scale: float,
     ) -> PartialAttentionState:
+        if q.is_cuda and slab_k.is_cuda:
+            from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+            if cuda_kernels.has_sealkv_tiered():
+                return cuda_kernels.sealkv_tiered_slab_decode_partial(
+                    q,
+                    slab_k,
+                    slab_v,
+                    tok_counts,
+                    self._signs,
+                    num_kv_heads=self._spec.num_kv_heads,
+                    k_format=self._spec.native_format(self._spec.k_bits),
+                    v_format=self._spec.native_format(self._spec.v_bits),
+                    scale=scale,
+                )
         return sealkv_tiered_slab_decode_reference(
             q,
             slab_k,

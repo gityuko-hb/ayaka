@@ -22,6 +22,8 @@ if TYPE_CHECKING:
 
     from torch import Tensor
 
+    from ayaka.ops.sealkv_tiered import PartialAttentionState
+
 __all__ = [
     "PRUNED_HEAD_MAX_TOPK",
     "PRUNED_HEAD_STATE_BYTES",
@@ -63,6 +65,7 @@ __all__ = [
     "has_pruned_head_v2",
     "has_relative_attention",
     "has_sealkv_pairs",
+    "has_sealkv_tiered",
     "has_signed_sphere",
     "has_tiled_sphere",
     "int4_gemv",
@@ -99,6 +102,9 @@ __all__ = [
     "sealkv_superpage_bytes",
     "sealkv_superpage_pack",
     "sealkv_superpage_unpack",
+    "sealkv_tiered_build_group_index",
+    "sealkv_tiered_merge_partials",
+    "sealkv_tiered_slab_decode_partial",
     "sealkv_unseal_blocks",
     "set_l2_persist_window",
     "sphere_index_collapse_heads",
@@ -902,6 +908,67 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         lib.ayaka_gdn_conv_commit.argtypes = [*([c_vp] * 5), *([c_i32] * 5), c_vp]
         lib.ayaka_gdn_conv_commit.restype = c_i32
 
+    if hasattr(lib, "ayaka_sealkv_tiered_available"):
+        lib.ayaka_sealkv_tiered_available.argtypes = []
+        lib.ayaka_sealkv_tiered_available.restype = c_i32
+
+        lib.ayaka_sealkv_tiered_build_group_index.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_sealkv_tiered_build_group_index.restype = c_i32
+
+        lib.ayaka_sealkv_tiered_slab_decode_partial.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_f32,
+            c_vp,
+        ]
+        lib.ayaka_sealkv_tiered_slab_decode_partial.restype = c_i32
+
+        lib.ayaka_sealkv_tiered_merge_partials.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_sealkv_tiered_merge_partials.restype = c_i32
+
     if hasattr(lib, "ayaka_nvfp4_inkling_moe"):
         lib.ayaka_nvfp4_inkling_moe.argtypes = (
             [c_vp] * 13 + [c_i32] * 4 + [c_f32, c_f32, c_i32, c_vp]
@@ -948,6 +1015,16 @@ def has_sealkv_pairs() -> bool:
     lib = _load_library()
     return (
         lib is not None and hasattr(lib, "ayaka_sealkv_pair_v2") and lib.ayaka_sealkv_pair_v2() == 1
+    )
+
+
+def has_sealkv_tiered() -> bool:
+    """Return ``True`` when the compiled native library exposes SealKV Tiered kernels."""
+    lib = _load_library()
+    return (
+        lib is not None
+        and hasattr(lib, "ayaka_sealkv_tiered_available")
+        and int(lib.ayaka_sealkv_tiered_available()) == 1
     )
 
 
@@ -4410,6 +4487,252 @@ def post_combine_rmsnorm(
         )
     )
     return rc == 0
+
+
+def _tiered_output(
+    name: str, value: Tensor, shape: tuple[int, ...], reference: Tensor, *, fp32: bool = True
+) -> None:
+    torch = require_torch(capability="ops.cuda")
+    if (
+        not value.is_cuda
+        or value.device != reference.device
+        or tuple(value.shape) != shape
+        or not value.is_contiguous()
+        or (fp32 and value.dtype != torch.float32)
+    ):
+        raise ValueError(
+            f"{name} must be contiguous with shape {shape}, the expected dtype "
+            "and the same CUDA device as the input"
+        )
+    if not fp32:
+        _dtype_code(value)
+
+
+def sealkv_tiered_build_group_index(
+    sealed_k: Tensor,
+    sealed_v: Tensor,
+    signs: Tensor,
+    group_block_ids: Tensor,
+    dst_index_slots: Tensor,
+    group_tok_counts: Tensor,
+    group_dca_chunks: Tensor,
+    index_entries: Tensor,
+    *,
+    head_dim: int,
+    k_format: int,
+    v_format: int,
+) -> None:
+    """Build packed binary-ABI SealKV Tiered group index entries directly from sealed blocks."""
+    lib = _require_lib()
+    torch = require_torch(capability="ops.cuda")
+    if not hasattr(lib, "ayaka_sealkv_tiered_build_group_index"):
+        raise BackendError("SealKV Tiered kernels require rebuilding ayaka_cuda_kernels")
+    from ayaka.ops.sealkv_tiered import validate_group_index_inputs
+
+    if not sealed_k.is_cuda or index_entries.ndim != 3:
+        raise ValueError("expected a CUDA cache and [heads, slots, bytes] index")
+    heads, capacity, width = index_entries.shape
+    if (
+        not index_entries.is_contiguous()
+        or index_entries.device != sealed_k.device
+        or index_entries.dtype != torch.uint8
+        or heads < 1
+        or capacity < 2
+        or width not in (head_dim + 16, 3 * (head_dim // 2) + 32, 2 * head_dim + 32)
+    ):
+        raise ValueError("invalid index_entries device, dtype, stride or entry size")
+    if sealed_k.ndim != 3 or signs.shape != (head_dim,):
+        raise ValueError("invalid sealed cache or signs shape")
+    for records, fmt in ((sealed_k, k_format), (sealed_v, v_format)):
+        if (
+            records.device != sealed_k.device
+            or records.dtype != torch.uint8
+            or records.shape != (sealed_k.shape[0], heads, sealkv_block_bytes(head_dim, fmt % 100))
+        ):
+            raise ValueError("invalid sealed record shape, device or dtype")
+    sk = sealed_k.contiguous()
+    sv = sealed_v.contiguous()
+    sg = signs.to(device=sk.device, dtype=torch.float32).contiguous()
+    blks = group_block_ids.to(device=sk.device).contiguous()
+    slots = dst_index_slots.to(device=sk.device).contiguous()
+    counts = group_tok_counts.to(device=sk.device).contiguous()
+    dcas = group_dca_chunks.to(device=sk.device).contiguous()
+    validate_group_index_inputs(
+        blks, slots, counts, dcas, max_slots=capacity, num_blocks=sk.shape[0]
+    )
+    blks, slots, counts, dcas = blks.int(), slots.int(), counts.to(torch.uint16), dcas.int()
+    num_groups = int(blks.shape[0])
+    num_kv_heads = int(index_entries.shape[0])
+    max_slots = int(index_entries.shape[1])
+    entry_bytes = int(index_entries.shape[2])
+    rc = int(
+        lib.ayaka_sealkv_tiered_build_group_index(
+            ctypes.c_void_p(sk.data_ptr()),
+            ctypes.c_void_p(sv.data_ptr()),
+            ctypes.c_void_p(sg.data_ptr()),
+            ctypes.c_void_p(blks.data_ptr()),
+            ctypes.c_void_p(slots.data_ptr()),
+            ctypes.c_void_p(counts.data_ptr()),
+            ctypes.c_void_p(dcas.data_ptr()),
+            ctypes.c_void_p(index_entries.data_ptr()),
+            num_groups,
+            num_kv_heads,
+            max_slots,
+            int(head_dim),
+            int(k_format),
+            int(v_format),
+            entry_bytes,
+            ctypes.c_void_p(_current_stream_ptr(sk)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_sealkv_tiered_build_group_index failed with status {rc}")
+
+
+def sealkv_tiered_slab_decode_partial(
+    q: Tensor,
+    slab_k: Tensor,
+    slab_v: Tensor,
+    group_tok_counts: Tensor,
+    signs: Tensor,
+    *,
+    num_kv_heads: int,
+    k_format: int,
+    v_format: int,
+    scale: float,
+    out_u: Tensor | None = None,
+    out_m: Tensor | None = None,
+    out_l: Tensor | None = None,
+) -> PartialAttentionState:
+    """Fused per-KV-head staged cold slab decode returning unnormalized FP32 ``(u, m, l)``."""
+    from ayaka.ops.sealkv_tiered import PartialAttentionState
+
+    lib = _require_lib()
+    torch = require_torch(capability="ops.cuda")
+    if not hasattr(lib, "ayaka_sealkv_tiered_slab_decode_partial"):
+        raise BackendError("SealKV Tiered kernels require rebuilding ayaka_cuda_kernels")
+    if not q.is_cuda or q.ndim != 3 or num_kv_heads <= 0 or q.shape[1] % num_kv_heads:
+        raise ValueError("expected CUDA queries [batch, heads, dim] with integral GQA ratio")
+    if slab_k.ndim != 4 or signs.shape != (q.shape[-1],):
+        raise ValueError("invalid slab or signs shape")
+    prefix = (q.shape[0], num_kv_heads, slab_k.shape[2])
+    if group_tok_counts.shape != prefix:
+        raise ValueError("group_tok_counts must match the slab batch, heads and groups")
+    for slab, fmt in ((slab_k, k_format), (slab_v, v_format)):
+        width = 8 * sealkv_block_bytes(q.shape[-1], fmt % 100)
+        if slab.device != q.device or slab.dtype != torch.uint8 or slab.shape != (*prefix, width):
+            raise ValueError("invalid slab shape, device or dtype")
+    qc = q.contiguous()
+    sk = slab_k.contiguous()
+    sv = slab_v.contiguous()
+    counts = group_tok_counts.to(device=qc.device, dtype=torch.int32).contiguous()
+    sg = signs.to(device=qc.device, dtype=torch.float32).contiguous()
+    batch, num_heads, head_dim = int(qc.shape[0]), int(qc.shape[1]), int(qc.shape[2])
+    num_groups = int(sk.shape[2])
+    u_t = (
+        out_u
+        if out_u is not None
+        else torch.empty((batch, num_heads, head_dim), dtype=torch.float32, device=qc.device)
+    )
+    m_t = (
+        out_m
+        if out_m is not None
+        else torch.empty((batch, num_heads), dtype=torch.float32, device=qc.device)
+    )
+    l_t = (
+        out_l
+        if out_l is not None
+        else torch.empty((batch, num_heads), dtype=torch.float32, device=qc.device)
+    )
+    _tiered_output("out_u", u_t, (batch, num_heads, head_dim), q)
+    _tiered_output("out_m", m_t, (batch, num_heads), q)
+    _tiered_output("out_l", l_t, (batch, num_heads), q)
+    if len({u_t.data_ptr(), m_t.data_ptr(), l_t.data_ptr()}) != 3:
+        raise ValueError("partial outputs must not alias")
+    rc = int(
+        lib.ayaka_sealkv_tiered_slab_decode_partial(
+            ctypes.c_void_p(qc.data_ptr()),
+            ctypes.c_void_p(sk.data_ptr()),
+            ctypes.c_void_p(sv.data_ptr()),
+            ctypes.c_void_p(counts.data_ptr()),
+            ctypes.c_void_p(sg.data_ptr()),
+            ctypes.c_void_p(u_t.data_ptr()),
+            ctypes.c_void_p(m_t.data_ptr()),
+            ctypes.c_void_p(l_t.data_ptr()),
+            batch,
+            num_heads,
+            int(num_kv_heads),
+            head_dim,
+            num_groups,
+            _dtype_code(qc),
+            int(k_format),
+            int(v_format),
+            float(scale),
+            ctypes.c_void_p(_current_stream_ptr(qc)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_sealkv_tiered_slab_decode_partial failed with status {rc}")
+    return PartialAttentionState(u=u_t, m=m_t, l=l_t)
+
+
+def sealkv_tiered_merge_partials(
+    parts: Sequence[PartialAttentionState],
+    out: Tensor,
+    *,
+    sinks: Tensor | None = None,
+) -> Tensor:
+    """Merge stacked FP32 partial triples ``(u, m, l)`` into compute-dtype ``out`` on CUDA."""
+    lib = _require_lib()
+    torch = require_torch(capability="ops.cuda")
+    if not hasattr(lib, "ayaka_sealkv_tiered_merge_partials"):
+        raise BackendError("SealKV Tiered kernels require rebuilding ayaka_cuda_kernels")
+    if not parts:
+        raise ValueError("sealkv_tiered_merge_partials requires at least one partial")
+    shape = tuple(parts[0].u.shape)
+    if len(shape) != 3:
+        raise ValueError("partial numerator must have shape [batch, heads, dim]")
+    _tiered_output("out", out, shape, parts[0].u, fp32=False)
+    for p in parts:
+        if (
+            p.u.shape != shape
+            or p.m.shape != shape[:2]
+            or p.l.shape != shape[:2]
+            or any(t.device != out.device for t in (p.u, p.m, p.l))
+        ):
+            raise ValueError("partial shapes and devices must agree")
+    if sinks is not None and sinks.shape != (shape[1],):
+        raise ValueError("sinks must contain one logit per query head")
+    stacked_u = torch.stack([p.u.float() for p in parts], dim=0).contiguous()
+    stacked_m = torch.stack([p.m.float() for p in parts], dim=0).contiguous()
+    stacked_l = torch.stack([p.l.float() for p in parts], dim=0).contiguous()
+    sinks_c = (
+        sinks.to(device=out.device, dtype=torch.float32).contiguous() if sinks is not None else None
+    )
+    num_parts, batch, num_heads, head_dim = (
+        int(stacked_u.shape[0]),
+        int(stacked_u.shape[1]),
+        int(stacked_u.shape[2]),
+        int(stacked_u.shape[3]),
+    )
+    rc = int(
+        lib.ayaka_sealkv_tiered_merge_partials(
+            ctypes.c_void_p(stacked_u.data_ptr()),
+            ctypes.c_void_p(stacked_m.data_ptr()),
+            ctypes.c_void_p(stacked_l.data_ptr()),
+            ctypes.c_void_p(0 if sinks_c is None else sinks_c.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            num_parts,
+            batch,
+            num_heads,
+            head_dim,
+            _dtype_code(out),
+            ctypes.c_void_p(_current_stream_ptr(out)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_sealkv_tiered_merge_partials failed with status {rc}")
+    return out
 
 
 def has_inkling_moe() -> bool:
