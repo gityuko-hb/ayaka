@@ -217,6 +217,44 @@ def build_speculation(
                 logger.warning("speculative dflash disabled: insufficient memory in budget")
             else:
                 logger.warning("speculative dflash disabled: missing draft_model")
+        elif spec_cfg.method == "dspark":
+            from ayaka.models.inkling2_loop import Inkling2LoopForConditionalGeneration
+
+            if "dspark" in engine_plan.budget.loaded_drafts and isinstance(
+                model, Inkling2LoopForConditionalGeneration
+            ):
+                from ayaka.models.inkling2_dspark import Inkling2DSparkConfig, load_dspark_model
+                from ayaka.speculative.dspark import DSparkProposer
+
+                draft_config = Inkling2DSparkConfig.from_directory(engine_plan.directory)
+                assert draft_config is not None  # noqa: S101  # the plan priced it
+                draft = load_dspark_model(
+                    engine_plan.directory,
+                    draft_config,
+                    ops=ops,
+                    dtype=device.dtype,
+                    device=device.device,
+                )
+                draft.attach_head(model.lm_head)
+                draft_bytes = draft.device_bytes()
+                proposer = DSparkProposer(
+                    draft,
+                    model.embed_input_ids,
+                    block_size=draft_config.block_size,
+                    windows=draft_config.windows,
+                    target_layer_ids=draft_config.target_layer_ids,
+                    target_runs=len(model.schedule),
+                    hidden_size=draft_config.hidden_size,
+                    device=device.device,
+                )
+                lookahead = min(spec_cfg.max_draft_tokens, draft_config.block_size - 1)
+            elif any(name == "dspark" for name, _ in engine_plan.budget.skipped):
+                logger.warning("speculative dspark disabled: insufficient memory in budget")
+            else:
+                logger.warning(
+                    "speculative dspark disabled: only an Inkling 2 checkpoint with its "
+                    "mtp.safetensors has this draft"
+                )
         if proposer is not None:
             reason = proposer.supports(engine_plan.model_config)
             if reason is None and has_recurrent_state and not recurrent_verify_supported:

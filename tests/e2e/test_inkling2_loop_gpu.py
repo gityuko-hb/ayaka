@@ -26,7 +26,7 @@ from ayaka.core.params import SamplingParams  # noqa: E402
 from ayaka.engine.llm import LLM  # noqa: E402
 from ayaka.model_loader.loader import load_model  # noqa: E402
 from ayaka.utils.dtypes import DType  # noqa: E402
-from inkling_support import KnownDrafts, alone, prompt, write_text_checkpoint  # noqa: E402
+from inkling_support import KnownDrafts, add_draft, alone, prompt, write_text_checkpoint  # noqa: E402
 from tiny_model import tiny_tokenizer  # noqa: E402
 
 if TYPE_CHECKING:
@@ -177,3 +177,30 @@ def test_drafts_are_turned_off_over_sealkv(
     ):
         assert llm.engine.runner.proposer is None
     assert "speculative lookup disabled: the model has recurrent-state layers" in caplog.text
+
+
+@pytest.mark.parametrize("graphs", [False, True], ids=["eager", "graphs"])
+def test_the_bundled_draft_changes_no_token(
+    tmp_path: Path, expected: list[list[int]], graphs: bool
+) -> None:
+    directory = write_text_checkpoint(tmp_path / "with-draft")
+    add_draft(directory)
+    config = replace(
+        _config(directory),
+        device=DeviceConfig(
+            device="cuda", dtype=DType.FP32, backends=("cuda", "torch"), cuda_graph=graphs
+        ),
+        speculative=SpeculativeConfig(
+            enabled=True, method="dspark", max_draft_tokens=4, controller="fixed", fixed_k=4
+        ),
+        scheduler=SchedulerConfig(max_running=4, max_tokens_per_step=64),
+    )
+    with LLM.from_config(config, tokenizer=tiny_tokenizer()) as llm:
+        outputs = llm.generate(
+            list(PROMPTS), SamplingParams(temperature=0.0, max_tokens=NEW_TOKENS, ignore_eos=True)
+        )
+        assert isinstance(outputs, list)
+        assert [list(output.outputs[0].token_ids) for output in outputs] == expected
+        proposer = llm.engine.runner.proposer  # ``None`` once a drafter has failed
+        assert proposer is not None
+        assert proposer.name == "dspark"
