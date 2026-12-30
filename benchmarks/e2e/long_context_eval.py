@@ -474,8 +474,8 @@ def build_extended_quality_suite(
                 t_parts.append(filler_line)
         t_parts.append(
             f"\nQuestion: Extract the LEDGER_ROW for period={target_row['quarter']} as compact "
-            'JSON with keys "quarter", "revenue_musd", "margin_bps", "audit_id". Write revenue_musd '
-            "as a string and margin_bps as a number.\nAnswer:"
+            'JSON with keys "quarter", "revenue_musd", "margin_bps", "audit_id". '
+            "Write revenue_musd as a string and margin_bps as a number.\nAnswer:"
         )
         cases.append(
             QualityCase(
