@@ -196,6 +196,31 @@ def _xml_tool_tag_item(fmt: ToolCallFormat, tool: ToolSchema, *, strict: bool) -
     return StructuralTagItem(begin=begin, grammar=grammar, end=end)
 
 
+def _forced_message_calls(
+    fmt: ToolCallFormat, tools: tuple[ToolSchema, ...], *, strict: bool
+) -> tuple[StructuralTagItem, ...]:
+    """A call as a whole message, one tag per tool: the header names the function as well."""
+    messages = fmt.messages
+    assert messages is not None  # noqa: S101
+    anything: Mapping[str, object] = {"type": "object"}
+    return tuple(
+        StructuralTagItem(
+            begin=f"{messages.message}{tool.name}{messages.call}",
+            schema={
+                "type": "object",
+                "properties": {
+                    "name": {"const": tool.name},
+                    fmt.arguments: (dict(tool.parameters) or anything) if strict else anything,
+                },
+                "required": ["name", fmt.arguments],
+                "additionalProperties": False,
+            },
+            end=messages.end,
+        )
+        for tool in tools
+    )
+
+
 def build_tool_constraint(
     ctx: OutputGrammarContext,
     *,
@@ -211,6 +236,23 @@ def build_tool_constraint(
         if ctx.tool_choice not in ("auto", "required")
         else ctx.tools
     )
+    start_after, reasoning_open = ctx.start_after, ctx.reasoning_open
+    if fmt.messages is not None:
+        # A call is a message of its own: it does not wait for the answer to start.
+        start_after, reasoning_open = None, None
+        if ctx.tool_choice != "auto":
+            return StructuredParams(
+                kind=ConstraintKind.STRUCTURAL_TAG,
+                tools=ctx.tools,
+                tool_choice=ctx.tool_choice,
+                strict=strict,
+                parallel=ctx.parallel_tool_calls,
+                structural_tag=StructuralTagSpec(
+                    tags=_forced_message_calls(fmt, chosen, strict=strict),
+                    at_least_one=True,
+                    stop_after_first=not ctx.parallel_tool_calls,
+                ),
+            )
     if fmt.style == "xml":
         open_marker = fmt.open or "<tool_call>"
         items = tuple(_xml_tool_tag_item(fmt, tool, strict=strict) for tool in chosen)
@@ -236,6 +278,6 @@ def build_tool_constraint(
         tool_choice=ctx.tool_choice,
         strict=strict,
         parallel=ctx.parallel_tool_calls,
-        start_after=ctx.start_after,
-        reasoning_open=ctx.reasoning_open,
+        start_after=start_after,
+        reasoning_open=reasoning_open,
     )

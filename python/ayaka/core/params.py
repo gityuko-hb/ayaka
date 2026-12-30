@@ -124,6 +124,8 @@ class SamplingParams:
         return_sampling_support: Capture the filtered positive support distribution.
         logit_bias: Additive biases applied to raw logits.
         allowed_token_ids: When set, only these token ids may be sampled.
+        skip_special_tokens: Leave special tokens out of the text. The server turns it off for a
+            model whose output format is written in special tokens.
     """
 
     n: int = 1
@@ -148,6 +150,7 @@ class SamplingParams:
     return_sampling_support: bool = False
     logit_bias: Mapping[int, float] | tuple[tuple[int, float], ...] | None = None
     allowed_token_ids: frozenset[int] | None = None
+    skip_special_tokens: bool = True
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "n", require_int(self.n, "n", minimum=1))
@@ -246,6 +249,11 @@ class SamplingParams:
                 self.include_stop_str_in_output,
                 "include_stop_str_in_output",
             ),
+        )
+        object.__setattr__(
+            self,
+            "skip_special_tokens",
+            require_bool(self.skip_special_tokens, "skip_special_tokens"),
         )
 
         if self.logprobs is not None:

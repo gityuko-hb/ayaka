@@ -420,6 +420,10 @@ def device_weights_bytes(model: CausalLM, config: EngineConfig) -> int:
         if isinstance(embed, TokenEmbedding):
             saved += embed.weight.numel() * embed.weight.element_size()
     if host_cfg.paged_expert_slots > 0:
+        packed = model.host_weight_parameters()
+        saved += sum(p.numel() * p.element_size() for p in packed)
+        pool_bytes += model.expert_cache_bytes(host_cfg.paged_expert_slots)
+
         from ayaka.layers.ffn.moe import MoEBlock
 
         moe_blocks = [m for m in model.modules() if isinstance(m, MoEBlock)]

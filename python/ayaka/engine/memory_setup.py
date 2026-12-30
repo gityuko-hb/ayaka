@@ -139,6 +139,7 @@ def configure_weight_offload(
     if host_cfg.paged_expert_slots > 0:
         from ayaka.layers.ffn.moe import MoEBlock, link_expert_hints
         from ayaka.memory.expert_pool import PagedExpertPool
+        from ayaka.models.base import CausalLM
 
         moe_blocks = [m for m in model.modules() if isinstance(m, MoEBlock)]
         if moe_blocks:
@@ -235,6 +236,13 @@ def configure_weight_offload(
                 lookahead,
                 host_threads,
             )
+        packed = (
+            model.attach_expert_cache(host_cfg.paged_expert_slots, device)
+            if isinstance(model, CausalLM)
+            else None
+        )
+        if packed is not None:
+            _LOG.info("packed expert cache enabled: %d bytes of device slots", packed.nbytes)
     elif host_cfg.places_weights and host_cfg.paged_expert_host_threads > 0:
         from ayaka.layers.ffn.moe import paged_experts
 

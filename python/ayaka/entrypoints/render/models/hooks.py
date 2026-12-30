@@ -17,7 +17,7 @@ class ModelRenderHook:
 
     Attributes:
         family: Short family identifier (``qwen3``, ``mimo``, ``deepseek``, ``glm``,
-            ``minimax``, or ``default``).
+            ``minimax``, ``inkling``, or ``default``).
         reasoning_open: Opening reasoning marker emitted by this family.
         reasoning_close: Closing reasoning marker emitted by this family.
         include_reasoning_in_history: Whether prior assistant turns retain ``reasoning_content``.
@@ -71,6 +71,10 @@ _HOOKS: dict[str, ModelRenderHook] = {
     ),
     "glm": ModelRenderHook("glm", "<think>", "</think>", include_reasoning_in_history=True),
     "minimax": ModelRenderHook("minimax", "<think>", "</think>", include_reasoning_in_history=True),
+    # It keeps the reasoning of earlier turns, and never opens a message in the prompt.
+    "inkling": ModelRenderHook(
+        "inkling", "<|content_thinking|>", "<|end_message|>", include_reasoning_in_history=True
+    ),
     "default": ModelRenderHook(
         "default", "<think>", "</think>", include_reasoning_in_history=False
     ),
@@ -81,6 +85,8 @@ def select_render_hook(model_name: str | None, chat_template: str | None = None)
     """Pick the :class:`ModelRenderHook` matching ``model_name`` or ``chat_template``."""
     hint = (model_name or "").lower()
     template = (chat_template or "").lower()
+    if "<|content_thinking|>" in template and "<|end_message|>" in template:
+        return _HOOKS["inkling"]
     if "qwen3" in hint or ("qwen" in hint and "enable_thinking" in template):
         return _HOOKS["qwen3"]
     if "mimo" in hint:

@@ -33,6 +33,7 @@ if TYPE_CHECKING:
         WeightPlacementMode,
         WeightResidencyMode,
     )
+    from ayaka.configs.inkling import INKLING2_LOOP_ARCHITECTURE, InklingConfig, LayerExecution
     from ayaka.configs.model import (
         DualChunkAttentionConfig,
         ModelConfig,
@@ -94,6 +95,7 @@ __all__ = [
     "DEFAULT_SESSION_MAX_BYTES",
     "DEFAULT_SESSION_MAX_ENTRIES",
     "DEFAULT_SESSION_TTL_SECONDS",
+    "INKLING2_LOOP_ARCHITECTURE",
     "REMOVED_FLAGS",
     "SPECULATIVE_CONTROLLERS",
     "SPECULATIVE_METHODS",
@@ -120,7 +122,9 @@ __all__ = [
     "FrozenMapping",
     "HostCodecName",
     "HostMemoryConfig",
+    "InklingConfig",
     "KVDtypeMode",
+    "LayerExecution",
     "ModelConfig",
     "ModelSourceConfig",
     "ModelTrustPolicy",
@@ -176,6 +180,7 @@ _EXPORTS = {
         "WeightPlacementMode",
         "WeightResidencyMode",
     ),
+    "inkling": ("INKLING2_LOOP_ARCHITECTURE", "InklingConfig", "LayerExecution"),
     "model": (
         "DualChunkAttentionConfig",
         "ModelConfig",

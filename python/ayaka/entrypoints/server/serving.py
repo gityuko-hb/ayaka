@@ -430,6 +430,8 @@ class Serving(PromptPreparation):
             return None
         if not starts_inside and not open_ids:
             return None
+        if fmt.messages is not None and fmt.messages.message.token_id is not None:
+            open_ids = (fmt.messages.message.token_id, *open_ids)
         return ReasoningBudget(
             max_reasoning_tokens=max_tokens,
             open_token_ids=open_ids,
@@ -480,6 +482,8 @@ class Serving(PromptPreparation):
             )
         if tools_in_prompt and not tools:
             sampling = self._stop_at_tool_call(sampling)
+        if self.output_format.messages is not None and not raw_tokens:
+            sampling = replace(sampling, skip_special_tokens=False)
         request_id = RequestId(f"ayaka-{public_id}")
         request = GenerateRequest(
             request_id=request_id,

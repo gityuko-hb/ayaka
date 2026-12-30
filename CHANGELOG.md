@@ -14,6 +14,14 @@
 - `--pruned-head` (`DeviceConfig.pruned_head`, off by default): the CUDA graph that decodes one greedy request reads a
   4-bit index of a BF16 output head, and in full only the rows that could still win. The token is the one the dense
   head gives. The index takes a little more than a quarter of the head, and the memory plan counts it.
+- Inkling 2 Loop checkpoints (`Inkling2LoopForConditionalGeneration`, such as Inkling 2 Mini), read as published:
+  NVFP4 and MXFP8 experts stay packed in memory and are unpacked where a step needs them. The looped layers share their
+  weights and keep caches per run. PNG images go through the vision tower. Experts can stay in host RAM
+  (`--paged-expert-slots`). Checked against `transformers` 5.27.1 with a tiny checkpoint on the CPU; no GPU has run it
+  yet, so decode steps are not captured in CUDA graphs unless `--cuda-graph` is given. Speculative decoding (the
+  checkpoint's own draft model included), SealKV and fp16 are not supported and say so.
+- `--reasoning-parser inkling` and `--tool-call-parser inkling` for models that write their turns as marked messages, and
+  `SamplingParams.skip_special_tokens` (on by default), which that format turns off.
 - Qwen2 and Qwen2.5 checkpoints (`Qwen2ForCausalLM`). A model whose sliding window is shorter than its trained context
   is served up to the window, because windowed attention is not implemented; `ayaka plan` shows the shorter context.
 - Qwen3 checkpoints (`Qwen3ForCausalLM`), whose `<think>` reasoning and `<tool_call>` calls go through the `think` and

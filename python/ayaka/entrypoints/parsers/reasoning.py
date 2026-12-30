@@ -12,7 +12,7 @@ boundary and re-emits the tool marker as answer text so downstream tool parsing 
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from ayaka.entrypoints.parsers.markers import Marker, MarkerScanner
 
@@ -21,7 +21,44 @@ if TYPE_CHECKING:
 
     from ayaka.entrypoints.parsers.formats import ReasoningFormat
 
-__all__ = ["ReasoningParser"]
+__all__ = ["ReasoningParser", "ReasoningParserLike"]
+
+
+class ReasoningParserLike(Protocol):
+    """What the output parser needs of the part that separates reasoning from the answer."""
+
+    @property
+    def framed(self) -> bool:
+        """Whether the output cannot be read without it, reasoning or not: every part of it is
+        marked, the answer too."""
+        ...
+
+    @property
+    def inside(self) -> bool:
+        """Whether the output is inside reasoning now."""
+        ...
+
+    @property
+    def answer_tokens(self) -> tuple[int, ...]:
+        """The ids of the last noted fragment that belong to the answer."""
+        ...
+
+    @property
+    def last_reasoning_tokens(self) -> int:
+        """Reasoning tokens in the last noted fragment."""
+        ...
+
+    def note_tokens(self, token_ids: Iterable[int]) -> None:
+        """Record the token ids of the next piece of text, before feeding the text."""
+        ...
+
+    def feed(self, text: str) -> list[tuple[bool, str]]:
+        """Take the next piece of text; return ``(is_reasoning, text)`` pieces."""
+        ...
+
+    def finish(self) -> list[tuple[bool, str]]:
+        """Release everything held back at the end of the output."""
+        ...
 
 
 class ReasoningParser:
@@ -34,6 +71,8 @@ class ReasoningParser:
         starts_inside_override: Optional request-scoped override for ``fmt.starts_inside``.
         previous_content: Optional assistant prefill text already emitted in the prompt.
     """
+
+    framed = False
 
     def __init__(
         self,

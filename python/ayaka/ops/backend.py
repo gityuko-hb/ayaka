@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from ayaka.ops.mla import MLAOps
     from ayaka.ops.moe import MoeOps
     from ayaka.ops.norm import NormOps
+    from ayaka.ops.relative_attention import RelativeAttentionOps
     from ayaka.ops.rope import RopeOps
     from ayaka.ops.sampling import SamplingOps
 
@@ -60,6 +61,7 @@ type FamilyName = Literal[
     "moe",
     "linear_attention",
     "mla",
+    "relative_attention",
 ]
 """One op family: a field of :class:`OpsBackend` and a key of :class:`BackendFamilies`."""
 
@@ -76,6 +78,7 @@ _FAMILIES: Final[tuple[FamilyName, ...]] = (
     "moe",
     "linear_attention",
     "mla",
+    "relative_attention",
 )
 
 #: The families a captured decode step may call.
@@ -99,6 +102,7 @@ class BackendFamilies(TypedDict, total=False):
     moe: MoeOps
     linear_attention: LinearAttentionOps
     mla: MLAOps
+    relative_attention: RelativeAttentionOps
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,6 +150,7 @@ class OpsBackend:
     moe: MoeOps
     linear_attention: LinearAttentionOps
     mla: MLAOps
+    relative_attention: RelativeAttentionOps
     providers: Mapping[FamilyName, str]
     graph_safe: bool = False
 
@@ -242,6 +247,7 @@ def load_backend(
         moe=cast("MoeOps", chosen["moe"]),
         linear_attention=cast("LinearAttentionOps", chosen["linear_attention"]),
         mla=cast("MLAOps", chosen["mla"]),
+        relative_attention=cast("RelativeAttentionOps", chosen["relative_attention"]),
         providers=MappingProxyType(providers),
         graph_safe=cuda_graph,
     )
@@ -345,6 +351,7 @@ def _load_torch() -> BackendFamilies:
         mla,
         moe,
         norm,
+        relative_attention,
         rope,
         sampling,
     )
@@ -361,6 +368,7 @@ def _load_torch() -> BackendFamilies:
         "moe": moe,
         "linear_attention": linear_attention,
         "mla": mla,
+        "relative_attention": relative_attention,
     }
 
 
