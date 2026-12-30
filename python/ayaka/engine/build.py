@@ -462,6 +462,27 @@ def _resolve_dca_graphs(config: EngineConfig, model: ModelConfig) -> EngineConfi
     return replace(config, device=replace(config.device, cuda_graph=False))
 
 
+def _resolve_sealkv_graphs(config: EngineConfig, model: ModelConfig) -> EngineConfig:
+    """SealKV Tiered and Inkling 2 SealKV relative attention inspect lengths on the host."""
+    if not config.device.uses_cuda_graph:
+        return config
+    from ayaka.kvcache.sealkv import SEALKV_CODECS
+
+    needs_eager = config.cache.sealkv_tiered or (
+        model.inkling is not None and config.cache.kv_dtype in SEALKV_CODECS
+    )
+    if not needs_eager:
+        return config
+    if config.device.cuda_graph is True:
+        raise ConfigError(
+            "device.cuda_graph",
+            "GRAPH_INCOMPATIBLE",
+            "SealKV Tiered / Inkling 2 SealKV attention requires eager execution. "
+            "Pass --no-cuda-graph.",
+        )
+    return replace(config, device=replace(config.device, cuda_graph=False))
+
+
 def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupProfile | None]:
     """The plan, the ops backend, pre-plan torch bytes, and any loaded start-up profile."""
     from ayaka.model_loader.loader import describe_model, read_model_config, stored_weights
@@ -469,6 +490,7 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
     config = placement_config(config)
     raw_model_config = read_model_config(config.source)
     config = _resolve_dca_graphs(config, raw_model_config)
+    config = _resolve_sealkv_graphs(config, raw_model_config)
     device = config.device
     found = _open_device(config)
     info, baseline, ops = found.info, found.baseline, found.ops

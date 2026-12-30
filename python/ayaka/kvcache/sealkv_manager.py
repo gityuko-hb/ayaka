@@ -27,7 +27,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
 
-from ayaka.core.errors import CapacityError
+from ayaka.core.errors import CapacityError, UnsupportedFeatureError
 from ayaka.core.types import KVLayoutKind
 from ayaka.kvcache.blocks import BlockPool
 from ayaka.kvcache.prefix.hash_cache import HashPrefixCache
@@ -51,7 +51,6 @@ from ayaka.ops.sealkv_tiered import (
     empty_partial,
     finalize_partial,
     merge_partials_fp32,
-    partial_from_scores,
 )
 from ayaka.utils.math_utils import div_ceil
 from ayaka.utils.torch_utils import require_torch
@@ -2568,36 +2567,86 @@ def _hot_partial_relative(
     row_pos: Tensor,
     *,
     scale: float,
+    q_tile: int = 64,
+    k_tile: int = 256,
 ) -> PartialAttentionState:
-    """FP32 partial attention state with learned relative bias ``(dist < extent)``."""
+    """Tiled GQA FP32 partial attention with relative bias ``(dist < extent)``.
+
+    Never materializes ``[R, H, T, D]``: tiles over queries and keys with branchless
+    FP32 online-softmax accumulation and keeps K/V in native KV-head layout ``[tk, Hkv, D]``.
+    """
     torch = require_torch(capability="sealkv")
     num_rows, num_heads, head_dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
-    if tok_pos.numel() == 0:
+    t_hot = int(tok_pos.shape[0])
+    if num_rows == 0 or t_hot == 0:
         return empty_partial(num_rows, num_heads, head_dim, device=q.device)
     h_kv = int(k_hot.shape[1])
     group_size = num_heads // h_kv
-    t_hot = int(tok_pos.shape[0])
-
-    rp = row_pos.to(device=q.device, dtype=torch.int64)[:, None]  # [R, 1]
-    tp = tok_pos.to(device=q.device, dtype=torch.int64)[None, :]  # [1, T]
-    dist = rp - tp
-    causal = dist >= 0
-
-    qf = q.float().reshape(num_rows, h_kv, group_size, head_dim) * scale
-    scores = torch.einsum("rhgd,thd->rhgt", qf, k_hot.float()).reshape(num_rows, num_heads, t_hot)
-
     extent = int(rel_profile.shape[1])
-    if extent > 0:
-        bias_core = torch.matmul(rel_states.float(), rel_profile.float())  # [R, H, extent]
-        bias = torch.nn.functional.pad(bias_core, (0, 1))  # trailing zero for dist >= extent
-        idx = dist.clamp(0, extent)[:, None, :].expand(num_rows, num_heads, t_hot)
-        scores = scores + bias.gather(-1, idx)
+    tp_all = tok_pos.to(device=q.device, dtype=torch.int64)
+    rp_all = row_pos.to(device=q.device, dtype=torch.int64)
+    rel_prof_f = rel_profile.float() if extent > 0 else None
 
-    scores = torch.where(causal[:, None, :], scores, torch.full_like(scores, float("-inf")))
-    v_exp = (
-        v_hot.float().repeat_interleave(group_size, dim=1).unsqueeze(0).expand(num_rows, -1, -1, -1)
-    )
-    return partial_from_scores(scores, v_exp.transpose(1, 2).contiguous())
+    u_out = torch.empty((num_rows, num_heads, head_dim), dtype=torch.float32, device=q.device)
+    m_out = torch.empty((num_rows, num_heads), dtype=torch.float32, device=q.device)
+    l_out = torch.empty((num_rows, num_heads), dtype=torch.float32, device=q.device)
+
+    for q0 in range(0, num_rows, q_tile):
+        q1 = min(num_rows, q0 + q_tile)
+        rq = q1 - q0
+        qf = q[q0:q1].float().reshape(rq, h_kv, group_size, head_dim) * scale
+        rp = rp_all[q0:q1, None]  # [rq, 1]
+        bias_tile = (
+            torch.nn.functional.pad(torch.matmul(rel_states[q0:q1].float(), rel_prof_f), (0, 1))
+            if rel_prof_f is not None
+            else None
+        )
+
+        m_acc = torch.full((rq, num_heads), float("-inf"), dtype=torch.float32, device=q.device)
+        l_acc = torch.zeros((rq, num_heads), dtype=torch.float32, device=q.device)
+        u_acc = torch.zeros((rq, num_heads, head_dim), dtype=torch.float32, device=q.device)
+
+        for k0 in range(0, t_hot, k_tile):
+            k1 = min(t_hot, k0 + k_tile)
+            tk = k1 - k0
+            kf = k_hot[k0:k1].float()  # [tk, h_kv, D]
+            vf = v_hot[k0:k1].float()  # [tk, h_kv, D]
+            dist = rp - tp_all[None, k0:k1]  # [rq, tk]
+            causal = dist >= 0
+
+            scores = torch.einsum("rhgd,thd->rhgt", qf, kf).reshape(rq, num_heads, tk)
+            if bias_tile is not None:
+                idx = dist.clamp(0, extent)[:, None, :].expand(rq, num_heads, tk)
+                scores = scores + bias_tile.gather(-1, idx)
+            scores = scores.masked_fill(~causal[:, None, :], float("-inf"))
+
+            m_blk = scores.amax(dim=-1)
+            fin_blk = torch.isfinite(m_blk)
+            m_new = torch.maximum(m_acc, m_blk)
+            fin_new = torch.isfinite(m_new)
+            safe_m_new = torch.where(fin_new, m_new, torch.zeros_like(m_new))
+            alpha = torch.where(
+                fin_new & torch.isfinite(m_acc),
+                (m_acc - safe_m_new).exp(),
+                torch.zeros_like(m_new),
+            )
+            w_blk = torch.where(
+                fin_blk.unsqueeze(-1),
+                (scores - safe_m_new.unsqueeze(-1)).exp(),
+                torch.zeros_like(scores),
+            )
+            u_blk = torch.einsum(
+                "rhgt,thd->rhgd", w_blk.reshape(rq, h_kv, group_size, tk), vf
+            ).reshape(rq, num_heads, head_dim)
+            u_acc = u_acc * alpha.unsqueeze(-1) + u_blk
+            l_acc = l_acc * alpha + w_blk.sum(dim=-1)
+            m_acc = torch.where(l_acc > 0.0, safe_m_new, torch.full_like(m_new, float("-inf")))
+
+        u_out[q0:q1] = u_acc
+        m_out[q0:q1] = m_acc
+        l_out[q0:q1] = l_acc
+
+    return PartialAttentionState(u=u_out, m=m_out, l=l_out)
 
 
 def _unseal_cold_groups_for_request(
@@ -3005,6 +3054,12 @@ class SealKVStepAdapter:
           ``sinks`` in FP32 online softmax.
         """
         torch = require_torch(capability="sealkv")
+        if self.graph_mode or (q.is_cuda and torch.cuda.is_current_stream_capturing()):
+            raise UnsupportedFeatureError(
+                "SealKV relative attention inspects sequence lengths on the host and cannot be "
+                "captured in a CUDA graph; pass --no-cuda-graph",
+                context={"features": ("sealkv", "cuda_graph")},
+            )
         pool_idx = self.layer_id_to_idx[layer_id]
         tier = self.tiered
         extent = int(rel_profile.shape[1])
@@ -3048,6 +3103,9 @@ class SealKVStepAdapter:
                 k_near, v_near, t_near = _unseal_cold_groups_for_request(
                     self.pool, tier, pool_idx, near_entries, q.device
                 )
+                near_reads = int(row_idx.numel()) * self.pool.spec.num_kv_heads * len(near_entries)
+                tier.groups_requested_total += near_reads
+                tier.groups_read_total += near_reads
                 near_part = _hot_partial_relative(
                     q_b, rel_b, rel_profile, k_near, v_near, t_near, r_pos, scale=scale
                 )

@@ -218,3 +218,216 @@ def test_sealkv_tiered_inkling2_relative_attention_gpu(read_mode: ReadMode) -> N
     if not torch.cuda.is_available():
         pytest.skip("CUDA device required")
     _run_sealkv_tiered_relative_parity("cuda", read_mode)
+
+
+@pytest.mark.unit
+def test_hot_partial_relative_tiled_matches_dense_reference() -> None:
+    """F10: tiled GQA online-softmax matches exact FP32 dense reference incl. empty rows."""
+    from ayaka.kvcache.sealkv_manager import _hot_partial_relative
+
+    torch.manual_seed(123)
+    num_rows, h_q, h_kv, head_dim, d_rel, t_hot, extent = 140, 8, 2, 32, 4, 300, 128
+    scale = head_dim**-0.5
+    q = torch.randn(num_rows, h_q, head_dim, dtype=torch.bfloat16)
+    rel_states = torch.randn(num_rows, h_q, d_rel)
+    rel_profile = torch.randn(d_rel, extent) * 0.25
+    k = torch.randn(t_hot, h_kv, head_dim)
+    v = torch.randn(t_hot, h_kv, head_dim)
+    tok_pos = torch.arange(10, 10 + t_hot, dtype=torch.int64)
+    # Include rows strictly before tok_pos[0] (all-masked -> l == 0, m == -inf).
+    row_pos = torch.cat(
+        (torch.tensor([0, 5]), torch.linspace(10, 10 + t_hot - 1, num_rows - 2).long())
+    )
+    sinks = torch.randn(num_rows, h_q)
+
+    part = _hot_partial_relative(
+        q, rel_states, rel_profile, k, v, tok_pos, row_pos, scale=scale, q_tile=32, k_tile=64
+    )
+    assert torch.isfinite(part.u).all()
+    assert (part.l[:2] == 0.0).all()
+    assert torch.isneginf(part.m[:2]).all()
+
+    # Compare non-empty rows against exact dense FP32 reference.
+    merged = merge_partials_fp32((part,), sinks=sinks)
+    got = (merged.u / merged.l.unsqueeze(-1))[2:]
+    k_exp = k.float().repeat_interleave(h_q // h_kv, dim=1)
+    v_exp = v.float().repeat_interleave(h_q // h_kv, dim=1)
+    scores = torch.einsum("rhd,thd->rht", q[2:].float() * scale, k_exp)
+    dist = row_pos[2:, None] - tok_pos[None, :]
+    bias = torch.nn.functional.pad(
+        torch.matmul(rel_states[2:].float(), rel_profile.float()), (0, 1)
+    )
+    scores = scores + bias.gather(-1, dist.clamp(0, extent)[:, None, :].expand(-1, h_q, -1))
+    scores = scores.masked_fill((dist < 0)[:, None, :], float("-inf"))
+    probs = torch.softmax(torch.cat((scores, sinks[2:].float().unsqueeze(-1)), dim=-1), dim=-1)[
+        ..., :-1
+    ]
+    want = torch.einsum("rht,thd->rhd", probs, v_exp)
+    torch.testing.assert_close(got, want, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.gpu
+def test_hot_partial_relative_memory_bounded_on_gpu() -> None:
+    """F10: Inkling shape n=2048 stays well under 512 MiB (was 48 GiB materialized V)."""
+    from ayaka.kvcache.sealkv_manager import _hot_partial_relative
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    n = 2048
+    q = torch.zeros((n, 24, 128), device="cuda", dtype=torch.bfloat16)
+    k = torch.zeros((n, 8, 128), device="cuda")
+    rp = torch.arange(n, device="cuda")
+    res = _hot_partial_relative(
+        q,
+        torch.zeros((n, 24, 16), device="cuda"),
+        torch.zeros((16, 1024), device="cuda"),
+        k,
+        k,
+        rp,
+        rp,
+        scale=0.125,
+    )
+    torch.cuda.synchronize()
+    peak_mib = torch.cuda.max_memory_allocated() / 2**20
+    assert res.u.shape == (n, 24, 128)
+    assert peak_mib < 512.0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("rel_extent", [192, 1024])
+@pytest.mark.parametrize("read_mode", ["full", "guard", "tail"])
+def test_sealkv_tiered_relative_counts_near_and_far_groups(
+    rel_extent: int, read_mode: ReadMode
+) -> None:
+    """F12: near-only (rel_extent=1024) and mixed (rel_extent=192) count all cold reads."""
+    torch.manual_seed(2026)
+    device = torch.device("cpu")
+    h_q, h_kv, head_dim, d_rel = 4, 2, 64, 4
+    scale = head_dim**-0.5
+    prompt_len = 576
+    spec = SealKVSpec(
+        num_layers=1,
+        num_kv_heads=h_kv,
+        head_dim=head_dim,
+        dtype=DType.FP32,
+        layout=KVLayoutKind.NHD,
+        codec="sealkv_k4v2",
+        sink_blocks=4,
+        window_blocks=4,
+    )
+    pool = SealKVPool(spec, num_raw_blocks=64, num_sealed_blocks=64, device=device)
+    mgr = SealKVSessionManager(pool, model_id="test/inkling2-f12", enable_prefix_cache=True)
+    mgr.attach_tiered(
+        directory=GroupDirectory(32),
+        host_store=ActiveColdSlabStore(
+            spec, max_slots=32, max_batch=2, max_stage_groups=4, device=device
+        ),
+        index_pool=GroupIndexPool(spec, max_slots=32, layout="guard_box4", device=device),
+        group_budget=1,
+        read_mode=read_mode,
+        guard_policy="calibrated",
+        guard_eps=0.02,
+    )
+    for req_id in ("req-f12-a", "req-f12-b"):
+        mgr.register_pending(req_id, list(range(100, 100 + prompt_len)))
+    k_all = torch.randn(2, prompt_len + 1, h_kv, head_dim)
+    v_all = torch.randn(2, prompt_len + 1, h_kv, head_dim)
+    rel_profile = torch.randn(d_rel, rel_extent) * 0.5
+    pos = 0
+    while pos < prompt_len:
+        end = min(prompt_len, pos + 128)
+        rows = end - pos
+        for idx, req_id in enumerate(("req-f12-a", "req-f12-b")):
+            view = mgr.make_step_view(
+                [req_id],
+                {0: 0},
+                [end],
+                torch.zeros(rows, dtype=torch.int32),
+                torch.arange(pos, end, dtype=torch.int32),
+                is_decode=False,
+            )
+            view.store_raw(0, k_all[idx, pos:end], v_all[idx, pos:end])
+            view.attend_relative(
+                0,
+                torch.randn(rows, h_q, head_dim),
+                torch.randn(rows, h_q, d_rel),
+                rel_profile,
+                torch.randn(rows, h_q),
+                torch.empty(rows, h_q, head_dim),
+                scale=scale,
+            )
+            mgr.seal_eligible(req_id, computed_tokens=end)
+        pos = end
+    # Batched multi-request decode with two requests sharing the step.
+    for req_id in ("req-f12-a", "req-f12-b"):
+        mgr.append_tokens(req_id, [999])
+    view_d = mgr.make_step_view(
+        ["req-f12-a", "req-f12-b"],
+        {0: 0},
+        [prompt_len + 1, prompt_len + 1],
+        torch.tensor([0, 1], dtype=torch.int32),
+        torch.tensor([prompt_len, prompt_len], dtype=torch.int32),
+        is_decode=True,
+    )
+    view_d.store_raw(0, k_all[:, prompt_len], v_all[:, prompt_len])
+    view_d.attend_relative(
+        0,
+        torch.randn(2, h_q, head_dim),
+        torch.randn(2, h_q, d_rel),
+        rel_profile,
+        torch.randn(2, h_q),
+        torch.empty(2, h_q, head_dim),
+        scale=scale,
+    )
+    stats = mgr.tiered_stats()
+    # Both extents must count every cold group requested/read per request (2 * 518 = 1036 for full).
+    if read_mode == "full":
+        assert stats.groups_requested_total == 1036
+        assert stats.groups_read_total == 1036
+    else:
+        assert stats.groups_requested_total == 1036
+        assert 0 < stats.groups_read_total <= stats.groups_requested_total
+    assert stats.h2d_bytes_total > 0
+    for req_id in ("req-f12-a", "req-f12-b"):
+        mgr.release(req_id)
+
+
+@pytest.mark.unit
+def test_sealkv_tiered_inkling2_rejects_explicit_cuda_graph(tmp_path: Any) -> None:
+    """F11: plan_engine rejects explicit cuda_graph=True and auto-disables cuda_graph=None."""
+    from ayaka.configs.cache import CacheConfig
+    from ayaka.configs.device import DeviceConfig
+    from ayaka.configs.engine import EngineConfig
+    from ayaka.configs.host_memory import HostMemoryConfig
+    from ayaka.configs.model_source import ModelSourceConfig
+    from ayaka.configs.scheduler import SchedulerConfig
+    from ayaka.core.errors import ConfigError
+    from ayaka.engine.build import _resolve_sealkv_graphs
+    from ayaka.model_loader.loader import read_model_config
+    from inkling_support import write_checkpoint
+
+    write_checkpoint(tmp_path)
+    model_cfg = read_model_config(ModelSourceConfig(str(tmp_path)))
+
+    def make_cfg(graph: bool | None) -> EngineConfig:
+        return EngineConfig(
+            source=ModelSourceConfig(str(tmp_path)),
+            device=DeviceConfig(
+                device="cuda", dtype=DType.BF16, cuda_graph=graph, graph_buckets=(1,)
+            ),
+            host_memory=HostMemoryConfig(weight_placement="off"),
+            cache=CacheConfig(
+                block_size=16,
+                kv_dtype="sealkv_k4v2",
+                sealkv_tiered=True,
+                sealkv_group_budget=2,
+            ),
+            scheduler=SchedulerConfig(max_running=1, max_tokens_per_step=64),
+        )
+
+    with pytest.raises(ConfigError, match=r"GRAPH_INCOMPATIBLE|eager execution"):
+        _resolve_sealkv_graphs(make_cfg(True), model_cfg)
+    resolved = _resolve_sealkv_graphs(make_cfg(None), model_cfg)
+    assert resolved.device.cuda_graph is False
