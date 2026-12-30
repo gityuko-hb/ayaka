@@ -288,3 +288,70 @@ def test_quant_kl_long_range_critical_token_metrics() -> None:
     assert crit["top1_agreement"] == 0.0
     assert crit["margin_flip_rate"] == 1.0
     assert crit["mean_kl_nats"] > metrics["mean_kl_nats"] * 5.0
+
+
+def test_compare_quality_reports_rejects_incomplete_or_mismatched_reports() -> None:
+    mod = _load_harness()
+    cases = [
+        {
+            "case_id": str(i),
+            "task_kind": "negation_state_tracking",
+            "exact_match": True,
+            "context_len": 4096,
+        }
+        for i in range(5)
+    ]
+    cmp_missing = mod.compare_quality_reports({"cases": cases}, {"cases": cases[:1]})
+    assert cmp_missing["integrity_ok"] is False
+    assert cmp_missing["passed"] is False
+    assert len(cmp_missing["missing_cases"]) == 4
+
+    cmp_unexpected = mod.compare_quality_reports({"cases": cases[:2]}, {"cases": cases[:3]})
+    assert cmp_unexpected["integrity_ok"] is False
+    assert cmp_unexpected["passed"] is False
+    assert len(cmp_unexpected["unexpected_cases"]) == 1
+
+    cmp_dup = mod.compare_quality_reports(
+        {"cases": cases[:2]}, {"cases": [cases[0], cases[0], cases[1]]}
+    )
+    assert cmp_dup["integrity_ok"] is False
+    assert cmp_dup["passed"] is False
+    assert len(cmp_dup["duplicate_candidate_cases"]) == 1
+
+    mismatch_cand = [dict(c) for c in cases[:2]]
+    mismatch_cand[0]["task_kind"] = "multi_needle"
+    cmp_meta = mod.compare_quality_reports({"cases": cases[:2]}, {"cases": mismatch_cand})
+    assert cmp_meta["integrity_ok"] is False
+    assert cmp_meta["passed"] is False
+    assert cmp_meta["metadata_mismatches"]
+
+    failed_cand = [dict(c) for c in cases[:2]]
+    failed_cand[1]["status"] = "timeout"
+    cmp_fail = mod.compare_quality_reports({"cases": cases[:2]}, {"cases": failed_cand})
+    assert cmp_fail["integrity_ok"] is False
+    assert cmp_fail["passed"] is False
+    assert len(cmp_fail["candidate_failed_cases"]) == 1
+
+
+def test_score_quality_case_is_strict_and_separates_relaxed() -> None:
+    mod = _load_harness()
+    c_neg = mod.QualityCase("17", "negation_state_tracking", 17, 0.5, "", "DISABLED:0")
+    matched, valid = mod._score_quality_case(c_neg, "DISABLED:0 was wrong. Final answer ENABLED:12")
+    assert matched is False
+    assert valid is None
+    assert (
+        mod.score_quality_case_relaxed(c_neg, "DISABLED:0 was wrong. Final answer ENABLED:12")
+        is True
+    )
+
+    # Completed <think>...</think> reasoning block is stripped cleanly.
+    assert mod._score_quality_case(c_neg, "<think>checking policy</think>\nDISABLED:0") == (
+        True,
+        None,
+    )
+
+    c_json = mod.QualityCase("18", "numeric_table_copy", 18, 0.5, "", '{"x":1}')
+    assert mod._score_quality_case(c_json, '{"x":1} trailing junk') == (False, False)
+    assert mod._score_quality_case(c_json, '{"x":true}') == (False, True)
+    assert mod._score_quality_case(c_json, '```json\n{"x":1}\n```') == (True, True)
+    assert mod._score_quality_case(c_json, '{"x":1}') == (True, True)

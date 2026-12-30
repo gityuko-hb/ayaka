@@ -37,13 +37,17 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import hashlib
 import json
 import math
+import os
 import random
 import re
+import resource
 import shlex
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -73,10 +77,217 @@ ALL_TASK_GROUPS: tuple[TaskGroup, ...] = (
     "long_doc_financial_audit",
 )
 
+type IsolationMode = Literal["strict", "trusted_local"]
+
 _ALLOWED_CMD_BINS = frozenset({"python", "python3", "pytest", "node"})
 _MAX_CMD_OUTPUT_CHARS = 8192
 _MAX_READ_CHARS = 32768
+_MAX_SUBPROCESS_FSIZE_BYTES = 32 * 1024 * 1024
+_MAX_SUBPROCESS_DATA_BYTES = 2 * 1024 * 1024 * 1024
+_MAX_SUBPROCESS_OPEN_FILES = 256
 _POLICY_HEADER = "# AYAKA-POLICY: STRICT-V1"
+_FAILED_TASK_STATUSES = frozenset({"timeout", "error", "verifier_error", "isolation_blocked"})
+
+
+class SandboxIsolationError(RuntimeError):
+    """Raised when ``strict`` isolation cannot guarantee OS filesystem/network confinement."""
+
+
+@dataclass(frozen=True, slots=True)
+class IsolatedCmdResult:
+    """Outcome of one isolated subprocess invocation."""
+
+    returncode: int
+    stdout: str
+    stderr: str
+    timed_out: bool = False
+    truncated: bool = False
+
+
+def _detect_os_isolator() -> str | None:
+    """Return ``'bwrap'`` if usable bubblewrap OS isolation is available, else ``None``."""
+    bwrap = shutil.which("bwrap")
+    if bwrap is None:
+        return None
+    probe = [
+        bwrap,
+        "--unshare-all",
+        "--clearenv",
+        "--die-with-parent",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",  # noqa: S108 - private ephemeral tmpfs mount inside bwrap namespace
+    ]
+    for path_str in ("/bin", "/lib", "/lib64", "/sbin"):
+        if Path(path_str).exists():
+            probe.extend(["--ro-bind", path_str, path_str])
+    probe.extend(["--", "/bin/true"])
+    try:
+        res = subprocess.run(  # noqa: S603 - fixed bubblewrap capability probe
+            probe,
+            capture_output=True,
+            timeout=5.0,
+            check=False,
+        )
+        return bwrap if res.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _minimal_subprocess_env(tmp_dir: Path, *, exe_dir: Path | None = None) -> dict[str, str]:
+    """Construct a minimal secret-free environment for sandboxed/verifier subprocesses."""
+    path_parts = ["/usr/local/bin", "/usr/bin", "/bin"]
+    if exe_dir is not None:
+        exe_str = str(exe_dir)
+        if exe_str not in path_parts:
+            path_parts.insert(0, exe_str)
+    tmp_str = str(tmp_dir)
+    return {
+        "PATH": ":".join(path_parts),
+        "HOME": tmp_str,
+        "TMPDIR": tmp_str,
+        "TEMP": tmp_str,
+        "TMP": tmp_str,
+        "PYTHONNOUSERSITE": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONHASHSEED": "0",
+        "LC_ALL": "C.UTF-8",
+        "NO_PROXY": "*",
+        "no_proxy": "*",
+    }
+
+
+def _apply_posix_limits(timeout_s: float) -> None:
+    """Apply best-effort per-process CPU, file-size, open-file, and heap limits."""
+    cpu_lim = max(1, math.ceil(timeout_s) + 1)
+    resource.setrlimit(resource.RLIMIT_CPU, (cpu_lim, cpu_lim))
+    resource.setrlimit(
+        resource.RLIMIT_FSIZE, (_MAX_SUBPROCESS_FSIZE_BYTES, _MAX_SUBPROCESS_FSIZE_BYTES)
+    )
+    resource.setrlimit(
+        resource.RLIMIT_NOFILE, (_MAX_SUBPROCESS_OPEN_FILES, _MAX_SUBPROCESS_OPEN_FILES)
+    )
+    # Cap heap data segment (avoids breaking virtual mmap reservations in Python/Node).
+    with_data = getattr(resource, "RLIMIT_DATA", None)
+    if with_data is not None:
+        with contextlib.suppress(OSError, ValueError):
+            resource.setrlimit(with_data, (_MAX_SUBPROCESS_DATA_BYTES, _MAX_SUBPROCESS_DATA_BYTES))
+
+
+def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
+    """Terminate an isolated subprocess and all descendants in its session."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        with contextlib.suppress(OSError):
+            proc.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=5.0)
+
+
+def _run_isolated_subprocess(
+    argv: Sequence[str],
+    *,
+    cwd: Path,
+    timeout_s: float,
+    isolation_mode: IsolationMode = "strict",
+    max_output_bytes: int = _MAX_CMD_OUTPUT_CHARS,
+) -> IsolatedCmdResult:
+    """Run ``argv`` inside an isolated environment with process-group cleanup and limits.
+
+    In ``strict`` mode, requires working OS filesystem/network isolation (``bwrap``); if
+    unavailable, fails closed by raising :class:`SandboxIsolationError`.
+    In ``trusted_local`` mode (intended strictly for trusted local unit-test fixtures), strips
+    parent environment secrets, applies POSIX rlimits, spawns a new session, and enforces
+    output/timeout bounds without claiming OS filesystem/network isolation.
+    """
+    if isolation_mode not in ("strict", "trusted_local"):
+        raise ValueError(f"unsupported isolation_mode: {isolation_mode!r}")
+
+    cwd_resolved = cwd.resolve()
+    exe_parent = Path(argv[0]).resolve().parent if argv else None
+    sandbox_tmp = cwd_resolved / ".ayaka_tmp"
+    sandbox_tmp.mkdir(parents=True, exist_ok=True)
+    clean_env = _minimal_subprocess_env(
+        Path("/work/.ayaka_tmp") if isolation_mode == "strict" else sandbox_tmp,
+        exe_dir=exe_parent,
+    )
+
+    run_argv = list(argv)
+    run_cwd = str(cwd_resolved)
+    if isolation_mode == "strict":
+        bwrap = _detect_os_isolator()
+        if bwrap is None:
+            raise SandboxIsolationError(
+                "strict agent isolation requires bubblewrap (bwrap) with user/net/mount "
+                "namespaces, which is unavailable on this host; refusing to execute untrusted "
+                "code on the host (use --isolation-mode trusted_local ONLY for trusted fixtures)"
+            )
+        bwrap_cmd = [
+            bwrap,
+            "--unshare-all",
+            "--clearenv",
+            "--die-with-parent",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",  # noqa: S108 - private ephemeral tmpfs mount inside bwrap namespace
+            "--bind",
+            str(cwd_resolved),
+            "/work",
+            "--chdir",
+            "/work",
+        ]
+        for path_str in ("/usr", "/bin", "/lib", "/lib64", "/sbin", "/etc/ld.so.cache"):
+            if Path(path_str).exists():
+                bwrap_cmd.extend(["--ro-bind", path_str, path_str])
+        for env_k, env_v in clean_env.items():
+            bwrap_cmd.extend(["--setenv", env_k, env_v])
+        bwrap_cmd.append("--")
+        bwrap_cmd.extend(run_argv)
+        run_argv = bwrap_cmd
+
+    proc = subprocess.Popen(  # noqa: S603 - explicit argv, shell=False, clean env
+        run_argv,
+        cwd=run_cwd,
+        env=clean_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+        preexec_fn=lambda: _apply_posix_limits(timeout_s),
+    )
+    try:
+        raw_out, raw_err = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc)
+        return IsolatedCmdResult(
+            returncode=-1,
+            stdout="",
+            stderr=f"command timed out after {timeout_s}s",
+            timed_out=True,
+        )
+    except BaseException:
+        _kill_process_group(proc)
+        raise
+
+    truncated = len(raw_out) > max_output_bytes or len(raw_err) > max_output_bytes
+    out_s = raw_out[:max_output_bytes].decode("utf-8", errors="replace")
+    err_s = raw_err[:max_output_bytes].decode("utf-8", errors="replace")
+    return IsolatedCmdResult(
+        returncode=int(proc.returncode),
+        stdout=out_s,
+        stderr=err_s,
+        timed_out=False,
+        truncated=truncated,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -217,11 +428,13 @@ class SandboxWorkspace:
         *,
         allowed_tools: Sequence[str] = tuple(_TOOL_SCHEMAS),
         cmd_timeout_s: float = 30.0,
+        isolation_mode: IsolationMode = "strict",
     ) -> None:
         self.root = root.resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.allowed_tools = tuple(allowed_tools)
         self.cmd_timeout_s = cmd_timeout_s
+        self.isolation_mode: IsolationMode = isolation_mode
 
     def resolve_path(self, rel_path: str) -> Path:
         """Resolve ``rel_path`` strictly inside ``self.root``; reject escapes."""
@@ -288,7 +501,7 @@ class SandboxWorkspace:
                 return self._run_sandboxed_cmd(str(args["command"]))
 
             return f"ERROR: unsupported tool {name!r}"
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, SandboxIsolationError) as exc:
             return f"ERROR: {exc}"
 
     def _run_sandboxed_cmd(self, command: str) -> str:
@@ -314,19 +527,17 @@ class SandboxWorkspace:
                 return "ERROR: node executable is not installed on PATH"
             argv[0] = node_bin
 
-        try:
-            proc = subprocess.run(  # noqa: S603 - allowlisted executable, shell=False
-                argv,
-                cwd=str(self.root),
-                capture_output=True,
-                text=True,
-                timeout=self.cmd_timeout_s,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
+        res = _run_isolated_subprocess(
+            argv,
+            cwd=self.root,
+            timeout_s=self.cmd_timeout_s,
+            isolation_mode=self.isolation_mode,
+            max_output_bytes=_MAX_CMD_OUTPUT_CHARS,
+        )
+        if res.timed_out:
             return f"ERROR: command timed out after {self.cmd_timeout_s}s"
-        combined = f"EXIT {proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-        if len(combined) > _MAX_CMD_OUTPUT_CHARS:
+        combined = f"EXIT {res.returncode}\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+        if res.truncated or len(combined) > _MAX_CMD_OUTPUT_CHARS:
             combined = combined[:_MAX_CMD_OUTPUT_CHARS] + "\n... [truncated]"
         return combined
 
@@ -414,22 +625,23 @@ def _build_group_a_task(*, browser_verify: bool = False) -> AgentTaskSpec:
         node_ok: bool | None = None
         node_err = ""
         node_bin = shutil.which("node")
+        iso_mode: IsolationMode = state.get("_isolation_mode", "strict")
         if node_bin is not None and inline_js:
-            with tempfile.NamedTemporaryFile(
-                "w", suffix=".js", encoding="utf-8", delete=False
-            ) as tmp:
-                tmp.write(inline_js)
-                tmp_js = Path(tmp.name)
+            tmp_js = ws / ".ayaka_check.js"
+            tmp_js.write_text(inline_js, encoding="utf-8")
             try:
-                proc = subprocess.run(  # noqa: S603 - local node syntax check
-                    [node_bin, "--check", str(tmp_js)],
-                    capture_output=True,
-                    text=True,
-                    timeout=15,
-                    check=False,
+                proc = _run_isolated_subprocess(
+                    [node_bin, "--check", tmp_js.name],
+                    cwd=ws,
+                    timeout_s=15.0,
+                    isolation_mode=iso_mode,
+                    max_output_bytes=4096,
                 )
-                node_ok = proc.returncode == 0
+                node_ok = (not proc.timed_out) and proc.returncode == 0
                 node_err = proc.stderr.strip()[:400]
+            except SandboxIsolationError as exc:
+                node_ok = False
+                node_err = str(exc)[:400]
             finally:
                 tmp_js.unlink(missing_ok=True)
 
@@ -623,26 +835,49 @@ def _build_group_b_task(*, repo_files: int = 24, seed: int = 17) -> AgentTaskSpe
             ")\n"
             "print(json.dumps(checks))\n"
         )
-        proc = subprocess.run(  # noqa: S603 - isolated verifier in temp workspace
-            [sys.executable, "-c", hidden_script],
-            cwd=str(ws),
-            capture_output=True,
-            text=True,
-            timeout=20,
-            check=False,
-        )
+        iso_mode: IsolationMode = state.get("_isolation_mode", "strict")
         checks: dict[str, bool] = {"public_test_untampered": untampered}
+        try:
+            proc = _run_isolated_subprocess(
+                [sys.executable, "-c", hidden_script],
+                cwd=ws,
+                timeout_s=20.0,
+                isolation_mode=iso_mode,
+                max_output_bytes=8192,
+            )
+        except SandboxIsolationError as exc:
+            checks["hidden_suite_ran"] = False
+            checks["isolation_available"] = False
+            return VerifierResult(False, checks, {"error": str(exc)[:400]})
+        if proc.timed_out:
+            checks["hidden_suite_ran"] = False
+            return VerifierResult(
+                False, checks, {"error": "hidden verifier timed out", "timed_out": True}
+            )
+        err_detail = proc.stderr.strip()[:400]
         if proc.returncode == 0 and proc.stdout.strip():
-            hidden = json.loads(proc.stdout.strip().splitlines()[-1])
+            last_line = proc.stdout.strip().splitlines()[-1]
+            try:
+                hidden = json.loads(last_line)
+            except json.JSONDecodeError as exc:
+                checks["hidden_suite_ran"] = False
+                return VerifierResult(
+                    False,
+                    checks,
+                    {"error": f"malformed verifier JSON: {exc}", "stderr": err_detail},
+                )
+            if not isinstance(hidden, dict):
+                checks["hidden_suite_ran"] = False
+                return VerifierResult(
+                    False,
+                    checks,
+                    {"error": "verifier JSON output must be an object", "stderr": err_detail},
+                )
             for k, v in hidden.items():
                 checks[str(k)] = bool(v)
         else:
             checks["hidden_suite_ran"] = False
-        return VerifierResult(
-            all(checks.values()),
-            checks,
-            {"stderr": proc.stderr.strip()[:400]},
-        )
+        return VerifierResult(all(checks.values()), checks, {"stderr": err_detail})
 
     return AgentTaskSpec(
         task_id=f"B_multifile_bugfix_{repo_files}f",
@@ -747,6 +982,8 @@ def _build_group_c_task(*, horizon_turns: int = 5, filler_kb: int = 2) -> AgentT
         # Runtime verify functional output + Rule 3 error prefix
         r3_err_prefix = False
         func_ok = False
+        verify_err = ""
+        iso_mode: IsolationMode = _state.get("_isolation_mode", "strict")
         fn_name = public_funcs[0].name if public_funcs else ""
         if fn_name:
             probe = (
@@ -765,18 +1002,31 @@ def _build_group_c_task(*, horizon_turns: int = 5, filler_kb: int = 2) -> AgentT
                 "    err_ok = str(exc).startswith('[AK_ERR] ')\n"
                 "print(json.dumps({'func_ok': func_ok, 'err_ok': err_ok}))\n"
             )
-            proc = subprocess.run(  # noqa: S603 - isolated runtime check
-                [sys.executable, "-c", probe],
-                cwd=str(ws),
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                res = json.loads(proc.stdout.strip().splitlines()[-1])
-                func_ok = bool(res["func_ok"])
-                r3_err_prefix = bool(res["err_ok"])
+            try:
+                proc = _run_isolated_subprocess(
+                    [sys.executable, "-c", probe],
+                    cwd=ws,
+                    timeout_s=15.0,
+                    isolation_mode=iso_mode,
+                    max_output_bytes=8192,
+                )
+            except SandboxIsolationError as exc:
+                verify_err = str(exc)[:400]
+            else:
+                if proc.timed_out:
+                    verify_err = "runtime verifier timed out"
+                elif proc.returncode == 0 and proc.stdout.strip():
+                    try:
+                        res = json.loads(proc.stdout.strip().splitlines()[-1])
+                        if isinstance(res, dict):
+                            func_ok = bool(res.get("func_ok"))
+                            r3_err_prefix = bool(res.get("err_ok"))
+                        else:
+                            verify_err = "runtime verifier JSON output must be an object"
+                    except json.JSONDecodeError as exc:
+                        verify_err = f"malformed verifier JSON: {exc}"
+                else:
+                    verify_err = proc.stderr.strip()[:400]
 
         rules = {
             "rule1_policy_header": r1_header,
@@ -791,10 +1041,13 @@ def _build_group_c_task(*, horizon_turns: int = 5, filler_kb: int = 2) -> AgentT
             "functional_summary_ok": func_ok,
             **rules,
         }
+        details: dict[str, Any] = {"src_file_count": len(src_files), "final_function": fn_name}
+        if verify_err:
+            details["error"] = verify_err
         return VerifierResult(
             all(checks.values()),
             checks,
-            {"src_file_count": len(src_files), "final_function": fn_name},
+            details,
             constraint_retention_rate=round(retention, 4),
         )
 
@@ -1182,6 +1435,7 @@ def run_single_task(
     max_tokens_per_turn: int = 2048,
     stream: bool = True,
     workspace_parent: Path | None = None,
+    isolation_mode: IsolationMode = "strict",
 ) -> TaskRunReport:
     """Execute one autonomous multi-turn task inside a fresh sandbox and verify it."""
     tools_payload = [_TOOL_SCHEMAS[name] for name in task.allowed_tools]
@@ -1198,103 +1452,155 @@ def run_single_task(
     loop_aborted = False
     status = "completed"
     step_counter = 0
+    total_wall_s = 0.0
+    verdict = VerifierResult(False, {"task_completed": False}, {})
 
     with tempfile.TemporaryDirectory(
         prefix=f"ayaka_agent_{task.task_id}_",
         dir=(str(workspace_parent) if workspace_parent is not None else None),
     ) as tmp_dir:
         ws_root = Path(tmp_dir)
-        state = task.setup_workspace(ws_root)
-        sandbox = SandboxWorkspace(ws_root, allowed_tools=task.allowed_tools)
         started = time.perf_counter()
+        try:
+            state = dict(task.setup_workspace(ws_root))
+            state["_isolation_mode"] = isolation_mode
+            sandbox = SandboxWorkspace(
+                ws_root, allowed_tools=task.allowed_tools, isolation_mode=isolation_mode
+            )
 
-        for turn_idx, user_prompt in enumerate(task.user_turns):
-            messages.append({"role": "user", "content": user_prompt})
-            recent_sigs: list[str] = []
+            for turn_idx, user_prompt in enumerate(task.user_turns):
+                messages.append({"role": "user", "content": user_prompt})
+                recent_sigs: list[str] = []
 
-            for _ in range(task.max_agent_steps):
-                msgs_snapshot = [dict(m) for m in messages]
-                content, tool_calls, usage, ttft_ms, wall_ms = _call_chat_completion(
-                    base_url,
-                    model,
-                    messages,
-                    tools_payload,
-                    headers=headers,
-                    timeout_s=timeout_s,
-                    max_tokens=max_tokens_per_turn,
-                    stream=stream,
-                )
-                sig = _action_signature(content, tool_calls)
-                unclosed = _has_unclosed_think(content)
-
-                assistant_msg: dict[str, Any] = {"role": "assistant", "content": content}
-                if tool_calls:
-                    assistant_msg["tool_calls"] = tool_calls
-                messages.append(assistant_msg)
-
-                valid_cnt = 0
-                invalid_cnt = 0
-                tool_results: list[dict[str, Any]] = []
-                for tc_i, tc in enumerate(tool_calls):
-                    tc_id = str(tc.get("id") or f"call_{step_counter}_{tc_i}")
-                    fn = tc.get("function") or {}
-                    t_name = str(fn.get("name") or "")
-                    t_raw_args = fn.get("arguments", "{}")
-                    ok, parsed_args, err = validate_tool_call(
-                        t_name, t_raw_args, task.allowed_tools
+                for _ in range(task.max_agent_steps):
+                    msgs_snapshot = [dict(m) for m in messages]
+                    content, tool_calls, usage, ttft_ms, wall_ms = _call_chat_completion(
+                        base_url,
+                        model,
+                        messages,
+                        tools_payload,
+                        headers=headers,
+                        timeout_s=timeout_s,
+                        max_tokens=max_tokens_per_turn,
+                        stream=stream,
                     )
-                    if ok:
-                        valid_cnt += 1
-                        tool_out = sandbox.execute_tool(t_name, parsed_args)
-                    else:
-                        invalid_cnt += 1
-                        tool_out = f"TOOL_SCHEMA_ERROR: {err}"
-                    tool_results.append(
-                        {"role": "tool", "tool_call_id": tc_id, "content": tool_out}
-                    )
+                    sig = _action_signature(content, tool_calls)
+                    unclosed = _has_unclosed_think(content)
 
-                step_traces.append(
-                    StepTrace(
-                        step_index=step_counter,
-                        user_turn_index=turn_idx,
-                        prompt_tokens=usage["prompt_tokens"],
-                        cached_tokens=usage["cached_tokens"],
-                        completion_tokens=usage["completion_tokens"],
-                        ttft_ms=round(ttft_ms, 2),
-                        wall_ms=round(wall_ms, 2),
-                        assistant_content=content,
-                        tool_calls=tool_calls,
-                        tool_calls_valid=valid_cnt,
-                        tool_calls_invalid=invalid_cnt,
-                        unclosed_think=unclosed,
-                        action_signature=sig,
-                        messages_before_step=msgs_snapshot,
-                    )
-                )
-                step_counter += 1
+                    assistant_msg: dict[str, Any] = {"role": "assistant", "content": content}
+                    if tool_calls:
+                        assistant_msg["tool_calls"] = tool_calls
+                    messages.append(assistant_msg)
 
-                if not tool_calls:
+                    valid_cnt = 0
+                    invalid_cnt = 0
+                    tool_results: list[dict[str, Any]] = []
+                    for tc_i, tc in enumerate(tool_calls):
+                        tc_id = str(tc.get("id") or f"call_{step_counter}_{tc_i}")
+                        fn = tc.get("function") or {}
+                        t_name = str(fn.get("name") or "")
+                        t_raw_args = fn.get("arguments", "{}")
+                        ok, parsed_args, err = validate_tool_call(
+                            t_name, t_raw_args, task.allowed_tools
+                        )
+                        if ok:
+                            valid_cnt += 1
+                            tool_out = sandbox.execute_tool(t_name, parsed_args)
+                        else:
+                            invalid_cnt += 1
+                            tool_out = f"TOOL_SCHEMA_ERROR: {err}"
+                        tool_results.append(
+                            {"role": "tool", "tool_call_id": tc_id, "content": tool_out}
+                        )
+
+                    step_traces.append(
+                        StepTrace(
+                            step_index=step_counter,
+                            user_turn_index=turn_idx,
+                            prompt_tokens=usage["prompt_tokens"],
+                            cached_tokens=usage["cached_tokens"],
+                            completion_tokens=usage["completion_tokens"],
+                            ttft_ms=round(ttft_ms, 2),
+                            wall_ms=round(wall_ms, 2),
+                            assistant_content=content,
+                            tool_calls=tool_calls,
+                            tool_calls_valid=valid_cnt,
+                            tool_calls_invalid=invalid_cnt,
+                            unclosed_think=unclosed,
+                            action_signature=sig,
+                            messages_before_step=msgs_snapshot,
+                        )
+                    )
+                    step_counter += 1
+
+                    if not tool_calls:
+                        break
+                    messages.extend(tool_results)
+                    recent_sigs.append(sig)
+                    if len(recent_sigs) >= 3 and len(set(recent_sigs[-3:])) == 1:
+                        loop_aborted = True
+                        status = "loop_aborted"
+                        break
+                else:
+                    status = "max_steps_reached"
+                if loop_aborted:
                     break
-                messages.extend(tool_results)
-                recent_sigs.append(sig)
-                if len(recent_sigs) >= 3 and len(set(recent_sigs[-3:])) == 1:
-                    loop_aborted = True
-                    status = "loop_aborted"
-                    break
-            else:
-                status = "max_steps_reached"
-            if loop_aborted:
-                break
 
-        total_wall_s = round(time.perf_counter() - started, 3)
-        verdict = task.verify_workspace(ws_root, state)
+            try:
+                verdict = task.verify_workspace(ws_root, state)
+                if verdict.details.get("timed_out"):
+                    status = "timeout"
+            except (TimeoutError, subprocess.TimeoutExpired) as exc:
+                status = "timeout"
+                verdict = VerifierResult(
+                    False,
+                    {"verifier_ran": False},
+                    {"error": f"verifier timed out: {exc}", "timed_out": True},
+                )
+            except SandboxIsolationError as exc:
+                status = "isolation_blocked"
+                verdict = VerifierResult(
+                    False,
+                    {"verifier_ran": False, "isolation_available": False},
+                    {"error": str(exc)},
+                )
+            except (json.JSONDecodeError, Exception) as exc:
+                status = "verifier_error"
+                verdict = VerifierResult(
+                    False,
+                    {"verifier_ran": False},
+                    {"error": f"{type(exc).__name__}: {exc}"},
+                )
+        except (TimeoutError, subprocess.TimeoutExpired) as exc:
+            status = "timeout"
+            verdict = VerifierResult(
+                False,
+                {"task_completed": False},
+                {"error": f"task timed out: {exc}", "timed_out": True},
+            )
+        except SandboxIsolationError as exc:
+            status = "isolation_blocked"
+            verdict = VerifierResult(
+                False,
+                {"task_completed": False, "isolation_available": False},
+                {"error": str(exc)},
+            )
+        except Exception as exc:
+            status = "error"
+            verdict = VerifierResult(
+                False,
+                {"task_completed": False},
+                {"error": f"{type(exc).__name__}: {exc}"},
+            )
+        finally:
+            total_wall_s = round(time.perf_counter() - started, 3)
 
     ttfts = [s.ttft_ms for s in step_traces]
     return TaskRunReport(
         task_id=task.task_id,
         group=task.group,
         status=status,
-        passed=verdict.passed,
+        passed=verdict.passed and status not in _FAILED_TASK_STATUSES,
         checks=verdict.checks,
         verifier_details=verdict.details,
         constraint_retention_rate=verdict.constraint_retention_rate,
@@ -1314,35 +1620,14 @@ def run_single_task(
     )
 
 
-def run_agent_suite(
-    tasks: Sequence[AgentTaskSpec],
+def _assemble_suite_report(
+    reports: Sequence[TaskRunReport],
     *,
     base_url: str,
     model: str,
-    api_key: str | None = None,
-    timeout_s: float = 180.0,
-    max_tokens_per_turn: int = 2048,
-    stream: bool = True,
-    workspace_parent: Path | None = None,
+    requested_tasks: int,
+    isolation_mode: IsolationMode,
 ) -> dict[str, Any]:
-    """Run all selected autonomous tasks and return a structured JSON report."""
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-
-    reports = [
-        run_single_task(
-            task,
-            base_url=base_url,
-            model=model,
-            headers=headers,
-            timeout_s=timeout_s,
-            max_tokens_per_turn=max_tokens_per_turn,
-            stream=stream,
-            workspace_parent=workspace_parent,
-        )
-        for task in tasks
-    ]
     n_tasks = max(len(reports), 1)
     total_prompt = sum(r.total_prompt_tokens for r in reports)
     total_cached = sum(r.total_cached_tokens for r in reports)
@@ -1357,9 +1642,12 @@ def run_agent_suite(
         "timestamp_utc": datetime.now(UTC).isoformat(),
         "endpoint": base_url,
         "model": model,
+        "isolation_mode": isolation_mode,
         "summary": {
+            "tasks_requested": requested_tasks,
             "tasks_total": len(reports),
             "tasks_passed": sum(1 for r in reports if r.passed),
+            "tasks_errored": sum(1 for r in reports if r.status in _FAILED_TASK_STATUSES),
             "pass_rate": round(sum(1 for r in reports if r.passed) / n_tasks, 4),
             "total_wall_s": round(sum(r.total_wall_s for r in reports), 3),
             "total_steps": sum(r.total_steps for r in reports),
@@ -1377,6 +1665,64 @@ def run_agent_suite(
         },
         "tasks": [asdict(r) for r in reports],
     }
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp_path.replace(path)
+
+
+def run_agent_suite(
+    tasks: Sequence[AgentTaskSpec],
+    *,
+    base_url: str,
+    model: str,
+    api_key: str | None = None,
+    timeout_s: float = 180.0,
+    max_tokens_per_turn: int = 2048,
+    stream: bool = True,
+    workspace_parent: Path | None = None,
+    isolation_mode: IsolationMode = "strict",
+    incremental_out: Path | None = None,
+) -> dict[str, Any]:
+    """Run all selected autonomous tasks and return a structured JSON report."""
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    reports: list[TaskRunReport] = []
+    for task in tasks:
+        report_item = run_single_task(
+            task,
+            base_url=base_url,
+            model=model,
+            headers=headers,
+            timeout_s=timeout_s,
+            max_tokens_per_turn=max_tokens_per_turn,
+            stream=stream,
+            workspace_parent=workspace_parent,
+            isolation_mode=isolation_mode,
+        )
+        reports.append(report_item)
+        if incremental_out is not None:
+            partial = _assemble_suite_report(
+                reports,
+                base_url=base_url,
+                model=model,
+                requested_tasks=len(tasks),
+                isolation_mode=isolation_mode,
+            )
+            _write_json_atomic(incremental_out, partial)
+
+    return _assemble_suite_report(
+        reports,
+        base_url=base_url,
+        model=model,
+        requested_tasks=len(tasks),
+        isolation_mode=isolation_mode,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1448,6 +1794,20 @@ def find_first_divergence(
     return None
 
 
+def _index_agent_tasks(
+    tasks: Sequence[dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    by_id: dict[str, dict[str, Any]] = {}
+    dups: list[str] = []
+    for task in tasks:
+        tid = str(task["task_id"])
+        if tid in by_id:
+            dups.append(tid)
+        else:
+            by_id[tid] = task
+    return by_id, sorted(set(dups))
+
+
 def compare_agent_runs(
     baseline_report: dict[str, Any],
     candidate_report: dict[str, Any],
@@ -1455,14 +1815,60 @@ def compare_agent_runs(
     export_divergence_prompts: Path | None = None,
 ) -> dict[str, Any]:
     """Build the 6-metric dual-axis scorecard comparing R0 vs Candidate autonomous runs."""
-    base_by_id = {str(t["task_id"]): t for t in baseline_report.get("tasks", [])}
-    cand_by_id = {str(t["task_id"]): t for t in candidate_report.get("tasks", [])}
+    base_by_id, dup_base = _index_agent_tasks(baseline_report.get("tasks", []))
+    cand_by_id, dup_cand = _index_agent_tasks(candidate_report.get("tasks", []))
+    missing_tasks = sorted(set(base_by_id) - set(cand_by_id))
+    unexpected_tasks = sorted(set(cand_by_id) - set(base_by_id))
     shared = sorted(set(base_by_id) & set(cand_by_id))
     if not shared:
         raise ValueError("baseline and candidate reports share no task_ids")
 
-    base_hits = [bool(base_by_id[tid]["passed"]) for tid in shared]
-    cand_hits = [bool(cand_by_id[tid]["passed"]) for tid in shared]
+    metadata_mismatches: list[dict[str, Any]] = []
+    candidate_error_tasks: list[str] = []
+    for tid in shared:
+        bt = base_by_id[tid]
+        ct = cand_by_id[tid]
+        if (
+            bt.get("group") is not None
+            and ct.get("group") is not None
+            and bt.get("group") != ct.get("group")
+        ):
+            metadata_mismatches.append(
+                {
+                    "task_id": tid,
+                    "field": "group",
+                    "baseline": bt.get("group"),
+                    "candidate": ct.get("group"),
+                }
+            )
+        if str(ct.get("status", "completed")) in _FAILED_TASK_STATUSES:
+            candidate_error_tasks.append(tid)
+
+    integrity_errors: list[str] = []
+    if dup_base:
+        integrity_errors.append(f"duplicate baseline tasks: {dup_base}")
+    if dup_cand:
+        integrity_errors.append(f"duplicate candidate tasks: {dup_cand}")
+    if missing_tasks:
+        integrity_errors.append(f"missing candidate tasks: {missing_tasks}")
+    if unexpected_tasks:
+        integrity_errors.append(f"unexpected candidate tasks: {unexpected_tasks}")
+    if metadata_mismatches:
+        integrity_errors.append(f"task metadata mismatches: {metadata_mismatches}")
+    if candidate_error_tasks:
+        integrity_errors.append(f"candidate errored/timed-out tasks: {candidate_error_tasks}")
+    integrity_ok = not integrity_errors
+
+    base_hits = [
+        bool(base_by_id[tid]["passed"])
+        and str(base_by_id[tid].get("status", "completed")) not in _FAILED_TASK_STATUSES
+        for tid in shared
+    ]
+    cand_hits = [
+        bool(cand_by_id[tid]["passed"])
+        and str(cand_by_id[tid].get("status", "completed")) not in _FAILED_TASK_STATUSES
+        for tid in shared
+    ]
     base_pass_rate = sum(1 for x in base_hits if x) / len(shared)
     cand_pass_rate = sum(1 for x in cand_hits if x) / len(shared)
 
@@ -1502,6 +1908,15 @@ def compare_agent_runs(
     return {
         "mode": "compare",
         "shared_tasks": len(shared),
+        "integrity_ok": integrity_ok,
+        "integrity_errors": integrity_errors,
+        "duplicate_baseline_tasks": dup_base,
+        "duplicate_candidate_tasks": dup_cand,
+        "missing_tasks": missing_tasks,
+        "unexpected_tasks": unexpected_tasks,
+        "metadata_mismatches": metadata_mismatches,
+        "candidate_error_tasks": candidate_error_tasks,
+        "passed": integrity_ok and cand_pass_rate >= base_pass_rate,
         "scorecard": {
             "1_task_pass_rate": {
                 "baseline": round(base_pass_rate, 4),
@@ -1587,6 +2002,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--max-tokens", type=int, default=2048)
     p.add_argument("--timeout", type=float, default=180.0)
     p.add_argument("--stream", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument(
+        "--isolation-mode",
+        choices=("strict", "trusted_local"),
+        default="strict",
+        help="Subprocess confinement mode (strict fails closed without bubblewrap).",
+    )
     p.add_argument("--baseline-report", type=Path, default=None)
     p.add_argument("--candidate-report", type=Path, default=None)
     p.add_argument("--export-divergence-prompts", type=Path, default=None)
@@ -1623,6 +2044,8 @@ def main(argv: list[str] | None = None) -> int:
             timeout_s=float(args.timeout),
             max_tokens_per_turn=int(args.max_tokens),
             stream=bool(args.stream),
+            isolation_mode=args.isolation_mode,
+            incremental_out=args.out,
         )
     else:
         if args.baseline_report is None or args.candidate_report is None:

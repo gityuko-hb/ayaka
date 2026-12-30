@@ -23,6 +23,7 @@ import math
 import os
 import platform
 import random
+import re
 import shlex
 import shutil
 import signal
@@ -676,6 +677,36 @@ def summarize_length_depth_matrix(
     }
 
 
+def _index_quality_cases(
+    report: dict[str, Any],
+) -> tuple[dict[tuple[int | None, str], dict[str, Any]], list[dict[str, Any]]]:
+    default_len = report.get("context_len")
+    indexed: dict[tuple[int | None, str], dict[str, Any]] = {}
+    duplicates: list[dict[str, Any]] = []
+    for case in report.get("cases", []):
+        ctx_raw = case.get("context_len", default_len)
+        ctx_len = None if ctx_raw is None else int(ctx_raw)
+        key = (ctx_len, str(case["case_id"]))
+        if key in indexed:
+            duplicates.append({"context_len": ctx_len, "case_id": key[1]})
+        else:
+            indexed[key] = case
+    return indexed, duplicates
+
+
+def _is_failed_quality_case(case: dict[str, Any]) -> bool:
+    status = case.get("status")
+    if status is not None and str(status) not in ("ok", "completed"):
+        return True
+    if bool(case.get("timed_out")):
+        return True
+    return bool(case.get("error"))
+
+
+def _case_key_dict(key: tuple[int | None, str]) -> dict[str, Any]:
+    return {"context_len": key[0], "case_id": key[1]}
+
+
 def compare_quality_reports(
     baseline_report: dict[str, Any],
     candidate_report: dict[str, Any],
@@ -684,22 +715,74 @@ def compare_quality_reports(
     exact_copy_max_drop_pp: float = 0.5,
 ) -> dict[str, Any]:
     """Compare candidate quality against R0/R1 baseline with paired statistical gates."""
-    base_cases = {
-        (c.get("context_len", baseline_report.get("context_len")), str(c["case_id"])): c
-        for c in baseline_report.get("cases", [])
-    }
-    cand_cases = {
-        (c.get("context_len", candidate_report.get("context_len")), str(c["case_id"])): c
-        for c in candidate_report.get("cases", [])
-    }
+    base_cases, dup_base = _index_quality_cases(baseline_report)
+    cand_cases, dup_cand = _index_quality_cases(candidate_report)
+    missing_keys = sorted(set(base_cases) - set(cand_cases), key=lambda k: (k[0] or 0, k[1]))
+    unexpected_keys = sorted(set(cand_cases) - set(base_cases), key=lambda k: (k[0] or 0, k[1]))
     shared_keys = sorted(set(base_cases) & set(cand_cases), key=lambda k: (k[0] or 0, k[1]))
     if not shared_keys:
         raise ValueError(
             "baseline and candidate reports have no overlapping (context_len, case_id)"
         )
 
-    base_hits = [bool(base_cases[k]["exact_match"]) for k in shared_keys]
-    cand_hits = [bool(cand_cases[k]["exact_match"]) for k in shared_keys]
+    metadata_mismatches: list[dict[str, Any]] = []
+    baseline_failed: list[dict[str, Any]] = []
+    candidate_failed: list[dict[str, Any]] = []
+    for k in shared_keys:
+        bc = base_cases[k]
+        cc = cand_cases[k]
+        for field in (
+            "task_kind",
+            "context_len",
+            "expected",
+            "expected_answer",
+            "prompt_sha256",
+            "seed",
+            "depth_fraction",
+        ):
+            if field in bc and field in cc and bc[field] != cc[field]:
+                metadata_mismatches.append(
+                    {
+                        **_case_key_dict(k),
+                        "field": field,
+                        "baseline": bc[field],
+                        "candidate": cc[field],
+                    }
+                )
+        if _is_failed_quality_case(bc):
+            baseline_failed.append(_case_key_dict(k))
+        if _is_failed_quality_case(cc):
+            candidate_failed.append(_case_key_dict(k))
+
+    integrity_errors: list[str] = []
+    if dup_base:
+        integrity_errors.append(f"duplicate baseline cases: {dup_base}")
+    if dup_cand:
+        integrity_errors.append(f"duplicate candidate cases: {dup_cand}")
+    if missing_keys:
+        integrity_errors.append(
+            f"missing candidate cases: {[_case_key_dict(k) for k in missing_keys]}"
+        )
+    if unexpected_keys:
+        integrity_errors.append(
+            f"unexpected candidate cases: {[_case_key_dict(k) for k in unexpected_keys]}"
+        )
+    if metadata_mismatches:
+        integrity_errors.append(f"metadata mismatches: {metadata_mismatches}")
+    if baseline_failed:
+        integrity_errors.append(f"baseline failed/timed-out cases: {baseline_failed}")
+    if candidate_failed:
+        integrity_errors.append(f"candidate failed/timed-out cases: {candidate_failed}")
+    integrity_ok = not integrity_errors
+
+    base_hits = [
+        bool(base_cases[k]["exact_match"]) and not _is_failed_quality_case(base_cases[k])
+        for k in shared_keys
+    ]
+    cand_hits = [
+        bool(cand_cases[k]["exact_match"]) and not _is_failed_quality_case(cand_cases[k])
+        for k in shared_keys
+    ]
     overall_mc = mcnemar_exact_p(base_hits, cand_hits)
     overall_ci = paired_accuracy_bootstrap_ci(base_hits, cand_hits)
 
@@ -709,8 +792,14 @@ def compare_quality_reports(
     json_schema_breaks = 0
     for task in task_names:
         keys_t = [k for k in shared_keys if str(base_cases[k]["task_kind"]) == task]
-        bh = [bool(base_cases[k]["exact_match"]) for k in keys_t]
-        ch = [bool(cand_cases[k]["exact_match"]) for k in keys_t]
+        bh = [
+            bool(base_cases[k]["exact_match"]) and not _is_failed_quality_case(base_cases[k])
+            for k in keys_t
+        ]
+        ch = [
+            bool(cand_cases[k]["exact_match"]) and not _is_failed_quality_case(cand_cases[k])
+            for k in keys_t
+        ]
         mc = mcnemar_exact_p(bh, ch)
         ci = paired_accuracy_bootstrap_ci(bh, ch)
         by_task[task] = {"mcnemar": mc, "bootstrap_ci": ci}
@@ -718,19 +807,30 @@ def compare_quality_reports(
             exact_copy_failures.append(task)
         if task == "numeric_table_copy":
             for k in keys_t:
-                if bool(base_cases[k].get("json_valid", True)) and not bool(
-                    cand_cases[k].get("json_valid", True)
+                if bool(base_cases[k].get("json_valid", True)) and (
+                    not bool(cand_cases[k].get("json_valid", True))
+                    or _is_failed_quality_case(cand_cases[k])
                 ):
                     json_schema_breaks += 1
 
     passed = (
-        overall_mc["delta_pp"] >= -max_drop_pp
+        integrity_ok
+        and overall_mc["delta_pp"] >= -max_drop_pp
         and not exact_copy_failures
         and json_schema_breaks == 0
     )
     return {
         "mode": "compare-quality",
         "n_shared_cases": len(shared_keys),
+        "integrity_ok": integrity_ok,
+        "integrity_errors": integrity_errors,
+        "duplicate_baseline_cases": dup_base,
+        "duplicate_candidate_cases": dup_cand,
+        "missing_cases": [_case_key_dict(k) for k in missing_keys],
+        "unexpected_cases": [_case_key_dict(k) for k in unexpected_keys],
+        "metadata_mismatches": metadata_mismatches,
+        "baseline_failed_cases": baseline_failed,
+        "candidate_failed_cases": candidate_failed,
         "max_drop_pp": max_drop_pp,
         "exact_copy_max_drop_pp": exact_copy_max_drop_pp,
         "overall_mcnemar": overall_mc,
@@ -1364,21 +1464,69 @@ def run_coding_agent_eval(args: argparse.Namespace, *, tokenizer: Any = None) ->
         engine.shutdown()
 
 
+_FENCE_RE = re.compile(r"^```(?:json)?\s*\n(.*?)\n```$", re.IGNORECASE | re.DOTALL)
+
+
+def _extract_final_answer(output_text: str) -> str:
+    """Strip a completed ``<think>...</think>`` prefix and an optional outer markdown fence."""
+    text = output_text.strip()
+    close_tag = "</think>"
+    last_close = text.rfind(close_tag)
+    if last_close != -1:
+        after = text[last_close + len(close_tag) :]
+        if "<think>" not in after:
+            text = after.strip()
+    m = _FENCE_RE.match(text)
+    if m is not None:
+        text = m.group(1).strip()
+    return text
+
+
+def _strict_json_equal(actual: object, expected: object) -> bool:
+    """Strict structural JSON equality that distinguishes ``bool`` from ``int``."""
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        return set(actual) == set(expected) and all(
+            _strict_json_equal(actual[k], expected[k]) for k in expected
+        )
+    if isinstance(expected, list) and isinstance(actual, list):
+        return len(actual) == len(expected) and all(
+            _strict_json_equal(a, e) for a, e in zip(actual, expected, strict=True)
+        )
+    return bool(actual == expected)
+
+
 def _score_quality_case(case: QualityCase, output_text: str) -> tuple[bool, bool | None]:
-    """Score one quality case; return ``(exact_match, json_valid_or_none)``."""
-    stripped = output_text.strip()
+    """Strictly score one quality case; return ``(exact_match, json_valid_or_none)``."""
+    final_text = _extract_final_answer(output_text)
     if case.task_kind == "numeric_table_copy":
         expected_obj = json.loads(case.expected_answer)
-        start = stripped.find("{")
-        end = stripped.rfind("}")
-        if start == -1 or end < start:
-            return False, False
         try:
-            parsed = json.loads(stripped[start : end + 1])
+            parsed = json.loads(final_text)
         except json.JSONDecodeError:
             return False, False
-        return (parsed == expected_obj), True
-    return (case.expected_answer in stripped), None
+        if not isinstance(parsed, dict):
+            return False, False
+        return _strict_json_equal(parsed, expected_obj), True
+    return (final_text == case.expected_answer.strip()), None
+
+
+def score_quality_case_relaxed(case: QualityCase, output_text: str) -> bool:
+    """Diagnostic substring/embedded-JSON match (never used for exact-copy gates)."""
+    final_text = _extract_final_answer(output_text)
+    if case.task_kind == "numeric_table_copy":
+        expected_obj = json.loads(case.expected_answer)
+        start = final_text.find("{")
+        end = final_text.rfind("}")
+        if start == -1 or end < start:
+            return False
+        try:
+            parsed = json.loads(final_text[start : end + 1])
+        except json.JSONDecodeError:
+            return False
+        return isinstance(parsed, dict) and _strict_json_equal(parsed, expected_obj)
+    return case.expected_answer.strip() in final_text
 
 
 def run_quality_eval(args: argparse.Namespace) -> dict[str, Any]:
@@ -1426,15 +1574,22 @@ def run_quality_eval(args: argparse.Namespace) -> dict[str, Any]:
                 prefix_cache=False,
             )
             hit, json_valid = _score_quality_case(case, res["text"])
+            relaxed_hit = score_quality_case_relaxed(case, res["text"])
             row: dict[str, Any] = {
                 "case_id": case.case_id,
                 "task_kind": case.task_kind,
+                "seed": case.seed,
                 "context_len": target_len,
                 "depth_fraction": case.depth_fraction,
                 "prompt_tokens": res["prompt_tokens"],
+                "prompt_sha256": hashlib.sha256(case.prompt.encode("utf-8")).hexdigest(),
                 "expected": case.expected_answer,
+                "expected_answer": case.expected_answer,
+                "output_text": res["text"],
                 "output_snippet": res["text"].strip()[:128],
+                "status": "ok",
                 "exact_match": hit,
+                "relaxed_match": relaxed_hit,
                 "ttft_ms": res["ttft_ms"],
                 "decode_tok_per_sec": res["decode_tok_per_sec"],
             }

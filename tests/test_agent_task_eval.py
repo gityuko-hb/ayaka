@@ -438,7 +438,7 @@ def _make_scripted_agent(*, degraded: bool) -> Callable[[dict[str, Any]], dict[s
 
 def test_sandbox_rejects_path_traversal_and_disallowed_commands(tmp_path: Path) -> None:
     mod = _load_module("agent_task_eval", "benchmarks/e2e/agent_task_eval.py")
-    sb = mod.SandboxWorkspace(tmp_path)
+    sb = mod.SandboxWorkspace(tmp_path, isolation_mode="trusted_local")
 
     assert "ERROR:" in sb.execute_tool("read_file", {"path": "../outside.txt"})
     assert "ERROR:" in sb.execute_tool("write_file", {"path": "/etc/passwd", "content": "x"})
@@ -455,6 +455,148 @@ def test_sandbox_rejects_path_traversal_and_disallowed_commands(tmp_path: Path) 
     assert "disallowed" in err2
 
 
+def test_strict_isolation_fails_closed_and_trusted_local_strips_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_module("agent_task_eval", "benchmarks/e2e/agent_task_eval.py")
+    monkeypatch.setenv("GH_TOKEN", "dummy_gh_token_value")
+    monkeypatch.setenv("HF_TOKEN", "dummy_hf_token_value")
+    monkeypatch.setenv("TEST_DUMMY_SECRET", "dummy_secret_value")
+
+    # Strict mode must fail closed when no OS isolator is available.
+    monkeypatch.setattr(mod, "_detect_os_isolator", lambda: None)
+    strict_sb = mod.SandboxWorkspace(tmp_path / "strict")
+    strict_out = strict_sb.execute_tool("run_cmd", {"command": "python -c 'print(1)'"})
+    assert strict_out.startswith("ERROR:")
+    assert "bubblewrap" in strict_out
+
+    # trusted_local strips secrets from the subprocess environment.
+    local_sb = mod.SandboxWorkspace(tmp_path / "local", isolation_mode="trusted_local")
+    out = local_sb.execute_tool(
+        "run_cmd",
+        {
+            "command": (
+                'python -c "import os; print([k for k in '
+                "('GH_TOKEN','HF_TOKEN','TEST_DUMMY_SECRET') if k in os.environ])\""
+            )
+        },
+    )
+    assert "EXIT 0" in out
+    assert "[]" in out
+
+
+def test_group_b_verifier_handles_timeout_and_malformed_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_module("agent_task_eval", "benchmarks/e2e/agent_task_eval.py")
+    task_b = mod.build_task_suite(("multifile_bugfix_repo",), repo_files=4)[0]
+    ws = tmp_path / "b_ws"
+    state = task_b.setup_workspace(ws)
+    state["_isolation_mode"] = "trusted_local"
+
+    monkeypatch.setattr(
+        mod,
+        "_run_isolated_subprocess",
+        lambda *_a, **_k: mod.IsolatedCmdResult(-1, "", "timed out", timed_out=True),
+    )
+    res_to = task_b.verify_workspace(ws, state)
+    assert res_to.passed is False
+    assert res_to.details.get("timed_out") is True
+
+    monkeypatch.setattr(
+        mod,
+        "_run_isolated_subprocess",
+        lambda *_a, **_k: mod.IsolatedCmdResult(0, "not-valid-json\n", ""),
+    )
+    res_bad = task_b.verify_workspace(ws, state)
+    assert res_bad.passed is False
+    assert "malformed verifier JSON" in str(res_bad.details.get("error", ""))
+
+
+def test_run_agent_suite_isolates_task_failures_and_writes_incremental(tmp_path: Path) -> None:
+    mod = _load_module("agent_task_eval", "benchmarks/e2e/agent_task_eval.py")
+
+    def _boom_verify(_ws: Path, _state: dict[str, Any]) -> Any:
+        raise TimeoutError("simulated verifier hang")
+
+    bad_task = mod.AgentTaskSpec(
+        task_id="T_timeout",
+        group="multifile_bugfix_repo",
+        user_turns=("Say ok.",),
+        allowed_tools=(),
+        max_agent_steps=2,
+        setup_workspace=lambda _ws: {},
+        verify_workspace=_boom_verify,
+    )
+    good_task = mod.AgentTaskSpec(
+        task_id="T_ok",
+        group="long_doc_financial_audit",
+        user_turns=("Say ok.",),
+        allowed_tools=(),
+        max_agent_steps=2,
+        setup_workspace=lambda _ws: {},
+        verify_workspace=lambda _ws, _st: mod.VerifierResult(True, {"ok": True}),
+    )
+    out_path = tmp_path / "suite_incremental.json"
+    with _fake_openai_server(_make_scripted_agent(degraded=False)) as url:
+        rep = mod.run_agent_suite(
+            [bad_task, good_task],
+            base_url=url,
+            model="fake",
+            workspace_parent=tmp_path,
+            isolation_mode="trusted_local",
+            incremental_out=out_path,
+        )
+    assert out_path.is_file()
+    assert rep["summary"]["tasks_requested"] == 2
+    assert rep["summary"]["tasks_total"] == 2
+    assert rep["summary"]["tasks_passed"] == 1
+    assert rep["summary"]["tasks_errored"] == 1
+    by_id = {t["task_id"]: t for t in rep["tasks"]}
+    assert by_id["T_timeout"]["status"] == "timeout"
+    assert by_id["T_timeout"]["passed"] is False
+    assert by_id["T_ok"]["passed"] is True
+
+    # compare_agent_runs rejects missing/unexpected/duplicate/errored tasks.
+    cmp_missing = mod.compare_agent_runs(
+        {
+            "tasks": [
+                {
+                    "task_id": "a",
+                    "group": "g",
+                    "passed": True,
+                    "total_wall_s": 1.0,
+                    "total_steps": 1,
+                    "total_completion_tokens": 10,
+                },
+                {
+                    "task_id": "b",
+                    "group": "g",
+                    "passed": True,
+                    "total_wall_s": 1.0,
+                    "total_steps": 1,
+                    "total_completion_tokens": 10,
+                },
+            ]
+        },
+        {
+            "tasks": [
+                {
+                    "task_id": "a",
+                    "group": "g",
+                    "passed": True,
+                    "total_wall_s": 1.0,
+                    "total_steps": 1,
+                    "total_completion_tokens": 10,
+                }
+            ]
+        },
+    )
+    assert cmp_missing["integrity_ok"] is False
+    assert cmp_missing["passed"] is False
+    assert cmp_missing["missing_tasks"] == ["b"]
+
+
 def test_full_4_group_autonomous_suite_and_paired_divergence_export(tmp_path: Path) -> None:
     mod = _load_module("agent_task_eval", "benchmarks/e2e/agent_task_eval.py")
     qkl = _load_module("quant_kl_compat", "benchmarks/e2e/quant_kl.py")
@@ -463,7 +605,12 @@ def test_full_4_group_autonomous_suite_and_paired_divergence_export(tmp_path: Pa
 
     with _fake_openai_server(_make_scripted_agent(degraded=False)) as url_r0:
         r0 = mod.run_agent_suite(
-            tasks, base_url=url_r0, model="r0-bf16", stream=True, workspace_parent=tmp_path
+            tasks,
+            base_url=url_r0,
+            model="r0-bf16",
+            stream=True,
+            workspace_parent=tmp_path,
+            isolation_mode="trusted_local",
         )
 
     assert r0["summary"]["tasks_total"] == 4
@@ -477,7 +624,12 @@ def test_full_4_group_autonomous_suite_and_paired_divergence_export(tmp_path: Pa
 
     with _fake_openai_server(_make_scripted_agent(degraded=True)) as url_cand:
         cand = mod.run_agent_suite(
-            tasks, base_url=url_cand, model="cand-sealkv", stream=False, workspace_parent=tmp_path
+            tasks,
+            base_url=url_cand,
+            model="cand-sealkv",
+            stream=False,
+            workspace_parent=tmp_path,
+            isolation_mode="trusted_local",
         )
 
     assert cand["summary"]["tasks_passed"] == 1  # only Group A passed
@@ -512,7 +664,12 @@ def test_group_d_pure_kv_mode_disables_read_and_shell_tools(tmp_path: Path) -> N
     assert tasks[0].allowed_tools == ("write_file",)
     with _fake_openai_server(_make_scripted_agent(degraded=False)) as url:
         rep = mod.run_agent_suite(
-            tasks, base_url=url, model="r0-pure-kv", stream=True, workspace_parent=tmp_path
+            tasks,
+            base_url=url,
+            model="r0-pure-kv",
+            stream=True,
+            workspace_parent=tmp_path,
+            isolation_mode="trusted_local",
         )
     assert rep["summary"]["tasks_passed"] == 1
     assert rep["tasks"][0]["verifier_details"]["pure_kv"] is True
