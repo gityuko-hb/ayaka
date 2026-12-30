@@ -9,7 +9,6 @@ import pytest
 
 torch: Any = pytest.importorskip("torch")
 
-from ayaka.core.errors import BackendError  # noqa: E402
 from ayaka.core.types import ForwardMode, KVLayoutKind  # noqa: E402
 from ayaka.ops.backend import load_backend  # noqa: E402
 from ayaka.ops.backends.torch import relative_attention as implementation  # noqa: E402
@@ -185,23 +184,83 @@ def test_paged_does_not_depend_on_the_tiles(monkeypatch: pytest.MonkeyPatch) -> 
     torch.testing.assert_close(tiled, whole, rtol=1e-5, atol=1e-6)
 
 
-def test_a_verify_step_is_refused() -> None:
-    sequence = _Sequence(4, 6)
+def test_a_verify_step_attends_up_to_each_row() -> None:
+    """Two draft windows and a padding request in one step, over what a prefill stored."""
+    sequence = _Sequence(11, 6)
     ops = _ops()
     buffers = KVBuffers(
-        torch.zeros(2, 4, KV_HEADS, DIM), torch.zeros(2, 4, KV_HEADS, DIM), KVLayoutKind.NHD, "raw"
+        torch.full((8, 4, KV_HEADS, DIM), float("nan")),
+        torch.full((8, 4, KV_HEADS, DIM), float("nan")),
+        KVLayoutKind.NHD,
+        "raw",
     )
-    meta = ops.attention.plan(
-        ForwardMode.VERIFY, torch.tensor([4]), torch.tensor([4]), torch.tensor([[1]]), 4
-    )
-    with pytest.raises(BackendError, match="verification is not implemented"):
-        ops.relative_attention.attend_paged(
-            sequence.q,
-            sequence.rel,
-            sequence.profile,
-            sequence.sinks,
-            buffers,
-            meta,
-            torch.empty_like(sequence.q),
-            scale=SCALE,
+    lengths = (11, 6)  # tokens of each request after the step
+    rows = (3, 4)
+    table = torch.tensor([[5, 2, 7], [3, 1, 0], [0, 0, 0]], dtype=torch.int32)
+    for request, (length, count) in enumerate(zip(lengths, rows, strict=True)):
+        past = length - count
+        meta = ops.attention.plan(
+            ForwardMode.PREFILL,
+            torch.tensor([past]),
+            torch.tensor([past]),
+            table[request : request + 1],
+            4,
         )
+        ops.kvcache.store(sequence.k[:past], sequence.v[:past], buffers, meta)
+
+    meta = ops.attention.verify_graph_metadata(9, 3, 3, 4, torch.device("cpu"))
+    ops.attention.update_verify_graph_metadata(
+        meta,
+        torch.tensor([*rows, 2], dtype=torch.int32),
+        torch.tensor([*lengths, 0], dtype=torch.int32),
+        table,
+    )
+    picked = torch.tensor([8, 9, 10, 2, 3, 4, 5, 0, 0])
+    ops.kvcache.store(sequence.k[picked], sequence.v[picked], buffers, meta)
+    out = torch.empty(9, HEADS, DIM)
+    ops.relative_attention.attend_paged(
+        sequence.q[picked],
+        sequence.rel[picked],
+        sequence.profile,
+        sequence.sinks[picked],
+        buffers,
+        meta,
+        out,
+        scale=SCALE,
+    )
+
+    torch.testing.assert_close(out[:7], sequence.expected(None)[picked[:7]], rtol=1e-4, atol=1e-5)
+    assert not out[7:].any()  # padding sees nothing
+
+
+def test_a_ring_with_spare_entries_forgets_refused_rows() -> None:
+    """Windows of four rows, of which one, two, ... are kept, against one row at a time."""
+    window, drafts = 8, 3
+    sequence, refused = _Sequence(40, window), _Sequence(40, window, seed=1)
+    ops = _ops().relative_attention
+    ring = torch.zeros(3, 2 * KV_HEADS, window + drafts, DIM)
+    out = torch.zeros_like(sequence.q)
+    start, turn = 0, 0
+    while start < 40:
+        kept = min(1 + turn % (drafts + 1), 40 - start)
+        count = min(drafts + 1, 40 - start)
+        at = torch.arange(start, start + count)
+        good = (torch.arange(count) < kept)[:, None, None]
+        step = torch.empty(count, HEADS, DIM)
+        ops.attend_window(
+            sequence.q[at],
+            torch.where(good, sequence.kv[at], 100 * refused.kv[at]),
+            sequence.rel[at],
+            sequence.profile,
+            sequence.sinks[at],
+            ring,
+            step,
+            scale=SCALE,
+            slots=torch.full((count,), 2),
+            positions=at,
+            spans=None,
+        )
+        out[at[:kept]] = step[:kept]
+        start, turn = start + kept, turn + 1
+
+    torch.testing.assert_close(out, sequence.expected(window), rtol=1e-4, atol=1e-5)

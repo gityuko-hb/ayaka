@@ -26,7 +26,7 @@ import torch
 from torch import nn
 from torch.nn import functional
 
-from ayaka.core.errors import EngineError, UnsupportedFeatureError
+from ayaka.core.errors import EngineError
 from ayaka.layers.linear import Linear
 from ayaka.ops.relative_attention import WindowSpan
 
@@ -146,6 +146,10 @@ class InklingStep:
         slots: ``[B]`` int64 state slot of each request.
         spans: The rows of each request of a prefill, or ``None`` for a decode step.
         capture: Where to leave state snapshots, or ``None``.
+        row_slots: ``[N]`` int64 state slot of each row, if the step has no ``spans``.
+        offsets: ``[N]`` int64 index of each row in its request's draft window, or ``None`` for any
+            other step. Such a step leaves the convolution states as they are: it does not know yet
+            which rows will be accepted.
     """
 
     context: ForwardContext
@@ -153,28 +157,31 @@ class InklingStep:
     slots: torch.Tensor
     spans: tuple[WindowSpan, ...] | None
     capture: StateCheckpointCapture | None
+    row_slots: torch.Tensor
+    offsets: torch.Tensor | None = None
 
     @classmethod
     def read(cls, context: ForwardContext) -> InklingStep:
         """Read the step from ``context``; a decode step reads nothing back from the device.
 
         Raises:
-            EngineError: If the context has no recurrent-state metadata.
-            UnsupportedFeatureError: For a speculative verification step.
+            EngineError: If the context has no recurrent-state metadata, or a draft window comes
+                without a place to keep its convolution inputs.
         """
         linear = context.linear_attention
         if linear is None:
             raise EngineError("Inkling 2 needs ForwardContext.linear_attention for its state slots")
-        if linear.is_verify:
-            raise UnsupportedFeatureError(
-                "Inkling 2 does not support speculative decoding: a verify window would advance "
-                "its convolution states and attention rings past the accepted tokens",
-                context={"features": ("speculative",)},
-            )
         positions = context.positions.long()
         slots = linear.state_slots.long()
+        if linear.is_verify:
+            if context.linear_verify is None:
+                raise EngineError("Inkling 2 needs ForwardContext.linear_verify for draft windows")
+            request = context.attention.request_of_row.long()
+            row = torch.arange(positions.shape[0], device=positions.device)
+            offsets = row - linear.cu_seqlens.long()[request]
+            return cls(context, positions, slots, None, None, slots[request], offsets)
         if not linear.is_prefill:
-            return cls(context, positions, slots, None, None)
+            return cls(context, positions, slots, None, None, slots)
         bounds, slot_ids = _host_ints(linear.cu_seqlens), _host_ints(slots)
         firsts = bounds[: len(slot_ids)]
         starts = _host_ints(positions[linear.cu_seqlens[:-1].long().clamp(max=len(positions) - 1)])
@@ -182,7 +189,7 @@ class InklingStep:
             WindowSpan(slot, first, stop - first, start)
             for slot, first, stop, start in zip(slot_ids, firsts, bounds[1:], starts, strict=True)
         )
-        return cls(context, positions, slots, spans, context.checkpoint_capture)
+        return cls(context, positions, slots, spans, context.checkpoint_capture, slots)
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -193,12 +200,19 @@ class InklingRun:
     cache_id: int
     conv: torch.Tensor
     ring: torch.Tensor
+    stash: torch.Tensor | None = None
 
     @classmethod
-    def of(cls, step: InklingStep, cache_id: int) -> InklingRun:
-        """The run that owns ``cache_id``."""
+    def of(cls, step: InklingStep, cache_id: int, ops: OpsBackend) -> InklingRun:
+        """The run that owns ``cache_id``, its state brought up to the last accepted token."""
         state = step.context.state_for(cache_id)
-        return cls(step, cache_id, state.conv_state, state.ssm_state)
+        verify = step.context.linear_verify
+        if verify is not None:
+            verify.flush_layer_commits(cache_id, ops.linear_attention, state, step.slots)
+        # ``offsets`` is only set when there is such a view.
+        keep = verify is not None and step.offsets is not None
+        stash = verify.conv_inputs(cache_id) if keep and verify is not None else None
+        return cls(step, cache_id, state.conv_state, state.ssm_state, stash)
 
     def snapshot(self, tails: Sequence[_ConvTail], ring: _RingUpdate | None) -> None:
         """Leave this run's state at every checkpoint boundary of the step.
@@ -308,7 +322,11 @@ class ShortConv(nn.Module):
         state = run.conv[:, self.channels]
         spans, slots = run.step.spans, run.step.slots
         tail: _ConvTail | None = None
-        if spans is None:
+        if run.stash is not None and run.step.offsets is not None:
+            run.stash[: inputs.shape[0], self.channels] = x.to(run.stash.dtype)
+            window = self._draft_windows(inputs, state, run.step.row_slots, run.step.offsets)
+            out = (window * taps).sum(-1)
+        elif spans is None:
             window = torch.cat((state[slots].float(), inputs[..., None]), dim=-1)  # [N, C, K]
             out = (window * taps).sum(-1)
             state.index_copy_(0, slots, window[..., 1:].to(state.dtype))
@@ -332,6 +350,24 @@ class ShortConv(nn.Module):
             tail = _ConvTail(self.channels, padded) if run.step.capture is not None else None
         divisor = self.taps + 1 if self.heads is None else 2 * self.taps + 1
         return ((out + inputs) / math.sqrt(divisor)).to(x.dtype), tail
+
+    def _draft_windows(
+        self, inputs: torch.Tensor, state: torch.Tensor, slots: torch.Tensor, offsets: torch.Tensor
+    ) -> torch.Tensor:
+        """``[N, C, K]``: the inputs each row of a draft window convolves, oldest first.
+
+        They come from the rows before it in the window and, further back, from the state.
+        """
+        past, row = self.taps - 1, torch.arange(inputs.shape[0], device=inputs.device)
+        held = state[slots].float()  # [N, C, K - 1]
+        columns: list[torch.Tensor] = []
+        for lag in range(past, 0, -1):
+            before = inputs[(row - lag).clamp(min=0)]
+            index = (past - lag + offsets).clamp(max=past - 1)
+            index = index[:, None, None].expand(-1, held.shape[1], 1)
+            stored = held.gather(-1, index)[..., 0]
+            columns.append(torch.where(offsets[:, None] >= lag, before, stored))
+        return torch.stack((*columns, inputs), dim=-1)
 
     def _taps(self, hidden: torch.Tensor | None) -> torch.Tensor:
         """The taps of every row, oldest first: ``[C, K]``, or ``[N, C, K]`` when dynamic."""
@@ -444,7 +480,7 @@ class InklingAttention(nn.Module):
                 run.ring,
                 attended,
                 scale=self.scale,
-                slots=run.step.slots,
+                slots=run.step.row_slots,
                 positions=run.step.positions,
                 spans=spans,
             )

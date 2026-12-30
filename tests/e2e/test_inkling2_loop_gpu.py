@@ -7,6 +7,7 @@ a step disagree; in bf16 only runs of the same kernels are compared.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -20,11 +21,12 @@ from ayaka.configs.engine import EngineConfig  # noqa: E402
 from ayaka.configs.host_memory import HostMemoryConfig  # noqa: E402
 from ayaka.configs.model_source import ModelSourceConfig  # noqa: E402
 from ayaka.configs.scheduler import SchedulerConfig  # noqa: E402
+from ayaka.configs.speculative import SpeculativeConfig  # noqa: E402
 from ayaka.core.params import SamplingParams  # noqa: E402
 from ayaka.engine.llm import LLM  # noqa: E402
 from ayaka.model_loader.loader import load_model  # noqa: E402
 from ayaka.utils.dtypes import DType  # noqa: E402
-from inkling_support import alone, prompt, write_text_checkpoint  # noqa: E402
+from inkling_support import KnownDrafts, alone, prompt, write_text_checkpoint  # noqa: E402
 from tiny_model import tiny_tokenizer  # noqa: E402
 
 if TYPE_CHECKING:
@@ -134,3 +136,44 @@ def test_experts_on_the_device_are_measured_as_weights(
             parameters = sum(p.nbytes for p in model.parameters() if p.is_cuda)
             vision = model.vision_weight_bytes() if model.vision_loaded() else 0
             assert startup.profile.weights_bytes == parameters + vision + cache.nbytes
+
+
+@pytest.mark.parametrize("graphs", [False, True], ids=["eager", "graphs"])
+@pytest.mark.parametrize("backends", [("torch",), ("cuda", "torch")], ids="+".join)
+def test_draft_windows(
+    directory: Path,
+    expected: list[list[int]],
+    monkeypatch: pytest.MonkeyPatch,
+    backends: tuple[str, ...],
+    graphs: bool,
+) -> None:
+    drafts = KnownDrafts([[*p, *out] for p, out in zip(PROMPTS, expected, strict=True)])
+    monkeypatch.setattr("ayaka.engine.speculation.LookupProposer", lambda **_: drafts)
+    config = replace(
+        _config(directory),
+        device=DeviceConfig(device="cuda", dtype=DType.FP32, backends=backends, cuda_graph=graphs),
+        speculative=SpeculativeConfig(
+            enabled=True, method="lookup", max_draft_tokens=4, controller="fixed", fixed_k=4
+        ),
+        scheduler=SchedulerConfig(max_running=4, max_tokens_per_step=64),
+    )
+    assert _tokens(config, graphs=graphs) == expected
+    assert {1, 2, 5} <= set(drafts.commits)
+
+
+def test_drafts_are_turned_off_over_sealkv(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    directory = write_text_checkpoint(tmp_path / "wide", head_dim=64, swa_head_dim=64)
+    config = _config(directory, DType.BF16)
+    config = replace(
+        config,
+        cache=replace(config.cache, block_size=16, kv_dtype="sealkv_k4v2"),
+        speculative=SpeculativeConfig(enabled=True, method="lookup"),
+    )
+    with (
+        caplog.at_level(logging.WARNING),
+        LLM.from_config(config, tokenizer=tiny_tokenizer()) as llm,
+    ):
+        assert llm.engine.runner.proposer is None
+    assert "speculative lookup disabled: the model has recurrent-state layers" in caplog.text
