@@ -27,7 +27,9 @@ import torch
 from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
+
+    from ayaka.memory.weight_store import WeightStore
 
 __all__ = ["PackedCacheStats", "PackedExpertCache", "packed_bytes", "split_slots"]
 
@@ -105,11 +107,92 @@ class PackedExpertCache:
         self._order = tuple(layer_order)
         self._cursor = len(self._order) - 1  # the run being served; the first one is next
         self._hits = self._misses = self._evictions = self._uploaded = 0
+        self._store: WeightStore | None = None
+        self._unit_names: dict[tuple[int, int], str] = {}
+        self._owned: dict[tuple[int, int], tuple[int, int]] = {}
+        self._owned_storage: dict[int, torch.Tensor] = {}
+
+    @property
+    def has_store(self) -> bool:
+        """Whether this cache reads non-owned experts through a 3-tier :class:`WeightStore`."""
+        return self._store is not None
 
     @property
     def nbytes(self) -> int:
-        """Device bytes of every slot."""
-        return sum(storage.numel() for storage in self._storage.values())
+        """Device bytes of every slot (staging plus permanently owned device experts)."""
+        return sum(storage.numel() for storage in self._storage.values()) + sum(
+            storage.numel() for storage in self._owned_storage.values()
+        )
+
+    def storage_buffers(self) -> tuple[torch.Tensor, ...]:
+        """All device buffers owned by this cache (for registering on a model)."""
+        return (*self._storage.values(), *self._owned_storage.values())
+
+    def attach_store(
+        self,
+        store: WeightStore,
+        unit_names: Mapping[tuple[int, int], str],
+        owned_keys: Iterable[tuple[tuple[int, int], int]] = (),
+    ) -> dict[tuple[int, int], torch.Tensor]:
+        """Bind a 3-tier :class:`WeightStore` (DEVICE owned + HOST RAM + FILE NVMe).
+
+        Args:
+            store: Store holding HOST and FILE experts and claiming DEVICE-owned slots.
+            unit_names: Map from ``(layer_id, expert_id)`` to :class:`WeightUnit` name.
+            owned_keys: ``((layer_id, expert_id), slab_bytes)`` pairs permanently owned on device.
+
+        Returns:
+            Map from each owned ``(layer_id, expert_id)`` to its permanent device byte vector so
+            the loader can claim it directly into ``store``.
+        """
+        device = next(iter(self._storage.values())).device
+        self._store = store
+        self._unit_names = dict(unit_names)
+        by_size: dict[int, list[tuple[int, int]]] = {}
+        for key, raw_size in owned_keys:
+            by_size.setdefault(_aligned(raw_size), []).append(key)
+        claimed: dict[tuple[int, int], torch.Tensor] = {}
+        for size, keys in sorted(by_size.items()):
+            slab = torch.empty((len(keys), size), dtype=torch.uint8, device=device)
+            self._owned_storage[size] = slab
+            for idx, key in enumerate(keys):
+                self._owned[key] = (size, idx)
+                claimed[key] = slab[idx]
+        return claimed
+
+    def fetch_placed(
+        self,
+        key: tuple[int, int],
+        piece_specs: Sequence[tuple[tuple[int, ...], torch.dtype]],
+    ) -> tuple[torch.Tensor, ...]:
+        """Fetch an expert from permanent device storage or 3-tier :class:`WeightStore`."""
+        store = self._store
+        if store is None:
+            raise RuntimeError("fetch_placed requires attach_store() first")
+        layer, expert = key
+        if layer != self._order[self._cursor]:
+            self._cursor = (self._cursor + self._distance(layer)) % len(self._order)
+        owned_loc = self._owned.get(key)
+        if owned_loc is not None:
+            size, idx = owned_loc
+            self._hits += 1
+            return self._views_from_specs(self._owned_storage[size][idx], piece_specs)
+        size = sum(_aligned(_shape_numel(shape) * dtype.itemsize) for shape, dtype in piece_specs)
+        storage = self._storage.get(size)
+        if storage is None:
+            raise ValueError(f"no slots of {size} bytes; the cache has {sorted(self._storage)}")
+        resident = self._resident[size].setdefault(layer, OrderedDict())
+        slot = resident.get(expert)
+        if slot is not None:
+            resident.move_to_end(expert)
+            self._hits += 1
+            return self._views_from_specs(storage[slot], piece_specs)
+        self._misses += 1
+        slot = self._free[size].pop() if self._free[size] else self._evict(size)
+        store.read_into(self._unit_names[key], storage[slot])
+        self._uploaded += size
+        resident[expert] = slot
+        return self._views_from_specs(storage[slot], piece_specs)
 
     @property
     def stats(self) -> PackedCacheStats:
@@ -180,3 +263,22 @@ class PackedExpertCache:
             views.append(slab[start : start + nbytes].view(piece.dtype).view(piece.shape))
             start += _aligned(nbytes)
         return tuple(views)
+
+    @staticmethod
+    def _views_from_specs(
+        slab: torch.Tensor, specs: Sequence[tuple[tuple[int, ...], torch.dtype]]
+    ) -> tuple[torch.Tensor, ...]:
+        views: list[torch.Tensor] = []
+        start = 0
+        for shape, dtype in specs:
+            nbytes = _shape_numel(shape) * dtype.itemsize
+            views.append(slab[start : start + nbytes].view(dtype).view(shape))
+            start += _aligned(nbytes)
+        return tuple(views)
+
+
+def _shape_numel(shape: tuple[int, ...]) -> int:
+    total = 1
+    for dim in shape:
+        total *= dim
+    return total

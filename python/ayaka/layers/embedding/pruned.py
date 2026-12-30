@@ -182,8 +182,11 @@ class PrunedHead(nn.Module):
         group_size: int = 0,
         zp_offset: int = 0,
         global_scale: float = 1.0,
+        logit_softcap: float | None = None,
     ) -> None:
         super().__init__()
+        if logit_softcap is not None and (not math.isfinite(logit_softcap) or logit_softcap <= 0.0):
+            raise ValueError(f"logit_softcap must be finite and positive, got {logit_softcap}")
         if not (weight.is_cuda and weight.is_contiguous()):
             raise ValueError(
                 "a pruned head needs a contiguous weight on a CUDA device, with a width of at "
@@ -219,6 +222,7 @@ class PrunedHead(nn.Module):
         self.group_size = resolved_g
         self.zp_offset = int(zp_offset)
         self.global_scale = float(global_scale)
+        self.logit_softcap: float | None = None if logit_softcap is None else float(logit_softcap)
         self._plane0_tiled = _can_tile_plane0(weight.device, dim)
         words = dim // 32
 
@@ -567,8 +571,9 @@ class PrunedHead(nn.Module):
     ) -> None:
         """Write exact top-``k`` (``1 <= k <= 64``) token IDs (and optional logits) of ``hidden``.
 
-        Matches dense ``linear(hidden, head)`` followed by descending sort with smallest-ID
-        tie-breaking after rounding logits to ``hidden.dtype``. CUDA-Graph-safe.
+        Matches dense ``linear(hidden, head)`` (and optional ``C * tanh(z / C)`` when
+        ``logit_softcap`` is set, exploiting strict monotonicity to preserve exact ordering)
+        followed by descending sort with smallest-ID tie-breaking. CUDA-Graph-safe.
         """
         from ayaka.ops.backends.cuda import kernels
 
@@ -599,6 +604,7 @@ class PrunedHead(nn.Module):
             zp_offset=self.zp_offset,
             global_scale=self.global_scale,
             plane0_tiled=self._plane0_tiled,
+            logit_softcap=self.logit_softcap or 0.0,
         )
 
 

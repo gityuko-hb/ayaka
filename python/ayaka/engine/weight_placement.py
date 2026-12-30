@@ -62,12 +62,33 @@ def placement_config(config: EngineConfig) -> EngineConfig:
     )
 
 
+def _supports_inkling_modelopt_placement(model: CausalLM) -> bool:
+    """Whether ``model`` matches Inkling 2's ModelOpt NVFP4/MXFP8 expert-only recipe."""
+    quant = model.quant_format
+    if quant is None or quant.producer != "modelopt":
+        return False
+    if getattr(model.config, "inkling", None) is None:
+        return False
+    from ayaka.models._inkling_moe import InklingMoE
+    from ayaka.weights.modelopt import MXFP8, NVFP4
+
+    inkling_blocks = [module for module in model.modules() if isinstance(module, InklingMoE)]
+    if not inkling_blocks:
+        return False
+    for moe in inkling_blocks:
+        if moe.experts.gate_up.format not in (None, NVFP4, MXFP8):
+            return False
+        if moe.experts.down.format not in (None, NVFP4, MXFP8):
+            return False
+    return True
+
+
 def placement_units(model: CausalLM) -> tuple[WeightUnit, ...]:
     """The units of ``model``, once it is known that they can be placed.
 
     Supports unquantized 16/32-bit checkpoints and quantized safetensors checkpoints:
     block-128x128 FP8, per-channel FP8, group INT4 W4A16 (group multiple of 32),
-    MXFP4 block-32, and NVFP4 block-16.
+    MXFP4 block-32, NVFP4 block-16, and Inkling 2 ModelOpt NVFP4/MXFP8 experts.
 
     Raises:
         ConfigError: If the checkpoint uses an unsupported quantization recipe.
@@ -83,6 +104,7 @@ def placement_units(model: CausalLM) -> tuple[WeightUnit, ...]:
         )
         or (quant.is_w4a16 and quant.group_size is not None and quant.group_size % 32 == 0)
         or quant.producer in ("mxfp4", "nvfp4")
+        or _supports_inkling_modelopt_placement(model)
     )
     if quant is not None and not supported:
         raise ConfigError(

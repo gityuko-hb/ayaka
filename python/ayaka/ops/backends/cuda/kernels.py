@@ -716,6 +716,7 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
             *([c_i32] * 9),
             c_f32,
             c_i32,
+            c_f32,
             c_vp,
         ]
         lib.ayaka_pruned_head_topk_v2.restype = c_i32
@@ -3297,6 +3298,7 @@ def pruned_head_topk_v2(
     zp_offset: int = 0,
     global_scale: float = 1.0,
     plane0_tiled: bool = False,
+    logit_softcap: float = 0.0,
 ) -> None:
     """Run exact multi-precision bit-planar :class:`PrunedHead` v2 for ``top_k <= 64``."""
     lib = _require_lib()
@@ -3352,6 +3354,7 @@ def pruned_head_topk_v2(
             int(zp_offset),
             ctypes.c_float(float(global_scale)),
             1 if plane0_tiled else 0,
+            ctypes.c_float(float(logit_softcap)),
             ctypes.c_void_p(_current_stream_ptr(hidden)),
         )
     )
