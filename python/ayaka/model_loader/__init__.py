@@ -20,6 +20,15 @@ if TYPE_CHECKING:
         AypkBuildProgress,
         start_aypk_build,
     )
+    from ayaka.model_loader.collective import (
+        CollectiveLoadStats,
+        ParallelLoadContext,
+        ShardMode,
+        TensorShardSpec,
+        collective_load_aypk_expert_slabs,
+        collective_load_safetensors,
+        infer_shard_spec,
+    )
     from ayaka.model_loader.loader import describe_model, load_model, load_weights
     from ayaka.model_loader.packer import (
         PACK_QUANT_MODES,
@@ -36,10 +45,17 @@ __all__ = [
     "PACK_QUANT_MODES",
     "AypkBuildHandle",
     "AypkBuildProgress",
+    "CollectiveLoadStats",
     "PackQuantMode",
     "PackReport",
+    "ParallelLoadContext",
+    "ShardMode",
+    "TensorShardSpec",
     "aypk_cache_path",
+    "collective_load_aypk_expert_slabs",
+    "collective_load_safetensors",
     "describe_model",
+    "infer_shard_spec",
     "load_model",
     "load_model_from_aypk",
     "load_weights",
@@ -51,6 +67,15 @@ __all__ = [
 
 _EXPORTS = {
     "aypk_builder": ("AypkBuildHandle", "AypkBuildProgress", "start_aypk_build"),
+    "collective": (
+        "CollectiveLoadStats",
+        "ParallelLoadContext",
+        "ShardMode",
+        "TensorShardSpec",
+        "collective_load_aypk_expert_slabs",
+        "collective_load_safetensors",
+        "infer_shard_spec",
+    ),
     "loader": ("describe_model", "load_model", "load_weights"),
     "packer": (
         "PACK_QUANT_MODES",

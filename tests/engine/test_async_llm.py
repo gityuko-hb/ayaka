@@ -519,6 +519,111 @@ class TestMerge:
         assert merged.outputs[0].token_ids == (1, 2)
         assert merged.finished is True
 
+    def test_merge_outputs_preserves_and_concatenates_token_ids_logprobs(self) -> None:
+        lp1 = TokenLogprob(token_id=1, logprob=-0.2, rank=1, top=((65, -1.0), (66, -2.0)))
+        lp2 = TokenLogprob(token_id=2, logprob=-0.3, rank=2, top=((65, -1.1), (66, -1.9)))
+        first = RequestOutput(
+            request_id=RequestId("r-lp"),
+            prompt_token_ids=(1, 2),
+            outputs=(
+                CompletionOutput(
+                    index=0,
+                    token_ids=(1,),
+                    text="a",
+                    logprobs=(lp1,),
+                    token_ids_logprobs=(lp1,),
+                ),
+            ),
+            finished=False,
+        )
+        second = RequestOutput(
+            request_id=RequestId("r-lp"),
+            prompt_token_ids=None,
+            outputs=(
+                CompletionOutput(
+                    index=0,
+                    token_ids=(2,),
+                    text="b",
+                    logprobs=(lp2,),
+                    token_ids_logprobs=(lp2,),
+                ),
+            ),
+            finished=False,
+        )
+        tail = RequestOutput(
+            request_id=RequestId("r-lp"),
+            prompt_token_ids=None,
+            outputs=(
+                CompletionOutput(
+                    index=0,
+                    token_ids=(),
+                    text="",
+                    finish_reason=FinishReason.STOP,
+                ),
+            ),
+            finished=True,
+        )
+        merged = merge_outputs(first, second, tail)
+        assert merged.outputs[0].token_ids_logprobs == (lp1, lp2)
+        assert merged.outputs[0].logprobs == (lp1, lp2)
+
+    def test_end_to_end_logprob_token_ids_populates_field_across_stream_and_non_stream(
+        self, checkpoint: TinyCheckpoint
+    ) -> None:
+        from ayaka.engine.llm import LLM
+
+        cfg = tiny_engine_config(checkpoint.directory)
+        prompt = (BOS, *b"hello")
+        with LLM.from_config(cfg, tokenizer=tiny_tokenizer()) as llm:
+            # Non-stream with logprob_token_ids
+            full = llm.generate(
+                prompt,
+                SamplingParams(
+                    temperature=0.0, max_tokens=3, logprobs=2, logprob_token_ids=(65, 66)
+                ),
+            )
+            assert isinstance(full, RequestOutput)
+            comp = full.outputs[0]
+            assert comp.logprobs is not None
+            assert len(comp.logprobs) == 3
+            assert comp.token_ids_logprobs is not None
+            assert len(comp.token_ids_logprobs) == 3
+            for entry in comp.token_ids_logprobs:
+                assert [tok for tok, _ in entry.top] == [65, 66]
+
+            # Stream with logprob_token_ids
+            chunks = list(
+                llm.stream(
+                    prompt,
+                    SamplingParams(
+                        temperature=0.0, max_tokens=3, logprobs=2, logprob_token_ids=(65, 66)
+                    ),
+                )
+            )
+            streamed_entries = [
+                entry for chunk in chunks for entry in (chunk.outputs[0].token_ids_logprobs or ())
+            ]
+            assert len(streamed_entries) == 3
+            assert comp.token_ids_logprobs is not None
+            for s_entry, c_entry in zip(streamed_entries, comp.token_ids_logprobs, strict=True):
+                assert s_entry.token_id == c_entry.token_id
+                assert s_entry.rank == c_entry.rank
+                assert s_entry.decoded == c_entry.decoded
+                assert s_entry.top_decoded == c_entry.top_decoded
+                assert s_entry.logprob == pytest.approx(c_entry.logprob, abs=1e-4)
+                assert [tok for tok, _ in s_entry.top] == [tok for tok, _ in c_entry.top]
+                for (_, s_lp), (_, c_lp) in zip(s_entry.top, c_entry.top, strict=True):
+                    assert s_lp == pytest.approx(c_lp, abs=1e-4)
+
+            # Baseline: logprob_token_ids=None leaves token_ids_logprobs=None
+            plain = llm.generate(
+                prompt,
+                SamplingParams(temperature=0.0, max_tokens=2, logprobs=2),
+            )
+            assert isinstance(plain, RequestOutput)
+            assert plain.outputs[0].logprobs is not None
+            assert plain.outputs[0].token_ids_logprobs is None
+
 
 class TestStepGapMetric:
     def test_step_gap_records_consecutive_steps_and_resets_when_idle(

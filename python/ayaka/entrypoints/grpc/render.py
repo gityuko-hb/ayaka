@@ -397,6 +397,12 @@ class RenderGrpcServer:
                     cache_written_tokens=int(
                         cast("dict[str, Any]", usage_raw).get("cache_written_tokens", 0)
                     ),
+                    accepted_prediction_tokens=int(
+                        cast("dict[str, Any]", usage_raw).get("accepted_prediction_tokens", 0)
+                    ),
+                    rejected_prediction_tokens=int(
+                        cast("dict[str, Any]", usage_raw).get("rejected_prediction_tokens", 0)
+                    ),
                 )
                 if isinstance(usage_raw, dict)
                 else Usage()
@@ -556,7 +562,12 @@ def _conversation_to_wire(conversation: Conversation) -> dict[str, object]:
             for turn in conversation.turns
         ],
         "tools": [
-            {"name": tool.name, "parameters": dict(tool.parameters)} for tool in conversation.tools
+            {
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": dict(tool.parameters),
+            }
+            for tool in conversation.tools
         ],
     }
 
@@ -602,10 +613,11 @@ def _conversation_from_wire(payload: dict[str, object]) -> Conversation:
     for tool in cast("list[dict[str, object]]", payload.get("tools") or []):
         from ayaka.entrypoints.conversation import ToolSpec
 
+        desc_raw = tool.get("description")
         builder.tool(
             ToolSpec(
                 name=str(tool["name"]),
-                description=None,
+                description=desc_raw if isinstance(desc_raw, str) else None,
                 parameters=cast("dict[str, object]", tool.get("parameters") or {}),
             )
         )

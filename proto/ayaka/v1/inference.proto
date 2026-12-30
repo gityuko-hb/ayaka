@@ -216,6 +216,8 @@ message EngineHealth {
   EngineState state = 1;
   double progress_at = 2;
   bool busy = 3;
+  optional double progress_age_seconds = 4;
+  optional double observed_at = 5;
 }
 
 message GetEngineInfoRequest {}

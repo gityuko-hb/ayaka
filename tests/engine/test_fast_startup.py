@@ -270,6 +270,99 @@ def test_startup_run_remeasures_when_chunk_exceeds_cached_activation_tokens(
     assert measure_calls == [512]
 
 
+def test_startup_run_respects_planner_skipped_graph_and_preserves_cached_graph_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reading = MemoryReading(
+        free=2400 * MIB,
+        total=4096 * MIB,
+        allocated=300 * MIB,
+        reserved=300 * MIB,
+        peak_allocated=300 * MIB,
+    )
+    cfg, runner, pool, _plan, measure_calls = _make_fake_startup_env(
+        tmp_path, monkeypatch, reading=reading
+    )
+    skipped_plan = plan_budget(
+        BudgetInputs(
+            baseline_bytes=3000 * MIB,
+            memory_ratio=0.9,
+            weights_bytes=100 * MIB,
+            kv=(KVCost(bytes_per_block=MIB, block_size=16),),
+            kv_reserve_tokens=64,
+            graph_bytes_estimate=400 * MIB,
+            activation_bytes_per_token=MIB,
+        )
+    )
+    assert any(name == "graph" for name, _ in skipped_plan.skipped)
+
+    capture_calls: list[Any] = []
+    runner.capture_graphs = lambda *a, **kw: capture_calls.append((a, kw)) or []
+
+    # 1. Auto cuda_graph=None skips capture and does not overwrite cached graph_bytes with 0.
+    cached = replace(_sample_profile(activation_tokens=512), graph_bytes=400 * MIB)
+    from ayaka.engine.profile import save_profile
+
+    save_profile(cached)
+    auto_cfg = replace(cfg, device=replace(cfg.device, cuda_graph=None))
+    report = startup_run(
+        auto_cfg,
+        runner,
+        pool,
+        key=cached.key,
+        plan=skipped_plan,
+        baseline=3000 * MIB,
+        baseline_reserved=0,
+        chunk_tokens=256,
+        running=1,
+        cached_profile=cached,
+    )
+    assert capture_calls == []
+    assert report.graphs == ()
+    assert report.profile.graph_bytes == 0
+    persisted = load_profile(cached.key)
+    assert persisted is not None
+    assert persisted.graph_bytes == 400 * MIB
+
+    # 2. Even on live re-measure (chunk_tokens > cached.activation_tokens), preserve graph_bytes.
+    report_live = startup_run(
+        auto_cfg,
+        runner,
+        pool,
+        key=cached.key,
+        plan=skipped_plan,
+        baseline=3000 * MIB,
+        baseline_reserved=0,
+        chunk_tokens=1024,
+        running=1,
+        cached_profile=cached,
+    )
+    assert capture_calls == []
+    assert measure_calls == [1024]
+    assert report_live.profile.graph_bytes == 0
+    persisted_live = load_profile(cached.key)
+    assert persisted_live is not None
+    assert persisted_live.graph_bytes == 400 * MIB
+
+    # 3. Explicit cuda_graph=True fails fast instead of trying to capture.
+    explicit_cfg = replace(cfg, device=replace(cfg.device, cuda_graph=True))
+    with pytest.raises(ConfigError) as exc_info:
+        startup_run(
+            explicit_cfg,
+            runner,
+            pool,
+            key=cached.key,
+            plan=skipped_plan,
+            baseline=3000 * MIB,
+            baseline_reserved=0,
+            chunk_tokens=256,
+            running=1,
+            cached_profile=cached,
+        )
+    assert exc_info.value.code == "GRAPH_INCOMPATIBLE"
+    assert capture_calls == []
+
+
 def test_load_model_parses_each_safetensors_header_only_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
