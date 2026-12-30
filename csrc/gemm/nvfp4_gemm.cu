@@ -12,6 +12,7 @@
 #include <cuda_fp8.h>
 #endif
 
+#include "inkling_moe_grouped.cuh"
 #include "packed_gemm.cuh"
 
 namespace {
@@ -808,9 +809,84 @@ int32_t launch_nvfp4_inkling_moe(
     return cudaGetLastError() == cudaSuccess ? 0 : -3;
 }
 
+// NVFP4 rows for the grouped kernels: 32 weights are 16 bytes and two block-16 scales.
+struct GroupedNvfp4 {
+    const uint8_t* blocks;
+    const uint8_t* scales;
+    const float* amax;
+    const float* denom;
+    int32_t cols;
+    int32_t expert = 0;
+
+    static constexpr int kWeightBytes = 16;
+    static constexpr int kScaleBytes = 2;
+    static constexpr int kStageCols = 128;
+
+    __device__ __forceinline__ void select(int32_t e, int32_t rows) {
+        expert = e;
+        blocks += static_cast<int64_t>(e) * rows * (cols >> 1);
+        scales += static_cast<int64_t>(e) * rows * (cols >> 4);
+    }
+    __device__ __forceinline__ float outer() const { return amax[expert] / denom[0]; }
+    __device__ __forceinline__ const uint8_t* weight_row(int32_t row) const {
+        return blocks + static_cast<int64_t>(row) * (cols >> 1);
+    }
+    __device__ __forceinline__ const uint8_t* scale_row(int32_t row) const {
+        return scales + static_cast<int64_t>(row) * (cols >> 4);
+    }
+    __device__ static __forceinline__ uint32_t pair(const uint8_t* w, const uint8_t* sc, int half, int at) {
+        return expand_nvfp4_pair<__nv_bfloat16>(w[half * 8 + at], 0.5f * e4m3_to_float(sc[half]));
+    }
+};
+
 }  // namespace
 
 extern "C" {
+
+AYAKA_API int32_t ayaka_nvfp4_inkling_moe_grouped(
+    const void* x,
+    const uint8_t* gu_blocks,
+    const uint8_t* gu_scales,
+    const float* gu_amax,
+    const float* gu_denom,
+    const uint8_t* dn_blocks,
+    const uint8_t* dn_scales,
+    const float* dn_amax,
+    const float* dn_denom,
+    const int32_t* sorted_experts,
+    const int32_t* order,
+    const int32_t* item_starts,
+    const float* route_weights,
+    void* act_buf,
+    float* part_buf,
+    void* out,
+    int32_t num_tokens,
+    int32_t top_k,
+    int32_t hidden,
+    int32_t inner,
+    int32_t num_items,
+    float gate_cap,
+    float up_cap,
+    void* stream
+) {
+    if (num_tokens == 0) return 0;
+    const ayaka::inkling_grouped::Launch args{
+        x, sorted_experts, order, item_starts, route_weights, act_buf, part_buf, out,
+        num_tokens, top_k, hidden, inner, num_items, gate_cap, up_cap
+    };
+    if (!gu_blocks || !gu_scales || !gu_amax || !gu_denom || !dn_blocks || !dn_scales || !dn_amax || !dn_denom ||
+        ((reinterpret_cast<uintptr_t>(gu_blocks) | reinterpret_cast<uintptr_t>(dn_blocks)) & 15u) != 0u ||
+        ((reinterpret_cast<uintptr_t>(gu_scales) | reinterpret_cast<uintptr_t>(dn_scales)) & 7u) != 0u ||
+        ayaka::inkling_grouped::check(args) != 0) {
+        return -1;
+    }
+    return ayaka::inkling_grouped::launch(
+        args,
+        GroupedNvfp4{gu_blocks, gu_scales, gu_amax, gu_denom, hidden},
+        GroupedNvfp4{dn_blocks, dn_scales, dn_amax, dn_denom, inner},
+        reinterpret_cast<cudaStream_t>(stream)
+    );
+}
 
 AYAKA_API int32_t ayaka_nvfp4_inkling_moe(
     const void* x,
