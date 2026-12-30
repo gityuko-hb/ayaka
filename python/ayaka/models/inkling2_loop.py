@@ -595,7 +595,8 @@ class Inkling2LoopForConditionalGeneration(CausalLM):
         blocks: list[torch.Tensor] = []
         prelude: tuple[torch.Tensor, list[torch.Tensor]] = (x, blocks)
         bank: tuple[torch.Tensor, ...] = ()
-        for _, layer_id, pass_id, cache_id in self.schedule:
+        sink = context.feature_sink
+        for run, layer_id, pass_id, cache_id in self.schedule:
             if layer_id == self.inkling.loop_start:
                 if pass_id == 0:
                     prelude = (x, list(blocks))
@@ -604,6 +605,8 @@ class Inkling2LoopForConditionalGeneration(CausalLM):
                     # prelude, and its last partial block.
                     bank = (*blocks[len(prelude[1]) + 1 :], x)
                     x, blocks = prelude[0], list(prelude[1])
+            if sink is not None:
+                sink.record_state(run, x)
             layer = self.layers[layer_id]
             attn_query = self.attn_queries[layer_id - 1] if layer_id else None
             messages = residual_attention(self._message_query(layer_id), bank) if pass_id else None
@@ -619,7 +622,10 @@ class Inkling2LoopForConditionalGeneration(CausalLM):
                 blocks.append(x)
             x = after
         mixed = residual_attention(self.output_query.view(1, -1), (*blocks, x))[:, 0]
-        return self.norm(mixed).to(x.dtype)
+        out = self.norm(mixed).to(x.dtype)
+        if sink is not None:
+            sink.record_state(len(self.schedule), out)
+        return out
 
     def _message_query(self, layer_id: int) -> torch.Tensor:
         """``[4, H]``: the query, key, value and expert queries of a core layer."""

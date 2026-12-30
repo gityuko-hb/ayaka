@@ -22,7 +22,7 @@ __all__ = [
     "SpeculativeMethod",
 ]
 
-type SpeculativeMethod = Literal["lookup", "suffix", "mtp", "dflash", "token_recycling"]
+type SpeculativeMethod = Literal["lookup", "suffix", "mtp", "dflash", "dspark", "token_recycling"]
 type SpeculativeController = Literal["cost", "fixed", "dspark_gdn"]
 
 SPECULATIVE_METHODS: Final[tuple[SpeculativeMethod, ...]] = (
@@ -30,6 +30,7 @@ SPECULATIVE_METHODS: Final[tuple[SpeculativeMethod, ...]] = (
     "suffix",
     "mtp",
     "dflash",
+    "dspark",
     "token_recycling",
 )
 SPECULATIVE_CONTROLLERS: Final[tuple[SpeculativeController, ...]] = ("cost", "fixed", "dspark_gdn")
@@ -41,7 +42,8 @@ class SpeculativeConfig(ConfigMixin):
 
     Attributes:
         enabled: Master switch. Off by default until measured gates pass.
-        method: Drafter kind: ``"lookup"``, ``"mtp"``, ``"dflash"``, or ``"token_recycling"``.
+        method: Drafter kind: ``"lookup"``, ``"suffix"``, ``"mtp"``, ``"dflash"``, ``"dspark"``
+            (the draft that ships inside an Inkling 2 checkpoint) or ``"token_recycling"``.
         max_draft_tokens: Maximum draft tokens ``k`` proposed per request per round.
         controller: ``"cost"`` (cost-aware adaptive choice) or ``"fixed"`` (always ``fixed_k``).
         fixed_k: Draft window length used by the ``"fixed"`` controller.

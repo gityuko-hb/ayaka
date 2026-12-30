@@ -78,6 +78,16 @@ class FeatureSink:
     buffers: Mapping[int, Tensor] | None = None
     captured: dict[int, Tensor] = field(default_factory=lambda: {})
 
+    def record_state(self, index: int, x: Tensor) -> None:
+        """Record ``x`` itself under ``index``, a point of the forward pass the model defines."""
+        if index not in self.layer_ids:
+            return
+        if self.buffers is not None and index in self.buffers:
+            dest = self.buffers[index][: x.shape[0]]
+            dest.copy_(x)
+            x = dest
+        self.captured[index] = x
+
     def record(self, layer_idx: int, x: Tensor, residual: Tensor) -> None:
         """Record the post-layer hidden sum ``x + residual`` when ``layer_idx`` is requested."""
         if layer_idx not in self.layer_ids:

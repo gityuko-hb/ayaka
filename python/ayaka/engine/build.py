@@ -333,6 +333,22 @@ def _draft_groups(
             spec=replace(group.spec, num_layers=group.spec.num_layers + 1),
         )
         return (widened,), (DraftCost(name="mtp", fixed_bytes=mtp_bytes, bytes_per_kv_token=0),)
+    if spec.enabled and spec.method == "dspark" and model_config.inkling is not None:
+        from ayaka.model_loader.source import resolve_source
+        from ayaka.models.inkling2_dspark import (
+            Inkling2DSparkConfig,
+            describe_dspark_bytes,
+            describe_dspark_kv_bytes_per_token,
+        )
+
+        draft = Inkling2DSparkConfig.from_directory(resolve_source(config.source))
+        if draft is None:
+            return groups, ()
+        weights = describe_dspark_bytes(draft, head_rows=model_config.vocab_size, dtype=dtype)
+        per_token = describe_dspark_kv_bytes_per_token(draft, dtype=dtype)
+        return groups, (
+            DraftCost(name="dspark", fixed_bytes=weights, bytes_per_kv_token=per_token),
+        )
     if spec.enabled and spec.method == "dflash" and spec.draft_model:
         from ayaka.configs.model_source import ModelSourceConfig
         from ayaka.model_loader.source import resolve_source

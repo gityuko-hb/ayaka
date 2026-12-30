@@ -53,7 +53,7 @@ class DraftController(Protocol):
 
 def match_bucket(source: str, confidence: int) -> str:
     """Group lookup proposals into Strata-style match-length buckets, or name the draft source."""
-    if source in ("mtp", "dflash", "prediction", "token_recycling"):
+    if source in ("mtp", "dflash", "dspark", "prediction", "token_recycling"):
         return source
     if confidence >= 16:
         return "lookup:16+"
@@ -82,6 +82,7 @@ _DEFAULT_BUCKET_ACC: dict[str, float] = {
     "prediction": 0.75,
     "mtp": 0.80,
     "dflash": 0.70,
+    "dspark": 0.70,
     "token_recycling": 0.35,
 }
 

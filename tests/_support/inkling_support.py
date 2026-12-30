@@ -25,6 +25,7 @@ from ayaka.layers.context import ForwardContext, StateCheckpointCapture
 from ayaka.multimodal.png import encode_png_rgb
 from ayaka.ops.linear_attention import LinearAttentionMetadata
 from ayaka.speculative.proposer import Proposal
+from ayaka.weights.safetensors import SafetensorsFile
 from safetensors_files import TensorData, write_safetensors
 
 if TYPE_CHECKING:
@@ -37,11 +38,14 @@ if TYPE_CHECKING:
 
 __all__ = [
     "BLOCK_SIZE",
+    "DRAFT_CONFIG",
     "IMAGE_TOKEN",
     "MXFP8_LAYERS",
     "KnownDrafts",
     "PagedRun",
+    "add_draft",
     "alone",
+    "draft_tensors",
     "picture",
     "prompt",
     "tiny_config",
@@ -382,6 +386,76 @@ def alone(model: Any, tokens: Sequence[int], count: int) -> list[int]:
         [row] = run.step([(0, found[-1:])], decode=True)
         found.append(int(model.compute_logits(row).argmax()))
     return found
+
+
+DRAFT_CONFIG: Final[dict[str, Any]] = {
+    "hidden_size": 32,
+    "num_hidden_layers": 3,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "head_dim": 8,
+    "intermediate_size": 48,
+    "max_position_embeddings": 512,
+    "torch_dtype": "bfloat16",
+    "q_bias": False,
+    "o_bias": False,
+    "rms_norm_eps": 1e-6,
+    "rope_theta": 10000.0,
+    "local_layer_ids": [0, 2],
+    "sliding_window_size": 6,
+    "block_size": 5,
+    "markov_rank": 16,
+    "markov_head_type": "rnn_hidden",
+    "target_layer_ids": [1, 5, 9, 16],  # the tiny model has 16 layer runs
+}
+
+
+def draft_tensors(vocab: int, *, seed: int = 13) -> dict[str, torch.Tensor]:
+    """The tensors of a ``mtp.safetensors`` for :data:`DRAFT_CONFIG`."""
+    c, n = DRAFT_CONFIG, _Numbers(seed)
+    hidden, rank, dim, inner = c["hidden_size"], c["markov_rank"], c["head_dim"], 48
+    width, kv = c["num_attention_heads"] * dim, c["num_key_value_heads"] * dim
+    out = {
+        "fuse_weight": n.centered(c["num_hidden_layers"] + 1, 4),
+        "mask_embed": n.centered(hidden),
+        "norm.weight": n.around_one(hidden),
+        "markov_head.markov_w1.weight": n.centered(vocab, rank),
+        "markov_head.rnn_proj.weight": n.centered(3 * rank, 2 * rank + 2 * hidden),
+        "markov_head.rnn_proj.bias": n.centered(3 * rank),
+        "markov_head.hidden_out.weight": n.centered(hidden, rank),
+        "markov_head.hidden_out.bias": n.centered(hidden),
+        "markov_head.dflare_norm.weight": n.around_one(hidden),
+    }
+    for layer in range(c["num_hidden_layers"]):
+        base = f"layers.{layer}"
+        for name in ("input_layernorm", "post_attention_layernorm", "dflare_norm"):
+            out[f"{base}.{name}.weight"] = n.around_one(hidden)
+        shapes = {"q_proj": (width, hidden), "o_proj": (hidden, width)}
+        shapes |= dict.fromkeys(("k_proj", "v_proj", "k_proj_ctx", "v_proj_ctx"), (kv, hidden))
+        for name, shape in shapes.items():
+            out[f"{base}.self_attn.{name}.weight"] = n.centered(*shape)
+        for name in ("q_norm", "k_norm", "k_norm_ctx"):
+            out[f"{base}.self_attn.{name}.weight"] = n.around_one(dim)
+        for name, shape in (("gate_proj", (inner, hidden)), ("up_proj", (inner, hidden))):
+            out[f"{base}.mlp.{name}.weight"] = n.centered(*shape)
+        out[f"{base}.mlp.down_proj.weight"] = n.centered(hidden, inner)
+    return {name: tensor.to(torch.bfloat16) for name, tensor in out.items()}
+
+
+def add_draft(directory: Path) -> dict[str, torch.Tensor]:
+    """Put a draft model into the checkpoint in ``directory``, as the published one has it."""
+    path = directory / "config.json"
+    config = json.loads(path.read_text(encoding="utf-8"))
+    tensors = draft_tensors(config["text_config"]["vocab_size"])
+    path.write_text(json.dumps(config | {"mtp_config": DRAFT_CONFIG}), encoding="utf-8")
+    write_safetensors(
+        directory / "mtp.safetensors", {name: _stored(t) for name, t in tensors.items()}
+    )
+    # The index names the target's tensors only, as in the published checkpoint.
+    names = SafetensorsFile(directory / "model.safetensors").tensors
+    index = {"metadata": {}, "weight_map": dict.fromkeys(names, "model.safetensors")}
+    (directory / "model.safetensors.index.json").write_text(json.dumps(index), encoding="utf-8")
+    return tensors
 
 
 class KnownDrafts:
