@@ -579,14 +579,23 @@ def _check_shared_candidates(device: str, mode: ReadMode) -> None:
     together, shared, shared_bytes = run(rows)
     alone, single, single_bytes = run(1)
 
-    torch.testing.assert_close(together, alone, atol=1e-4, rtol=1e-4)
-    if mode != "guard":  # rows of a batch escalate together, so guard may read more than alone
+    if mode == "guard":
+        assert shared[0].groups_read_total == rows * h_kv * groups
+        # One row alone may stop early, within the guard's tolerance.
+        torch.testing.assert_close(together, alone, atol=0.5, rtol=0.5)
+    else:
+        torch.testing.assert_close(together, alone, atol=1e-4, rtol=1e-4)
         assert shared[0].groups_read_total == sum(s.groups_read_total for s in single)
     assert shared[0].groups_requested_total == rows * h_kv * groups
     if mode == "full":
         assert shared_bytes * rows == single_bytes
     else:
         assert shared_bytes < single_bytes
+
+
+def test_guard_reads_everything_once_when_the_rows_cover_it() -> None:
+    """6 rows of budget 2 cover 9 groups: the answer is the exact one, for the price of `full`."""
+    _check_shared_candidates("cpu", "guard")
 
 
 @pytest.mark.parametrize("mode", ["full", "tail"])

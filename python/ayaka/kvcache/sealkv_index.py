@@ -1241,8 +1241,12 @@ class TieredSealKVExecutor:
                 ]
             )
 
+        # The rows of one request share what is staged. Once their budgets together cover every
+        # candidate, almost all groups cross the bus anyway: reading them all is exact, and cheaper
+        # than scoring, checking and reading again.
+        rows_cover_all = mode == "guard" and int(slots.shape[0]) == 1 and batch * budget >= m_cnt
         # Mode "full" or budget covers all candidate groups -> exact full cold scan
-        if mode == "full" or budget >= m_cnt:
+        if mode == "full" or budget >= m_cnt or rows_cover_all:
             cold_part = _scan(valid_kv)
             merged = merge_partials_fp32((hot_partial, cold_part), sinks=sinks)
             read_max, requested = _host_ints(valid_kv.sum(dim=-1).max(), valid_kv.sum())
