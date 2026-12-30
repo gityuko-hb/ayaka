@@ -35,7 +35,13 @@ from ayaka.utils.validation import require_bool, require_int, require_number, re
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-__all__ = ["ModelConfig", "RopeScaling", "RopeScalingKind", "recommended_yarn_scaling"]
+__all__ = [
+    "DualChunkAttentionConfig",
+    "ModelConfig",
+    "RopeScaling",
+    "RopeScalingKind",
+    "recommended_yarn_scaling",
+]
 
 type RopeScalingKind = Literal["linear", "llama3", "yarn", "proportional"]
 """The rotary scalings Ayaka implements; ``config.json`` calls this ``rope_type``."""
@@ -237,6 +243,68 @@ def recommended_yarn_scaling(
 
 
 @dataclass(frozen=True, slots=True)
+class DualChunkAttentionConfig(ConfigMixin):
+    """Dual Chunk Attention (DCA) parameters from Hugging Face ``dual_chunk_attention_config``.
+
+    Maps keys modulo ``chunk_len = chunk_size - local_size`` and evaluates queries across up to
+    three domains (``intra``, ``succ``, ``inter``) so relative distances stay in
+    ``[0, chunk_size - 1]`` for sequences up to ``max_position_embeddings`` (e.g. 1M tokens).
+    """
+
+    chunk_size: int
+    local_size: int
+    original_max_position_embeddings: int | None = None
+
+    def __post_init__(self) -> None:
+        require_int(self.chunk_size, "model.dual_chunk_attention.chunk_size", minimum=2)
+        require_int(self.local_size, "model.dual_chunk_attention.local_size", minimum=1)
+        if self.local_size >= self.chunk_size:
+            raise ConfigError(
+                "model.dual_chunk_attention.local_size",
+                "INVALID_RANGE",
+                f"local_size ({self.local_size}) must be strictly less than "
+                f"chunk_size ({self.chunk_size})",
+            )
+        if self.original_max_position_embeddings is not None:
+            require_int(
+                self.original_max_position_embeddings,
+                "model.dual_chunk_attention.original_max_position_embeddings",
+                minimum=1,
+            )
+
+    @property
+    def chunk_len(self) -> int:
+        """Key position period and intra-chunk partition length (``chunk_size - local_size``)."""
+        return self.chunk_size - self.local_size
+
+    @classmethod
+    def from_hf(cls, raw: Mapping[str, object]) -> DualChunkAttentionConfig:
+        """Parse and strictly validate ``dual_chunk_attention_config`` from ``config.json``."""
+        supported = frozenset({"chunk_size", "local_size", "original_max_position_embeddings"})
+        unknown = sorted(k for k in raw if k not in supported and raw[k] is not None)
+        if unknown:
+            raise ConfigError(
+                "model.dual_chunk_attention",
+                "DCA_UNSUPPORTED",
+                f"unsupported dual_chunk_attention_config keys: {unknown}",
+            )
+        chunk_size = raw.get("chunk_size")
+        local_size = raw.get("local_size")
+        if chunk_size is None or local_size is None:
+            raise ConfigError(
+                "model.dual_chunk_attention",
+                "DCA_INCOMPLETE",
+                "dual_chunk_attention_config requires both chunk_size and local_size",
+            )
+        original = raw.get("original_max_position_embeddings")
+        return cls(
+            chunk_size=cast("int", chunk_size),
+            local_size=cast("int", local_size),
+            original_max_position_embeddings=cast("int | None", original),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class ModelConfig(ConfigMixin):
     """Shape of a decoder-only transformer language model.
 
@@ -307,6 +375,7 @@ class ModelConfig(ConfigMixin):
     tie_word_embeddings: bool
     rope_theta: float | None = None
     rope_scaling: RopeScaling | None = None
+    dual_chunk_attention: DualChunkAttentionConfig | None = None
     attention_bias: bool = False
     mlp_bias: bool = False
     sliding_window: int | None = None
@@ -398,6 +467,17 @@ class ModelConfig(ConfigMixin):
                     "model.rope_scaling",
                     "ROPE_SCALING_WITHOUT_ROPE",
                     "a rope scaling needs rope_theta",
+                )
+        if self.dual_chunk_attention is not None:
+            if not isinstance(cast("object", self.dual_chunk_attention), DualChunkAttentionConfig):
+                raise TypeError(
+                    "model.dual_chunk_attention must be a DualChunkAttentionConfig or None"
+                )
+            if self.rope_theta is None:
+                raise ConfigError(
+                    "model.dual_chunk_attention",
+                    "DCA_WITHOUT_ROPE",
+                    "dual_chunk_attention requires rope_theta",
                 )
         if self.num_kv_heads > self.num_attention_heads:
             raise ConfigError(

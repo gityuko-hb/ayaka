@@ -437,16 +437,30 @@ def _fingerprints(
     return engine, plain
 
 
+def _resolve_dca_graphs(config: EngineConfig, model: ModelConfig) -> EngineConfig:
+    """The DCA reference inspects request lengths on the host during every step."""
+    if model.dual_chunk_attention is None or not config.device.uses_cuda_graph:
+        return config
+    if config.device.cuda_graph is True:
+        raise ConfigError(
+            "device.cuda_graph",
+            "GRAPH_INCOMPATIBLE",
+            "Dual Chunk Attention requires eager execution. Pass --no-cuda-graph.",
+        )
+    return replace(config, device=replace(config.device, cuda_graph=False))
+
+
 def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupProfile | None]:
     """The plan, the ops backend, pre-plan torch bytes, and any loaded start-up profile."""
     from ayaka.model_loader.loader import describe_model, read_model_config, stored_weights
 
     config = placement_config(config)
+    raw_model_config = read_model_config(config.source)
+    config = _resolve_dca_graphs(config, raw_model_config)
     device = config.device
     found = _open_device(config)
     info, baseline, ops = found.info, found.baseline, found.ops
     initial_runtime_bytes = found.initial_runtime_bytes
-    raw_model_config = read_model_config(config.source)
     serving_model_config = resolve_serving_model_config(raw_model_config, config)
     override = None if serving_model_config == raw_model_config else serving_model_config
     directory, model = describe_model(config.source, device, ops=ops, config_override=override)
@@ -926,8 +940,9 @@ def build_engine(
     from ayaka.model_loader.loader import load_model
 
     config = placement_config(config)
-    device = config.device
     engine_plan, ops, baseline_reserved, cached_profile = _plan(config)
+    config = _resolve_dca_graphs(config, engine_plan.model_config)
+    device = config.device
     if engine_plan.placement is not None:
         check_host_room(config, engine_plan.placement)
     model_config = engine_plan.model_config
