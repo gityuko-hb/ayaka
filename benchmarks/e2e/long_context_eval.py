@@ -19,9 +19,11 @@ import dataclasses
 import hashlib
 import inspect
 import json
+import math
 import os
 import platform
 import random
+import re
 import shlex
 import shutil
 import signal
@@ -58,9 +60,42 @@ from ayaka.utils.dtypes import COMPUTE_DTYPES
 from ayaka.utils.math_utils import div_ceil
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterator, Sequence
 
 type StateCheckpointPolicy = Literal["fixed", "adaptive"]
+type QualitySuiteKind = Literal["core", "extended"]
+
+_CORE_TASK_KINDS = ("multi_needle", "conflicting_update", "cross_file_dependency")
+_EXTENDED_ONLY_TASK_KINDS = (
+    "mrcr_ordered_copy",
+    "nolima_semantic",
+    "numeric_table_copy",
+    "negation_state_tracking",
+)
+_EXACT_COPY_TASK_KINDS = frozenset({"multi_needle", "mrcr_ordered_copy", "numeric_table_copy"})
+_NOLIMA_BRIDGES: tuple[tuple[str, str], ...] = (
+    (
+        "at the landmark famous for displaying the Mona Lisa",
+        "to the famous art museum in Paris",
+    ),
+    (
+        "beside the snow-capped volcanic cone dominating Honshu",
+        "near the tallest mountain in Japan",
+    ),
+    (
+        "inside the observatory studying the fourth orb from the Sun",
+        "at the facility tracking the Red Planet",
+    ),
+    (
+        "in the cold chamber calibrated to the freezing point of pure water",
+        "in the vault held at zero degrees Celsius",
+    ),
+    (
+        "within the conservatory honoring the deaf master who wrote the Ninth Symphony",
+        "at the hall dedicated to Ludwig van Beethoven",
+    ),
+)
+_ORDINALS = ("first", "second", "third", "fourth", "fifth")
 
 _GIB = 1024**3
 _MIB = 1024**2
@@ -297,25 +332,232 @@ def build_quality_suite(
     return cases
 
 
+def build_extended_quality_suite(
+    target_chars: int,
+    *,
+    seeds: tuple[int, ...] = (11, 23, 37),
+) -> list[QualityCase]:
+    """Build the core suite plus 4 long-context failure probes beyond SWE-bench.
+
+    Adds:
+    - ``mrcr_ordered_copy``: near-duplicate needles differentiated by occurrence order (exposes
+      K-quantization noise and coarse block summaries).
+    - ``nolima_semantic``: zero lexical overlap between needle clue and query (exposes lexical-only
+      sparse routing).
+    - ``numeric_table_copy``: exact multi-field JSON copy from scattered ledger rows (exposes V2
+      quantization corruption and structured-output drift).
+    - ``negation_state_tracking``: chronological policy overrides and explicit revocations across
+      depth (exposes recurrent state drift and mid-context sparse eviction).
+    """
+    cases = build_quality_suite(target_chars, seeds=seeds)
+    depths = (0.08, 0.28, 0.50, 0.72, 0.90)
+    filler_line = (
+        "Archive entry: periodic telemetry audit confirmed nominal checksum across storage shard.\n"
+    )
+    total_lines = max(30, target_chars // len(filler_line))
+
+    for seed in seeds:
+        rng = random.Random(seed + 1009)  # noqa: S311 - deterministic synthetic benchmark generator
+
+        # 4. MRCR-lite: 5 near-duplicate memos for the same topic; retrieve the k-th verbatim.
+        topic = f"ORION_AUDIT_{seed}"
+        payloads = [
+            f"{chr(65 + (seed + i) % 26)}{rng.randint(10, 99)}-{rng.randint(1000, 9999)}"
+            for i in range(len(depths))
+        ]
+        target_occ = seed % len(depths)
+        mrcr_positions = {
+            max(1, min(total_lines - 1, int(d * total_lines))): i for i, d in enumerate(depths)
+        }
+        m_parts: list[str] = ["Multi-round compliance archive:\n"]
+        for line_idx in range(total_lines):
+            if line_idx in mrcr_positions:
+                occ = mrcr_positions[line_idx]
+                m_parts.append(f"MEMO TOPIC={topic} STATUS=RECORDED PAYLOAD={payloads[occ]}\n")
+            elif line_idx % 19 == 0:
+                decoy = f"Z{rng.randint(10, 99)}-{rng.randint(1000, 9999)}"
+                m_parts.append(f"MEMO TOPIC=LYRA_AUDIT_{seed} STATUS=RECORDED PAYLOAD={decoy}\n")
+            else:
+                m_parts.append(filler_line)
+        m_parts.append(
+            f"\nQuestion: What is the exact PAYLOAD of the {_ORDINALS[target_occ]} "
+            f"MEMO with TOPIC={topic} in chronological order? Answer with ONLY the payload.\n"
+            "Answer:"
+        )
+        cases.append(
+            QualityCase(
+                case_id=f"mrcr_ordered_s{seed}",
+                task_kind="mrcr_ordered_copy",
+                seed=seed,
+                depth_fraction=depths[target_occ],
+                prompt="".join(m_parts),
+                expected_answer=payloads[target_occ],
+            )
+        )
+
+        # 5. NoLiMa-lite: zero lexical overlap between planted clue and question.
+        bridge_idx = seed % len(_NOLIMA_BRIDGES)
+        needle_clue, query_phrase = _NOLIMA_BRIDGES[bridge_idx]
+        target_depth_nl = depths[(seed + 2) % len(depths)]
+        target_line_nl = max(1, min(total_lines - 1, int(target_depth_nl * total_lines)))
+        parcel_id = f"PX{rng.randint(10000, 99999)}"
+        n_parts: list[str] = ["Dispatch logbook:\n"]
+        for line_idx in range(total_lines):
+            if line_idx == target_line_nl:
+                n_parts.append(
+                    f"Courier note: sealed crate {parcel_id} was deposited {needle_clue}.\n"
+                )
+            elif line_idx % 23 == 0:
+                decoy_id = f"PX{rng.randint(10000, 99999)}"
+                n_parts.append(
+                    f"Courier note: routine crate {decoy_id} cleared customs at "
+                    f"Pier {line_idx % 9}.\n"
+                )
+            else:
+                n_parts.append(filler_line)
+        n_parts.append(
+            f"\nQuestion: Which identifier corresponds to the item sent {query_phrase}? "
+            "Answer with ONLY the identifier.\nAnswer:"
+        )
+        cases.append(
+            QualityCase(
+                case_id=f"nolima_semantic_s{seed}",
+                task_kind="nolima_semantic",
+                seed=seed,
+                depth_fraction=target_depth_nl,
+                prompt="".join(n_parts),
+                expected_answer=parcel_id,
+            )
+        )
+
+        # 6. Numeric table exact-copy JSON (V2 quantization & structured output stress test).
+        quarters = ("Q1_FY26", "Q2_FY26", "Q3_FY26", "Q4_FY26")
+        q_depths = (0.15, 0.38, 0.62, 0.85)
+        rows_data: list[dict[str, Any]] = []
+        for q_label in quarters:
+            rev = f"{rng.randint(100, 999)}.{rng.randint(10, 99)}"
+            margin = rng.randint(1100, 4800)
+            audit = f"A{rng.randint(100, 999)}{chr(65 + rng.randrange(26))}"
+            rows_data.append(
+                {
+                    "quarter": q_label,
+                    "revenue_musd": rev,
+                    "margin_bps": margin,
+                    "audit_id": audit,
+                }
+            )
+        target_q_idx = (seed + 1) % len(quarters)
+        target_row = rows_data[target_q_idx]
+        q_insert = {
+            max(1, min(total_lines - 1, int(d * total_lines))): rows_data[i]
+            for i, d in enumerate(q_depths)
+        }
+        t_parts: list[str] = ["Consolidated financial filing:\n"]
+        for line_idx in range(total_lines):
+            if line_idx in q_insert:
+                r = q_insert[line_idx]
+                t_parts.append(
+                    f"LEDGER_ROW period={r['quarter']} revenue_musd={r['revenue_musd']} "
+                    f"margin_bps={r['margin_bps']} audit_id={r['audit_id']}\n"
+                )
+            elif line_idx % 21 == 0:
+                t_parts.append(
+                    f"LEDGER_ROW period=Q{(line_idx % 4) + 1}_FY24 "
+                    f"revenue_musd={rng.randint(100, 999)}.{rng.randint(10, 99)} "
+                    f"margin_bps={rng.randint(1100, 4800)} audit_id=H{rng.randint(100, 999)}Z\n"
+                )
+            else:
+                t_parts.append(filler_line)
+        t_parts.append(
+            f"\nQuestion: Extract the LEDGER_ROW for period={target_row['quarter']} as compact "
+            'JSON with keys "quarter", "revenue_musd", "margin_bps", "audit_id".\nAnswer:'
+        )
+        cases.append(
+            QualityCase(
+                case_id=f"numeric_table_s{seed}",
+                task_kind="numeric_table_copy",
+                seed=seed,
+                depth_fraction=q_depths[target_q_idx],
+                prompt="".join(t_parts),
+                expected_answer=json.dumps(target_row, separators=(",", ":")),
+            )
+        )
+
+        # 7. Sequential state tracking with explicit negations/revocations across depth.
+        flag_name = f"GATE_POLICY_{seed}"
+        rev_lines = [max(1, min(total_lines - 1, int(d * total_lines))) for d in depths]
+        final_enabled = (seed % 2) == 0
+        final_limit = rng.randint(200, 899)
+        events = [
+            (rev_lines[0], f"POLICY {flag_name}: ENABLE limit={rng.randint(10, 99)}"),
+            (rev_lines[1], f"POLICY {flag_name}: REVOKE (NOT enabled; limit=0)"),
+            (rev_lines[2], f"POLICY {flag_name}: REINSTATE ENABLE limit={rng.randint(100, 199)}"),
+            (
+                rev_lines[3],
+                f"POLICY {flag_name}: OVERRIDE ENABLE limit={final_limit}"
+                if final_enabled
+                else f"POLICY {flag_name}: REVOKE (DISABLED; supersede all prior grants, limit=0)",
+            ),
+            (
+                rev_lines[4],
+                f"POLICY {flag_name}: AUDIT NOTE confirm previous directive stands unchanged"
+                if final_enabled
+                else f"POLICY {flag_name}: AUDIT NOTE confirm revocation remains in effect",
+            ),
+        ]
+        ev_map = dict(events)
+        s_parts: list[str] = ["Access control changelog:\n"]
+        for line_idx in range(total_lines):
+            if line_idx in ev_map:
+                s_parts.append(ev_map[line_idx] + "\n")
+            elif line_idx % 25 == 0:
+                s_parts.append(
+                    f"POLICY OTHER_GATE_{line_idx % 7}: ENABLE limit={rng.randint(10, 99)}\n"
+                )
+            else:
+                s_parts.append(filler_line)
+        expected_state = f"ENABLED:{final_limit}" if final_enabled else "DISABLED:0"
+        s_parts.append(
+            f"\nQuestion: After applying every directive and revocation in order, what is the "
+            f"final state of {flag_name}? Format strictly as ENABLED:<limit> or DISABLED:0.\n"
+            "Answer:"
+        )
+        cases.append(
+            QualityCase(
+                case_id=f"negation_state_s{seed}",
+                task_kind="negation_state_tracking",
+                seed=seed,
+                depth_fraction=depths[3],
+                prompt="".join(s_parts),
+                expected_answer=expected_state,
+            )
+        )
+    return cases
+
+
 def fit_quality_suite(
     target_tokens: int,
     count_tokens: Callable[[str], int],
     *,
     seeds: tuple[int, ...] = (11, 23, 37),
     fill: float = 0.97,
+    suite: QualitySuiteKind = "core",
 ) -> list[QualityCase]:
     """Build the suite so that every prompt takes ``fill`` to 1.0 of ``target_tokens``.
 
-    The filler of the three task kinds differs by a factor of almost two in characters per token,
-    so each kind is sized on its own.
+    The filler of each task kind differs in characters per token, so each kind is sized on its own.
     """
+    builder = build_extended_quality_suite if suite == "extended" else build_quality_suite
+    kinds = (
+        _CORE_TASK_KINDS + _EXTENDED_ONLY_TASK_KINDS if suite == "extended" else _CORE_TASK_KINDS
+    )
     fitted: list[QualityCase] = []
-    for kind in ("multi_needle", "conflicting_update", "cross_file_dependency"):
+    for kind in kinds:
         # A token is at least one character, so the first try always fits; then scale it up.
         chars = max(512, target_tokens)
         best: list[QualityCase] = []
         for _ in range(8):
-            cases = [c for c in build_quality_suite(chars, seeds=seeds) if c.task_kind == kind]
+            cases = [c for c in builder(chars, seeds=seeds) if c.task_kind == kind]
             longest = max(count_tokens(c.prompt) for c in cases)
             if longest <= target_tokens:
                 best = cases
@@ -326,6 +568,278 @@ def fit_quality_suite(
             raise ValueError(f"no {kind} prompt fits {target_tokens} tokens")
         fitted.extend(best)
     return fitted
+
+
+def mcnemar_exact_p(
+    baseline_hits: Sequence[bool],
+    candidate_hits: Sequence[bool],
+) -> dict[str, float]:
+    """Exact two-sided binomial McNemar test on paired binary exact-match outcomes."""
+    if len(baseline_hits) != len(candidate_hits) or not baseline_hits:
+        raise ValueError("baseline_hits and candidate_hits must be non-empty of equal length")
+    n = len(baseline_hits)
+    b_only = sum(1 for b, c in zip(baseline_hits, candidate_hits, strict=True) if b and not c)
+    c_only = sum(1 for b, c in zip(baseline_hits, candidate_hits, strict=True) if c and not b)
+    disc = b_only + c_only
+    if disc == 0:
+        p_val = 1.0
+    else:
+        k = min(b_only, c_only)
+        tail = sum(math.comb(disc, i) for i in range(k + 1)) / (2**disc)
+        p_val = min(1.0, 2.0 * tail)
+    base_acc = sum(1 for x in baseline_hits if x) / n
+    cand_acc = sum(1 for x in candidate_hits if x) / n
+    return {
+        "n_pairs": float(n),
+        "baseline_acc": round(base_acc, 4),
+        "candidate_acc": round(cand_acc, 4),
+        "delta_pp": round((cand_acc - base_acc) * 100.0, 3),
+        "baseline_only": float(b_only),
+        "candidate_only": float(c_only),
+        "p_value": round(p_val, 6),
+    }
+
+
+def paired_accuracy_bootstrap_ci(
+    baseline_hits: Sequence[bool],
+    candidate_hits: Sequence[bool],
+    *,
+    resamples: int = 4000,
+    seed: int = 2026,
+) -> dict[str, float]:
+    """Paired bootstrap 95% CI on accuracy difference ``(candidate - baseline) * 100`` (pp)."""
+    if len(baseline_hits) != len(candidate_hits) or not baseline_hits:
+        raise ValueError("baseline_hits and candidate_hits must be non-empty of equal length")
+    diffs = [
+        (100.0 if c else 0.0) - (100.0 if b else 0.0)
+        for b, c in zip(baseline_hits, candidate_hits, strict=True)
+    ]
+    n = len(diffs)
+    point = sum(diffs) / n
+    rng = random.Random(seed)  # noqa: S311 - deterministic benchmark bootstrap resampling
+    boot = sorted(sum(diffs[rng.randrange(n)] for _ in range(n)) / n for _ in range(resamples))
+    lo = boot[max(0, int(0.025 * resamples))]
+    hi = boot[min(resamples - 1, int(0.975 * resamples))]
+    return {
+        "n_pairs": float(n),
+        "delta_pp": round(point, 3),
+        "ci95_low_pp": round(lo, 3),
+        "ci95_high_pp": round(hi, 3),
+    }
+
+
+def summarize_length_depth_matrix(
+    rows: Sequence[dict[str, Any]],
+    *,
+    depth_bins: int = 5,
+    effective_retention_ratio: float = 0.90,
+) -> dict[str, Any]:
+    """Build stratified Length x Depth accuracy breakdown and effective context length."""
+    by_task: dict[str, list[dict[str, Any]]] = {}
+    by_depth: dict[str, list[dict[str, Any]]] = {}
+    by_length: dict[int, list[dict[str, Any]]] = {}
+    for row in rows:
+        by_task.setdefault(str(row["task_kind"]), []).append(row)
+        depth = float(row.get("depth_fraction", 0.0))
+        bin_idx = min(depth_bins - 1, max(0, int(depth * depth_bins)))
+        lo_pct = round(100 * bin_idx / depth_bins)
+        hi_pct = round(100 * (bin_idx + 1) / depth_bins)
+        by_depth.setdefault(f"{lo_pct:02d}-{hi_pct:02d}%", []).append(row)
+        if "context_len" in row and row["context_len"] is not None:
+            by_length.setdefault(int(row["context_len"]), []).append(row)
+
+    def _acc(items: Sequence[dict[str, Any]]) -> float:
+        return round(sum(1 for r in items if bool(r["exact_match"])) / max(len(items), 1), 4)
+
+    length_summary = {
+        str(length): {"count": len(items), "accuracy": _acc(items)}
+        for length, items in sorted(by_length.items())
+    }
+    effective_context_len: int | None = None
+    if by_length:
+        sorted_lengths = sorted(by_length)
+        short_acc = _acc(by_length[sorted_lengths[0]])
+        floor = short_acc * effective_retention_ratio
+        for length in sorted_lengths:
+            if _acc(by_length[length]) >= floor and short_acc > 0.0:
+                effective_context_len = length
+            else:
+                break
+
+    return {
+        "overall_accuracy": _acc(rows),
+        "by_task": {k: {"count": len(v), "accuracy": _acc(v)} for k, v in sorted(by_task.items())},
+        "by_depth_bin": {
+            k: {"count": len(v), "accuracy": _acc(v)} for k, v in sorted(by_depth.items())
+        },
+        "by_context_len": length_summary,
+        "effective_context_len": effective_context_len,
+    }
+
+
+def _index_quality_cases(
+    report: dict[str, Any],
+) -> tuple[dict[tuple[int | None, str], dict[str, Any]], list[dict[str, Any]]]:
+    default_len = report.get("context_len")
+    indexed: dict[tuple[int | None, str], dict[str, Any]] = {}
+    duplicates: list[dict[str, Any]] = []
+    for case in report.get("cases", []):
+        ctx_raw = case.get("context_len", default_len)
+        ctx_len = None if ctx_raw is None else int(ctx_raw)
+        key = (ctx_len, str(case["case_id"]))
+        if key in indexed:
+            duplicates.append({"context_len": ctx_len, "case_id": key[1]})
+        else:
+            indexed[key] = case
+    return indexed, duplicates
+
+
+def _is_failed_quality_case(case: dict[str, Any]) -> bool:
+    status = case.get("status")
+    if status is not None and str(status) not in ("ok", "completed"):
+        return True
+    if bool(case.get("timed_out")):
+        return True
+    return bool(case.get("error"))
+
+
+def _case_key_dict(key: tuple[int | None, str]) -> dict[str, Any]:
+    return {"context_len": key[0], "case_id": key[1]}
+
+
+def compare_quality_reports(
+    baseline_report: dict[str, Any],
+    candidate_report: dict[str, Any],
+    *,
+    max_drop_pp: float = 1.0,
+    exact_copy_max_drop_pp: float = 0.5,
+) -> dict[str, Any]:
+    """Compare candidate quality against R0/R1 baseline with paired statistical gates."""
+    base_cases, dup_base = _index_quality_cases(baseline_report)
+    cand_cases, dup_cand = _index_quality_cases(candidate_report)
+    missing_keys = sorted(set(base_cases) - set(cand_cases), key=lambda k: (k[0] or 0, k[1]))
+    unexpected_keys = sorted(set(cand_cases) - set(base_cases), key=lambda k: (k[0] or 0, k[1]))
+    shared_keys = sorted(set(base_cases) & set(cand_cases), key=lambda k: (k[0] or 0, k[1]))
+    if not shared_keys:
+        raise ValueError(
+            "baseline and candidate reports have no overlapping (context_len, case_id)"
+        )
+
+    metadata_mismatches: list[dict[str, Any]] = []
+    baseline_failed: list[dict[str, Any]] = []
+    candidate_failed: list[dict[str, Any]] = []
+    for k in shared_keys:
+        bc = base_cases[k]
+        cc = cand_cases[k]
+        for field in (
+            "task_kind",
+            "context_len",
+            "expected",
+            "expected_answer",
+            "prompt_sha256",
+            "seed",
+            "depth_fraction",
+        ):
+            if field in bc and field in cc and bc[field] != cc[field]:
+                metadata_mismatches.append(
+                    {
+                        **_case_key_dict(k),
+                        "field": field,
+                        "baseline": bc[field],
+                        "candidate": cc[field],
+                    }
+                )
+        if _is_failed_quality_case(bc):
+            baseline_failed.append(_case_key_dict(k))
+        if _is_failed_quality_case(cc):
+            candidate_failed.append(_case_key_dict(k))
+
+    integrity_errors: list[str] = []
+    if dup_base:
+        integrity_errors.append(f"duplicate baseline cases: {dup_base}")
+    if dup_cand:
+        integrity_errors.append(f"duplicate candidate cases: {dup_cand}")
+    if missing_keys:
+        integrity_errors.append(
+            f"missing candidate cases: {[_case_key_dict(k) for k in missing_keys]}"
+        )
+    if unexpected_keys:
+        integrity_errors.append(
+            f"unexpected candidate cases: {[_case_key_dict(k) for k in unexpected_keys]}"
+        )
+    if metadata_mismatches:
+        integrity_errors.append(f"metadata mismatches: {metadata_mismatches}")
+    if baseline_failed:
+        integrity_errors.append(f"baseline failed/timed-out cases: {baseline_failed}")
+    if candidate_failed:
+        integrity_errors.append(f"candidate failed/timed-out cases: {candidate_failed}")
+    integrity_ok = not integrity_errors
+
+    base_hits = [
+        bool(base_cases[k]["exact_match"]) and not _is_failed_quality_case(base_cases[k])
+        for k in shared_keys
+    ]
+    cand_hits = [
+        bool(cand_cases[k]["exact_match"]) and not _is_failed_quality_case(cand_cases[k])
+        for k in shared_keys
+    ]
+    overall_mc = mcnemar_exact_p(base_hits, cand_hits)
+    overall_ci = paired_accuracy_bootstrap_ci(base_hits, cand_hits)
+
+    by_task: dict[str, dict[str, Any]] = {}
+    task_names = sorted({str(base_cases[k]["task_kind"]) for k in shared_keys})
+    exact_copy_failures: list[str] = []
+    json_schema_breaks = 0
+    for task in task_names:
+        keys_t = [k for k in shared_keys if str(base_cases[k]["task_kind"]) == task]
+        bh = [
+            bool(base_cases[k]["exact_match"]) and not _is_failed_quality_case(base_cases[k])
+            for k in keys_t
+        ]
+        ch = [
+            bool(cand_cases[k]["exact_match"]) and not _is_failed_quality_case(cand_cases[k])
+            for k in keys_t
+        ]
+        mc = mcnemar_exact_p(bh, ch)
+        ci = paired_accuracy_bootstrap_ci(bh, ch)
+        by_task[task] = {"mcnemar": mc, "bootstrap_ci": ci}
+        if task in _EXACT_COPY_TASK_KINDS and mc["delta_pp"] < -exact_copy_max_drop_pp:
+            exact_copy_failures.append(task)
+        if task == "numeric_table_copy":
+            for k in keys_t:
+                if bool(base_cases[k].get("json_valid", True)) and (
+                    not bool(cand_cases[k].get("json_valid", True))
+                    or _is_failed_quality_case(cand_cases[k])
+                ):
+                    json_schema_breaks += 1
+
+    passed = (
+        integrity_ok
+        and overall_mc["delta_pp"] >= -max_drop_pp
+        and not exact_copy_failures
+        and json_schema_breaks == 0
+    )
+    return {
+        "mode": "compare-quality",
+        "n_shared_cases": len(shared_keys),
+        "integrity_ok": integrity_ok,
+        "integrity_errors": integrity_errors,
+        "duplicate_baseline_cases": dup_base,
+        "duplicate_candidate_cases": dup_cand,
+        "missing_cases": [_case_key_dict(k) for k in missing_keys],
+        "unexpected_cases": [_case_key_dict(k) for k in unexpected_keys],
+        "metadata_mismatches": metadata_mismatches,
+        "baseline_failed_cases": baseline_failed,
+        "candidate_failed_cases": candidate_failed,
+        "max_drop_pp": max_drop_pp,
+        "exact_copy_max_drop_pp": exact_copy_max_drop_pp,
+        "overall_mcnemar": overall_mc,
+        "overall_bootstrap_ci": overall_ci,
+        "by_task": by_task,
+        "exact_copy_gate_failures": exact_copy_failures,
+        "json_schema_breaks": json_schema_breaks,
+        "passed": passed,
+    }
 
 
 def _host_env_manifest() -> dict[str, Any]:
@@ -950,9 +1464,75 @@ def run_coding_agent_eval(args: argparse.Namespace, *, tokenizer: Any = None) ->
         engine.shutdown()
 
 
+_FENCE_RE = re.compile(r"^```(?:json)?\s*\n(.*?)\n```$", re.IGNORECASE | re.DOTALL)
+
+
+def _extract_final_answer(output_text: str) -> str:
+    """Strip a completed ``<think>...</think>`` prefix and an optional outer markdown fence."""
+    text = output_text.strip()
+    close_tag = "</think>"
+    last_close = text.rfind(close_tag)
+    if last_close != -1:
+        after = text[last_close + len(close_tag) :]
+        if "<think>" not in after:
+            text = after.strip()
+    m = _FENCE_RE.match(text)
+    if m is not None:
+        text = m.group(1).strip()
+    return text
+
+
+def _strict_json_equal(actual: object, expected: object) -> bool:
+    """Strict structural JSON equality that distinguishes ``bool`` from ``int``."""
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        return set(actual) == set(expected) and all(
+            _strict_json_equal(actual[k], expected[k]) for k in expected
+        )
+    if isinstance(expected, list) and isinstance(actual, list):
+        return len(actual) == len(expected) and all(
+            _strict_json_equal(a, e) for a, e in zip(actual, expected, strict=True)
+        )
+    return bool(actual == expected)
+
+
+def _score_quality_case(case: QualityCase, output_text: str) -> tuple[bool, bool | None]:
+    """Strictly score one quality case; return ``(exact_match, json_valid_or_none)``."""
+    final_text = _extract_final_answer(output_text)
+    if case.task_kind == "numeric_table_copy":
+        expected_obj = json.loads(case.expected_answer)
+        try:
+            parsed = json.loads(final_text)
+        except json.JSONDecodeError:
+            return False, False
+        if not isinstance(parsed, dict):
+            return False, False
+        return _strict_json_equal(parsed, expected_obj), True
+    return (final_text == case.expected_answer.strip()), None
+
+
+def score_quality_case_relaxed(case: QualityCase, output_text: str) -> bool:
+    """Diagnostic substring/embedded-JSON match (never used for exact-copy gates)."""
+    final_text = _extract_final_answer(output_text)
+    if case.task_kind == "numeric_table_copy":
+        expected_obj = json.loads(case.expected_answer)
+        start = final_text.find("{")
+        end = final_text.rfind("}")
+        if start == -1 or end < start:
+            return False
+        try:
+            parsed = json.loads(final_text[start : end + 1])
+        except json.JSONDecodeError:
+            return False
+        return isinstance(parsed, dict) and _strict_json_equal(parsed, expected_obj)
+    return case.expected_answer.strip() in final_text
+
+
 def run_quality_eval(args: argparse.Namespace) -> dict[str, Any]:
-    """Run deterministic multi-needle, conflicting-update, and cross-file dependency tasks."""
+    """Run deterministic long-context quality tasks with Length x Depth stratification."""
     target_len = int(args.context_len)
+    suite: QualitySuiteKind = getattr(args, "suite", "core")
     engine = _build_engine_for_eval(
         args.model,
         device=args.device,
@@ -980,31 +1560,42 @@ def run_quality_eval(args: argparse.Namespace) -> dict[str, Any]:
             target_len - 128,
             lambda text: len(engine.tokenizer.encode(text).token_ids),
             seeds=tuple(int(seed) for seed in str(args.seeds).split(",")),
+            suite=suite,
         )
         rows: list[dict[str, Any]] = []
         for case in cases:
+            max_out = 96 if case.task_kind == "numeric_table_copy" else 24
             res = _run_prompt_timed(
                 engine,
                 case.case_id,
                 prompt=case.prompt,
-                max_tokens=24,
+                max_tokens=max_out,
                 ignore_eos=False,
                 prefix_cache=False,
             )
-            hit = case.expected_answer in res["text"]
-            rows.append(
-                {
-                    "case_id": case.case_id,
-                    "task_kind": case.task_kind,
-                    "depth_fraction": case.depth_fraction,
-                    "prompt_tokens": res["prompt_tokens"],
-                    "expected": case.expected_answer,
-                    "output_snippet": res["text"].strip()[:64],
-                    "exact_match": hit,
-                    "ttft_ms": res["ttft_ms"],
-                    "decode_tok_per_sec": res["decode_tok_per_sec"],
-                }
-            )
+            hit, json_valid = _score_quality_case(case, res["text"])
+            relaxed_hit = score_quality_case_relaxed(case, res["text"])
+            row: dict[str, Any] = {
+                "case_id": case.case_id,
+                "task_kind": case.task_kind,
+                "seed": case.seed,
+                "context_len": target_len,
+                "depth_fraction": case.depth_fraction,
+                "prompt_tokens": res["prompt_tokens"],
+                "prompt_sha256": hashlib.sha256(case.prompt.encode("utf-8")).hexdigest(),
+                "expected": case.expected_answer,
+                "expected_answer": case.expected_answer,
+                "output_text": res["text"],
+                "output_snippet": res["text"].strip()[:128],
+                "status": "ok",
+                "exact_match": hit,
+                "relaxed_match": relaxed_hit,
+                "ttft_ms": res["ttft_ms"],
+                "decode_tok_per_sec": res["decode_tok_per_sec"],
+            }
+            if json_valid is not None:
+                row["json_valid"] = json_valid
+            rows.append(row)
         by_task: dict[str, float] = {}
         for kind in sorted({r["task_kind"] for r in rows}):
             sub = [r for r in rows if r["task_kind"] == kind]
@@ -1012,12 +1603,14 @@ def run_quality_eval(args: argparse.Namespace) -> dict[str, Any]:
         overall = round(sum(1 for r in rows if r["exact_match"]) / max(len(rows), 1), 3)
         return {
             "mode": "quality",
+            "suite": suite,
             "environment": _host_env_manifest(),
             "model": args.model,
             "context_len": target_len,
             "kv_dtype": args.kv_dtype,
             "overall_accuracy": overall,
             "accuracy_by_task": by_task,
+            "length_depth_matrix": summarize_length_depth_matrix(rows),
             "cases": rows,
         }
     finally:
@@ -1193,6 +1786,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "boundary",
             "coding-agent",
             "quality",
+            "compare-quality",
             "compare",
         ),
         required=True,
@@ -1203,9 +1797,19 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--backends", default="torch")
     p.add_argument(
         "--kv-dtype",
-        choices=("auto", "fp8", "sealkv_k4v4", "sealkv_k4v2", "sealkv_k2v2"),
+        choices=("auto", "fp8", "sealkv_k4v4", "sealkv_k4v2", "sealkv_k2v2", "sealkv_v2_k4v2"),
         default="auto",
     )
+    p.add_argument(
+        "--suite",
+        choices=("core", "extended"),
+        default="core",
+        help="Quality task suite for --mode quality (extended adds MRCR/NoLiMa/JSON/negation).",
+    )
+    p.add_argument("--baseline-report", type=Path, default=None)
+    p.add_argument("--candidate-report", type=Path, default=None)
+    p.add_argument("--max-drop-pp", type=float, default=1.0)
+    p.add_argument("--exact-copy-max-drop-pp", type=float, default=0.5)
     p.add_argument("--context-len", type=int, default=8192)
     p.add_argument("--output-tokens", type=int, default=64)
     p.add_argument("--chunk-tokens", type=int, default=2048)
@@ -1241,6 +1845,19 @@ def main(argv: list[str] | None = None) -> int:
         report = run_coding_agent_eval(args)
     elif args.mode == "quality":
         report = run_quality_eval(args)
+    elif args.mode == "compare-quality":
+        if args.baseline_report is None or args.candidate_report is None:
+            raise ValueError(
+                "--baseline-report and --candidate-report are required for --mode compare-quality"
+            )
+        base_data = json.loads(args.baseline_report.read_text(encoding="utf-8"))
+        cand_data = json.loads(args.candidate_report.read_text(encoding="utf-8"))
+        report = compare_quality_reports(
+            base_data,
+            cand_data,
+            max_drop_pp=float(args.max_drop_pp),
+            exact_copy_max_drop_pp=float(args.exact_copy_max_drop_pp),
+        )
     else:
         report = run_compare_eval(args)
 
