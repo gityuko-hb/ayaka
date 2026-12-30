@@ -30,7 +30,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Final, Literal, cast
 
 from ayaka.kvcache.sealkv import (
     SealKVSpec,
@@ -94,6 +94,18 @@ def _mask_partial_heads(part: PartialAttentionState, active_q: Tensor) -> Partia
         m=torch.where(active_q, part.m, torch.full_like(part.m, float("-inf"))),
         l=torch.where(active_q, part.l, torch.zeros_like(part.l)),
     )
+
+
+def _host_ints(*values: Tensor) -> list[int]:
+    """Read several integer scalars back at once: one wait for the device instead of one each."""
+    torch = require_torch(capability="sealkv_tiered")
+    return cast("list[int]", torch.stack(values).tolist())  # pyright: ignore[reportUnknownMemberType]
+
+
+def _host_floats(*values: Tensor) -> list[float]:
+    """:func:`_host_ints` for floating-point scalars."""
+    torch = require_torch(capability="sealkv_tiered")
+    return cast("list[float]", torch.stack(values).tolist())  # pyright: ignore[reportUnknownMemberType]
 
 
 def _l2_norm(x: Tensor, *, keepdim: bool = False) -> Tensor:
@@ -164,24 +176,21 @@ def _select_gqa_round_robin(rank: Tensor, valid_mask: Tensor, budget: int) -> Te
     batch, h_kv, _group_size, num_groups = rank.shape
     k_out = min(budget, num_groups)
     dev = rank.device
-    out = torch.zeros((batch, h_kv, k_out), dtype=torch.long, device=dev)
     if k_out == 0:
-        return out
+        return torch.zeros((batch, h_kv, 0), dtype=torch.long, device=dev)
 
     masked_rank = torch.where(
         valid_mask[:, None, None, :], rank, torch.full_like(rank, float("-inf"))
     )
-    for b in range(batch):
-        for h in range(h_kv):
-            r_bh = masked_rank[b, h]  # [group_size, M]
-            order = r_bh.argsort(dim=1, descending=True, stable=True)[:, :k_out].T.flatten()
-            priority = torch.full((num_groups,), order.numel(), device=dev, dtype=torch.long)
-            priority.scatter_reduce_(
-                0, order, torch.arange(order.numel(), device=dev, dtype=torch.long), reduce="amin"
-            )
-            chosen = priority.topk(k_out, largest=False).indices.sort().values
-            out[b, h] = chosen
-    return out
+    # The turns of the round robin: every head's best group, then every head's second, ...
+    order = masked_rank.argsort(dim=-1, descending=True, stable=True)[..., :k_out]
+    order = order.transpose(2, 3).flatten(2)
+    turns = int(order.shape[-1])
+    priority = torch.full((batch, h_kv, num_groups), turns, device=dev, dtype=torch.long)
+    turn = torch.arange(turns, device=dev, dtype=torch.long).expand_as(order)
+    priority.scatter_reduce_(2, order, turn, reduce="amin")
+    # One head alone names k_out groups, so the k_out smallest turns are distinct groups.
+    return priority.topk(k_out, dim=-1, largest=False).indices.sort(dim=-1).values
 
 
 @dataclass(frozen=True, slots=True)
@@ -573,7 +582,9 @@ class GroupIndexPool:
     def unpack_entries(self, layer_idx: int, slots: Tensor) -> dict[str, Tensor]:
         """Decode packed entries for ``slots`` ``[batch, M]`` into structured FP32 tensors.
 
-        Returns tensors with leading dimensions ``[batch, Hkv, M, ...]``.
+        Returns tensors with leading dimensions ``[batch, Hkv, M, ...]``. Scoring and the guard
+        broadcast them, so rows with the same candidates can share entries decoded once
+        (``batch == 1``).
         """
         torch = self._torch
         batch, m_cnt = int(slots.shape[0]), int(slots.shape[1])
@@ -686,11 +697,12 @@ class GroupIndexPool:
 
         slots_dev = candidate_slots.to(device=self._device, dtype=torch.int32)
         dec = decoded if decoded is not None else self.unpack_entries(layer_idx, slots_dev)
+        slots_dev = slots_dev.expand(batch, -1)
         center_k = dec["center_k"]  # [B, Hkv, M, D]
         anchor_k = dec["anchor_k"]
         r_k = dec["r_k"]  # [B, Hkv, M]
-        tok_counts = dec["tok_counts"]  # [B, Hkv, M]
-        dca_chunks = dec["dca_chunk_id"]  # [B, Hkv, M]
+        tok_counts = dec["tok_counts"].expand(batch, -1, -1)  # [B, Hkv, M]
+        dca_chunks = dec["dca_chunk_id"].expand(batch, -1, -1)  # [B, Hkv, M]
         hw_k = dec.get("hw_k")
 
         # Group queries by KV head: [B, Hkv, G_q, D]
@@ -981,8 +993,9 @@ def sealkv_tiered_slab_decode_reference(
 
     Args:
         q: ``[batch, num_heads, head_dim]`` query tensor.
-        slab_k: ``[batch, Hkv, G, 8 * k_rec_bytes]`` uint8 staged sealed K records.
-        slab_v: ``[batch, Hkv, G, 8 * v_rec_bytes]`` uint8 staged sealed V records.
+        slab_k: ``[batch, Hkv, G, 8 * k_rec_bytes]`` uint8 staged sealed K records, or
+            ``[1, ...]`` when every row reads the same slab.
+        slab_v: ``[batch, Hkv, G, 8 * v_rec_bytes]`` uint8 staged sealed V records, likewise.
         group_tok_counts: ``[batch, Hkv, G]`` integer valid token counts (0 = padding group).
         signs: ``[head_dim]`` FP32 Rademacher signs.
     """
@@ -995,25 +1008,26 @@ def sealkv_tiered_slab_decode_reference(
 
     k_rec = sealkv_record_bytes(head_dim, k_bits)
     v_rec = sealkv_record_bytes(head_dim, v_bits)
-    total_blks = batch * num_kv_heads * num_groups * SEALKV_TIERED_GROUP_BLOCKS
+    slabs = int(slab_k.shape[0])
+    total_blks = slabs * num_kv_heads * num_groups * SEALKV_TIERED_GROUP_BLOCKS
 
     # Unseal all staged blocks in one vectorized call: [B*Hkv*G*8, 1, rec_bytes]
     k_flat = slab_k.reshape(total_blks, 1, k_rec)
     v_flat = slab_v.reshape(total_blks, 1, v_rec)
     k_un = sealkv_unseal_reference(
         k_flat, signs, head_dim=head_dim, bits=k_bits, dtype=torch.float32, codec=codec
-    ).reshape(batch, num_kv_heads, num_groups, SEALKV_TIERED_GROUP_TOKENS, head_dim)
+    ).reshape(slabs, num_kv_heads, num_groups * SEALKV_TIERED_GROUP_TOKENS, head_dim)
     v_un = sealkv_unseal_reference(
         v_flat, signs, head_dim=head_dim, bits=v_bits, dtype=torch.float32, codec=codec
-    ).reshape(batch, num_kv_heads, num_groups, SEALKV_TIERED_GROUP_TOKENS, head_dim)
+    ).reshape(slabs, num_kv_heads, num_groups * SEALKV_TIERED_GROUP_TOKENS, head_dim)
 
     # Build token validity mask [B, Hkv, G, 128]
     tok_idx = torch.arange(SEALKV_TIERED_GROUP_TOKENS, device=q.device)[None, None, None, :]
     valid_tok = tok_idx < group_tok_counts.to(device=q.device, dtype=torch.int32).unsqueeze(-1)
     valid_q = valid_tok.reshape(batch, num_kv_heads, num_groups * SEALKV_TIERED_GROUP_TOKENS)
 
-    k_seq = k_un.reshape(batch, num_kv_heads, num_groups * SEALKV_TIERED_GROUP_TOKENS, head_dim)
-    v_seq = v_un.reshape(batch, num_kv_heads, num_groups * SEALKV_TIERED_GROUP_TOKENS, head_dim)
+    k_seq = k_un.expand(batch, -1, -1, -1)
+    v_seq = v_un.expand(batch, -1, -1, -1)
 
     qf = q.float().reshape(batch, num_kv_heads, group_size, head_dim) * scale
     scores = torch.einsum("bhgd,bhtd->bhgt", qf, k_seq)
@@ -1085,25 +1099,39 @@ class TieredSealKVExecutor:
             scale=scale,
         )
 
-    def _scan_slot_batches(
+    def _scan_groups(
         self,
         layer_idx: int,
         q: Tensor,
-        slots_kv: Tensor,
-        tok_counts_kv: Tensor,
+        slots: Tensor,
+        tok_counts: Tensor,
+        wanted: Tensor,
         *,
         scale: float,
-        slab_base: int = 0,
     ) -> PartialAttentionState:
-        """Stream arbitrary ``[batch, Hkv, G]`` slots through double-buffered staging slabs."""
+        """Score the ``wanted`` ``[batch, Hkv, M]`` groups through double-buffered staging slabs.
+
+        ``slots`` is ``[batch, M]``, or ``[1, M]`` when every row has the same candidates. The rows
+        then share a slab with every group one of them wants, and ``tok_counts`` is zeroed where a
+        row does not want it, so a group crosses the bus once and not once per row.
+        """
+        torch = require_torch(capability="sealkv_tiered")
         batch, num_heads, head_dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
-        total_g = int(slots_kv.shape[2])
+        shared = int(slots.shape[0]) == 1 and batch > 1
+        staged = wanted.any(dim=0, keepdim=True) if shared else wanted  # [S, Hkv, M]
+        total_g = int(staged.sum(dim=-1).max().item())
         if total_g == 0:
             return empty_partial(batch, num_heads, head_dim, device=q.device)
+        # The wanted groups first, in candidate order; heads with fewer of them are padded.
+        at = staged.to(torch.uint8).argsort(dim=-1, descending=True, stable=True)[..., :total_g]
+        slots_kv = slots.unsqueeze(1).expand_as(staged).gather(2, at)
+        slots_kv = torch.where(staged.gather(2, at), slots_kv, torch.zeros_like(slots_kv))
+        counts = torch.where(wanted, tok_counts, torch.zeros_like(tok_counts))
+        counts_kv = counts.gather(2, at.expand(batch, -1, -1))
 
         chunk = self._host.max_stage_groups
         partials: list[PartialAttentionState] = []
-        slab_idx = slab_base & 1
+        slab_idx = 0
 
         # Pipeline: stage chunk 0, then overlap prefetch of chunk c+1 with compute of chunk c!
         starts = list(range(0, total_g, chunk))
@@ -1123,7 +1151,7 @@ class TieredSealKVExecutor:
                 )
             self._host.wait_slab(cur_ev)
             partials.append(
-                self._decode_slab(q, cur_k, cur_v, tok_counts_kv[:, :, start:end], scale=scale)
+                self._decode_slab(q, cur_k, cur_v, counts_kv[:, :, start:end], scale=scale)
             )
             self._host.mark_slab_consumed(slab_idx)
             if nxt_k is not None and nxt_v is not None:
@@ -1156,7 +1184,9 @@ class TieredSealKVExecutor:
         Args:
             q: ``[batch, num_heads, head_dim]`` query tensor (``q_intra`` under DCA).
             hot_partial: Precomputed FP32 :class:`PartialAttentionState` over GPU hot BF16 tokens.
-            candidate_slots: ``[batch, M]`` int32 cold group slots (0 = padding).
+            candidate_slots: ``[batch, M]`` int32 cold group slots (0 = padding), or ``[1, M]``
+                when the rows belong to one request: its index entries are then decoded once and
+                each cold group is staged once for all of them.
         """
         torch = require_torch(capability="sealkv_tiered")
         require_int(budget, "budget", minimum=1)
@@ -1184,53 +1214,43 @@ class TieredSealKVExecutor:
                 max_err_tail_hi=0.0 if self._index.has_tail else None,
             )
 
-        slots_dev = candidate_slots.to(device=q.device, dtype=torch.int32)
-        decoded_counts, decoded_dca = self._index.unpack_metadata(layer_idx, slots_dev)
+        slots = candidate_slots.to(device=q.device, dtype=torch.int32)  # [B or 1, M]
+        slots_dev = slots.expand(batch, -1)
+        decoded_counts, decoded_dca = self._index.unpack_metadata(layer_idx, slots)
+        decoded_counts = decoded_counts.expand(batch, -1, -1)
+        decoded_dca = decoded_dca.expand(batch, -1, -1)
         valid_kv = (slots_dev[:, None, :] > 0) & (decoded_counts > 0)
-        requested = int(valid_kv.sum().item())
 
-        def _scan_with_dca(
-            sel_slots: Tensor, sel_counts: Tensor, sel_dca: Tensor
-        ) -> PartialAttentionState:
+        def _scan(wanted: Tensor) -> PartialAttentionState:
             if dca is None or q_succ is None or q_inter is None or q_positions is None:
-                return self._scan_slot_batches(layer_idx, q, sel_slots, sel_counts, scale=scale)
-            # Split staged groups cleanly across DCA domains (intra, succ, inter) so each
-            # group is scored with its exact DCA query without mixing domains.
+                return self._scan_groups(layer_idx, q, slots, decoded_counts, wanted, scale=scale)
+            # Split the groups across DCA domains (intra, succ, inter) so each group is scored
+            # with its exact DCA query without mixing domains.
             q_pos_d = q_positions.to(device=q.device, dtype=torch.int64)
             q_chk = (q_pos_d // dca.chunk_len)[:, None, None]
             q_off = (q_pos_d % dca.chunk_len)[:, None, None]
-            is_intra = sel_dca == q_chk
-            is_succ = (q_off < dca.local_size) & (sel_dca == (q_chk - 1))
-            is_inter = (sel_dca < q_chk) & (~is_succ)
-
-            dom_parts: list[PartialAttentionState] = []
-            for dom_q, dom_mask in ((q, is_intra), (q_succ, is_succ), (q_inter, is_inter)):
-                if not bool((dom_mask & (sel_counts > 0)).any().item()):
-                    continue
-                masked_counts = torch.where(dom_mask, sel_counts, torch.zeros_like(sel_counts))
-                dom_parts.append(
-                    self._scan_slot_batches(
-                        layer_idx,
-                        dom_q,
-                        sel_slots.masked_fill(~dom_mask, 0),
-                        masked_counts,
-                        scale=scale,
+            is_intra = decoded_dca == q_chk
+            is_succ = (q_off < dca.local_size) & (decoded_dca == (q_chk - 1))
+            is_inter = (decoded_dca < q_chk) & (~is_succ)
+            return merge_partials_fp32(
+                [
+                    self._scan_groups(
+                        layer_idx, dom_q, slots, decoded_counts, wanted & domain, scale=scale
                     )
-                )
-            if not dom_parts:
-                return empty_partial(batch, int(q.shape[1]), int(q.shape[2]), device=q.device)
-            return merge_partials_fp32(dom_parts)
+                    for dom_q, domain in ((q, is_intra), (q_succ, is_succ), (q_inter, is_inter))
+                ]
+            )
 
         # Mode "full" or budget covers all candidate groups -> exact full cold scan
         if mode == "full" or budget >= m_cnt:
-            all_slots = slots_dev.unsqueeze(1).expand(batch, h_kv, m_cnt).contiguous()
-            cold_part = _scan_with_dca(all_slots, decoded_counts, decoded_dca)
+            cold_part = _scan(valid_kv)
             merged = merge_partials_fp32((hot_partial, cold_part), sinks=sinks)
+            read_max, requested = _host_ints(valid_kv.sum(dim=-1).max(), valid_kv.sum())
             return finalize_partial(merged, dtype=q.dtype), TieredAttendStats(
                 mode=mode,
                 guard_policy=guard_policy,
                 groups_total=m_cnt,
-                groups_read_max=int(valid_kv.sum(-1).max().item()),
+                groups_read_max=read_max,
                 groups_requested_total=requested,
                 groups_read_total=requested,
                 escalations=0,
@@ -1241,11 +1261,11 @@ class TieredSealKVExecutor:
             )
 
         # Unpack resident GPU index ONCE and reuse across scoring + all guard iterations!
-        decoded_index = self._index.unpack_entries(layer_idx, slots_dev)
+        decoded_index = self._index.unpack_entries(layer_idx, slots)
         sel = self._index.score_and_select(
             layer_idx,
             q,
-            slots_dev,
+            slots,
             budget=budget,
             scale=scale,
             q_succ=q_succ,
@@ -1254,24 +1274,24 @@ class TieredSealKVExecutor:
             dca=dca,
             decoded=decoded_index,
         )
-        sel_dca = decoded_dca.gather(2, sel.selected_positions)
-        cold_state = _scan_with_dca(sel.selected_slots, sel.selected_tok_counts, sel_dca)
-        kept_state = merge_partials_fp32((hot_partial, cold_state))
-
         selected_mask_kv = torch.zeros((batch, h_kv, m_cnt), dtype=torch.bool, device=q.device)
         selected_mask_kv.scatter_(2, sel.selected_positions, sel.selected_slots > 0)
+        kept_state = merge_partials_fp32((hot_partial, _scan(selected_mask_kv & valid_kv)))
 
-        decision = self._index.evaluate_guard(
-            layer_idx,
-            slots_dev,
-            sel,
-            kept_state,
-            selected_mask_kv,
-            guard_policy=guard_policy,
-            eps=eps_val,
-            eps_tail=eps_tail,
-            decoded=decoded_index,
-        )
+        def _evaluate() -> GuardDecision:
+            return self._index.evaluate_guard(
+                layer_idx,
+                slots_dev,
+                sel,
+                kept_state,
+                selected_mask_kv,
+                guard_policy=guard_policy,
+                eps=eps_val,
+                eps_tail=eps_tail,
+                decoded=decoded_index,
+            )
+
+        decision = _evaluate()
 
         def _make_stats(
             final_d: GuardDecision,
@@ -1280,27 +1300,27 @@ class TieredSealKVExecutor:
             esc: int,
             fallback: bool,
         ) -> TieredAttendStats:
+            errors = [d.err_tail_hi for d in (final_d, pre_d)]
+            peaks = [final_d.mass_hi, final_d.est_miss, pre_d.mass_hi, pre_d.est_miss]
+            peaks += [final_d.mass_hi if e is None else e for e in errors]
+            counts = (selected_mask_kv.sum(dim=-1).max(), selected_mask_kv.sum(), valid_kv.sum())
+            read_max, read_total, requested = _host_ints(*counts)
+            mass, miss, pre_mass, pre_miss, err, pre_err = _host_floats(*(p.max() for p in peaks))
             return TieredAttendStats(
                 mode=mode,
                 guard_policy=guard_policy,
                 groups_total=m_cnt,
-                groups_read_max=int(selected_mask_kv.sum(-1).max().item()),
+                groups_read_max=read_max,
                 groups_requested_total=requested,
-                groups_read_total=int(selected_mask_kv.sum().item()),
+                groups_read_total=read_total,
                 escalations=esc,
                 full_fallback=fallback,
-                max_mass_hi=float(final_d.mass_hi.max().item()),
-                max_est_miss=float(final_d.est_miss.max().item()),
-                max_err_tail_hi=(
-                    float(final_d.err_tail_hi.max().item())
-                    if final_d.err_tail_hi is not None
-                    else None
-                ),
-                pre_fallback_max_mass_hi=float(pre_d.mass_hi.max().item()),
-                pre_fallback_max_est_miss=float(pre_d.est_miss.max().item()),
-                pre_fallback_max_err_tail_hi=(
-                    float(pre_d.err_tail_hi.max().item()) if pre_d.err_tail_hi is not None else None
-                ),
+                max_mass_hi=mass,
+                max_est_miss=miss,
+                max_err_tail_hi=None if errors[0] is None else err,
+                pre_fallback_max_mass_hi=pre_mass,
+                pre_fallback_max_est_miss=pre_miss,
+                pre_fallback_max_err_tail_hi=None if errors[1] is None else pre_err,
             )
 
         if mode == "drop":
@@ -1333,108 +1353,51 @@ class TieredSealKVExecutor:
             else sel.upper.reshape(batch, h_kv, group_size, m_cnt)
         )
 
-        def _failed_kv_mask(dec: GuardDecision) -> Tensor:
-            return (~dec.passed_q).reshape(batch, h_kv, group_size).any(dim=2)  # [B, Hkv]
+        def _unread_of_failed_heads(dec: GuardDecision) -> Tensor:
+            failed_kv = (~dec.passed_q).reshape(batch, h_kv, group_size).any(dim=2)  # [B, Hkv]
+            return valid_kv & (~selected_mask_kv) & failed_kv.unsqueeze(-1)
 
         if not decision.passed:
             for mult in escalation_multipliers:
                 target_b = min(m_cnt, budget * mult)
                 if target_b <= groups_read:
                     continue
-                delta = target_b - groups_read
-                failed_kv = _failed_kv_mask(decision)
-                rem_mask_kv = valid_kv & (~selected_mask_kv) & failed_kv.unsqueeze(-1)
-                if not bool(rem_mask_kv.any().item()):
+                unread = _unread_of_failed_heads(decision)
+                if not bool(unread.any().item()):
                     break
-                # Pick next delta highest-priority unread groups ONLY for failed KV heads
+                # Pick next highest-priority unread groups ONLY for failed KV heads
                 rem_scores = torch.where(
-                    rem_mask_kv.unsqueeze(2),
+                    unread.unsqueeze(2),
                     priority_scores,
                     torch.full_like(priority_scores, float("-inf")),
                 )
-                extra_pos = _select_gqa_round_robin(rem_scores, (slots_dev > 0), delta)
-                extra_slots = slots_dev.unsqueeze(1).expand(batch, h_kv, m_cnt).gather(2, extra_pos)
-                # Zero out any group already read or belonging to a KV head that already passed
-                keep_extra = (~selected_mask_kv.gather(2, extra_pos)) & failed_kv.unsqueeze(-1)
-                extra_slots = torch.where(keep_extra, extra_slots, torch.zeros_like(extra_slots))
-                extra_counts = torch.where(
-                    extra_slots > 0,
-                    decoded_counts.gather(2, extra_pos),
-                    torch.zeros_like(extra_slots),
+                extra_pos = _select_gqa_round_robin(
+                    rem_scores, (slots_dev > 0), target_b - groups_read
                 )
-                extra_dca = decoded_dca.gather(2, extra_pos)
-                extra_part = _scan_with_dca(extra_slots, extra_counts, extra_dca)
-                kept_state = merge_partials_fp32((kept_state, extra_part))
-                # A passing head can have a previously read slot at a padded top-k position.
-                already_read = selected_mask_kv.gather(2, extra_pos)
-                selected_mask_kv.scatter_(2, extra_pos, already_read | (extra_slots > 0))
+                extra = torch.zeros_like(selected_mask_kv).scatter_(2, extra_pos, True) & unread
+                kept_state = merge_partials_fp32((kept_state, _scan(extra)))
+                selected_mask_kv = selected_mask_kv | extra
                 groups_read = int(selected_mask_kv.sum(dim=-1).max().item())
                 escalations += 1
-
-                decision = self._index.evaluate_guard(
-                    layer_idx,
-                    slots_dev,
-                    sel,
-                    kept_state,
-                    selected_mask_kv,
-                    guard_policy=guard_policy,
-                    eps=eps_val,
-                    eps_tail=eps_tail,
-                    decoded=decoded_index,
-                )
+                decision = _evaluate()
                 if decision.passed:
                     break
-
-        def _merge_with_gated_tail(
-            state: PartialAttentionState, dec: GuardDecision
-        ) -> PartialAttentionState:
-            if dec.tail_partial is not None and bool(dec.use_tail_q.any().item()):
-                gated_tail = _mask_partial_heads(dec.tail_partial, dec.use_tail_q)
-                return merge_partials_fp32((state, gated_tail), sinks=sinks)
-            return merge_partials_fp32((state,), sinks=sinks)
 
         pre_fallback_dec = decision
         if not decision.passed:
             # Final fallback: read remaining unread groups ONLY for still-failed KV heads!
-            failed_kv = _failed_kv_mask(decision)
-            rem_mask_kv = valid_kv & (~selected_mask_kv) & failed_kv.unsqueeze(-1)
-            rem_counts_per_bh = rem_mask_kv.sum(dim=-1)
-            max_rem = int(rem_counts_per_bh.max().item())
-            if max_rem > 0:
-                rem_slots = torch.zeros((batch, h_kv, max_rem), dtype=torch.int32, device=q.device)
-                rem_toks = torch.zeros((batch, h_kv, max_rem), dtype=torch.int32, device=q.device)
-                rem_dca = torch.zeros((batch, h_kv, max_rem), dtype=torch.int32, device=q.device)
-                for b in range(batch):
-                    for h in range(h_kv):
-                        idx_r = rem_mask_kv[b, h].nonzero(as_tuple=False).flatten()
-                        n_r = int(idx_r.numel())
-                        if n_r > 0:
-                            rem_slots[b, h, :n_r] = slots_dev[b, idx_r]
-                            rem_toks[b, h, :n_r] = decoded_counts[b, h, idx_r]
-                            rem_dca[b, h, :n_r] = decoded_dca[b, h, idx_r]
-                rem_part = _scan_with_dca(rem_slots, rem_toks, rem_dca)
-                kept_state = merge_partials_fp32((kept_state, rem_part))
-                selected_mask_kv = selected_mask_kv | rem_mask_kv
-                groups_read = int(selected_mask_kv.sum(dim=-1).max().item())
-                full_fallback = True
+            unread = _unread_of_failed_heads(decision)
+            full_fallback = bool(unread.any().item())
+            if full_fallback:
+                kept_state = merge_partials_fp32((kept_state, _scan(unread)))
+                selected_mask_kv = selected_mask_kv | unread
             # Passed KV heads keep certified tail_partial; failed heads now have 0 missed groups!
-            final_dec = self._index.evaluate_guard(
-                layer_idx,
-                slots_dev,
-                sel,
-                kept_state,
-                selected_mask_kv,
-                guard_policy=guard_policy,
-                eps=eps_val,
-                eps_tail=eps_tail,
-                decoded=decoded_index,
-            )
-            merged = _merge_with_gated_tail(kept_state, final_dec)
-            report_dec = final_dec
-        else:
-            merged = _merge_with_gated_tail(kept_state, decision)
-            report_dec = decision
+            decision = _evaluate()
 
+        final_parts = [kept_state]
+        if decision.tail_partial is not None:
+            final_parts.append(_mask_partial_heads(decision.tail_partial, decision.use_tail_q))
+        merged = merge_partials_fp32(final_parts, sinks=sinks)
         return finalize_partial(merged, dtype=q.dtype), _make_stats(
-            report_dec, pre_fallback_dec, esc=escalations, fallback=full_fallback
+            decision, pre_fallback_dec, esc=escalations, fallback=full_fallback
         )

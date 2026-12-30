@@ -949,6 +949,7 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
             c_i32,
             c_i32,
             c_i32,
+            c_i32,
             c_f32,
             c_vp,
         ]
@@ -4604,7 +4605,11 @@ def sealkv_tiered_slab_decode_partial(
     out_m: Tensor | None = None,
     out_l: Tensor | None = None,
 ) -> PartialAttentionState:
-    """Fused per-KV-head staged cold slab decode returning unnormalized FP32 ``(u, m, l)``."""
+    """Fused per-KV-head staged cold slab decode returning unnormalized FP32 ``(u, m, l)``.
+
+    A slab with one batch entry serves every row of ``q``; ``group_tok_counts`` ``[batch, Hkv, G]``
+    then chooses the groups of each row.
+    """
     from ayaka.ops.sealkv_tiered import PartialAttentionState
 
     lib = _require_lib()
@@ -4615,9 +4620,12 @@ def sealkv_tiered_slab_decode_partial(
         raise ValueError("expected CUDA queries [batch, heads, dim] with integral GQA ratio")
     if slab_k.ndim != 4 or signs.shape != (q.shape[-1],):
         raise ValueError("invalid slab or signs shape")
-    prefix = (q.shape[0], num_kv_heads, slab_k.shape[2])
-    if group_tok_counts.shape != prefix:
-        raise ValueError("group_tok_counts must match the slab batch, heads and groups")
+    slab_batch = int(slab_k.shape[0])
+    if slab_batch not in (1, q.shape[0]):
+        raise ValueError("a slab holds one batch entry per query row, or one for all of them")
+    if group_tok_counts.shape != (q.shape[0], num_kv_heads, slab_k.shape[2]):
+        raise ValueError("group_tok_counts must match the query rows and the slab heads and groups")
+    prefix = (slab_batch, num_kv_heads, slab_k.shape[2])
     for slab, fmt in ((slab_k, k_format), (slab_v, v_format)):
         width = 8 * sealkv_block_bytes(q.shape[-1], fmt % 100)
         if slab.device != q.device or slab.dtype != torch.uint8 or slab.shape != (*prefix, width):
@@ -4664,6 +4672,7 @@ def sealkv_tiered_slab_decode_partial(
             int(num_kv_heads),
             head_dim,
             num_groups,
+            slab_batch,
             _dtype_code(qc),
             int(k_format),
             int(v_format),

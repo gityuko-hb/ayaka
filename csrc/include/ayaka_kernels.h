@@ -1992,6 +1992,7 @@ AYAKA_API int32_t ayaka_sealkv_tiered_slab_decode_partial(
     int32_t num_kv_heads,
     int32_t head_dim,
     int32_t num_groups,
+    int32_t slab_batch,  // batch, or 1 when every row reads the same slab
     int32_t dtype,
     int32_t k_format,
     int32_t v_format,

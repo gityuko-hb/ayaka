@@ -18,6 +18,7 @@ from ayaka.kvcache.sealkv import (
 from ayaka.kvcache.sealkv_host_tier import ActiveColdSlabStore
 from ayaka.kvcache.sealkv_index import (
     GroupIndexPool,
+    ReadMode,
     TieredSealKVExecutor,
     sealkv_tiered_index_entry_bytes,
 )
@@ -492,3 +493,102 @@ def test_post_fallback_stats_certified_mass_and_tail_and_head_dim_256() -> None:
     spec256 = SealKVSpec(1, 1, 256, DType.BF16, codec=SEALKV_K4V2_CODEC)
     idx256 = GroupIndexPool(spec256, max_slots=5, layout="guard_box4", device="cpu")
     assert idx256.entry_bytes == 544
+
+
+def _loop_round_robin(rank: Any, valid: Any, budget: int) -> Any:
+    """The selection head by head, as the definition reads."""
+    batch, heads, _, groups = rank.shape
+    keep = min(budget, groups)
+    out = torch.zeros((batch, heads, keep), dtype=torch.long)
+    for b in range(batch):
+        for h in range(heads):
+            scores = rank[b, h].masked_fill(~valid[b], float("-inf"))
+            order = scores.argsort(dim=1, descending=True, stable=True)
+            chosen: list[int] = []
+            for turn in range(groups):
+                for head in range(scores.shape[0]):
+                    pick = int(order[head, turn])
+                    if pick not in chosen and len(chosen) < keep:
+                        chosen.append(pick)
+            out[b, h] = torch.tensor(sorted(chosen))
+    return out
+
+
+@pytest.mark.parametrize("budget", [1, 3, 7, 12, 40])
+def test_round_robin_selection_matches_the_loop(budget: int) -> None:
+    from ayaka.kvcache.sealkv_index import _select_gqa_round_robin
+
+    gen = torch.Generator().manual_seed(budget)
+    rank = torch.randn((3, 2, 3, 12), generator=gen)
+    rank[0, 0, :, 4] = rank[0, 0, :, 5]  # ties go to the lower group
+    valid = torch.rand((3, 12), generator=gen) > 0.3
+    got = _select_gqa_round_robin(rank, valid, budget)
+    assert torch.equal(got, _loop_round_robin(rank, valid, budget))
+
+
+def _check_shared_candidates(device: str, mode: ReadMode) -> None:
+    """Rows of one request: a ``[1, M]`` candidate list equals one row at a time, with less H2D."""
+    torch.manual_seed(17)
+    rows, groups, h_q, h_kv, dim = 6, 9, 6, 2, 64
+    spec = SealKVSpec(num_layers=1, num_kv_heads=h_kv, head_dim=dim, dtype=DType.BF16)
+    blocks = groups * SEALKV_TIERED_GROUP_BLOCKS
+    pool = SealKVPool(spec, blocks + 2, num_sealed_blocks=blocks + 2, device=device)
+    buf = pool.buffers(0)
+    buf.raw_k[1 : blocks + 1].normal_(std=0.8)
+    buf.raw_v[1 : blocks + 1].normal_(std=0.8)
+    ids = torch.arange(1, blocks + 1, device=device, dtype=torch.int32)
+    pool.seal_blocks(0, ids, ids)
+    slots = list(range(1, groups + 1))
+    index = GroupIndexPool(spec, max_slots=groups + 2, layout="guard_box4", device=device)
+    index.build_from_sealed(
+        0, slots, buf.sealed_k, buf.sealed_v, buf.signs, ids.reshape(groups, -1)
+    )
+    q = torch.randn(rows, h_q, dim, device=device) * 1.5
+    hot = partial_from_scores(
+        torch.randn(rows, h_q, 20, device=device), torch.randn(rows, h_q, 20, dim, device=device)
+    )
+    sinks = torch.randn(rows, h_q, device=device)
+
+    def run(rows_at_once: int) -> tuple[Any, list[Any], int]:
+        # Room for one row: sharing must not need a wider staging buffer.
+        host = ActiveColdSlabStore(
+            spec, max_slots=groups + 2, max_stage_groups=4, max_batch=1, device=device
+        )
+        host.store_groups_all_layers(
+            slots, pool.sealed_k_tensor, pool.sealed_v_tensor, ids.reshape(groups, -1)
+        )
+        executor = TieredSealKVExecutor(spec, host, index, buf.signs)
+        outs, stats = [], []
+        for first in range(0, rows, rows_at_once):
+            part = slice(first, first + rows_at_once)
+            out, st = executor.attend_layer(
+                0,
+                q[part],
+                type(hot)(u=hot.u[part], m=hot.m[part], l=hot.l[part]),
+                torch.tensor([slots], dtype=torch.int32),
+                budget=2,
+                scale=dim**-0.5,
+                mode=mode,
+                eps=0.3,
+                sinks=sinks[part],
+            )
+            outs.append(out)
+            stats.append(st)
+        return torch.cat(outs), stats, host.stats().h2d_bytes_total
+
+    together, shared, shared_bytes = run(rows)
+    alone, single, single_bytes = run(1)
+
+    torch.testing.assert_close(together, alone, atol=1e-4, rtol=1e-4)
+    if mode != "guard":  # rows of a batch escalate together, so guard may read more than alone
+        assert shared[0].groups_read_total == sum(s.groups_read_total for s in single)
+    assert shared[0].groups_requested_total == rows * h_kv * groups
+    if mode == "full":
+        assert shared_bytes * rows == single_bytes
+    else:
+        assert shared_bytes < single_bytes
+
+
+@pytest.mark.parametrize("mode", ["full", "tail"])
+def test_rows_of_one_request_share_the_staged_groups(mode: ReadMode) -> None:
+    _check_shared_candidates("cpu", mode)

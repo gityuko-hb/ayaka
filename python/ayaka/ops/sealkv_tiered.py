@@ -144,8 +144,6 @@ def merge_partials_fp32(
 
     for part in parts:
         active = (part.l > 0.0) & torch.isfinite(part.m)
-        if not bool(active.any().item()):
-            continue
         safe_part_m = torch.where(active, part.m, torch.full_like(part.m, float("-inf")))
         m_new = torch.maximum(m_acc, safe_part_m)
         safe_m_new = torch.where(torch.isfinite(m_new), m_new, torch.zeros_like(m_new))
