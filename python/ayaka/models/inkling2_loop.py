@@ -31,8 +31,7 @@ import torch
 from torch import nn
 from torch.nn import functional
 
-from ayaka.core.errors import ModelLoadError, UnsupportedFeatureError
-from ayaka.kvcache.sealkv import SEALKV_CODECS
+from ayaka.core.errors import ModelLoadError
 from ayaka.kvcache.storage.spec import (
     KVGroup,
     KVSpec,
@@ -544,12 +543,6 @@ class Inkling2LoopForConditionalGeneration(CausalLM):
         kv_scale: float = 1.0,
     ) -> tuple[KVGroup, ...]:
         """Paged keys and values for the full-attention runs only, by cache id."""
-        if codec in SEALKV_CODECS:
-            raise UnsupportedFeatureError(
-                f"--kv-dtype {codec} is not supported for Inkling 2: SealKV attention has no "
-                "relative position bias",
-                context={"features": ("sealkv",)},
-            )
         runs = self._runs(local=False)
         if not runs:
             raise ModelLoadError("Inkling 2 without a full-attention layer is not supported")

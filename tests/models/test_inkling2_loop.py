@@ -14,7 +14,7 @@ from torch.utils._python_dispatch import TorchDispatchMode  # noqa: E402
 from ayaka.configs.device import DeviceConfig  # noqa: E402
 from ayaka.configs.model import ModelConfig  # noqa: E402
 from ayaka.configs.model_source import ModelSourceConfig  # noqa: E402
-from ayaka.core.errors import ModelLoadError, UnsupportedFeatureError  # noqa: E402
+from ayaka.core.errors import ModelLoadError  # noqa: E402
 from ayaka.core.types import KVLayoutKind  # noqa: E402
 from ayaka.layers.context import StateCheckpointCapture  # noqa: E402
 from ayaka.model_loader.loader import load_model  # noqa: E402
@@ -493,9 +493,30 @@ class TestLoading:
         with pytest.raises(ModelLoadError, match="bf16 or fp32"):
             _load(directory, DType.FP16)
 
-    def test_sealkv_is_refused(self, model: Any) -> None:
-        with pytest.raises(UnsupportedFeatureError, match="SealKV"):
+    def test_sealkv_is_supported_for_full_attention_runs(self, model: Any) -> None:
+        from dataclasses import replace
+
+        from ayaka.models.inkling2_loop import Inkling2LoopForConditionalGeneration
+        from ayaka.ops.backend import load_backend
+
+        # Tiny fixture has head_dim=8, so KVSpec's standard head-dim check rejects it,
+        # while a head_dim=64 Inkling 2 model builds a valid SealKV group for full runs.
+        with pytest.raises(ValueError, match="requires head_dim in"):
             model.kv_specs(block_size=16, layout=KVLayoutKind.NHD, codec="sealkv_k4v4")
+        cfg64 = replace(model.config, head_dim=64)
+        ops = load_backend(["torch"], device="cpu", dtype=DType.FP32)
+        m64 = Inkling2LoopForConditionalGeneration(cfg64, ops=ops, dtype=DType.FP32, device="meta")
+        (group,) = m64.kv_specs(block_size=16, layout=KVLayoutKind.NHD, codec="sealkv_k4v4")
+        assert group.spec.codec == "sealkv_k4v4"
+        assert group.spec.head_dim == 64
+        expected_runs = tuple(
+            sorted(
+                run.cache_id
+                for run in m64.schedule
+                if m64.config.layer_types[run.layer_id] == "full_attention"
+            )
+        )
+        assert group.layer_ids == expected_runs
 
     def test_write_rows_drops_padded_lm_head_stripes(self, directory: Path) -> None:
         """F13: multi-stripe streaming of padded lm_head must drop trailing padding rows."""

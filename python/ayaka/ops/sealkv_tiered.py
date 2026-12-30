@@ -128,7 +128,8 @@ def merge_partials_fp32(
     """Exact FP32 FlashAttention online-softmax merge over any number of disjoint domains.
 
     Empty domains (``l == 0`` or ``m == -inf``) are skipped cleanly with zero NaN propagation.
-    Optional ``sinks`` (``[H]``) adds a virtual sink key to the denominator without adding to ``u``.
+    Optional ``sinks`` (``[H]`` or per-query ``[B, H]``) adds a virtual sink key to the
+    denominator without adding to ``u``.
     """
     torch = require_torch(capability="sealkv_tiered")
     if not parts:
@@ -165,7 +166,12 @@ def merge_partials_fp32(
         m_acc = torch.where(l_acc > 0.0, safe_m_new, torch.full_like(m_acc, float("-inf")))
 
     if sinks is not None:
-        s_f = sinks.float().to(device).unsqueeze(0).expand(batch, heads)
+        s_raw = sinks.float().to(device)
+        s_f = (
+            s_raw.unsqueeze(0).expand(batch, heads)
+            if s_raw.ndim == 1
+            else s_raw.reshape(batch, heads)
+        )
         m_new = torch.maximum(m_acc, s_f)
         acc_active = (l_acc > 0.0) & torch.isfinite(m_acc)
         alpha = torch.where(
