@@ -64,7 +64,7 @@ jobs:
           prune-cache: false  # keep the prebuilt torch wheel; see the note at the top
           # PRs restore the cache that main saved but do not save their own, which keeps the 10 GB repo quota free.
           save-cache: ${{ github.ref == 'refs/heads/main' }}
-      - run: uv sync --extra cpu --extra serve --extra structured
+      - run: uv sync --extra cpu --extra serve --extra structured --extra images
       - run: uv run ruff check . --output-format=github
       - run: uv run ruff format --check .
       - run: uv run pyright
@@ -99,7 +99,7 @@ jobs:
           cache-suffix: test
           prune-cache: false  # keep the prebuilt torch wheel; see the note at the top
           save-cache: ${{ github.ref == 'refs/heads/main' }}
-      - run: uv sync --extra cpu --extra serve --extra structured
+      - run: uv sync --extra cpu --extra serve --extra structured --extra images
       - name: Run the unit tests of this shard
         env:
           COVERAGE_FILE: .coverage.${{ matrix.shard }}

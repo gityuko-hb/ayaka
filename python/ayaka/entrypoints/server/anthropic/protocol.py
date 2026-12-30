@@ -14,8 +14,8 @@ How the request maps:
   (``any``, ``tool``) become output constraints; the other ``output_config`` fields are hints.
 * ``tool_use`` blocks become the assistant's tool calls, ``tool_result`` blocks tool turns;
   ``thinking`` blocks of earlier turns are dropped, as the chat templates of reasoning models do.
-* ``image`` blocks on user turns decode base64 PNG payloads; documents and remote image URLs
-  are refused.
+* ``image`` blocks on user turns decode base64 PNG, JPEG and WebP payloads; documents and remote
+  image URLs are refused.
 * Tools without an ``input_schema`` (the provider's own tools, such as web search) are left out of
   the prompt with an info log line: only the provider can run them.
 * ``thinking.budget_tokens`` is checked as Anthropic checks it and enforced when the server has a

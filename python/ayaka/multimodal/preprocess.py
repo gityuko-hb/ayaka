@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING, Any
 
-from ayaka.multimodal.png import decode_png_alpha, decode_png_rgb
+from ayaka.multimodal.images import decode_image
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -127,10 +127,10 @@ def image_token_count(
     raise ValueError(f"unsupported vision family {spec.family!r}")
 
 
-def _decode_to_chw_tensor(data: bytes) -> Tensor:
+def _decode_to_chw_tensor(image: ImageInput) -> Tensor:
     import torch
 
-    height, width, rgb_bytes = decode_png_rgb(data)
+    height, width, rgb_bytes, _ = decode_image(image)
     # Copy from mutable bytearray so torch does not warn about non-writable buffers.
     buf = bytearray(rgb_bytes)
     tensor = torch.frombuffer(buf, dtype=torch.uint8).reshape(height, width, 3)
@@ -174,7 +174,7 @@ def preprocess_qwen3_5(
     all_patches: list[Tensor] = []
     grids: list[list[int]] = []
     for image in images:
-        raw = _decode_to_chw_tensor(image.data)
+        raw = _decode_to_chw_tensor(image)
         _, h, w = raw.shape
         rh, rw = smart_resize(
             h, w, factor=p * m, min_pixels=spec.min_pixels, max_pixels=spec.max_pixels
@@ -219,7 +219,7 @@ def preprocess_gemma4(
     pos_batches: list[Tensor] = []
     soft_counts: list[int] = []
     for image in images:
-        raw = _decode_to_chw_tensor(image.data)
+        raw = _decode_to_chw_tensor(image)
         _, h, w = raw.shape
         th, tw = aspect_ratio_preserving_size(
             h, w, patch_size=p, max_patches=max_patches, pooling_kernel_size=k
@@ -252,7 +252,7 @@ def preprocess_gemma4(
 
 
 def preprocess_inkling2(image: ImageInput, spec: VisionSpec) -> tuple[Tensor, int, int]:
-    """Cut a PNG into squares of ``patch_size * spatial_merge_size`` pixels for Inkling 2.
+    """Cut an image into squares of ``patch_size * spatial_merge_size`` pixels for Inkling 2.
 
     The picture keeps its size. Transparent pixels show the grey checkerboard the model was
     trained with, and the right and bottom edges are padded with -1 on the 0-255 scale, just
@@ -264,7 +264,7 @@ def preprocess_inkling2(image: ImageInput, spec: VisionSpec) -> tuple[Tensor, in
     """
     import torch
 
-    height, width, rgb, alpha = decode_png_alpha(image.data)
+    height, width, rgb, alpha = decode_image(image)
     pixels = torch.frombuffer(bytearray(rgb), dtype=torch.uint8).view(height, width, 3)
     if alpha is not None:
         opacity = torch.frombuffer(bytearray(alpha), dtype=torch.uint8).view(height, width, 1)

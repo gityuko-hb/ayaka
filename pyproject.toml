@@ -86,6 +86,12 @@ tiktoken = [
     "tiktoken>=0.14.0",
 ]
 
+# --- Images ------------------------------------------------------------------
+# JPEG and WebP input for the vision models (ayaka.multimodal.images). PNG needs no package. Pillow is
+# imported when the first such image arrives; without it these requests are refused with the reason.
+#   uv sync --extra cpu --extra images
+images = ["pillow>=12"]
+
 # --- Server ------------------------------------------------------------------
 # The HTTP server (`ayaka serve`, ayaka.entrypoints.server.http). aiohttp is one package for the server,
 # streaming with backpressure, graceful shutdown and a test client; `import ayaka` never loads it.

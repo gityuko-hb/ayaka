@@ -499,12 +499,12 @@ def decode_data_url_image(url: str, *, where: str = "image_url") -> ImageInput:
     if lower.startswith(("http://", "https://", "ftp://", "file://")):
         raise InvalidRequestError(
             f"{where}: remote or file image URLs are refused to prevent silent outbound "
-            "fetches; send base64 data:image/png;base64,... payloads instead",
+            "fetches; send base64 data:image/...;base64,... payloads instead",
             context={"param": where},
         )
     if not lower.startswith("data:"):
         raise InvalidRequestError(
-            f"{where}: expected a data:image/png;base64,... URI", context={"param": where}
+            f"{where}: expected a data:image/...;base64,... URI", context={"param": where}
         )
     header, sep, payload = url[5:].partition(",")
     if not sep:

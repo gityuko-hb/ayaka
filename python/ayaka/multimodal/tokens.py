@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 from ayaka.core.errors import InvalidRequestError
 from ayaka.core.multimodal import ImageSpan
-from ayaka.multimodal.png import read_png_dimensions
+from ayaka.multimodal.images import read_image_dimensions
 from ayaka.multimodal.preprocess import image_token_count
 
 if TYPE_CHECKING:
@@ -43,9 +43,7 @@ def expand_image_placeholders(
             f"but request carries {len(images)} image(s)"
         )
 
-    counts_and_grids = [
-        image_token_count(*read_png_dimensions(image.data), spec) for image in images
-    ]
+    counts_and_grids = [image_token_count(*read_image_dimensions(image), spec) for image in images]
     expanded: list[int] = []
     spans: list[ImageSpan] = []
     img_idx = 0
