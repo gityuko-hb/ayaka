@@ -35,6 +35,8 @@ from ayaka.utils.validation import require_bool, require_int, require_number, re
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from ayaka.configs.inkling import InklingConfig
+
 __all__ = [
     "DualChunkAttentionConfig",
     "ModelConfig",
@@ -352,6 +354,7 @@ class ModelConfig(ConfigMixin):
             their sum.
         dense_layers: Layers of an MoE model that have the dense feed-forward block of width
             ``intermediate_size`` instead of experts.
+        inkling: What only an Inkling 2 looped model has, or ``None`` for any other.
 
     Raises:
         TypeError: If a field has the wrong type.
@@ -424,6 +427,7 @@ class ModelConfig(ConfigMixin):
     pad_token_id: int = 0
     use_bidirectional_vision: bool = False
     num_nextn_predict_layers: int = 0
+    inkling: InklingConfig | None = None
 
     def __post_init__(self) -> None:
         require_text(self.architecture, "model.architecture")
@@ -643,6 +647,16 @@ class ModelConfig(ConfigMixin):
                 spatial_merge_size=int(vc.get("pooling_kernel_size", 3)),
                 max_soft_tokens=int(
                     self.vision_soft_tokens_per_image or vc.get("default_output_length", 280)
+                ),
+            )
+        if self.inkling is not None:
+            return VisionSpec(
+                family="inkling2",
+                image_token_id=self.image_token_id,
+                patch_size=int(vc.get("native_patch_size") or vc.get("patch_size", 20)),
+                temporal_patch_size=1,
+                spatial_merge_size=int(
+                    vc.get("adapter_merge_size") or vc.get("spatial_merge_size", 2)
                 ),
             )
         return None

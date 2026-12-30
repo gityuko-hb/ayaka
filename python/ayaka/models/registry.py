@@ -31,6 +31,9 @@ _BUILTIN: Final = {
     "GPT2LMHeadModel": "ayaka.models.gpt2:GPT2LMHeadModel",
     "Gemma4ForConditionalGeneration": "ayaka.models.gemma4:Gemma4ForConditionalGeneration",
     "GptOssForCausalLM": "ayaka.models.gpt_oss:GptOssForCausalLM",
+    "Inkling2LoopForConditionalGeneration": (
+        "ayaka.models.inkling2_loop:Inkling2LoopForConditionalGeneration"
+    ),
     "LlamaForCausalLM": "ayaka.models.llama:LlamaForCausalLM",
     "MiMoForCausalLM": "ayaka.models.mimo:MiMoForCausalLM",
     "OlmoeForCausalLM": "ayaka.models.olmoe:OlmoeForCausalLM",

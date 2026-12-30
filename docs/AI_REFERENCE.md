@@ -346,8 +346,8 @@ ignored with a debug log line. The tables below are generated from the table the
 
 ## Tool calls and structured output
 
-- Tool calls need `--tool-call-parser` (`hermes`, `llama3_json`). Reasoning blocks need
-  `--reasoning-parser` (`think`, `deepseek_r1`). With `think` the block counts only when it is the first thing
+- Tool calls need `--tool-call-parser` (`hermes`, `llama3_json`, `inkling`). Reasoning blocks need
+  `--reasoning-parser` (`think`, `deepseek_r1`, `inkling`). With `think` the block counts only when it is the first thing
   the model writes; a `<think>` after answer text is text. With `deepseek_r1` the prompt opened the block.
   A grammar starts where the parser starts reading: after the block, or at once when the model does not open one.
 - `llama3_json` reads the Llama 3.x layout: a bare JSON object `{"name": ..., "parameters": {...}}` at the start of
@@ -359,6 +359,11 @@ ignored with a debug log line. The tables below are generated from the table the
   that starts with anything else stays free text. A tool schema the grammar cannot build leaves a non-strict
   request unconstrained, and fails a strict one. Checked against recorded answers of Llama-3.2-1B-Instruct
   (`tests/entrypoints/parsers/fixtures/`), and with Llama-3.1-8B-Instruct driving Claude Code, Codex and OpenCode.
+- `inkling` (both options) reads Inkling 2, which writes reasoning, answer and calls as separate messages between
+  special tokens. The server keeps special tokens in the text of these requests and takes them out of what it returns.
+  The two options go together: `inkling` next to another format is refused. A JSON answer is constrained from the
+  token that starts the answer message, after any reasoning. A forced call (`tool_choice`) starts with the call, without
+  reasoning before it.
 - With the `structured` extra: JSON answers (`response_format`, `text.format`, `output_format`), forced tool calls
   (`tool_choice`) and strict arguments are enforced by a grammar; a request that offers tools gets its calls checked
   while the rest of the answer stays free. Without the extra, a request that needs a grammar is refused.

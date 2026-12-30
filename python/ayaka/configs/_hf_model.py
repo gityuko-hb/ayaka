@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, cast
 
+from ayaka.configs.inkling import INKLING2_LOOP_ARCHITECTURE, parse_inkling_fields
 from ayaka.core.errors import ConfigError, ModelLoadError
 from ayaka.utils.validation import require_int
 
@@ -41,6 +42,7 @@ SLIDING_WINDOW_ARCHITECTURES: Final = frozenset(
     {
         "Gemma4ForConditionalGeneration",
         "GptOssForCausalLM",
+        INKLING2_LOOP_ARCHITECTURE,
     }
 )
 
@@ -266,6 +268,8 @@ def _layer_types(
 
 def parse_hf_model_fields(raw_config: Mapping[str, object]) -> dict[str, Any]:
     """Parse validated kwargs for :class:`ModelConfig` from a Hugging Face ``config.json``."""
+    if raw_config.get("architectures") == [INKLING2_LOOP_ARCHITECTURE]:
+        return parse_inkling_fields(raw_config)
     config = _unwrap_text_config(raw_config)
     found: dict[str, object] = {}
     for name, keys in _HF_KEYS.items():

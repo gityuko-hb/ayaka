@@ -76,6 +76,7 @@ def encode_sampling(params: SamplingParams) -> dict[str, object]:
         "stop": list(params.stop),
         "stop_token_ids": sorted(params.stop_token_ids),
         "include_stop_str_in_output": params.include_stop_str_in_output,
+        "skip_special_tokens": params.skip_special_tokens,
         "seed": params.seed,
         "allowed_token_ids": (
             sorted(params.allowed_token_ids) if params.allowed_token_ids is not None else None
@@ -118,6 +119,7 @@ def decode_sampling(data: dict[str, object]) -> SamplingParams:
             int(t) for t in cast("list[int]", data.get("stop_token_ids") or [])
         ),
         include_stop_str_in_output=bool(data.get("include_stop_str_in_output", False)),
+        skip_special_tokens=bool(data.get("skip_special_tokens", True)),
         seed=as_opt_int(data.get("seed")),
         allowed_token_ids=(
             frozenset(int(t) for t in cast("list[int]", allowed_raw))

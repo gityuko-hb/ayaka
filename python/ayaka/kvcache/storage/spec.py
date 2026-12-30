@@ -294,6 +294,22 @@ class RecurrentStateSpec:
     Unlike paged KV caches, recurrent state size per active request is fixed and
     independent of sequence length: each live request holds one SSM matrix and
     one causal conv1d ring buffer per linear-attention layer.
+
+    A sliding-window layer whose keys and values never outlive the window is fixed-size state
+    too. Such a model stores the window in the matrix, as ``[2 * kv_heads, window, head_dim]``
+    (keys, then values), and may have it on the first :attr:`matrix_layers` layers only.
+
+    Attributes:
+        num_layers: Layers (or runs of a looped layer) with state.
+        num_v_heads: First dimension of the matrix.
+        key_head_dim: Second dimension of the matrix.
+        value_head_dim: Third dimension of the matrix.
+        conv_dim: Channels of the convolution state.
+        conv_kernel_size: Inputs the convolution state remembers.
+        state_dtype: Dtype of the matrix.
+        conv_dtype: Dtype of the convolution state.
+        supports_verify: Whether speculative verification can roll this state back.
+        matrix_layers: Leading layers that have a matrix; ``None`` for all of them.
     """
 
     num_layers: int
@@ -305,6 +321,7 @@ class RecurrentStateSpec:
     state_dtype: DType = DType.FP32
     conv_dtype: DType = DType.BF16
     supports_verify: bool = True
+    matrix_layers: int | None = None
 
     def __post_init__(self) -> None:
         require_int(self.num_layers, "num_layers", minimum=1)
@@ -313,16 +330,27 @@ class RecurrentStateSpec:
         require_int(self.value_head_dim, "value_head_dim", minimum=1)
         require_int(self.conv_dim, "conv_dim", minimum=1)
         require_int(self.conv_kernel_size, "conv_kernel_size", minimum=1)
+        if self.matrix_layers is not None:
+            require_int(self.matrix_layers, "matrix_layers", minimum=0)
+            if self.matrix_layers > self.num_layers:
+                raise ValueError(
+                    f"matrix_layers ({self.matrix_layers}) exceeds num_layers ({self.num_layers})"
+                )
         for attr, val in (("state_dtype", self.state_dtype), ("conv_dtype", self.conv_dtype)):
             if not isinstance(cast("object", val), DType):
                 raise TypeError(f"{attr} must be a DType member")
             if val not in COMPUTE_DTYPES:
                 raise ValueError(f"{attr} must be a compute dtype, got {val.label}")
 
+    @property
+    def num_matrix_layers(self) -> int:
+        """Layers that have a matrix: the first ones of the group."""
+        return self.num_layers if self.matrix_layers is None else self.matrix_layers
+
     def ssm_bytes_per_slot(self) -> int:
         """Bytes of the recurrent matrix state for one request slot across all layers."""
         return self.state_dtype.nbytes(
-            self.num_layers * self.num_v_heads * self.key_head_dim * self.value_head_dim
+            self.num_matrix_layers * self.num_v_heads * self.key_head_dim * self.value_head_dim
         )
 
     def conv_bytes_per_slot(self) -> int:

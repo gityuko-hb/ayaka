@@ -1,0 +1,95 @@
+"""Inkling 2 Loop on a CUDA GPU: eager steps, captured decode graphs and paged experts.
+
+Everything but the last test runs in fp32 and must pick the tokens the model picks on the CPU. The
+weights are random, so bf16 rounding grows over the 16 layer runs until two correct ways to compute
+a step disagree; in bf16 only runs of the same kernels are compared.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+torch: Any = pytest.importorskip("torch")
+
+from ayaka.configs.cache import CacheConfig  # noqa: E402
+from ayaka.configs.device import DeviceConfig  # noqa: E402
+from ayaka.configs.engine import EngineConfig  # noqa: E402
+from ayaka.configs.host_memory import HostMemoryConfig  # noqa: E402
+from ayaka.configs.model_source import ModelSourceConfig  # noqa: E402
+from ayaka.configs.scheduler import SchedulerConfig  # noqa: E402
+from ayaka.core.params import SamplingParams  # noqa: E402
+from ayaka.engine.llm import LLM  # noqa: E402
+from ayaka.model_loader.loader import load_model  # noqa: E402
+from ayaka.utils.dtypes import DType  # noqa: E402
+from inkling_support import alone, prompt, write_text_checkpoint  # noqa: E402
+from tiny_model import tiny_tokenizer  # noqa: E402
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+pytestmark = pytest.mark.gpu
+
+NEW_TOKENS = 12
+PROMPTS = tuple(tuple(32 + token for token in prompt(n, vocab=95, seed=n)) for n in (1, 8, 9, 50))
+
+
+@pytest.fixture(autouse=True)
+def _profiles_in_tmp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
+
+
+@pytest.fixture(scope="module")
+def directory(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return write_text_checkpoint(tmp_path_factory.mktemp("inkling-gpu"))
+
+
+@pytest.fixture(scope="module")
+def expected(directory: Path) -> list[list[int]]:
+    model = load_model(
+        ModelSourceConfig(str(directory)), DeviceConfig(device="cpu", dtype=DType.FP32)
+    )
+    return [alone(model, tokens, NEW_TOKENS) for tokens in PROMPTS]
+
+
+def _tokens(config: EngineConfig, *, graphs: bool = False) -> list[list[int]]:
+    params = SamplingParams(temperature=0.0, max_tokens=NEW_TOKENS, ignore_eos=True)
+    with LLM.from_config(config, tokenizer=tiny_tokenizer()) as llm:
+        startup = llm.engine.startup
+        assert startup is not None
+        assert bool(startup.graphs) == graphs
+        outputs = llm.generate(list(PROMPTS), params)
+        assert isinstance(outputs, list)
+        llm.engine.kv.check_integrity()
+        return [list(output.outputs[0].token_ids) for output in outputs]
+
+
+def _config(directory: Path, dtype: DType = DType.FP32, **device: Any) -> EngineConfig:
+    return EngineConfig(
+        source=ModelSourceConfig(str(directory)),
+        device=DeviceConfig(device="cuda", dtype=dtype, backends=("torch",), **device),
+        cache=CacheConfig(block_size=4, num_blocks=200, kv_reserve_tokens=128),
+        scheduler=SchedulerConfig(max_running=4, max_tokens_per_step=16),
+    )
+
+
+def test_eager_steps_by_default(directory: Path, expected: list[list[int]]) -> None:
+    assert _tokens(_config(directory)) == expected
+
+
+def test_captured_decode_steps(directory: Path, expected: list[list[int]]) -> None:
+    assert _tokens(_config(directory, cuda_graph=True), graphs=True) == expected
+
+
+@pytest.mark.parametrize("slots", [1, 12, 48])
+def test_paged_experts(directory: Path, expected: list[list[int]], slots: int) -> None:
+    paged = replace(_config(directory), host_memory=HostMemoryConfig(paged_expert_slots=slots))
+    assert _tokens(paged) == expected
+
+
+def test_paged_experts_in_bf16(directory: Path) -> None:
+    config = _config(directory, DType.BF16)
+    paged = replace(config, host_memory=HostMemoryConfig(paged_expert_slots=12))
+    assert _tokens(paged) == _tokens(config)
