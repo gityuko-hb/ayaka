@@ -249,9 +249,17 @@ class CausalLM(nn.Module, ABC):
         """
 
     def plain_head_weight(self) -> torch.Tensor | None:
-        """The weight whose product with a hidden state is all that :meth:`compute_logits` does.
+        """The weight whose product with a hidden state (plus optional :meth:`plain_head_softcap`)
+        is what :meth:`compute_logits` does.
 
-        ``None``, the default, when the logits take more than that, such as a soft cap.
+        ``None``, the default, when the logits take anything else that breaks exact pruned lookup.
+        """
+        return None
+
+    def plain_head_softcap(self) -> float | None:
+        """Optional positive ``C`` for ``C * tanh(z / C)`` applied after :meth:`plain_head_weight`.
+
+        Strict monotonicity preserves exact ``argmax`` and ``topk`` ordering in :class:`PrunedHead`.
         """
         return None
 
@@ -267,7 +275,7 @@ class CausalLM(nn.Module, ABC):
         weight = self.plain_head_weight()
         if weight is None:
             raise ValueError(f"{self.config.architecture} has no plain output head to index")
-        self.pruned_head = PrunedHead(weight)
+        self.pruned_head = PrunedHead(weight, logit_softcap=self.plain_head_softcap())
 
     def tie_weights(self) -> None:
         """Make parameters that share a table the same object again.

@@ -119,8 +119,23 @@ class PackedMatrix(nn.Module):
             ModelLoadError: Naming the tensor.
         """
         if self.format == NVFP4:
+            if self.scale.is_meta:
+                if not bool((torch.isfinite(self.denominator) & (self.denominator > 0)).all()):
+                    raise ModelLoadError(
+                        f"{name}: corrupt quantization: the outer scale denominator is not finite "
+                        "and positive",
+                        context={"parameter": name},
+                    )
+                if not bool((torch.isfinite(self.amax) & (self.amax >= 0)).all()):
+                    raise ModelLoadError(
+                        f"{name}: corrupt quantization: an expert's amax is negative or not finite",
+                        context={"parameter": name},
+                    )
+                return
             check_nvfp4_scales(name, self.scale, self.amax, self.denominator)
         elif self.format == MXFP8:
+            if self.scale.is_meta:
+                return
             check_mxfp8_scales(name, self.scale)
 
 
@@ -148,6 +163,10 @@ class InklingExperts(nn.Module):
             count, 2 * inner, hidden, formats[0], dtype=dtype, device=device
         )
         self.down = PackedMatrix(count, hidden, inner, formats[1], dtype=dtype, device=device)
+        self._piece_specs: tuple[tuple[tuple[int, ...], torch.dtype], ...] = tuple(
+            (tuple(int(d) for d in p.shape[1:]), p.dtype)
+            for p in (*self.gate_up.paged_tensors(), *self.down.paged_tensors())
+        )
         self._cache: PackedExpertCache | None = None
 
     @property
@@ -291,9 +310,12 @@ class InklingExperts(nn.Module):
             if not size:
                 continue
             taken = sources[start : start + size]
-            stored = (*self.gate_up.pieces(expert), *self.down.pieces(expert))
-            if self._cache is not None:
-                stored = self._cache.fetch((self.layer_id, expert), stored)
+            if self._cache is not None and self._cache.has_store:
+                stored = self._cache.fetch_placed((self.layer_id, expert), self._piece_specs)
+            else:
+                stored = (*self.gate_up.pieces(expert), *self.down.pieces(expert))
+                if self._cache is not None:
+                    stored = self._cache.fetch((self.layer_id, expert), stored)
             if use_cuda_single:
                 weighted = self._cuda_single_expert(
                     x[taken], stored, expert, factors[start : start + size]

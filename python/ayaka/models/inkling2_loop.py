@@ -41,6 +41,7 @@ from ayaka.kvcache.storage.spec import (
 )
 from ayaka.layers.embedding.token import TokenEmbedding
 from ayaka.memory.packed_experts import PackedExpertCache, split_slots
+from ayaka.memory.placement import WeightAccess, WeightRole, WeightSlice, WeightUnit
 from ayaka.models._inkling_layers import (
     InklingAttention,
     InklingRun,
@@ -372,6 +373,94 @@ class Inkling2LoopForConditionalGeneration(CausalLM):
     def _moe_blocks(self) -> list[InklingMoE]:
         return [module for module in self.modules() if isinstance(module, InklingMoE)]
 
+    # -- weight placement --------------------------------------------------------------------
+
+    def weight_roles(self) -> dict[str, WeightRole]:
+        """Declare semantic :class:`WeightRole` per Inkling 2 parameter group."""
+        roles: dict[str, WeightRole] = {
+            "embed_tokens": WeightRole.EMBED,
+            "lm_head": WeightRole.LM_HEAD,
+        }
+        for layer_id in range(self.config.num_layers):
+            prefix = f"layers.{layer_id}"
+            for proj in (
+                "q_proj",
+                "k_proj",
+                "v_proj",
+                "rel_proj",
+                "sink_proj",
+                "gate_proj",
+                "o_proj",
+            ):
+                roles[f"{prefix}.attn.{proj}"] = WeightRole.ATTN
+            roles[f"{prefix}.mlp.experts"] = WeightRole.EXPERT
+        if self._vision.has_tower:
+            roles["visual"] = WeightRole.VISION
+        return roles
+
+    def weight_units(self) -> tuple[WeightUnit, ...]:
+        """Expose routed NVFP4/MXFP8 experts and host-friendly embeddings for 3-tier placement."""
+        parameters: dict[str, torch.Tensor] = dict(self.named_parameters())
+        units: list[WeightUnit] = []
+        covered: set[str] = set()
+
+        for layer_id, moe in enumerate(self._moe_blocks()):
+            num_e = self.config.num_experts
+            gu_prefix = f"layers.{layer_id}.mlp.experts.gate_up"
+            dn_prefix = f"layers.{layer_id}.mlp.experts.down"
+            paged_names: list[str] = [f"{gu_prefix}.weight"]
+            if moe.experts.gate_up.format is not None:
+                paged_names.append(f"{gu_prefix}.scale")
+            paged_names.append(f"{dn_prefix}.weight")
+            if moe.experts.down.format is not None:
+                paged_names.append(f"{dn_prefix}.scale")
+            if not all(name in parameters for name in paged_names):
+                continue
+            per_expert_bytes = [
+                (parameters[name].numel() // num_e) * parameters[name].element_size()
+                for name in paged_names
+            ]
+            covered.update(paged_names)
+            for expert in range(num_e):
+                slices = tuple(
+                    WeightSlice(name, expert, 1, nbytes)
+                    for name, nbytes in zip(paged_names, per_expert_bytes, strict=True)
+                )
+                units.append(
+                    WeightUnit(
+                        f"layers.{layer_id}.mlp.experts.{expert}",
+                        WeightAccess.ROUTED,
+                        slices,
+                        layer=layer_id,
+                        index=expert,
+                        pooled=True,
+                    )
+                )
+
+        if "embed_tokens.weight" in parameters:
+            emb = parameters["embed_tokens.weight"]
+            emb_rows = int(emb.shape[0])
+            emb_bytes = emb.numel() * emb.element_size()
+            units.append(
+                WeightUnit(
+                    "embed_tokens",
+                    WeightAccess.ROWS,
+                    (WeightSlice("embed_tokens.weight", 0, emb_rows, emb_bytes),),
+                    layer=0,
+                )
+            )
+            covered.add("embed_tokens.weight")
+
+        for name, tensor in parameters.items():
+            if name in covered:
+                continue
+            rows = int(tensor.shape[0]) if tensor.ndim > 0 else 1
+            nbytes = tensor.numel() * tensor.element_size()
+            units.append(
+                WeightUnit(name, WeightAccess.ALWAYS, (WeightSlice(name, 0, rows, nbytes),))
+            )
+        return tuple(units)
+
     # -- expert paging -----------------------------------------------------------------------
 
     def host_weight_parameters(self) -> tuple[nn.Parameter, ...]:
@@ -504,6 +593,12 @@ class Inkling2LoopForConditionalGeneration(CausalLM):
             for first in range(0, len(self.lm_head), _HEAD_ROWS)
         ]
         return torch.tanh(torch.cat(parts, dim=-1) / self._softcap) * self._softcap
+
+    def plain_head_weight(self) -> torch.Tensor | None:
+        return self.lm_head
+
+    def plain_head_softcap(self) -> float | None:
+        return self._softcap
 
     def embed_input_ids(self, token_ids: torch.Tensor) -> torch.Tensor:
         """Normalized token embeddings; image features go beside them as the tower gives them."""
