@@ -242,6 +242,7 @@ def configure_weight_offload(
             else None
         )
         if packed is not None:
+            packed.register_on(model)
             _LOG.info("packed expert cache enabled: %d bytes of device slots", packed.nbytes)
     elif host_cfg.places_weights and host_cfg.paged_expert_host_threads > 0:
         from ayaka.layers.ffn.moe import paged_experts

@@ -14,10 +14,10 @@ from typing import TYPE_CHECKING, cast
 
 from ayaka.core.errors import ConfigError
 from ayaka.engine.profile import (
-    WEIGHT_CACHE_BUFFERS,
     ProfileKey,
     StartupProfile,
     StartupReport,
+    is_weight_cache,
     measure_startup,
     profile_save_issues,
     reconcile,
@@ -52,7 +52,7 @@ def _live_device_weights_bytes(runner: ModelRunner, device: Device, fallback: in
         total += sum(
             buf.nbytes
             for name, buf in model.named_buffers()
-            if name in WEIGHT_CACHE_BUFFERS and buf.device.type == dev_type
+            if is_weight_cache(name) and buf.device.type == dev_type
         )
     return int(total)
 

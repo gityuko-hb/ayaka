@@ -72,6 +72,7 @@ __all__ = [
     "Reconciliation",
     "StartupProfile",
     "StartupReport",
+    "is_weight_cache",
     "load_profile",
     "measure_startup",
     "profile_directory",
@@ -85,7 +86,7 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 #: Bumped when the meaning of a field changes, so an old file is measured again, not misread.
-PROFILE_VERSION: Final = 3
+PROFILE_VERSION: Final = 4
 #: Buffers of a model that hold device copies of weights: the ledger counts them as weights.
 WEIGHT_CACHE_BUFFERS: Final = frozenset(
     {
@@ -108,6 +109,15 @@ WEIGHT_CACHE_BUFFERS: Final = frozenset(
         "pruned_head.state",
     }
 )
+
+
+def is_weight_cache(name: str) -> bool:
+    """Whether the buffer ``name`` of a model holds device copies of weights."""
+    from ayaka.memory.packed_experts import PACKED_CACHE_PREFIX
+
+    return name in WEIGHT_CACHE_BUFFERS or name.startswith(PACKED_CACHE_PREFIX)
+
+
 _CACHE_VARIABLE: Final = "AYAKA_CACHE_DIR"
 
 
@@ -474,9 +484,7 @@ def measure_startup(
         p.nbytes for p in model.parameters() if p.device.type == device.torch_device.type
     ) + (model.vision_weight_bytes() if model.vision_loaded() else 0)
     target = device.torch_device
-    weights += sum(
-        buf.nbytes for name, buf in model.named_buffers() if name in WEIGHT_CACHE_BUFFERS
-    )
+    weights += sum(buf.nbytes for name, buf in model.named_buffers() if is_weight_cache(name))
     attention = model.ops.attention
 
     latent_map = dict(latent_kv_buffers or {})

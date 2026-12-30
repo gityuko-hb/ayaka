@@ -107,6 +107,8 @@ class WeightStore:
         self._layers: dict[tuple[WeightAccess, int], list[WeightUnit]] = {}
         self._allocate = allocate or _pageable_slab
         self._allocating = threading.Lock()
+        #: Whether every slab made so far is page-locked.
+        self._pinned = allocate is not None
         #: Rows of each parameter, in order: first row, unit, slice position.
         self._rows: dict[str, list[tuple[int, str, int]]] = {}
         for unit, tier in zip(placement.units, placement.tiers, strict=True):
@@ -149,6 +151,7 @@ class WeightStore:
                     units = self._layers[group]
                     memory = self._allocate(len(units), max(unit.slab_bytes for unit in units))
                     self._layer_slabs[group] = memory
+                    self._pinned = self._pinned and memory.is_pinned()
                     layer_np = memory.numpy()
                     self._slabs.update((unit.name, memory[at]) for at, unit in enumerate(units))
                     self._slab_np.update((unit.name, layer_np[at]) for at, unit in enumerate(units))
@@ -347,7 +350,10 @@ class WeightStore:
             at += 1
 
     def read_into(self, unit: str, memory: torch.Tensor) -> None:
-        """Copy a unit to the start of ``memory``, a contiguous ``uint8`` vector in host RAM.
+        """Copy a unit to the start of ``memory``, a contiguous ``uint8`` vector.
+
+        A copy from page-locked RAM to a GPU is only queued on the current stream. The unit does not
+        change afterwards, so nothing has to wait for it.
 
         Raises:
             EngineError: If the checkpoint file cannot be read any more. ``memory`` then holds
@@ -356,15 +362,20 @@ class WeightStore:
         owned, tier = self._units[unit]
         started = time.perf_counter()
         if tier is not WeightTier.FILE:
-            memory[: owned.slab_bytes].copy_(self._memory(unit)[: owned.slab_bytes])
+            source = self._memory(unit)[: owned.slab_bytes]
+            memory[: owned.slab_bytes].copy_(source, non_blocking=self._pinned)
             self.stats.host_reads += 1
             self.stats.host_bytes += owned.nbytes
             self.stats.host_seconds += time.perf_counter() - started
             return
-        targets = self._slices(owned, memory)
+        # A file is read into host RAM, and from there copied to a device in one piece.
+        landing = memory if memory.device.type == "cpu" else torch.empty_like(memory, device="cpu")
+        targets = self._slices(owned, landing)
         for source, position, first, count in self._ranges[unit]:
             low = first - owned.slices[position].start
             self._read_rows(unit, source, first, targets[position][low : low + count])
+        if landing is not memory:
+            memory[: owned.slab_bytes].copy_(landing[: owned.slab_bytes])
         self.stats.file_reads += 1
         self.stats.file_bytes += owned.nbytes
         self.stats.file_seconds += time.perf_counter() - started

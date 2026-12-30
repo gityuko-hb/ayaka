@@ -193,6 +193,8 @@ class PlacedWeights:
         placement: Planned from ``model.weight_units()``.
         bound: The checkpoint tensor behind each name of ``model.checkpoint_specs()``.
         target: The compute device.
+        pin_host: Whether the units in host RAM are page-locked, so that a copy to the device
+            neither waits nor goes through a second buffer.
 
     Raises:
         ModelLoadError: If the placement was planned for another model.
@@ -205,6 +207,8 @@ class PlacedWeights:
         placement: WeightPlacement,
         bound: Mapping[str, TensorRef],
         target: torch.device,
+        *,
+        pin_host: bool = False,
     ) -> None:
         self._model = model
         self._placement = placement
@@ -228,7 +232,9 @@ class PlacedWeights:
             for part in unit.slices
         }
         files = {name: _file_rows(model, name, store_tensors[name], bound) for name in in_files}
-        self.store = WeightStore(placement, store_tensors, files)
+        self.store = WeightStore(
+            placement, store_tensors, files, allocate=alloc_pinned_slab if pin_host else None
+        )
         self._allocate(parameters)
         self._pool = self._build_pool(parameters)
         self._inkling_cache = self._build_inkling_cache()
@@ -386,8 +392,7 @@ class PlacedWeights:
             for module in self._modules.values():
                 if isinstance(module, InklingMoE):
                     module.experts.attach_cache(inkling_cache)
-            for idx, buf in enumerate(inkling_cache.storage_buffers()):
-                model.register_buffer(f"_inkling_expert_cache_{idx}", buf, persistent=False)
+            inkling_cache.register_on(model)
         logger.info(
             "weights placed (%s): %d bytes on %s (%d staging, %d host RAM, %d file)",
             self._expert_format.name,

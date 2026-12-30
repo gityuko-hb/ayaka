@@ -76,7 +76,7 @@ class TestKey:
         assert key.versions.startswith("ayaka=")
 
     def test_any_part_changes_the_digest(self) -> None:
-        assert PROFILE_VERSION == 3
+        assert PROFILE_VERSION == 4
         assert _key().digest() == _key().digest()
         assert _key().digest() != _key(dtype="bf16").digest()
         assert _key().digest() != _key(model="other").digest()

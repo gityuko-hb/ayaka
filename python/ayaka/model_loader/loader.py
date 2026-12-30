@@ -50,6 +50,7 @@ from ayaka.model_loader.packer import (
 from ayaka.model_loader.placed import ExpertSlabs, PlacedWeights
 from ayaka.model_loader.source import resolve_source
 from ayaka.model_loader.stream import for_each_with_buffer, read_bytes, stored_view
+from ayaka.models._inkling_moe import InklingMoE
 from ayaka.models.registry import resolve_model
 from ayaka.ops.backend import load_backend
 from ayaka.utils.dtypes import DType
@@ -516,7 +517,12 @@ def load_model(
 
     if placement is not None and not placement.is_resident:
         bound, manifest = _bind(model, directory)
-        placed = PlacedWeights(model, placement, bound, target)
+        # A paged pool brings its own page-locked ring; packed experts are copied from the slab.
+        packed = any(isinstance(module, InklingMoE) for module in model.modules())
+        pin_host = packed and should_pin_host_experts(
+            placement.host_bytes, target.type == "cuda", expert_pin_mode
+        )
+        placed = PlacedWeights(model, placement, bound, target, pin_host=pin_host)
         model.tie_weights()
         model.initialize_buffers()
         _stream(
