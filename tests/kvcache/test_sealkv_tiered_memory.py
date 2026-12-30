@@ -7,12 +7,15 @@ import math
 import pytest
 
 from ayaka.kvcache.sealkv import SEALKV_K4V2_CODEC, SealKVSpec, sealkv_record_bytes
+from ayaka.kvcache.sealkv_host_tier import ActiveColdSlabStore
+from ayaka.kvcache.sealkv_index import GroupIndexPool
 from ayaka.kvcache.sealkv_tiered_memory import (
     SEALKV_TIERED_GROUP_TOKENS,
     SEALKV_TIERED_INDEX_ENTRY_COMPACT,
     SEALKV_TIERED_INDEX_ENTRY_GUARD_BOX4,
     SEALKV_TIERED_INDEX_ENTRY_TAIL,
     plan_sealkv_tiered_memory,
+    sealkv_tiered_entry_bytes,
     sealkv_tiered_group_count,
     sealkv_tiered_hot_slots,
 )
@@ -155,3 +158,35 @@ def test_budget_enforcement_and_dense_gpu_preference() -> None:
             gpu_budget_bytes=100 * 10**6,
             host_budget_bytes=32 * 10**9,
         )
+
+
+@pytest.mark.parametrize("head_dim", [64, 128, 192, 256])
+@pytest.mark.parametrize("layout", ["compact", "tail", "guard_box4"])
+def test_default_entry_bytes_scale_with_head_dim_and_match_allocations(
+    head_dim: int,
+    layout: str,
+) -> None:
+    pytest.importorskip("torch")
+    spec = SealKVSpec(num_layers=6, num_kv_heads=2, head_dim=head_dim, dtype=DType.BF16)
+    plan = plan_sealkv_tiered_memory(
+        spec,
+        seq_len=4480,
+        group_budget=4,
+        index_layout=layout,  # type: ignore[arg-type]
+    )
+    assert plan.index_entry_bytes == sealkv_tiered_entry_bytes(head_dim, layout)  # type: ignore[arg-type]
+    slots = max(2, plan.num_groups_per_req + 1)
+    idx = GroupIndexPool(spec, max_slots=slots, layout=layout, device="cpu")  # type: ignore[arg-type]
+    store = ActiveColdSlabStore(
+        spec,
+        max_slots=slots,
+        max_stage_groups=plan.group_budget,
+        max_batch=1,
+        device="cpu",
+        pinned_staging=False,
+    )
+    stats = store.stats()
+    assert plan.index_gpu_bytes == idx.nbytes
+    assert plan.host_cold_bytes == stats.host_cold_bytes
+    assert plan.staging_gpu_bytes == stats.gpu_staging_bytes
+    assert plan.host_pinned_bytes == stats.host_pinned_bytes
