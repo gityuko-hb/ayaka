@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 import torch
 
@@ -29,9 +29,20 @@ from ayaka.utils.validation import require_int
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
 
+    from torch import nn
+
     from ayaka.memory.weight_store import WeightStore
 
-__all__ = ["PackedCacheStats", "PackedExpertCache", "packed_bytes", "split_slots"]
+__all__ = [
+    "PACKED_CACHE_PREFIX",
+    "PackedCacheStats",
+    "PackedExpertCache",
+    "packed_bytes",
+    "split_slots",
+]
+
+#: Names of the buffers of a model that hold a cache's device memory start with this.
+PACKED_CACHE_PREFIX: Final = "_packed_expert_cache_"
 
 _ALIGN = 16
 
@@ -124,9 +135,10 @@ class PackedExpertCache:
             storage.numel() for storage in self._owned_storage.values()
         )
 
-    def storage_buffers(self) -> tuple[torch.Tensor, ...]:
-        """All device buffers owned by this cache (for registering on a model)."""
-        return (*self._storage.values(), *self._owned_storage.values())
+    def register_on(self, model: nn.Module) -> None:
+        """Make the device memory of this cache buffers of ``model``, which count as weights."""
+        for index, slab in enumerate((*self._storage.values(), *self._owned_storage.values())):
+            model.register_buffer(f"{PACKED_CACHE_PREFIX}{index}", slab, persistent=False)
 
     def attach_store(
         self,

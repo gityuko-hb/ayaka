@@ -112,3 +112,25 @@ def test_native_cuda_backend_eager_and_graphed(directory: Path, expected: list[l
     )
     assert _tokens(eager_cfg) == expected
     assert _tokens(graphed_cfg, graphs=True) == expected
+
+
+@pytest.mark.parametrize(
+    "host",
+    [HostMemoryConfig(weight_placement="auto"), HostMemoryConfig(paged_expert_slots=12)],
+    ids=["placed", "paged"],
+)
+def test_experts_on_the_device_are_measured_as_weights(
+    directory: Path, host: HostMemoryConfig
+) -> None:
+    """Counted as workspace, they were subtracted twice, and a second start ran out of memory."""
+    config = replace(_config(directory, DType.BF16), host_memory=host)
+    for _ in range(2):  # measured, then planned from the saved measurement
+        with LLM.from_config(config, tokenizer=tiny_tokenizer()) as llm:
+            startup = llm.engine.startup
+            assert startup is not None
+            model: Any = llm.engine.runner.model
+            cache = model._moe_blocks()[0].experts.cache
+            assert cache is not None
+            parameters = sum(p.nbytes for p in model.parameters() if p.is_cuda)
+            vision = model.vision_weight_bytes() if model.vision_loaded() else 0
+            assert startup.profile.weights_bytes == parameters + vision + cache.nbytes
