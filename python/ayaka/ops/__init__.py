@@ -48,6 +48,14 @@ if TYPE_CHECKING:
     from ayaka.ops.relative_attention import RelativeAttentionOps, WindowSpan
     from ayaka.ops.rope import RopeOps
     from ayaka.ops.sampling import DrawStream, SamplingOps
+    from ayaka.ops.sealkv_tiered import (
+        PartialAttentionState,
+        SealKVTieredOps,
+        empty_partial,
+        finalize_partial,
+        merge_partials_fp32,
+        partial_from_scores,
+    )
 
 __all__ = [
     "FP8_E4M3_CODEC",
@@ -74,16 +82,22 @@ __all__ = [
     "MoeOps",
     "NormOps",
     "OpsBackend",
+    "PartialAttentionState",
     "RecurrentStateBuffers",
     "RelativeAttentionOps",
     "RopeOps",
     "SamplingOps",
     "SealKVStepView",
+    "SealKVTieredOps",
     "SingleDeviceCollectives",
     "SparseIndexBuffers",
     "WindowSpan",
     "available_backends",
+    "empty_partial",
+    "finalize_partial",
     "load_backend",
+    "merge_partials_fp32",
+    "partial_from_scores",
     "register_backend",
 ]
 
@@ -125,6 +139,14 @@ _EXPORTS = {
     "relative_attention": ("RelativeAttentionOps", "WindowSpan"),
     "rope": ("RopeOps",),
     "sampling": ("DrawStream", "SamplingOps"),
+    "sealkv_tiered": (
+        "PartialAttentionState",
+        "SealKVTieredOps",
+        "empty_partial",
+        "finalize_partial",
+        "merge_partials_fp32",
+        "partial_from_scores",
+    ),
 }
 
 __getattr__, __dir__ = build_lazy_exports(__name__, _EXPORTS, globals())
