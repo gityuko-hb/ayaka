@@ -1356,6 +1356,11 @@ class SealKVPool:
         """Underlying ``[num_layers, num_sealed_blocks, num_kv_heads, v_record_bytes]`` tensor."""
         return self._sealed_v
 
+    @property
+    def signs_tensor(self) -> Tensor:
+        """Shared deterministic ``[head_dim]`` FP32 Rademacher sign vector on pool device."""
+        return self._signs
+
     def pin_sink_in_l2(self, *, hit_ratio: float = 0.75) -> bool:
         """Pin hot raw Sink/Window ring slice into GPU L2 persisting cache lines (Wave P1)."""
         if self._raw_k.device.type != "cuda":

@@ -17,7 +17,14 @@ if TYPE_CHECKING:
         freeze_mapping,
         validate_buckets,
     )
-    from ayaka.configs.cache import CacheConfig, KVDtypeMode, StateCheckpointPolicy
+    from ayaka.configs.cache import (
+        CacheConfig,
+        KVDtypeMode,
+        SealKVGuardPolicy,
+        SealKVIndexLayout,
+        SealKVReadMode,
+        StateCheckpointPolicy,
+    )
     from ayaka.configs.device import DeviceConfig
     from ayaka.configs.engine import REMOVED_FLAGS, EngineConfig, check_removed_flags
     from ayaka.configs.host_memory import (
@@ -35,6 +42,7 @@ if TYPE_CHECKING:
     )
     from ayaka.configs.inkling import INKLING2_LOOP_ARCHITECTURE, InklingConfig, LayerExecution
     from ayaka.configs.model import (
+        DualChunkAttentionConfig,
         ModelConfig,
         RopeScaling,
         RopeScalingKind,
@@ -113,6 +121,7 @@ __all__ = [
     "DetokenizeParams",
     "DeviceConfig",
     "DirectIoMode",
+    "DualChunkAttentionConfig",
     "EncodeResult",
     "EngineConfig",
     "ExpertPinMode",
@@ -136,6 +145,9 @@ __all__ = [
     "SchedulerBackendName",
     "SchedulerConfig",
     "SchedulingPolicyName",
+    "SealKVGuardPolicy",
+    "SealKVIndexLayout",
+    "SealKVReadMode",
     "ServerConfig",
     "SessionConfig",
     "SpecialTokenPolicyName",
@@ -162,7 +174,14 @@ _EXPORTS = {
         "freeze_mapping",
         "validate_buckets",
     ),
-    "cache": ("CacheConfig", "KVDtypeMode", "StateCheckpointPolicy"),
+    "cache": (
+        "CacheConfig",
+        "KVDtypeMode",
+        "SealKVGuardPolicy",
+        "SealKVIndexLayout",
+        "SealKVReadMode",
+        "StateCheckpointPolicy",
+    ),
     "device": ("DeviceConfig",),
     "engine": ("REMOVED_FLAGS", "EngineConfig", "check_removed_flags"),
     "host_memory": (
@@ -179,7 +198,13 @@ _EXPORTS = {
         "WeightResidencyMode",
     ),
     "inkling": ("INKLING2_LOOP_ARCHITECTURE", "InklingConfig", "LayerExecution"),
-    "model": ("ModelConfig", "RopeScaling", "RopeScalingKind", "recommended_yarn_scaling"),
+    "model": (
+        "DualChunkAttentionConfig",
+        "ModelConfig",
+        "RopeScaling",
+        "RopeScalingKind",
+        "recommended_yarn_scaling",
+    ),
     "model_source": (
         "SUPPORTED_DIRECT_IO_MODES",
         "SUPPORTED_PACK_CACHE_MODES",

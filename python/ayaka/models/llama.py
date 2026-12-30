@@ -143,9 +143,14 @@ class LlamaForCausalLM(CausalLM):
         if theta is None:  # _check_supported refused this; the branch narrows the type
             raise ModelLoadError("Llama needs rope_theta")
         rotary_dim = max(2, int(config.head_dim * config.partial_rotary_factor))
+        rope_positions = (
+            config.dual_chunk_attention.chunk_size
+            if config.dual_chunk_attention is not None
+            else config.max_position_embeddings
+        )
         self.rotary = RotaryEmbedding(
             rotary_dim,
-            max_positions=config.max_position_embeddings,
+            max_positions=rope_positions,
             theta=theta,
             scaling=config.rope_scaling,
             ops=ops,
@@ -194,6 +199,7 @@ class LlamaForCausalLM(CausalLM):
             bias=qkv_bias,
             out_bias=out_bias,
             rotary=self.rotary,
+            dca=config.dual_chunk_attention,
             ops=ops,
             dtype=dtype,
             device=device,

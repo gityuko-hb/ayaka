@@ -1953,6 +1953,65 @@ AYAKA_API int32_t ayaka_post_combine_rmsnorm(
 AYAKA_API int32_t ayaka_numa_physical_cores(void);
 AYAKA_API int32_t ayaka_pin_current_thread(int32_t logical_core);
 
+/* SealKV Tiered: GPU resident group index builder (IEEE-accurate conservative bounds),
+ * fused per-KV-head staged cold slab decode returning FP32 (u, m, l), and FP32 partial merger.
+ */
+AYAKA_API int32_t ayaka_sealkv_tiered_available(void);
+
+AYAKA_API int32_t ayaka_sealkv_tiered_build_group_index(
+    const uint8_t* sealed_k,
+    const uint8_t* sealed_v,
+    const float* signs,
+    const int32_t* group_block_ids,
+    const int32_t* dst_index_slots,
+    const uint16_t* group_tok_counts,
+    const int32_t* group_dca_chunks,
+    uint8_t* index_entries,
+    int32_t num_groups,
+    int32_t num_kv_heads,
+    int32_t max_slots,
+    int32_t head_dim,
+    int32_t k_format,
+    int32_t v_format,
+    int32_t entry_bytes,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_sealkv_tiered_slab_decode_partial(
+    const void* q,
+    const uint8_t* slab_k,
+    const uint8_t* slab_v,
+    const int32_t* group_tok_counts,
+    const float* signs,
+    float* out_u,
+    float* out_m,
+    float* out_l,
+    int32_t batch,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t num_groups,
+    int32_t dtype,
+    int32_t k_format,
+    int32_t v_format,
+    float scale,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_sealkv_tiered_merge_partials(
+    const float* stacked_u,
+    const float* stacked_m,
+    const float* stacked_l,
+    const float* sinks,
+    void* out,
+    int32_t num_parts,
+    int32_t batch,
+    int32_t num_heads,
+    int32_t head_dim,
+    int32_t dtype,
+    void* stream
+);
+
 /* Inkling 2 fused NVFP4 and MXFP8 indexed MoE kernels (interleaved gate_up with
  * softcapped SwiGLU and fused route-weighted down projection; BF16/FP16/FP32).
  */
@@ -2048,6 +2107,7 @@ AYAKA_API int32_t ayaka_rel_attn_paged_decode(
     float v_scale,
     void* stream
 );
+
 #ifdef __cplusplus
 }
 #endif

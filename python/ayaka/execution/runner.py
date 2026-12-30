@@ -694,6 +694,10 @@ class ModelRunner:
                     and self._graph is not None
                     and self._graph.bucket_for(step)
                     and not self._needs_controls(step)
+                    and not (
+                        self._sealkv_manager is not None
+                        and self._sealkv_manager.has_cold_groups(step.request_ids)
+                    )
                 ):
                     self.flush_verify_commits()
                     masks = self._structural_masks(step)
@@ -941,6 +945,10 @@ class ModelRunner:
                         graph is not None
                         and graph.bucket_for(step)
                         and not self._needs_controls(step)
+                        and not (
+                            self._sealkv_manager is not None
+                            and self._sealkv_manager.has_cold_groups(step.request_ids)
+                        )
                     ):
                         staged = graph.launch(step, staged_hook=_mark_staged)
                         count = staged.count
