@@ -288,3 +288,123 @@ def test_recurrent_state_ssd_codec_supports_partial_matrix_layers() -> None:
         matrix_layers=5,
     )
     assert decode_recurrent_state(encoded, wrong_spec) is None
+
+
+@pytest.mark.parametrize("dtype", [DType.FP32, DType.BF16])
+def test_recurrent_state_ayst02_roundtrips_empty_matrix_layers_and_rejects_bad_bytes(
+    dtype: DType,
+) -> None:
+    from ayaka.core.types import ForwardMode
+    from ayaka.execution.prefill_states import (
+        decode_recurrent_state,
+        encode_recurrent_state,
+        prepare_prefill_states,
+        save_prefill_checkpoints,
+    )
+    from ayaka.kvcache.state_slots import StateCheckpointStore
+    from ayaka.kvcache.storage.pool import RecurrentStatePool
+    from ayaka.kvcache.storage.spec import RecurrentStateGroup
+    from ayaka.layers.context import StateCheckpointCapture
+    from ayaka.scheduler.step import StepInput
+
+    spec = RecurrentStateSpec(
+        num_layers=2,
+        num_v_heads=1,
+        key_head_dim=4,
+        value_head_dim=8,
+        conv_dim=3,
+        conv_kernel_size=2,
+        state_dtype=dtype,
+        conv_dtype=dtype,
+        matrix_layers=0,
+    )
+    td = dtype.torch_dtype
+    payload = (
+        torch.empty((0, 1, 4, 8), dtype=td),
+        torch.ones((2, 3, 2), dtype=td),
+    )
+    encoded = encode_recurrent_state(payload)
+    assert encoded.startswith(b"AYST02\x00\x00")
+    decoded = decode_recurrent_state(encoded, spec)
+    assert decoded is not None
+    assert decoded[0].shape == payload[0].shape
+    assert decoded[0].dtype == payload[0].dtype
+    torch.testing.assert_close(decoded, payload)
+
+    # Reject malformed magic, truncated header, and corrupted length.
+    assert decode_recurrent_state(b"BAD!", spec) is None
+    assert decode_recurrent_state(encoded[:16], spec) is None
+    assert decode_recurrent_state(encoded + b"\x00", spec) is None
+
+    # AYST01 backward compatibility (equal matrix and conv layers).
+    sym_spec = RecurrentStateSpec(
+        num_layers=2,
+        num_v_heads=1,
+        key_head_dim=4,
+        value_head_dim=8,
+        conv_dim=3,
+        conv_kernel_size=2,
+        state_dtype=dtype,
+        conv_dtype=dtype,
+    )
+    sym_payload = (
+        torch.randn((2, 1, 4, 8), dtype=td),
+        torch.randn((2, 3, 2), dtype=td),
+    )
+    sym_encoded = encode_recurrent_state(sym_payload)
+    assert sym_encoded.startswith(b"AYST01\x00\x00")
+    sym_decoded = decode_recurrent_state(sym_encoded, sym_spec)
+    assert sym_decoded is not None
+    torch.testing.assert_close(sym_decoded, sym_payload)
+
+    # save_prefill_checkpoints + prepare_prefill_states roundtrip for conv-only state.
+    from ayaka.core.params import SamplingParams
+    from ayaka.core.types import RequestId
+
+    group = RecurrentStateGroup((0, 1), spec)
+    pool = RecurrentStatePool(group, max_slots=3, device="cpu")
+    store = StateCheckpointStore(max_bytes=1024 * 1024)
+    digest = b"\x01" * 16
+    capture = StateCheckpointCapture(
+        boundaries=(((1, digest),),),
+        snapshots={
+            (0, digest): (
+                torch.empty((0, 4, 8), dtype=td),
+                torch.full((3, 2), 2.0, dtype=td),
+            ),
+            (1, digest): (
+                torch.empty((0, 4, 8), dtype=td),
+                torch.full((3, 2), 3.0, dtype=td),
+            ),
+        },
+    )
+    step_save = StepInput(
+        step_id=1,
+        mode=ForwardMode.PREFILL,
+        request_ids=(RequestId("r-save"),),
+        batch_rows=(0,),
+        rows_per_request=(1,),
+        start_positions=(0,),
+        tokens=((1,),),
+        need_logits=(False,),
+        sampling_params=(SamplingParams(),),
+        state_slots=(1,),
+        state_checkpoint_targets=(((1, digest),),),
+    )
+    save_prefill_checkpoints(step_save, capture, pool, store)
+    step_restore = StepInput(
+        step_id=2,
+        mode=ForwardMode.PREFILL,
+        request_ids=(RequestId("r-restore"),),
+        batch_rows=(0,),
+        rows_per_request=(1,),
+        start_positions=(1,),
+        tokens=((2,),),
+        need_logits=(False,),
+        sampling_params=(SamplingParams(),),
+        state_slots=(2,),
+        state_restore_digests=(digest,),
+    )
+    prepare_prefill_states(step_restore, pool, store)
+    assert torch.equal(pool.buffers(0).conv_state[2], torch.full((3, 2), 2.0, dtype=td))
+    assert torch.equal(pool.buffers(1).conv_state[2], torch.full((3, 2), 3.0, dtype=td))

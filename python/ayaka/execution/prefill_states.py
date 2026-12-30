@@ -143,13 +143,25 @@ def decode_recurrent_state(
         or len(data) != hdr_size + ssm_len + conv_len
     ):
         return None
-    ssm_raw = torch.frombuffer(bytearray(data[hdr_size : hdr_size + ssm_len]), dtype=torch.uint8)
-    conv_raw = torch.frombuffer(
-        bytearray(data[hdr_size + ssm_len : hdr_size + ssm_len + conv_len]),
-        dtype=torch.uint8,
+    ssm = (
+        torch.frombuffer(bytearray(data[hdr_size : hdr_size + ssm_len]), dtype=torch.uint8)
+        .view(spec.state_dtype.torch_dtype)
+        .reshape(ssm_shape)
+        .clone()
+        if ssm_len > 0
+        else torch.empty(ssm_shape, dtype=spec.state_dtype.torch_dtype)
     )
-    ssm = ssm_raw.view(spec.state_dtype.torch_dtype).reshape(ssm_shape).clone()
-    conv = conv_raw.view(spec.conv_dtype.torch_dtype).reshape(conv_shape).clone()
+    conv = (
+        torch.frombuffer(
+            bytearray(data[hdr_size + ssm_len : hdr_size + ssm_len + conv_len]),
+            dtype=torch.uint8,
+        )
+        .view(spec.conv_dtype.torch_dtype)
+        .reshape(conv_shape)
+        .clone()
+        if conv_len > 0
+        else torch.empty(conv_shape, dtype=spec.conv_dtype.torch_dtype)
+    )
     return ssm, conv
 
 
@@ -206,11 +218,26 @@ def save_prefill_checkpoints(
             seen.add(digest)
             if not all((layer_id, digest) in capture.snapshots for layer_id in layer_ids):
                 continue
-            ssm_stack = torch.stack(
-                [capture.snapshots[(layer_id, digest)][0] for layer_id in matrix_ids], dim=0
+            spec = pool.group.spec
+            ssm_stack = (
+                torch.stack(
+                    [capture.snapshots[(layer_id, digest)][0] for layer_id in matrix_ids], dim=0
+                )
+                if matrix_ids
+                else torch.empty(
+                    (0, spec.num_v_heads, spec.key_head_dim, spec.value_head_dim),
+                    dtype=spec.state_dtype.torch_dtype,
+                )
             )
-            conv_stack = torch.stack(
-                [capture.snapshots[(layer_id, digest)][1] for layer_id in layer_ids], dim=0
+            conv_stack = (
+                torch.stack(
+                    [capture.snapshots[(layer_id, digest)][1] for layer_id in layer_ids], dim=0
+                )
+                if layer_ids
+                else torch.empty(
+                    (0, spec.conv_dim, spec.conv_kernel_size),
+                    dtype=spec.conv_dtype.torch_dtype,
+                )
             )
             nbytes = int(
                 ssm_stack.numel() * ssm_stack.element_size()
