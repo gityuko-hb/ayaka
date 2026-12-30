@@ -34,7 +34,7 @@ if TYPE_CHECKING:
     from ayaka.kvcache.storage.pool import KVPool, LatentKVPool, RecurrentStatePool
     from ayaka.memory.budget import BudgetPlan
 
-__all__ = ["sampled_rows", "startup_run", "verify_buckets"]
+__all__ = ["captures_graphs_by_default", "sampled_rows", "startup_run", "verify_buckets"]
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +98,13 @@ def _build_budget(
         budget.reserve("workspace", min(retained, budget.free_bytes))
         budget.reserve("reserve", min(reserve, budget.free_bytes))
     return budget
+
+
+def captures_graphs_by_default(model: object) -> bool:
+    """Whether decode steps of ``model`` are captured when the user did not say."""
+    from ayaka.models.base import CausalLM
+
+    return not isinstance(model, CausalLM) or model.graph_by_default
 
 
 def startup_run(
@@ -221,11 +228,23 @@ def startup_run(
         )
 
     captured = ()
+    graph_skip_reason = next((reason for name, reason in plan.skipped if name == "graph"), None)
     paged = config.host_memory.paged_expert_slots > 0 or config.host_memory.places_weights
     limit = paged_graph_rows(runner.model) if paged else None
+    if paged and runner.model.host_weight_parameters():
+        limit = 0  # a packed expert is copied when a step routes to it, which a graph cannot do
     if limit is not None:
         buckets = tuple(bucket for bucket in buckets if bucket <= limit)
-    if config.device.uses_cuda_graph and limit == 0:
+    if config.device.uses_cuda_graph and graph_skip_reason is not None:
+        if config.device.cuda_graph is True:
+            raise ConfigError(
+                "device.cuda_graph",
+                "GRAPH_INCOMPATIBLE",
+                f"CUDA graphs cannot fit in the planned memory headroom ({graph_skip_reason}); "
+                "pass --no-cuda-graph",
+            )
+        logger.warning("CUDA graphs are off: %s", graph_skip_reason)
+    elif config.device.uses_cuda_graph and limit == 0:
         if config.device.cuda_graph is True:
             raise ConfigError(
                 "device.cuda_graph",
@@ -234,6 +253,12 @@ def startup_run(
                 "pass --no-cuda-graph",
             )
         logger.info("CUDA graphs are off: the host has to act inside the layers of a step")
+    elif config.device.cuda_graph is None and not captures_graphs_by_default(runner.model):
+        logger.info(
+            "decode steps run eagerly: CUDA graphs of %s are unverified; pass --cuda-graph to "
+            "capture them anyway",
+            type(runner.model).__name__,
+        )
     elif config.device.uses_cuda_graph and buckets:
         windows = tuple(
             rows
@@ -309,18 +334,28 @@ def startup_run(
         plan.headroom_bytes,
         " [reused cached profile]" if reused_cached else "",
     )
+    profile_to_save = (
+        replace(profile, graph_bytes=cached_profile.graph_bytes)
+        if (
+            graph_skip_reason is not None
+            and cached_profile is not None
+            and cached_profile.graph_bytes > 0
+            and profile.graph_bytes == 0
+        )
+        else profile
+    )
     if not reused_cached:
         if should_save_profile(reconciliation, reading):
-            save_profile(profile)
+            save_profile(profile_to_save)
         else:
             issues = "; ".join(profile_save_issues(reconciliation, reading))
             logger.warning("skipping saving startup profile %s: %s", key.digest(), issues)
     elif (
         cached_profile is not None
-        and profile.graph_bytes != cached_profile.graph_bytes
+        and profile_to_save.graph_bytes != cached_profile.graph_bytes
         and should_save_profile(reconciliation, reading)
     ):
-        save_profile(profile)
+        save_profile(profile_to_save)
     if reused_cached and (measure_kv_buffers or getattr(runner, "latent_kv_buffers", None)):
         import torch
 

@@ -139,6 +139,7 @@ def configure_weight_offload(
     if host_cfg.paged_expert_slots > 0:
         from ayaka.layers.ffn.moe import MoEBlock, link_expert_hints
         from ayaka.memory.expert_pool import PagedExpertPool
+        from ayaka.models.base import CausalLM
 
         moe_blocks = [m for m in model.modules() if isinstance(m, MoEBlock)]
         if moe_blocks:
@@ -235,6 +236,13 @@ def configure_weight_offload(
                 lookahead,
                 host_threads,
             )
+        packed = (
+            model.attach_expert_cache(host_cfg.paged_expert_slots, device)
+            if isinstance(model, CausalLM)
+            else None
+        )
+        if packed is not None:
+            _LOG.info("packed expert cache enabled: %d bytes of device slots", packed.nbytes)
     elif host_cfg.places_weights and host_cfg.paged_expert_host_threads > 0:
         from ayaka.layers.ffn.moe import paged_experts
 
@@ -279,16 +287,33 @@ def configure_weight_offload(
             seg = SpilledSegment(nbytes=max(host_bytes, 1), bits=16.0)
             return switcher.decide(seg, b_eff=rows).path is ExecutionPath.CPU
 
+        from ayaka.core.errors import ConfigError
+        from ayaka.layers.quantization.method import UNQUANTIZED
+
         replacements: list[tuple[nn.Module, str, GatedMLP]] = []
         for parent in model.modules():
             if isinstance(parent, SplitGatedMLP):
                 continue
             for child_name, child in list(parent.named_children()):
-                if isinstance(child, GatedMLP) and child.gate_up_proj.bias is None:
+                if (
+                    isinstance(child, GatedMLP)
+                    and child.gate_up_proj.bias is None
+                    and child.down_proj.bias is None
+                ):
+                    if (
+                        child.gate_up_proj.method is not UNQUANTIZED
+                        or child.down_proj.method is not UNQUANTIZED
+                    ):
+                        raise ConfigError(
+                            "host_memory.mlp_vram_fraction",
+                            "QUANTIZED_MLP_SPLIT_UNSUPPORTED",
+                            "mlp_vram_fraction < 1.0 is not supported for quantized GatedMLP "
+                            "layers; set mlp_vram_fraction=1.0",
+                        )
                     replacements.append((parent, child_name, child))
 
         for parent, child_name, mlp in replacements:
-            inner = int(mlp.down_proj.weight.shape[1])
+            inner = mlp.down_proj.in_features
             vram_ch = round(inner * host_cfg.mlp_vram_fraction)
             vram_ch = max(0, min(inner, vram_ch))
             split = SplitGatedMLP.from_gated_mlp(

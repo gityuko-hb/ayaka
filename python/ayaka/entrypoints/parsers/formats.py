@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Final, Literal
 
 from ayaka.core.errors import ConfigError
 from ayaka.entrypoints.parsers.markers import Marker, resolve_marker
+from ayaka.entrypoints.parsers.messages import MessageMarkers
 
 if TYPE_CHECKING:
     from ayaka.tokenizers.ports import TokenizerLike
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
 __all__ = [
     "REASONING_FORMATS",
     "TOOL_CALL_FORMATS",
+    "MessageFormat",
     "ReasoningDefault",
     "ReasoningFormat",
     "ToolCallFormat",
@@ -40,6 +42,58 @@ class ReasoningDefault(StrEnum):
 
     ON_UNLESS = "on_unless"
     OFF_UNLESS = "off_unless"
+
+
+@dataclass(frozen=True, slots=True)
+class MessageFormat:
+    """The special tokens of a model that writes everything, answers too, as marked messages.
+
+    Its requests keep special tokens in the text, and
+    :class:`~ayaka.entrypoints.parsers.messages.MessageParser` reads them. The reasoning and the
+    tool-call format of such a model share one record.
+
+    Attributes:
+        message: Opens a message of the model.
+        reasoning: Starts reasoning in it.
+        answers: Each starts answer text; the first is the usual one.
+        call: Starts a function call; the function's name is between ``message`` and this.
+        end: Ends a message.
+        stop: Ends the turn.
+    """
+
+    message: str
+    reasoning: str
+    answers: tuple[str, ...]
+    call: str
+    end: str
+    stop: str
+
+    def markers(self, tokenizer: TokenizerLike | None = None) -> MessageMarkers:
+        """The markers as ``tokenizer`` spells them (by text without one)."""
+
+        def marker(text: str) -> Marker:
+            return resolve_marker(text, tokenizer, special_ok=True)
+
+        return MessageMarkers(
+            message=marker(self.message),
+            reasoning=marker(self.reasoning),
+            answers=tuple(marker(text) for text in self.answers),
+            call=marker(self.call),
+            end=marker(self.end),
+            stop=marker(self.stop),
+        )
+
+
+#: Inkling 2, as its ``chat_template.jinja`` writes a turn and the ``response_template`` of its
+#: ``tokenizer_config.json`` reads one.
+_INKLING: Final = MessageFormat(
+    message="<|message_model|>",
+    reasoning="<|content_thinking|>",
+    answers=("<|content_text|>", "<|content_tool_error|>", "<|content_invoke_tool_text|>"),
+    call="<|content_invoke_tool_json|>",
+    end="<|end_message|>",
+    stop="<|content_model_end_sampling|>",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +112,7 @@ class ReasoningFormat:
             model forgets to emit ``close`` before calling a tool.
         tool_start_at_line_start: Whether ``tool_start`` recovery requires a line boundary.
         force_nonempty_content: Keep trailing text available if a block never produces content.
+        messages: The markers of a model that writes its answer in a marked message too.
     """
 
     name: str
@@ -68,6 +123,7 @@ class ReasoningFormat:
     tool_start: tuple[str, ...] = ()
     tool_start_at_line_start: bool = False
     force_nonempty_content: bool = False
+    messages: MessageFormat | None = None
 
     def markers(self, tokenizer: TokenizerLike | None = None) -> tuple[Marker, Marker]:
         """The opening and closing markers as ``tokenizer`` spells them (by text without one).
@@ -75,7 +131,11 @@ class ReasoningFormat:
         Raises:
             ConfigError: If a marker is a special token the detokenizer drops.
         """
-        return resolve_marker(self.open, tokenizer), resolve_marker(self.close, tokenizer)
+        special_ok = self.messages is not None
+        return (
+            resolve_marker(self.open, tokenizer, special_ok=special_ok),
+            resolve_marker(self.close, tokenizer, special_ok=special_ok),
+        )
 
 
 REASONING_FORMATS: Final[dict[str, ReasoningFormat]] = {
@@ -117,6 +177,14 @@ REASONING_FORMATS: Final[dict[str, ReasoningFormat]] = {
         tool_start=("<minimax:tool_call>", "<tool_call>"),
         tool_start_at_line_start=True,
     ),
+    # Inkling 2: reasoning, answer and calls are messages between special tokens.
+    "inkling": ReasoningFormat(
+        "inkling",
+        _INKLING.reasoning,
+        _INKLING.end,
+        default_mode=ReasoningDefault.ON_UNLESS,
+        messages=_INKLING,
+    ),
 }
 
 
@@ -148,6 +216,7 @@ class ToolCallFormat:
         typed_name: A second key holding the function name next to ``"type": "function"``.
         separator: Between two calls written without markers, the one separator character.
         style: Wire encoding of calls: ``"json"`` or ``"xml"``.
+        messages: The markers of a model that writes its answer in a marked message too.
     """
 
     name: str
@@ -157,6 +226,7 @@ class ToolCallFormat:
     typed_name: str | None = None
     separator: str | None = None
     style: Literal["json", "xml"] = "json"
+    messages: MessageFormat | None = None
 
     def __post_init__(self) -> None:
         if (self.open is None) != (self.close is None):
@@ -172,7 +242,11 @@ class ToolCallFormat:
         """
         if self.open is None or self.close is None:
             return None
-        return resolve_marker(self.open, tokenizer), resolve_marker(self.close, tokenizer)
+        special_ok = self.messages is not None
+        return (
+            resolve_marker(self.open, tokenizer, special_ok=special_ok),
+            resolve_marker(self.close, tokenizer, special_ok=special_ok),
+        )
 
 
 TOOL_CALL_FORMATS: Final[dict[str, ToolCallFormat]] = {
@@ -204,6 +278,10 @@ TOOL_CALL_FORMATS: Final[dict[str, ToolCallFormat]] = {
         "<\uff5cDSML\uff5cfunction_calls>",
         "</\uff5cDSML\uff5cfunction_calls>",
         style="xml",
+    ),
+    # Inkling 2: <|message_model|>NAME<|content_invoke_tool_json|>{"name":..,"args":{..}}.
+    "inkling": ToolCallFormat(
+        "inkling", _INKLING.call, _INKLING.end, arguments="args", messages=_INKLING
     ),
 }
 
@@ -244,6 +322,8 @@ def suggest_tool_call_parser(chat_template: str | None) -> str | None:
         if "mimo" in chat_template.lower():
             return "mimo"
         return "qwen3_coder"
+    if _INKLING.call in chat_template:
+        return "inkling"
     if "<|tool_call_begin|>" in chat_template:
         return "deepseek_json"
     hermes_open = TOOL_CALL_FORMATS["hermes"].open

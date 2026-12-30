@@ -307,9 +307,48 @@ class CudaIpcTransport:
     ) -> None:
         import torch
 
-        s = stream or torch.cuda.Stream(device=self._src_device)
-        with torch.cuda.stream(s):
-            dst_pool_k[:, dst_ids].copy_(src_pool_k[:, src_ids], non_blocking=True)
+        def _do_copy() -> None:
+            if isinstance(dst_ids, slice):
+                dst_pool_k[:, dst_ids].copy_(src_pool_k[:, src_ids], non_blocking=True)
+                return
+            src_idx = torch.as_tensor(src_ids, dtype=torch.long, device=src_pool_k.device)
+            dst_idx = torch.as_tensor(dst_ids, dtype=torch.long, device=dst_pool_k.device)
+            if src_idx.ndim != 1 or dst_idx.ndim != 1 or src_idx.numel() != dst_idx.numel():
+                raise ValueError(
+                    "src_ids and dst_ids must be 1-D sequences/tensors of equal length"
+                )
+            if dst_idx.numel() == 0:
+                return
+            gathered = src_pool_k.index_select(1, src_idx)
+            if gathered.device != dst_pool_k.device or gathered.dtype != dst_pool_k.dtype:
+                gathered = gathered.to(
+                    device=dst_pool_k.device, dtype=dst_pool_k.dtype, non_blocking=True
+                )
+            dst_pool_k.index_copy_(1, dst_idx, gathered)
+
+        if stream is not None:
+            with torch.cuda.stream(stream):
+                _do_copy()
+            if src_pool_k.is_cuda:
+                src_pool_k.record_stream(stream)
+            if dst_pool_k.is_cuda:
+                dst_pool_k.record_stream(stream)
+        elif dst_pool_k.is_cuda or src_pool_k.is_cuda:
+            target_dev = dst_pool_k.device if dst_pool_k.is_cuda else src_pool_k.device
+            copy_stream = torch.cuda.current_stream(target_dev)
+            cross_device = (
+                src_pool_k.is_cuda and dst_pool_k.is_cuda and src_pool_k.device != dst_pool_k.device
+            )
+            src_cur = torch.cuda.current_stream(src_pool_k.device) if cross_device else None
+            if src_cur is not None:
+                copy_stream.wait_stream(src_cur)
+            with torch.cuda.stream(copy_stream):
+                _do_copy()
+            if src_cur is not None:
+                src_pool_k.record_stream(copy_stream)
+                src_cur.wait_stream(copy_stream)
+        else:
+            _do_copy()
 
 
 class NcclP2PTransport:

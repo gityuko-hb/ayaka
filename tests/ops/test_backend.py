@@ -39,6 +39,7 @@ ALL: tuple[FamilyName, ...] = (
     "moe",
     "linear_attention",
     "mla",
+    "relative_attention",
 )
 LINUX = frozenset({sys.platform})
 
@@ -121,6 +122,7 @@ class TestComposition:
             "moe": "full",
             "linear_attention": "full",
             "mla": "full",
+            "relative_attention": "full",
         }
         assert _owner(ops.norm) == "partial"
         assert _owner(ops.activation) == "full"
@@ -209,7 +211,7 @@ class TestMissingCapabilities:
         assert error.path == "ops.backends"
         assert (
             "provides norm, activation, embedding, linear, rope, kvcache, attention, sampling, "
-            "moe, linear_attention, mla for device 'cpu' "
+            "moe, linear_attention, mla, relative_attention for device 'cpu' "
             "and dtype fp32" in str(error)
         )
         assert "norm: cuda-only has no cpu support; tiny has no fp32 support" in str(error)

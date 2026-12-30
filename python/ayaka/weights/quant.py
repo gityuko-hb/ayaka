@@ -13,6 +13,7 @@ Producer                 Stored next to each projection            Scale layout
                          (and ``X.weight_zero_point`` if asym)
 ``awq``                  ``X.qweight``, ``X.scales``, ``X.qzeros`` per group (INT4 W4A16, GEMM)
 ``gptq``                 ``X.qweight``, ``X.scales``, ``X.qzeros`` per group (INT4 W4A16)
+``modelopt``             see :mod:`ayaka.weights.modelopt`          per 16 (NVFP4) or 32 (MXFP8)
 =======================  ========================================  =================================
 
 Only what Ayaka runs is accepted; anything else is refused with the reason, never misread.
@@ -24,6 +25,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, Literal, cast
 
+from ayaka.configs.inkling import INKLING2_LOOP_ARCHITECTURE
 from ayaka.core.errors import ModelLoadError
 from ayaka.utils.dtypes import DType
 from ayaka.weights.quant_plan import ModuleQuantRule, QuantPlan
@@ -40,7 +42,7 @@ type ScaleLayout = Literal["tensor", "channel", "block", "group"]
 """How many scales a weight has: one, one per output row, per ``[b0, b1]`` block, or per group."""
 
 type QuantProducer = Literal[
-    "fp8", "compressed-tensors", "mxfp4", "nvfp4", "awq", "gptq", "lut3", "lut2"
+    "fp8", "compressed-tensors", "mxfp4", "nvfp4", "awq", "gptq", "lut3", "lut2", "modelopt"
 ]
 
 _LAYOUTS: Final[tuple[ScaleLayout, ...]] = ("tensor", "channel", "block", "group")
@@ -58,7 +60,7 @@ class QuantFormat:
 
     Attributes:
         producer: The tool that wrote the checkpoint: ``"fp8"``, ``"compressed-tensors"``,
-            ``"mxfp4"``, ``"awq"`` or ``"gptq"``.
+            ``"mxfp4"``, ``"awq"``, ``"gptq"`` or ``"modelopt"``.
         weight_dtype: The logical stored dtype of every quantized weight.
         scale_layout: How the scales are laid out next to each weight.
         block: ``(rows, columns)`` of one scale block for the ``"block"`` layout, else ``None``.
@@ -111,6 +113,15 @@ class QuantFormat:
                 or self.group_size % 32
             ):
                 raise ValueError("lut2 needs int2 weights and whole groups of 32")
+        elif self.producer == "modelopt":
+            if (self.weight_dtype, self.block) not in (
+                (DType.FP4_E2M1, (1, 16)),
+                (DType.FP8_E4M3, (1, 32)),
+            ):
+                raise ValueError(
+                    "modelopt weights are fp4_e2m1 in blocks of 16 or fp8_e4m3 in blocks of 32, "
+                    f"got {self.weight_dtype.label} in {self.block}"
+                )
         elif self.producer == "lut3":
             if self.weight_dtype is not DType.INT3:
                 raise ValueError(f"lut3 weight_dtype must be int3, got {self.weight_dtype.label}")
@@ -212,6 +223,20 @@ def read_quant_format(config: Mapping[str, object]) -> QuantFormat | None:
                 weight_name="weight_packed",
                 ignored=("weight_global_scale", "input_global_scale"),
             )
+        case "modelopt":
+            if config.get("architectures") != [INKLING2_LOOP_ARCHITECTURE]:
+                raise _refused("modelopt is only read for Inkling 2 Loop checkpoints")
+            if block.get("quant_algo") != "NVFP4":
+                raise _refused(f"modelopt quant_algo {block.get('quant_algo')!r} is not 'NVFP4'")
+            # The name of the recipe only: which tensors are NVFP4 or MXFP8 is in the header and in
+            # hf_quant_config.json, which the loader reads (ayaka.weights.modelopt).
+            return QuantFormat(
+                producer="modelopt",
+                weight_dtype=DType.FP4_E2M1,
+                scale_layout="block",
+                block=(1, 16),
+                scale_name="weight_scale",
+            )
         case "lut3":
             group_size = _positive_int(block.get("group_size", 128), "group_size")
             if group_size % 32 != 0:
@@ -231,7 +256,7 @@ def read_quant_format(config: Mapping[str, object]) -> QuantFormat | None:
         case _:
             raise _refused(
                 f"quant_method {method!r} is not supported (supported: 'fp8', "
-                "'compressed-tensors', 'awq', 'gptq', 'mxfp4', 'nvfp4', 'lut3')"
+                "'compressed-tensors', 'awq', 'gptq', 'mxfp4', 'nvfp4', 'lut3', 'modelopt')"
             )
 
 

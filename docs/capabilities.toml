@@ -44,6 +44,12 @@ machine = "RTX 3050 Laptop GPU 4 GB, WSL2"
 status = "untested"
 
 [[row]]
+model = "thinkingmachines/Inkling-2-Mini"
+precision = "NVFP4 and MXFP8 experts, bf16 compute"
+machine = "24 GB CUDA GPU"
+status = "untested"
+
+[[row]]
 model = "HuggingFaceTB/SmolLM2-135M"
 precision = "fp16"
 machine = "RTX 3050 Laptop GPU 4 GB, WSL2"

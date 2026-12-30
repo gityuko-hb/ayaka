@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     from ayaka.ops.mla import MLAOps
     from ayaka.ops.moe import MoeOps
     from ayaka.ops.norm import NormOps
+    from ayaka.ops.relative_attention import RelativeAttentionOps, WindowSpan
     from ayaka.ops.rope import RopeOps
     from ayaka.ops.sampling import DrawStream, SamplingOps
     from ayaka.ops.sealkv_tiered import (
@@ -83,12 +84,14 @@ __all__ = [
     "OpsBackend",
     "PartialAttentionState",
     "RecurrentStateBuffers",
+    "RelativeAttentionOps",
     "RopeOps",
     "SamplingOps",
     "SealKVStepView",
     "SealKVTieredOps",
     "SingleDeviceCollectives",
     "SparseIndexBuffers",
+    "WindowSpan",
     "available_backends",
     "empty_partial",
     "finalize_partial",
@@ -133,6 +136,7 @@ _EXPORTS = {
     "mla": ("MLAOps",),
     "moe": ("MoeOps",),
     "norm": ("NormOps",),
+    "relative_attention": ("RelativeAttentionOps", "WindowSpan"),
     "rope": ("RopeOps",),
     "sampling": ("DrawStream", "SamplingOps"),
     "sealkv_tiered": (

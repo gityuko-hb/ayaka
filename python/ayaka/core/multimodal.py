@@ -97,7 +97,7 @@ class VisionSpec:
     """Static multimodal tokenization and image-geometry specification of a loaded model.
 
     Attributes:
-        family: Preprocessing/tower family (``"qwen3_5"`` or ``"gemma4"``).
+        family: Preprocessing/tower family (``"qwen3_5"``, ``"gemma4"`` or ``"inkling2"``).
         image_token_id: Vocabulary token id repeated for each visual token.
         boi_token_id: Optional token id inserted before visual tokens (e.g. Gemma 4).
         eoi_token_id: Optional token id inserted after visual tokens (e.g. Gemma 4).
@@ -124,7 +124,7 @@ class VisionSpec:
 
     def __post_init__(self) -> None:
         require_frozen(self, "vision_spec")
-        if self.family not in ("qwen3_5", "gemma4"):
+        if self.family not in ("qwen3_5", "gemma4", "inkling2"):
             raise ValueError(f"unsupported vision family {self.family!r}")
         require_int(self.image_token_id, "image_token_id", minimum=0)
         if self.boi_token_id is not None:

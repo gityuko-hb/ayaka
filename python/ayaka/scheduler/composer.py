@@ -23,7 +23,9 @@ from ayaka.scheduler.planning import (
     grant_chunk,
     grant_rows,
     next_chunk,
+    select_next_waiting,
     waits_for_inflight_prefix,
+    waits_for_sibling,
 )
 from ayaka.scheduler.request import RequestStatus
 from ayaka.utils.validation import require_int, require_number
@@ -119,13 +121,17 @@ class StepStrategy(Protocol):
         ...
 
 
-def _waits_for_sibling(roster: Roster, request: Request) -> bool:
-    """Whether a sibling this request waits for is still queued, preempted or prefilling."""
-    if request.blocked_on is None:
-        return False
-    sibling = roster.live.get(request.blocked_on)
-    return sibling is not None and (
-        sibling.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED) or sibling.is_prefilling
+def _can_mix(roster: Roster, kv: KVCacheManager) -> bool:
+    """Whether decode rows may share a step with prefill chunks right now."""
+    return kv.state_slots is None and not any(r.images for r in roster.running.values())
+
+
+def _has_prefill_work(roster: Roster, queue: RequestQueue) -> bool:
+    """Whether any text prefill work is running, resumable, or queued."""
+    return (
+        bool(roster.running_prefill)
+        or any(not r.images for r in roster.preempted.values())
+        or queue.peek() is not None
     )
 
 
@@ -140,6 +146,10 @@ def _plan_prefill_entries(
     now: float,
     pressure_thresholds: PressureThresholds,
     prefix_wait_timeout: float | None,
+    allow_images: bool = True,
+    cache_aware: bool = False,
+    cache_aware_window: int = 16,
+    cache_aware_max_passes: int = 8,
 ) -> tuple[list[_StepEntry], float]:
     """Allocate prefill chunks for in-progress, preempted, or newly admitted requests."""
     remaining = budget
@@ -151,6 +161,8 @@ def _plan_prefill_entries(
             if remaining <= 0:
                 break
             if request.inflight_rows > 0:
+                continue
+            if not allow_images and request.images:
                 continue
             chunk = next_chunk(
                 request.prefill_target,
@@ -166,6 +178,8 @@ def _plan_prefill_entries(
     else:
         while roster.preempted and remaining > 0 and len(roster.running) < max_running:
             resuming = next(iter(roster.preempted.values()))
+            if not allow_images and resuming.images:
+                break
             tokens = resuming.prefill_tokens()
             if (
                 roster.running
@@ -213,8 +227,20 @@ def _plan_prefill_entries(
                 is not PressureLevel.NORMAL
             ):
                 break
-            head = queue.peek()
-            if head is None or _waits_for_sibling(roster, head):
+            head, passed = select_next_waiting(
+                queue=queue,
+                roster=roster,
+                kv=kv,
+                cache_aware=cache_aware,
+                allow_images=allow_images,
+                window=cache_aware_window,
+                max_passes=cache_aware_max_passes,
+            )
+            if (
+                head is None
+                or waits_for_sibling(roster, head)
+                or (not allow_images and head.images)
+            ):
                 break
             if (
                 roster.running
@@ -251,7 +277,13 @@ def _plan_prefill_entries(
             )
             head.blocked_on = None
             admit_delay = max(admit_delay, now - head.arrival)
-            queue.pop()
+            if cache_aware:
+                queue.remove(head.request_id)
+            else:
+                queue.pop()
+            for earlier in passed:
+                if not waits_for_sibling(roster, earlier):
+                    earlier.passed_over += 1
             head.row = kv.table.row_of(head.request_id)
             head.move_to(RequestStatus.RUNNING)
             roster.mark_running(head)
@@ -300,7 +332,7 @@ def _plan_decode_entries(
 
 
 class StrictSplitComposer:
-    """Default scheduler strategy: separate prefill and decode steps with streak cap."""
+    """Default scheduler strategy: separate prefill and decode, or mixed batches when enabled."""
 
     def __init__(
         self,
@@ -308,12 +340,25 @@ class StrictSplitComposer:
         max_consecutive_prefills: int = 2,
         pressure_thresholds: PressureThresholds | None = None,
         prefix_wait_timeout: float | None = 5.0,
+        mixed_batches: bool = False,
+        cache_aware: bool = False,
+        cache_aware_window: int = 16,
+        cache_aware_max_passes: int = 8,
     ) -> None:
         self._max_consecutive_prefills = require_int(
             max_consecutive_prefills, "max_consecutive_prefills", minimum=1
         )
         self._thresholds = pressure_thresholds or PressureThresholds()
         self._prefix_wait_timeout = prefix_wait_timeout
+        self._mixed_batches = mixed_batches
+        self._cache_aware = cache_aware
+        self._cache_aware_window = cache_aware_window
+        self._cache_aware_max_passes = cache_aware_max_passes
+
+    @property
+    def mixed_batches(self) -> bool:
+        """Whether this composer pairs decode rows with prefill chunks when eligible."""
+        return self._mixed_batches
 
     def compose(
         self,
@@ -330,6 +375,51 @@ class StrictSplitComposer:
         prefill_streak: int,
     ) -> ComposedStep | None:
         ready = bool(roster.running_decode)
+        if (
+            self._mixed_batches
+            and ready
+            and _can_mix(roster, kv)
+            and _has_prefill_work(roster, queue)
+        ):
+            decode_entries, decode_mode = _plan_decode_entries(
+                roster=roster, kv=kv, max_model_len=max_model_len, lookahead={}
+            )
+            if decode_entries:
+                remaining = budget - len(decode_entries)
+                prefill_entries: list[_StepEntry] = []
+                admit_delay = 0.0
+                if remaining > 0:
+                    prefill_entries, admit_delay = _plan_prefill_entries(
+                        roster=roster,
+                        queue=queue,
+                        kv=kv,
+                        inflight_prefixes=inflight_prefixes,
+                        budget=remaining,
+                        max_running=max_running,
+                        now=now,
+                        pressure_thresholds=self._thresholds,
+                        prefix_wait_timeout=self._prefix_wait_timeout,
+                        allow_images=False,
+                        cache_aware=self._cache_aware,
+                        cache_aware_window=self._cache_aware_window,
+                        cache_aware_max_passes=self._cache_aware_max_passes,
+                    )
+                if prefill_entries:
+                    return ComposedStep(
+                        mode=ForwardMode.MIXED,
+                        entries=(*prefill_entries, *decode_entries),
+                        prefill_count=len(prefill_entries),
+                        admit_delay=admit_delay,
+                        next_prefill_streak=0,
+                    )
+                # Preserve decode KV reservations already granted by _plan_decode_entries.
+                return ComposedStep(
+                    mode=decode_mode,
+                    entries=tuple(decode_entries),
+                    prefill_count=0,
+                    admit_delay=0.0,
+                    next_prefill_streak=0,
+                )
         if ready and prefill_streak >= self._max_consecutive_prefills:
             return self._try_decode(roster, kv, max_model_len, lookahead) or self._try_prefill(
                 roster, queue, kv, inflight_prefixes, budget, max_running, now, prefill_streak
@@ -359,6 +449,9 @@ class StrictSplitComposer:
             now=now,
             pressure_thresholds=self._thresholds,
             prefix_wait_timeout=self._prefix_wait_timeout,
+            cache_aware=self._cache_aware,
+            cache_aware_window=self._cache_aware_window,
+            cache_aware_max_passes=self._cache_aware_max_passes,
         )
         if not entries:
             return None
@@ -411,6 +504,9 @@ class MixedBudgetComposer:
         prefill_ms_per_token: float = 0.05,
         pressure_thresholds: PressureThresholds | None = None,
         prefix_wait_timeout: float | None = 5.0,
+        cache_aware: bool = False,
+        cache_aware_window: int = 16,
+        cache_aware_max_passes: int = 8,
     ) -> None:
         slo = require_number(tpot_slo_ms, "tpot_slo_ms")
         alpha = require_number(ewma_alpha, "ewma_alpha")
@@ -432,6 +528,9 @@ class MixedBudgetComposer:
         self._prefill_ms_per_token = float(c_p)
         self._thresholds = pressure_thresholds or PressureThresholds()
         self._prefix_wait_timeout = prefix_wait_timeout
+        self._cache_aware = cache_aware
+        self._cache_aware_window = cache_aware_window
+        self._cache_aware_max_passes = cache_aware_max_passes
 
     @property
     def tpot_slo_ms(self) -> float:
@@ -505,7 +604,7 @@ class MixedBudgetComposer:
             )
             prefill_entries: list[_StepEntry] = []
             admit_delay = 0.0
-            if chunk_budget > 0:
+            if decode_mode is ForwardMode.DECODE and chunk_budget > 0 and _can_mix(roster, kv):
                 prefill_entries, admit_delay = _plan_prefill_entries(
                     roster=roster,
                     queue=queue,
@@ -516,6 +615,10 @@ class MixedBudgetComposer:
                     now=now,
                     pressure_thresholds=self._thresholds,
                     prefix_wait_timeout=self._prefix_wait_timeout,
+                    allow_images=False,
+                    cache_aware=self._cache_aware,
+                    cache_aware_window=self._cache_aware_window,
+                    cache_aware_max_passes=self._cache_aware_max_passes,
                 )
             if prefill_entries:
                 return ComposedStep(
@@ -542,6 +645,9 @@ class MixedBudgetComposer:
             now=now,
             pressure_thresholds=self._thresholds,
             prefix_wait_timeout=self._prefix_wait_timeout,
+            cache_aware=self._cache_aware,
+            cache_aware_window=self._cache_aware_window,
+            cache_aware_max_passes=self._cache_aware_max_passes,
         )
         if not prefill_entries:
             return None

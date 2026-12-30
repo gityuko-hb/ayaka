@@ -98,6 +98,7 @@ class _Open:
     arrival: float
     first_token: float | None = None
     tokens: dict[int, list[int]] = field(default_factory=dict[int, list[int]])
+    finish_reasons: dict[int, object] = field(default_factory=dict[int, object])
 
 
 class SessionRecorder:
@@ -149,13 +150,16 @@ class SessionRecorder:
             if state is None:
                 return
             for sequence in output.outputs:
+                seq_idx = int(sequence.index)
                 if sequence.token_ids and state.first_token is None:
                     state.first_token = self._clock()
-                state.tokens.setdefault(int(sequence.index), []).extend(sequence.token_ids)
+                state.tokens.setdefault(seq_idx, []).extend(sequence.token_ids)
+                if sequence.finish_reason is not None:
+                    state.finish_reasons[seq_idx] = sequence.finish_reason
             if not output.finished:
                 return
             del self._open[key]
-            reasons = {int(s.index): s.finish_reason for s in output.outputs}
+            all_indices = sorted(set(state.tokens) | set(state.finish_reasons))
             record = RecordedRequest(
                 request_id=key,
                 prompt_token_ids=state.prompt,
@@ -163,10 +167,10 @@ class SessionRecorder:
                 outputs=tuple(
                     {
                         "index": index,
-                        "token_ids": tokens,
-                        "finish_reason": _jsonable(reasons.get(index)),
+                        "token_ids": state.tokens.get(index, []),
+                        "finish_reason": _jsonable(state.finish_reasons.get(index)),
                     }
-                    for index, tokens in sorted(state.tokens.items())
+                    for index in all_indices
                 ),
                 arrival=state.arrival,
                 first_token=state.first_token,

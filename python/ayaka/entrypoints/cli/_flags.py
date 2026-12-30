@@ -847,13 +847,14 @@ def _server_flags(command: argparse.ArgumentParser) -> None:
     server.add_argument(
         "--reasoning-parser",
         metavar="NAME",
-        help="the model's reasoning format: think, deepseek_r1, deepseek_v3, glm45, minimax_m3",
+        help="the model's reasoning format: think, deepseek_r1, deepseek_v3, glm45, minimax_m3, "
+        "inkling",
     )
     server.add_argument(
         "--tool-call-parser",
         metavar="NAME",
         help="tool-call format (hermes, llama3_json, qwen3_json, deepseek_json, qwen3_coder, "
-        "mimo, glm_xml, minimax_m2, minimax_m3, deepseek_dsml)",
+        "mimo, glm_xml, minimax_m2, minimax_m3, deepseek_dsml, inkling)",
     )
     server.add_argument(
         "--tool-strict-level",

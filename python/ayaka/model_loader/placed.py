@@ -33,9 +33,11 @@ from ayaka.memory.expert_format import (
     expert_weight_format_from_quant,
 )
 from ayaka.memory.expert_pool import PagedExpertPool, alloc_pinned_slab, expert_slab_views
+from ayaka.memory.packed_experts import PackedExpertCache, split_slots
 from ayaka.memory.placement import StagingPlan, WeightAccess, WeightPlacement, WeightTier
 from ayaka.memory.staging import BlockStager
 from ayaka.memory.weight_store import FileRows, WeightStore
+from ayaka.models._inkling_moe import InklingMoE
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
@@ -90,6 +92,8 @@ def _expert_format(
     """The ``(format, group size, zero-point offset)`` that the experts of every layer share."""
     blocks = [prefix for prefix, module in modules.items() if isinstance(module, MoEBlock)]
     if not blocks:
+        if any(isinstance(module, InklingMoE) for module in modules.values()):
+            return expert_weight_format_from_quant(None, model.compute_dtype)
         return expert_weight_format_from_quant(model.quant_format, model.compute_dtype)
     resolved: set[tuple[ExpertWeightFormat, int, int]] = set()
     for prefix in blocks:
@@ -227,6 +231,7 @@ class PlacedWeights:
         self.store = WeightStore(placement, store_tensors, files)
         self._allocate(parameters)
         self._pool = self._build_pool(parameters)
+        self._inkling_cache = self._build_inkling_cache()
         model.weight_store = self.store
 
     def _allocate(self, parameters: Mapping[str, torch.Tensor]) -> None:
@@ -258,6 +263,8 @@ class PlacedWeights:
         if not staging.routed_slots:
             return None
         blocks = [module for module in self._modules.values() if isinstance(module, MoEBlock)]
+        if not blocks:
+            return None
         shapes = {
             (b.experts.num_experts, b.experts.hidden_size, b.experts.intermediate_size)
             for b in blocks
@@ -293,6 +300,40 @@ class PlacedWeights:
         for key, memory in pool.attach_source(_StoredExperts(self.store, names), owned).items():
             self.store.claim(names[key], memory)
         return pool
+
+    def _build_inkling_cache(self) -> PackedExpertCache | None:
+        """Build a 3-tier ``PackedExpertCache`` (owned DEVICE + HOST + FILE) for Inkling 2."""
+        staging = self._placement.staging
+        if not staging.routed_slots:
+            return None
+        inkling_blocks = [
+            module for module in self._modules.values() if isinstance(module, InklingMoE)
+        ]
+        if not inkling_blocks:
+            return None
+        sizes: dict[int, int] = {}
+        for moe in inkling_blocks:
+            size = moe.experts.expert_bytes()
+            sizes[size] = sizes.get(size, 0) + 1
+        schedule = getattr(self._model, "schedule", None)
+        layer_order = (
+            [int(run.layer_id) for run in schedule]
+            if schedule is not None
+            else [int(moe.experts.layer_id) for moe in inkling_blocks]
+        )
+        cache = PackedExpertCache(
+            split_slots(staging.routed_slots, sizes), self._target, layer_order=layer_order
+        )
+        units = self._placement.select(WeightAccess.ROUTED)
+        names = {(unit.layer, unit.index): unit.name for unit, _ in units}
+        owned = [
+            ((unit.layer, unit.index), unit.slab_bytes)
+            for unit, tier in units
+            if tier is WeightTier.DEVICE
+        ]
+        for key, memory in cache.attach_store(self.store, names, owned).items():
+            self.store.claim(names[key], memory)
+        return cache
 
     def install(self) -> None:
         """Make the layers read their weights where the placement put them. Call after the load."""
@@ -340,6 +381,13 @@ class PlacedWeights:
             if pool.gate_up_zp is not None and pool.down_zp is not None:
                 model.register_buffer("_expert_gate_up_zp_cache", pool.gate_up_zp, persistent=False)
                 model.register_buffer("_expert_down_zp_cache", pool.down_zp, persistent=False)
+        inkling_cache = self._inkling_cache
+        if inkling_cache is not None:
+            for module in self._modules.values():
+                if isinstance(module, InklingMoE):
+                    module.experts.attach_cache(inkling_cache)
+            for idx, buf in enumerate(inkling_cache.storage_buffers()):
+                model.register_buffer(f"_inkling_expert_cache_{idx}", buf, persistent=False)
         logger.info(
             "weights placed (%s): %d bytes on %s (%d staging, %d host RAM, %d file)",
             self._expert_format.name,

@@ -14,6 +14,7 @@ from ayaka.core.multimodal import MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, ImageInput
 __all__ = [
     "decode_base64_image",
     "decode_data_url_image",
+    "decode_png_alpha",
     "decode_png_rgb",
     "encode_png_rgb",
     "make_ide_screenshot_png",
@@ -232,17 +233,54 @@ def _decode_row_to_rgb(
     return bytes(out)
 
 
+def _decode_row_to_alpha(
+    row: memoryview, width: int, bit_depth: int, color_type: int, palette_alpha: bytes
+) -> bytes:
+    """The opacity of each pixel of a row that has one; 16-bit samples keep their high byte."""
+    if color_type == 3:
+        mask, per_byte = (1 << bit_depth) - 1, 8 // bit_depth
+        indices = (
+            (row[i // per_byte] >> ((per_byte - 1 - i % per_byte) * bit_depth)) & mask
+            for i in range(width)
+        )
+        return bytes(palette_alpha[i] if i < len(palette_alpha) else 255 for i in indices)
+    sample = bit_depth // 8
+    pixel = sample * (4 if color_type == 6 else 2)
+    return bytes(row[pixel - sample : width * pixel : pixel])
+
+
 def decode_png_rgb(data: bytes) -> tuple[int, int, bytes]:
-    """Decode a PNG byte string into ``(height, width, rgb_bytes)`` (3 bytes/pixel)."""
+    """Decode a PNG byte string into ``(height, width, rgb_bytes)`` (3 bytes/pixel).
+
+    Transparency is dropped; :func:`decode_png_alpha` keeps it.
+    """
+    height, width, rgb, _ = _decode_png(data, with_alpha=False)
+    return height, width, rgb
+
+
+def decode_png_alpha(data: bytes) -> tuple[int, int, bytes, bytes | None]:
+    """:func:`decode_png_rgb` and one opacity byte per pixel, ``None`` for an opaque format.
+
+    Raises:
+        InvalidRequestError: Also for a single transparent colour (``tRNS`` in a grey or RGB
+            image), which is not supported.
+    """
+    return _decode_png(data, with_alpha=True)
+
+
+def _decode_png(data: bytes, *, with_alpha: bool) -> tuple[int, int, bytes, bytes | None]:
     chunks = _iter_png_chunks(data)
     width, height, bit_depth, color_type, interlace = _parse_ihdr(chunks[0][1])
     palette: bytes | None = None
+    transparency: bytes | None = None
     idat_parts: list[bytes] = []
     for tag, payload in chunks[1:]:
         if tag == b"PLTE":
             if len(payload) % 3 != 0 or not payload:
                 raise InvalidRequestError("invalid PNG PLTE chunk")
             palette = payload
+        elif tag == b"tRNS":
+            transparency = payload
         elif tag == b"IDAT":
             idat_parts.append(payload)
     if not idat_parts:
@@ -255,6 +293,13 @@ def decode_png_rgb(data: bytes) -> tuple[int, int, bytes]:
     except zlib.error as exc:
         raise InvalidRequestError(f"corrupt PNG compressed data: {exc}") from exc
 
+    if with_alpha and transparency is not None and color_type in (0, 2):
+        raise InvalidRequestError(
+            "a PNG with one transparent colour is not supported; save it with an alpha channel"
+        )
+    has_alpha = color_type in (4, 6) or (color_type == 3 and transparency is not None)
+    alpha = bytearray(width * height) if with_alpha and has_alpha else None
+
     channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color_type]
     bits_per_pixel = channels * bit_depth
     bpp = max(1, (bits_per_pixel + 7) // 8)
@@ -265,11 +310,14 @@ def decode_png_rgb(data: bytes) -> tuple[int, int, bytes]:
         rgb = bytearray(width * height * 3)
         mv = memoryview(unfiltered)
         for y in range(height):
-            row_rgb = _decode_row_to_rgb(
-                mv[y * stride : (y + 1) * stride], width, bit_depth, color_type, palette
-            )
+            row = mv[y * stride : (y + 1) * stride]
+            row_rgb = _decode_row_to_rgb(row, width, bit_depth, color_type, palette)
             rgb[y * width * 3 : (y + 1) * width * 3] = row_rgb
-        return height, width, bytes(rgb)
+            if alpha is not None:
+                alpha[y * width : (y + 1) * width] = _decode_row_to_alpha(
+                    row, width, bit_depth, color_type, transparency or b""
+                )
+        return height, width, bytes(rgb), None if alpha is None else bytes(alpha)
 
     # Adam7 interlaced decoding
     rgb = bytearray(width * height * 3)
@@ -287,10 +335,13 @@ def decode_png_rgb(data: bytes) -> tuple[int, int, bytes]:
         pos += plen
         pmv = memoryview(pass_buf)
         for py in range(ph):
-            row_rgb = _decode_row_to_rgb(
-                pmv[py * pstride : (py + 1) * pstride], pw, bit_depth, color_type, palette
-            )
+            row = pmv[py * pstride : (py + 1) * pstride]
+            row_rgb = _decode_row_to_rgb(row, pw, bit_depth, color_type, palette)
             y = y0 + py * dy
+            if alpha is not None:
+                alpha[y * width + x0 : (y + 1) * width : dx] = _decode_row_to_alpha(
+                    row, pw, bit_depth, color_type, transparency or b""
+                )
             for px in range(pw):
                 x = x0 + px * dx
                 dst = (y * width + x) * 3
@@ -298,7 +349,7 @@ def decode_png_rgb(data: bytes) -> tuple[int, int, bytes]:
                 rgb[dst : dst + 3] = row_rgb[src : src + 3]
     if pos != len(inflated):
         raise InvalidRequestError("extra trailing bytes in interlaced PNG stream")
-    return height, width, bytes(rgb)
+    return height, width, bytes(rgb), None if alpha is None else bytes(alpha)
 
 
 def encode_png_rgb(width: int, height: int, rgb_bytes: bytes) -> bytes:

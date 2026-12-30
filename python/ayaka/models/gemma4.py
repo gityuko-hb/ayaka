@@ -97,6 +97,7 @@ class _Gemma4Attention(nn.Module):
         self.num_kv_heads = num_kv_heads
         self.kv_source_layer = kv_source_layer
         self.is_shared = kv_source_layer is not None
+        self.use_k_eq_v = config.attention_k_eq_v and not is_sliding
         self.use_bidirectional_vision = config.use_bidirectional_vision
         self.rotary = rotary
 
@@ -118,13 +119,17 @@ class _Gemma4Attention(nn.Module):
                 dtype=dtype,
                 device=device,
             )
-            self.v_proj: Linear | None = Linear(
-                config.hidden_size,
-                num_kv_heads * head_dim,
-                bias=config.attention_bias,
-                ops=ops,
-                dtype=dtype,
-                device=device,
+            self.v_proj: Linear | None = (
+                None
+                if self.use_k_eq_v
+                else Linear(
+                    config.hidden_size,
+                    num_kv_heads * head_dim,
+                    bias=config.attention_bias,
+                    ops=ops,
+                    dtype=dtype,
+                    device=device,
+                )
             )
             self.k_norm: RMSNorm | None = RMSNorm(
                 head_dim, eps=config.norm_eps, ops=ops, dtype=dtype, device=device
@@ -163,19 +168,23 @@ class _Gemma4Attention(nn.Module):
         else:
             if (
                 self.k_proj is None
-                or self.v_proj is None
+                or (not self.use_k_eq_v and self.v_proj is None)
                 or self.k_norm is None
                 or self.v_norm is None
             ):
                 raise ModelLoadError(
                     f"Gemma4 non-shared layer {self.layer_id} missing k/v projections"
                 )
-            k = self.k_norm(
-                self.k_proj(hidden).reshape(rows, self.num_kv_heads, self.head_dim).contiguous()
+            k_raw = self.k_proj(hidden).reshape(rows, self.num_kv_heads, self.head_dim).contiguous()
+            v_raw = (
+                k_raw
+                if self.v_proj is None
+                else self.v_proj(hidden)
+                .reshape(rows, self.num_kv_heads, self.head_dim)
+                .contiguous()
             )
-            v = self.v_norm(
-                self.v_proj(hidden).reshape(rows, self.num_kv_heads, self.head_dim).contiguous()
-            )
+            k = self.k_norm(k_raw)
+            v = self.v_norm(v_raw)
             self.rotary(meta.positions, q, k)
             self._kvcache.store(k, v, buffers, meta)
 
@@ -377,6 +386,7 @@ class Gemma4ForConditionalGeneration(CausalLM):
 
     checkpoint_renames: ClassVar[tuple[tuple[str, str], ...]] = _RENAMES
     quantizable: ClassVar[bool] = False
+    supports_sealkv: ClassVar[bool] = False
     _embed_scale: torch.Tensor
     _proj_scale: torch.Tensor
     _tok_ple_scale: torch.Tensor
@@ -401,7 +411,11 @@ class Gemma4ForConditionalGeneration(CausalLM):
         self._full_owned = full_owned
         self._first_shared = max(0, config.num_layers - config.num_kv_shared_layers)
         self._full_head_dim = config.global_head_dim or config.head_dim
-        self._full_kv_heads = config.num_global_kv_heads or config.num_kv_heads
+        self._full_kv_heads = (
+            (config.num_global_kv_heads or config.num_kv_heads)
+            if config.attention_k_eq_v
+            else config.num_kv_heads
+        )
         self._ple_dim = config.hidden_size_per_layer_input
 
         self.sliding_rotary = RotaryEmbedding(
@@ -519,10 +533,16 @@ class Gemma4ForConditionalGeneration(CausalLM):
             rf"{_PREFIX}layers\.{idx}\.self_attn\.(k_proj|v_proj|k_norm)\.weight"
             for idx in range(first_shared, config.num_layers)
         )
+        k_eq_v_ignores: tuple[str, ...] = ()
+        if config.attention_k_eq_v:
+            _, _, full_owned, _ = _gemma4_layout(config)
+            k_eq_v_ignores = tuple(
+                rf"{_PREFIX}layers\.{idx}\.self_attn\.v_proj\.weight" for idx in full_owned
+            )
         extra = (r"lm_head\.weight",) if config.tie_word_embeddings else ()
         return WeightMapping(
             renames=cls.checkpoint_renames,
-            ignore=(*_IGNORE_TOWERS, *shared_ignores, *extra),
+            ignore=(*_IGNORE_TOWERS, *shared_ignores, *k_eq_v_ignores, *extra),
         )
 
     def tie_weights(self) -> None:

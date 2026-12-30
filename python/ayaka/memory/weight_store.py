@@ -217,6 +217,19 @@ class WeightStore:
         owned, tier = self._units[unit]
         return self._slices(owned, self._memory(unit)) if tier is WeightTier.HOST else None
 
+    def resident_views(self, unit: str) -> tuple[torch.Tensor, ...] | None:
+        """The matrices of a unit in device or host RAM, or ``None`` if it stays in a file."""
+        entry = self._units.get(unit)
+        if entry is None:
+            return None
+        owned, tier = entry
+        if tier is WeightTier.FILE:
+            return None
+        if tier is WeightTier.DEVICE:
+            slab = self._slabs.get(unit)
+            return None if slab is None else self._slices(owned, slab)
+        return self._slices(owned, self._memory(unit))
+
     def host_slab(self, unit: str) -> torch.Tensor | None:
         """Contiguous ``uint8`` slab of a RAM-owned unit, or ``None`` for another owner."""
         _, tier = self._units[unit]

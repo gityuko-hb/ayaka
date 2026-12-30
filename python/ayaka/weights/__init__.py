@@ -37,6 +37,16 @@ if TYPE_CHECKING:
     from ayaka.weights.gguf import GGMLType, GGUFFile, GGUFTensor, gguf_hf_config, read_gguf
     from ayaka.weights.manifest import WeightManifest
     from ayaka.weights.mapping import WeightMapping
+    from ayaka.weights.modelopt import (
+        MXFP8,
+        NVFP4,
+        check_mxfp8_scales,
+        check_nvfp4_scales,
+        dequantize_modelopt_nvfp4,
+        dequantize_mxfp8,
+        precision_from_config,
+        precision_from_names,
+    )
     from ayaka.weights.mxfp4 import FP4_E2M1_LUT, dequantize_mxfp4, mxfp4_lut
     from ayaka.weights.nvfp4 import (
         NVFP4_E2M1_MAX,
@@ -70,6 +80,8 @@ __all__ = [
     "AYPK_VERSION",
     "EXPERT_SLAB_SUFFIX",
     "FP4_E2M1_LUT",
+    "MXFP8",
+    "NVFP4",
     "NVFP4_E2M1_MAX",
     "AypkFile",
     "AypkTensorEntry",
@@ -86,14 +98,20 @@ __all__ = [
     "TensorSpec",
     "WeightManifest",
     "WeightMapping",
+    "check_mxfp8_scales",
+    "check_nvfp4_scales",
     "compute_source_fingerprint",
+    "dequantize_modelopt_nvfp4",
     "dequantize_mxfp4",
+    "dequantize_mxfp8",
     "dequantize_nvfp4",
     "gguf_hf_config",
     "mxfp4_lut",
     "nvfp4_kernel_supported",
     "nvfp4_linear",
     "packed_cache_directory",
+    "precision_from_config",
+    "precision_from_names",
     "quantize_nvfp4",
     "qwen3_5_target13_quant_plan",
     "read_gguf",
@@ -123,6 +141,16 @@ _EXPORTS = {
     "gguf": ("GGMLType", "GGUFFile", "GGUFTensor", "gguf_hf_config", "read_gguf"),
     "manifest": ("WeightManifest",),
     "mapping": ("WeightMapping",),
+    "modelopt": (
+        "MXFP8",
+        "NVFP4",
+        "check_mxfp8_scales",
+        "check_nvfp4_scales",
+        "dequantize_modelopt_nvfp4",
+        "dequantize_mxfp8",
+        "precision_from_config",
+        "precision_from_names",
+    ),
     "mxfp4": ("FP4_E2M1_LUT", "dequantize_mxfp4", "mxfp4_lut"),
     "nvfp4": (
         "NVFP4_E2M1_MAX",

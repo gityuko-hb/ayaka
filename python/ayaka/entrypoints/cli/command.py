@@ -475,6 +475,14 @@ def _serve(args: argparse.Namespace) -> int:
 
     config = server_config(args)
     engine = _engine_config(args, max_running=args.max_running)
+    if config.engine_grpc is not None and args.record is not None:
+        raise ConfigError(
+            "server.engine_grpc",
+            "INVALID_COMBINATION",
+            "--record is not supported with --engine-grpc: session recording runs inside the "
+            "local engine process",
+            context={"flags": ("--engine-grpc", "--record")},
+        )
     require_module("aiohttp", capability="ayaka serve", remedy="uv sync --extra serve")
     from ayaka.entrypoints.cli.serve import serve
 

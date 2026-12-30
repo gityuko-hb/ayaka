@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from ayaka.core.outputs import TokenLogprob
 from ayaka.core.params import SamplingParams
 from ayaka.core.request import TokenizedRequest
 from ayaka.core.types import FinishReason, RequestId
@@ -403,3 +404,60 @@ class TestFailures:
         assert out.usage.prompt_tokens == 9
         assert out.usage.cached_tokens == 8
         assert out.usage.cache_written_tokens == 1
+
+
+class TestTokenIdsLogprobs:
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_populates_token_ids_logprobs_alongside_top_when_requested(
+        self, service: TokenizerService, stream: bool
+    ) -> None:
+        processor = OutputProcessor(service, abort=_Aborts())
+        sampling = SamplingParams(
+            temperature=0.0,
+            logprobs=2,
+            logprob_token_ids=(65, 66),
+        )
+        processor.register(
+            TokenizedRequest(request_id=RID, prompt_token_ids=(1, 2, 3), sampling=sampling),
+            stream=stream,
+        )
+        lp = TokenLogprob(token_id=97, logprob=-0.2, rank=1, top=((65, -1.0), (66, -2.0)))
+        outs = processor.process(
+            [
+                RequestEvent(
+                    request_id=RID,
+                    token_ids=_bytes("a"),
+                    logprobs=(lp,),
+                    finish_reason=FinishReason.LENGTH,
+                )
+            ]
+        )
+        assert len(outs) == 1
+        comp = outs[0].outputs[0]
+        assert comp.logprobs is not None
+        assert comp.token_ids_logprobs is not None
+        assert comp.token_ids_logprobs == comp.logprobs
+        assert comp.token_ids_logprobs[0].top == ((65, -1.0), (66, -2.0))
+
+    def test_leaves_token_ids_logprobs_none_when_not_requested(
+        self, service: TokenizerService
+    ) -> None:
+        processor = OutputProcessor(service, abort=_Aborts())
+        sampling = SamplingParams(temperature=0.0, logprobs=2)
+        processor.register(
+            TokenizedRequest(request_id=RID, prompt_token_ids=(1, 2, 3), sampling=sampling),
+            stream=False,
+        )
+        lp = TokenLogprob(token_id=97, logprob=-0.2, rank=1, top=((97, -0.2), (98, -1.5)))
+        [out] = processor.process(
+            [
+                RequestEvent(
+                    request_id=RID,
+                    token_ids=_bytes("a"),
+                    logprobs=(lp,),
+                    finish_reason=FinishReason.LENGTH,
+                )
+            ]
+        )
+        assert out.outputs[0].logprobs is not None
+        assert out.outputs[0].token_ids_logprobs is None

@@ -555,6 +555,7 @@ class PagedExpertPool:
         gate_up_global_scale: float = 1.0,
         down_global_scale: float = 1.0,
         on_expert_resident: Callable[[int, int], None] | None = None,
+        layer_order: Sequence[int] | None = None,
     ) -> None:
         self.capacity = require_int(slots, "slots", minimum=1)
         self._on_expert_resident = on_expert_resident
@@ -568,6 +569,20 @@ class PagedExpertPool:
         if not half_life > 0.0:
             raise ValueError(f"half_life must be positive, got {half_life}")
         self._half_life = float(half_life)
+        if layer_order is not None:
+            order_tuple = tuple(int(lid) for lid in layer_order)
+            if not order_tuple:
+                raise ValueError("layer_order must be non-empty when provided")
+            for lid in order_tuple:
+                if not 0 <= lid < self.num_layers:
+                    raise ValueError(
+                        f"layer_order contains invalid layer {lid} for num_layers={self.num_layers}"
+                    )
+            self._layer_order: tuple[int, ...] | None = order_tuple
+            self._schedule_cursor = len(order_tuple) - 1
+        else:
+            self._layer_order = None
+            self._schedule_cursor = 0
         self.compute_dtype = dtype
         comp_ayaka = _torch_to_ayaka_dtype(dtype)
         if weight_format is not None:
@@ -648,7 +663,7 @@ class PagedExpertPool:
         self._sync_scores: torch.Tensor | None = None
         self._sync_touch: torch.Tensor | None = None
         self._sync_pinned: torch.Tensor | None = None
-        if dev.type == "cuda":
+        if dev.type == "cuda" and self._layer_order is None:
             from ayaka.memory import _native_paged_pool as native_pool
 
             if native_pool.is_available():
@@ -1185,6 +1200,8 @@ class PagedExpertPool:
         if self._pure_cache is not None:
             self._pure_cache.reset()
         self._step_clock = 0
+        if self._layer_order is not None:
+            self._schedule_cursor = len(self._layer_order) - 1
         self._hits = self._misses = self.prefetches = self._evictions = self.host_compute_calls = 0
         self.staged_copies = self.owned_hits = 0
         if self._owned:
@@ -1193,6 +1210,26 @@ class PagedExpertPool:
     def _validate_layer(self, layer_idx: int) -> None:
         if not 0 <= layer_idx < self.num_layers:
             raise ValueError(f"layer_idx {layer_idx} out of range [0, {self.num_layers})")
+
+    def _next_layer_distance(self, layer_idx: int) -> int:
+        """Steps forward along ``layer_order`` until ``layer_idx`` runs again (at least 1)."""
+        order = self._layer_order
+        if order is None:
+            return 0
+        count = len(order)
+        for ahead in range(1, count + 1):
+            if order[(self._schedule_cursor + ahead) % count] == layer_idx:
+                return ahead
+        return count + 1
+
+    def _advance_layer_cursor(self, layer_idx: int) -> None:
+        order = self._layer_order
+        if order is None:
+            return
+        if order[self._schedule_cursor] != layer_idx:
+            dist = self._next_layer_distance(layer_idx)
+            if dist <= len(order):
+                self._schedule_cursor = (self._schedule_cursor + dist) % len(order)
 
     def _touch(self, key: tuple[int, int], *, scan: bool = False) -> None:
         """Record a use of ``key``; in a ``scan`` it is the next to go, not the last.
@@ -1207,6 +1244,8 @@ class PagedExpertPool:
         the experts decode uses keep their slots, and stores a negative stamp, so that among equal
         scores the most recent use is evicted first.
         """
+        if self._layer_order is not None:
+            self._advance_layer_cursor(key[0])
         if key in self._owned:
             return  # never a victim, so nothing to rank
         self._step_clock += 1
@@ -1238,37 +1277,55 @@ class PagedExpertPool:
         if self._free_slots:
             return self._free_slots.pop()
         victim_key: tuple[int, int] | None = None
-        deferred: list[tuple[float, int, tuple[int, int]]] = []
-        heap = self._evict_heap
         key_to_slot = self._key_to_slot
         scores = self._scores
         last_touch = self._last_touch
         pinned = self._pinned
-        while heap:
-            score, touch, key = heapq.heappop(heap)
-            if key not in key_to_slot:
-                continue
-            if scores.get(key, 0.0) != score or last_touch.get(key, 0) != touch:
-                continue
-            if key in pinned or (protect is not None and key in protect):
-                deferred.append((score, touch, key))
-                continue
-            victim_key = key
-            break
-        for item in deferred:
-            heapq.heappush(heap, item)
-        if victim_key is None:
-            # Fallback scan in case heap lacked an untouched entry.
-            victim_rank: tuple[float, int] | None = None
+        if self._layer_order is not None:
+            # Cycle-aware Belady farthest-next-use eviction: evict from the layer whose next
+            # run in the schedule is farthest away, breaking ties by lowest decayed score/LRU.
+            best_belady: tuple[int, float, int] | None = None
             for key in key_to_slot:
                 if key in pinned or key in self._owned:
                     continue
                 if protect is not None and key in protect:
                     continue
-                rank = (scores.get(key, 0.0), last_touch.get(key, 0))
-                if victim_rank is None or rank < victim_rank:
-                    victim_rank = rank
+                rank_b = (
+                    self._next_layer_distance(key[0]),
+                    -scores.get(key, 0.0),
+                    -last_touch.get(key, 0),
+                )
+                if best_belady is None or rank_b > best_belady:
+                    best_belady = rank_b
                     victim_key = key
+        else:
+            deferred: list[tuple[float, int, tuple[int, int]]] = []
+            heap = self._evict_heap
+            while heap:
+                score, touch, key = heapq.heappop(heap)
+                if key not in key_to_slot:
+                    continue
+                if scores.get(key, 0.0) != score or last_touch.get(key, 0) != touch:
+                    continue
+                if key in pinned or (protect is not None and key in protect):
+                    deferred.append((score, touch, key))
+                    continue
+                victim_key = key
+                break
+            for item in deferred:
+                heapq.heappush(heap, item)
+            if victim_key is None:
+                # Fallback scan in case heap lacked an untouched entry.
+                victim_rank: tuple[float, int] | None = None
+                for key in key_to_slot:
+                    if key in pinned or key in self._owned:
+                        continue
+                    if protect is not None and key in protect:
+                        continue
+                    rank = (scores.get(key, 0.0), last_touch.get(key, 0))
+                    if victim_rank is None or rank < victim_rank:
+                        victim_rank = rank
+                        victim_key = key
         if victim_key is None:
             raise RuntimeError("all slots in PagedExpertPool are pinned or protected")
         slot = key_to_slot.pop(victim_key)
@@ -1625,6 +1682,7 @@ class PagedExpertPool:
         """
         self._ensure_python_state()
         self._validate_layer(layer_idx)
+        self._advance_layer_cursor(layer_idx)
         self._validate_host(gate_up_host, down_host, scales, zeros=zeros)
         can_batch_slab = (
             host_slab is not None and self._slab is not None and self._device.type == "cuda"
@@ -1781,6 +1839,7 @@ class PagedExpertPool:
     ) -> list[int]:
         """The slot of every routed expert, after queueing the copies of the missing ones."""
         self._ensure_python_state()
+        self._advance_layer_cursor(layer_idx)
         self.wait_layer(layer_idx)
         keys = [(layer_idx, expert_id) for expert_id in routed]
         protect = set(keys)
@@ -2774,6 +2833,7 @@ class PagedExpertPool:
             on_dma: bool,
             ev_slot: int = 0,
         ) -> Any:
+            self._advance_layer_cursor(layer_idx)
             staged_slots: list[int] = []
             staged_eids: list[int] = []
             staged_keys: list[tuple[int, int]] = []

@@ -204,7 +204,7 @@ class OutputProcessor:
         sampling = request.sampling
         return self._service.new_detokenizer(
             DetokenizeParams(
-                skip_special_tokens=True,
+                skip_special_tokens=sampling.skip_special_tokens,
                 stop=sampling.stop,
                 include_stop_str_in_output=sampling.include_stop_str_in_output,
             ),
@@ -308,6 +308,9 @@ class OutputProcessor:
         sequence.text.append(text)
         fresh = self._named(event.logprobs[: len(kept)]) if event.logprobs else ()
         sequence.logprobs.extend(fresh)
+        token_id_entries = (
+            fresh or None if sequence.sampling.logprob_token_ids is not None else None
+        )
         fragment = CompletionOutput(
             index=sequence.index,
             token_ids=kept,
@@ -315,6 +318,7 @@ class OutputProcessor:
             finish_reason=reason,
             stop_reason=stop_reason,
             logprobs=fresh or None,
+            token_ids_logprobs=token_id_entries,
             cumulative_logprob=sequence.cumulative(),
         )
         if reason is None:
@@ -343,6 +347,11 @@ class OutputProcessor:
             finish_reason=reason,
             stop_reason=stop_reason,
             logprobs=tuple(sequence.logprobs) or None,
+            token_ids_logprobs=(
+                tuple(sequence.logprobs) or None
+                if sequence.sampling.logprob_token_ids is not None
+                else None
+            ),
             cumulative_logprob=sequence.cumulative(),
         )
 

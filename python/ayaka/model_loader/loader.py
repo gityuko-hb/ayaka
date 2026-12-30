@@ -59,6 +59,7 @@ from ayaka.utils.shard_file import ShardFile
 from ayaka.utils.torch_utils import resolve_device
 from ayaka.weights.gguf import gguf_hf_config, read_gguf
 from ayaka.weights.manifest import WeightManifest
+from ayaka.weights.modelopt import precision_from_config, precision_from_names
 from ayaka.weights.quant import read_quant_format
 from ayaka.weights.quant_plan import ModuleQuantRule, QuantPlan
 from ayaka.weights.safetensors import SafetensorsFile
@@ -93,6 +94,7 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 _CONFIG_FILE: Final = "config.json"
+_MODELOPT_FILE: Final = "hf_quant_config.json"
 _CONFIG_LIMIT: Final = 16 * 2**20
 #: Stored dtypes that a copy converts correctly. Quantised and 8-bit floating formats carry
 #: scales that the copy would drop, so they load only into a parameter of their own dtype.
@@ -164,9 +166,16 @@ def _collect_host_param_names(
                     names.add(f"{prefix}{p_name}")
     if offload_dense_mlp_to_cpu and target.type != "cpu":
         from ayaka.layers.ffn.dense import GatedMLP
+        from ayaka.layers.quantization.method import UNQUANTIZED
 
         for mod_name, module in mod_list:
-            if isinstance(module, GatedMLP) and module.gate_up_proj.bias is None:
+            if (
+                isinstance(module, GatedMLP)
+                and module.gate_up_proj.bias is None
+                and module.down_proj.bias is None
+                and module.gate_up_proj.method is UNQUANTIZED
+                and module.down_proj.method is UNQUANTIZED
+            ):
                 prefix = f"{mod_name}." if mod_name else ""
                 for p_name, _ in module.named_parameters():
                     names.add(f"{prefix}{p_name}")
@@ -245,11 +254,21 @@ def _materialize_model(
                     fp8_experts_mods.append(module.experts)
                 for param in module.experts.parameters():
                     expert_host_params.add(id(param))
+        if target.type != "cpu":
+            # Packed experts have no slab to be repacked into: pin them where they are read.
+            host_params.update(id(param) for param in model.host_weight_parameters())
     if offload_dense_mlp_to_cpu and target.type != "cpu":
         from ayaka.layers.ffn.dense import GatedMLP
+        from ayaka.layers.quantization.method import UNQUANTIZED
 
         for module in model.modules():
-            if isinstance(module, GatedMLP) and module.gate_up_proj.bias is None:
+            if (
+                isinstance(module, GatedMLP)
+                and module.gate_up_proj.bias is None
+                and module.down_proj.bias is None
+                and module.gate_up_proj.method is UNQUANTIZED
+                and module.down_proj.method is UNQUANTIZED
+            ):
                 for param in module.parameters():
                     host_params.add(id(param))
     if offload_embed_to_cpu and target.type != "cpu" and not model.config.tie_word_embeddings:
@@ -691,13 +710,18 @@ def stored_quant_format(directory: Path) -> tuple[QuantFormat | None, bool]:
 
 def _read_checkpoint_config(directory: Path) -> tuple[ModelConfig, QuantFormat | None]:
     """The architecture and the quantization recipe that ``config.json`` describes."""
-    path = directory / _CONFIG_FILE
+    raw = _read_json(directory / _CONFIG_FILE)
+    return ModelConfig.from_hf_config(raw), read_quant_format(raw)
+
+
+def _read_json(path: Path) -> Mapping[str, object]:
+    """The JSON object in ``path``."""
     try:
         with path.open("rb") as handle:
             raw = handle.read(_CONFIG_LIMIT + 1)
     except OSError as exc:
         raise ModelLoadError(
-            f"{directory}: cannot read {_CONFIG_FILE}: {exc}", context={"path": str(path)}
+            f"{path.parent}: cannot read {path.name}: {exc}", context={"path": str(path)}
         ) from exc
     if len(raw) > _CONFIG_LIMIT:
         raise ModelLoadError(
@@ -712,8 +736,7 @@ def _read_checkpoint_config(directory: Path) -> tuple[ModelConfig, QuantFormat |
             f"{path}: expected a JSON object, got {type(document).__name__}",
             context={"path": str(path)},
         )
-    raw = cast("Mapping[str, object]", document)
-    return ModelConfig.from_hf_config(raw), read_quant_format(raw)
+    return cast("Mapping[str, object]", document)
 
 
 def _on_meta(
@@ -745,6 +768,8 @@ def _plan_from_header(
     module stores ``weight`` where the others store ``qweight``. ``None`` when the recipe needs no
     exception, the architecture has one recipe for all layers, or there are no tensors to look at.
     """
+    if quant is not None and quant.producer == "modelopt":
+        return _modelopt_plan(directory, model_class, config)
     if quant is None or quant.weight_name == "weight" or not model_class.per_module_quant:
         return None
     if not any(directory.glob("*.safetensors")):
@@ -765,6 +790,43 @@ def _plan_from_header(
         return None
     rules = tuple(ModuleQuantRule(re.escape(module), None) for module in sorted(plain))
     return QuantPlan(default=quant, rules=rules)
+
+
+def _modelopt_plan(directory: Path, model_class: type[CausalLM], config: ModelConfig) -> QuantPlan:
+    """Which modules of a mixed-precision checkpoint are packed, and how.
+
+    ``hf_quant_config.json`` says it for every tensor. The header has to agree, because a wrong
+    entry would have the loader read the bytes of one format as another's; without the file, the
+    header alone decides.
+    """
+    path = directory / _MODELOPT_FILE
+    listed = precision_from_config(_read_json(path)) if path.is_file() else None
+    stored: dict[str, QuantFormat] | None = None
+    if any(directory.glob("*.safetensors")):
+        stored = precision_from_names(WeightManifest.from_directory(directory))
+    if listed is not None and stored is not None and listed != stored:
+        differing = sorted(
+            name for name in listed.keys() | stored.keys() if listed.get(name) != stored.get(name)
+        )
+        raise ModelLoadError(
+            f"{path}: {len(differing)} tensors are not stored in the precision it lists, for "
+            f"example {differing[0]}",
+            context={"path": str(path), "tensors": tuple(differing)},
+        )
+    found = listed if listed is not None else stored
+    if not found:
+        raise ModelLoadError(
+            f"{directory}: config.json names a modelopt checkpoint, but neither {_MODELOPT_FILE} "
+            "nor a tensor says which weights are quantized",
+            context={"path": str(directory)},
+        )
+    mapping = model_class.weight_mapping(config)
+    rules: list[ModuleQuantRule] = []
+    for name, fmt in found.items():
+        target = mapping.target(name)
+        if target is not None:
+            rules.append(ModuleQuantRule(re.escape(target.removesuffix(".weight")), fmt))
+    return QuantPlan(default=None, rules=tuple(rules))
 
 
 def _bind(model: CausalLM, directory: Path) -> tuple[Mapping[str, TensorRef], WeightManifest]:
@@ -797,7 +859,7 @@ def _mapping(model: CausalLM) -> WeightMapping:
     """The model's names, plus the scales and the unused tensors of its quantization recipe."""
     mapping = type(model).weight_mapping(model.config)
     quant = model.quant_format
-    if quant is None or quant.producer == "mxfp4":
+    if quant is None or quant.producer in ("mxfp4", "modelopt"):
         return mapping
     extra_suffixes: list[tuple[str, str]] = []
     if quant.weight_name != "weight":
