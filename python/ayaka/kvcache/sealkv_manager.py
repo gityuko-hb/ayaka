@@ -25,7 +25,7 @@ import struct
 from collections import OrderedDict
 from contextlib import nullcontext
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, NamedTuple, cast
 
 from ayaka.core.errors import CapacityError, UnsupportedFeatureError
 from ayaka.core.types import KVLayoutKind
@@ -56,7 +56,7 @@ from ayaka.utils.math_utils import div_ceil
 from ayaka.utils.torch_utils import require_torch
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterable, Iterator, Mapping, Sequence
 
     from torch import Tensor
 
@@ -2453,85 +2453,90 @@ class SealKVSessionManager:
         )
 
 
-def _gather_hot_kv_for_request(
-    pool: SealKVPool,
-    pool_idx: int,
-    block_table_row: Tensor,
-    kv_len: int,
-) -> tuple[Tensor, Tensor, Tensor]:
-    """Gather all non-zero hot (raw + GPU sealed) tokens for one request in FP32.
+#: Blocks of one :class:`_KVTile`. It bounds the FP32 copy of the keys and values of a step.
+_TILE_BLOCKS: Final = 64
+#: Query rows scored at once against one tile.
+_QUERY_TILE: Final = 64
 
-    Returns ``(k_hot, v_hot, tok_positions)`` with shapes ``[T_hot, Hkv, D]``,
-    ``[T_hot, Hkv, D]``, and ``[T_hot]`` (int64).
+
+class _KVTile(NamedTuple):
+    """At most ``_TILE_BLOCKS`` blocks of one request in FP32, in KV-head layout."""
+
+    k: Tensor
+    """``[T, Hkv, D]``; valid until the next tile, which may reuse the memory."""
+    v: Tensor
+    positions: Tensor
+    """``[T]`` int64 token positions, ascending."""
+    last: int | None = None
+    """The highest position when the host knows it."""
+
+
+def _hot_kv_tiles(
+    pool: SealKVPool, pool_idx: int, block_table_row: Tensor, kv_len: int
+) -> Iterator[_KVTile]:
+    """Yield the hot (raw and GPU-sealed) tokens of one request, a tile at a time.
+
+    A tile holds blocks of one kind: raw blocks are gathered, sealed ones are decoded into scratch
+    that every tile shares, so the memory does not grow with the context. The block ids are read
+    back once.
     """
     torch = require_torch(capability="sealkv")
-    buf = pool.buffers(pool_idx)
-    spec = pool.spec
-    dev = buf.raw_k.device
     max_blk = min(int(block_table_row.shape[0]), div_ceil(kv_len, SEALKV_BLOCK_SIZE))
     if max_blk <= 0:
-        return (
-            torch.empty((0, spec.num_kv_heads, spec.head_dim), dtype=torch.float32, device=dev),
-            torch.empty((0, spec.num_kv_heads, spec.head_dim), dtype=torch.float32, device=dev),
-            torch.empty((0,), dtype=torch.int64, device=dev),
+        return
+    ids = cast(
+        "list[int]",
+        block_table_row[:max_blk].tolist(),  # pyright: ignore[reportUnknownMemberType]
+    )
+    # 0 marks a block that is not on the GPU: its tokens live in a cold host group.
+    at = [blk for blk, block_id in enumerate(ids) if block_id]
+    if not at:
+        return
+    buf = pool.buffers(pool_idx)
+    device = buf.raw_k.device
+    at_dev = torch.tensor(at, dtype=torch.int64, device=device)
+    ids_dev = torch.tensor([abs(ids[blk]) for blk in at], dtype=torch.int32, device=device)
+    in_block = torch.arange(SEALKV_BLOCK_SIZE, dtype=torch.int64, device=device)
+    scratch: tuple[Tensor, Tensor] | None = None
+    start = 0
+    while start < len(at):
+        sealed = ids[at[start]] < 0
+        end = start + 1
+        while end < min(len(at), start + _TILE_BLOCKS) and (ids[at[end]] < 0) == sealed:
+            end += 1
+        tile_ids = ids_dev[start:end]
+        if sealed:
+            if scratch is None:
+                scratch = pool.unseal_scratch(_TILE_BLOCKS)
+            k, v = pool.unseal_to_scratch(pool_idx, tile_ids, scratch)
+        else:
+            k, v = buf.raw_k.index_select(0, tile_ids), buf.raw_v.index_select(0, tile_ids)
+            if buf.layout is KVLayoutKind.HND:
+                k, v = k.transpose(1, 2), v.transpose(1, 2)
+        positions = (at_dev[start:end, None] * SEALKV_BLOCK_SIZE + in_block).flatten()
+        # Only the last block of the request can be partly filled.
+        behind = max(0, (at[end - 1] + 1) * SEALKV_BLOCK_SIZE - kv_len)
+        tokens = (end - start) * SEALKV_BLOCK_SIZE - behind
+        yield _KVTile(
+            k.flatten(0, 1)[:tokens].float(),
+            v.flatten(0, 1)[:tokens].float(),
+            positions[:tokens],
+            (at[end - 1] + 1) * SEALKV_BLOCK_SIZE - behind - 1,
         )
-    bt_slice = block_table_row[:max_blk]
-    nz_idx = (bt_slice != 0).nonzero(as_tuple=False).flatten()
-    if nz_idx.numel() == 0:
-        return (
-            torch.empty((0, spec.num_kv_heads, spec.head_dim), dtype=torch.float32, device=dev),
-            torch.empty((0, spec.num_kv_heads, spec.head_dim), dtype=torch.float32, device=dev),
-            torch.empty((0,), dtype=torch.int64, device=dev),
-        )
-    ids = bt_slice.index_select(0, nz_idx).long()  # [N_nz]
-    raw_ids = ids.clamp_min(0)
-    raw_k = buf.raw_k.index_select(0, raw_ids)
-    raw_v = buf.raw_v.index_select(0, raw_ids)
-    if buf.layout is KVLayoutKind.HND:
-        raw_k = raw_k.transpose(1, 2)
-        raw_v = raw_v.transpose(1, 2)
-    k_blks = raw_k.float()
-    v_blks = raw_v.float()
+        start = end
 
-    is_sealed = ids < 0
-    if bool(is_sealed.any().item()):
-        sealed_ids = (-ids).clamp_min(0)
-        k_un = sealkv_unseal_reference(
-            buf.sealed_k.index_select(0, sealed_ids),
-            buf.signs,
-            head_dim=spec.head_dim,
-            bits=spec.k_bits,
-            dtype=torch.float32,
-            codec=spec.codec,
-        )
-        v_un = sealkv_unseal_reference(
-            buf.sealed_v.index_select(0, sealed_ids),
-            buf.signs,
-            head_dim=spec.head_dim,
-            bits=spec.v_bits,
-            dtype=torch.float32,
-            codec=spec.codec,
-        )
-        sel_mask = is_sealed[:, None, None, None]
-        k_blks = torch.where(sel_mask, k_un, k_blks)
-        v_blks = torch.where(sel_mask, v_un, v_blks)
 
-    n_nz = int(nz_idx.numel())
-    tok_pos = (
-        nz_idx.long().unsqueeze(1) * SEALKV_BLOCK_SIZE
-        + torch.arange(SEALKV_BLOCK_SIZE, device=dev, dtype=torch.int64).unsqueeze(0)
-    ).reshape(n_nz * SEALKV_BLOCK_SIZE)
-    k_flat = k_blks.reshape(n_nz * SEALKV_BLOCK_SIZE, spec.num_kv_heads, spec.head_dim)
-    v_flat = v_blks.reshape(n_nz * SEALKV_BLOCK_SIZE, spec.num_kv_heads, spec.head_dim)
-    valid = tok_pos < kv_len
-    return k_flat[valid], v_flat[valid], tok_pos[valid]
+def _dense_kv_tiles(k: Tensor, v: Tensor, positions: Tensor) -> Iterator[_KVTile]:
+    """Cut dense ``[T, Hkv, D]`` keys and values into tiles."""
+    step = _TILE_BLOCKS * SEALKV_BLOCK_SIZE
+    for start in range(0, int(positions.shape[0]), step):
+        tile = slice(start, start + step)
+        yield _KVTile(k[tile], v[tile], positions[tile])
 
 
 def _hot_partial_for_rows(
     q_intra: Tensor,
-    k_hot: Tensor,
-    v_hot: Tensor,
-    tok_pos: Tensor,
+    tiles: Iterable[_KVTile],
     row_pos: Tensor,
     *,
     scale: float,
@@ -2541,13 +2546,13 @@ def _hot_partial_for_rows(
     dca: DualChunkAttentionConfig | None = None,
 ) -> PartialAttentionState:
     """Compute FP32 ``PartialAttentionState`` for rows ``[R, Hq, D]`` over hot tokens."""
-    from ayaka.ops.attention_tiles import attention_partial, kv_tiles
+    from ayaka.ops.attention_tiles import attention_partial
 
     return PartialAttentionState(
         *attention_partial(
             q_intra,
             row_pos,
-            kv_tiles(k_hot, v_hot, tok_pos),
+            ((tile.k, tile.v, tile.positions) for tile in tiles),
             scale=scale,
             window=window,
             q_succ=q_succ,
@@ -2561,92 +2566,56 @@ def _hot_partial_relative(
     q: Tensor,
     rel_states: Tensor,
     rel_profile: Tensor,
-    k_hot: Tensor,
-    v_hot: Tensor,
-    tok_pos: Tensor,
+    tiles: Iterable[_KVTile],
     row_pos: Tensor,
     *,
     scale: float,
-    q_tile: int = 64,
-    k_tile: int = 256,
+    first_row: int = 0,
 ) -> PartialAttentionState:
     """Tiled GQA FP32 partial attention with relative bias ``(dist < extent)``.
 
-    Never materializes ``[R, H, T, D]``: tiles over queries and keys with branchless
-    FP32 online-softmax accumulation and keeps K/V in native KV-head layout ``[tk, Hkv, D]``.
+    Accumulates an online softmax over the tiles and never repeats keys or values across the heads
+    of a group. ``first_row`` is a lower bound of ``row_pos``: a tile whose last token is ``extent``
+    or more before it is visible to every row and has no bias, so both steps are skipped.
     """
     torch = require_torch(capability="sealkv")
     num_rows, num_heads, head_dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
-    t_hot = int(tok_pos.shape[0])
-    if num_rows == 0 or t_hot == 0:
-        return empty_partial(num_rows, num_heads, head_dim, device=q.device)
-    h_kv = int(k_hot.shape[1])
-    group_size = num_heads // h_kv
+    u, m, l_sum = empty_partial(num_rows, num_heads, head_dim, device=q.device)
+    if num_rows == 0:
+        return PartialAttentionState(u=u, m=m, l=l_sum)
     extent = int(rel_profile.shape[1])
-    tp_all = tok_pos.to(device=q.device, dtype=torch.int64)
-    rp_all = row_pos.to(device=q.device, dtype=torch.int64)
-    rel_prof_f = rel_profile.float() if extent > 0 else None
+    profile = rel_profile.float()
+    rows_at = row_pos.to(device=q.device, dtype=torch.int64)
 
-    u_out = torch.empty((num_rows, num_heads, head_dim), dtype=torch.float32, device=q.device)
-    m_out = torch.empty((num_rows, num_heads), dtype=torch.float32, device=q.device)
-    l_out = torch.empty((num_rows, num_heads), dtype=torch.float32, device=q.device)
+    for tile in tiles:
+        tokens, h_kv = int(tile.k.shape[0]), int(tile.k.shape[1])
+        group = num_heads // h_kv
+        keys, values = tile.k.float(), tile.v.float()
+        far = tile.last is not None and tile.last <= first_row - extent
+        key_at = tile.positions.to(device=q.device, dtype=torch.int64)
+        for start in range(0, num_rows, _QUERY_TILE):
+            r = slice(start, min(num_rows, start + _QUERY_TILE))
+            rows = r.stop - r.start
+            q_tile = q[r].float().reshape(rows, h_kv, group, head_dim) * scale
+            scores = torch.einsum("rhgd,thd->rhgt", q_tile, keys).reshape(rows, num_heads, tokens)
+            if not far:
+                dist = rows_at[r, None] - key_at[None, :]
+                if extent:
+                    bias = torch.nn.functional.pad(rel_states[r].float() @ profile, (0, 1))
+                    index = dist.clamp(0, extent)[:, None, :].expand(rows, num_heads, tokens)
+                    scores = scores + bias.gather(-1, index)
+                scores = scores.masked_fill((dist < 0)[:, None, :], float("-inf"))
 
-    for q0 in range(0, num_rows, q_tile):
-        q1 = min(num_rows, q0 + q_tile)
-        rq = q1 - q0
-        qf = q[q0:q1].float().reshape(rq, h_kv, group_size, head_dim) * scale
-        rp = rp_all[q0:q1, None]  # [rq, 1]
-        bias_tile = (
-            torch.nn.functional.pad(torch.matmul(rel_states[q0:q1].float(), rel_prof_f), (0, 1))
-            if rel_prof_f is not None
-            else None
-        )
-
-        m_acc = torch.full((rq, num_heads), float("-inf"), dtype=torch.float32, device=q.device)
-        l_acc = torch.zeros((rq, num_heads), dtype=torch.float32, device=q.device)
-        u_acc = torch.zeros((rq, num_heads, head_dim), dtype=torch.float32, device=q.device)
-
-        for k0 in range(0, t_hot, k_tile):
-            k1 = min(t_hot, k0 + k_tile)
-            tk = k1 - k0
-            kf = k_hot[k0:k1].float()  # [tk, h_kv, D]
-            vf = v_hot[k0:k1].float()  # [tk, h_kv, D]
-            dist = rp - tp_all[None, k0:k1]  # [rq, tk]
-            causal = dist >= 0
-
-            scores = torch.einsum("rhgd,thd->rhgt", qf, kf).reshape(rq, num_heads, tk)
-            if bias_tile is not None:
-                idx = dist.clamp(0, extent)[:, None, :].expand(rq, num_heads, tk)
-                scores = scores + bias_tile.gather(-1, idx)
-            scores = scores.masked_fill(~causal[:, None, :], float("-inf"))
-
-            m_blk = scores.amax(dim=-1)
-            fin_blk = torch.isfinite(m_blk)
-            m_new = torch.maximum(m_acc, m_blk)
-            fin_new = torch.isfinite(m_new)
-            safe_m_new = torch.where(fin_new, m_new, torch.zeros_like(m_new))
-            alpha = torch.where(
-                fin_new & torch.isfinite(m_acc),
-                (m_acc - safe_m_new).exp(),
-                torch.zeros_like(m_new),
-            )
-            w_blk = torch.where(
-                fin_blk.unsqueeze(-1),
-                (scores - safe_m_new.unsqueeze(-1)).exp(),
-                torch.zeros_like(scores),
-            )
-            u_blk = torch.einsum(
-                "rhgt,thd->rhgd", w_blk.reshape(rq, h_kv, group_size, tk), vf
-            ).reshape(rq, num_heads, head_dim)
-            u_acc = u_acc * alpha.unsqueeze(-1) + u_blk
-            l_acc = l_acc * alpha + w_blk.sum(dim=-1)
-            m_acc = torch.where(l_acc > 0.0, safe_m_new, torch.full_like(m_new, float("-inf")))
-
-        u_out[q0:q1] = u_acc
-        m_out[q0:q1] = m_acc
-        l_out[q0:q1] = l_acc
-
-    return PartialAttentionState(u=u_out, m=m_out, l=l_out)
+            maximum = torch.maximum(m[r], scores.amax(dim=-1))
+            # A tile no row sees has zero mass, also when no earlier tile was visible.
+            safe = maximum.masked_fill(maximum == float("-inf"), 0.0)
+            alpha = (m[r] - safe).exp()
+            weights = (scores - safe.unsqueeze(-1)).exp()
+            summed = torch.einsum("rhgt,thd->rhgd", weights.unflatten(1, (h_kv, group)), values)
+            u[r] = alpha.unsqueeze(-1) * u[r] + summed.reshape(rows, num_heads, head_dim)
+            l_sum[r] = alpha * l_sum[r] + weights.sum(dim=-1)
+            m[r] = maximum
+    return PartialAttentionState(u=u, m=m, l=l_sum)
 
 
 def _unseal_cold_groups_for_request(
@@ -2797,15 +2766,10 @@ class SealKVStepAdapter:
             hot_parts: list[PartialAttentionState] = []
             for b in range(num_reqs):
                 kv_len = int(self.kv_lengths[b].item())
-                k_h, v_h, t_h = _gather_hot_kv_for_request(
-                    self.pool, pool_idx, self.block_table[b], kv_len
-                )
                 hot_parts.append(
                     _hot_partial_for_rows(
                         q_intra[b : b + 1],
-                        k_h,
-                        v_h,
-                        t_h,
+                        _hot_kv_tiles(self.pool, pool_idx, self.block_table[b], kv_len),
                         self.row_positions[b : b + 1],
                         scale=scale,
                         window=window,
@@ -2848,18 +2812,13 @@ class SealKVStepAdapter:
             row_idx = (self.request_of_row == b).nonzero(as_tuple=False).flatten()
             if row_idx.numel() == 0:
                 continue
-            k_h, v_h, t_h = _gather_hot_kv_for_request(
-                self.pool, pool_idx, self.block_table[b], kv_len
-            )
             r_pos = self.row_positions.index_select(0, row_idx)
             q_i_b = q_intra.index_select(0, row_idx)
             q_s_b = None if q_succ is None else q_succ.index_select(0, row_idx)
             q_t_b = None if q_inter is None else q_inter.index_select(0, row_idx)
             hot_part = _hot_partial_for_rows(
                 q_i_b,
-                k_h,
-                v_h,
-                t_h,
+                _hot_kv_tiles(self.pool, pool_idx, self.block_table[b], kv_len),
                 r_pos,
                 scale=scale,
                 window=window,
@@ -3075,11 +3034,18 @@ class SealKVStepAdapter:
             rel_b = rel_states.index_select(0, row_idx)
             sinks_b = sinks.index_select(0, row_idx).float()
 
-            k_h, v_h, t_h = _gather_hot_kv_for_request(
-                self.pool, pool_idx, self.block_table[b], kv_len
+            min_p, max_p = cast(
+                "list[int]",
+                torch.stack(r_pos.aminmax()).tolist(),  # pyright: ignore[reportUnknownMemberType]
             )
             hot_part = _hot_partial_relative(
-                q_b, rel_b, rel_profile, k_h, v_h, t_h, r_pos, scale=scale
+                q_b,
+                rel_b,
+                rel_profile,
+                _hot_kv_tiles(self.pool, pool_idx, self.block_table[b], kv_len),
+                r_pos,
+                scale=scale,
+                first_row=min_p,
             )
             cold_entries = self.cold_meta[b] if b < len(self.cold_meta) else ()
             if tier is None or not cold_entries:
@@ -3087,8 +3053,6 @@ class SealKVStepAdapter:
                 out[row_idx] = finalize_partial(merged, dtype=out.dtype)
                 continue
 
-            min_p = int(r_pos.min().item())
-            max_p = int(r_pos.max().item())
             far_entries: list[tuple[int, int, int, int, int, int]] = []
             near_entries: list[tuple[int, int, int, int, int, int]] = []
             for entry in cold_entries:
@@ -3107,7 +3071,13 @@ class SealKVStepAdapter:
                 tier.groups_requested_total += near_reads
                 tier.groups_read_total += near_reads
                 near_part = _hot_partial_relative(
-                    q_b, rel_b, rel_profile, k_near, v_near, t_near, r_pos, scale=scale
+                    q_b,
+                    rel_b,
+                    rel_profile,
+                    _dense_kv_tiles(k_near, v_near, t_near),
+                    r_pos,
+                    scale=scale,
+                    first_row=min_p,
                 )
                 hot_part = merge_partials_fp32((hot_part, near_part))
 
