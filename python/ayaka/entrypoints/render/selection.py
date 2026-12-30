@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Final
 
 from ayaka.core.errors import ContextLengthError, InvalidRequestError, UnsupportedFeatureError
 from ayaka.entrypoints.render.models.hooks import select_render_hook
 from ayaka.entrypoints.render.reasoning import ThinkingRequest, resolve_thinking
-from ayaka.entrypoints.render.thinking import detect_thinking_policy
+from ayaka.entrypoints.render.thinking import ReasoningEffortPolicy, detect_thinking_policy
 from ayaka.multimodal.tokens import expand_image_placeholders
 from ayaka.tokenizers.contracts import EncodeOptions, RenderedInput, TemplateData
 
@@ -24,6 +24,9 @@ if TYPE_CHECKING:
     from ayaka.tokenizers.service import TokenizerService
 
 __all__ = ["PromptRenderer", "RenderRequest", "RenderedChat"]
+
+#: The boolean template kwargs that clients use to switch thinking.
+_TOGGLES: Final = ("enable_thinking", "thinking")
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,12 +57,32 @@ class RenderedChat:
     conversation: Conversation | None = None
 
 
+def _toggle_as_effort(
+    policy: ThinkingPolicy, thinking: ThinkingRequest | None, explicit: Mapping[str, object]
+) -> ThinkingRequest | None:
+    """``thinking`` with a boolean template kwarg applied, for a template that reads a level.
+
+    Clients send ``enable_thinking`` to every model. A template with ``reasoning_effort`` ignores
+    it, so the model would go on thinking while the parser is told that it does not. An effort the
+    client names, in either place, wins.
+    """
+    if not isinstance(policy, ReasoningEffortPolicy) or "reasoning_effort" in explicit:
+        return thinking
+    if thinking is not None and thinking.effort is not None:
+        return thinking
+    for key in _TOGGLES:
+        value = explicit.get(key)
+        if isinstance(value, bool):
+            return replace(thinking or ThinkingRequest(), enabled=value)
+    return thinking
+
+
 def _apply_explicit_kwargs_override(
     explicit: Mapping[str, object],
     thinking_enabled: bool | None,
     force_reasoning: bool | None,
 ) -> tuple[bool | None, bool | None]:
-    for key in ("enable_thinking", "thinking"):
+    for key in _TOGGLES:
         if key in explicit and isinstance(explicit[key], bool):
             val = explicit[key]
             if val is False:
@@ -157,14 +180,18 @@ class PromptRenderer:
 
         resolved = resolve_thinking(
             self._policy,
-            request.thinking,
+            _toggle_as_effort(self._policy, request.thinking, request.chat_template_kwargs),
             named_tool_choice=request.named_tool_choice,
         )
         merged_kwargs: dict[str, object] = dict(resolved.template_kwargs)
         merged_kwargs.update(request.chat_template_kwargs)
 
+        explicit = request.chat_template_kwargs
+        if isinstance(self._policy, ReasoningEffortPolicy):
+            # Such a template reads no toggle: `resolved` already carries what it asked for.
+            explicit = {key: value for key, value in explicit.items() if key not in _TOGGLES}
         thinking_enabled, force_reasoning = _apply_explicit_kwargs_override(
-            request.chat_template_kwargs,
+            explicit,
             resolved.enabled,
             resolved.force_reasoning,
         )
