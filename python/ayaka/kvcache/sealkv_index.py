@@ -33,7 +33,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Literal
 
 from ayaka.kvcache.sealkv import (
-    SEALKV_SUPPORTED_HEAD_DIMS,
     SealKVSpec,
     sealkv_record_bytes,
     sealkv_unseal_reference,
@@ -41,6 +40,7 @@ from ayaka.kvcache.sealkv import (
 from ayaka.kvcache.sealkv_tiered_memory import (
     SEALKV_TIERED_GROUP_BLOCKS,
     SEALKV_TIERED_GROUP_TOKENS,
+    sealkv_tiered_entry_bytes,
 )
 from ayaka.ops.sealkv_tiered import (
     PartialAttentionState,
@@ -73,7 +73,7 @@ __all__ = [
     "sealkv_tiered_slab_decode_reference",
 ]
 
-type GuardPolicy = Literal["certified", "calibrated"]
+type GuardPolicy = Literal["certified", "certified_mass", "certified_tail", "calibrated"]
 type ReadMode = Literal["full", "guard", "tail", "drop"]
 type IndexLayout = Literal["compact", "tail", "guard_box4"]
 
@@ -83,16 +83,17 @@ SEALKV_TIERED_FLAG_HAS_BOX4: Final[int] = 2
 
 def sealkv_tiered_index_entry_bytes(head_dim: int, layout: IndexLayout = "guard_box4") -> int:
     """Return 16-byte-aligned binary ABI size of one ``(layer, kv_head, slot)`` index entry."""
-    if head_dim not in SEALKV_SUPPORTED_HEAD_DIMS:
-        raise ValueError(f"head_dim={head_dim} not in {sorted(SEALKV_SUPPORTED_HEAD_DIMS)}")
-    q = head_dim // 2
-    if layout == "compact":
-        return 2 * q + 16
-    if layout == "tail":
-        return 3 * q + 32
-    if layout == "guard_box4":
-        return 4 * q + 32
-    raise ValueError(f"unknown index layout {layout!r}")
+    return sealkv_tiered_entry_bytes(head_dim, layout)
+
+
+def _mask_partial_heads(part: PartialAttentionState, active_q: Tensor) -> PartialAttentionState:
+    """Keep ``part`` on query heads where ``active_q`` is True and zero inactive heads."""
+    torch = require_torch(capability="sealkv_tiered")
+    return PartialAttentionState(
+        u=torch.where(active_q.unsqueeze(-1), part.u, torch.zeros_like(part.u)),
+        m=torch.where(active_q, part.m, torch.full_like(part.m, float("-inf"))),
+        l=torch.where(active_q, part.l, torch.zeros_like(part.l)),
+    )
 
 
 def _l2_norm(x: Tensor, *, keepdim: bool = False) -> Tensor:
@@ -202,6 +203,8 @@ class GuardDecision:
     """Result of evaluating the certified or calibrated SealKV Tiered guard."""
 
     passed: bool
+    passed_q: Tensor  # [batch, Hq] per-query-head pass mask
+    use_tail_q: Tensor  # [batch, Hq] query heads authorized to merge tail_partial
     mass_hi: Tensor  # [batch, Hq] certified worst-case missing mass
     err_tail_hi: Tensor | None  # [batch, Hq] certified L2 output error bound for tail
     est_miss: Tensor  # [batch, Hq] calibrated rank-estimated missing mass
@@ -210,7 +213,11 @@ class GuardDecision:
 
 @dataclass(frozen=True, slots=True)
 class TieredAttendStats:
-    """Telemetry recorded by one tiered SealKV Tiered decode/attention step."""
+    """Telemetry recorded by one tiered SealKV Tiered decode/attention step.
+
+    ``max_mass_hi``, ``max_est_miss``, and ``max_err_tail_hi`` reflect the final
+    post-fallback state; ``pre_fallback_*`` retain the last pre-fallback evaluation.
+    """
 
     mode: ReadMode
     guard_policy: GuardPolicy
@@ -224,6 +231,9 @@ class TieredAttendStats:
     max_mass_hi: float
     max_est_miss: float
     max_err_tail_hi: float | None
+    pre_fallback_max_mass_hi: float = 0.0
+    pre_fallback_max_est_miss: float = 0.0
+    pre_fallback_max_err_tail_hi: float | None = None
 
 
 class GroupIndexPool:
@@ -775,9 +785,19 @@ class GroupIndexPool:
         *,
         guard_policy: GuardPolicy,
         eps: float,
+        eps_tail: float | None = None,
         decoded: dict[str, Tensor] | None = None,
     ) -> GuardDecision:
-        """Evaluate certified (Box4 ∩ Sphere + Tail-V) and calibrated missing-mass guards.
+        """Evaluate certified (Box4 ∩ Sphere / Tail-V) and calibrated missing-mass guards.
+
+        - ``"certified_mass"``: requires ``mass_hi <= eps`` (dimensionless probability mass)
+          on every query head and never merges ``tail_partial``.
+        - ``"certified_tail"``: requires ``err_tail_hi <= eps_tail`` (L2 output error,
+          defaulting ``eps_tail = eps``) on a tail-capable layout and merges ``tail_partial``.
+        - ``"certified"``: passes a query head if ``mass_hi <= eps`` OR (when tail is
+          available) ``err_tail_hi <= eps_tail``, and merges ``tail_partial`` only on missed
+          heads where ``err_tail_hi <= eps_tail`` is actually certified.
+        - ``"calibrated"``: heuristic ``est_miss <= eps`` (diagnostic/shadow mode).
 
         Args:
             selected_mask_kv: ``[batch, Hkv, M]`` bool mask of groups already included in
@@ -789,6 +809,14 @@ class GroupIndexPool:
         group_size = num_heads // h_kv
         slots_dev = candidate_slots.to(device=self._device, dtype=torch.int32)
 
+        if guard_policy == "certified_tail" and not self.has_tail:
+            raise ValueError(
+                "guard_policy='certified_tail' requires an index layout with tail statistics"
+            )
+        tail_limit = eps if eps_tail is None else float(require_number(eps_tail, "eps_tail"))
+        if tail_limit < 0.0:
+            raise ValueError(f"eps_tail must be >= 0, got {tail_limit}")
+
         valid_kv = (slots_dev[:, None, :] > 0) & (selection.tok_counts > 0)
         missed_kv = valid_kv & (~selected_mask_kv)  # [B, Hkv, M]
         missed_q = missed_kv.repeat_interleave(group_size, dim=1)  # [B, Hq, M]
@@ -796,8 +824,12 @@ class GroupIndexPool:
         # Nothing missed -> trivially exact!
         if not bool(missed_q.any().item()):
             zeros = torch.zeros((batch, num_heads), dtype=torch.float32, device=self._device)
+            all_pass = torch.ones((batch, num_heads), dtype=torch.bool, device=self._device)
+            no_tail = torch.zeros((batch, num_heads), dtype=torch.bool, device=self._device)
             return GuardDecision(
                 passed=True,
+                passed_q=all_pass,
+                use_tail_q=no_tail,
                 mass_hi=zeros,
                 err_tail_hi=zeros if self.has_tail else None,
                 est_miss=zeros,
@@ -894,21 +926,37 @@ class GroupIndexPool:
             z_full_lo = (z_s_sh + w_lo_sh.sum(dim=-1)).clamp_min(1e-30)
             err_tail_hi = num_err / z_full_lo
 
+        has_missed_head = missed_q.any(dim=-1)
+        mass_ok = torch.isfinite(mass_hi) & (mass_hi <= eps)
+        tail_ok = (
+            torch.isfinite(err_tail_hi) & (err_tail_hi <= tail_limit)
+            if err_tail_hi is not None
+            else torch.zeros_like(mass_ok)
+        )
+
         if guard_policy == "calibrated":
-            metric = est_miss
-            passed = bool(torch.isfinite(metric).all().item() and float(metric.max().item()) <= eps)
+            passed_q = torch.isfinite(est_miss) & (est_miss <= eps)
+            use_tail_q = (
+                passed_q & has_missed_head
+                if tail_partial is not None
+                else torch.zeros_like(passed_q)
+            )
+        elif guard_policy == "certified_mass":
+            passed_q = mass_ok
+            use_tail_q = torch.zeros_like(passed_q)
+        elif guard_policy == "certified_tail":
+            passed_q = tail_ok
+            use_tail_q = tail_ok & has_missed_head
         else:
-            # Certified policy: pass if EITHER certified missing mass <= eps OR (when tail is
-            # available) certified L2 tail output error <= eps!
-            mass_ok = torch.isfinite(mass_hi) & (mass_hi <= eps)
-            if err_tail_hi is not None:
-                tail_ok = torch.isfinite(err_tail_hi) & (err_tail_hi <= eps)
-                passed = bool((mass_ok | tail_ok).all().item())
-            else:
-                passed = bool(mass_ok.all().item())
+            passed_q = mass_ok | tail_ok
+            use_tail_q = tail_ok & has_missed_head
+
+        passed = bool(passed_q.all().item())
 
         return GuardDecision(
             passed=passed,
+            passed_q=passed_q,
+            use_tail_q=use_tail_q,
             mass_hi=mass_hi,
             err_tail_hi=err_tail_hi,
             est_miss=est_miss,
@@ -1095,6 +1143,7 @@ class TieredSealKVExecutor:
         mode: ReadMode = "guard",
         guard_policy: GuardPolicy = "calibrated",
         eps: float = 0.05,
+        eps_tail: float | None = None,
         sinks: Tensor | None = None,
         escalation_multipliers: Sequence[int] = (1, 2, 4),
         q_succ: Tensor | None = None,
@@ -1220,27 +1269,44 @@ class TieredSealKVExecutor:
             selected_mask_kv,
             guard_policy=guard_policy,
             eps=eps_val,
+            eps_tail=eps_tail,
             decoded=decoded_index,
         )
 
-        if mode == "drop":
-            merged = merge_partials_fp32((kept_state,), sinks=sinks)
-            return finalize_partial(merged, dtype=q.dtype), TieredAttendStats(
+        def _make_stats(
+            final_d: GuardDecision,
+            pre_d: GuardDecision,
+            *,
+            esc: int,
+            fallback: bool,
+        ) -> TieredAttendStats:
+            return TieredAttendStats(
                 mode=mode,
                 guard_policy=guard_policy,
                 groups_total=m_cnt,
                 groups_read_max=int(selected_mask_kv.sum(-1).max().item()),
                 groups_requested_total=requested,
                 groups_read_total=int(selected_mask_kv.sum().item()),
-                escalations=0,
-                full_fallback=False,
-                max_mass_hi=float(decision.mass_hi.max().item()),
-                max_est_miss=float(decision.est_miss.max().item()),
+                escalations=esc,
+                full_fallback=fallback,
+                max_mass_hi=float(final_d.mass_hi.max().item()),
+                max_est_miss=float(final_d.est_miss.max().item()),
                 max_err_tail_hi=(
-                    float(decision.err_tail_hi.max().item())
-                    if decision.err_tail_hi is not None
+                    float(final_d.err_tail_hi.max().item())
+                    if final_d.err_tail_hi is not None
                     else None
                 ),
+                pre_fallback_max_mass_hi=float(pre_d.mass_hi.max().item()),
+                pre_fallback_max_est_miss=float(pre_d.est_miss.max().item()),
+                pre_fallback_max_err_tail_hi=(
+                    float(pre_d.err_tail_hi.max().item()) if pre_d.err_tail_hi is not None else None
+                ),
+            )
+
+        if mode == "drop":
+            merged = merge_partials_fp32((kept_state,), sinks=sinks)
+            return finalize_partial(merged, dtype=q.dtype), _make_stats(
+                decision, decision, esc=0, fallback=False
             )
 
         if mode == "tail":
@@ -1250,22 +1316,8 @@ class TieredSealKVExecutor:
                 else (kept_state,)
             )
             merged = merge_partials_fp32(parts, sinks=sinks)
-            return finalize_partial(merged, dtype=q.dtype), TieredAttendStats(
-                mode=mode,
-                guard_policy=guard_policy,
-                groups_total=m_cnt,
-                groups_read_max=int(selected_mask_kv.sum(-1).max().item()),
-                groups_requested_total=requested,
-                groups_read_total=int(selected_mask_kv.sum().item()),
-                escalations=0,
-                full_fallback=False,
-                max_mass_hi=float(decision.mass_hi.max().item()),
-                max_est_miss=float(decision.est_miss.max().item()),
-                max_err_tail_hi=(
-                    float(decision.err_tail_hi.max().item())
-                    if decision.err_tail_hi is not None
-                    else None
-                ),
+            return finalize_partial(merged, dtype=q.dtype), _make_stats(
+                decision, decision, esc=0, fallback=False
             )
 
         # Mode "guard": iterative escalation B -> 2B -> 4B -> full (never re-reads read groups!)
@@ -1282,13 +1334,7 @@ class TieredSealKVExecutor:
         )
 
         def _failed_kv_mask(dec: GuardDecision) -> Tensor:
-            if guard_policy == "calibrated":
-                ok_q = torch.isfinite(dec.est_miss) & (dec.est_miss <= eps_val)
-            else:
-                ok_q = torch.isfinite(dec.mass_hi) & (dec.mass_hi <= eps_val)
-                if dec.err_tail_hi is not None:
-                    ok_q = ok_q | (torch.isfinite(dec.err_tail_hi) & (dec.err_tail_hi <= eps_val))
-            return (~ok_q).reshape(batch, h_kv, group_size).any(dim=2)  # [B, Hkv]
+            return (~dec.passed_q).reshape(batch, h_kv, group_size).any(dim=2)  # [B, Hkv]
 
         if not decision.passed:
             for mult in escalation_multipliers:
@@ -1333,11 +1379,21 @@ class TieredSealKVExecutor:
                     selected_mask_kv,
                     guard_policy=guard_policy,
                     eps=eps_val,
+                    eps_tail=eps_tail,
                     decoded=decoded_index,
                 )
                 if decision.passed:
                     break
 
+        def _merge_with_gated_tail(
+            state: PartialAttentionState, dec: GuardDecision
+        ) -> PartialAttentionState:
+            if dec.tail_partial is not None and bool(dec.use_tail_q.any().item()):
+                gated_tail = _mask_partial_heads(dec.tail_partial, dec.use_tail_q)
+                return merge_partials_fp32((state, gated_tail), sinks=sinks)
+            return merge_partials_fp32((state,), sinks=sinks)
+
+        pre_fallback_dec = decision
         if not decision.passed:
             # Final fallback: read remaining unread groups ONLY for still-failed KV heads!
             failed_kv = _failed_kv_mask(decision)
@@ -1361,7 +1417,7 @@ class TieredSealKVExecutor:
                 selected_mask_kv = selected_mask_kv | rem_mask_kv
                 groups_read = int(selected_mask_kv.sum(dim=-1).max().item())
                 full_fallback = True
-            # Passed KV heads keep tail_partial; failed heads now have 0 missed groups!
+            # Passed KV heads keep certified tail_partial; failed heads now have 0 missed groups!
             final_dec = self._index.evaluate_guard(
                 layer_idx,
                 slots_dev,
@@ -1370,38 +1426,15 @@ class TieredSealKVExecutor:
                 selected_mask_kv,
                 guard_policy=guard_policy,
                 eps=eps_val,
+                eps_tail=eps_tail,
                 decoded=decoded_index,
             )
-            parts = (
-                (kept_state, final_dec.tail_partial)
-                if final_dec.tail_partial is not None
-                else (kept_state,)
-            )
-            merged = merge_partials_fp32(parts, sinks=sinks)
+            merged = _merge_with_gated_tail(kept_state, final_dec)
+            report_dec = final_dec
         else:
-            # Guard passed! When tail compensation is present, include tail_partial so diffuse
-            # heads enjoy mean-V accuracy!
-            parts = (
-                (kept_state, decision.tail_partial)
-                if decision.tail_partial is not None
-                else (kept_state,)
-            )
-            merged = merge_partials_fp32(parts, sinks=sinks)
+            merged = _merge_with_gated_tail(kept_state, decision)
+            report_dec = decision
 
-        return finalize_partial(merged, dtype=q.dtype), TieredAttendStats(
-            mode=mode,
-            guard_policy=guard_policy,
-            groups_total=m_cnt,
-            groups_read_max=int(selected_mask_kv.sum(-1).max().item()),
-            groups_requested_total=requested,
-            groups_read_total=int(selected_mask_kv.sum().item()),
-            escalations=escalations,
-            full_fallback=full_fallback,
-            max_mass_hi=float(decision.mass_hi.max().item()),
-            max_est_miss=float(decision.est_miss.max().item()),
-            max_err_tail_hi=(
-                float(decision.err_tail_hi.max().item())
-                if decision.err_tail_hi is not None
-                else None
-            ),
+        return finalize_partial(merged, dtype=q.dtype), _make_stats(
+            report_dec, pre_fallback_dec, esc=escalations, fallback=full_fallback
         )

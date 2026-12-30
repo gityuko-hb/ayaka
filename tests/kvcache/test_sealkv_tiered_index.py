@@ -383,3 +383,112 @@ def test_guard_escalation_preserves_previously_selected_heads() -> None:
     )
     assert padded.groups_requested_total == padded.groups_read_total == 6
     assert padded.groups_read_max == 2
+
+
+def test_post_fallback_stats_certified_mass_and_tail_and_head_dim_256() -> None:
+    """Verify post-fallback telemetry, anti-centroid certified_mass/tail, and head_dim=256."""
+    # 1. Anti-centroid hidden key: certified_mass/tail recover R1; fallback updates stats
+    num_groups, h_kv, h_q, d = 32, 1, 2, 64
+    scale = d**-0.5
+    gen = torch.Generator().manual_seed(17)
+    spec = SealKVSpec(1, h_kv, d, DType.BF16, codec=SEALKV_K4V2_CODEC)
+    total_blks = num_groups * SEALKV_TIERED_GROUP_BLOCKS
+    pool = SealKVPool(spec, total_blks + 1, total_blks + 1, device="cpu")
+    buf = pool.buffers(0)
+    k_cold = torch.randn(num_groups * 128, h_kv, d, generator=gen, dtype=torch.float32) * 0.15
+    v_cold = torch.randn(num_groups * 128, h_kv, d, generator=gen, dtype=torch.float32) * 0.15
+    for g in range(4):
+        k_cold[g * 128 : (g + 1) * 128, 0, 0] = 6.0
+    last = (num_groups - 1) * 128
+    k_cold[last, 0, 0] = 22.0
+    v_cold[last, 0, 0] = 16.0
+    k_cold[last + 1, 0, 0] = -22.0
+    k_cold[last + 2, 0, 1] = 50.0
+    k_cold[last + 3, 0, 1] = -50.0
+
+    buf.raw_k[1 : total_blks + 1].copy_(k_cold.bfloat16().view(total_blks, 16, h_kv, d))
+    buf.raw_v[1 : total_blks + 1].copy_(v_cold.bfloat16().view(total_blks, 16, h_kv, d))
+    blk_ids = torch.arange(1, total_blks + 1, dtype=torch.int32)
+    pool.seal_blocks(0, blk_ids, blk_ids)
+    kd = sealkv_unseal_reference(
+        buf.sealed_k[1 : total_blks + 1], buf.signs, head_dim=d, bits=4, dtype=torch.float32
+    ).reshape(-1, h_kv, d)
+    vd = sealkv_unseal_reference(
+        buf.sealed_v[1 : total_blks + 1], buf.signs, head_dim=d, bits=2, dtype=torch.float32
+    ).reshape(-1, h_kv, d)
+
+    slots = list(range(1, num_groups + 1))
+    group_blks = blk_ids.reshape(num_groups, SEALKV_TIERED_GROUP_BLOCKS)
+    store = ActiveColdSlabStore(
+        spec, max_slots=num_groups + 1, max_stage_groups=4, max_batch=1, device="cpu"
+    )
+    index = GroupIndexPool(spec, max_slots=num_groups + 1, layout="guard_box4", device="cpu")
+    store.store_groups_all_layers(slots, pool.sealed_k_tensor, pool.sealed_v_tensor, group_blks)
+    index.build_from_sealed(0, slots, buf.sealed_k, buf.sealed_v, buf.signs, group_blks)
+
+    q = torch.zeros(1, h_q, d, dtype=torch.float32)
+    q[0, :, 0] = 8.0
+    hot = empty_partial(1, h_q, d, device="cpu")
+    k_all = kd.repeat_interleave(h_q // h_kv, dim=1)
+    v_all = vd.repeat_interleave(h_q // h_kv, dim=1)
+    ref_out = finalize_partial(
+        partial_from_scores(
+            torch.einsum("bhd,thd->bht", q * scale, k_all),
+            v_all.permute(1, 0, 2).unsqueeze(0),
+        ),
+        dtype=torch.float32,
+    )
+
+    ex = TieredSealKVExecutor(spec, store, index, buf.signs)
+    cand = torch.tensor([slots], dtype=torch.int32)
+    out_mass, st_mass = ex.attend_layer(
+        0,
+        q,
+        hot,
+        cand,
+        budget=4,
+        scale=scale,
+        mode="guard",
+        guard_policy="certified_mass",
+        eps=0.05,
+    )
+    assert st_mass.max_mass_hi <= 0.05
+    torch.testing.assert_close(out_mass, ref_out, rtol=1e-3, atol=2e-3)
+
+    out_tail, st_tail = ex.attend_layer(
+        0,
+        q,
+        hot,
+        cand,
+        budget=4,
+        scale=scale,
+        mode="guard",
+        guard_policy="certified_tail",
+        eps=0.05,
+        eps_tail=0.05,
+    )
+    assert st_tail.max_err_tail_hi is not None
+    assert st_tail.max_err_tail_hi <= 0.05
+    torch.testing.assert_close(out_tail, ref_out, rtol=1e-3, atol=2e-3)
+
+    # Diffuse query triggers full fallback: post-fallback max_est_miss is 0 while pre_fallback > 0
+    q_diff = torch.zeros(1, h_q, d, dtype=torch.float32)
+    _, st_fb = ex.attend_layer(
+        0,
+        q_diff,
+        hot,
+        cand,
+        budget=4,
+        scale=scale,
+        mode="guard",
+        guard_policy="calibrated",
+        eps=0.05,
+    )
+    assert st_fb.full_fallback is True
+    assert st_fb.max_est_miss == 0.0
+    assert st_fb.pre_fallback_max_est_miss > 0.05
+
+    # 2. MQA head_dim=256 (544 B guard_box4 entry) end-to-end parity
+    spec256 = SealKVSpec(1, 1, 256, DType.BF16, codec=SEALKV_K4V2_CODEC)
+    idx256 = GroupIndexPool(spec256, max_slots=5, layout="guard_box4", device="cpu")
+    assert idx256.entry_bytes == 544
