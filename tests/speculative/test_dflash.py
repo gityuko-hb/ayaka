@@ -197,6 +197,53 @@ def test_engine_dflash_matches_plain_generation(
         assert spec_llm.engine.runner.proposer is not None
 
 
+def test_plan_engine_dflash_context_cap_auto_max_running_prices_all_slots(
+    tmp_path: Path,
+) -> None:
+    from ayaka.models.dflash import (
+        DFlashConfig,
+        describe_dflash_bytes,
+        describe_dflash_kv_bytes_per_token,
+    )
+
+    target_dir = tmp_path / "target"
+    draft_dir = tmp_path / "draft"
+    cfg = llama_config(num_layers=3, vocab_size=260)
+    write_llama(target_dir, llama_state(cfg, seed=19), cfg)
+    _write_tiny_dflash(draft_dir, cfg, block_size=5, mask_token_id=3)
+
+    dflash_cfg_obj = DFlashConfig.from_directory(draft_dir)
+    weights_only = describe_dflash_bytes(dflash_cfg_obj, dtype=DType.FP32)
+    kv_per_tok = describe_dflash_kv_bytes_per_token(dflash_cfg_obj, dtype=DType.FP32)
+    cap = 8
+
+    auto_cfg = EngineConfig(
+        source=ModelSourceConfig(str(target_dir), offline=True),
+        cache=CacheConfig(block_size=4, num_blocks=None),
+        scheduler=SchedulerConfig(max_running=None),
+        speculative=SpeculativeConfig(
+            enabled=True,
+            method="dflash",
+            draft_model=str(draft_dir),
+            max_draft_tokens=4,
+            draft_context_cap=cap,
+        ),
+    )
+    auto_plan = plan_engine(auto_cfg)
+    assert auto_plan.max_running > 1
+    expected_draft = weights_only + auto_plan.max_running * cap * kv_per_tok
+    assert auto_plan.budget.draft_bytes == expected_draft
+
+    explicit_cfg = EngineConfig(
+        source=auto_cfg.source,
+        cache=auto_cfg.cache,
+        scheduler=SchedulerConfig(max_running=auto_plan.max_running),
+        speculative=auto_cfg.speculative,
+    )
+    explicit_plan = plan_engine(explicit_cfg)
+    assert explicit_plan.budget.draft_bytes == expected_draft
+
+
 def _generate_tokens(cfg: EngineConfig, prompts: list[tuple[int, ...]]) -> list[tuple[int, ...]]:
     outs: list[tuple[int, ...]] = []
     llm = LLM.from_config(cfg)

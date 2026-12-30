@@ -153,3 +153,95 @@ def test_gemma4_matches_transformers_tiny_cpu() -> None:
         hidden = _run_paged(ours, tokens, chunk=3)
         actual = ours.compute_logits(hidden)
     torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.unit
+def test_gemma4_attention_k_eq_v_omits_full_v_proj_and_matches_chunked_prefill() -> None:
+    raw = _tiny_gemma4_config()
+    raw["text_config"]["num_key_value_heads"] = 2
+    raw["text_config"]["num_global_key_value_heads"] = 1
+    raw["text_config"]["attention_k_eq_v"] = True
+    cfg = ModelConfig.from_hf_config(raw)
+    ops = load_backend(["torch"], device="cpu", dtype=DType.FP32)
+    model = Gemma4ForConditionalGeneration(cfg, ops=ops, dtype=DType.FP32)
+
+    # Non-shared sliding layers (0, 2) keep v_proj; non-shared full layers (1, 3) omit v_proj.
+    layers: Any = model.layers
+    assert layers[0].attn.v_proj is not None
+    assert layers[2].attn.v_proj is not None
+    assert layers[1].attn.v_proj is None
+    assert layers[3].attn.v_proj is None
+    spec_names = {spec.name for spec in model.checkpoint_specs()}
+    assert "layers.0.attn.v_proj.weight" in spec_names
+    assert "layers.2.attn.v_proj.weight" in spec_names
+    assert "layers.1.attn.v_proj.weight" not in spec_names
+    assert "layers.3.attn.v_proj.weight" not in spec_names
+
+    groups = model.kv_specs(block_size=4, layout=KVLayoutKind.NHD)
+    assert groups[0].spec.num_kv_heads == 2
+    assert groups[1].spec.num_kv_heads == 1
+
+    torch.manual_seed(31)
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if "scalar" in name or "norm" in name:
+                param.fill_(1.0)
+            else:
+                param.normal_(0.0, 0.2)
+    tokens = torch.tensor([1, 4, 9, 12, 17, 25, 31, 42, 50], dtype=torch.int64)
+    full_h = _run_paged(model, tokens, chunk=None)
+    chunk_h = _run_paged(model, tokens, chunk=3)
+    torch.testing.assert_close(full_h, chunk_h, rtol=1e-5, atol=1e-5)
+
+    # When attention_k_eq_v=False, HF ignores num_global_key_value_heads on full layers.
+    raw_off = _tiny_gemma4_config()
+    raw_off["text_config"]["num_key_value_heads"] = 2
+    raw_off["text_config"]["num_global_key_value_heads"] = 1
+    raw_off["text_config"]["attention_k_eq_v"] = False
+    model_off = Gemma4ForConditionalGeneration(
+        ModelConfig.from_hf_config(raw_off), ops=ops, dtype=DType.FP32
+    )
+    layers_off: Any = model_off.layers
+    assert layers_off[1].attn.v_proj is not None
+    assert model_off.kv_specs(block_size=4, layout=KVLayoutKind.NHD)[1].spec.num_kv_heads == 2
+
+
+@pytest.mark.integration
+def test_gemma4_k_eq_v_matches_transformers_tiny_cpu() -> None:
+    transformers: Any = pytest.importorskip("transformers")
+    raw = _tiny_gemma4_config()
+    raw["text_config"]["num_key_value_heads"] = 2
+    raw["text_config"]["num_global_key_value_heads"] = 1
+    raw["text_config"]["attention_k_eq_v"] = True
+    tc = dict(raw["text_config"])
+    tc["attn_implementation"] = "eager"
+    hf_text_cfg = transformers.Gemma4TextConfig(**tc)
+    ref = transformers.Gemma4ForCausalLM(hf_text_cfg).float().eval()
+    torch.manual_seed(29)
+    with torch.no_grad():
+        for name, param in ref.named_parameters():
+            if "scalar" in name:
+                param.fill_(0.85)
+            elif "norm" in name:
+                param.normal_(1.0, 0.1)
+            else:
+                param.normal_(0.0, 0.15)
+        for name, buf in ref.named_buffers():
+            if "layer_scalar" in name:
+                buf.fill_(0.85)
+
+    state = dict(ref.state_dict())
+    assert "model.layers.1.self_attn.v_proj.weight" not in state
+    assert "model.layers.3.self_attn.v_proj.weight" not in state
+
+    cfg = ModelConfig.from_hf_config(raw)
+    ops = load_backend(["torch"], device="cpu", dtype=DType.FP32)
+    ours = Gemma4ForConditionalGeneration(cfg, ops=ops, dtype=DType.FP32)
+    load_hf_state(ours, state)
+
+    tokens = torch.tensor([3, 8, 19, 27, 45, 52, 6, 11], dtype=torch.int64)
+    with torch.no_grad():
+        expected = ref(input_ids=tokens[None]).logits[0]
+        hidden = _run_paged(ours, tokens, chunk=3)
+        actual = ours.compute_logits(hidden)
+    torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)

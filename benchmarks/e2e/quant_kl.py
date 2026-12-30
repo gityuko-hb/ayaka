@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import argparse
 import gc
-import statistics
+import json
 import sys
 import time
 from pathlib import Path
@@ -82,12 +82,169 @@ PROMPTS = (
 )
 
 
-def _prompt_ids(directory: Path) -> list[list[int]]:
+def select_long_range_critical_mask(
+    attn_weights: torch.Tensor,
+    *,
+    local_window: int,
+    mass_threshold: float = 0.5,
+    query_positions: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Identify tokens whose R0 attention places >= ``mass_threshold`` beyond ``local_window``.
+
+    Args:
+        attn_weights: ``[..., seq_q, seq_k]`` float attention probabilities (row-normalized).
+            Leading head/layer dimensions (if present) are averaged before thresholding.
+        local_window: Distance threshold in tokens (e.g. 4096) separating local vs remote keys.
+        mass_threshold: Minimum remote attention mass in ``(0, 1]`` to classify as critical.
+        query_positions: Optional ``[seq_q]`` absolute token positions (defaults to the trailing
+            ``seq_q`` positions of ``[0 .. seq_k - 1]``).
+
+    Returns:
+        ``[seq_q]`` boolean mask of long-range critical token positions.
+    """
+    if local_window < 0:
+        raise ValueError(f"local_window must be >= 0, got {local_window}")
+    if not 0.0 < mass_threshold <= 1.0:
+        raise ValueError(f"mass_threshold must be in (0, 1], got {mass_threshold}")
+    if attn_weights.ndim < 2:
+        raise ValueError(f"attn_weights must have >= 2 dims, got {attn_weights.ndim}")
+    probs = attn_weights.float()
+    if probs.ndim > 2:
+        probs = probs.reshape(-1, probs.shape[-2], probs.shape[-1]).mean(dim=0)
+    seq_q, seq_k = int(probs.shape[0]), int(probs.shape[1])
+    if query_positions is None:
+        q_pos = torch.arange(seq_k - seq_q, seq_k, device=probs.device, dtype=torch.int64)
+    else:
+        q_pos = query_positions.to(device=probs.device, dtype=torch.int64).reshape(-1)
+    k_pos = torch.arange(seq_k, device=probs.device, dtype=torch.int64)
+    is_remote = (q_pos[:, None] - k_pos[None, :]) > local_window
+    remote_mass = (probs * is_remote.float()).sum(dim=-1)
+    return remote_mass >= mass_threshold
+
+
+def _summarize_kl_slice(
+    kl: torch.Tensor,
+    entropy: torch.Tensor,
+    agree: torch.Tensor,
+    top5_overlap: torch.Tensor,
+    margin_flip: torch.Tensor,
+) -> dict[str, float]:
+    n = int(kl.numel())
+    if n == 0:
+        return {
+            "count": 0.0,
+            "mean_kl_nats": 0.0,
+            "p50_kl_nats": 0.0,
+            "p95_kl_nats": 0.0,
+            "p99_kl_nats": 0.0,
+            "max_kl_nats": 0.0,
+            "top1_agreement": 1.0,
+            "top5_overlap": 1.0,
+            "margin_flip_rate": 0.0,
+            "mean_reference_entropy_nats": 0.0,
+        }
+    q_pts = torch.tensor([0.50, 0.95, 0.99], dtype=torch.float32, device=kl.device)
+    quantiles = torch.quantile(kl.float(), q_pts).tolist()
+    return {
+        "count": float(n),
+        "mean_kl_nats": float(kl.mean().item()),
+        "p50_kl_nats": float(quantiles[0]),
+        "p95_kl_nats": float(quantiles[1]),
+        "p99_kl_nats": float(quantiles[2]),
+        "max_kl_nats": float(kl.max().item()),
+        "top1_agreement": float(agree.float().mean().item()),
+        "top5_overlap": float(top5_overlap.float().mean().item()),
+        "margin_flip_rate": float(margin_flip.float().mean().item()),
+        "mean_reference_entropy_nats": float(entropy.mean().item()),
+    }
+
+
+def compute_long_range_kl_metrics(
+    ref_logprobs: torch.Tensor,
+    cand_logprobs: torch.Tensor,
+    *,
+    long_range_mask: torch.Tensor | None = None,
+) -> dict[str, Any]:
+    """Compute distribution KL quantiles, top-k stability, and long-range critical token KL.
+
+    Args:
+        ref_logprobs: ``[N, vocab]`` float32 log-probabilities under R0 reference.
+        cand_logprobs: ``[N, vocab]`` float32 log-probabilities under candidate (R1/R2/R3).
+        long_range_mask: Optional ``[N]`` bool mask flagging tokens whose R0 attention depends
+            primarily on remote context (so easy local tokens do not dilute retrieval errors).
+    """
+    if ref_logprobs.shape != cand_logprobs.shape or ref_logprobs.ndim != 2:
+        raise ValueError(
+            f"expected matching 2-D [N, vocab] tensors, got {tuple(ref_logprobs.shape)} "
+            f"and {tuple(cand_logprobs.shape)}"
+        )
+    ref = ref_logprobs.float()
+    cand = cand_logprobs.float()
+    n_tok, vocab = int(ref.shape[0]), int(ref.shape[1])
+    probs = ref.exp()
+    kl = (probs * (ref - cand)).sum(dim=-1).clamp_min(0.0)
+    entropy = -(probs * ref).sum(dim=-1).clamp_min(0.0)
+    agree = ref.argmax(dim=-1) == cand.argmax(dim=-1)
+
+    k_top = min(5, vocab)
+    ref_topk = ref.topk(k_top, dim=-1).indices  # [N, k_top]
+    cand_topk = cand.topk(k_top, dim=-1).indices  # [N, k_top]
+    overlap = (ref_topk.unsqueeze(-1) == cand_topk.unsqueeze(-2)).any(dim=-1).float().mean(dim=-1)
+
+    if vocab >= 2:
+        ref_top2 = ref.topk(2, dim=-1).indices  # [N, 2]
+        cand_on_ref = cand.gather(1, ref_top2)
+        margin_flip = cand_on_ref[:, 0] < cand_on_ref[:, 1]
+    else:
+        margin_flip = torch.zeros((n_tok,), dtype=torch.bool, device=ref.device)
+
+    summary = _summarize_kl_slice(kl, entropy, agree, overlap, margin_flip)
+    out: dict[str, Any] = {
+        **summary,
+        "kl_per_token": kl.tolist(),
+        "entropy_per_token": entropy.tolist(),
+        "top1_agrees_per_token": agree.tolist(),
+        "margin_flips_per_token": margin_flip.tolist(),
+    }
+    if long_range_mask is not None:
+        mask = long_range_mask.to(device=ref.device, dtype=torch.bool).reshape(-1)
+        if int(mask.numel()) != n_tok:
+            raise ValueError(f"long_range_mask length {mask.numel()} != {n_tok}")
+        crit = _summarize_kl_slice(
+            kl[mask], entropy[mask], agree[mask], overlap[mask], margin_flip[mask]
+        )
+        crit["fraction"] = float(mask.float().mean().item()) if n_tok > 0 else 0.0
+        out["critical_long_range"] = crit
+    return out
+
+
+def _load_prompt_texts(prompts_file: Path | None) -> tuple[str, ...]:
+    if prompts_file is None:
+        return PROMPTS
+    raw = prompts_file.read_text(encoding="utf-8")
+    if prompts_file.suffix.lower() == ".jsonl":
+        items: list[str] = []
+        for line in raw.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            obj = json.loads(stripped)
+            items.append(str(obj["prompt"] if isinstance(obj, dict) else obj))
+        if not items:
+            raise ValueError(f"no prompts found in {prompts_file}")
+        return tuple(items)
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    if not lines:
+        raise ValueError(f"no prompts found in {prompts_file}")
+    return tuple(lines)
+
+
+def _prompt_ids(directory: Path, prompt_texts: tuple[str, ...] = PROMPTS) -> list[list[int]]:
     from transformers import AutoTokenizer
 
     tokenizer: Any = AutoTokenizer.from_pretrained(str(directory), local_files_only=True)
     rendered: list[list[int]] = []
-    for prompt in PROMPTS:
+    for prompt in prompt_texts:
         messages = [{"role": "user", "content": prompt}]
         ids = tokenizer.apply_chat_template(
             messages, add_generation_prompt=True, tokenize=True, **TEMPLATE_KWARGS
@@ -143,23 +300,35 @@ def main() -> None:
     parser.add_argument("--dtype", choices=("bf16", "fp16"), default="bf16")
     parser.add_argument("--backends", default="torch")
     parser.add_argument("--threshold", type=float, default=THRESHOLD_NATS)
+    parser.add_argument(
+        "--prompts-file",
+        type=Path,
+        default=None,
+        help=(
+            "Optional .jsonl (with 'prompt' key) or newline-delimited prompt file for "
+            "long-context KL."
+        ),
+    )
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
     threshold = float(args.threshold)
     dtype = DType.from_str(args.dtype)
     backends = tuple(args.backends.split(","))
     reference_dir, quantized_dir = Path(args.reference), Path(args.quantized)
-    prompts = _prompt_ids(reference_dir)
-    if prompts != _prompt_ids(quantized_dir):
+    prompt_texts = _load_prompt_texts(args.prompts_file)
+    prompts = _prompt_ids(reference_dir, prompt_texts)
+    if prompts != _prompt_ids(quantized_dir, prompt_texts):
         raise SystemExit("the two checkpoints render the prompts to different tokens")
 
     reference, reference_load = _first_token_logprobs(reference_dir, prompts, dtype, backends)
     quantized, quantized_load = _first_token_logprobs(quantized_dir, prompts, dtype, backends)
     if reference.shape != quantized.shape:
         raise SystemExit(f"vocabularies differ: {reference.shape} and {quantized.shape}")
-    kl = (reference.exp() * (reference - quantized)).sum(dim=-1)
-    entropy = -(reference.exp() * reference).sum(dim=-1)
-    agree = reference.argmax(dim=-1) == quantized.argmax(dim=-1)
+    metrics = compute_long_range_kl_metrics(reference, quantized)
+    kl_vals = metrics["kl_per_token"]
+    entropy_vals = metrics["entropy_per_token"]
+    agree_vals = metrics["top1_agrees_per_token"]
+    flip_vals = metrics["margin_flips_per_token"]
     per_prompt = [
         {
             "prompt": text,
@@ -167,21 +336,23 @@ def main() -> None:
             "kl_nats": float(value),
             "reference_entropy_nats": float(spread),
             "top1_agrees": bool(same),
+            "margin_flipped": bool(flipped),
             "top1_reference": int(ref),
             "top1_quantized": int(quant),
         }
-        for text, ids, value, spread, same, ref, quant in zip(
-            PROMPTS,
+        for text, ids, value, spread, same, flipped, ref, quant in zip(
+            prompt_texts,
             prompts,
-            kl.tolist(),
-            entropy.tolist(),
-            agree.tolist(),
+            kl_vals,
+            entropy_vals,
+            agree_vals,
+            flip_vals,
             reference.argmax(dim=-1).tolist(),
             quantized.argmax(dim=-1).tolist(),
             strict=True,
         )
     ]
-    mean = statistics.fmean(kl.tolist())
+    mean = float(metrics["mean_kl_nats"])
     result = {
         "benchmark": "quant_kl",
         "machine": machine(),
@@ -189,12 +360,17 @@ def main() -> None:
         "quantized": str(quantized_dir),
         "dtype": dtype.label,
         "backends": list(backends),
-        "prompts": len(PROMPTS),
+        "prompts": len(prompt_texts),
         "threshold_nats": threshold,
         "mean_kl_nats": mean,
-        "max_kl_nats": max(kl.tolist()),
-        "top1_agreement": sum(agree.tolist()) / len(PROMPTS),
-        "mean_reference_entropy_nats": statistics.fmean(entropy.tolist()),
+        "p50_kl_nats": float(metrics["p50_kl_nats"]),
+        "p95_kl_nats": float(metrics["p95_kl_nats"]),
+        "p99_kl_nats": float(metrics["p99_kl_nats"]),
+        "max_kl_nats": float(metrics["max_kl_nats"]),
+        "top1_agreement": float(metrics["top1_agreement"]),
+        "top5_overlap": float(metrics["top5_overlap"]),
+        "margin_flip_rate": float(metrics["margin_flip_rate"]),
+        "mean_reference_entropy_nats": float(metrics["mean_reference_entropy_nats"]),
         "chat_template_kwargs": TEMPLATE_KWARGS,
         "passes": mean <= threshold,
         "load_seconds": {"reference": reference_load, "quantized": quantized_load},

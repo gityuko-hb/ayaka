@@ -88,6 +88,7 @@ if TYPE_CHECKING:
     from ayaka.device.info import DeviceInfo
     from ayaka.engine.profile import StartupProfile
     from ayaka.engine.recorder import SessionRecorder
+    from ayaka.execution.runner import ModelRunner
     from ayaka.kvcache.storage.pool import KVPool, LatentKVPool, RecurrentStatePool
     from ayaka.memory.budget import BudgetPlan
     from ayaka.memory.placement import WeightPlacement
@@ -95,6 +96,7 @@ if TYPE_CHECKING:
     from ayaka.ops.backend import OpsBackend
     from ayaka.scheduler.native import NativeScheduler
     from ayaka.tokenizers.contracts import LoadedTokenizer
+    from ayaka.tokenizers.service import TokenizerService
     from ayaka.weights.quant import QuantFormat
 
 __all__ = ["STATS_LOG_INTERVAL", "EnginePlan", "build_engine", "plan_engine"]
@@ -336,11 +338,21 @@ def _draft_groups(
         dflash_cfg = DFlashConfig.from_directory(draft_dir)
         kv_per_tok = describe_dflash_kv_bytes_per_token(dflash_cfg, dtype=dtype)
         fixed = describe_dflash_bytes(dflash_cfg, dtype=dtype)
+        bytes_per_request = 0
         if spec.draft_context_cap > 0:
-            est_running = max(config.scheduler.max_running or 1, 1)
-            fixed += spec.draft_context_cap * kv_per_tok * est_running
+            if config.scheduler.max_running is not None:
+                fixed += spec.draft_context_cap * kv_per_tok * config.scheduler.max_running
+            else:
+                bytes_per_request = spec.draft_context_cap * kv_per_tok
             kv_per_tok = 0
-        return groups, (DraftCost(name="dflash", fixed_bytes=fixed, bytes_per_kv_token=kv_per_tok),)
+        return groups, (
+            DraftCost(
+                name="dflash",
+                fixed_bytes=fixed,
+                bytes_per_kv_token=kv_per_tok,
+                bytes_per_request=bytes_per_request,
+            ),
+        )
     return groups, ()
 
 
@@ -454,7 +466,39 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
     directory, model = describe_model(config.source, device, ops=ops, config_override=override)
     model_config = model.config
     quant = model.quant_format
+    if config.host_memory.mlp_vram_fraction < 1.0:
+        from ayaka.layers.ffn.dense import GatedMLP
+        from ayaka.layers.quantization.method import UNQUANTIZED
+
+        for mod in model.modules():
+            if (
+                isinstance(mod, GatedMLP)
+                and mod.gate_up_proj.bias is None
+                and mod.down_proj.bias is None
+                and (
+                    mod.gate_up_proj.method is not UNQUANTIZED
+                    or mod.down_proj.method is not UNQUANTIZED
+                )
+            ):
+                raise ConfigError(
+                    "host_memory.mlp_vram_fraction",
+                    "QUANTIZED_MLP_SPLIT_UNSUPPORTED",
+                    "mlp_vram_fraction < 1.0 is not supported for quantized GatedMLP layers; "
+                    "set mlp_vram_fraction=1.0",
+                )
     kv_codec, kv_scale = resolve_kv_codec(config)
+    is_sealkv_codec = False
+    if kv_codec != RAW_CODEC:
+        from ayaka.kvcache.sealkv import SEALKV_CODECS
+
+        is_sealkv_codec = kv_codec in SEALKV_CODECS
+    if is_sealkv_codec and not model.supports_sealkv:
+        raise ConfigError(
+            "cache.kv_dtype",
+            "SEALKV_UNSUPPORTED",
+            f"SealKV ({kv_codec}) is not supported for {model_config.architecture}; "
+            "use raw or fp8_e4m3 KV cache instead",
+        )
 
     plain_groups = model.kv_specs(
         block_size=config.cache.block_size,
@@ -466,6 +510,17 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
         raise ModelLoadError(
             f"{model_config.architecture} declared zero KV cache groups",
             context={"groups": 0},
+        )
+    if is_sealkv_codec and (
+        len(plain_groups) != 1
+        or not isinstance(plain_groups[0], KVGroup)
+        or plain_groups[0].loop_binding is not None
+    ):
+        raise ConfigError(
+            "cache.kv_dtype",
+            "SEALKV_UNSUPPORTED",
+            f"SealKV ({kv_codec}) requires a single non-looped standard KV group; "
+            f"{model_config.architecture} declared {len(plain_groups)} group(s)",
         )
     groups, draft_costs = _draft_groups(config, model_config, plain_groups, quant=quant)
     group = groups[0]
@@ -670,10 +725,7 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
         max_running=running,
         max_blocks_per_request=max_blocks,
         reserve_tokens=reserve_tokens,
-        chunk_tokens=min(
-            2048 if config.scheduler.mixed_batches else config.scheduler.max_tokens_per_step,
-            budget.max_chunk_tokens,
-        ),
+        chunk_tokens=min(config.scheduler.max_tokens_per_step, budget.max_chunk_tokens),
         profile_key=key,
         profiled=previous is not None,
         quantization=None if quant is None else quant.name,
@@ -786,11 +838,13 @@ def _kv_storage(config: EngineConfig, plan: EnginePlan, *, mtp_active: bool) -> 
     is_sealkv = any(isinstance(grp, KVGroup) and grp.spec.is_sealkv for grp in groups)
     if len(kv_pools) == len(pools) and not is_sealkv:
         configure_host_kv(kv, kv_pools, config)
-    elif config.host_memory.enabled and not is_sealkv:
-        raise UnsupportedFeatureError(
-            "host KV tiering is not supported for MLA latent KV caches yet",
-            context={"features": ("host_kv",)},
-        )
+    elif not is_sealkv:
+        if config.host_memory.enabled:
+            raise UnsupportedFeatureError(
+                "host KV tiering is not supported for MLA latent KV caches yet",
+                context={"features": ("host_kv",)},
+            )
+        kv.attach_storage(pools)
     try:
         if config.host_memory.disk_kv_dir is not None and not (
             is_sealkv and config.host_memory.flashcore_arena
@@ -958,6 +1012,8 @@ def build_engine(
     kv, pools, state_pool = storage.kv, storage.pools, storage.state_pool
     state_checkpoints = storage.state_checkpoints
     sealkv_manager = None
+    service: TokenizerService | None = None
+    runner: ModelRunner | None = None
     try:
         service = tokenizer_service(config, model_config.vocab_size, context, tokenizer)
         speculation = build_speculation(
@@ -1007,7 +1063,7 @@ def build_engine(
                 config.scheduler,
                 kv,
                 max_model_len=context,
-                max_chunk_tokens=plan.max_chunk_tokens,
+                max_chunk_tokens=engine_plan.chunk_tokens,
                 eos_token_ids=service.eos_token_ids,
             )
             logger.info("scheduler backend: rust (ayaka_native.NativeSchedulerCore)")
@@ -1026,7 +1082,7 @@ def build_engine(
                 config.scheduler,
                 kv,
                 max_model_len=context,
-                max_chunk_tokens=plan.max_chunk_tokens,
+                max_chunk_tokens=engine_plan.chunk_tokens,
                 eos_token_ids=service.eos_token_ids,
             )
         max_rows = ModelRunner.required_rows(
@@ -1273,6 +1329,11 @@ def build_engine(
     except BaseException:
         if tee_handle is not None:
             tee_handle.cancel()
+        if runner is not None:
+            with contextlib.suppress(Exception):
+                runner.release_all_speculative()
+            with contextlib.suppress(Exception):
+                runner.release()
         if sealkv_manager is not None:
             sealkv_manager.close()
         if kv.disk_prefix is not None:
@@ -1280,4 +1341,6 @@ def build_engine(
         if kv.host_store is not None:
             kv.host_store.close()
         kv.detach_storage()
+        if service is not None:
+            service.close()
         raise

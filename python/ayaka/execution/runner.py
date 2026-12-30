@@ -452,14 +452,23 @@ class ModelRunner:
             self._spec.verify_graphs_captured(graph.max_verify_rows)
         return captured
 
-    def rebind_kv_pools(self, pools: Sequence[KVPool]) -> None:
+    def rebind_kv_pools(self, pools: Sequence[KVPool | LatentKVPool]) -> None:
         """Point the runner at freshly reallocated KV pools and drop stale graph/table caches."""
         buffers: dict[int, KVBuffers] = {}
+        latent_buffers: dict[int, LatentKVBuffers] = {}
         for pool in pools:
-            for layer_id in pool.group.layer_ids:
-                buffers[layer_id] = pool.buffers(layer_id)
+            if isinstance(pool, LatentKVPool):
+                for layer_id in pool.group.layer_ids:
+                    latent_buffers[layer_id] = pool.buffers(layer_id)
+            else:
+                for layer_id in pool.group.layer_ids:
+                    buffers[layer_id] = pool.buffers(layer_id)
         self._buffers = buffers
-        self._graph = None
+        self._latent_buffers = latent_buffers
+        if self._graph is not None:
+            self._graph.release()
+            self._graph = None
+        self._extra_graph_bytes = 0
         self._builder.mark_stale()
         proposer = self._spec.proposer
         if isinstance(proposer, KVReadingProposer):
@@ -800,7 +809,7 @@ class ModelRunner:
                         # input buffers may still be in flight when the next step reuses them.
                         self._readback.staged()
                         h2d_fenced = True
-                    if async_readback and ring is not None:
+                    if async_readback and ring is not None and not step.prompt_targets:
                         count, logprobs, step_hidden = self._forward_logits(step, inputs)
                         pending_eager = ring.copy_sampled_into_slot(
                             ring.slot_index(step.step_id), inputs.sampled, count
@@ -1049,7 +1058,7 @@ class ModelRunner:
                 if slot > 0:
                     self._slot_by_request[rid] = slot
         if (
-            step.mode is ForwardMode.PREFILL
+            step.mode in (ForwardMode.PREFILL, ForwardMode.MIXED)
             and self._verify_scratch is not None
             and self._verify_scratch.has_any_pending
         ):

@@ -15,6 +15,7 @@ from ayaka.configs.engine import EngineConfig
 from ayaka.configs.model_source import ModelSourceConfig
 from ayaka.configs.server import ServerConfig
 from ayaka.core.errors import (
+    ConfigError,
     EngineError,
     InvalidRequestError,
     OverloadedError,
@@ -31,6 +32,7 @@ from ayaka.entrypoints.cli._settings import describe_remote_engine, describe_ser
 from ayaka.entrypoints.grpc.client import GrpcEngineClient
 from ayaka.entrypoints.grpc.inference import INFERENCE_SERVICE_NAME, InferenceGrpcServer
 from ayaka.entrypoints.grpc.messages import (
+    decode_engine_info,
     deserialize_proto,
     encode_generate_request,
     serialize_proto,
@@ -951,5 +953,368 @@ def test_grpc_client_pump_finally_checks_stream_identity_before_popping(
         entry = client._streams.get(req_id)  # pyright: ignore[reportPrivateUsage]
         assert entry is not None
         assert entry[0] is new_stream
+
+    grpc_run(main())
+
+
+def test_serve_remote_closes_owned_tokenizer_on_exit_and_warmup_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, grpc_run: GrpcRun
+) -> None:
+    pytest.importorskip("grpc")
+    pytest.importorskip("google.protobuf")
+    pytest.importorskip("aiohttp")
+    from ayaka.entrypoints.cli.serve import serve
+    from ayaka.tokenizers.service import TokenizerService
+
+    local_defaults = EngineConfig(
+        source=ModelSourceConfig(str(tmp_path)),
+        device=DeviceConfig(device="cpu", dtype=DType.FP32),
+    )
+    remote_info = EngineInfo(
+        max_model_len=512,
+        max_context_tokens=512,
+        prefix_caching=True,
+        device="cpu",
+        dtype="fp32",
+        backends=("torch",),
+        cuda_graph=False,
+    )
+    closed_calls = 0
+    orig_close = TokenizerService.close
+
+    def spy_close(self: TokenizerService) -> None:
+        nonlocal closed_calls
+        closed_calls += 1
+        orig_close(self)
+
+    monkeypatch.setattr(
+        DefaultTokenizerFactory,
+        "from_config",
+        staticmethod(lambda _cfg: loaded_for(FakeTokenizer())),
+    )
+    monkeypatch.setattr(TokenizerService, "close", spy_close)
+
+    async def clean_shutdown() -> None:
+        fake = FakeEngine(remote_info, [script("ok")])
+        grpc_server = InferenceGrpcServer(fake, target="127.0.0.1:0")
+        bound = await grpc_server.start()
+        stop = asyncio.Event()
+        ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+        def on_ready(_host: str, _port: int) -> None:
+            if not ready.done():
+                ready.set_result(None)
+
+        task = asyncio.create_task(
+            serve(
+                ServerConfig(port=0, engine_grpc=bound),
+                local_defaults,
+                model_name="remote-model",
+                stop=stop,
+                handle_signals=False,
+                on_ready=on_ready,
+            )
+        )
+        try:
+            await asyncio.wait_for(ready, timeout=15)
+        finally:
+            stop.set()
+            await asyncio.wait_for(task, timeout=15)
+            await grpc_server.shutdown()
+
+    grpc_run(clean_shutdown())
+    assert closed_calls == 1
+
+    # Also verify tokenizer.close() runs when _warm_up raises.
+    async def warmup_failure() -> None:
+        fake = FakeEngine(remote_info, [EngineError("warm-up failed")])
+        grpc_server = InferenceGrpcServer(fake, target="127.0.0.1:0")
+        bound = await grpc_server.start()
+        try:
+            with pytest.raises(EngineError, match="warm-up failed"):
+                await serve(
+                    ServerConfig(port=0, engine_grpc=bound),
+                    local_defaults,
+                    model_name="remote-model",
+                    handle_signals=False,
+                )
+        finally:
+            await grpc_server.shutdown()
+
+    grpc_run(warmup_failure())
+    assert closed_calls == 2
+
+
+def test_serve_engine_grpc_shuts_down_llm_and_restores_signals_if_server_shutdown_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, grpc_run: GrpcRun
+) -> None:
+    pytest.importorskip("grpc")
+    pytest.importorskip("google.protobuf")
+    import signal
+
+    import ayaka.engine.async_llm as async_llm_mod
+    import ayaka.engine.build as build_mod
+    import ayaka.entrypoints.grpc.runners as runners_mod
+
+    llm_shutdown_called = False
+
+    class _FakeCore:
+        info = EngineInfo(
+            max_model_len=128,
+            max_context_tokens=128,
+            prefix_caching=False,
+            device="cpu",
+            dtype="fp32",
+        )
+
+    class _FakeAsyncLLM:
+        def __init__(self, _core: object) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        async def shutdown(self, _drain: float = 0.0) -> None:
+            nonlocal llm_shutdown_called
+            _ = _drain
+            llm_shutdown_called = True
+
+    class _BoomInferenceServer:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        async def start(self) -> str:
+            return "127.0.0.1:0"
+
+        async def shutdown(self, grace: float = 5.0) -> None:
+            _ = grace
+            raise RuntimeError("inference server shutdown boom")
+
+    monkeypatch.setattr(build_mod, "build_engine", lambda _cfg: _FakeCore())
+    monkeypatch.setattr(async_llm_mod, "AsyncLLM", _FakeAsyncLLM)
+    monkeypatch.setattr(runners_mod, "InferenceGrpcServer", _BoomInferenceServer)
+
+    orig_int = signal.getsignal(signal.SIGINT)
+    orig_term = signal.getsignal(signal.SIGTERM)
+    stop = asyncio.Event()
+    stop.set()
+
+    with pytest.raises(RuntimeError, match="inference server shutdown boom"):
+        grpc_run(
+            runners_mod.serve_engine_grpc(
+                EngineConfig(
+                    source=ModelSourceConfig(str(tmp_path)),
+                    device=DeviceConfig(device="cpu", dtype=DType.FP32),
+                ),
+                listen="127.0.0.1:0",
+                stop=stop,
+            )
+        )
+
+    assert llm_shutdown_called is True
+    assert signal.getsignal(signal.SIGINT) is orig_int
+    assert signal.getsignal(signal.SIGTERM) is orig_term
+
+
+def test_serve_rejects_record_with_engine_grpc(tmp_path: Path, grpc_run: GrpcRun) -> None:
+    pytest.importorskip("aiohttp")
+    from ayaka.entrypoints.cli.command import main as cli_main
+    from ayaka.entrypoints.cli.serve import serve
+
+    exit_code = cli_main(
+        [
+            "serve",
+            str(tmp_path),
+            "--engine-grpc",
+            "127.0.0.1:50051",
+            "--record",
+            str(tmp_path / "rec"),
+        ]
+    )
+    assert exit_code != 0
+
+    async def call_serve() -> None:
+        cfg = EngineConfig(
+            source=ModelSourceConfig(str(tmp_path)),
+            device=DeviceConfig(device="cpu", dtype=DType.FP32),
+        )
+        await serve(
+            ServerConfig(port=0, engine_grpc="127.0.0.1:50051"),
+            cfg,
+            model_name="m",
+            handle_signals=False,
+            record=tmp_path / "rec",
+        )
+
+    with pytest.raises(ConfigError, match="--record is not supported with --engine-grpc") as info:
+        grpc_run(call_serve())
+    assert info.value.code == "INVALID_COMBINATION"
+
+
+def test_grpc_health_rebases_remote_monotonic_clock_across_offsets(
+    monkeypatch: pytest.MonkeyPatch, grpc_run: GrpcRun
+) -> None:
+    pytest.importorskip("grpc")
+    pytest.importorskip("google.protobuf")
+    pytest.importorskip("aiohttp")
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from ayaka.entrypoints.grpc import client as grpc_client_mod
+    from ayaka.entrypoints.grpc import inference as grpc_inference_mod
+    from ayaka.entrypoints.server import serving as server_serving_mod
+    from ayaka.entrypoints.server.http import create_app
+    from ayaka.entrypoints.server.serving import Serving
+
+    info = EngineInfo(max_model_len=1024, max_context_tokens=1024, prefix_caching=True)
+
+    # Independent fake monotonic clocks for the engine server host and HTTP gateway host.
+    clocks = {"server": 100.0, "client": 3700.0}
+
+    class _Clock:
+        def __init__(self, key: str) -> None:
+            self._key = key
+
+        def monotonic(self) -> float:
+            return clocks[self._key]
+
+        def time(self) -> float:
+            return 1_700_000_000.0
+
+    monkeypatch.setattr(grpc_inference_mod, "time", _Clock("server"))
+    monkeypatch.setattr(grpc_client_mod, "time", _Clock("client"))
+    monkeypatch.setattr(server_serving_mod, "time", _Clock("client"))
+
+    class _ClockedFakeEngine(FakeEngine):
+        def __init__(self, engine_info: EngineInfo, initial_health: EngineHealth) -> None:
+            super().__init__(engine_info, [])
+            self.current_health = initial_health
+
+        def health(self) -> EngineHealth:
+            return self.current_health
+
+    async def main() -> None:
+        # Remote server clock is 3600s behind client, engine made progress 1s ago.
+        fake = _ClockedFakeEngine(
+            info,
+            EngineHealth(state=EngineState.RUNNING, progress_at=99.0, busy=True),
+        )
+        server = InferenceGrpcServer(fake, target="127.0.0.1:0")
+        bound = await server.start()
+        remote = await GrpcEngineClient(bound, watch_interval_seconds=0.02).connect()
+        recovered = asyncio.Event()
+        orig_apply = remote._apply_remote_health  # pyright: ignore[reportPrivateUsage]
+
+        def _spy_apply(
+            raw_payload: dict[str, object], *, snapshot_observed_at: float | None = None
+        ) -> EngineHealth:
+            updated = orig_apply(raw_payload, snapshot_observed_at=snapshot_observed_at)
+            if clocks["server"] == 100_125.0 and updated.progress_at == pytest.approx(14.5):
+                recovered.set()
+            return updated
+
+        monkeypatch.setattr(remote, "_apply_remote_health", _spy_apply)
+        service = make_service()
+        serving = Serving(ServerConfig(stall_seconds=60.0), model_name="tiny-remote")
+        serving.attach(remote, service)
+        http_server = TestServer(create_app(serving), handler_cancellation=True)
+        try:
+            async with TestClient(http_server) as http_client:
+                # 1. Remote clock far behind (-3600s): 1s progress age must NOT false-stall.
+                assert serving.progress_age() == pytest.approx(1.0)
+                resp_ok = await http_client.get("/health")
+                assert resp_ok.status == 200
+                assert (await resp_ok.json())["status"] == "ready"
+
+                # 2. Remote clock far ahead (+100000s), local uptime only 10s, stalled 120s.
+                clocks["server"] = 100_120.0
+                clocks["client"] = 10.0
+                fake.current_health = EngineHealth(
+                    state=EngineState.RUNNING, progress_at=100_000.0, busy=True
+                )
+                await remote.fetch_health()
+                assert serving.progress_age() == pytest.approx(120.0)
+                resp_stalled = await http_client.get("/health")
+                assert resp_stalled.status == 503
+                assert (await resp_stalled.json())["status"] == "stalled"
+
+                # 3. WatchEngineState stream update recovers when server makes fresh progress.
+                clocks["server"] = 100_125.0
+                clocks["client"] = 15.0
+                fake.current_health = EngineHealth(
+                    state=EngineState.RUNNING, progress_at=100_124.5, busy=True
+                )
+                await asyncio.wait_for(recovered.wait(), timeout=2.0)
+                assert serving.progress_age() == pytest.approx(0.5)
+                resp_recovered = await http_client.get("/health")
+                assert resp_recovered.status == 200
+
+                # 4. Legacy server payload without observed_at / progress_age_seconds.
+                clocks["client"] = 50.0
+                orig_apply({"state": "running", "progress_at": 999_999.0, "busy": True})
+                assert serving.progress_age() == pytest.approx(0.0)
+                clocks["client"] = 120.0
+                orig_apply({"state": "running", "progress_at": 999_999.0, "busy": True})
+                assert serving.progress_age() == pytest.approx(70.0)
+        finally:
+            await serving.shutdown(0.0)
+            await server.shutdown()
+            service.close()
+
+    grpc_run(main())
+
+
+def test_grpc_watch_state_propagates_live_info_updates_after_resize(
+    grpc_run: GrpcRun, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("grpc")
+    pytest.importorskip("google.protobuf")
+    import ayaka.entrypoints.grpc.client as client_mod
+
+    initial = EngineInfo(
+        max_model_len=128,
+        max_context_tokens=64,
+        prefix_caching=True,
+        device="cuda",
+        dtype="fp16",
+        backends=("torch",),
+        cuda_graph=True,
+    )
+    resized = EngineInfo(
+        max_model_len=128,
+        max_context_tokens=96,
+        prefix_caching=True,
+        device="cuda",
+        dtype="fp16",
+        backends=("torch",),
+        cuda_graph=False,
+    )
+
+    async def main() -> None:
+        updated = asyncio.Event()
+        orig_decode = decode_engine_info
+
+        def spy_decode(payload: dict[str, object]) -> EngineInfo:
+            decoded = orig_decode(payload)
+            if not decoded.cuda_graph and decoded.max_context_tokens == 96:
+                updated.set()
+            return decoded
+
+        monkeypatch.setattr(client_mod, "decode_engine_info", spy_decode)
+        fake = FakeEngine(initial, [script("ok")])
+        server = InferenceGrpcServer(fake, target="127.0.0.1:0")
+        target = await server.start()
+        client = GrpcEngineClient(target, watch_interval_seconds=0.02)
+        await client.connect()
+        try:
+            assert client.info.cuda_graph is True
+            assert client.info.max_context_tokens == 64
+
+            fake.info = resized
+            await asyncio.wait_for(updated.wait(), timeout=2.0)
+            assert client.info.cuda_graph is False
+            assert client.info.max_context_tokens == 96
+        finally:
+            await client.shutdown()
+            await server.shutdown()
 
     grpc_run(main())

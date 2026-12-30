@@ -108,6 +108,7 @@ def merge_outputs(first: RequestOutput, *more: RequestOutput) -> RequestOutput:
     token_ids: dict[int, list[int]] = {}
     texts: dict[int, list[str]] = {}
     logprobs: dict[int, list[TokenLogprob]] = {}
+    token_ids_logprobs: dict[int, list[TokenLogprob]] = {}
     for output in (first, *more):
         for piece in output.outputs:
             index = piece.index
@@ -116,6 +117,8 @@ def merge_outputs(first: RequestOutput, *more: RequestOutput) -> RequestOutput:
             texts.setdefault(index, []).append(piece.text)
             if piece.logprobs:
                 logprobs.setdefault(index, []).extend(piece.logprobs)
+            if piece.token_ids_logprobs:
+                token_ids_logprobs.setdefault(index, []).extend(piece.token_ids_logprobs)
     if not newest:
         return replace(
             more[-1],
@@ -133,6 +136,9 @@ def merge_outputs(first: RequestOutput, *more: RequestOutput) -> RequestOutput:
                 token_ids=tuple(token_ids[index]),
                 text="".join(texts[index]),
                 logprobs=tuple(logprobs[index]) if index in logprobs else None,
+                token_ids_logprobs=(
+                    tuple(token_ids_logprobs[index]) if index in token_ids_logprobs else None
+                ),
             )
             for index in sorted(newest)
         ),
@@ -311,7 +317,6 @@ class AsyncLLM:
     ) -> None:
         self._engine = engine
         self._use_output_thread = output_thread
-        self._info = engine.info
         self._max_pending = max_pending
         self.registry = registry if registry is not None else CollectorRegistry()
         self._step_gap = Histogram(
@@ -379,8 +384,8 @@ class AsyncLLM:
 
     @property
     def info(self) -> EngineInfo:
-        """What the loaded engine allows, fixed when this object was made."""
-        return self._info
+        """What the loaded engine allows, reflecting live KV capacity and CUDA graph state."""
+        return self._engine.info
 
     def health(self) -> EngineHealth:
         """Where the engine is in its life, whether it has work and when it last made progress.

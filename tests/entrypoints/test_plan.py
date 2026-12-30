@@ -93,6 +93,29 @@ class TestPlanEqualsReality:
         assert plan.weights_bytes > 0
         assert plan.directory == checkpoint.directory
 
+    @pytest.mark.parametrize("mixed_batches", [False, True])
+    @pytest.mark.parametrize("max_tokens_per_step", [16, 4096])
+    def test_plan_chunk_tokens_matches_scheduler_budget(
+        self,
+        checkpoint: TinyCheckpoint,
+        mixed_batches: bool,
+        max_tokens_per_step: int,
+    ) -> None:
+        base = tiny_engine_config(checkpoint.directory, mixed_batches=mixed_batches)
+        config = dataclasses.replace(
+            base,
+            scheduler=dataclasses.replace(
+                base.scheduler,
+                max_tokens_per_step=max_tokens_per_step,
+            ),
+        )
+        plan = plan_engine(config)
+        engine = build_engine(config, tokenizer=tiny_tokenizer())
+        try:
+            assert plan.chunk_tokens == engine.scheduler.token_budget
+        finally:
+            engine.shutdown()
+
 
 class TestCommand:
     def test_a_plan_that_fits_prints_the_table_and_exits_0(
