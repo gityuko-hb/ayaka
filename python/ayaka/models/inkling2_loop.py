@@ -354,6 +354,17 @@ class Inkling2LoopForConditionalGeneration(CausalLM):
             tensor = tensor[: self.config.vocab_size]
         super().load_weight(name, tensor)
 
+    def write_rows(self, name: str, start: int, tensor: torch.Tensor) -> None:
+        """Drop padded rows of ``lm_head`` when the stripe loader streams it in pieces."""
+        if name == "lm_head":
+            vocab = self.config.vocab_size
+            if start >= vocab:
+                return
+            rows = tensor.reshape(-1, *self.get_parameter(name).shape[1:])
+            if start + int(rows.shape[0]) > vocab:
+                tensor = rows[: vocab - start]
+        super().write_rows(name, start, tensor)
+
     def finalize_weights(self) -> None:
         """Check the quantization scales the checkpoint brought."""
         super().finalize_weights()
