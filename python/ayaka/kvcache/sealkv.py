@@ -1734,6 +1734,66 @@ class SealKVPool:
         buf.raw_k[dst_ids] = rec_k
         buf.raw_v[dst_ids] = rec_v
 
+    def unseal_scratch(self, blocks: int) -> tuple[Tensor, Tensor]:
+        """FP32 ``[blocks + 1, 16, Hkv, D]`` key and value buffers of :meth:`unseal_to_scratch`."""
+        torch = require_torch(capability="sealkv")
+        shape = (blocks + 1, SEALKV_BLOCK_SIZE, self._spec.num_kv_heads, self._spec.head_dim)
+        device = self.signs_tensor.device
+        return (
+            torch.empty(shape, dtype=torch.float32, device=device),
+            torch.empty(shape, dtype=torch.float32, device=device),
+        )
+
+    def unseal_to_scratch(
+        self, layer_id: int, sealed_ids: Tensor, scratch: tuple[Tensor, Tensor]
+    ) -> tuple[Tensor, Tensor]:
+        """Decode sealed blocks to FP32 ``[blocks, 16, Hkv, D]`` views of ``scratch``.
+
+        The raw cache keeps the compute dtype, so :meth:`unseal_blocks` rounds; this does not. The
+        next call with the same scratch overwrites the result.
+        """
+        torch = require_torch(capability="sealkv")
+        buf = self.buffers(layer_id)
+        count = int(sealed_ids.shape[0])
+        fused = False
+        if buf.sealed_k.device.type == "cuda":
+            from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+            fused = cuda_kernels.is_available() and (
+                not self._spec.paired or cuda_kernels.has_sealkv_pairs()
+            )
+            if fused:
+                source = sealed_ids.to(torch.int32).contiguous()
+                # The kernel treats block 0 as padding, so the scratch starts at block 1.
+                target = torch.arange(1, count + 1, dtype=torch.int32, device=source.device)
+                for sealed, out, bits in (
+                    (buf.sealed_k, scratch[0], buf.k_bits),
+                    (buf.sealed_v, scratch[1], buf.v_bits),
+                ):
+                    cuda_kernels.sealkv_unseal_blocks(
+                        sealed,
+                        buf.signs,
+                        source,
+                        target,
+                        out,
+                        layout=KVLayoutKind.NHD,
+                        bits=self._spec.native_format(bits),
+                    )
+        if not fused:
+            for sealed, out, bits in (
+                (buf.sealed_k, scratch[0], buf.k_bits),
+                (buf.sealed_v, scratch[1], buf.v_bits),
+            ):
+                out[1 : count + 1] = sealkv_unseal_reference(
+                    sealed.index_select(0, sealed_ids.long()),
+                    buf.signs,
+                    head_dim=self._spec.head_dim,
+                    bits=bits,
+                    dtype=torch.float32,
+                    codec=buf.codec,
+                )
+        return scratch[0][1 : count + 1], scratch[1][1 : count + 1]
+
     def enable_sphere(
         self,
         blocks: int,

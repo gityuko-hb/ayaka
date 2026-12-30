@@ -223,7 +223,7 @@ def test_sealkv_tiered_inkling2_relative_attention_gpu(read_mode: ReadMode) -> N
 @pytest.mark.unit
 def test_hot_partial_relative_tiled_matches_dense_reference() -> None:
     """F10: tiled GQA online-softmax matches exact FP32 dense reference incl. empty rows."""
-    from ayaka.kvcache.sealkv_manager import _hot_partial_relative
+    from ayaka.kvcache.sealkv_manager import _hot_partial_relative, _KVTile
 
     torch.manual_seed(123)
     num_rows, h_q, h_kv, head_dim, d_rel, t_hot, extent = 140, 8, 2, 32, 4, 300, 128
@@ -241,7 +241,12 @@ def test_hot_partial_relative_tiled_matches_dense_reference() -> None:
     sinks = torch.randn(num_rows, h_q)
 
     part = _hot_partial_relative(
-        q, rel_states, rel_profile, k, v, tok_pos, row_pos, scale=scale, q_tile=32, k_tile=64
+        q,
+        rel_states,
+        rel_profile,
+        (_KVTile(k[i : i + 64], v[i : i + 64], tok_pos[i : i + 64]) for i in range(0, t_hot, 64)),
+        row_pos,
+        scale=scale,
     )
     assert torch.isfinite(part.u).all()
     assert (part.l[:2] == 0.0).all()
@@ -269,7 +274,7 @@ def test_hot_partial_relative_tiled_matches_dense_reference() -> None:
 @pytest.mark.gpu
 def test_hot_partial_relative_memory_bounded_on_gpu() -> None:
     """F10: Inkling shape n=2048 stays well under 512 MiB (was 48 GiB materialized V)."""
-    from ayaka.kvcache.sealkv_manager import _hot_partial_relative
+    from ayaka.kvcache.sealkv_manager import _dense_kv_tiles, _hot_partial_relative
 
     if not torch.cuda.is_available():
         pytest.skip("CUDA device required")
@@ -283,9 +288,7 @@ def test_hot_partial_relative_memory_bounded_on_gpu() -> None:
         q,
         torch.zeros((n, 24, 16), device="cuda"),
         torch.zeros((16, 1024), device="cuda"),
-        k,
-        k,
-        rp,
+        _dense_kv_tiles(k, k, rp),
         rp,
         scale=0.125,
     )
@@ -431,3 +434,133 @@ def test_sealkv_tiered_inkling2_rejects_explicit_cuda_graph(tmp_path: Any) -> No
         _resolve_sealkv_graphs(make_cfg(True), model_cfg)
     resolved = _resolve_sealkv_graphs(make_cfg(None), model_cfg)
     assert resolved.device.cuda_graph is False
+
+
+def _resident_manager(
+    device: Any, codec: str, layout: KVLayoutKind, blocks: int, heads: int = 2, dim: int = 64
+) -> SealKVSessionManager:
+    spec = SealKVSpec(
+        num_layers=1,
+        num_kv_heads=heads,
+        head_dim=dim,
+        dtype=DType.BF16,
+        layout=layout,
+        codec=codec,
+        sink_blocks=4,
+        window_blocks=4,
+    )
+    pool = SealKVPool(spec, num_raw_blocks=80, num_sealed_blocks=blocks, device=device)
+    return SealKVSessionManager(pool, model_id="test/inkling2-tiles", enable_prefix_cache=False)
+
+
+def _fill(mgr: SealKVSessionManager, device: Any, tokens: int, heads: int, dim: int) -> Any:
+    """Prefill ``tokens`` random positions; return the last step's view."""
+    mgr.register_pending("r", list(range(tokens)))
+    view: Any = None
+    for start in range(0, tokens, 256):
+        end = min(tokens, start + 256)
+        view = mgr.make_step_view(
+            ["r"],
+            {0: 0},
+            [end],
+            torch.zeros(end - start, dtype=torch.int32, device=device),
+            torch.arange(start, end, dtype=torch.int32, device=device),
+            is_decode=False,
+        )
+        kv = torch.randn(2, end - start, heads, dim, dtype=torch.bfloat16, device=device)
+        view.store_raw(0, kv[0], kv[1])
+        if end < tokens:
+            mgr.seal_eligible("r", computed_tokens=end)
+    return view
+
+
+def _check_hot_tiles(device: Any, codec: str, layout: KVLayoutKind) -> None:
+    from ayaka.kvcache.sealkv_manager import _hot_kv_tiles
+
+    torch.manual_seed(3)
+    tokens = 1500  # 94 blocks: 4 raw, more than one tile of sealed ones, raw, the last one partial
+    mgr = _resident_manager(device, codec, layout, blocks=128)
+    row = _fill(mgr, device, tokens, 2, 64).block_table[0]
+    pool, buf = mgr.pool, mgr.pool.buffers(0)
+    assert int((row < 0).sum()) > 64
+
+    wanted_k: list[Any] = []
+    wanted_v: list[Any] = []
+    for block_id in row.tolist():
+        for raw, sealed, bits, into in (
+            (buf.raw_k, buf.sealed_k, buf.k_bits, wanted_k),
+            (buf.raw_v, buf.sealed_v, buf.v_bits, wanted_v),
+        ):
+            if block_id > 0:
+                block = raw[block_id]
+                into.append(
+                    (block if layout is KVLayoutKind.NHD else block.transpose(0, 1)).float()
+                )
+            else:
+                into.append(
+                    sealkv_unseal_reference(
+                        sealed[-block_id][None],
+                        buf.signs,
+                        head_dim=64,
+                        bits=bits,
+                        dtype=torch.float32,
+                        codec=pool.spec.codec,
+                    )[0]
+                )
+    # Every tile may reuse the memory of the one before, so copy while iterating.
+    tiles = [
+        (t.k.clone(), t.v.clone(), t.positions.clone(), t.last)
+        for t in _hot_kv_tiles(pool, 0, row, tokens)
+    ]
+    assert max(len(t[2]) for t in tiles) <= 1024
+    assert [t[3] for t in tiles] == [int(t[2][-1]) for t in tiles]
+    positions = torch.cat([t[2] for t in tiles])
+    assert torch.equal(positions, torch.arange(tokens, device=device))
+    torch.testing.assert_close(
+        torch.cat([t[0] for t in tiles]), torch.cat(wanted_k)[:tokens], atol=1e-5, rtol=1e-5
+    )
+    torch.testing.assert_close(
+        torch.cat([t[1] for t in tiles]), torch.cat(wanted_v)[:tokens], atol=1e-5, rtol=1e-5
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("layout", [KVLayoutKind.NHD, KVLayoutKind.HND])
+@pytest.mark.parametrize("codec", ["sealkv_k4v2", "sealkv_v2_k4v2"])
+def test_hot_tiles_yield_every_token_once_cpu(codec: str, layout: KVLayoutKind) -> None:
+    _check_hot_tiles(torch.device("cpu"), codec, layout)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("layout", [KVLayoutKind.NHD, KVLayoutKind.HND])
+@pytest.mark.parametrize("codec", ["sealkv_k4v2", "sealkv_v2_k4v2"])
+def test_hot_tiles_yield_every_token_once_gpu(codec: str, layout: KVLayoutKind) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
+    _check_hot_tiles(torch.device("cuda"), codec, layout)
+
+
+@pytest.mark.gpu
+def test_resident_relative_attention_memory_does_not_grow_with_the_context() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
+    device = torch.device("cuda")
+    grown: list[int] = []
+    for tokens in (2048, 16384):
+        mgr = _resident_manager(
+            device, "sealkv_k4v2", KVLayoutKind.NHD, blocks=1100, heads=8, dim=128
+        )
+        view = _fill(mgr, device, tokens, 8, 128)
+        rows = 256
+        q = torch.randn(rows, 24, 128, dtype=torch.bfloat16, device=device)
+        out = torch.empty_like(q)
+        states = torch.randn(rows, 24, 16, device=device)
+        profile = torch.randn(16, 1024, device=device)
+        sinks = torch.zeros(rows, 24, device=device)
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        before = torch.cuda.memory_allocated()
+        view.attend_relative(0, q, states, profile, sinks, out, scale=0.09)
+        assert torch.isfinite(out).all()
+        grown.append(torch.cuda.max_memory_allocated() - before)
+    assert grown[1] < grown[0] * 1.1

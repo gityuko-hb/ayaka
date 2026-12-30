@@ -231,7 +231,7 @@ def test_chunked_prefill_offload_decode_parity_and_reclaim() -> None:
 
 
 def test_hot_gqa_spans_tiles_with_sparse_keys_and_window() -> None:
-    from ayaka.kvcache.sealkv_manager import _hot_partial_for_rows
+    from ayaka.kvcache.sealkv_manager import _dense_kv_tiles, _hot_partial_for_rows
     from ayaka.ops.sealkv_tiered import finalize_partial
 
     gen = torch.Generator().manual_seed(88)
@@ -239,7 +239,7 @@ def test_hot_gqa_spans_tiles_with_sparse_keys_and_window() -> None:
     k, v = torch.randn((2, 1100, 2, 16), generator=gen)
     kp = torch.arange(1100) * 2
     rp = torch.arange(35) + 2080
-    part = _hot_partial_for_rows(q, k, v, kp, rp, scale=0.25, window=128)
+    part = _hot_partial_for_rows(q, _dense_kv_tiles(k, v, kp), rp, scale=0.25, window=128)
     out = finalize_partial(part, dtype=q.dtype)
     mask = (kp <= rp[:, None]) & (kp > rp[:, None] - 128)
     ref = torch.nn.functional.scaled_dot_product_attention(
