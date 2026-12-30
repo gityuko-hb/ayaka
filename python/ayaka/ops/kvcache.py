@@ -202,6 +202,20 @@ class SealKVStepView(Protocol):
         """Attend over mixed Raw Sink/Window and Sealed Middle blocks."""
         ...
 
+    def attend_relative(
+        self,
+        layer_id: int,
+        q: Tensor,
+        rel_states: Tensor,
+        rel_profile: Tensor,
+        sinks: Tensor,
+        out: Tensor,
+        *,
+        scale: float,
+    ) -> None:
+        """Attend with learned relative position bias and per-query sinks over SealKV / Tiered."""
+        ...
+
 
 class KVCacheOps(Protocol):
     """Writing, reading and clearing the paged cache.

@@ -39,6 +39,7 @@ from ayaka.kvcache.sealkv import (
     SealKVSpec,
     SealKVUnsealPlan,
     sealkv_cold_smem_attention,
+    sealkv_record_bytes,
     sealkv_unseal_reference,
 )
 from ayaka.kvcache.sealkv_tiered_memory import (
@@ -47,8 +48,10 @@ from ayaka.kvcache.sealkv_tiered_memory import (
 )
 from ayaka.ops.sealkv_tiered import (
     PartialAttentionState,
+    empty_partial,
     finalize_partial,
     merge_partials_fp32,
+    partial_from_scores,
 )
 from ayaka.utils.math_utils import div_ceil
 from ayaka.utils.torch_utils import require_torch
@@ -2555,6 +2558,122 @@ def _hot_partial_for_rows(
     )
 
 
+def _hot_partial_relative(
+    q: Tensor,
+    rel_states: Tensor,
+    rel_profile: Tensor,
+    k_hot: Tensor,
+    v_hot: Tensor,
+    tok_pos: Tensor,
+    row_pos: Tensor,
+    *,
+    scale: float,
+) -> PartialAttentionState:
+    """FP32 partial attention state with learned relative bias ``(dist < extent)``."""
+    torch = require_torch(capability="sealkv")
+    num_rows, num_heads, head_dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
+    if tok_pos.numel() == 0:
+        return empty_partial(num_rows, num_heads, head_dim, device=q.device)
+    h_kv = int(k_hot.shape[1])
+    group_size = num_heads // h_kv
+    t_hot = int(tok_pos.shape[0])
+
+    rp = row_pos.to(device=q.device, dtype=torch.int64)[:, None]  # [R, 1]
+    tp = tok_pos.to(device=q.device, dtype=torch.int64)[None, :]  # [1, T]
+    dist = rp - tp
+    causal = dist >= 0
+
+    qf = q.float().reshape(num_rows, h_kv, group_size, head_dim) * scale
+    scores = torch.einsum("rhgd,thd->rhgt", qf, k_hot.float()).reshape(num_rows, num_heads, t_hot)
+
+    extent = int(rel_profile.shape[1])
+    if extent > 0:
+        bias_core = torch.matmul(rel_states.float(), rel_profile.float())  # [R, H, extent]
+        bias = torch.nn.functional.pad(bias_core, (0, 1))  # trailing zero for dist >= extent
+        idx = dist.clamp(0, extent)[:, None, :].expand(num_rows, num_heads, t_hot)
+        scores = scores + bias.gather(-1, idx)
+
+    scores = torch.where(causal[:, None, :], scores, torch.full_like(scores, float("-inf")))
+    v_exp = (
+        v_hot.float().repeat_interleave(group_size, dim=1).unsqueeze(0).expand(num_rows, -1, -1, -1)
+    )
+    return partial_from_scores(scores, v_exp.transpose(1, 2).contiguous())
+
+
+def _unseal_cold_groups_for_request(
+    pool: SealKVPool,
+    tier: _SealKVTierState,
+    pool_idx: int,
+    entries: Sequence[tuple[int, int, int, int, int, int]],
+    device: object,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Stage and unseal a small set of near cold groups overlapping ``rel_extent`` into FP32."""
+    torch = require_torch(capability="sealkv")
+    spec = pool.spec
+    h_kv = spec.num_kv_heads
+    head_dim = spec.head_dim
+    if not entries:
+        return (
+            torch.empty((0, h_kv, head_dim), dtype=torch.float32, device=device),
+            torch.empty((0, h_kv, head_dim), dtype=torch.float32, device=device),
+            torch.empty((0,), dtype=torch.int64, device=device),
+        )
+    signs = pool.buffers(pool_idx).signs
+    k_rec = sealkv_record_bytes(head_dim, spec.k_bits)
+    v_rec = sealkv_record_bytes(head_dim, spec.v_bits)
+    max_stage = max(1, tier.host_store.max_stage_groups)
+    k_chunks: list[Tensor] = []
+    v_chunks: list[Tensor] = []
+    p_chunks: list[Tensor] = []
+    for c0 in range(0, len(entries), max_stage):
+        sub = entries[c0 : c0 + max_stage]
+        g_cnt = len(sub)
+        slots_kv = (
+            torch.tensor([g[1] for g in sub], dtype=torch.int32, device=device)
+            .view(1, 1, g_cnt)
+            .expand(1, h_kv, g_cnt)
+            .contiguous()
+        )
+        slab_k, slab_v, ev = tier.host_store.stage_layer_slab(pool_idx, 0, slots_kv)
+        tier.host_store.wait_slab(ev)
+        total_blks = h_kv * g_cnt * SEALKV_TIERED_GROUP_BLOCKS
+        k_un = (
+            sealkv_unseal_reference(
+                slab_k.reshape(total_blks, 1, k_rec),
+                signs,
+                head_dim=head_dim,
+                bits=spec.k_bits,
+                dtype=torch.float32,
+                codec=spec.codec,
+            )
+            .reshape(h_kv, g_cnt, SEALKV_TIERED_GROUP_TOKENS, head_dim)
+            .permute(1, 2, 0, 3)
+            .contiguous()
+        )
+        v_un = (
+            sealkv_unseal_reference(
+                slab_v.reshape(total_blks, 1, v_rec),
+                signs,
+                head_dim=head_dim,
+                bits=spec.v_bits,
+                dtype=torch.float32,
+                codec=spec.codec,
+            )
+            .reshape(h_kv, g_cnt, SEALKV_TIERED_GROUP_TOKENS, head_dim)
+            .permute(1, 2, 0, 3)
+            .contiguous()
+        )
+        tier.host_store.mark_slab_consumed(0)
+        for i, entry in enumerate(sub):
+            start_tok, tok_count = int(entry[3]), int(entry[4])
+            k_chunks.append(k_un[i, :tok_count])
+            v_chunks.append(v_un[i, :tok_count])
+            p_chunks.append(
+                torch.arange(start_tok, start_tok + tok_count, dtype=torch.int64, device=device)
+            )
+    return torch.cat(k_chunks, dim=0), torch.cat(v_chunks, dim=0), torch.cat(p_chunks, dim=0)
+
+
 @dataclass(frozen=True, slots=True)
 class SealKVStepAdapter:
     """Implements :class:`~ayaka.ops.kvcache.SealKVStepView` for one forward step."""
@@ -2862,3 +2981,110 @@ class SealKVStepAdapter:
             q_inter=q_inter,
             dca=dca,
         )
+
+    def attend_relative(
+        self,
+        layer_id: int,
+        q: Tensor,
+        rel_states: Tensor,
+        rel_profile: Tensor,
+        sinks: Tensor,
+        out: Tensor,
+        *,
+        scale: float,
+    ) -> None:
+        """Relative-position attention over SealKV / SealKV Tiered (exact for Inkling 2).
+
+        Exploits the exact property that ``rel_bias(dist) == 0`` for all tokens at
+        ``dist >= rel_extent`` and Inkling 2 has no RoPE:
+        - Hot GPU blocks and any near cold groups overlapping ``dist < rel_extent`` are scored
+          with exact ``(rel_states @ rel_profile)[dist]`` into an FP32 partial state.
+        - All far cold host groups (every token at ``dist >= rel_extent``) run verbatim through
+          :class:`~ayaka.kvcache.sealkv_index.TieredSealKVExecutor` (Box4 ∩ Sphere resident index,
+          mean-V tail, guard escalation, and fused CUDA slab decode) and merge with per-query
+          ``sinks`` in FP32 online softmax.
+        """
+        torch = require_torch(capability="sealkv")
+        pool_idx = self.layer_id_to_idx[layer_id]
+        tier = self.tiered
+        extent = int(rel_profile.shape[1])
+        num_reqs = int(self.kv_lengths.shape[0])
+
+        for b in range(num_reqs):
+            kv_len = int(self.kv_lengths[b].item())
+            row_idx = (self.request_of_row == b).nonzero(as_tuple=False).flatten()
+            if row_idx.numel() == 0:
+                continue
+            r_pos = self.row_positions.index_select(0, row_idx)
+            q_b = q.index_select(0, row_idx)
+            rel_b = rel_states.index_select(0, row_idx)
+            sinks_b = sinks.index_select(0, row_idx).float()
+
+            k_h, v_h, t_h = _gather_hot_kv_for_request(
+                self.pool, pool_idx, self.block_table[b], kv_len
+            )
+            hot_part = _hot_partial_relative(
+                q_b, rel_b, rel_profile, k_h, v_h, t_h, r_pos, scale=scale
+            )
+            cold_entries = self.cold_meta[b] if b < len(self.cold_meta) else ()
+            if tier is None or not cold_entries:
+                merged = merge_partials_fp32((hot_part,), sinks=sinks_b)
+                out[row_idx] = finalize_partial(merged, dtype=out.dtype)
+                continue
+
+            min_p = int(r_pos.min().item())
+            max_p = int(r_pos.max().item())
+            far_entries: list[tuple[int, int, int, int, int, int]] = []
+            near_entries: list[tuple[int, int, int, int, int, int]] = []
+            for entry in cold_entries:
+                start_tok, tok_count = int(entry[3]), int(entry[4])
+                end_tok = start_tok + tok_count - 1
+                if end_tok <= min_p - extent:
+                    far_entries.append(entry)
+                elif start_tok <= max_p:
+                    near_entries.append(entry)
+
+            if near_entries:
+                k_near, v_near, t_near = _unseal_cold_groups_for_request(
+                    self.pool, tier, pool_idx, near_entries, q.device
+                )
+                near_part = _hot_partial_relative(
+                    q_b, rel_b, rel_profile, k_near, v_near, t_near, r_pos, scale=scale
+                )
+                hot_part = merge_partials_fp32((hot_part, near_part))
+
+            if not far_entries:
+                merged = merge_partials_fp32((hot_part,), sinks=sinks_b)
+                out[row_idx] = finalize_partial(merged, dtype=out.dtype)
+                continue
+
+            n_rows_b = int(row_idx.numel())
+            max_b_stage = max(1, tier.host_store.stats().max_batch)
+            base_slots = torch.tensor(
+                [[g[1] for g in far_entries]], dtype=torch.int32, device=q.device
+            )
+            for r0 in range(0, n_rows_b, max_b_stage):
+                r1 = min(n_rows_b, r0 + max_b_stage)
+                cur_n = r1 - r0
+                hp_sub = PartialAttentionState(
+                    u=hot_part.u[r0:r1],
+                    m=hot_part.m[r0:r1],
+                    l=hot_part.l[r0:r1],
+                )
+                res_sub, stats_b = tier.executor.attend_layer(
+                    pool_idx,
+                    q_b[r0:r1],
+                    hp_sub,
+                    base_slots.expand(cur_n, len(far_entries)).contiguous(),
+                    budget=tier.group_budget,
+                    scale=scale,
+                    mode=tier.read_mode,
+                    guard_policy=tier.guard_policy,
+                    eps=tier.guard_eps,
+                    sinks=sinks_b[r0:r1],
+                )
+                tier.groups_requested_total += stats_b.groups_requested_total
+                tier.groups_read_total += stats_b.groups_read_total
+                tier.guard_escalations_total += stats_b.escalations
+                tier.guard_full_fallbacks_total += int(stats_b.full_fallback)
+                out[row_idx[r0:r1]] = res_sub

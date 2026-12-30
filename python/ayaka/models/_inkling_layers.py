@@ -449,12 +449,19 @@ class InklingAttention(nn.Module):
                 spans=spans,
             )
         else:
-            meta = run.step.context.attention_for(run.cache_id)
-            buffers = run.step.context.buffers(run.cache_id)
-            self._ops.kvcache.store(k, v, buffers, meta)
-            self._ops.relative_attention.attend_paged(
-                q, rel, self.rel_profile, sinks, buffers, meta, attended, scale=self.scale
-            )
+            sealkv = run.step.context.sealkv
+            if sealkv is not None and sealkv.has_layer(run.cache_id):
+                sealkv.store_raw(run.cache_id, k, v)
+                sealkv.attend_relative(
+                    run.cache_id, q, rel, self.rel_profile, sinks, attended, scale=self.scale
+                )
+            else:
+                meta = run.step.context.attention_for(run.cache_id)
+                buffers = run.step.context.buffers(run.cache_id)
+                self._ops.kvcache.store(k, v, buffers, meta)
+                self._ops.relative_attention.attend_paged(
+                    q, rel, self.rel_profile, sinks, buffers, meta, attended, scale=self.scale
+                )
         gate = torch.sigmoid(self.gate_proj(q_in).float())
         out = self.o_proj((attended.reshape(rows, heads * dim).float() * gate).to(dtype))
         return out, [tail for tail in (k_tail, v_tail) if tail is not None], update
