@@ -364,6 +364,7 @@ class Serving(PromptPreparation):
             parallel_tool_calls=parallel_tool_calls,
             start_after=start_after,
             reasoning_open=reasoning_open,
+            thinking_enabled=rendered.thinking_enabled if rendered is not None else None,
         )
         try:
             return build_tool_constraint(ctx, spelled_open=spelled)

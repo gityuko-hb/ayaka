@@ -68,15 +68,29 @@ class StructuralTagItem:
         if self.schema is None and self.grammar is None:
             object.__setattr__(self, "schema", {"type": "object"})
 
+    def document(self) -> dict[str, object]:
+        """Every field, for the key of a constraint."""
+        return {
+            "begin": self.begin,
+            "end": self.end,
+            "schema": self.schema,
+            "grammar": self.grammar,
+        }
+
 
 @dataclass(frozen=True, slots=True)
 class StructuralTagSpec:
-    """Trigger-guarded structural tag definitions for tagged output constraints."""
+    """Trigger-guarded structural tag definitions for tagged output constraints.
+
+    ``preamble`` is a tag that may come any number of times before the first of ``tags`` and does
+    not count for ``at_least_one``: reasoning, for a model that writes it as a message too.
+    """
 
     tags: tuple[StructuralTagItem, ...]
     triggers: tuple[str, ...] = ()
     at_least_one: bool = False
     stop_after_first: bool = False
+    preamble: StructuralTagItem | None = None
 
     def __post_init__(self) -> None:
         if not self.tags:
@@ -253,15 +267,12 @@ class StructuredParams:
                     "triggers": list(self.structural_tag.triggers),
                     "at_least_one": self.structural_tag.at_least_one,
                     "stop_after_first": self.structural_tag.stop_after_first,
-                    "tags": [
-                        {
-                            "begin": item.begin,
-                            "end": item.end,
-                            "schema": item.schema,
-                            "grammar": item.grammar,
-                        }
-                        for item in self.structural_tag.tags
-                    ],
+                    "tags": [item.document() for item in self.structural_tag.tags],
+                    "preamble": (
+                        self.structural_tag.preamble.document()
+                        if self.structural_tag.preamble is not None
+                        else None
+                    ),
                 }
                 if self.structural_tag is not None
                 else None
