@@ -31,6 +31,7 @@ __all__ = [
     "ReasoningDefault",
     "ReasoningFormat",
     "ToolCallFormat",
+    "message_format",
     "reasoning_format",
     "suggest_tool_call_parser",
     "tool_call_format",
@@ -94,6 +95,11 @@ _INKLING: Final = MessageFormat(
     end="<|end_message|>",
     stop="<|content_model_end_sampling|>",
 )
+
+
+def message_format(chat_template: str | None) -> MessageFormat | None:
+    """The format of a model whose ``chat_template`` marks every message, or ``None``."""
+    return _INKLING if chat_template and _INKLING.reasoning in chat_template else None
 
 
 @dataclass(frozen=True, slots=True)

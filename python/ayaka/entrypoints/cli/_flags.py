@@ -75,7 +75,8 @@ def _run_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -
     run.add_argument(
         "--chat",
         action="store_true",
-        help="send the prompt as one user message, rendered with the model's chat template",
+        help="send the prompt as one user message, rendered with the model's chat template; "
+        "reasoning that the model marks as such goes to standard error",
     )
     sampling = run.add_argument_group("sampling")
     sampling.add_argument(
