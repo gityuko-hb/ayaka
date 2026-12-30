@@ -164,7 +164,15 @@ class _InklingLayer(nn.Module):
         else:
             self.q_input_norm, self.k_input_norm, self.v_input_norm = norm(), norm(), norm()
         self.mlp_norm = norm()
-        self.mlp = InklingMoE(config, inkling, layer_id, formats, dtype=dtype, device=device)
+        self.mlp = InklingMoE(
+            config,
+            inkling,
+            layer_id,
+            formats,
+            dtype=dtype,
+            device=device,
+            use_cuda_kernels="cuda" in ops.providers.values(),
+        )
         output_channels = conv_channels(config, inkling) - 2 * hidden
         self.attn_conv, self.mlp_conv = conv(output_channels), conv(output_channels + hidden)
         self.gates: nn.ModuleDict | None = None

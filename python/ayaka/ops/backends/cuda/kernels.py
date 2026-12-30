@@ -57,9 +57,11 @@ __all__ = [
     "gdn_verify_factor",
     "has_gdn_decode_fused",
     "has_gdn_verify",
+    "has_inkling_moe",
     "has_post_combine_rmsnorm",
     "has_pruned_head",
     "has_pruned_head_v2",
+    "has_relative_attention",
     "has_sealkv_pairs",
     "has_signed_sphere",
     "has_tiled_sphere",
@@ -71,8 +73,10 @@ __all__ = [
     "mxfp4_gemm",
     "mxfp4_indexed_moe",
     "mxfp4_routed_linear",
+    "mxfp8_inkling_moe",
     "nvfp4_gemm",
     "nvfp4_indexed_moe",
+    "nvfp4_inkling_moe",
     "paged_decode_splitkv",
     "paged_ragged_attention",
     "post_combine_rmsnorm",
@@ -80,6 +84,8 @@ __all__ = [
     "pruned_head_topk_v2",
     "pruned_head_work_bytes_v2",
     "pruned_head_work_floats",
+    "rel_attn_paged_decode",
+    "rel_attn_window_decode",
     "reshape_and_cache",
     "sealkv_block_bytes",
     "sealkv_cold_smem_attention_v2",
@@ -894,6 +900,28 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         lib.ayaka_gdn_conv_verify.restype = c_i32
         lib.ayaka_gdn_conv_commit.argtypes = [*([c_vp] * 5), *([c_i32] * 5), c_vp]
         lib.ayaka_gdn_conv_commit.restype = c_i32
+
+    if hasattr(lib, "ayaka_nvfp4_inkling_moe"):
+        lib.ayaka_nvfp4_inkling_moe.argtypes = (
+            [c_vp] * 13 + [c_i32] * 4 + [c_f32, c_f32, c_i32, c_vp]
+        )
+        lib.ayaka_nvfp4_inkling_moe.restype = c_i32
+
+    if hasattr(lib, "ayaka_mxfp8_inkling_moe"):
+        lib.ayaka_mxfp8_inkling_moe.argtypes = (
+            [c_vp] * 9 + [c_i32] * 4 + [c_f32, c_f32, c_i32, c_vp]
+        )
+        lib.ayaka_mxfp8_inkling_moe.restype = c_i32
+
+    if hasattr(lib, "ayaka_rel_attn_window_decode"):
+        lib.ayaka_rel_attn_window_decode.argtypes = [c_vp] * 8 + [c_i32] * 6 + [c_f32, c_vp]
+        lib.ayaka_rel_attn_window_decode.restype = c_i32
+
+    if hasattr(lib, "ayaka_rel_attn_paged_decode"):
+        lib.ayaka_rel_attn_paged_decode.argtypes = (
+            [c_vp] * 11 + [c_i32] * 11 + [c_f32, c_f32, c_f32, c_vp]
+        )
+        lib.ayaka_rel_attn_paged_decode.restype = c_i32
 
 
 def _load_library() -> ctypes.CDLL | None:
@@ -4379,3 +4407,309 @@ def post_combine_rmsnorm(
         )
     )
     return rc == 0
+
+
+def has_inkling_moe() -> bool:
+    """Return True if native CUDA Inkling 2 NVFP4/MXFP8 MoE kernels are available."""
+    lib = _load_library()
+    return (
+        lib is not None
+        and hasattr(lib, "ayaka_nvfp4_inkling_moe")
+        and hasattr(lib, "ayaka_mxfp8_inkling_moe")
+    )
+
+
+def has_relative_attention() -> bool:
+    """Return True if native CUDA RelativeAttentionOps decode kernels are available."""
+    lib = _load_library()
+    return (
+        lib is not None
+        and hasattr(lib, "ayaka_rel_attn_window_decode")
+        and hasattr(lib, "ayaka_rel_attn_paged_decode")
+    )
+
+
+def nvfp4_inkling_moe(
+    x: Tensor,
+    gu_blocks: Tensor,
+    gu_scales: Tensor,
+    gu_amax: Tensor,
+    gu_denom: Tensor,
+    dn_blocks: Tensor,
+    dn_scales: Tensor,
+    dn_amax: Tensor,
+    dn_denom: Tensor,
+    expert_ids: Tensor,
+    route_weights: Tensor,
+    *,
+    gate_cap: float,
+    up_cap: float,
+    out: Tensor | None = None,
+) -> Tensor:
+    """Fused CUDA NVFP4 Inkling 2 indexed MoE (interleaved softcap SwiGLU + weighted down)."""
+    lib = _require_lib()
+    torch = require_torch(capability="ops.cuda")
+    if not hasattr(lib, "ayaka_nvfp4_inkling_moe"):
+        raise BackendError("ayaka_nvfp4_inkling_moe requires rebuilding ayaka_cuda_kernels")
+    xc = x.contiguous()
+    num_tokens, hidden = int(xc.shape[0]), int(xc.shape[1])
+    top_k = int(expert_ids.shape[1])
+    inner = int(gu_blocks.shape[1]) // 2
+    out_t = (
+        out
+        if out is not None and out.is_contiguous()
+        else torch.empty((num_tokens, hidden), dtype=xc.dtype, device=xc.device)
+    )
+    if num_tokens == 0:
+        if out is not None and out is not out_t:
+            out.copy_(out_t)
+        return out_t
+    gu_b = gu_blocks.contiguous()
+    gu_s = gu_scales.view(torch.uint8).contiguous()
+    gu_a = gu_amax.float().contiguous()
+    gu_d = gu_denom.float().contiguous()
+    dn_b = dn_blocks.contiguous()
+    dn_s = dn_scales.view(torch.uint8).contiguous()
+    dn_a = dn_amax.float().contiguous()
+    dn_d = dn_denom.float().contiguous()
+    ids_i32 = expert_ids.to(dtype=torch.int32).contiguous()
+    rw_f32 = route_weights.to(dtype=torch.float32).contiguous()
+    act_buf = torch.empty((num_tokens * top_k, inner), dtype=xc.dtype, device=xc.device)
+    rc = int(
+        lib.ayaka_nvfp4_inkling_moe(
+            ctypes.c_void_p(xc.data_ptr()),
+            ctypes.c_void_p(gu_b.data_ptr()),
+            ctypes.c_void_p(gu_s.data_ptr()),
+            ctypes.c_void_p(gu_a.data_ptr()),
+            ctypes.c_void_p(gu_d.data_ptr()),
+            ctypes.c_void_p(dn_b.data_ptr()),
+            ctypes.c_void_p(dn_s.data_ptr()),
+            ctypes.c_void_p(dn_a.data_ptr()),
+            ctypes.c_void_p(dn_d.data_ptr()),
+            ctypes.c_void_p(ids_i32.data_ptr()),
+            ctypes.c_void_p(rw_f32.data_ptr()),
+            ctypes.c_void_p(act_buf.data_ptr()),
+            ctypes.c_void_p(out_t.data_ptr()),
+            num_tokens,
+            top_k,
+            hidden,
+            inner,
+            float(gate_cap),
+            float(up_cap),
+            _dtype_code(xc),
+            ctypes.c_void_p(_current_stream_ptr(xc)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_nvfp4_inkling_moe failed with status {rc}")
+    if out is not None and out is not out_t:
+        out.copy_(out_t)
+        return out
+    return out_t
+
+
+def mxfp8_inkling_moe(
+    x: Tensor,
+    gu_weights: Tensor,
+    gu_scales: Tensor,
+    dn_weights: Tensor,
+    dn_scales: Tensor,
+    expert_ids: Tensor,
+    route_weights: Tensor,
+    *,
+    gate_cap: float,
+    up_cap: float,
+    out: Tensor | None = None,
+) -> Tensor:
+    """Fused CUDA MXFP8 Inkling 2 indexed MoE (interleaved softcap SwiGLU + weighted down)."""
+    lib = _require_lib()
+    torch = require_torch(capability="ops.cuda")
+    if not hasattr(lib, "ayaka_mxfp8_inkling_moe"):
+        raise BackendError("ayaka_mxfp8_inkling_moe requires rebuilding ayaka_cuda_kernels")
+    xc = x.contiguous()
+    num_tokens, hidden = int(xc.shape[0]), int(xc.shape[1])
+    top_k = int(expert_ids.shape[1])
+    inner = int(gu_weights.shape[1]) // 2
+    out_t = (
+        out
+        if out is not None and out.is_contiguous()
+        else torch.empty((num_tokens, hidden), dtype=xc.dtype, device=xc.device)
+    )
+    if num_tokens == 0:
+        if out is not None and out is not out_t:
+            out.copy_(out_t)
+        return out_t
+    gu_w = gu_weights.view(torch.uint8).contiguous()
+    gu_s = gu_scales.contiguous()
+    dn_w = dn_weights.view(torch.uint8).contiguous()
+    dn_s = dn_scales.contiguous()
+    ids_i32 = expert_ids.to(dtype=torch.int32).contiguous()
+    rw_f32 = route_weights.to(dtype=torch.float32).contiguous()
+    act_buf = torch.empty((num_tokens * top_k, inner), dtype=xc.dtype, device=xc.device)
+    rc = int(
+        lib.ayaka_mxfp8_inkling_moe(
+            ctypes.c_void_p(xc.data_ptr()),
+            ctypes.c_void_p(gu_w.data_ptr()),
+            ctypes.c_void_p(gu_s.data_ptr()),
+            ctypes.c_void_p(dn_w.data_ptr()),
+            ctypes.c_void_p(dn_s.data_ptr()),
+            ctypes.c_void_p(ids_i32.data_ptr()),
+            ctypes.c_void_p(rw_f32.data_ptr()),
+            ctypes.c_void_p(act_buf.data_ptr()),
+            ctypes.c_void_p(out_t.data_ptr()),
+            num_tokens,
+            top_k,
+            hidden,
+            inner,
+            float(gate_cap),
+            float(up_cap),
+            _dtype_code(xc),
+            ctypes.c_void_p(_current_stream_ptr(xc)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_mxfp8_inkling_moe failed with status {rc}")
+    if out is not None and out is not out_t:
+        out.copy_(out_t)
+        return out
+    return out_t
+
+
+def rel_attn_window_decode(
+    q: Tensor,
+    kv: Tensor,
+    bias: Tensor,
+    sinks: Tensor,
+    ring: Tensor,
+    slots: Tensor,
+    positions: Tensor,
+    out: Tensor,
+    *,
+    scale: float,
+) -> None:
+    """Native CUDA decode step for sliding-window relative attention."""
+    lib = _require_lib()
+    torch = require_torch(capability="ops.cuda")
+    if not hasattr(lib, "ayaka_rel_attn_window_decode"):
+        raise BackendError("ayaka_rel_attn_window_decode requires rebuilding ayaka_cuda_kernels")
+    if not ring.is_contiguous():
+        raise BackendError("rel_attn_window_decode requires contiguous ring buffer")
+    qc = q.contiguous()
+    kvc = kv.contiguous()
+    bias_c = bias.to(dtype=torch.float32).contiguous()
+    sinks_c = sinks.to(dtype=torch.float32).contiguous()
+    slots_i32 = slots.to(dtype=torch.int32).contiguous()
+    pos_i32 = positions.to(dtype=torch.int32).contiguous()
+    out_t = out if out.is_contiguous() else torch.empty_like(qc)
+    batch, num_heads, head_dim = int(qc.shape[0]), int(qc.shape[1]), int(qc.shape[2])
+    num_kv_heads = int(ring.shape[1]) // 2
+    window = int(ring.shape[2])
+    rc = int(
+        lib.ayaka_rel_attn_window_decode(
+            ctypes.c_void_p(qc.data_ptr()),
+            ctypes.c_void_p(kvc.data_ptr()),
+            ctypes.c_void_p(bias_c.data_ptr()),
+            ctypes.c_void_p(sinks_c.data_ptr()),
+            ctypes.c_void_p(ring.data_ptr()),
+            ctypes.c_void_p(slots_i32.data_ptr()),
+            ctypes.c_void_p(pos_i32.data_ptr()),
+            ctypes.c_void_p(out_t.data_ptr()),
+            batch,
+            num_heads,
+            num_kv_heads,
+            window,
+            head_dim,
+            _dtype_code(qc),
+            float(scale),
+            ctypes.c_void_p(_current_stream_ptr(qc)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_rel_attn_window_decode failed with status {rc}")
+    if out_t is not out:
+        out.copy_(out_t)
+
+
+def rel_attn_paged_decode(
+    q: Tensor,
+    bias: Tensor,
+    sinks: Tensor,
+    k_cache: Tensor,
+    v_cache: Tensor,
+    block_table: Tensor,
+    kv_lengths: Tensor,
+    out: Tensor,
+    *,
+    num_kv_heads: int,
+    block_size: int,
+    layout: KVLayoutKind,
+    is_fp8_cache: bool,
+    scale: float,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+) -> None:
+    """Native CUDA decode step for full causal paged relative attention."""
+    lib = _require_lib()
+    torch = require_torch(capability="ops.cuda")
+    if not hasattr(lib, "ayaka_rel_attn_paged_decode"):
+        raise BackendError("ayaka_rel_attn_paged_decode requires rebuilding ayaka_cuda_kernels")
+    qc = q.contiguous()
+    bias_c = bias.to(dtype=torch.float32).contiguous()
+    sinks_c = sinks.to(dtype=torch.float32).contiguous()
+    kc = k_cache.contiguous()
+    vc = v_cache.contiguous()
+    bt = block_table.to(dtype=torch.int32).contiguous()
+    lens = kv_lengths.to(dtype=torch.int32).contiguous()
+    out_t = out if out.is_contiguous() else torch.empty_like(qc)
+    batch, num_heads, head_dim = int(qc.shape[0]), int(qc.shape[1]), int(qc.shape[2])
+    max_blocks = int(bt.shape[1])
+    extent = int(bias_c.shape[2])
+    layout_code = _LAYOUT_NHD if layout is KVLayoutKind.NHD else _LAYOUT_HND
+    # Static graph-safe Split-KV selection targeting ~256 blocks across GPU SMs.
+    if max_blocks >= 8 and batch > 0 and num_heads > 0:
+        num_splits = min(32, max(1, min(max_blocks, 256 // max(1, batch * num_heads))))
+    else:
+        num_splits = 1
+    if num_splits > 1:
+        po = torch.empty(
+            (batch, num_heads, num_splits, head_dim), dtype=torch.float32, device=qc.device
+        )
+        pm = torch.empty((batch, num_heads, num_splits), dtype=torch.float32, device=qc.device)
+        pl = torch.empty((batch, num_heads, num_splits), dtype=torch.float32, device=qc.device)
+        po_ptr, pm_ptr, pl_ptr = po.data_ptr(), pm.data_ptr(), pl.data_ptr()
+    else:
+        po_ptr = pm_ptr = pl_ptr = 0
+    rc = int(
+        lib.ayaka_rel_attn_paged_decode(
+            ctypes.c_void_p(qc.data_ptr()),
+            ctypes.c_void_p(0 if extent == 0 else bias_c.data_ptr()),
+            ctypes.c_void_p(sinks_c.data_ptr()),
+            ctypes.c_void_p(kc.data_ptr()),
+            ctypes.c_void_p(vc.data_ptr()),
+            ctypes.c_void_p(bt.data_ptr()),
+            ctypes.c_void_p(lens.data_ptr()),
+            ctypes.c_void_p(po_ptr),
+            ctypes.c_void_p(pm_ptr),
+            ctypes.c_void_p(pl_ptr),
+            ctypes.c_void_p(out_t.data_ptr()),
+            batch,
+            num_heads,
+            int(num_kv_heads),
+            head_dim,
+            int(block_size),
+            max_blocks,
+            num_splits,
+            extent,
+            layout_code,
+            _dtype_code(qc),
+            1 if is_fp8_cache else 0,
+            float(scale),
+            float(k_scale),
+            float(v_scale),
+            ctypes.c_void_p(_current_stream_ptr(qc)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_rel_attn_paged_decode failed with status {rc}")
+    if out_t is not out:
+        out.copy_(out_t)

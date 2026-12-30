@@ -1953,6 +1953,101 @@ AYAKA_API int32_t ayaka_post_combine_rmsnorm(
 AYAKA_API int32_t ayaka_numa_physical_cores(void);
 AYAKA_API int32_t ayaka_pin_current_thread(int32_t logical_core);
 
+/* Inkling 2 fused NVFP4 and MXFP8 indexed MoE kernels (interleaved gate_up with
+ * softcapped SwiGLU and fused route-weighted down projection; BF16/FP16/FP32).
+ */
+AYAKA_API int32_t ayaka_nvfp4_inkling_moe(
+    const void* x,
+    const uint8_t* gu_blocks,
+    const uint8_t* gu_scales,
+    const float* gu_amax,
+    const float* gu_denom,
+    const uint8_t* dn_blocks,
+    const uint8_t* dn_scales,
+    const float* dn_amax,
+    const float* dn_denom,
+    const int32_t* expert_ids,
+    const float* route_weights,
+    void* act_buf,
+    void* out,
+    int32_t num_tokens,
+    int32_t top_k,
+    int32_t hidden,
+    int32_t inner,
+    float gate_cap,
+    float up_cap,
+    int32_t dtype_code,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_mxfp8_inkling_moe(
+    const void* x,
+    const uint8_t* gu_weights,
+    const uint8_t* gu_scales,
+    const uint8_t* dn_weights,
+    const uint8_t* dn_scales,
+    const int32_t* expert_ids,
+    const float* route_weights,
+    void* act_buf,
+    void* out,
+    int32_t num_tokens,
+    int32_t top_k,
+    int32_t hidden,
+    int32_t inner,
+    float gate_cap,
+    float up_cap,
+    int32_t dtype_code,
+    void* stream
+);
+
+/* Native CUDA RelativeAttentionOps decode kernels (learned relative bias + per-query sinks). */
+AYAKA_API int32_t ayaka_rel_attn_window_decode(
+    const void* q,
+    const void* kv,
+    const float* bias,
+    const float* sinks,
+    void* ring,
+    const int32_t* slots,
+    const int32_t* positions,
+    void* out,
+    int32_t batch,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t window,
+    int32_t head_dim,
+    int32_t dtype_code,
+    float scale,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_rel_attn_paged_decode(
+    const void* q,
+    const float* bias,
+    const float* sinks,
+    const void* k_cache,
+    const void* v_cache,
+    const int32_t* block_table,
+    const int32_t* kv_lengths,
+    float* partial_o,
+    float* partial_m,
+    float* partial_l,
+    void* out,
+    int32_t batch,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t block_size,
+    int32_t max_blocks,
+    int32_t num_splits,
+    int32_t extent,
+    int32_t layout,
+    int32_t dtype_code,
+    int32_t is_fp8_cache,
+    float scale,
+    float k_scale,
+    float v_scale,
+    void* stream
+);
 #ifdef __cplusplus
 }
 #endif

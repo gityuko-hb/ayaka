@@ -93,3 +93,22 @@ def test_paged_experts_in_bf16(directory: Path) -> None:
     config = _config(directory, DType.BF16)
     paged = replace(config, host_memory=HostMemoryConfig(paged_expert_slots=12))
     assert _tokens(paged) == _tokens(config)
+
+
+def test_native_cuda_backend_eager_and_graphed(directory: Path, expected: list[list[int]]) -> None:
+    from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+    if not cuda_kernels.is_available() or not cuda_kernels.has_inkling_moe():
+        pytest.skip("native CUDA Inkling 2 kernels not built")
+    eager_cfg = EngineConfig(
+        source=ModelSourceConfig(str(directory)),
+        device=DeviceConfig(device="cuda", dtype=DType.FP32, backends=("cuda", "torch")),
+        cache=CacheConfig(block_size=4, num_blocks=200, kv_reserve_tokens=128),
+        scheduler=SchedulerConfig(max_running=4, max_tokens_per_step=16),
+    )
+    graphed_cfg = replace(
+        eager_cfg,
+        device=replace(eager_cfg.device, cuda_graph=True),
+    )
+    assert _tokens(eager_cfg) == expected
+    assert _tokens(graphed_cfg, graphs=True) == expected
