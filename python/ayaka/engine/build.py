@@ -437,16 +437,30 @@ def _fingerprints(
     return engine, plain
 
 
+def _resolve_dca_graphs(config: EngineConfig, model: ModelConfig) -> EngineConfig:
+    """The DCA reference inspects request lengths on the host during every step."""
+    if model.dual_chunk_attention is None or not config.device.uses_cuda_graph:
+        return config
+    if config.device.cuda_graph is True:
+        raise ConfigError(
+            "device.cuda_graph",
+            "GRAPH_INCOMPATIBLE",
+            "Dual Chunk Attention requires eager execution. Pass --no-cuda-graph.",
+        )
+    return replace(config, device=replace(config.device, cuda_graph=False))
+
+
 def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupProfile | None]:
     """The plan, the ops backend, pre-plan torch bytes, and any loaded start-up profile."""
     from ayaka.model_loader.loader import describe_model, read_model_config, stored_weights
 
     config = placement_config(config)
+    raw_model_config = read_model_config(config.source)
+    config = _resolve_dca_graphs(config, raw_model_config)
     device = config.device
     found = _open_device(config)
     info, baseline, ops = found.info, found.baseline, found.ops
     initial_runtime_bytes = found.initial_runtime_bytes
-    raw_model_config = read_model_config(config.source)
     serving_model_config = resolve_serving_model_config(raw_model_config, config)
     override = None if serving_model_config == raw_model_config else serving_model_config
     directory, model = describe_model(config.source, device, ops=ops, config_override=override)
@@ -711,10 +725,7 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
         max_running=running,
         max_blocks_per_request=max_blocks,
         reserve_tokens=reserve_tokens,
-        chunk_tokens=min(
-            2048 if config.scheduler.mixed_batches else config.scheduler.max_tokens_per_step,
-            budget.max_chunk_tokens,
-        ),
+        chunk_tokens=min(config.scheduler.max_tokens_per_step, budget.max_chunk_tokens),
         profile_key=key,
         profiled=previous is not None,
         quantization=None if quant is None else quant.name,
@@ -929,8 +940,9 @@ def build_engine(
     from ayaka.model_loader.loader import load_model
 
     config = placement_config(config)
-    device = config.device
     engine_plan, ops, baseline_reserved, cached_profile = _plan(config)
+    config = _resolve_dca_graphs(config, engine_plan.model_config)
+    device = config.device
     if engine_plan.placement is not None:
         check_host_room(config, engine_plan.placement)
     model_config = engine_plan.model_config
@@ -1051,7 +1063,7 @@ def build_engine(
                 config.scheduler,
                 kv,
                 max_model_len=context,
-                max_chunk_tokens=plan.max_chunk_tokens,
+                max_chunk_tokens=engine_plan.chunk_tokens,
                 eos_token_ids=service.eos_token_ids,
             )
             logger.info("scheduler backend: rust (ayaka_native.NativeSchedulerCore)")
@@ -1070,7 +1082,7 @@ def build_engine(
                 config.scheduler,
                 kv,
                 max_model_len=context,
-                max_chunk_tokens=plan.max_chunk_tokens,
+                max_chunk_tokens=engine_plan.chunk_tokens,
                 eos_token_ids=service.eos_token_ids,
             )
         max_rows = ModelRunner.required_rows(

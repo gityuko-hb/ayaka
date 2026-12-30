@@ -458,3 +458,41 @@ def test_stop_token_and_cancel_inside_verify_window() -> None:
             if ev.token_ids:
                 spec2.runner.commit_speculative(ev.request_id, ev.token_ids)
     spec2.kv.check_integrity()
+
+
+def test_prepare_step_drafts_handles_mixed_step_without_entering_verify() -> None:
+    from ayaka.execution.drafts import PlannedDraft, prepare_step_drafts
+    from ayaka.scheduler.step import StepInput
+    from ayaka.speculative.proposer import Proposal
+
+    step = StepInput(
+        step_id=1,
+        mode=ForwardMode.MIXED,
+        request_ids=(RequestId("p"), RequestId("d")),
+        batch_rows=(0, 1),
+        rows_per_request=(4, 1),
+        start_positions=(0, 5),
+        tokens=((1, 2, 3, 4), (9,)),
+        need_logits=(False, True),
+        sampling_params=(SamplingParams(temperature=0.0), SamplingParams(temperature=0.0)),
+        prefill_count=1,
+    )
+    plans = {
+        RequestId("d"): PlannedDraft(
+            proposal=Proposal(tokens=(10, 11), confidence=2, source="mtp"), requested_k=2
+        )
+    }
+    pending_disabled = {"mixed_defer": 1}
+    drafts, proposals, valid, disabled = prepare_step_drafts(
+        step,
+        None,
+        plans=plans,
+        pending_disabled=pending_disabled,
+        vocab=256,
+    )
+    assert drafts is None
+    assert proposals == ()
+    assert valid is None
+    assert disabled == (("mixed_defer", 1),)
+    assert plans == {}
+    assert pending_disabled == {}
