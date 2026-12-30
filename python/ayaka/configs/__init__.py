@@ -17,7 +17,14 @@ if TYPE_CHECKING:
         freeze_mapping,
         validate_buckets,
     )
-    from ayaka.configs.cache import CacheConfig, KVDtypeMode, StateCheckpointPolicy
+    from ayaka.configs.cache import (
+        CacheConfig,
+        KVDtypeMode,
+        SealKVGuardPolicy,
+        SealKVIndexLayout,
+        SealKVReadMode,
+        StateCheckpointPolicy,
+    )
     from ayaka.configs.device import DeviceConfig
     from ayaka.configs.engine import REMOVED_FLAGS, EngineConfig, check_removed_flags
     from ayaka.configs.host_memory import (
@@ -138,6 +145,9 @@ __all__ = [
     "SchedulerBackendName",
     "SchedulerConfig",
     "SchedulingPolicyName",
+    "SealKVGuardPolicy",
+    "SealKVIndexLayout",
+    "SealKVReadMode",
     "ServerConfig",
     "SessionConfig",
     "SpecialTokenPolicyName",
@@ -164,7 +174,14 @@ _EXPORTS = {
         "freeze_mapping",
         "validate_buckets",
     ),
-    "cache": ("CacheConfig", "KVDtypeMode", "StateCheckpointPolicy"),
+    "cache": (
+        "CacheConfig",
+        "KVDtypeMode",
+        "SealKVGuardPolicy",
+        "SealKVIndexLayout",
+        "SealKVReadMode",
+        "StateCheckpointPolicy",
+    ),
     "device": ("DeviceConfig",),
     "engine": ("REMOVED_FLAGS", "EngineConfig", "check_removed_flags"),
     "host_memory": (

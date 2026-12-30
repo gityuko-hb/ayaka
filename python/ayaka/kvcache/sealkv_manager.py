@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
 
 from ayaka.core.errors import CapacityError
+from ayaka.core.types import KVLayoutKind
 from ayaka.kvcache.blocks import BlockPool
 from ayaka.kvcache.prefix.hash_cache import HashPrefixCache
 from ayaka.kvcache.prefix.hashing import ChainRoot
@@ -38,6 +39,16 @@ from ayaka.kvcache.sealkv import (
     SealKVSpec,
     SealKVUnsealPlan,
     sealkv_cold_smem_attention,
+    sealkv_unseal_reference,
+)
+from ayaka.kvcache.sealkv_tiered_memory import (
+    SEALKV_TIERED_GROUP_BLOCKS,
+    SEALKV_TIERED_GROUP_TOKENS,
+)
+from ayaka.ops.sealkv_tiered import (
+    PartialAttentionState,
+    finalize_partial,
+    merge_partials_fp32,
 )
 from ayaka.utils.math_utils import div_ceil
 from ayaka.utils.torch_utils import require_torch
@@ -47,11 +58,20 @@ if TYPE_CHECKING:
 
     from torch import Tensor
 
+    from ayaka.configs.model import DualChunkAttentionConfig
     from ayaka.kvcache.disk_prefix import DiskPrefix
     from ayaka.kvcache.flashcore import FlashCorePager
     from ayaka.kvcache.host_store import HostKVStore
     from ayaka.kvcache.io_link import ArenaSealLog
     from ayaka.kvcache.lookahead_index import LookaheadCentroidIndex
+    from ayaka.kvcache.sealkv_groups import GroupDirectory
+    from ayaka.kvcache.sealkv_host_tier import ActiveColdSlabStore
+    from ayaka.kvcache.sealkv_index import (
+        GroupIndexPool,
+        GuardPolicy,
+        ReadMode,
+        TieredSealKVExecutor,
+    )
     from ayaka.kvcache.storage.pool import KVPool
     from ayaka.memory.pinned_ring import ZeroBouncePinnedRing
 
@@ -62,6 +82,7 @@ __all__ = [
     "SealKVPromoteResult",
     "SealKVSessionManager",
     "SealKVStepAdapter",
+    "SealKVTierStats",
 ]
 
 
@@ -190,17 +211,66 @@ class SealKVManagerStats:
     prefix_sealed_hits: int
 
 
+@dataclass(frozen=True, slots=True)
+class SealKVTierStats:
+    """Live residency and guard telemetry for opt-in SealKV Tiered two-tier host offload."""
+
+    active: bool
+    groups_live: int
+    groups_retiring: int
+    groups_free: int
+    groups_published_total: int
+    groups_retired_total: int
+    groups_prefix_hits: int
+    groups_requested_total: int
+    groups_read_total: int
+    guard_escalations_total: int
+    guard_full_fallbacks_total: int
+    h2d_bytes_total: int
+    d2h_bytes_total: int
+    host_cold_bytes_used: int
+    gpu_index_bytes: int
+
+
+def _empty_cold_groups() -> list[tuple[int, int, int, int, int, int]]:
+    return []
+
+
+@dataclass(slots=True)
+class _SealKVTierState:
+    """Attached SealKV Tiered host-RAM slab store, resident GPU index, and executor state."""
+
+    directory: GroupDirectory
+    host_store: ActiveColdSlabStore
+    index_pool: GroupIndexPool
+    executor: TieredSealKVExecutor
+    group_budget: int
+    read_mode: ReadMode
+    guard_policy: GuardPolicy
+    guard_eps: float
+    dca: DualChunkAttentionConfig | None = None
+    fwd_counter: int = 0
+    groups_requested_total: int = 0
+    groups_read_total: int = 0
+    guard_escalations_total: int = 0
+    guard_full_fallbacks_total: int = 0
+
+
 @dataclass(slots=True)
 class _RequestLedger:
     token_ids: list[int]
     salt: str | None
-    signed_blocks: list[int]  # >0 raw_pool id, <0 -sealed_pool id, 0 evicted to NVMe
+    signed_blocks: list[int]  # >0 raw_pool id, <0 -sealed_pool id, 0 evicted/offloaded
     registered_blocks: set[int]  # logical block indices already registered in prefix pool
     persistent_blocks: list[int] = field(default_factory=list[int])  # <0 -persistent_id (NVMe+HBM)
     computed_tokens: int = 0
     cache_sink: bool = True
     scheduled: bool = False
     chunk_spans: list[tuple[int, int]] = field(default_factory=list[tuple[int, int]])
+    # Each entry: (group_idx, slot, version, token_start, token_count, dca_chunk_id)
+    cold_groups: list[tuple[int, int, int, int, int, int]] = field(
+        default_factory=_empty_cold_groups
+    )
 
 
 def _split_moe_chunk(start: int, end: int, chunk_size: int) -> list[tuple[int, int]]:
@@ -391,6 +461,107 @@ class SealKVSessionManager:
         self._window_aliases: OrderedDict[bytes, bytes] = OrderedDict()
         self._raw_block_bytes_cache: int | None = None
         self._sealed_block_bytes_cache: int | None = None
+        self._tiered: _SealKVTierState | None = None
+
+    def attach_tiered(
+        self,
+        *,
+        directory: GroupDirectory,
+        host_store: ActiveColdSlabStore,
+        index_pool: GroupIndexPool,
+        group_budget: int = 64,
+        read_mode: ReadMode = "guard",
+        guard_policy: GuardPolicy = "calibrated",
+        guard_eps: float = 0.05,
+        dca: DualChunkAttentionConfig | None = None,
+    ) -> None:
+        """Attach opt-in SealKV Tiered two-tier host-RAM cold slabs and resident GPU index."""
+        from ayaka.kvcache.sealkv_index import TieredSealKVExecutor
+
+        if dca is not None and dca.chunk_len % SEALKV_TIERED_GROUP_TOKENS:
+            raise ValueError("SealKV Tiered requires DCA chunk_len to be a multiple of 128")
+
+        executor = TieredSealKVExecutor(self._spec, host_store, index_pool, self._pool.signs_tensor)
+        self._tiered = _SealKVTierState(
+            directory=directory,
+            host_store=host_store,
+            index_pool=index_pool,
+            executor=executor,
+            group_budget=group_budget,
+            read_mode=read_mode,
+            guard_policy=guard_policy,
+            guard_eps=guard_eps,
+            dca=dca,
+        )
+
+    @property
+    def tiered_active(self) -> bool:
+        """Whether opt-in SealKV Tiered two-tier host offload is attached."""
+        return self._tiered is not None
+
+    def has_cold_groups(self, request_ids: Sequence[str]) -> bool:
+        """Return True if any request in ``request_ids`` currently owns cold host groups."""
+        if self._tiered is None:
+            return False
+        for rid in request_ids:
+            req = self._requests.get(rid)
+            if req is not None and req.cold_groups:
+                return True
+        return False
+
+    def request_cold_slots(self, request_id: str) -> tuple[int, ...]:
+        """Return the ordered cold host-RAM slot IDs currently owned by ``request_id``."""
+        req = self._requests.get(request_id)
+        if req is None:
+            return ()
+        return tuple(entry[1] for entry in req.cold_groups)
+
+    def tiered_stats(self) -> SealKVTierStats:
+        """Return live residency and guard telemetry for SealKV Tiered mode."""
+        tier = self._tiered
+        if tier is None:
+            return SealKVTierStats(
+                active=False,
+                groups_live=0,
+                groups_retiring=0,
+                groups_free=0,
+                groups_published_total=0,
+                groups_retired_total=0,
+                groups_prefix_hits=0,
+                groups_requested_total=0,
+                groups_read_total=0,
+                guard_escalations_total=0,
+                guard_full_fallbacks_total=0,
+                h2d_bytes_total=0,
+                d2h_bytes_total=0,
+                host_cold_bytes_used=0,
+                gpu_index_bytes=0,
+            )
+        dstats = tier.directory.stats()
+        hstats = tier.host_store.stats()
+        bytes_per_group_all_layers = (
+            self._spec.num_layers
+            * self._spec.num_kv_heads
+            * SEALKV_TIERED_GROUP_BLOCKS
+            * (self._spec.k_record_bytes + self._spec.v_record_bytes)
+        )
+        return SealKVTierStats(
+            active=True,
+            groups_live=dstats.live_slots,
+            groups_retiring=dstats.retiring_slots,
+            groups_free=dstats.free_slots,
+            groups_published_total=dstats.total_published,
+            groups_retired_total=dstats.total_retired,
+            groups_prefix_hits=dstats.prefix_hits,
+            groups_requested_total=tier.groups_requested_total,
+            groups_read_total=tier.groups_read_total,
+            guard_escalations_total=tier.guard_escalations_total,
+            guard_full_fallbacks_total=tier.guard_full_fallbacks_total,
+            h2d_bytes_total=hstats.h2d_bytes_total,
+            d2h_bytes_total=hstats.d2h_bytes_total,
+            host_cold_bytes_used=dstats.live_slots * bytes_per_group_all_layers,
+            gpu_index_bytes=tier.index_pool.nbytes,
+        )
 
     @property
     def pool(self) -> SealKVPool:
@@ -1541,7 +1712,18 @@ class SealKVSessionManager:
                 for p_entry in req.persistent_blocks:
                     if p_entry < 0:
                         self._persistent_blocks.free(-p_entry)
+            self._release_tiered_groups(request_id, req)
             self._pending[request_id] = (req.token_ids, req.salt)
+
+    def _release_tiered_groups(self, request_id: str, req: _RequestLedger) -> None:
+        tier = self._tiered
+        if tier is None or not req.cold_groups:
+            return
+        tier.fwd_counter += 1
+        fwd_id = tier.fwd_counter
+        tier.directory.release_request(request_id, fwd_id=fwd_id)
+        tier.directory.on_step_processed(fwd_id)
+        req.cold_groups.clear()
 
     def _free_signed_blocks(self, entries: Sequence[int]) -> None:
         for entry in entries:
@@ -1854,6 +2036,7 @@ class SealKVSessionManager:
             self._prefix_sealed_hits += 1
 
         if not to_seal_logical:
+            self._offload_sealed_groups(request_id, req, digests)
             return len(reused_pairs)
 
         # Flip block_table entries to negative sealed IDs, register digests, and batch-spill!
@@ -1891,7 +2074,105 @@ class SealKVSessionManager:
             self._spilled_persistent_ids.update(spill_persistent)
 
         self._sealed_transitions += len(to_seal_logical)
+        self._offload_sealed_groups(request_id, req, digests)
         return len(to_seal_logical) + len(reused_pairs)
+
+    def _offload_sealed_groups(
+        self,
+        request_id: str,
+        req: _RequestLedger,
+        digests: Sequence[bytes],
+    ) -> int:
+        """Promote aligned 8-block (128-token) sealed groups to the SealKV Tiered RAM store."""
+        tier = self._tiered
+        if tier is None:
+            return 0
+        # Align cold groups to multiples of 8 logical blocks (128 tokens) so no cold group
+        # ever crosses a 128-token-aligned DCA chunk boundary.
+        first_aligned = div_ceil(self._spec.sink_blocks, SEALKV_TIERED_GROUP_BLOCKS) * (
+            SEALKV_TIERED_GROUP_BLOCKS
+        )
+        max_blocks = len(req.signed_blocks)
+        offloaded = 0
+        torch = require_torch(capability="sealkv")
+        sk_all = self._pool.sealed_k_tensor
+        sv_all = self._pool.sealed_v_tensor
+        signs = self._pool.signs_tensor
+
+        for b0 in range(
+            first_aligned, max_blocks - SEALKV_TIERED_GROUP_BLOCKS + 1, SEALKV_TIERED_GROUP_BLOCKS
+        ):
+            window_entries = req.signed_blocks[b0 : b0 + SEALKV_TIERED_GROUP_BLOCKS]
+            if not all(e < 0 for e in window_entries):
+                continue
+            token_start = b0 * SEALKV_BLOCK_SIZE
+            token_end = token_start + SEALKV_TIERED_GROUP_TOKENS
+            dca = tier.dca
+            if dca is not None:
+                start_chunk = token_start // dca.chunk_len
+                if start_chunk != (token_end - 1) // dca.chunk_len:
+                    continue
+                dca_chunk_id = start_chunk
+            else:
+                dca_chunk_id = 0
+
+            group_idx = b0 // SEALKV_TIERED_GROUP_BLOCKS
+            prefix_digest = (
+                digests[b0 + SEALKV_TIERED_GROUP_BLOCKS - 1]
+                if (
+                    self._prefix is not None
+                    and req.cache_sink
+                    and (b0 + SEALKV_TIERED_GROUP_BLOCKS - 1) < len(digests)
+                )
+                else None
+            )
+
+            tier.directory.reap_retired()
+            entry, is_hit = tier.directory.begin_seal(
+                request_id,
+                group_idx,
+                token_start=token_start,
+                token_count=SEALKV_TIERED_GROUP_TOKENS,
+                dca_chunk_id=dca_chunk_id,
+                prefix_digest=prefix_digest,
+            )
+            slot = entry.slot
+            version = entry.version
+            sealed_ids = [-e for e in window_entries]
+            if not is_hit:
+                try:
+                    blk_t = torch.tensor([sealed_ids], dtype=torch.int32, device=self._pool.device)
+                    for layer_idx in range(self._spec.num_layers):
+                        tier.index_pool.build_from_sealed(
+                            layer_idx,
+                            [slot],
+                            sk_all[layer_idx],
+                            sv_all[layer_idx],
+                            signs,
+                            blk_t,
+                            tok_counts=[SEALKV_TIERED_GROUP_TOKENS],
+                            dca_chunk_ids=[dca_chunk_id],
+                        )
+                    d2h_ev = tier.host_store.store_groups_all_layers([slot], sk_all, sv_all, blk_t)
+                    if d2h_ev is not None:
+                        sync = getattr(d2h_ev, "synchronize", None)
+                        if callable(sync):
+                            sync()
+                    tier.directory.commit_publish(request_id, group_idx, entry, event=d2h_ev)
+                except BaseException:
+                    tier.directory.abort_seal(entry)
+                    raise
+
+            # Free the 8 temporary GPU sealed blocks and clear their entries in signed_blocks
+            for sid in sealed_ids:
+                self._sealed_blocks.free(sid)
+            for off in range(SEALKV_TIERED_GROUP_BLOCKS):
+                req.signed_blocks[b0 + off] = 0
+            req.cold_groups.append(
+                (group_idx, slot, version, token_start, SEALKV_TIERED_GROUP_TOKENS, dca_chunk_id)
+            )
+            offloaded += 1
+        return offloaded
 
     def signed_block_table_tensor(self, request_ids: Sequence[str]) -> tuple[Tensor, Tensor]:
         """Build padded ``(block_table, kv_lengths)`` int32 tensors on the pool device."""
@@ -1939,7 +2220,7 @@ class SealKVSessionManager:
         return tuple(dst_ids)
 
     def release(self, request_id: str) -> None:
-        """Release all raw and sealed blocks held by a completed request (retaining prefix LRU)."""
+        """Release all raw, sealed, and cold host blocks held by a completed request."""
         self._pending.pop(request_id, None)
         req = self._requests.pop(request_id, None)
         if req is None:
@@ -1949,6 +2230,7 @@ class SealKVSessionManager:
             for entry in req.persistent_blocks:
                 if entry < 0:
                     self._persistent_blocks.free(-entry)
+        self._release_tiered_groups(request_id, req)
 
     def has_request(self, request_id: str) -> bool:
         """Return True if ``request_id`` is currently tracked (active or pending)."""
@@ -2027,6 +2309,8 @@ class SealKVSessionManager:
         start_positions: Sequence[int],
     ) -> bool:
         """Return True if all requests in a decode step stay within allocated raw tail blocks."""
+        if self._tiered is not None and self.has_cold_groups(request_ids):
+            return False
         for rid, pos in zip(request_ids, start_positions, strict=True):
             req = self._requests.get(rid)
             if req is None or not req.signed_blocks or req.signed_blocks[-1] <= 0:
@@ -2131,6 +2415,16 @@ class SealKVSessionManager:
         slot_mapping = torch.where(
             phys > 0, phys * SEALKV_BLOCK_SIZE + (pos % SEALKV_BLOCK_SIZE), -1
         ).contiguous()
+        cold_slots: Tensor | None = None
+        cold_meta: tuple[tuple[tuple[int, int, int, int, int, int], ...], ...] = ()
+        if self._tiered is not None and self.has_cold_groups(request_ids):
+            self._tiered.fwd_counter += 1
+            cold_rows = [tuple(self._requests[rid].cold_groups) for rid in request_ids]
+            cold_meta = tuple(cold_rows)
+            max_cold = max((len(r) for r in cold_rows), default=0)
+            if max_cold > 0:
+                padded_cold = [[g[1] for g in r] + [0] * (max_cold - len(r)) for r in cold_rows]
+                cold_slots = torch.tensor(padded_cold, dtype=torch.int32, device=self._pool.device)
         return SealKVStepAdapter(
             pool=self._pool,
             layer_id_to_idx=layer_id_to_idx,
@@ -2151,7 +2445,114 @@ class SealKVSessionManager:
             index_block_table=idx_bt,
             flashcore_pager=self._flashcore_pager,
             flashcore_active=flashcore_active and is_decode and self._flashcore_pager is not None,
+            tiered=self._tiered,
+            cold_slots=cold_slots,
+            cold_meta=cold_meta,
         )
+
+
+def _gather_hot_kv_for_request(
+    pool: SealKVPool,
+    pool_idx: int,
+    block_table_row: Tensor,
+    kv_len: int,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Gather all non-zero hot (raw + GPU sealed) tokens for one request in FP32.
+
+    Returns ``(k_hot, v_hot, tok_positions)`` with shapes ``[T_hot, Hkv, D]``,
+    ``[T_hot, Hkv, D]``, and ``[T_hot]`` (int64).
+    """
+    torch = require_torch(capability="sealkv")
+    buf = pool.buffers(pool_idx)
+    spec = pool.spec
+    dev = buf.raw_k.device
+    max_blk = min(int(block_table_row.shape[0]), div_ceil(kv_len, SEALKV_BLOCK_SIZE))
+    if max_blk <= 0:
+        return (
+            torch.empty((0, spec.num_kv_heads, spec.head_dim), dtype=torch.float32, device=dev),
+            torch.empty((0, spec.num_kv_heads, spec.head_dim), dtype=torch.float32, device=dev),
+            torch.empty((0,), dtype=torch.int64, device=dev),
+        )
+    bt_slice = block_table_row[:max_blk]
+    nz_idx = (bt_slice != 0).nonzero(as_tuple=False).flatten()
+    if nz_idx.numel() == 0:
+        return (
+            torch.empty((0, spec.num_kv_heads, spec.head_dim), dtype=torch.float32, device=dev),
+            torch.empty((0, spec.num_kv_heads, spec.head_dim), dtype=torch.float32, device=dev),
+            torch.empty((0,), dtype=torch.int64, device=dev),
+        )
+    ids = bt_slice.index_select(0, nz_idx).long()  # [N_nz]
+    raw_ids = ids.clamp_min(0)
+    raw_k = buf.raw_k.index_select(0, raw_ids)
+    raw_v = buf.raw_v.index_select(0, raw_ids)
+    if buf.layout is KVLayoutKind.HND:
+        raw_k = raw_k.transpose(1, 2)
+        raw_v = raw_v.transpose(1, 2)
+    k_blks = raw_k.float()
+    v_blks = raw_v.float()
+
+    is_sealed = ids < 0
+    if bool(is_sealed.any().item()):
+        sealed_ids = (-ids).clamp_min(0)
+        k_un = sealkv_unseal_reference(
+            buf.sealed_k.index_select(0, sealed_ids),
+            buf.signs,
+            head_dim=spec.head_dim,
+            bits=spec.k_bits,
+            dtype=torch.float32,
+            codec=spec.codec,
+        )
+        v_un = sealkv_unseal_reference(
+            buf.sealed_v.index_select(0, sealed_ids),
+            buf.signs,
+            head_dim=spec.head_dim,
+            bits=spec.v_bits,
+            dtype=torch.float32,
+            codec=spec.codec,
+        )
+        sel_mask = is_sealed[:, None, None, None]
+        k_blks = torch.where(sel_mask, k_un, k_blks)
+        v_blks = torch.where(sel_mask, v_un, v_blks)
+
+    n_nz = int(nz_idx.numel())
+    tok_pos = (
+        nz_idx.long().unsqueeze(1) * SEALKV_BLOCK_SIZE
+        + torch.arange(SEALKV_BLOCK_SIZE, device=dev, dtype=torch.int64).unsqueeze(0)
+    ).reshape(n_nz * SEALKV_BLOCK_SIZE)
+    k_flat = k_blks.reshape(n_nz * SEALKV_BLOCK_SIZE, spec.num_kv_heads, spec.head_dim)
+    v_flat = v_blks.reshape(n_nz * SEALKV_BLOCK_SIZE, spec.num_kv_heads, spec.head_dim)
+    valid = tok_pos < kv_len
+    return k_flat[valid], v_flat[valid], tok_pos[valid]
+
+
+def _hot_partial_for_rows(
+    q_intra: Tensor,
+    k_hot: Tensor,
+    v_hot: Tensor,
+    tok_pos: Tensor,
+    row_pos: Tensor,
+    *,
+    scale: float,
+    window: int | None = None,
+    q_succ: Tensor | None = None,
+    q_inter: Tensor | None = None,
+    dca: DualChunkAttentionConfig | None = None,
+) -> PartialAttentionState:
+    """Compute FP32 ``PartialAttentionState`` for rows ``[R, Hq, D]`` over hot tokens."""
+    from ayaka.ops.attention_tiles import attention_partial, kv_tiles
+
+    return PartialAttentionState(
+        *attention_partial(
+            q_intra,
+            row_pos,
+            kv_tiles(k_hot, v_hot, tok_pos),
+            scale=scale,
+            window=window,
+            q_succ=q_succ,
+            q_inter=q_inter,
+            dca=dca,
+        )
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -2174,6 +2575,9 @@ class SealKVStepAdapter:
     index_block_table: Tensor | None = None
     flashcore_pager: FlashCorePager | None = None
     flashcore_active: bool = False
+    tiered: _SealKVTierState | None = None
+    cold_slots: Tensor | None = None
+    cold_meta: tuple[tuple[tuple[int, int, int, int, int, int], ...], ...] = ()
 
     def has_layer(self, layer_id: int) -> bool:
         return layer_id in self.layer_id_to_idx
@@ -2197,6 +2601,183 @@ class SealKVStepAdapter:
             slot_mapping=self.slot_mapping,
         )
 
+    def _attend_tiered(
+        self,
+        pool_idx: int,
+        q_intra: Tensor,
+        out: Tensor,
+        *,
+        scale: float,
+        window: int | None = None,
+        sinks: Tensor | None = None,
+        q_succ: Tensor | None = None,
+        q_inter: Tensor | None = None,
+        dca: DualChunkAttentionConfig | None = None,
+    ) -> None:
+        """Exact FP32 online-softmax merge of hot GPU blocks + SealKV Tiered cold host groups."""
+        torch = require_torch(capability="sealkv")
+        tier = self.tiered
+        num_reqs = int(self.kv_lengths.shape[0])
+
+        # Fast batched decode path: 1 row per request in request order with cold slots
+        if (
+            self.is_decode
+            and tier is not None
+            and self.cold_slots is not None
+            and int(q_intra.shape[0]) == num_reqs
+        ):
+            hot_parts: list[PartialAttentionState] = []
+            for b in range(num_reqs):
+                kv_len = int(self.kv_lengths[b].item())
+                k_h, v_h, t_h = _gather_hot_kv_for_request(
+                    self.pool, pool_idx, self.block_table[b], kv_len
+                )
+                hot_parts.append(
+                    _hot_partial_for_rows(
+                        q_intra[b : b + 1],
+                        k_h,
+                        v_h,
+                        t_h,
+                        self.row_positions[b : b + 1],
+                        scale=scale,
+                        window=window,
+                        q_succ=None if q_succ is None else q_succ[b : b + 1],
+                        q_inter=None if q_inter is None else q_inter[b : b + 1],
+                        dca=dca,
+                    )
+                )
+            hot_batch = PartialAttentionState(
+                u=torch.cat([p.u for p in hot_parts], dim=0),
+                m=torch.cat([p.m for p in hot_parts], dim=0),
+                l=torch.cat([p.l for p in hot_parts], dim=0),
+            )
+            res, stats = tier.executor.attend_layer(
+                pool_idx,
+                q_intra,
+                hot_batch,
+                self.cold_slots,
+                budget=tier.group_budget,
+                scale=scale,
+                mode=tier.read_mode,
+                guard_policy=tier.guard_policy,
+                eps=tier.guard_eps,
+                sinks=sinks,
+                q_succ=q_succ,
+                q_inter=q_inter,
+                q_positions=self.row_positions if dca is not None else None,
+                dca=dca,
+            )
+            tier.groups_requested_total += stats.groups_requested_total
+            tier.groups_read_total += stats.groups_read_total
+            tier.guard_escalations_total += stats.escalations
+            tier.guard_full_fallbacks_total += int(stats.full_fallback)
+            out.copy_(res)
+            return
+
+        # General path (chunked prefill / mixed batches / DCA without cold groups)
+        for b in range(num_reqs):
+            kv_len = int(self.kv_lengths[b].item())
+            row_idx = (self.request_of_row == b).nonzero(as_tuple=False).flatten()
+            if row_idx.numel() == 0:
+                continue
+            k_h, v_h, t_h = _gather_hot_kv_for_request(
+                self.pool, pool_idx, self.block_table[b], kv_len
+            )
+            r_pos = self.row_positions.index_select(0, row_idx)
+            q_i_b = q_intra.index_select(0, row_idx)
+            q_s_b = None if q_succ is None else q_succ.index_select(0, row_idx)
+            q_t_b = None if q_inter is None else q_inter.index_select(0, row_idx)
+            hot_part = _hot_partial_for_rows(
+                q_i_b,
+                k_h,
+                v_h,
+                t_h,
+                r_pos,
+                scale=scale,
+                window=window,
+                q_succ=q_s_b,
+                q_inter=q_t_b,
+                dca=dca,
+            )
+            cold_entries = self.cold_meta[b] if b < len(self.cold_meta) else ()
+            if tier is None or not cold_entries:
+                merged = merge_partials_fp32((hot_part,), sinks=sinks)
+                out[row_idx] = finalize_partial(merged, dtype=out.dtype)
+                continue
+
+            # Filter causal cold groups (cold groups behind window end at or before min_row_pos)
+            n_rows_b = int(row_idx.numel())
+            min_p = int(r_pos.min().item())
+            max_b_stage = max(1, tier.host_store.stats().max_batch)
+            if all(g[3] + g[4] - 1 <= min_p for g in cold_entries):
+                base_slots = torch.tensor(
+                    [[g[1] for g in cold_entries]], dtype=torch.int32, device=q_intra.device
+                )
+                for r0 in range(0, n_rows_b, max_b_stage):
+                    r1 = min(n_rows_b, r0 + max_b_stage)
+                    cur_n = r1 - r0
+                    hp_sub = PartialAttentionState(
+                        u=hot_part.u[r0:r1],
+                        m=hot_part.m[r0:r1],
+                        l=hot_part.l[r0:r1],
+                    )
+                    res_sub, stats_b = tier.executor.attend_layer(
+                        pool_idx,
+                        q_i_b[r0:r1],
+                        hp_sub,
+                        base_slots.expand(cur_n, len(cold_entries)).contiguous(),
+                        budget=tier.group_budget,
+                        scale=scale,
+                        mode=tier.read_mode,
+                        guard_policy=tier.guard_policy,
+                        eps=tier.guard_eps,
+                        sinks=sinks,
+                        q_succ=None if q_s_b is None else q_s_b[r0:r1],
+                        q_inter=None if q_t_b is None else q_t_b[r0:r1],
+                        q_positions=r_pos[r0:r1] if dca is not None else None,
+                        dca=dca,
+                    )
+                    tier.groups_requested_total += stats_b.groups_requested_total
+                    tier.groups_read_total += stats_b.groups_read_total
+                    tier.guard_escalations_total += stats_b.escalations
+                    tier.guard_full_fallbacks_total += int(stats_b.full_fallback)
+                    out[row_idx[r0:r1]] = res_sub
+            else:
+                for local_r in range(n_rows_b):
+                    p_val = int(r_pos[local_r].item())
+                    eligible = [g[1] for g in cold_entries if g[3] + g[4] - 1 <= p_val]
+                    hp_r = PartialAttentionState(
+                        u=hot_part.u[local_r : local_r + 1],
+                        m=hot_part.m[local_r : local_r + 1],
+                        l=hot_part.l[local_r : local_r + 1],
+                    )
+                    if not eligible:
+                        merged_r = merge_partials_fp32((hp_r,), sinks=sinks)
+                        out[row_idx[local_r]] = finalize_partial(merged_r, dtype=out.dtype)[0]
+                        continue
+                    slots_r = torch.tensor([eligible], dtype=torch.int32, device=q_intra.device)
+                    res_r, stats_r = tier.executor.attend_layer(
+                        pool_idx,
+                        q_i_b[local_r : local_r + 1],
+                        hp_r,
+                        slots_r,
+                        budget=tier.group_budget,
+                        scale=scale,
+                        mode=tier.read_mode,
+                        guard_policy=tier.guard_policy,
+                        eps=tier.guard_eps,
+                        sinks=sinks,
+                        q_succ=None if q_s_b is None else q_s_b[local_r : local_r + 1],
+                        q_inter=None if q_t_b is None else q_t_b[local_r : local_r + 1],
+                        q_positions=r_pos[local_r : local_r + 1] if dca is not None else None,
+                        dca=dca,
+                    )
+                    tier.groups_requested_total += stats_r.groups_requested_total
+                    tier.groups_read_total += stats_r.groups_read_total
+                    tier.guard_escalations_total += stats_r.escalations
+                    tier.guard_full_fallbacks_total += int(stats_r.full_fallback)
+                    out[row_idx[local_r]] = res_r[0]
+
     def attend(
         self,
         layer_id: int,
@@ -2208,6 +2789,9 @@ class SealKVStepAdapter:
         sinks: Tensor | None = None,
     ) -> None:
         pool_idx = self.layer_id_to_idx[layer_id]
+        if self.tiered is not None and self.cold_slots is not None:
+            self._attend_tiered(pool_idx, q, out, scale=scale, window=window, sinks=sinks)
+            return
         if self.is_decode:
             if (
                 self.flashcore_active
@@ -2253,3 +2837,28 @@ class SealKVStepAdapter:
                 host_lengths=self.host_lengths,
                 unseal=self.unseal,
             )
+
+    def attend_dca(
+        self,
+        layer_id: int,
+        q_intra: Tensor,
+        q_succ: Tensor,
+        q_inter: Tensor,
+        dca: DualChunkAttentionConfig,
+        out: Tensor,
+        *,
+        scale: float,
+        sinks: Tensor | None = None,
+    ) -> None:
+        """Attend under 3-domain Dual Chunk Attention across hot GPU and cold host groups."""
+        pool_idx = self.layer_id_to_idx[layer_id]
+        self._attend_tiered(
+            pool_idx,
+            q_intra,
+            out,
+            scale=scale,
+            sinks=sinks,
+            q_succ=q_succ,
+            q_inter=q_inter,
+            dca=dca,
+        )

@@ -108,6 +108,7 @@ if TYPE_CHECKING:
         SealKVManagerStats,
         SealKVSessionManager,
         SealKVStepAdapter,
+        SealKVTierStats,
     )
     from ayaka.kvcache.sealkv_tiered_memory import (
         SEALKV_TIERED_DIRECTORY_BYTES_PER_PAGE,
@@ -259,6 +260,7 @@ __all__ = [
     "SealKVSessionManager",
     "SealKVSpec",
     "SealKVStepAdapter",
+    "SealKVTierStats",
     "SealKVTieredPlan",
     "SparseIndexCodec",
     "SparseIndexGroup",
@@ -406,6 +408,7 @@ _EXPORTS = {
         "SealKVManagerStats",
         "SealKVSessionManager",
         "SealKVStepAdapter",
+        "SealKVTierStats",
     ),
     "sealkv_tiered_memory": (
         "SEALKV_TIERED_DIRECTORY_BYTES_PER_PAGE",

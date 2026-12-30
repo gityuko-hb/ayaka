@@ -36,6 +36,12 @@ class TestCacheConfig:
             "state_checkpoint_stride": 64,
             "state_checkpoint_max_bytes": 512 * 1024 * 1024,
             "state_checkpoint_policy": "adaptive",
+            "sealkv_tiered": False,
+            "sealkv_group_budget": 64,
+            "sealkv_read_mode": "guard",
+            "sealkv_guard_policy": "calibrated",
+            "sealkv_guard_eps": 0.05,
+            "sealkv_index_layout": "guard_box4",
         }
         assert config.fingerprint != CacheConfig(block_size=4, num_blocks=10).fingerprint
 

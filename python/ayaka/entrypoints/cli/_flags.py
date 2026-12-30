@@ -350,6 +350,45 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         help="static dequantization scale for --kv-dtype fp8 (1.0)",
     )
     where.add_argument(
+        "--sealkv-tiered",
+        action="store_true",
+        help="enable opt-in SealKV Tiered two-tier host-RAM cold groups + GPU resident index "
+        "(requires a SealKV --kv-dtype)",
+    )
+    where.add_argument(
+        "--sealkv-group-budget",
+        type=int,
+        default=64,
+        metavar="G",
+        help="per-KV-head 128-token cold group budget in --sealkv-tiered mode (64)",
+    )
+    where.add_argument(
+        "--sealkv-read-mode",
+        choices=("full", "guard", "tail", "drop"),
+        default="guard",
+        help="SealKV Tiered cold read mode: full, guard, tail, or drop (guard)",
+    )
+    where.add_argument(
+        "--sealkv-guard-policy",
+        choices=("certified", "calibrated"),
+        default="calibrated",
+        help="SealKV Tiered guard policy: calibrated (rank tail-mass) or "
+        "certified (worst-case) (calibrated)",
+    )
+    where.add_argument(
+        "--sealkv-guard-eps",
+        type=float,
+        default=0.05,
+        metavar="EPS",
+        help="SealKV Tiered guard tolerance epsilon in (0, 1) (0.05)",
+    )
+    where.add_argument(
+        "--sealkv-index-layout",
+        choices=("compact", "tail", "guard_box4"),
+        default="guard_box4",
+        help="SealKV Tiered GPU index entry layout: compact, tail, or guard_box4 (guard_box4)",
+    )
+    where.add_argument(
         "--state-checkpoint-stride",
         type=int,
         default=64,

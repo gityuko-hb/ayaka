@@ -209,6 +209,26 @@ class EngineConfig(ConfigMixin):
                 "SEALKV_WITH_HOST_KV",
                 "SealKV host tiering requires CUDA, prefix caching and --host-kv-codec raw",
             )
+        if self.cache.sealkv_tiered:
+            if not self.cache.kv_dtype.startswith("sealkv_"):
+                raise ConfigError(
+                    "engine.cache.sealkv_tiered",
+                    "SEALKV_TIERED_REQUIRES_SEALKV",
+                    "sealkv_tiered requires a SealKV --kv-dtype "
+                    "(e.g. sealkv_k4v2 or sealkv_v2_k4v2)",
+                )
+            if self.cache.block_size != 16:
+                raise ConfigError(
+                    "engine.cache.sealkv_tiered",
+                    "SEALKV_TIERED_REQUIRES_BLOCK_16",
+                    f"sealkv_tiered requires cache.block_size == 16, got {self.cache.block_size}",
+                )
+            if self.host_memory.enabled:
+                raise ConfigError(
+                    "engine.host_memory",
+                    "SEALKV_TIERED_WITH_HOST_KV",
+                    "sealkv_tiered owns its own host-RAM cold tier; do not combine with --host-kv",
+                )
         if self.host_memory.places_weights:
             self._check_weight_placement()
 
