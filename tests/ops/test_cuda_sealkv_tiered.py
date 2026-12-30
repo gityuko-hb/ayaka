@@ -475,3 +475,46 @@ def test_index_bounds_and_graph_replay() -> None:
     n_out, c_out = index.unpack_metadata(0, slots.view(1, 1))
     assert n_out.item() == 115
     assert c_out.item() == 9
+
+
+@pytest.mark.parametrize("codec", [SEALKV_K4V2_CODEC, SEALKV_V2_K4V2_CODEC])
+def test_one_slab_for_every_row_matches_a_slab_per_row(codec: str) -> None:
+    _require_cuda_v3()
+    torch.manual_seed(4)
+    rows, heads, kv_heads, groups, dim = 70, 24, 8, 3, 128
+    spec = SealKVSpec(1, kv_heads, dim, DType.BF16, codec=codec)
+    blocks = groups * SEALKV_TIERED_GROUP_BLOCKS
+    pool = SealKVPool(spec, blocks + 2, num_sealed_blocks=blocks + 2, device="cuda")
+    buf = pool.buffers(0)
+    buf.raw_k[1 : blocks + 1].normal_(std=0.6)
+    buf.raw_v[1 : blocks + 1].normal_(std=0.6)
+    ids = torch.arange(1, blocks + 1, device="cuda", dtype=torch.int32)
+    pool.seal_blocks(0, ids, ids)
+    # Block-major records [blocks, Hkv, rec] to the head-major slab [1, Hkv, G, 8 * rec].
+    slab_k, slab_v = (
+        t[1 : blocks + 1].transpose(0, 1).reshape(1, kv_heads, groups, -1).contiguous()
+        for t in (buf.sealed_k, buf.sealed_v)
+    )
+    q = torch.randn(rows, heads, dim, device="cuda", dtype=torch.bfloat16)
+    counts = torch.randint(0, 129, (rows, kv_heads, groups), device="cuda", dtype=torch.int32)
+    counts[5] = 0
+
+    def decode(k: Any, v: Any) -> Any:
+        return kernels.sealkv_tiered_slab_decode_partial(
+            q,
+            k,
+            v,
+            counts,
+            buf.signs,
+            num_kv_heads=kv_heads,
+            k_format=spec.native_format(spec.k_bits),
+            v_format=spec.native_format(spec.v_bits),
+            scale=0.09,
+        )
+
+    one = decode(slab_k, slab_v)
+    each = decode(slab_k.expand(rows, -1, -1, -1), slab_v.expand(rows, -1, -1, -1))
+    assert all(torch.equal(a, b) for a, b in zip(one, each, strict=True))
+    assert float(one.l[5].sum()) == 0.0
+    with pytest.raises(ValueError, match="one for all of them"):
+        decode(slab_k.expand(2, -1, -1, -1), slab_v.expand(2, -1, -1, -1))

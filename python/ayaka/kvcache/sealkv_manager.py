@@ -2455,7 +2455,7 @@ class SealKVSessionManager:
 
 #: Blocks of one :class:`_KVTile`. It bounds the FP32 copy of the keys and values of a step.
 _TILE_BLOCKS: Final = 64
-#: Query rows scored at once against one tile.
+#: Query rows scored at once against one tile, or against the cold groups of their request.
 _QUERY_TILE: Final = 64
 
 
@@ -2835,14 +2835,12 @@ class SealKVStepAdapter:
             # Filter causal cold groups (cold groups behind window end at or before min_row_pos)
             n_rows_b = int(row_idx.numel())
             min_p = int(r_pos.min().item())
-            max_b_stage = max(1, tier.host_store.stats().max_batch)
             if all(g[3] + g[4] - 1 <= min_p for g in cold_entries):
                 base_slots = torch.tensor(
                     [[g[1] for g in cold_entries]], dtype=torch.int32, device=q_intra.device
                 )
-                for r0 in range(0, n_rows_b, max_b_stage):
-                    r1 = min(n_rows_b, r0 + max_b_stage)
-                    cur_n = r1 - r0
+                for r0 in range(0, n_rows_b, _QUERY_TILE):
+                    r1 = min(n_rows_b, r0 + _QUERY_TILE)
                     hp_sub = PartialAttentionState(
                         u=hot_part.u[r0:r1],
                         m=hot_part.m[r0:r1],
@@ -2852,7 +2850,7 @@ class SealKVStepAdapter:
                         pool_idx,
                         q_i_b[r0:r1],
                         hp_sub,
-                        base_slots.expand(cur_n, len(cold_entries)).contiguous(),
+                        base_slots,
                         budget=tier.group_budget,
                         scale=scale,
                         mode=tier.read_mode,
@@ -3087,13 +3085,11 @@ class SealKVStepAdapter:
                 continue
 
             n_rows_b = int(row_idx.numel())
-            max_b_stage = max(1, tier.host_store.stats().max_batch)
             base_slots = torch.tensor(
                 [[g[1] for g in far_entries]], dtype=torch.int32, device=q.device
             )
-            for r0 in range(0, n_rows_b, max_b_stage):
-                r1 = min(n_rows_b, r0 + max_b_stage)
-                cur_n = r1 - r0
+            for r0 in range(0, n_rows_b, _QUERY_TILE):
+                r1 = min(n_rows_b, r0 + _QUERY_TILE)
                 hp_sub = PartialAttentionState(
                     u=hot_part.u[r0:r1],
                     m=hot_part.m[r0:r1],
@@ -3103,7 +3099,7 @@ class SealKVStepAdapter:
                     pool_idx,
                     q_b[r0:r1],
                     hp_sub,
-                    base_slots.expand(cur_n, len(far_entries)).contiguous(),
+                    base_slots,
                     budget=tier.group_budget,
                     scale=scale,
                     mode=tier.read_mode,

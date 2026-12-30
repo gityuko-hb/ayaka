@@ -136,6 +136,7 @@ __global__ void sealkv_tiered_slab_decode_partial_kernel(
     int32_t num_heads,
     int32_t num_kv_heads,
     int32_t num_groups,
+    int32_t slab_batch,
     int32_t dtype,
     float scale
 ) {
@@ -218,8 +219,10 @@ __global__ void sealkv_tiered_slab_decode_partial_kernel(
     }
 
     const int64_t bh_kv_base = (static_cast<int64_t>(b) * num_kv_heads + kv_h) * num_groups;
-    const uint8_t* k_slab_head = slab_k + bh_kv_base * (static_cast<int64_t>(kGroupBlocks) * k_blk_bytes);
-    const uint8_t* v_slab_head = slab_v + bh_kv_base * (static_cast<int64_t>(kGroupBlocks) * v_blk_bytes);
+    // Rows of one request read the same slab; group_tok_counts still says which groups each row takes.
+    const int64_t slab_base = (static_cast<int64_t>(slab_batch == 1 ? 0 : b) * num_kv_heads + kv_h) * num_groups;
+    const uint8_t* k_slab_head = slab_k + slab_base * (static_cast<int64_t>(kGroupBlocks) * k_blk_bytes);
+    const uint8_t* v_slab_head = slab_v + slab_base * (static_cast<int64_t>(kGroupBlocks) * v_blk_bytes);
     const int32_t* counts_head = group_tok_counts + bh_kv_base;
 
     const int32_t total_blocks = num_groups * kGroupBlocks;
@@ -485,6 +488,7 @@ int32_t dispatch_slab_formats(
     int32_t num_heads,
     int32_t num_kv_heads,
     int32_t num_groups,
+    int32_t slab_batch,
     int32_t dtype,
     int32_t k_format,
     int32_t v_format,
@@ -496,22 +500,22 @@ int32_t dispatch_slab_formats(
     if (k_format == 4 && v_format == 4) {
         sealkv_tiered_slab_decode_partial_kernel<HEAD_DIM, BLOCK_W, CHUNKS, 4, 4><<<grid, block, 0, cu_stream>>>(
             q, slab_k, slab_v, group_tok_counts, signs, out_u, out_m, out_l,
-            num_heads, num_kv_heads, num_groups, dtype, scale
+            num_heads, num_kv_heads, num_groups, slab_batch, dtype, scale
         );
     } else if (k_format == 4 && v_format == 2) {
         sealkv_tiered_slab_decode_partial_kernel<HEAD_DIM, BLOCK_W, CHUNKS, 4, 2><<<grid, block, 0, cu_stream>>>(
             q, slab_k, slab_v, group_tok_counts, signs, out_u, out_m, out_l,
-            num_heads, num_kv_heads, num_groups, dtype, scale
+            num_heads, num_kv_heads, num_groups, slab_batch, dtype, scale
         );
     } else if (k_format == 2 && v_format == 2) {
         sealkv_tiered_slab_decode_partial_kernel<HEAD_DIM, BLOCK_W, CHUNKS, 2, 2><<<grid, block, 0, cu_stream>>>(
             q, slab_k, slab_v, group_tok_counts, signs, out_u, out_m, out_l,
-            num_heads, num_kv_heads, num_groups, dtype, scale
+            num_heads, num_kv_heads, num_groups, slab_batch, dtype, scale
         );
     } else if (k_format == 104 && v_format == 102) {
         sealkv_tiered_slab_decode_partial_kernel<HEAD_DIM, BLOCK_W, CHUNKS, 104, 102><<<grid, block, 0, cu_stream>>>(
             q, slab_k, slab_v, group_tok_counts, signs, out_u, out_m, out_l,
-            num_heads, num_kv_heads, num_groups, dtype, scale
+            num_heads, num_kv_heads, num_groups, slab_batch, dtype, scale
         );
     } else {
         return -2;
@@ -537,6 +541,7 @@ AYAKA_API int32_t ayaka_sealkv_tiered_slab_decode_partial(
     int32_t num_kv_heads,
     int32_t head_dim,
     int32_t num_groups,
+    int32_t slab_batch,
     int32_t dtype,
     int32_t k_format,
     int32_t v_format,
@@ -549,7 +554,7 @@ AYAKA_API int32_t ayaka_sealkv_tiered_slab_decode_partial(
     if (!q || !slab_k || !slab_v || !group_tok_counts || !signs || !out_u || !out_m || !out_l) {
         return -1;
     }
-    if ((num_heads % num_kv_heads) != 0 || num_groups < 0) {
+    if ((num_heads % num_kv_heads) != 0 || num_groups < 0 || (slab_batch != 1 && slab_batch != batch)) {
         return -2;
     }
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
@@ -557,22 +562,22 @@ AYAKA_API int32_t ayaka_sealkv_tiered_slab_decode_partial(
         case 64:
             return dispatch_slab_formats<64, 64, 1>(
                 q, slab_k, slab_v, group_tok_counts, signs, out_u, out_m, out_l,
-                batch, num_heads, num_kv_heads, num_groups, dtype, k_format, v_format, scale, cu_stream
+                batch, num_heads, num_kv_heads, num_groups, slab_batch, dtype, k_format, v_format, scale, cu_stream
             );
         case 128:
             return dispatch_slab_formats<128, 128, 1>(
                 q, slab_k, slab_v, group_tok_counts, signs, out_u, out_m, out_l,
-                batch, num_heads, num_kv_heads, num_groups, dtype, k_format, v_format, scale, cu_stream
+                batch, num_heads, num_kv_heads, num_groups, slab_batch, dtype, k_format, v_format, scale, cu_stream
             );
         case 192:
             return dispatch_slab_formats<192, 64, 3>(
                 q, slab_k, slab_v, group_tok_counts, signs, out_u, out_m, out_l,
-                batch, num_heads, num_kv_heads, num_groups, dtype, k_format, v_format, scale, cu_stream
+                batch, num_heads, num_kv_heads, num_groups, slab_batch, dtype, k_format, v_format, scale, cu_stream
             );
         case 256:
             return dispatch_slab_formats<256, 256, 1>(
                 q, slab_k, slab_v, group_tok_counts, signs, out_u, out_m, out_l,
-                batch, num_heads, num_kv_heads, num_groups, dtype, k_format, v_format, scale, cu_stream
+                batch, num_heads, num_kv_heads, num_groups, slab_batch, dtype, k_format, v_format, scale, cu_stream
             );
         default:
             return -2;
