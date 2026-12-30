@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 from typing import Any
 
 import pytest
@@ -236,6 +237,119 @@ def test_inkling_moe_cuda_graph_capture_exact(fmt: Any) -> None:
     g.replay()
     torch.cuda.synchronize()
     torch.testing.assert_close(out, eager, atol=0.0, rtol=0.0)
+
+
+def _packed(fmt: Any, experts: int, rows: int, cols: int, *, seed: int) -> tuple[Any, ...]:
+    """Random packed weights of one projection, as the kernels take them."""
+    device = torch.device("cuda")
+    gen = torch.Generator(device).manual_seed(seed)
+    if fmt == NVFP4:
+        scales = torch.rand(experts, rows, cols // 16, device=device, generator=gen) * 3.0 + 0.25
+        return (
+            torch.randint(
+                0, 256, (experts, rows, cols // 2), dtype=torch.uint8, device=device, generator=gen
+            ),
+            scales.to(torch.float8_e4m3fn),
+            torch.rand(experts, device=device, generator=gen) * 2.0 + 0.5,
+            torch.tensor([448.0 * 6.0], device=device),
+        )
+    weights = torch.randn(experts, rows, cols, device=device, generator=gen) * 0.5
+    return (
+        weights.to(torch.float8_e4m3fn),
+        torch.randint(
+            120, 125, (experts, rows, cols // 32), dtype=torch.uint8, device=device, generator=gen
+        ),
+    )
+
+
+def _run_moe(fmt: Any, *args: Any, **kwargs: Any) -> Any:
+    run = cuda_kernels.nvfp4_inkling_moe if fmt == NVFP4 else cuda_kernels.mxfp8_inkling_moe
+    return run(*args, gate_cap=4.0, up_cap=25.0, **kwargs)
+
+
+@pytest.mark.parametrize("fmt", [NVFP4, MXFP8], ids=["nvfp4", "mxfp8"])
+@pytest.mark.parametrize(
+    ("experts", "top_k", "tokens"),
+    [
+        (1, 1, 33),  # one paged expert: items of 16, 16 and 1 routes, no sort
+        (8, 4, 65),
+        (24, 8, 300),  # more than one launch of 256 tokens
+        (128, 8, 40),  # most items are shorter than 16 routes
+    ],
+)
+def test_grouped_inkling_moe_matches_the_per_route_kernel(
+    monkeypatch: pytest.MonkeyPatch, fmt: Any, experts: int, top_k: int, tokens: int
+) -> None:
+    _require_cuda_dll()
+    device = torch.device("cuda")
+    hidden, inner = 384, 256  # 384 rows of `down` end in the middle of a stage of tiles
+    torch.manual_seed(5)
+    gate_up = _packed(fmt, experts, 2 * inner, hidden, seed=1)
+    down = _packed(fmt, experts, hidden, inner, seed=2)
+    x = torch.randn(tokens, hidden, dtype=torch.bfloat16, device=device) * 0.5
+    ids = torch.stack([torch.randperm(experts, device=device)[:top_k] for _ in range(tokens)]).int()
+    weights = torch.softmax(torch.randn(tokens, top_k, device=device), dim=-1)
+    calls: list[str] = []
+    grouped = cuda_kernels._inkling_moe_grouped
+
+    def spy(entry: str, *args: Any, **kwargs: Any) -> None:
+        calls.append(entry)
+        grouped(entry, *args, **kwargs)
+
+    monkeypatch.setattr(cuda_kernels, "_inkling_moe_grouped", spy)
+    got = _run_moe(fmt, x, *gate_up, *down, ids, weights)
+    again = _run_moe(fmt, x, *gate_up, *down, ids, weights)
+    assert len(calls) == 2
+    monkeypatch.setattr(cuda_kernels, "_INKLING_GROUPED_ROUTES", 1 << 30)
+    want = _run_moe(fmt, x, *gate_up, *down, ids, weights)
+
+    assert len(calls) == 2  # the reference really is the per-route kernel
+    assert torch.equal(got, again)
+    assert float(want.float().abs().max()) > 0
+    error = (got.float() - want.float()).norm() / want.float().norm()
+    assert float(error) < 2e-3
+
+
+def test_inkling_moe_items_cover_every_route_once() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
+    ids = torch.tensor([3] * 35 + [0] * 16 + [7] + [2] * 17, dtype=torch.int32, device="cuda")
+    ids = ids[torch.randperm(len(ids), device="cuda")]
+    experts, order, items = cuda_kernels._inkling_moe_items(ids, 8)
+
+    starts = items.tolist()
+    assert sorted(order.tolist()) == list(range(len(ids)))
+    assert torch.equal(ids[order.long()], experts)
+    assert starts == sorted(starts)
+    assert starts[0] == 0
+    assert starts[-1] == len(ids)
+    spans = [(a, b) for a, b in itertools.pairwise(starts) if a < b]
+    assert all(b - a <= 16 and len(set(experts[a:b].tolist())) == 1 for a, b in spans)
+    assert len(spans) == 3 + 1 + 1 + 2
+
+
+@pytest.mark.parametrize("fmt", [NVFP4, MXFP8], ids=["nvfp4", "mxfp8"])
+def test_grouped_inkling_moe_replays_in_a_cuda_graph(fmt: Any) -> None:
+    """The items change between replays, so nothing about them may be fixed at capture."""
+    _require_cuda_dll()
+    device = torch.device("cuda")
+    hidden, inner, experts, top_k, tokens = 128, 256, 8, 4, 48
+    gate_up = _packed(fmt, experts, 2 * inner, hidden, seed=1)
+    down = _packed(fmt, experts, hidden, inner, seed=2)
+    x = torch.randn(tokens, hidden, dtype=torch.bfloat16, device=device)
+    ids = torch.zeros((tokens, top_k), dtype=torch.int32, device=device)
+    weights = torch.full((tokens, top_k), 0.25, device=device)
+    out = torch.empty_like(x)
+    _run_moe(fmt, x, *gate_up, *down, ids, weights, out=out)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _run_moe(fmt, x, *gate_up, *down, ids, weights, out=out)
+    for seed in (1, 2):
+        torch.manual_seed(seed)
+        ids.copy_(torch.randint(0, experts, ids.shape, device=device))
+        graph.replay()
+        replayed = out.clone()
+        assert torch.equal(replayed, _run_moe(fmt, x, *gate_up, *down, ids, weights))
 
 
 @pytest.mark.parametrize("dtype", [DType.FP32, DType.BF16])

@@ -975,6 +975,16 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         )
         lib.ayaka_nvfp4_inkling_moe.restype = c_i32
 
+    if hasattr(lib, "ayaka_nvfp4_inkling_moe_grouped"):
+        lib.ayaka_nvfp4_inkling_moe_grouped.argtypes = (
+            [c_vp] * 16 + [c_i32] * 5 + [ctypes.c_float] * 2 + [c_vp]
+        )
+        lib.ayaka_nvfp4_inkling_moe_grouped.restype = c_i32
+        lib.ayaka_mxfp8_inkling_moe_grouped.argtypes = (
+            [c_vp] * 12 + [c_i32] * 5 + [ctypes.c_float] * 2 + [c_vp]
+        )
+        lib.ayaka_mxfp8_inkling_moe_grouped.restype = c_i32
+
     if hasattr(lib, "ayaka_mxfp8_inkling_moe"):
         lib.ayaka_mxfp8_inkling_moe.argtypes = (
             [c_vp] * 9 + [c_i32] * 4 + [c_f32, c_f32, c_i32, c_vp]
@@ -4755,6 +4765,104 @@ def has_relative_attention() -> bool:
     )
 
 
+#: Routes one item of the grouped kernels multiplies at once (``kItemRoutes``).
+_INKLING_ITEM_ROUTES: Final = 16
+#: Tokens per grouped launch: bounds its FP32 workspace ``[tokens * top_k, hidden]``.
+_INKLING_GROUPED_TOKENS: Final = 256
+#: Fewest routes worth grouping, whatever the number of experts; see :func:`_inkling_grouped_fits`.
+_INKLING_GROUPED_ROUTES: Final = 32
+
+
+def _inkling_grouped_fits(
+    x: Tensor, weights: tuple[Tensor, Tensor], routes: int, inner: int
+) -> bool:
+    """Whether the grouped kernels take this step: BF16, SM80+, aligned rows and enough routes.
+
+    Grouping saves reads only when experts repeat. With 128 experts and 8 routes per token on an L4
+    it breaks even at 14 to 20 tokens, so a step needs one and a half routes per expert.
+    """
+    torch = require_torch(capability="ops.cuda")
+    experts = int(weights[0].shape[0])
+    return (
+        routes >= max(_INKLING_GROUPED_ROUTES, experts + experts // 2)
+        and x.dtype == torch.bfloat16
+        and hasattr(_require_lib(), "ayaka_nvfp4_inkling_moe_grouped")
+        and int(x.shape[1]) % 128 == 0
+        and inner % 128 == 0
+        and all(t.data_ptr() % 16 == 0 for t in (x, *weights))
+        and torch.cuda.get_device_capability(x.device) >= (8, 0)
+    )
+
+
+def _inkling_moe_items(expert_ids: Tensor, num_experts: int) -> tuple[Tensor, Tensor, Tensor]:
+    """``(sorted experts, order, item starts)`` of the routes ``expert_ids`` ``[routes]``.
+
+    The items cut the sorted routes where the expert changes and every 16 routes of one expert.
+    Their number depends on the data, so the list has the length of the worst case and the unused
+    tail starts at ``routes``: the shapes are fixed and the host reads nothing.
+    """
+    torch = require_torch(capability="ops.cuda")
+    routes = int(expert_ids.numel())
+    if num_experts == 1:
+        order = torch.arange(routes, dtype=torch.int32, device=expert_ids.device)
+        ends = torch.full((1,), routes, dtype=torch.int32, device=expert_ids.device)
+        return expert_ids, order, torch.cat((order[::_INKLING_ITEM_ROUTES], ends))
+    bound = min(num_experts, routes) + routes // _INKLING_ITEM_ROUTES
+    experts, order = torch.sort(expert_ids, stable=True)
+    at = torch.arange(routes, dtype=torch.int64, device=expert_ids.device)
+    changes = torch.ones(routes, dtype=torch.bool, device=expert_ids.device)
+    changes[1:] = experts[1:] != experts[:-1]
+    group_start = torch.where(changes, at, torch.zeros_like(at)).cummax(0).values
+    starts = (at - group_start) % _INKLING_ITEM_ROUTES == 0
+    # A position that starts no item writes to a spare entry behind the list.
+    slot = torch.where(starts, starts.cumsum(0) - 1, torch.full_like(at, bound + 1))
+    items = torch.full((bound + 2,), routes, dtype=torch.int32, device=expert_ids.device)
+    items.scatter_(0, slot, at.to(torch.int32))
+    return experts.to(torch.int32), order.to(torch.int32), items[: bound + 1]
+
+
+def _inkling_moe_grouped(
+    entry: str,
+    x: Tensor,
+    weights: Sequence[Tensor],
+    expert_ids: Tensor,
+    route_weights: Tensor,
+    out: Tensor,
+    *,
+    num_experts: int,
+    inner: int,
+    gate_cap: float,
+    up_cap: float,
+) -> None:
+    """Run a grouped MoE kernel over ``x`` in launches of at most 256 tokens."""
+    torch = require_torch(capability="ops.cuda")
+    launch = getattr(_require_lib(), entry)
+    num_tokens, hidden = int(x.shape[0]), int(x.shape[1])
+    top_k = int(expert_ids.shape[1])
+    step = min(num_tokens, _INKLING_GROUPED_TOKENS, 65535 // top_k)
+    act = torch.empty((step * top_k, inner), dtype=x.dtype, device=x.device)
+    parts = torch.empty((step * top_k, hidden), dtype=torch.float32, device=x.device)
+    for first in range(0, num_tokens, step):
+        rows = slice(first, min(num_tokens, first + step))
+        experts, order, items = _inkling_moe_items(expert_ids[rows].reshape(-1), num_experts)
+        tensors = (x[rows], *weights, experts, order, items, route_weights[rows], act, parts)
+        rc = int(
+            launch(
+                *(ctypes.c_void_p(t.data_ptr()) for t in (*tensors, out[rows])),
+                rows.stop - rows.start,
+                top_k,
+                hidden,
+                inner,
+                int(items.numel()) - 1,
+                float(gate_cap),
+                float(up_cap),
+                ctypes.c_void_p(_current_stream_ptr(x)),
+            )
+        )
+        if rc != 0:
+            raise BackendError(f"{entry} failed with status {rc}")
+
+
 def _validate_inkling_moe_common(
     x: Tensor,
     expert_ids: Tensor,
@@ -4888,6 +4996,23 @@ def nvfp4_inkling_moe(
     dn_d = dn_denom.float().contiguous()
     ids_i32 = expert_ids.to(dtype=torch.int32).contiguous()
     rw_f32 = route_weights.to(dtype=torch.float32).contiguous()
+    if _inkling_grouped_fits(xc, (gu_b, dn_b), num_tokens * top_k, inner):
+        _inkling_moe_grouped(
+            "ayaka_nvfp4_inkling_moe_grouped",
+            xc,
+            (gu_b, gu_s, gu_a, gu_d, dn_b, dn_s, dn_a, dn_d),
+            ids_i32,
+            rw_f32,
+            out_t,
+            num_experts=int(gu_b.shape[0]),
+            inner=inner,
+            gate_cap=gate_cap,
+            up_cap=up_cap,
+        )
+        if out is not None and out is not out_t:
+            out.copy_(out_t)
+            return out
+        return out_t
     act_buf = torch.empty((num_tokens * top_k, inner), dtype=xc.dtype, device=xc.device)
     rc = int(
         lib.ayaka_nvfp4_inkling_moe(
@@ -4995,6 +5120,23 @@ def mxfp8_inkling_moe(
     dn_s = dn_scales.contiguous()
     ids_i32 = expert_ids.to(dtype=torch.int32).contiguous()
     rw_f32 = route_weights.to(dtype=torch.float32).contiguous()
+    if _inkling_grouped_fits(xc, (gu_w, dn_w), num_tokens * top_k, inner):
+        _inkling_moe_grouped(
+            "ayaka_mxfp8_inkling_moe_grouped",
+            xc,
+            (gu_w, gu_s, dn_w, dn_s),
+            ids_i32,
+            rw_f32,
+            out_t,
+            num_experts=int(gu_w.shape[0]),
+            inner=inner,
+            gate_cap=gate_cap,
+            up_cap=up_cap,
+        )
+        if out is not None and out is not out_t:
+            out.copy_(out_t)
+            return out
+        return out_t
     act_buf = torch.empty((num_tokens * top_k, inner), dtype=xc.dtype, device=xc.device)
     rc = int(
         lib.ayaka_mxfp8_inkling_moe(
