@@ -22,6 +22,16 @@ if TYPE_CHECKING:
     from ayaka.layers.attention.linear import GatedDeltaNetAttention, KimiDeltaAttention
     from ayaka.layers.attention.mla import MultiHeadLatentAttention
     from ayaka.layers.context import FeatureSink, ForwardContext, StateCheckpointCapture
+    from ayaka.layers.dca import (
+        DcaDomainKind,
+        DcaDomainSlice,
+        dca_attention_reference,
+        dca_chunk_len,
+        dca_domain_slices,
+        dca_group_chunk_id,
+        dca_key_positions,
+        dca_query_positions,
+    )
     from ayaka.layers.embedding.token import LMHead, TokenEmbedding
     from ayaka.layers.ffn.dense import MLP, GatedMLP, SplitGatedMLP
     from ayaka.layers.ffn.moe import MoEBlock, StackedExperts
@@ -41,6 +51,8 @@ __all__ = [
     "MLP",
     "Attention",
     "ColumnParallelLinear",
+    "DcaDomainKind",
+    "DcaDomainSlice",
     "ExpertParallelRouter",
     "FeatureSink",
     "ForwardContext",
@@ -64,6 +76,12 @@ __all__ = [
     "StackedExperts",
     "StateCheckpointCapture",
     "TokenEmbedding",
+    "dca_attention_reference",
+    "dca_chunk_len",
+    "dca_domain_slices",
+    "dca_group_chunk_id",
+    "dca_key_positions",
+    "dca_query_positions",
     "partition_gqa_heads",
     "rope_inverse_frequencies",
 ]
@@ -74,6 +92,16 @@ _EXPORTS = {
     "attention.linear": ("GatedDeltaNetAttention", "KimiDeltaAttention"),
     "attention.mla": ("MultiHeadLatentAttention",),
     "context": ("FeatureSink", "ForwardContext", "StateCheckpointCapture"),
+    "dca": (
+        "DcaDomainKind",
+        "DcaDomainSlice",
+        "dca_attention_reference",
+        "dca_chunk_len",
+        "dca_domain_slices",
+        "dca_group_chunk_id",
+        "dca_key_positions",
+        "dca_query_positions",
+    ),
     "embedding.token": ("LMHead", "TokenEmbedding"),
     "ffn.dense": ("MLP", "GatedMLP", "SplitGatedMLP"),
     "ffn.moe": ("MoEBlock", "StackedExperts"),

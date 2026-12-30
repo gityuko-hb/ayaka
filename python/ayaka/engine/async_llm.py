@@ -317,7 +317,6 @@ class AsyncLLM:
     ) -> None:
         self._engine = engine
         self._use_output_thread = output_thread
-        self._info = engine.info
         self._max_pending = max_pending
         self.registry = registry if registry is not None else CollectorRegistry()
         self._step_gap = Histogram(
@@ -385,8 +384,8 @@ class AsyncLLM:
 
     @property
     def info(self) -> EngineInfo:
-        """What the loaded engine allows, fixed when this object was made."""
-        return self._info
+        """What the loaded engine allows, reflecting live KV capacity and CUDA graph state."""
+        return self._engine.info
 
     def health(self) -> EngineHealth:
         """Where the engine is in its life, whether it has work and when it last made progress.

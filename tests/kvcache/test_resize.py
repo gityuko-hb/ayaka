@@ -21,6 +21,7 @@ from ayaka.utils.dtypes import DType
 
 torch: Any = pytest.importorskip("torch")
 
+from ayaka.engine.async_llm import AsyncLLM  # noqa: E402
 from ayaka.engine.build import build_engine  # noqa: E402
 from tiny_model import (  # noqa: E402
     TinyCheckpoint,
@@ -387,5 +388,116 @@ def test_engine_resize_kv_pool_deepseek_mla_grow_and_shrink(tmp_path: Any) -> No
         assert _generate_one("shrunk-a", prompt_a) == baseline_a
         engine.kv.check_integrity()
         assert_cache_released(engine)
+    finally:
+        engine.shutdown()
+
+
+def test_rebind_releases_graph_and_updates_engine_and_async_llm_info(
+    checkpoint: TinyCheckpoint,
+) -> None:
+    cfg = dataclasses.replace(
+        tiny_engine_config(checkpoint.directory),
+        cache=dataclasses.replace(tiny_engine_config(checkpoint.directory).cache, block_size=4),
+    )
+    engine = build_engine(cfg, tokenizer=tiny_tokenizer())
+    llm = AsyncLLM(engine)
+    released = False
+
+    class _FakeGraph:
+        captured = True
+
+        def release(self) -> None:
+            nonlocal released
+            released = True
+
+    try:
+        engine.runner._graph = _FakeGraph()  # type: ignore[assignment]  # synthetic captured graph
+        engine.runner._extra_graph_bytes = 4096
+        engine._cuda_graph = True
+
+        assert engine.info.cuda_graph is True
+        assert llm.info.cuda_graph is True
+        old_ctx = engine.info.max_context_tokens
+
+        old_usable = engine.kv.usable_counts[0]
+        new_total = max(2, old_usable // 2) + 1
+        engine.resize_kv_pool(new_total)
+
+        assert released is True
+        assert engine.runner.graph is None
+        assert engine.runner.extra_graph_bytes == 0
+        assert engine.info.cuda_graph is False
+        assert llm.info.cuda_graph is False
+        assert llm.info.max_context_tokens == engine.info.max_context_tokens
+        assert llm.info.max_context_tokens <= old_ctx
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.gpu
+def test_gpu_resize_kv_pool_drops_cuda_graph_and_updates_info(
+    checkpoint: TinyCheckpoint,
+) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for GPU resize graph test")
+    from ayaka.configs.cache import CacheConfig
+    from ayaka.configs.device import DeviceConfig
+
+    base = tiny_engine_config(checkpoint.directory)
+    cfg = dataclasses.replace(
+        base,
+        device=DeviceConfig(
+            device="cuda",
+            dtype=DType.FP16,
+            backends=("torch",),
+            cuda_graph=True,
+            graph_buckets=(1,),
+        ),
+        cache=CacheConfig(block_size=4, num_blocks=33),
+    )
+    engine = build_engine(cfg, tokenizer=tiny_tokenizer())
+    llm = AsyncLLM(engine)
+    try:
+        assert engine.runner.graph is not None
+        assert engine.runner.graph.captured is True
+        assert engine.info.cuda_graph is True
+        assert llm.info.cuda_graph is True
+
+        prompt = "gpu resize"
+        expected = greedy_reference(checkpoint.state, checkpoint.config, [BOS, *prompt.encode()], 4)
+        engine.add_request(
+            GenerateRequest(
+                request_id=RequestId("pre-resize"),
+                prompt=prompt,
+                sampling=SamplingParams(temperature=0.0, max_tokens=4),
+            )
+        )
+        pre_tokens: list[int] = []
+        while engine.has_unfinished:
+            for out in engine.step():
+                if out.outputs and out.outputs[0].token_ids:
+                    pre_tokens.extend(out.outputs[0].token_ids)
+        assert pre_tokens == expected
+
+        engine.resize_kv_pool(49)
+        assert engine.runner.graph is None
+        assert engine.info.cuda_graph is False
+        assert llm.info.cuda_graph is False
+        assert llm.info.max_context_tokens == engine.info.max_context_tokens
+
+        engine.add_request(
+            GenerateRequest(
+                request_id=RequestId("post-resize"),
+                prompt=prompt,
+                sampling=SamplingParams(temperature=0.0, max_tokens=4),
+            )
+        )
+        post_tokens: list[int] = []
+        while engine.has_unfinished:
+            for out in engine.step():
+                if out.outputs and out.outputs[0].token_ids:
+                    post_tokens.extend(out.outputs[0].token_ids)
+        assert post_tokens == expected
+        engine.kv.check_integrity()
     finally:
         engine.shutdown()

@@ -231,6 +231,21 @@ def _hf_rope(config: Mapping[str, object], architecture: str, max_positions: int
     }
 
 
+def _hf_dca(config: Mapping[str, object]) -> object:
+    raw = config.get("dual_chunk_attention_config")
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ConfigError(
+            "model.dual_chunk_attention",
+            "DCA_UNSUPPORTED",
+            f"dual_chunk_attention_config must be a mapping, got {type(raw).__name__}",
+        )
+    from ayaka.configs.model import DualChunkAttentionConfig
+
+    return DualChunkAttentionConfig.from_hf(cast("Mapping[str, object]", raw))
+
+
 def _layer_types(
     config: Mapping[str, object], architecture: str, num_layers: int
 ) -> tuple[str, ...]:
@@ -336,6 +351,7 @@ def parse_hf_model_fields(raw_config: Mapping[str, object]) -> dict[str, Any]:
         ),
         "attention_bias": cast("bool", config.get("attention_bias", False)),
         "mlp_bias": cast("bool", config.get("mlp_bias", False)),
+        "dual_chunk_attention": _hf_dca(config),
         "sliding_window": _hf_sliding_window(config, num_layers),
         "layer_types": _layer_types(config, architecture, num_layers),
         "attn_output_gate": bool(

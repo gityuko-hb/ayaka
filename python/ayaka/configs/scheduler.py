@@ -52,8 +52,7 @@ class SchedulerConfig(ConfigMixin):
             ``plan_budget`` derive it from the KV memory.
         max_tokens_per_step: Token budget of one prefill step. The scheduler uses
             ``min(max_tokens_per_step, max_chunk_tokens)`` where
-            ``max_chunk_tokens`` is the memory-derived cap. The default of 2048 is
-            provisional.
+            ``max_chunk_tokens`` is the memory-derived cap.
         max_waiting: Longest waiting queue. A request that arrives when it is full
             is rejected as overloaded instead of queued.
         policy: Queue order. See :data:`SchedulingPolicyName`.
