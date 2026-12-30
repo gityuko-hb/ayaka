@@ -573,8 +573,8 @@ class Inkling2LoopForConditionalGeneration(CausalLM):
             conv_kernel_size=self.inkling.conv_kernel_size - 1,
             state_dtype=self.compute_dtype,
             conv_dtype=self.compute_dtype,
-            supports_verify=False,
             matrix_layers=len(local),
+            ring=True,
         )
         return RecurrentStateGroup((*local, *full), spec)
 
@@ -613,7 +613,7 @@ class Inkling2LoopForConditionalGeneration(CausalLM):
                 None if attn_query is None else attn_query.view(-1, x.shape[1]),
                 self.mlp_queries[layer_id].view(1, -1),
                 messages,
-                InklingRun.of(step, cache_id),
+                InklingRun.of(step, cache_id, self.ops),
             )
             if layer.starts_block:
                 blocks.append(x)

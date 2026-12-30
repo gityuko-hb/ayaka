@@ -6,7 +6,6 @@ The expected tokens come from running each prompt alone, whole, straight through
 
 from __future__ import annotations
 
-import logging
 from collections import Counter
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -36,6 +35,7 @@ from ayaka.models._inkling_moe import InklingExperts  # noqa: E402
 from ayaka.models.base import CausalLM  # noqa: E402
 from ayaka.utils.dtypes import DType  # noqa: E402
 from inkling_support import (  # noqa: E402
+    KnownDrafts,
     PagedRun,
     alone,
     picture,
@@ -300,14 +300,31 @@ def test_paging_takes_the_experts_out_of_the_weight_budget(directory: Path) -> N
     assert device_weights_bytes(model, paged) == total - experts + model.expert_cache_bytes(8)
 
 
-def test_drafts_are_turned_off_with_the_reason(
-    directory: Path, expected: list[list[int]], caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("draft_tokens", [1, 4, 11])
+def test_refused_drafts_leave_no_trace(
+    directory: Path, expected: list[list[int]], monkeypatch: pytest.MonkeyPatch, draft_tokens: int
 ) -> None:
-    config = _config(directory, speculative=SpeculativeConfig(enabled=True, method="lookup"))
-    with (
-        caplog.at_level(logging.WARNING),
-        LLM.from_config(config, tokenizer=tiny_tokenizer()) as llm,
-    ):
-        assert llm.engine.runner.proposer is None
+    drafts = KnownDrafts([[*p, *out] for p, out in zip(PROMPTS, expected, strict=True)])
+    monkeypatch.setattr("ayaka.engine.speculation.LookupProposer", lambda **_: drafts)
+    speculative = SpeculativeConfig(
+        enabled=True,
+        method="lookup",
+        max_draft_tokens=draft_tokens,
+        controller="fixed",
+        fixed_k=draft_tokens,
+    )
+    scheduler = SchedulerConfig(max_running=4, max_tokens_per_step=64)
+    config = _config(directory, speculative=speculative, scheduler=scheduler)
+    with LLM.from_config(config, tokenizer=tiny_tokenizer()) as llm:
+        assert llm.engine.runner.proposer is drafts
         assert _tokens(llm) == expected
-    assert "speculative lookup disabled: the model has recurrent-state layers" in caplog.text
+        llm.engine.kv.check_integrity()
+    # Windows refused at once, taken in part and taken whole.
+    assert {1, 2, min(draft_tokens + 1, 5)} <= set(drafts.commits)
+
+
+def test_lookup_drafts_change_nothing(directory: Path, expected: list[list[int]]) -> None:
+    config = _config(directory, speculative=SpeculativeConfig(enabled=True, method="lookup"))
+    with LLM.from_config(config, tokenizer=tiny_tokenizer()) as llm:
+        assert llm.engine.runner.proposer is not None
+        assert _tokens(llm) == expected

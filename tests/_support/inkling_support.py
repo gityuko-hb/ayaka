@@ -12,7 +12,7 @@ in ``tests/models/fixtures`` stay valid whatever the numpy and torch versions.
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 import numpy as np
 import torch
@@ -24,18 +24,22 @@ from ayaka.kvcache.storage.spec import KVGroup
 from ayaka.layers.context import ForwardContext, StateCheckpointCapture
 from ayaka.multimodal.png import encode_png_rgb
 from ayaka.ops.linear_attention import LinearAttentionMetadata
+from ayaka.speculative.proposer import Proposal
 from safetensors_files import TensorData, write_safetensors
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
 
+    from ayaka.configs.model import ModelConfig
+    from ayaka.core.types import RequestId
     from ayaka.models.base import CausalLM
 
 __all__ = [
     "BLOCK_SIZE",
     "IMAGE_TOKEN",
     "MXFP8_LAYERS",
+    "KnownDrafts",
     "PagedRun",
     "alone",
     "picture",
@@ -356,12 +360,12 @@ def write_checkpoint(
     return directory
 
 
-def write_text_checkpoint(directory: Path) -> Path:
+def write_text_checkpoint(directory: Path, **text: Any) -> Path:
     """A checkpoint for the engine and its byte tokenizer: it only ever picks printable ASCII.
 
-    The image placeholder is token 1, a control character.
+    The image placeholder is token 1, a control character. ``text`` goes to :func:`tiny_config`.
     """
-    config = tiny_config(unpadded_vocab_size=300, vocab_size=308) | {"image_token_id": 1}
+    config = tiny_config(unpadded_vocab_size=300, vocab_size=308, **text) | {"image_token_id": 1}
     tensors = tiny_tensors(config)
     head = tensors["model.llm.unembed.weight"]
     head[:32] = 0
@@ -378,6 +382,45 @@ def alone(model: Any, tokens: Sequence[int], count: int) -> list[int]:
         [row] = run.step([(0, found[-1:])], decode=True)
         found.append(int(model.compute_logits(row).argmax()))
     return found
+
+
+class KnownDrafts:
+    """A drafter that knows the greedy output, and spoils one more or one fewer token each turn.
+
+    Every length from a window refused at its first token to one taken whole comes up.
+    """
+
+    name: ClassVar[str] = "known"
+
+    def __init__(self, sequences: Sequence[Sequence[int]]) -> None:
+        self._sequences = [list(sequence) for sequence in sequences]
+        self._seen: dict[RequestId, list[int]] = {}
+        self._turn = 0
+        #: How many tokens each step committed.
+        self.commits: list[int] = []
+
+    def supports(self, model_config: ModelConfig) -> str | None:
+        return None
+
+    def on_admit(self, request_id: RequestId, prompt: Sequence[int], **_: object) -> None:
+        self._seen[request_id] = list(prompt)
+
+    def on_commit(self, request_id: RequestId, tokens: Sequence[int]) -> None:
+        self._seen[request_id] += tokens
+        self.commits.append(len(tokens))
+
+    def release(self, request_id: RequestId) -> None:
+        self._seen.pop(request_id, None)
+
+    def propose(self, request_id: RequestId, max_k: int) -> Proposal:
+        seen = self._seen[request_id]
+        [whole] = [each for each in self._sequences if each[: len(seen)] == seen]
+        tokens = whole[len(seen) : len(seen) + max_k]
+        wrong = self._turn % (max_k + 1)
+        self._turn += 1
+        if wrong < len(tokens):
+            tokens[wrong] = 33 if tokens[wrong] != 33 else 34
+        return Proposal(tuple(tokens), confidence=len(tokens), source=self.name)
 
 
 def prompt(length: int, *, vocab: int = 64, seed: int = 1) -> list[int]:

@@ -73,8 +73,8 @@ def build_speculation(
 
     ``pool`` and ``group`` are the model's KV pool and group, the prediction layer's KV included
     when ``mtp_active``. A DFlash draft checkpoint is read at ``source``'s revision and offline
-    setting. A model with recurrent-state layers refuses every drafter: a verify
-    window advances the state through every draft row, and a rejected draft cannot be undone.
+    setting. A model with recurrent-state layers takes a drafter only if
+    ``recurrent_verify_supported``: its state must not move past a rejected draft.
     """
     proposer: Proposer | None = None
     controller: DraftController | None = None
@@ -220,9 +220,10 @@ def build_speculation(
         if proposer is not None:
             reason = proposer.supports(engine_plan.model_config)
             if reason is None and has_recurrent_state and not recurrent_verify_supported:
-                # A verify window advances a recurrent state through every draft row, and a
-                # rejected draft would leave it there: there is no rollback of the state.
-                reason = "the model has recurrent-state layers, which a draft window cannot undo"
+                reason = (
+                    "the model has recurrent-state layers, which a draft window cannot undo "
+                    "with this configuration"
+                )
             if reason is not None:
                 logger.warning("speculative %s disabled: %s", spec_cfg.method, reason)
                 proposer = None

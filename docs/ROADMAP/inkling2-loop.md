@@ -57,8 +57,9 @@ Pass 0 uses the layer id. Pass `p >= 1` uses `24 + 12 * (p - 1) + (layer - 6)`. 
 
 1. A run of the published checkpoint on a GPU: logits against `transformers`, then `ayaka bench`.
 2. Graph replay and paged experts on a GPU (`tests/e2e/test_inkling2_loop_gpu.py` is written, not run).
-3. Speculative decoding. The bundled DSpark draft reads layers 5, 23, 41 and 48, and a rejected token has to be undone in
-   48 convolution states and 40 rings.
+3. The bundled DSpark draft, which reads layers 5, 23, 41 and 48. Draft windows themselves work (`--speculative lookup`):
+   the rings have a spare entry per draft token, so a rejected one falls outside the window, and the convolution states
+   take in only accepted tokens, before the next step.
 4. Native NVFP4 and MXFP8 products, and a fused relative-attention kernel. Measure first.
 5. Images other than PNG, and PNGs with a single transparent colour (refused).
 6. `is_varloop` checkpoints (a variable number of passes) are refused.

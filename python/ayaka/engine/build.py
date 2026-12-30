@@ -559,6 +559,9 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
     groups, draft_costs = _draft_groups(config, model_config, plain_groups, quant=quant)
     group = groups[0]
     state_group = model.state_spec()
+    if state_group is not None and config.speculative.enabled:
+        drafts = state_group.spec.with_draft_rows(config.speculative.max_draft_tokens)
+        state_group = replace(state_group, spec=drafts)
     block_size = group.spec.block_size
     context, reserve_tokens = _serving_context(config, model_config, groups)
     placing = config.host_memory.places_weights
@@ -1169,6 +1172,7 @@ def build_engine(
     runner: ModelRunner | None = None
     try:
         service = tokenizer_service(config, model_config.vocab_size, context, tokenizer)
+        sealkv_active = isinstance(group, KVGroup) and group.spec.is_sealkv
         speculation = build_speculation(
             spec_cfg,
             device=device,
@@ -1181,7 +1185,10 @@ def build_engine(
             source=config.source,
             has_recurrent_state=state_group is not None,
             recurrent_verify_supported=bool(
-                state_group is not None and state_group.spec.supports_verify
+                state_group is not None
+                and state_group.spec.supports_verify
+                # SealKV's relative attention has no form for draft windows yet.
+                and not (state_group.spec.ring and sealkv_active)
             ),
             paged_expert_pool=offload.paged_expert_pool,
             paged_pool_layer_id=offload.paged_moe_layers,
@@ -1193,7 +1200,6 @@ def build_engine(
         )
         from ayaka.scheduler.backend import resolve_scheduler_backend
 
-        sealkv_active = isinstance(group, KVGroup) and group.spec.is_sealkv
         backend_info = resolve_scheduler_backend(config.scheduler.backend)
         native_supported = (
             proposer is None

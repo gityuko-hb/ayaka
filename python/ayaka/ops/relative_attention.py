@@ -18,6 +18,10 @@ of the last ``window`` tokens a sliding-window layer keeps per request. Position
 entry ``p % window`` of the ring, so one decode step overwrites the entry that just left the window
 and every shape is constant.
 
+A ring may have a few entries more than the window. They let a step hold draft tokens: a row sees
+neither the rows after it nor, later, the refused ones, because both lie past the window until a new
+token overwrites them. Nothing has to be undone.
+
 Importing this module does not import torch.
 """
 
@@ -73,7 +77,8 @@ class RelativeAttentionOps(Protocol):
             rel_profile: ``[d_rel, extent]``.
             sinks: ``[N, heads]``.
             buffers: The layer's cache, raw or ``fp8_e4m3``.
-            meta: The planned step, from any attention backend.
+            meta: The planned step, from any attention backend. The rows of a ``VERIFY`` step each
+                attend up to their own position.
             out: Receives the result; the shape and dtype of ``q``.
             scale: Factor on the dot products only.
         """
@@ -102,17 +107,19 @@ class RelativeAttentionOps(Protocol):
             rel_states: ``[N, heads, d_rel]``.
             rel_profile: ``[d_rel, window]``: the bias covers the whole window.
             sinks: ``[N, heads]``.
-            ring: ``[max_slots, 2 * kv_heads, window, head_dim]``, updated in place.
+            ring: ``[max_slots, 2 * kv_heads, entries, head_dim]``, updated in place; at least
+                ``window`` entries, and ``rows - 1`` more for a step of draft windows.
             out: Receives the result; the shape and dtype of ``q``.
             scale: Factor on the dot products only.
-            slots: ``[B]`` state slot of each request; ``0`` is padding.
+            slots: ``[B]`` state slot of each request; ``0`` is padding. Without ``spans``, the slot
+                of each row, and rows of one slot have consecutive positions.
             positions: ``[N]`` position of each row.
-            spans: The rows of each request of a prefill, or ``None`` for a decode step of one row
-                per request, which runs without reading anything back to the host.
+            spans: The rows of each request of a prefill, or ``None`` for a decode or draft step,
+                which runs without reading anything back to the host.
         """
         ...
 
     def advance_window(self, ring: Tensor, kv: Tensor, start: int) -> None:
         """Write ``kv`` ``[count, 2 * kv_heads, head_dim]`` at positions ``start ...`` of one
-        request's ``ring`` ``[2 * kv_heads, window, head_dim]``."""
+        request's ``ring`` ``[2 * kv_heads, entries, head_dim]``."""
         ...
