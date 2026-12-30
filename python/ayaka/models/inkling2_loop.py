@@ -51,7 +51,7 @@ from ayaka.models._inkling_layers import (
     conv_channels,
     residual_attention,
 )
-from ayaka.models._inkling_moe import InklingMoE
+from ayaka.models._inkling_moe import InklingExperts, InklingMoE
 from ayaka.models._vision_common import VisionLifecycle
 from ayaka.models._vision_inkling2 import Inkling2VisionTower
 from ayaka.models.base import CausalLM
@@ -375,48 +375,56 @@ class Inkling2LoopForConditionalGeneration(CausalLM):
         super().write_rows(name, start, tensor)
 
     def finalize_weights(self) -> None:
-        """Check the quantization scales the checkpoint brought."""
+        """Check the quantization scales the checkpoint brought.
+
+        Experts that stay in the checkpoint file are checked when a step first reads them.
+        """
         super().finalize_weights()
         store = self.weight_store
+        in_file: dict[str, tuple[int, int]] = {}
         for layer_id, moe in enumerate(self._moe_blocks()):
-            w13_name = f"layers.{layer_id}.mlp.experts.w13_weight"
-            w2_name = f"layers.{layer_id}.mlp.experts.w2_weight"
-            moe.experts.gate_up.check(w13_name)
-            moe.experts.down.check(w2_name)
-            if store is None:
-                continue
-            gu_fmt = moe.experts.gate_up.format
-            dn_fmt = moe.experts.down.format
-            if not (
-                (gu_fmt is not None and moe.experts.gate_up.scale.is_meta)
-                or (dn_fmt is not None and moe.experts.down.scale.is_meta)
+            experts = moe.experts
+            experts.gate_up.check(f"layers.{layer_id}.mlp.experts.w13_weight")
+            experts.down.check(f"layers.{layer_id}.mlp.experts.w2_weight")
+            if store is None or not any(
+                matrix.format is not None and matrix.scale.is_meta
+                for matrix in (experts.gate_up, experts.down)
             ):
                 continue
-            split = len(moe.experts.gate_up.paged_tensors())
             for expert in range(self.config.num_experts):
-                views = store.resident_views(f"layers.{layer_id}.mlp.experts.{expert}")
+                unit = f"layers.{layer_id}.mlp.experts.{expert}"
+                views = store.resident_views(unit)
                 if views is None:
-                    continue
-                if gu_fmt is not None and moe.experts.gate_up.scale.is_meta:
-                    if gu_fmt == NVFP4:
-                        check_nvfp4_scales(
-                            w13_name,
-                            views[1],
-                            moe.experts.gate_up.amax[expert : expert + 1],
-                            moe.experts.gate_up.denominator,
-                        )
-                    elif gu_fmt == MXFP8:
-                        check_mxfp8_scales(w13_name, views[1])
-                if dn_fmt is not None and moe.experts.down.scale.is_meta:
-                    if dn_fmt == NVFP4:
-                        check_nvfp4_scales(
-                            w2_name,
-                            views[split + 1],
-                            moe.experts.down.amax[expert : expert + 1],
-                            moe.experts.down.denominator,
-                        )
-                    elif dn_fmt == MXFP8:
-                        check_mxfp8_scales(w2_name, views[split + 1])
+                    in_file[unit] = (layer_id, expert)
+                else:
+                    self._check_expert(layer_id, experts, expert, views)
+        if store is not None and in_file:
+            blocks = [moe.experts for moe in self._moe_blocks()]
+
+            def check(unit: str, views: tuple[torch.Tensor, ...]) -> None:
+                if unit in in_file:
+                    layer_id, expert = in_file[unit]
+                    self._check_expert(layer_id, blocks[layer_id], expert, views)
+
+            store.check_file_units(check)
+
+    @staticmethod
+    def _check_expert(
+        layer_id: int, experts: InklingExperts, expert: int, views: tuple[torch.Tensor, ...]
+    ) -> None:
+        """Refuse corrupt scales among the stored matrices of one placed expert."""
+        split = len(experts.gate_up.paged_tensors())
+        for name, matrix, scale_at in (
+            (f"layers.{layer_id}.mlp.experts.w13_weight", experts.gate_up, 1),
+            (f"layers.{layer_id}.mlp.experts.w2_weight", experts.down, split + 1),
+        ):
+            if matrix.format is None or not matrix.scale.is_meta:
+                continue
+            if matrix.format == NVFP4:
+                amax = matrix.amax[expert : expert + 1]
+                check_nvfp4_scales(name, views[scale_at], amax, matrix.denominator)
+            elif matrix.format == MXFP8:
+                check_mxfp8_scales(name, views[scale_at])
 
     def _moe_blocks(self) -> list[InklingMoE]:
         return [module for module in self.modules() if isinstance(module, InklingMoE)]

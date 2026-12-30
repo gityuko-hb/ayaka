@@ -125,6 +125,8 @@ class WeightStore:
                 self._rows.setdefault(part.parameter, []).append((part.start, unit.name, position))
         for rows in self._rows.values():
             rows.sort()
+        self._check: Callable[[str, tuple[torch.Tensor, ...]], None] | None = None
+        self._unchecked: set[str] = set()
         self._shards: dict[Path, ShardFile] = {}
         self._ranges: dict[str, tuple[tuple[FileRows, int, int, int], ...]] = {}
         for unit, tier in self._units.values():
@@ -214,6 +216,18 @@ class WeightStore:
     def views(self, unit: str, memory: torch.Tensor) -> tuple[torch.Tensor, ...]:
         """The slices of ``unit`` as matrices over ``memory``, which holds or will hold a copy."""
         return self._slices(self._units[unit][0], memory)
+
+    def check_file_units(self, check: Callable[[str, tuple[torch.Tensor, ...]], None]) -> None:
+        """Call ``check(unit, matrices)`` when a unit of the file tier is read for the first time.
+
+        Such a unit is never in memory while the model loads, so the load cannot check it. What
+        ``check`` raises leaves :meth:`read_into`, and the unit is checked again at the next read.
+        It runs in the thread that reads.
+        """
+        self._check = check
+        self._unchecked = {
+            name for name, (_, tier) in self._units.items() if tier is WeightTier.FILE
+        }
 
     def host_views(self, unit: str) -> tuple[torch.Tensor, ...] | None:
         """The matrices of a unit where the RAM owns them, or ``None`` for another owner."""
@@ -358,6 +372,7 @@ class WeightStore:
         Raises:
             EngineError: If the checkpoint file cannot be read any more. ``memory`` then holds
                 nothing useful, and the call can be repeated.
+            ModelLoadError: If :meth:`check_file_units` was given a check that refuses the unit.
         """
         owned, tier = self._units[unit]
         started = time.perf_counter()
@@ -379,6 +394,9 @@ class WeightStore:
         self.stats.file_reads += 1
         self.stats.file_bytes += owned.nbytes
         self.stats.file_seconds += time.perf_counter() - started
+        if self._check is not None and unit in self._unchecked:
+            self._check(unit, targets)
+            self._unchecked.discard(unit)
 
     def _read_rows(self, unit: str, source: FileRows, first: int, target: torch.Tensor) -> None:
         offset = source.offset + (first - source.start) * source.row_bytes

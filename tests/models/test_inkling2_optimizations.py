@@ -13,6 +13,7 @@ torch: Any = pytest.importorskip("torch")
 
 from ayaka.configs.device import DeviceConfig  # noqa: E402
 from ayaka.configs.model_source import ModelSourceConfig  # noqa: E402
+from ayaka.core.errors import ModelLoadError  # noqa: E402
 from ayaka.layers.embedding.pruned import PrunedHead  # noqa: E402
 from ayaka.memory.expert_pool import PagedExpertPool  # noqa: E402
 from ayaka.memory.placement import (  # noqa: E402
@@ -25,7 +26,13 @@ from ayaka.memory.placement import (  # noqa: E402
 from ayaka.model_loader.loader import load_model  # noqa: E402
 from ayaka.ops.backends.cuda import kernels as cuda_kernels  # noqa: E402
 from ayaka.utils.dtypes import DType  # noqa: E402
-from inkling_support import PagedRun, prompt, write_checkpoint  # noqa: E402
+from inkling_support import (  # noqa: E402
+    PagedRun,
+    prompt,
+    tiny_config,
+    tiny_tensors,
+    write_checkpoint,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -211,6 +218,54 @@ def test_placed_experts_reach_the_gpu_from_every_tier(tmp_path: Path) -> None:
         assert store.stats.file_reads > 0
         slabs = [store.host_slab(unit.name) for unit in store.routed_units()]
         assert all(slab.is_pinned() for slab in slabs if slab is not None)
+    finally:
+        store.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("suffix", ["w13_weight_scale", "w2_weight_scale"])
+@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.uint8], ids=["nvfp4", "mxfp8"])
+def test_experts_in_the_file_are_checked_when_first_read(
+    tmp_path: Path, suffix: str, dtype: Any
+) -> None:
+    """A corrupt scale in the file tier loads, because nothing read it, and fails its first read."""
+    tensors = tiny_tensors(tiny_config())
+    key = next(k for k, v in tensors.items() if k.endswith(suffix) and v.dtype == dtype)
+    scales = tensors[key].clone()
+    scales.view(torch.uint8)[-1, -1, -1] = 0xFF  # the last expert: NaN in both formats
+    write_checkpoint(tmp_path, config=tiny_config(), tensors=tensors | {key: scales})
+    source = ModelSourceConfig(str(tmp_path))
+    device = DeviceConfig(device="cpu", dtype=DType.FP32, backends=("torch",))
+    with pytest.raises(ModelLoadError, match="corrupt quantization"):
+        load_model(source, device)
+
+    write_checkpoint(tmp_path / "good")
+    units = load_model(ModelSourceConfig(str(tmp_path / "good")), device).weight_units()
+    fixed = sum(u.nbytes for u in units if u.access is WeightAccess.ALWAYS)
+    rows = sum(u.nbytes for u in units if u.access is WeightAccess.ROWS)
+    limits = PlacementLimits(
+        device_bytes=fixed + 4 * max(u.slab_bytes for u in units) + 4096,
+        host_bytes=rows + 64 * 1024,
+        file_tier=True,
+        routed_slots=2,
+    )
+    plan = plan_placement(units, limits)
+    placed = load_model(source, device, placement=plan)
+    store = placed.weight_store
+    assert store is not None
+    in_file = [u for u, t in zip(plan.units, plan.tiers, strict=True) if t is WeightTier.FILE]
+    layer = int(key.split("layers.")[1].split(".")[0])
+    bad = f"layers.{layer}.mlp.experts.{placed.config.num_experts - 1}"
+    assert bad in {unit.name for unit in in_file}
+    try:
+        for unit in in_file:
+            memory = torch.empty(unit.slab_bytes, dtype=torch.uint8)
+            for _ in range(2):  # a refused unit is refused again
+                if unit.name == bad:
+                    with pytest.raises(ModelLoadError, match="corrupt quantization"):
+                        store.read_into(unit.name, memory)
+                else:
+                    store.read_into(unit.name, memory)
     finally:
         store.close()
 
