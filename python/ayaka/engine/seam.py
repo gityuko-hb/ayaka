@@ -3,7 +3,8 @@
 The server (``ayaka.entrypoints``) reaches the engine only through :class:`EngineClient`, which
 :class:`~ayaka.engine.async_llm.AsyncLLM` implements and test doubles imitate. It never reads the
 engine's insides (scheduler, KV cache, recorder): what it needs to know about the loaded engine is
-in :class:`EngineInfo`, plain values fixed at start-up, and what it needs to know about the engine
+in :class:`EngineInfo` (reflecting live KV capacity and CUDA graph state), and what it needs to
+know about the engine
 now is in :class:`EngineHealth`. A test (``tests/entrypoints/test_seam_boundary.py``) checks that
 nothing in ``ayaka.entrypoints`` reaches through an ``engine`` attribute.
 
@@ -46,17 +47,17 @@ __all__ = ["EngineClient", "EngineHealth", "EngineInfo", "EngineState"]
 
 @dataclass(frozen=True, slots=True)
 class EngineInfo:
-    """What the server needs to know about the loaded engine; fixed once it is built.
+    """What the server needs to know about the loaded engine.
 
     Attributes:
         max_model_len: The longest sequence the model and its tokenizer take, in tokens.
         max_context_tokens: The longest sequence one request can get on this machine: the
-            model's limit or the KV cache's, whichever is smaller.
+            model's limit or the KV cache's, whichever is smaller (updates on KV resize).
         prefix_caching: Whether identical prompt prefixes are read from the cache.
         device: The target device string (e.g. ``"cuda"``, ``"cpu"``), or ``""`` when unknown.
         dtype: The compute dtype label (e.g. ``"bf16"``, ``"fp16"``), or ``""`` when unknown.
         backends: Configured ops backend names in preference order.
-        cuda_graph: Whether decode CUDA graph replay is enabled on this engine.
+        cuda_graph: Whether decode CUDA graph replay is currently active on this engine.
         vision: Static multimodal vision spec if the loaded model accepts images, else ``None``.
     """
 
@@ -102,7 +103,7 @@ class EngineClient(Protocol):
 
     @property
     def info(self) -> EngineInfo:
-        """The loaded engine's fixed facts."""
+        """The loaded engine's capabilities and live KV/graph state."""
         ...
 
     async def add(self, request: GenerateRequest) -> RequestStream:

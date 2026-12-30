@@ -52,6 +52,10 @@ def prepare_step_drafts(
         plans.clear()
         return None, (), None, ()
 
+    if step.mode is ForwardMode.MIXED:
+        plans.clear()
+        return None, (), None, tuple(sorted(disabled.items()))
+
     if explicit_drafts is not None:
         if len(explicit_drafts) != step.num_requests:
             return [tuple(d) for d in explicit_drafts], (), None, ()

@@ -334,19 +334,43 @@ class SpeculationState:
             if isinstance(proposer, MTPProposer) and hidden is not None:
                 block_tables = builder.active_block_tables(step)
                 emitted = output.tokens if output.tokens else ((),) * step.num_requests
-                observe = (
-                    proposer.observe_prefill
-                    if step.mode is ForwardMode.PREFILL
-                    else proposer.observe_decode_like
-                )
-                observe(
-                    step.request_ids,
-                    step.start_positions,
-                    step.rows_per_request,
-                    emitted,
-                    hidden,
-                    block_tables,
-                )
+                if step.mode is ForwardMode.PREFILL:
+                    proposer.observe_prefill(
+                        step.request_ids,
+                        step.start_positions,
+                        step.rows_per_request,
+                        emitted,
+                        hidden,
+                        block_tables,
+                    )
+                elif step.mode is ForwardMode.MIXED:
+                    prefill = step.prefill_count
+                    prefill_rows = sum(step.rows_per_request[:prefill])
+                    proposer.observe_prefill(
+                        step.request_ids[:prefill],
+                        step.start_positions[:prefill],
+                        step.rows_per_request[:prefill],
+                        emitted[:prefill],
+                        hidden[:prefill_rows],
+                        block_tables[:prefill],
+                    )
+                    proposer.observe_decode_like(
+                        step.request_ids[prefill:],
+                        step.start_positions[prefill:],
+                        step.rows_per_request[prefill:],
+                        emitted[prefill:],
+                        hidden[prefill_rows:],
+                        block_tables[prefill:],
+                    )
+                else:
+                    proposer.observe_decode_like(
+                        step.request_ids,
+                        step.start_positions,
+                        step.rows_per_request,
+                        emitted,
+                        hidden,
+                        block_tables,
+                    )
             if (
                 proposer is not None
                 and self.feature_order

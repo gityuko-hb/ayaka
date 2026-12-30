@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     )
     from ayaka.configs.inkling import INKLING2_LOOP_ARCHITECTURE, InklingConfig, LayerExecution
     from ayaka.configs.model import (
+        DualChunkAttentionConfig,
         ModelConfig,
         RopeScaling,
         RopeScalingKind,
@@ -113,6 +114,7 @@ __all__ = [
     "DetokenizeParams",
     "DeviceConfig",
     "DirectIoMode",
+    "DualChunkAttentionConfig",
     "EncodeResult",
     "EngineConfig",
     "ExpertPinMode",
@@ -179,7 +181,13 @@ _EXPORTS = {
         "WeightResidencyMode",
     ),
     "inkling": ("INKLING2_LOOP_ARCHITECTURE", "InklingConfig", "LayerExecution"),
-    "model": ("ModelConfig", "RopeScaling", "RopeScalingKind", "recommended_yarn_scaling"),
+    "model": (
+        "DualChunkAttentionConfig",
+        "ModelConfig",
+        "RopeScaling",
+        "RopeScalingKind",
+        "recommended_yarn_scaling",
+    ),
     "model_source": (
         "SUPPORTED_DIRECT_IO_MODES",
         "SUPPORTED_PACK_CACHE_MODES",

@@ -209,6 +209,17 @@ class RotaryEmbedding(nn.Module):
         """
         self._ops.apply(positions, q, k, self.cache, interleaved=self.interleaved)
 
+    def rotate_tensor(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        """Return a rotated copy of a single ``[N, heads, head_dim]`` tensor without mutating it.
+
+        Used by Dual Chunk Attention to materialize ``q_intra``, ``q_succ``, ``q_inter`` and
+        modulo-wrapped keys independently.
+        """
+        out = x.clone().contiguous()
+        dummy = torch.empty((x.shape[0], 1, x.shape[2]), dtype=x.dtype, device=x.device)
+        self._ops.apply(positions, out, dummy, self.cache, interleaved=self.interleaved)
+        return out
+
     def apply_mrope(
         self,
         positions_3d: torch.Tensor,

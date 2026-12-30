@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from ayaka.configs.scheduler import SchedulerConfig
-from ayaka.core.types import ForwardMode
+from ayaka.core.multimodal import ImageInput, ImageSpan
+from ayaka.core.types import ForwardMode, KVLayoutKind, RequestId
+from ayaka.kvcache.manager import KVCacheManager
+from ayaka.kvcache.pressure import PressureThresholds
+from ayaka.kvcache.state_slots import StateSlotPool
+from ayaka.kvcache.storage.spec import KVGroup, KVSpec
 from ayaka.scheduler.composer import MixedBudgetComposer, StepComposer, StrictSplitComposer
 from ayaka.scheduler.scheduler import Scheduler
 from ayaka.scheduler.step import StepInput, StepOutput
-from fake_runner import FakeRunner, expected_tokens, make_kv, make_request, token_at
+from ayaka.utils.dtypes import DType
+from fake_runner import BLOCK_SIZE, FakeRunner, expected_tokens, make_kv, make_request, token_at
 
 pytestmark = pytest.mark.unit
 
@@ -181,3 +189,92 @@ def test_custom_composer_is_recognized_without_registration() -> None:
     assert isinstance(CustomComposer(), StepComposer)
     assert issubclass(CustomComposer, StepComposer)
     assert not isinstance(object(), StepComposer)
+
+
+@pytest.mark.unit
+def test_mixed_budget_composer_guards_verify_state_and_images() -> None:
+    clock = _Clock()
+    composer = MixedBudgetComposer(
+        tpot_slo_ms=50.0,
+        base_decode_ms=4.0,
+        decode_per_req_ms=0.5,
+        prefill_ms_per_token=0.5,
+    )
+
+    # 1. Never mix prefill into a VERIFY decode step (lookahead > 0).
+    kv_verify = make_kv(num_blocks=32, max_requests=4, max_blocks=16)
+    sched_verify = Scheduler(
+        SchedulerConfig(max_running=4, max_tokens_per_step=16),
+        kv_verify,
+        clock=clock,
+        composer=composer,
+    )
+    runner_verify = FakeRunner(kv_verify)
+    r_dec = make_request("dec", 4, max_tokens=6)
+    sched_verify.add_request(r_dec)
+    s0 = sched_verify.schedule()
+    assert s0 is not None
+    sched_verify.update(runner_verify.execute(s0))
+    sched_verify.add_request(make_request("wait", 6, max_tokens=2))
+    s_verify = sched_verify.schedule({r_dec.request_id: 2})
+    assert s_verify is not None
+    assert s_verify.mode is ForwardMode.VERIFY
+    assert s_verify.prefill_count == 0
+    assert s_verify.request_ids == (r_dec.request_id,)
+
+    # 2. Never mix when recurrent state_slots are present.
+    spec = KVSpec(
+        num_layers=2,
+        num_kv_heads=2,
+        head_dim=4,
+        block_size=BLOCK_SIZE,
+        dtype=DType.FP32,
+        layout=KVLayoutKind.NHD,
+    )
+    kv_state = KVCacheManager(
+        [KVGroup(layer_ids=(0, 1), spec=spec)],
+        [32],
+        max_requests=4,
+        max_blocks_per_request=16,
+        state_slots=StateSlotPool(5),
+    )
+    sched_state = Scheduler(
+        SchedulerConfig(max_running=4, max_tokens_per_step=16),
+        kv_state,
+        clock=clock,
+        composer=composer,
+    )
+    runner_state = FakeRunner(kv_state)
+    sched_state.add_request(make_request("s-dec", 4, max_tokens=6))
+    st0 = sched_state.schedule()
+    assert st0 is not None
+    sched_state.update(runner_state.execute(st0))
+    sched_state.add_request(make_request("s-wait", 6, max_tokens=2))
+    st1 = sched_state.schedule()
+    assert st1 is not None
+    assert st1.mode is ForwardMode.DECODE
+    assert st1.request_ids == (RequestId("s-dec"),)
+
+    # 3. Never mix when either running decode request or waiting prefill carries images.
+    kv_img = make_kv(num_blocks=32, max_requests=4, max_blocks=16)
+    sched_img = Scheduler(
+        SchedulerConfig(max_running=4, max_tokens_per_step=16),
+        kv_img,
+        clock=clock,
+        composer=MixedBudgetComposer(pressure_thresholds=PressureThresholds()),
+    )
+    runner_img = FakeRunner(kv_img)
+    sched_img.add_request(make_request("txt-dec", 4, max_tokens=6))
+    im0 = sched_img.schedule()
+    assert im0 is not None
+    sched_img.update(runner_img.execute(im0))
+    img_wait = replace(
+        make_request("img-wait", 6, max_tokens=2),
+        images=(ImageInput(bytes.fromhex("89504e470d0a1a0a")),),
+        image_spans=(ImageSpan(0, 1, 1),),
+    )
+    sched_img.add_request(img_wait)
+    im1 = sched_img.schedule()
+    assert im1 is not None
+    assert im1.mode is ForwardMode.DECODE
+    assert im1.request_ids == (RequestId("txt-dec"),)
