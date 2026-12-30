@@ -28,6 +28,7 @@ from torch.nn import functional
 
 from ayaka.core.errors import ModelLoadError
 from ayaka.memory.packed_experts import packed_bytes
+from ayaka.ops.backends.cuda import kernels as cuda_kernels
 from ayaka.weights.modelopt import (
     MXFP8,
     NVFP4,
@@ -135,11 +136,13 @@ class InklingExperts(nn.Module):
         *,
         dtype: torch.dtype,
         device: torch.device | str | None,
+        use_cuda_kernels: bool = False,
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
         self.gate_cap = inkling.gate_softcap
         self.up_cap = inkling.up_softcap
+        self._use_cuda_kernels = use_cuda_kernels
         count, hidden, inner = config.num_experts, config.hidden_size, config.moe_intermediate_size
         self.gate_up = PackedMatrix(
             count, 2 * inner, hidden, formats[0], dtype=dtype, device=device
@@ -164,12 +167,95 @@ class InklingExperts(nn.Module):
         """Bytes of a device slot that holds one expert of this layer."""
         return packed_bytes((*self.gate_up.pieces(0), *self.down.pieces(0)))
 
+    def _can_use_cuda_moe(self, x: torch.Tensor) -> bool:
+        return (
+            self._use_cuda_kernels
+            and x.is_cuda
+            and self.gate_up.format is not None
+            and self.gate_up.format == self.down.format
+            and self.gate_up.format in (NVFP4, MXFP8)
+            and cuda_kernels.has_inkling_moe()
+        )
+
+    def _cuda_moe(self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+        if self.gate_up.format == NVFP4:
+            return cuda_kernels.nvfp4_inkling_moe(
+                x,
+                self.gate_up.weight,
+                self.gate_up.scale,
+                self.gate_up.amax,
+                self.gate_up.denominator,
+                self.down.weight,
+                self.down.scale,
+                self.down.amax,
+                self.down.denominator,
+                ids,
+                weights,
+                gate_cap=self.gate_cap,
+                up_cap=self.up_cap,
+            )
+        return cuda_kernels.mxfp8_inkling_moe(
+            x,
+            self.gate_up.weight,
+            self.gate_up.scale,
+            self.down.weight,
+            self.down.scale,
+            ids,
+            weights,
+            gate_cap=self.gate_cap,
+            up_cap=self.up_cap,
+        )
+
+    def _cuda_single_expert(
+        self,
+        x_rows: torch.Tensor,
+        stored: tuple[torch.Tensor, ...],
+        expert: int,
+        factors: torch.Tensor,
+    ) -> torch.Tensor:
+        split = len(self.gate_up.paged_tensors())
+        gu_w, gu_s = stored[:split]
+        dn_w, dn_s = stored[split:]
+        zeros = torch.zeros((x_rows.shape[0], 1), dtype=torch.int32, device=x_rows.device)
+        rw = factors[:, None]
+        if self.gate_up.format == NVFP4:
+            return cuda_kernels.nvfp4_inkling_moe(
+                x_rows,
+                gu_w.unsqueeze(0),
+                gu_s.unsqueeze(0),
+                self.gate_up.amax[expert : expert + 1],
+                self.gate_up.denominator,
+                dn_w.unsqueeze(0),
+                dn_s.unsqueeze(0),
+                self.down.amax[expert : expert + 1],
+                self.down.denominator,
+                zeros,
+                rw,
+                gate_cap=self.gate_cap,
+                up_cap=self.up_cap,
+            )
+        return cuda_kernels.mxfp8_inkling_moe(
+            x_rows,
+            gu_w.unsqueeze(0),
+            gu_s.unsqueeze(0),
+            dn_w.unsqueeze(0),
+            dn_s.unsqueeze(0),
+            zeros,
+            rw,
+            gate_cap=self.gate_cap,
+            up_cap=self.up_cap,
+        )
+
     def forward(self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         """Weighted sum over the experts ``ids`` ``[N, k]`` of every row of ``x`` ``[N, H]``."""
         if x.is_cuda and torch.cuda.is_current_stream_capturing():
             if self._cache is not None:
                 raise ModelLoadError("paged Inkling 2 experts cannot run inside a CUDA graph")
+            if self._can_use_cuda_moe(x):
+                return self._cuda_moe(x, ids, weights)
             return self.gathered(x, ids, weights)
+        if self._cache is None and self._can_use_cuda_moe(x):
+            return self._cuda_moe(x, ids, weights)
         return self._grouped(x, ids, weights)
 
     def gathered(self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
@@ -199,6 +285,7 @@ class InklingExperts(nn.Module):
         sources = order // top_k
         factors = weights.reshape(-1)[order]
         total = torch.zeros(x.shape, dtype=torch.float32, device=x.device)
+        use_cuda_single = self._can_use_cuda_moe(x)
         start = 0
         for expert, size in enumerate(sizes):
             if not size:
@@ -207,11 +294,17 @@ class InklingExperts(nn.Module):
             stored = (*self.gate_up.pieces(expert), *self.down.pieces(expert))
             if self._cache is not None:
                 stored = self._cache.fetch((self.layer_id, expert), stored)
-            split = len(self.gate_up.paged_tensors())
-            hidden = functional.linear(x[taken], self.gate_up.unpack(stored[:split], expert))
-            down = self.down.unpack(stored[split:], expert)
-            each = functional.linear(self._activate(hidden), down)
-            total.index_add_(0, taken, each * factors[start : start + size, None])
+            if use_cuda_single:
+                weighted = self._cuda_single_expert(
+                    x[taken], stored, expert, factors[start : start + size]
+                )
+                total.index_add_(0, taken, weighted.float())
+            else:
+                split = len(self.gate_up.paged_tensors())
+                hidden = functional.linear(x[taken], self.gate_up.unpack(stored[:split], expert))
+                down = self.down.unpack(stored[split:], expert)
+                each = functional.linear(self._activate(hidden), down)
+                total.index_add_(0, taken, each * factors[start : start + size, None])
             start += size
         return total.to(x.dtype)
 
@@ -234,6 +327,7 @@ class InklingMoE(nn.Module):
         *,
         dtype: torch.dtype,
         device: torch.device | str | None,
+        use_cuda_kernels: bool = False,
     ) -> None:
         super().__init__()
         self.top_k = config.experts_per_token
@@ -247,7 +341,13 @@ class InklingMoE(nn.Module):
             requires_grad=False,
         )
         self.experts = InklingExperts(
-            config, inkling, layer_id, formats, dtype=dtype, device=device
+            config,
+            inkling,
+            layer_id,
+            formats,
+            dtype=dtype,
+            device=device,
+            use_cuda_kernels=use_cuda_kernels,
         )
 
     def route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
