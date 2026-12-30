@@ -22,10 +22,12 @@ add_library(ayaka_cuda_kernels SHARED
     attention/paged_ragged_attention.cu
     attention/sealkv_paged_decode.cu
     attention/sealkv_paged_ragged.cu
+    attention/relative_attention.cu
     attention/build_metadata.cu
     gemm/lut3_gemm.cu
     gemm/lut2_4d_gemm.cu
     gemm/mxfp4_gemm.cu
+    gemm/mxfp8_gemm.cu
     gemm/nvfp4_gemm.cu
     gemm/fp8_block_gemv.cu
     gemm/float_gemv.cu
@@ -116,8 +118,8 @@ set_target_properties(ayaka_cuda_kernels PROPERTIES
 target_compile_options(ayaka_cuda_kernels PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math;-O3>
 )
-# MXFP4 with UE8M0=0 can produce BF16 subnormal weights and results.
-set_source_files_properties(gemm/mxfp4_gemm.cu PROPERTIES COMPILE_OPTIONS "--ftz=false")
+# MXFP4/MXFP8 with UE8M0=0 can produce BF16/FP32 subnormal weights and results.
+set_source_files_properties(gemm/mxfp4_gemm.cu gemm/mxfp8_gemm.cu PROPERTIES COMPILE_OPTIONS "--ftz=false")
 
 if(MSVC)
     target_compile_options(ayaka_cuda_kernels PRIVATE

@@ -27,7 +27,14 @@ def load() -> BackendFamilies:
         capability="ops.cuda",
         remedy="install PyTorch with `uv sync --extra cu130`",
     )
-    from ayaka.ops.backends.cuda import activation, attention, kernels, kvcache, norm
+    from ayaka.ops.backends.cuda import (
+        activation,
+        attention,
+        kernels,
+        kvcache,
+        norm,
+        relative_attention,
+    )
 
     if not kernels.is_available():
         raise CapabilityError(
@@ -40,4 +47,5 @@ def load() -> BackendFamilies:
         "attention": attention,
         "kvcache": kvcache,
         "norm": norm,
+        "relative_attention": relative_attention,
     }
