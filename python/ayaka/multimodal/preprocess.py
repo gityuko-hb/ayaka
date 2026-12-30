@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING, Any
 
-from ayaka.multimodal.png import decode_png_rgb
+from ayaka.multimodal.png import decode_png_alpha, decode_png_rgb
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -18,6 +18,7 @@ __all__ = [
     "aspect_ratio_preserving_size",
     "image_token_count",
     "preprocess_gemma4",
+    "preprocess_inkling2",
     "preprocess_qwen3_5",
     "smart_resize",
 ]
@@ -119,6 +120,10 @@ def image_token_count(
         gh, gw = rh // p, rw // p
         tokens = (gh * gw) // (m**2)
         return tokens, (1, gh, gw)
+    if spec.family == "inkling2":
+        # No resizing: the image is padded to whole squares, one token each.
+        rows, cols = -(-height // (p * m)), -(-width // (p * m))
+        return rows * cols, (1, rows * m, cols * m)
     raise ValueError(f"unsupported vision family {spec.family!r}")
 
 
@@ -244,3 +249,32 @@ def preprocess_gemma4(
         pixel_values = pixel_values.to(device=device)
         position_ids = position_ids.to(device=device)
     return pixel_values, position_ids, tuple(soft_counts)
+
+
+def preprocess_inkling2(image: ImageInput, spec: VisionSpec) -> tuple[Tensor, int, int]:
+    """Cut a PNG into squares of ``patch_size * spatial_merge_size`` pixels for Inkling 2.
+
+    The picture keeps its size. Transparent pixels show the grey checkerboard the model was
+    trained with, and the right and bottom edges are padded with -1 on the 0-255 scale, just
+    below black.
+
+    Returns:
+        ``(squares, rows, cols)``: float32 ``[rows * cols, side, side, 3]`` in raster order, scaled
+        so that 0 is -1 and 255 is 1.
+    """
+    import torch
+
+    height, width, rgb, alpha = decode_png_alpha(image.data)
+    pixels = torch.frombuffer(bytearray(rgb), dtype=torch.uint8).view(height, width, 3)
+    if alpha is not None:
+        opacity = torch.frombuffer(bytearray(alpha), dtype=torch.uint8).view(height, width, 1)
+        row, col = torch.arange(height)[:, None] // 8, torch.arange(width)[None, :] // 8
+        board = torch.where((row + col) % 2 == 0, 204, 153)[..., None]
+        weight = opacity.to(torch.int32)
+        pixels = (pixels.to(torch.int32) * weight + board * (255 - weight) + 127) // 255
+    side = spec.patch_size * spec.spatial_merge_size
+    rows, cols = -(-height // side), -(-width // side)
+    padded = torch.full((rows * side, cols * side, 3), -1.0)
+    padded[:height, :width] = pixels.float()
+    squares = padded.view(rows, side, cols, side, 3).transpose(1, 2).reshape(-1, side, side, 3)
+    return (squares / 255.0 - 0.5) / 0.5, rows, cols

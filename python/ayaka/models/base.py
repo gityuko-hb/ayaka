@@ -70,6 +70,7 @@ if TYPE_CHECKING:
     from ayaka.layers.context import ForwardContext
     from ayaka.layers.embedding.pruned import PrunedHead
     from ayaka.layers.quantization.method import QuantMethod
+    from ayaka.memory.packed_experts import PackedExpertCache
     from ayaka.memory.placement import WeightRole, WeightUnit
     from ayaka.memory.weight_store import WeightStore
     from ayaka.ops.backend import OpsBackend
@@ -123,6 +124,10 @@ class CausalLM(nn.Module, ABC):
     #: Whether the constructor takes a ``quant_plan``, so one checkpoint may keep some modules in
     #: 16 bit; otherwise every decoder linear layer has the same recipe.
     per_module_quant: ClassVar[bool] = False
+    #: Whether decode steps are captured in CUDA graphs when the user did not say. ``False`` for an
+    #: architecture whose graphs nobody has compared with eager steps on a GPU yet;
+    #: ``--cuda-graph`` still captures them.
+    graph_by_default: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -183,6 +188,24 @@ class CausalLM(nn.Module, ABC):
     def every_token_modules(self) -> frozenset[str]:
         """Names of gated MLPs that stay where the attention is, such as a shared expert's."""
         return frozenset()
+
+    def host_weight_parameters(self) -> tuple[nn.Parameter, ...]:
+        """Parameters that stay in host RAM when the experts are paged, for a model whose expert
+        block is not a :class:`~ayaka.layers.ffn.moe.MoEBlock`. Empty otherwise."""
+        return ()
+
+    def expert_cache_bytes(self, slots: int) -> int:
+        """Device bytes :meth:`attach_expert_cache` allocates for ``slots`` experts."""
+        del slots
+        return 0
+
+    def attach_expert_cache(
+        self, slots: int, device: torch.device | str
+    ) -> PackedExpertCache | None:
+        """Read the experts of :meth:`host_weight_parameters` through ``slots`` device slots;
+        ``None`` when the model has none."""
+        del slots, device
+        return None
 
     def mtp_layers(self) -> tuple[nn.Module, ...]:
         """Return speculative multi-token-prediction layers owned by this model, if any."""

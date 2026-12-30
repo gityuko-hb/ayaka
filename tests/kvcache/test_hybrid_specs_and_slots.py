@@ -114,6 +114,42 @@ def test_recurrent_state_pool_snapshot_and_restore() -> None:
     assert torch.allclose(buf2.conv_state[1], torch.full_like(buf2.conv_state[1], 1.5))
 
 
+def test_recurrent_state_with_a_matrix_on_some_layers() -> None:
+    spec = RecurrentStateSpec(
+        num_layers=3,
+        num_v_heads=2,
+        key_head_dim=5,
+        value_head_dim=4,
+        conv_dim=6,
+        conv_kernel_size=3,
+        conv_dtype=DType.FP32,
+        matrix_layers=2,
+    )
+    pool = RecurrentStatePool(RecurrentStateGroup((4, 9, 1), spec), max_slots=3, device="cpu")
+
+    assert spec.num_matrix_layers == 2
+    assert spec.bytes_per_slot() == 2 * (2 * 5 * 4) * 4 + 3 * (6 * 3) * 4
+    assert pool.nbytes == 3 * spec.bytes_per_slot()
+    assert pool.buffers(9).ssm_state.shape == (3, 2, 5, 4)
+    assert pool.buffers(1).ssm_state.numel() == 0
+    assert pool.buffers(1).conv_state.shape == (3, 6, 3)
+
+    pool.buffers(9).ssm_state[1] = 2.0
+    pool.buffers(1).conv_state[1] = 3.0
+    snapshot = pool.snapshot_slot(1)
+    pool.zero_slot(1)
+    pool.restore_slot(2, snapshot)
+    assert bool((pool.buffers(9).ssm_state[2] == 2.0).all())
+    assert bool((pool.buffers(1).conv_state[2] == 3.0).all())
+    assert not pool.buffers(9).ssm_state[1].any()
+
+
+@pytest.mark.parametrize("matrix_layers", [-1, 4])
+def test_matrix_layers_stay_within_the_group(matrix_layers: int) -> None:
+    with pytest.raises(ValueError, match="matrix_layers"):
+        RecurrentStateSpec(3, 1, 1, 1, conv_dim=1, conv_kernel_size=1, matrix_layers=matrix_layers)
+
+
 def test_state_checkpoint_store_lru_and_stride() -> None:
     store = StateCheckpointStore(max_bytes=200, stride_blocks=2)
     assert [store.should_checkpoint(i) for i in range(6)] == [False, True, False, True, False, True]
@@ -214,3 +250,41 @@ def test_state_slot_exhaustion_leaves_kv_untouched() -> None:
     mgr.check_integrity()
     with pytest.raises(KeyError):
         mgr.table.row_of(RequestId("r2"))
+
+
+def test_recurrent_state_ssd_codec_supports_partial_matrix_layers() -> None:
+    from ayaka.execution.prefill_states import decode_recurrent_state, encode_recurrent_state
+
+    spec = RecurrentStateSpec(
+        num_layers=6,
+        num_v_heads=4,
+        key_head_dim=8,
+        value_head_dim=16,
+        conv_dim=12,
+        conv_kernel_size=3,
+        state_dtype=DType.BF16,
+        conv_dtype=DType.BF16,
+        matrix_layers=4,
+    )
+    ssm = torch.randn((4, 4, 8, 16), dtype=torch.bfloat16)
+    conv = torch.randn((6, 12, 3), dtype=torch.bfloat16)
+    encoded = encode_recurrent_state((ssm, conv))
+    assert encoded.startswith(b"AYST02\x00\x00")
+    decoded = decode_recurrent_state(encoded, spec)
+    assert decoded is not None
+    dec_ssm, dec_conv = decoded
+    assert torch.equal(dec_ssm, ssm)
+    assert torch.equal(dec_conv, conv)
+
+    wrong_spec = RecurrentStateSpec(
+        num_layers=6,
+        num_v_heads=4,
+        key_head_dim=8,
+        value_head_dim=16,
+        conv_dim=12,
+        conv_kernel_size=3,
+        state_dtype=DType.BF16,
+        conv_dtype=DType.BF16,
+        matrix_layers=5,
+    )
+    assert decode_recurrent_state(encoded, wrong_spec) is None

@@ -263,7 +263,13 @@ class RecurrentStatePool:
         self._group = group
         self._max_slots = max_slots
         self._ssm: Tensor = torch.zeros(
-            (spec.num_layers, max_slots, spec.num_v_heads, spec.key_head_dim, spec.value_head_dim),
+            (
+                spec.num_matrix_layers,
+                max_slots,
+                spec.num_v_heads,
+                spec.key_head_dim,
+                spec.value_head_dim,
+            ),
             dtype=spec.state_dtype.torch_dtype,
             device=resolved,
         )
@@ -302,9 +308,11 @@ class RecurrentStatePool:
         )
 
     def buffers(self, layer_id: int) -> RecurrentStateBuffers:
-        """Per-layer state views into the pool."""
+        """Per-layer state views into the pool; a layer without a matrix gets an empty one."""
         index = self._group.layer_index(layer_id)
-        return RecurrentStateBuffers(self._ssm[index], self._conv[index])
+        has_matrix = index < self._group.spec.num_matrix_layers
+        ssm = self._ssm[index] if has_matrix else self._ssm.new_empty((self._max_slots, 0, 0, 0))
+        return RecurrentStateBuffers(ssm, self._conv[index])
 
     def zero_slot(self, slot_id: int) -> None:
         """Reset one slot's SSM and conv1d state across every layer."""

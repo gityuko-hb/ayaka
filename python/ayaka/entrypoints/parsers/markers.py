@@ -51,8 +51,12 @@ class Marker:
             raise ValueError("a marker needs text")
 
 
-def resolve_marker(text: str, tokenizer: TokenizerLike | None) -> Marker:
+def resolve_marker(
+    text: str, tokenizer: TokenizerLike | None, *, special_ok: bool = False
+) -> Marker:
     """The marker ``text`` as the loaded tokenizer spells it.
+
+    ``special_ok`` is for a format whose requests ask for special tokens in the text.
 
     Raises:
         ConfigError: If the marker is a special token, which the detokenizer drops from the
@@ -64,7 +68,7 @@ def resolve_marker(text: str, tokenizer: TokenizerLike | None) -> Marker:
     if len(ids) != 1:
         return Marker(text)
     [token_id] = ids
-    if token_id in tokenizer.all_special_ids:
+    if token_id in tokenizer.all_special_ids and not special_ok:
         raise ConfigError(
             "parser.marker",
             "MARKER_IS_SPECIAL",

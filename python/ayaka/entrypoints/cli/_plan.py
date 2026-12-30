@@ -38,6 +38,8 @@ __all__ = [
 ]
 
 _MIB: Final = 2**20
+#: Inkling 2 mixes two formats, which one recipe name cannot say.
+_PACKED_EXPERTS: Final = "NVFP4 and MXFP8 experts"
 
 
 def _mib(value: int) -> str:
@@ -199,10 +201,8 @@ def plan_lines(plan: EnginePlan, model: str) -> list[str]:
         types = ", ".join(f"{count} {name}" for name, count in plan.stored_types.items())
         weights = f"  weights  {_mib(plan.weights_bytes)} (GGUF tensors: {types})"
     elif plan.quantization is not None:
-        weights = (
-            f"  weights  {_mib(plan.weights_bytes)} ({plan.quantization} projections, the rest "
-            f"{spec.dtype.label})"
-        )
+        packed = f"{plan.quantization} projections" if config.inkling is None else _PACKED_EXPERTS
+        weights = f"  weights  {_mib(plan.weights_bytes)} ({packed}, the rest {spec.dtype.label})"
     else:
         weights = f"  weights  {_mib(plan.weights_bytes)} ({spec.dtype.label})"
     files = (
@@ -287,6 +287,12 @@ def plan_lines(plan: EnginePlan, model: str) -> list[str]:
             else:
                 detail = "4-bit group-quantized weights (dequantized on host)"
             lines.insert(-1, f"quantized  {plan.quantization}: {detail}")
+        elif config.inkling is not None:
+            lines.insert(
+                -1,
+                f"quantized  {_PACKED_EXPERTS} stay packed; a step unpacks each expert it routes "
+                "to (no NVFP4 or MXFP8 kernel yet)",
+            )
         elif plan.quantization.startswith("fp4_e2m1/"):
             lines.insert(
                 -1,

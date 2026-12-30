@@ -9,6 +9,7 @@ from ayaka.utils.lazy_exports import build_lazy_exports
 if TYPE_CHECKING:
     from .png import (
         decode_data_url_image,
+        decode_png_alpha,
         decode_png_rgb,
         encode_png_rgb,
         make_ide_screenshot_png,
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
         aspect_ratio_preserving_size,
         image_token_count,
         preprocess_gemma4,
+        preprocess_inkling2,
         preprocess_qwen3_5,
         smart_resize,
     )
@@ -26,12 +28,14 @@ if TYPE_CHECKING:
 __all__ = [
     "aspect_ratio_preserving_size",
     "decode_data_url_image",
+    "decode_png_alpha",
     "decode_png_rgb",
     "encode_png_rgb",
     "expand_image_placeholders",
     "image_token_count",
     "make_ide_screenshot_png",
     "preprocess_gemma4",
+    "preprocess_inkling2",
     "preprocess_qwen3_5",
     "read_png_dimensions",
     "smart_resize",
@@ -40,6 +44,7 @@ __all__ = [
 _EXPORTS = {
     "png": (
         "decode_data_url_image",
+        "decode_png_alpha",
         "decode_png_rgb",
         "encode_png_rgb",
         "make_ide_screenshot_png",
@@ -49,6 +54,7 @@ _EXPORTS = {
         "aspect_ratio_preserving_size",
         "image_token_count",
         "preprocess_gemma4",
+        "preprocess_inkling2",
         "preprocess_qwen3_5",
         "smart_resize",
     ),

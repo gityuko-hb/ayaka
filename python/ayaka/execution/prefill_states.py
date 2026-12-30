@@ -35,6 +35,9 @@ __all__ = [
 _STATE_MAGIC: Final[bytes] = b"AYST01\x00\x00"
 _STATE_HDR: Final[str] = "<8sIIIIIIQQ"
 _STATE_HDR_SIZE: Final[int] = struct.calcsize(_STATE_HDR)
+_STATE_MAGIC_V2: Final[bytes] = b"AYST02\x00\x00"
+_STATE_HDR_V2: Final[str] = "<8sIIIIIIIQQ"
+_STATE_HDR_V2_SIZE: Final[int] = struct.calcsize(_STATE_HDR_V2)
 
 
 def encode_recurrent_state(payload: object) -> bytes:
@@ -44,24 +47,40 @@ def encode_recurrent_state(payload: object) -> bytes:
     conv = conv_raw.detach().contiguous().cpu()
     ssm_bytes = ssm.view(torch.uint8).reshape(-1).numpy().tobytes()
     conv_bytes = conv.view(torch.uint8).reshape(-1).numpy().tobytes()
-    num_layers = int(ssm.shape[0])
+    num_matrix_layers = int(ssm.shape[0])
+    num_conv_layers = int(conv.shape[0])
     num_v_heads = int(ssm.shape[1])
     key_dim = int(ssm.shape[2])
     val_dim = int(ssm.shape[3])
     conv_dim = int(conv.shape[1])
     conv_k = int(conv.shape[2])
-    header = struct.pack(
-        _STATE_HDR,
-        _STATE_MAGIC,
-        num_layers,
-        num_v_heads,
-        key_dim,
-        val_dim,
-        conv_dim,
-        conv_k,
-        len(ssm_bytes),
-        len(conv_bytes),
-    )
+    if num_matrix_layers == num_conv_layers:
+        header = struct.pack(
+            _STATE_HDR,
+            _STATE_MAGIC,
+            num_conv_layers,
+            num_v_heads,
+            key_dim,
+            val_dim,
+            conv_dim,
+            conv_k,
+            len(ssm_bytes),
+            len(conv_bytes),
+        )
+    else:
+        header = struct.pack(
+            _STATE_HDR_V2,
+            _STATE_MAGIC_V2,
+            num_conv_layers,
+            num_matrix_layers,
+            num_v_heads,
+            key_dim,
+            val_dim,
+            conv_dim,
+            conv_k,
+            len(ssm_bytes),
+            len(conv_bytes),
+        )
     return header + ssm_bytes + conv_bytes
 
 
@@ -71,21 +90,42 @@ def decode_recurrent_state(
     """Deserialize and validate a recurrent state checkpoint against ``spec``."""
     if len(data) < _STATE_HDR_SIZE:
         return None
-    (
-        magic,
-        num_layers,
-        num_v_heads,
-        key_dim,
-        val_dim,
-        conv_dim,
-        conv_k,
-        ssm_len,
-        conv_len,
-    ) = struct.unpack_from(_STATE_HDR, data, 0)
-    if magic != _STATE_MAGIC:
+    magic = data[:8]
+    if magic == _STATE_MAGIC:
+        (
+            _,
+            num_conv_layers,
+            num_v_heads,
+            key_dim,
+            val_dim,
+            conv_dim,
+            conv_k,
+            ssm_len,
+            conv_len,
+        ) = struct.unpack_from(_STATE_HDR, data, 0)
+        num_matrix_layers = num_conv_layers
+        hdr_size = _STATE_HDR_SIZE
+    elif magic == _STATE_MAGIC_V2:
+        if len(data) < _STATE_HDR_V2_SIZE:
+            return None
+        (
+            _,
+            num_conv_layers,
+            num_matrix_layers,
+            num_v_heads,
+            key_dim,
+            val_dim,
+            conv_dim,
+            conv_k,
+            ssm_len,
+            conv_len,
+        ) = struct.unpack_from(_STATE_HDR_V2, data, 0)
+        hdr_size = _STATE_HDR_V2_SIZE
+    else:
         return None
     if (
-        num_layers != spec.num_layers
+        num_conv_layers != spec.num_layers
+        or num_matrix_layers != spec.num_matrix_layers
         or num_v_heads != spec.num_v_heads
         or key_dim != spec.key_head_dim
         or val_dim != spec.value_head_dim
@@ -93,21 +133,19 @@ def decode_recurrent_state(
         or conv_k != spec.conv_kernel_size
     ):
         return None
-    ssm_shape = (num_layers, num_v_heads, key_dim, val_dim)
-    conv_shape = (num_layers, conv_dim, conv_k)
-    expected_ssm = spec.state_dtype.nbytes(num_layers * num_v_heads * key_dim * val_dim)
-    expected_conv = spec.conv_dtype.nbytes(num_layers * conv_dim * conv_k)
+    ssm_shape = (num_matrix_layers, num_v_heads, key_dim, val_dim)
+    conv_shape = (num_conv_layers, conv_dim, conv_k)
+    expected_ssm = spec.state_dtype.nbytes(num_matrix_layers * num_v_heads * key_dim * val_dim)
+    expected_conv = spec.conv_dtype.nbytes(num_conv_layers * conv_dim * conv_k)
     if (
         ssm_len != expected_ssm
         or conv_len != expected_conv
-        or len(data) != _STATE_HDR_SIZE + ssm_len + conv_len
+        or len(data) != hdr_size + ssm_len + conv_len
     ):
         return None
-    ssm_raw = torch.frombuffer(
-        bytearray(data[_STATE_HDR_SIZE : _STATE_HDR_SIZE + ssm_len]), dtype=torch.uint8
-    )
+    ssm_raw = torch.frombuffer(bytearray(data[hdr_size : hdr_size + ssm_len]), dtype=torch.uint8)
     conv_raw = torch.frombuffer(
-        bytearray(data[_STATE_HDR_SIZE + ssm_len : _STATE_HDR_SIZE + ssm_len + conv_len]),
+        bytearray(data[hdr_size + ssm_len : hdr_size + ssm_len + conv_len]),
         dtype=torch.uint8,
     )
     ssm = ssm_raw.view(spec.state_dtype.torch_dtype).reshape(ssm_shape).clone()
@@ -158,6 +196,7 @@ def save_prefill_checkpoints(
         return
     t0 = time.perf_counter()
     layer_ids = pool.group.layer_ids
+    matrix_ids = layer_ids[: pool.group.spec.num_matrix_layers]
     seen: set[bytes] = set()
     for targets in step.state_checkpoint_targets:
         last_idx = len(targets) - 1
@@ -168,7 +207,7 @@ def save_prefill_checkpoints(
             if not all((layer_id, digest) in capture.snapshots for layer_id in layer_ids):
                 continue
             ssm_stack = torch.stack(
-                [capture.snapshots[(layer_id, digest)][0] for layer_id in layer_ids], dim=0
+                [capture.snapshots[(layer_id, digest)][0] for layer_id in matrix_ids], dim=0
             )
             conv_stack = torch.stack(
                 [capture.snapshots[(layer_id, digest)][1] for layer_id in layer_ids], dim=0

@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from ayaka.core.outputs import RequestOutput
     from ayaka.entrypoints.conversation import OutputEvent
     from ayaka.entrypoints.parsers.markers import Marker
-    from ayaka.entrypoints.parsers.reasoning import ReasoningParser
+    from ayaka.entrypoints.parsers.reasoning import ReasoningParserLike
     from ayaka.entrypoints.parsers.tool_calls.base import ToolCallParserLike
 
 __all__ = [
@@ -81,7 +81,7 @@ class CombinedParser:
 
     def __init__(
         self,
-        reasoning: ReasoningParser | None,
+        reasoning: ReasoningParserLike | None,
         tool_calls: ToolCallParserLike | None,
         *,
         single_call: bool = False,
@@ -246,14 +246,17 @@ class ChatResponseProcessor:
 
     def __init__(
         self,
-        reasoning: ReasoningParser | None,
+        reasoning: ReasoningParserLike | None,
         tool_calls: ToolCallParserLike | None,
         *,
         interpretation: OutputInterpretation,
         withheld_marker: Marker | None = None,
     ) -> None:
         self._interpretation = interpretation
-        effective_reasoning = None if interpretation.force_reasoning is False else reasoning
+        disabled = interpretation.force_reasoning is False
+        effective_reasoning = (
+            None if disabled and reasoning is not None and not reasoning.framed else reasoning
+        )
         self._parser = CombinedParser(
             effective_reasoning,
             tool_calls if interpretation.tools else None,

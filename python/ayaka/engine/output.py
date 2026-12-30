@@ -204,7 +204,7 @@ class OutputProcessor:
         sampling = request.sampling
         return self._service.new_detokenizer(
             DetokenizeParams(
-                skip_special_tokens=True,
+                skip_special_tokens=sampling.skip_special_tokens,
                 stop=sampling.stop,
                 include_stop_str_in_output=sampling.include_stop_str_in_output,
             ),

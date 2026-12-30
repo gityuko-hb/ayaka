@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 from ayaka.core.constraints import ToolCallSyntax
+from ayaka.core.errors import ConfigError
 from ayaka.core.outputs import RequestOutput
 from ayaka.core.types import FinishReason
 from ayaka.entrypoints.conversation import (
@@ -34,6 +35,7 @@ from ayaka.entrypoints.conversation import (
     merge_deltas,
 )
 from ayaka.entrypoints.parsers.formats import reasoning_format, tool_call_format
+from ayaka.entrypoints.parsers.messages import MessageParser
 from ayaka.entrypoints.parsers.reasoning import ReasoningParser
 from ayaka.entrypoints.parsers.tool_calls.factory import build_tool_call_parser
 from ayaka.entrypoints.parsers.unified import ChatResponseProcessor
@@ -44,7 +46,9 @@ if TYPE_CHECKING:
     from ayaka.entrypoints.conversation import OutputEvent
     from ayaka.entrypoints.parsers.formats import ReasoningFormat, ToolCallFormat
     from ayaka.entrypoints.parsers.markers import Marker
+    from ayaka.entrypoints.parsers.messages import MessageMarkers
     from ayaka.entrypoints.parsers.parameters import ToolSchemas
+    from ayaka.entrypoints.parsers.reasoning import ReasoningParserLike
     from ayaka.entrypoints.parsers.tool_calls.base import ToolCallParserLike
     from ayaka.entrypoints.parsers.unified import OutputInterpretation
     from ayaka.tokenizers.ports import TokenizerLike
@@ -84,12 +88,15 @@ class OutputFormat:
         reasoning_markers: Its markers as the tokenizer spells them.
         tool_calls: The tool-call format, or ``None``: the model cannot be asked for tool calls.
         tool_markers: Its markers as the tokenizer spells them.
+        messages: The markers of a model whose every output, answers too, is a marked message, as
+            the tokenizer spells them. The text of its requests keeps special tokens.
     """
 
     reasoning: ReasoningFormat | None = None
     reasoning_markers: tuple[Marker, Marker] | None = None
     tool_calls: ToolCallFormat | None = None
     tool_markers: tuple[Marker, Marker] | None = None
+    messages: MessageMarkers | None = None
 
     @classmethod
     def resolve(
@@ -102,11 +109,22 @@ class OutputFormat:
         """Look the formats up by name and resolve their markers against ``tokenizer``.
 
         Raises:
-            ConfigError: If a name is unknown or a marker is a special token.
+            ConfigError: If a name is unknown, a marker is a special token, or one of the two
+                formats reads marked messages and the other is of another model.
         """
         reasoning_fmt = reasoning_format(reasoning) if reasoning is not None else None
         tool_fmt = tool_call_format(tool_calls) if tool_calls is not None else None
+        framings = {fmt.messages for fmt in (reasoning_fmt, tool_fmt) if fmt is not None}
+        if len(framings) > 1:
+            raise ConfigError(
+                "server.tool_call_parser",
+                "INCOMPATIBLE",
+                f"the reasoning parser {reasoning!r} and the tool-call parser {tool_calls!r} read "
+                "the output of different models",
+            )
+        framing = next(iter(framings), None)
         return cls(
+            messages=framing.markers(tokenizer) if framing is not None else None,
             reasoning=reasoning_fmt,
             reasoning_markers=reasoning_fmt.markers(tokenizer) if reasoning_fmt else None,
             tool_calls=tool_fmt,
@@ -126,7 +144,11 @@ class OutputFormat:
         ``starts_inside_reasoning`` (when provided by the render layer) overrides
         ``self.reasoning.starts_inside`` so prompt-opened and model-opened reasoning stay
         synchronized with the parser.
+
+        A model that marks its answer has one place where it starts, reasoning or not.
         """
+        if self.messages is not None:
+            return self.messages.answers[0].token_id, None
         if thinking_enabled is False:
             return None, None
         markers = self.reasoning_markers
@@ -191,11 +213,11 @@ class OutputFormat:
             withhold_call: The request shows tools it may not call (``tool_choice: none``) and
                 stops at a one-token opening marker; the marker's text is left out of the answer.
         """
-        reasoning = (
-            ReasoningParser(self.reasoning, self.reasoning_markers)
-            if self.reasoning is not None
-            else None
-        )
+        reasoning: ReasoningParserLike | None = None
+        if self.messages is not None:
+            reasoning = MessageParser(self.messages)
+        elif self.reasoning is not None:
+            reasoning = ReasoningParser(self.reasoning, self.reasoning_markers)
         calls = (
             build_tool_call_parser(
                 self.tool_calls, call_id_prefix=call_id_prefix, markers=self.tool_markers
@@ -222,16 +244,18 @@ class OutputFormat:
         withhold_call: bool = False,
     ) -> ChatResponseProcessor:
         """Build a request-scoped :class:`ChatResponseProcessor` from ``interpretation``."""
-        reasoning = (
-            ReasoningParser(
+        reasoning: ReasoningParserLike | None = None
+        if self.messages is not None:
+            reasoning = MessageParser(
+                self.messages, previous_content=interpretation.previous_content
+            )
+        elif self.reasoning is not None and interpretation.force_reasoning is not False:
+            reasoning = ReasoningParser(
                 self.reasoning,
                 self.reasoning_markers,
                 starts_inside_override=interpretation.force_reasoning,
                 previous_content=interpretation.previous_content,
             )
-            if self.reasoning is not None and interpretation.force_reasoning is not False
-            else None
-        )
         calls = (
             build_tool_call_parser(
                 self.tool_calls,
@@ -268,7 +292,7 @@ class OutputParser:
 
     def __init__(
         self,
-        reasoning: ReasoningParser | None,
+        reasoning: ReasoningParserLike | None,
         tool_calls: ToolCallParserLike | None,
         *,
         single_call: bool = False,
