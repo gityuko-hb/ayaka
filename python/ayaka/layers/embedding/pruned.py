@@ -604,9 +604,8 @@ class PrunedHead(nn.Module):
             zp_offset=self.zp_offset,
             global_scale=self.global_scale,
             plane0_tiled=self._plane0_tiled,
+            logit_softcap=self.logit_softcap or 0.0,
         )
-        if out_vals is not None and self.logit_softcap is not None:
-            out_vals.div_(self.logit_softcap).tanh_().mul_(self.logit_softcap)
 
 
 def _norms(rows: torch.Tensor) -> torch.Tensor:

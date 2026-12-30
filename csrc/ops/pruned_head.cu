@@ -152,6 +152,32 @@ __device__ __forceinline__ float rounding_edge_dtype(float logit, int32_t out_dt
     return from_ordered(ordered(logit) - 4);
 }
 
+__device__ __forceinline__ float apply_softcap(float z, float softcap) {
+    if (!(softcap > 0.0f)) {
+        return z;
+    }
+    const double c = static_cast<double>(softcap);
+    return static_cast<float>(tanh(static_cast<double>(z) / c) * c);
+}
+
+__device__ __forceinline__ float softcap_raw_edge(float v_k, float softcap, int32_t out_dtype) {
+    if (!(softcap > 0.0f)) {
+        return rounding_edge_dtype(v_k, out_dtype);
+    }
+    if (!isfinite(v_k)) {
+        return v_k;
+    }
+    const double c = static_cast<double>(softcap);
+    const float v_lo = nextafterf(nextafterf(v_k, -INFINITY), -INFINITY);
+    if (v_lo <= -softcap) {
+        return -INFINITY;
+    }
+    const double y = static_cast<double>(v_lo) / c;
+    const double raw_lo = (y >= 1.0 - 1e-7) ? (7.8 * c) : (atanh(y) * c);
+    const float edge = static_cast<float>(raw_lo) - 1e-3f * softcap;
+    return rounding_edge_dtype(edge, AYAKA_DTYPE_FP32);
+}
+
 __device__ __forceinline__ float rounding_edge(float logit) {
     return rounding_edge_dtype(logit, AYAKA_DTYPE_BF16);
 }
@@ -1191,7 +1217,8 @@ __global__ void seed_eval_v2_kernel(
     int32_t scale_dtype,
     int32_t group_size,
     int32_t zp_offset,
-    float global_scale
+    float global_scale,
+    float logit_softcap
 ) {
     __shared__ float scratch[kExactThreads / 32];
     __shared__ float s_val[kExactThreads / 32];
@@ -1243,12 +1270,14 @@ __global__ void seed_eval_v2_kernel(
         }
         return;
     }
-    const float logit = exact_logit_fmt(
+    const float raw_logit = exact_logit_fmt(
         head, head_scales, head_zeros, hidden, row, dim,
         weight_format, hidden_dtype, scale_dtype, group_size, zp_offset, global_scale, scratch);
+    const float logit = apply_softcap(raw_logit, logit_softcap);
+    const int32_t cmp_dtype = (logit_softcap > 0.0f) ? AYAKA_DTYPE_FP32 : hidden_dtype;
     if (threadIdx.x == 0) {
         if (logit == logit) {
-            const uint64_t key = winner_key_dtype(logit, row, hidden_dtype);
+            const uint64_t key = winner_key_dtype(logit, row, cmp_dtype);
             if (top_k == 1) {
                 atomicMax(&state->best_exact, ordered(logit));
                 atomicMax(reinterpret_cast<unsigned long long*>(&state->winner),
@@ -1333,9 +1362,10 @@ __global__ void filter_pass1_v2_kernel(
     uint32_t* __restrict__ active_mask,
     int32_t* __restrict__ surv1_count,
     int32_t vocab,
-    int32_t hidden_dtype
+    int32_t hidden_dtype,
+    float logit_softcap
 ) {
-    const float edge = rounding_edge_dtype(from_ordered(state->best_exact), hidden_dtype);
+    const float edge = softcap_raw_edge(from_ordered(state->best_exact), logit_softcap, hidden_dtype);
     const int32_t row = blockIdx.x * blockDim.x + threadIdx.x;
     const bool keep = (row < vocab) && !(upper1[row] < edge);
     const uint32_t ballot = __ballot_sync(0xFFFFFFFFu, keep);
@@ -1377,7 +1407,8 @@ __global__ void refine_p12_dense_mma_v2_kernel(
     int32_t* __restrict__ out_surv3,
     int32_t vocab,
     int32_t dim,
-    int32_t hidden_dtype
+    int32_t hidden_dtype,
+    float logit_softcap
 ) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && (__CUDA_ARCH__ < 1000)
     const int32_t s1 = state->surv1_count;
@@ -1413,7 +1444,7 @@ __global__ void refine_p12_dense_mma_v2_kernel(
     const float q_hat_norm = state->q_hat_norm;
     const float q_dq_norm = state->q_dq_norm;
     const float h_norm = state->hidden_norm;
-    const float edge = rounding_edge_dtype(from_ordered(state->best_exact), hidden_dtype);
+    const float edge = softcap_raw_edge(from_ordered(state->best_exact), logit_softcap, hidden_dtype);
 
     const int32_t num_tiles16 = (vocab + 15) >> 4;
     for (int32_t tile = warp_global; tile < num_tiles16; tile += total_warps) {
@@ -1549,7 +1580,8 @@ __global__ void refine_plane_mma_v2_kernel(
     int32_t* __restrict__ out_count,
     int32_t vocab,
     int32_t dim,
-    int32_t hidden_dtype
+    int32_t hidden_dtype,
+    float logit_softcap
 ) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && (__CUDA_ARCH__ < 1000)
     if constexpr (STAGE == 2 || STAGE == 3) {
@@ -1592,7 +1624,7 @@ __global__ void refine_plane_mma_v2_kernel(
     const float q_hat_norm = state->q_hat_norm;
     const float q_dq_norm = state->q_dq_norm;
     const float h_norm = state->hidden_norm;
-    const float edge = rounding_edge_dtype(from_ordered(state->best_exact), hidden_dtype);
+    const float edge = softcap_raw_edge(from_ordered(state->best_exact), logit_softcap, hidden_dtype);
 
     const int32_t num_groups16 = (count + 15) >> 4;
     for (int32_t grp = warp_global; grp < num_groups16; grp += total_warps) {
@@ -1732,7 +1764,8 @@ __global__ void refine_plane_v2_kernel(
     int32_t* __restrict__ out_surv,
     int32_t* __restrict__ out_count,
     int32_t dim,
-    int32_t hidden_dtype
+    int32_t hidden_dtype,
+    float logit_softcap
 ) {
     const int32_t count =
         (STAGE == 2) ? state->surv1_count : ((STAGE == 3) ? state->surv2_count : state->surv3_count);
@@ -1760,7 +1793,7 @@ __global__ void refine_plane_v2_kernel(
     const float q_hat_norm = state->q_hat_norm;
     const float q_dq_norm = state->q_dq_norm;
     const float h_norm = state->hidden_norm;
-    const float edge = rounding_edge_dtype(from_ordered(state->best_exact), hidden_dtype);
+    const float edge = softcap_raw_edge(from_ordered(state->best_exact), logit_softcap, hidden_dtype);
 
     // Per-warp 16-entry local buffer in registers (on lane 0) -> 16x fewer global atomics!
     constexpr int32_t kBufCap = 16;
@@ -1830,7 +1863,8 @@ __global__ void verify_exact_v2_kernel(
     int32_t scale_dtype,
     int32_t group_size,
     int32_t zp_offset,
-    float global_scale
+    float global_scale,
+    float logit_softcap
 ) {
     const int32_t count = state->surv4_count;
     if (count == 0) {
@@ -1840,13 +1874,15 @@ __global__ void verify_exact_v2_kernel(
     uint64_t local_winner = 0;
     const uint64_t min_topk_key = (top_k > 1) ? state->topk_keys[top_k - 1] : 0;
 
+    const int32_t cmp_dtype = (logit_softcap > 0.0f) ? AYAKA_DTYPE_FP32 : hidden_dtype;
     for (int32_t i = blockIdx.x; i < count; i += gridDim.x) {
         const int32_t row = surv4[i];
-        const float logit = exact_logit_fmt(
+        const float raw_logit = exact_logit_fmt(
             head, head_scales, head_zeros, hidden, row, dim,
             weight_format, hidden_dtype, scale_dtype, group_size, zp_offset, global_scale, scratch);
+        const float logit = apply_softcap(raw_logit, logit_softcap);
         if (threadIdx.x == 0 && logit == logit) {
-            const uint64_t key = winner_key_dtype(logit, row, hidden_dtype);
+            const uint64_t key = winner_key_dtype(logit, row, cmp_dtype);
             if (top_k == 1) {
                 local_winner = key > local_winner ? key : local_winner;
             } else if (key >= min_topk_key) {
@@ -2072,6 +2108,7 @@ extern "C" AYAKA_API int32_t ayaka_pruned_head_topk_v2(
     int32_t zp_offset,
     float global_scale,
     int32_t plane0_tiled,
+    float logit_softcap,
     void* stream
 ) {
     if (!hidden || !head || !plane0 || !plane1 || !plane2 || !plane3 || !coords || !meta1 ||
@@ -2166,7 +2203,7 @@ extern "C" AYAKA_API int32_t ayaka_pruned_head_topk_v2(
     seed_eval_v2_kernel<<<kV2SeedBlocks, kExactThreads, 0, on>>>(
         head, head_scales, head_zeros, hidden, block_est, block_row, seed_keys, seed_logits,
         shared, scan_blocks, dim, top_k, weight_format, hidden_dtype, scale_dtype, group_size,
-        zp_offset, global_scale
+        zp_offset, global_scale, logit_softcap
     );
     if (top_k > 1) {
         seed_sort_v2_kernel<<<1, kV2SeedBlocks, 0, on>>>(seed_keys, seed_logits, shared, top_k);
@@ -2174,7 +2211,8 @@ extern "C" AYAKA_API int32_t ayaka_pruned_head_topk_v2(
 
     // Step 3: Filter Pass-1 survivors into surv_a + active_mask
     filter_pass1_v2_kernel<<<(vocab + 255) / 256, 256, 0, on>>>(
-        upper1, shared, surv_a, active_mask, &shared->surv1_count, vocab, hidden_dtype
+        upper1, shared, surv_a, active_mask, &shared->surv1_count, vocab, hidden_dtype,
+        logit_softcap
     );
 
     // Step 4: Progressive bit-plane cascade (plane1 -> plane2 -> plane3, persistent grids)
@@ -2184,47 +2222,48 @@ extern "C" AYAKA_API int32_t ayaka_pruned_head_topk_v2(
         refine_p12_dense_mma_v2_kernel<<<kV2PersistentBlocks, kV2RefineWarps * 32, smem_refine_mma, on>>>(
             plane1, plane2, reinterpret_cast<const float4*>(meta1),
             reinterpret_cast<const float4*>(meta234), base_buf, d0_buf, d1_buf, d2_buf,
-            q_bp_lo, q_bp_hi, active_mask, shared, surv_a, vocab, dim, hidden_dtype
+            q_bp_lo, q_bp_hi, active_mask, shared, surv_a, vocab, dim, hidden_dtype, logit_softcap
         );
         // Sparse-survivor plane1 -> plane2 (exits in 1 cycle if surv1 >= vocab/4)
         refine_plane_mma_v2_kernel<2><<<kV2PersistentBlocks, kV2RefineWarps * 32, smem_refine_mma, on>>>(
             plane1, reinterpret_cast<const float4*>(meta1), reinterpret_cast<const float4*>(meta234),
             base_buf, d0_buf, d1_buf, d2_buf, q_bp_lo, q_bp_hi, shared, surv_a, surv_b,
-            &shared->surv2_count, vocab, dim, hidden_dtype
+            &shared->surv2_count, vocab, dim, hidden_dtype, logit_softcap
         );
         refine_plane_mma_v2_kernel<3><<<kV2PersistentBlocks, kV2RefineWarps * 32, smem_refine_mma, on>>>(
             plane2, reinterpret_cast<const float4*>(meta1), reinterpret_cast<const float4*>(meta234),
             base_buf, d0_buf, d1_buf, d2_buf, q_bp_lo, q_bp_hi, shared, surv_b, surv_a,
-            &shared->surv3_count, vocab, dim, hidden_dtype
+            &shared->surv3_count, vocab, dim, hidden_dtype, logit_softcap
         );
         refine_plane_mma_v2_kernel<4><<<kV2PersistentBlocks, kV2RefineWarps * 32, smem_refine_mma, on>>>(
             plane3, reinterpret_cast<const float4*>(meta1), reinterpret_cast<const float4*>(meta234),
             base_buf, d0_buf, d1_buf, d2_buf, q_bp_lo, q_bp_hi, shared, surv_a, surv_b,
-            &shared->surv4_count, vocab, dim, hidden_dtype
+            &shared->surv4_count, vocab, dim, hidden_dtype, logit_softcap
         );
     } else {
         const size_t smem_refine = static_cast<size_t>(16 * q_stride) * sizeof(uint32_t);
         refine_plane_v2_kernel<2><<<kV2PersistentBlocks, kV2RefineWarps * 32, smem_refine, on>>>(
             plane1, reinterpret_cast<const float4*>(meta1), reinterpret_cast<const float4*>(meta234),
             base_buf, d0_buf, d1_buf, d2_buf, q_bp_lo, q_bp_hi, shared, surv_a, surv_b,
-            &shared->surv2_count, dim, hidden_dtype
+            &shared->surv2_count, dim, hidden_dtype, logit_softcap
         );
         refine_plane_v2_kernel<3><<<kV2PersistentBlocks, kV2RefineWarps * 32, smem_refine, on>>>(
             plane2, reinterpret_cast<const float4*>(meta1), reinterpret_cast<const float4*>(meta234),
             base_buf, d0_buf, d1_buf, d2_buf, q_bp_lo, q_bp_hi, shared, surv_b, surv_a,
-            &shared->surv3_count, dim, hidden_dtype
+            &shared->surv3_count, dim, hidden_dtype, logit_softcap
         );
         refine_plane_v2_kernel<4><<<kV2PersistentBlocks, kV2RefineWarps * 32, smem_refine, on>>>(
             plane3, reinterpret_cast<const float4*>(meta1), reinterpret_cast<const float4*>(meta234),
             base_buf, d0_buf, d1_buf, d2_buf, q_bp_lo, q_bp_hi, shared, surv_a, surv_b,
-            &shared->surv4_count, dim, hidden_dtype
+            &shared->surv4_count, dim, hidden_dtype, logit_softcap
         );
     }
 
     // Step 5: Exact native verification of final survivors in surv_b
     verify_exact_v2_kernel<<<kV2PersistentBlocks, kExactThreads, 0, on>>>(
         head, head_scales, head_zeros, hidden, surv_b, cand_keys, shared, dim, top_k,
-        weight_format, hidden_dtype, scale_dtype, group_size, zp_offset, global_scale
+        weight_format, hidden_dtype, scale_dtype, group_size, zp_offset, global_scale,
+        logit_softcap
     );
 
     // Step 6: Finalize exact top-k
