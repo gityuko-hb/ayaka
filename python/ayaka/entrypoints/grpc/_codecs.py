@@ -154,24 +154,31 @@ def encode_structured(params: StructuredParams) -> dict[str, object]:
         if params.syntax is not None
         else None
     )
+
+    def tag(item: StructuralTagItem) -> dict[str, object]:
+        schema = item.schema
+        return {
+            "begin": item.begin,
+            "end": item.end,
+            "schema_json": (
+                json.dumps(schema, separators=(",", ":"), ensure_ascii=False)
+                if schema is not None
+                else None
+            ),
+            "grammar": item.grammar,
+        }
+
     st = (
         {
             "triggers": list(params.structural_tag.triggers),
             "at_least_one": params.structural_tag.at_least_one,
             "stop_after_first": params.structural_tag.stop_after_first,
-            "tags": [
-                {
-                    "begin": item.begin,
-                    "end": item.end,
-                    "schema_json": (
-                        json.dumps(item.schema, separators=(",", ":"), ensure_ascii=False)
-                        if item.schema is not None
-                        else None
-                    ),
-                    "grammar": item.grammar,
-                }
-                for item in params.structural_tag.tags
-            ],
+            "tags": [tag(item) for item in params.structural_tag.tags],
+            "preamble": (
+                tag(params.structural_tag.preamble)
+                if params.structural_tag.preamble is not None
+                else None
+            ),
         }
         if params.structural_tag is not None
         else None
@@ -236,28 +243,31 @@ def decode_structured(data: dict[str, object]) -> StructuredParams:
     structural_tag: StructuralTagSpec | None = None
     if isinstance(st_raw, dict):
         st_map = cast("dict[str, object]", st_raw)
-        items: list[StructuralTagItem] = []
-        for entry in cast("list[dict[str, object]]", st_map.get("tags") or []):
-            entry_schema = entry.get("schema_json")
-            items.append(
-                StructuralTagItem(
-                    begin=str(entry["begin"]),
-                    end=str(entry.get("end", "")),
-                    schema=(
-                        cast("dict[str, object]", json.loads(entry_schema))
-                        if isinstance(entry_schema, str)
-                        else None
-                    ),
-                    grammar=(
-                        str(entry["grammar"]) if isinstance(entry.get("grammar"), str) else None
-                    ),
-                )
+
+        def item(entry: dict[str, object]) -> StructuralTagItem:
+            entry_schema, grammar = entry.get("schema_json"), entry.get("grammar")
+            return StructuralTagItem(
+                begin=str(entry["begin"]),
+                end=str(entry.get("end", "")),
+                schema=(
+                    cast("dict[str, object]", json.loads(entry_schema))
+                    if isinstance(entry_schema, str)
+                    else None
+                ),
+                grammar=grammar if isinstance(grammar, str) else None,
             )
+
+        preamble = st_map.get("preamble")
         structural_tag = StructuralTagSpec(
-            tags=tuple(items),
+            tags=tuple(
+                item(entry) for entry in cast("list[dict[str, object]]", st_map.get("tags") or [])
+            ),
             triggers=tuple(cast("list[str]", st_map.get("triggers") or [])),
             at_least_one=bool(st_map.get("at_least_one", False)),
             stop_after_first=bool(st_map.get("stop_after_first", False)),
+            preamble=(
+                item(cast("dict[str, object]", preamble)) if isinstance(preamble, dict) else None
+            ),
         )
     return StructuredParams(
         kind=kind,

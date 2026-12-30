@@ -174,6 +174,47 @@ def test_inkling2_weight_roles_units_and_3tier_placement_parity(tmp_path: Path) 
             placed.weight_store.close()
 
 
+@pytest.mark.gpu
+def test_placed_experts_reach_the_gpu_from_every_tier(tmp_path: Path) -> None:
+    """The slot holds the bytes of the checkpoint, whether they came from the RAM or the file."""
+    write_checkpoint(tmp_path)
+    source = ModelSourceConfig(str(tmp_path))
+    resident: Any = load_model(source, DeviceConfig(device="cpu", dtype=DType.BF16))
+    units = resident.weight_units()
+    fixed = sum(u.nbytes for u in units if u.access is WeightAccess.ALWAYS)
+    rows = sum(u.nbytes for u in units if u.access is WeightAccess.ROWS)
+    one = max(u.slab_bytes for u in units if u.access is WeightAccess.ROUTED)
+    limits = PlacementLimits(
+        device_bytes=fixed + 8 * one + 4096,
+        host_bytes=rows + 12 * one + 64 * 1024,
+        file_tier=True,
+        routed_slots=4,
+    )
+    plan = plan_placement(units, limits)
+    device = DeviceConfig(device="cuda", dtype=DType.BF16, backends=("torch",))
+    placed: Any = load_model(source, device, placement=plan)
+    store = placed.weight_store
+    assert store is not None
+    try:
+        for want, got in zip(resident._moe_blocks(), placed._moe_blocks(), strict=True):
+            cache = got.experts.cache
+            assert cache is not None
+            for expert in range(resident.config.num_experts):
+                key = (got.experts.layer_id, expert)
+                pieces = cache.fetch_placed(key, got.experts._piece_specs)
+                stored = (*want.experts.gate_up.pieces(expert), *want.experts.down.pieces(expert))
+                for piece, original in zip(pieces, stored, strict=True):
+                    assert piece.is_cuda
+                    same = piece.cpu().view(torch.uint8) == original.view(torch.uint8)
+                    assert bool(same.all())
+        assert store.stats.host_reads > 0
+        assert store.stats.file_reads > 0
+        slabs = [store.host_slab(unit.name) for unit in store.routed_units()]
+        assert all(slab.is_pinned() for slab in slabs if slab is not None)
+    finally:
+        store.close()
+
+
 @pytest.mark.unit
 def test_paged_expert_pool_belady_layer_order_beats_lru_on_looped_schedule() -> None:
     # Looped schedule: prelude 0, 3 passes over core (1, 2, 3), coda 4 -> 11 runs over 5 layers.

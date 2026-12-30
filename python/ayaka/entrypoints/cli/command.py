@@ -82,6 +82,8 @@ from ayaka.entrypoints.console import (
     EXIT_USAGE,
     say,
 )
+from ayaka.entrypoints.parsers.formats import message_format
+from ayaka.entrypoints.parsers.messages import MessageParser
 from ayaka.tokenizers.contracts import ChatMessage
 from ayaka.utils.dtypes import COMPUTE_DTYPES
 from ayaka.utils.logging import init_logger
@@ -265,12 +267,18 @@ def _run(args: argparse.Namespace) -> int:
             f"(ops backends: {', '.join(config.device.backends)}{graphs}{spec})"
         )
     with LLM.from_config(config) as llm:
-        chunks = (
-            llm.stream_chat([ChatMessage(role="user", content=prompt)], sampling)
-            if args.chat
-            else llm.stream(prompt, sampling)
-        )
-        return _print(chunks, sys.stdout)
+        if not args.chat:
+            return _print(llm.stream(prompt, sampling), sys.stdout)
+        service = llm.tokenizer
+        messages = message_format(service.chat_template)
+        if messages is not None:
+            sampling = dataclasses.replace(sampling, skip_special_tokens=False)
+        chunks = llm.stream_chat([ChatMessage(role="user", content=prompt)], sampling)
+        if messages is None:
+            return _print(chunks, sys.stdout)
+        thoughts = None if args.quiet else sys.stderr
+        parser = MessageParser(messages.markers(service.tokenizer))
+        return _print(_answers(chunks, parser, thoughts), sys.stdout)
 
 
 def _parse_rows_flag(raw: str) -> int | None:
@@ -691,6 +699,30 @@ def _read_prompt(prompt: str | None) -> str:
     if not text.strip():
         raise InvalidRequestError("the prompt on standard input is empty")
     return text.rstrip("\n")
+
+
+def _answers(
+    chunks: Iterator[RequestOutput], parser: MessageParser, thoughts: TextIO | None
+) -> Iterator[RequestOutput]:
+    """``chunks`` with only the answer as their text; the reasoning goes to ``thoughts``."""
+    thinking = False
+    for chunk in chunks:
+        output = chunk.outputs[0]
+        parser.note_tokens(output.token_ids)
+        pieces = parser.feed(output.text)
+        if chunk.finished:
+            pieces += parser.finish()
+        if thoughts is not None:
+            for text in (text for reasoning, text in pieces if reasoning):
+                thoughts.write(text)
+                thinking = True
+            if thinking and (chunk.finished or any(not reasoning for reasoning, _ in pieces)):
+                thoughts.write("\n")
+                thinking = False
+            thoughts.flush()
+        answer = "".join(text for reasoning, text in pieces if not reasoning)
+        rest = chunk.outputs[1:]
+        yield dataclasses.replace(chunk, outputs=(dataclasses.replace(output, text=answer), *rest))
 
 
 def _print(chunks: Iterator[RequestOutput], out: TextIO) -> int:

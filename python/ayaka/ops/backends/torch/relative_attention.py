@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from ayaka.ops.kvcache import KVBuffers
     from ayaka.ops.relative_attention import WindowSpan
 
-__all__ = ["advance_window", "attend_paged", "attend_window"]
+__all__ = ["advance_window", "attend_paged", "attend_window", "paged_rows"]
 
 #: Query rows of a prefill scored at a time.
 _QUERY_TILE: Final = 256
@@ -93,9 +93,9 @@ def attend_paged(
     keys, values = nhd_view(buffers.k, buffers), nhd_view(buffers.v, buffers)
     block_bytes = 2 * block_size * kv_heads * head_dim * 4
 
-    if meta.mode is ForwardMode.DECODE:
+    if meta.mode in (ForwardMode.DECODE, ForwardMode.VERIFY):
         rows = q.shape[0]
-        table, lengths = meta.block_table, meta.kv_lengths.long()
+        table, lengths = paged_rows(meta, meta.block_table)
         width = table.shape[1]
         if not capturing(q):
             longest = int(lengths.max()) if rows else 0
@@ -115,8 +115,6 @@ def attend_paged(
             softmax.add(logits, distance >= 0, tile_v)
         out.copy_(softmax.result())
         return
-    if meta.mode is ForwardMode.VERIFY:
-        raise BackendError(f"{op}: speculative verification is not implemented", context={"op": op})
 
     counts, sizes = _host_ints(meta.rows_per_request), _host_ints(meta.kv_lengths)
     tile_tokens = max(1, _KEY_TILE_BYTES // block_bytes) * block_size
@@ -172,35 +170,37 @@ def attend_window(
     require_compute_dtype(op, "ring", ring)
     if ring.ndim != 4 or ring.shape[1] % 2:
         raise BackendError(
-            f"{op}: ring must be [slots, 2 * kv_heads, window, head_dim], got {list(ring.shape)}",
+            f"{op}: ring must be [slots, 2 * kv_heads, entries, head_dim], got {list(ring.shape)}",
             context={"op": op, "argument": "ring"},
         )
-    _, both, window, head_dim = ring.shape
+    _, both, entries, head_dim = ring.shape
     kv_heads = both // 2
     _check(op, q, rel_states, rel_profile, sinks, out, kv_heads, head_dim)
     require_like(op, "kv", kv, (q.shape[0], both, head_dim), ring.dtype)
-    if rel_profile.shape[1] != window:
+    window = rel_profile.shape[1]
+    if window > entries:
         raise BackendError(
-            f"{op}: rel_profile covers {rel_profile.shape[1]} distances, the window {window}",
+            f"{op}: rel_profile covers {window} distances, the ring {entries}",
             context={"op": op, "argument": "rel_profile"},
         )
 
     if spans is None:
         if slots.shape[0] != q.shape[0]:
             raise BackendError(
-                f"{op}: a decode step has one row per request, got {q.shape[0]} rows for "
-                f"{slots.shape[0]} requests",
+                f"{op}: a step without spans needs a slot per row, got {q.shape[0]} rows for "
+                f"{slots.shape[0]} slots",
                 context={"op": op, "argument": "slots"},
             )
         slot, position = slots.long(), positions.long()
-        ring[slot, :, position % window] = kv
-        held = ring[slot].float().transpose(1, 2)  # [B, window, 2 * kv_heads, head_dim]
-        entry = torch.arange(window, device=q.device)
-        distance = (position[:, None] - entry[None, :]) % window
+        ring[slot, :, position % entries] = kv
+        held = ring[slot].float().transpose(1, 2)  # [N, entries, 2 * kv_heads, head_dim]
+        entry = torch.arange(entries, device=q.device)
+        distance = (position[:, None] - entry[None, :]) % entries
         softmax = _OnlineSoftmax(sinks, kv_heads, head_dim)
         logits = _scores(q, held[:, :, :kv_heads], scale)
         logits = logits + _pick(_bias(rel_states, rel_profile), distance, kv_heads)
-        softmax.add(logits, distance <= position[:, None], held[:, :, kv_heads:])
+        visible = (distance <= position[:, None]) & (distance < window)
+        softmax.add(logits, visible, held[:, :, kv_heads:])
         out.copy_(softmax.result())
         return
 
@@ -209,8 +209,8 @@ def attend_window(
             continue
         rows_of = slice(first, first + count)
         past = min(start, window - 1)
-        entries = torch.arange(start - past, start, device=q.device) % window
-        held = torch.cat((ring[slot][:, entries].transpose(0, 1), kv[rows_of])).float()
+        kept = torch.arange(start - past, start, device=q.device) % entries
+        held = torch.cat((ring[slot][:, kept].transpose(0, 1), kv[rows_of])).float()
         oldest = start - past
 
         def load(
@@ -236,12 +236,22 @@ def attend_window(
         advance_window(ring[slot], kv[rows_of], start)
 
 
+def paged_rows(meta: AttentionMetadata, table: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The block row and the visible length of every query row of a decode or verify step."""
+    if meta.mode is ForwardMode.DECODE:
+        return table, meta.kv_lengths.long()
+    request = meta.request_of_row.long()
+    # A padding request has no tokens; its rows see nothing.
+    visible = torch.where(meta.kv_lengths[request] > 0, meta.positions + 1, 0)
+    return table[request], visible.long()
+
+
 def advance_window(ring: torch.Tensor, kv: torch.Tensor, start: int) -> None:
-    window = ring.shape[1]
-    kept = min(kv.shape[0], window)
+    entries = ring.shape[1]
+    kept = min(kv.shape[0], entries)
     stop = start + kv.shape[0]
-    entries = torch.arange(stop - kept, stop, device=ring.device) % window
-    ring[:, entries] = kv[kv.shape[0] - kept :].transpose(0, 1)
+    index = torch.arange(stop - kept, stop, device=ring.device) % entries
+    ring[:, index] = kv[kv.shape[0] - kept :].transpose(0, 1)
 
 
 def _attend_rows(

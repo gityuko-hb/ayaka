@@ -11,7 +11,11 @@ from ayaka.core.multimodal import ImageInput, VisionSpec
 from ayaka.entrypoints.conversation import ConversationBuilder
 from ayaka.entrypoints.render.reasoning import ReasoningEffort, ThinkingRequest, resolve_thinking
 from ayaka.entrypoints.render.selection import PromptRenderer, RenderRequest
-from ayaka.entrypoints.render.thinking import NativeToggle, TemplateToggle
+from ayaka.entrypoints.render.thinking import (
+    NativeToggle,
+    ReasoningEffortPolicy,
+    TemplateToggle,
+)
 from ayaka.multimodal.png import encode_png_rgb
 from ayaka.tokenizers.contracts import ChatInput, ChatMessage
 from ayaka.tokenizers.rendering import render_encode_input
@@ -52,6 +56,27 @@ class _Qwen3LikeTokenizer(FakeTokenizer):
         if kwargs.get("enable_thinking") is False:
             return body + "<|im_start|>assistant\n<think>\n\n</think>\n\n"
         return body + "<|im_start|>assistant\n<think>\n"
+
+
+class _EffortTokenizer(FakeTokenizer):
+    """Mimics Inkling 2's template: an effort level, 0.9 by default, and no boolean toggle."""
+
+    chat_template = (
+        '{% set levels = {"none": 0.0, "low": 0.2, "medium": 0.7, "high": 0.9} %}'
+        "{% set effort = reasoning_effort if reasoning_effort is defined else 0.9 %}{{ effort }}"
+    )
+
+    def apply_chat_template(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        add_generation_prompt: bool = True,
+        chat_template: str | None = None,
+        **kwargs: Any,
+    ) -> str:
+        del tools, chat_template, add_generation_prompt
+        return f"effort={kwargs.get('reasoning_effort', 0.9)} {messages[-1]['content']}"
 
 
 def _service(tokenizer: FakeTokenizer) -> TokenizerService:
@@ -95,6 +120,41 @@ class TestPromptRenderer:
         assert enabled.starts_inside_reasoning is True
         assert enabled.force_reasoning is True
         assert disabled.render_fingerprint != enabled.render_fingerprint
+
+    @pytest.mark.parametrize(
+        ("effort", "kwargs", "level", "enabled", "force"),
+        [
+            (None, {}, "0.9", True, None),
+            (None, {"enable_thinking": False}, "none", False, False),
+            (None, {"thinking": False}, "none", False, False),
+            (None, {"enable_thinking": True}, "high", True, None),
+            # A named effort wins, and the parser follows what the template was given.
+            (ReasoningEffort.LOW, {"enable_thinking": False}, "low", True, None),
+            (None, {"enable_thinking": False, "reasoning_effort": "low"}, "low", True, None),
+        ],
+    )
+    def test_a_thinking_toggle_becomes_an_effort_level(
+        self,
+        effort: ReasoningEffort | None,
+        kwargs: dict[str, object],
+        level: str,
+        enabled: bool,
+        force: bool | None,
+    ) -> None:
+        renderer = PromptRenderer(_service(_EffortTokenizer()), model_name="Inkling-2-Mini")
+        assert isinstance(renderer.policy, ReasoningEffortPolicy)
+        builder = ConversationBuilder()
+        builder.user("hello")
+        rendered = renderer.render(
+            RenderRequest(
+                conversation=builder.build(),
+                thinking=ThinkingRequest(effort=effort),
+                chat_template_kwargs=kwargs,
+            )
+        )
+        assert rendered.prompt_text == f"effort={level} hello"
+        assert rendered.thinking_enabled is enabled
+        assert rendered.force_reasoning is force
 
     def test_chat_template_kwargs_and_historical_reasoning_are_forwarded(self) -> None:
         renderer = PromptRenderer(_service(_Qwen3LikeTokenizer()), model_name="Qwen3-8B")

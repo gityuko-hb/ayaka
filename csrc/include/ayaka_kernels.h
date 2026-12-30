@@ -2061,6 +2061,60 @@ AYAKA_API int32_t ayaka_mxfp8_inkling_moe(
     void* stream
 );
 
+/* The same MoE for BF16 with the routes grouped by expert (SM80+ Tensor Core). `order` maps sorted positions
+ * to routes, `item_starts` holds num_items + 1 positions, `act_buf` is [routes, inner] BF16 and `part_buf`
+ * [routes, hidden] FP32. See gemm/inkling_moe_grouped.cuh.
+ */
+AYAKA_API int32_t ayaka_nvfp4_inkling_moe_grouped(
+    const void* x,
+    const uint8_t* gu_blocks,
+    const uint8_t* gu_scales,
+    const float* gu_amax,
+    const float* gu_denom,
+    const uint8_t* dn_blocks,
+    const uint8_t* dn_scales,
+    const float* dn_amax,
+    const float* dn_denom,
+    const int32_t* sorted_experts,
+    const int32_t* order,
+    const int32_t* item_starts,
+    const float* route_weights,
+    void* act_buf,
+    float* part_buf,
+    void* out,
+    int32_t num_tokens,
+    int32_t top_k,
+    int32_t hidden,
+    int32_t inner,
+    int32_t num_items,
+    float gate_cap,
+    float up_cap,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_mxfp8_inkling_moe_grouped(
+    const void* x,
+    const uint8_t* gu_weights,
+    const uint8_t* gu_scales,
+    const uint8_t* dn_weights,
+    const uint8_t* dn_scales,
+    const int32_t* sorted_experts,
+    const int32_t* order,
+    const int32_t* item_starts,
+    const float* route_weights,
+    void* act_buf,
+    float* part_buf,
+    void* out,
+    int32_t num_tokens,
+    int32_t top_k,
+    int32_t hidden,
+    int32_t inner,
+    int32_t num_items,
+    float gate_cap,
+    float up_cap,
+    void* stream
+);
+
 /* Native CUDA RelativeAttentionOps decode kernels (learned relative bias + per-query sinks). */
 AYAKA_API int32_t ayaka_rel_attn_window_decode(
     const void* q,
@@ -2075,6 +2129,28 @@ AYAKA_API int32_t ayaka_rel_attn_window_decode(
     int32_t num_heads,
     int32_t num_kv_heads,
     int32_t window,
+    int32_t head_dim,
+    int32_t dtype_code,
+    float scale,
+    void* stream
+);
+
+/* The same over rings of `window` entries of which a row sees the last `extent` positions. A batch
+   may hold several consecutive positions of one slot: all are written before any attends. */
+AYAKA_API int32_t ayaka_rel_attn_ring_decode(
+    const void* q,
+    const void* kv,
+    const float* bias,
+    const float* sinks,
+    void* ring,
+    const int32_t* slots,
+    const int32_t* positions,
+    void* out,
+    int32_t batch,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t window,
+    int32_t extent,
     int32_t head_dim,
     int32_t dtype_code,
     float scale,

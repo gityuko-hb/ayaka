@@ -103,6 +103,7 @@ def test_protobuf_roundtrip_for_requests_outputs_and_all_seven_constraints() -> 
                 triggers=("<tool_call>",),
                 at_least_one=True,
                 stop_after_first=True,
+                preamble=StructuralTagItem(begin="<think>", grammar="start: /.*/", end="</think>"),
             ),
         ),
     ]

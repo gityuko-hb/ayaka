@@ -57,6 +57,7 @@ class OutputGrammarContext:
     parallel_tool_calls: bool = True
     start_after: int | None = None
     reasoning_open: int | None = None
+    thinking_enabled: bool | None = None
     coverage: GrammarCoverage = GrammarCoverage.FINAL_OUTPUT_ONLY
 
 
@@ -251,6 +252,17 @@ def build_tool_constraint(
                     tags=_forced_message_calls(fmt, chosen, strict=strict),
                     at_least_one=True,
                     stop_after_first=not ctx.parallel_tool_calls,
+                    # The template told the model to think first. A grammar without room for that
+                    # turns each attempt into one more call, until the token limit.
+                    preamble=(
+                        None
+                        if ctx.thinking_enabled is False
+                        else StructuralTagItem(
+                            begin=f"{fmt.messages.message}{fmt.messages.reasoning}",
+                            grammar="start: /(.|\\n)*/",
+                            end=fmt.messages.end,
+                        )
+                    ),
                 ),
             )
     if fmt.style == "xml":

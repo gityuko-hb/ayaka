@@ -5,6 +5,9 @@ of full ``[HV, K, V]`` state snapshots — ~63.75x smaller VRAM footprint (e.g. 
 1.125 GiB for D=8 on Qwen3.8-27B's 48 GDN layers) — and the token's convolution inputs. Supports
 SpecLA-style delayed commit where accepted rows are committed before the next step.
 
+A state whose matrix is a ring needs no factors: only its convolution inputs are kept and
+committed.
+
 Importing this module does not import torch.
 """
 
@@ -39,6 +42,8 @@ def factor_bytes_per_token(spec: RecurrentStateSpec) -> int:
 
     Each token stores ``u [HV, V]``, ``k [HV, K]``, ``g_cum [HV]``, and ``g [HV]`` in fp32.
     """
+    if spec.ring:
+        return 0
     floats_per_layer = spec.num_v_heads * (spec.value_head_dim + spec.key_head_dim + 2)
     return spec.num_layers * floats_per_layer * 4
 
@@ -83,6 +88,7 @@ class LinearVerifyScratch:
         self.max_verify_rows = require_int(max_verify_rows, "max_verify_rows", minimum=1)
         dev = torch.device(device)
         self._device = dev
+        factor_rows = 0 if spec.ring else max_verify_rows
         ids = tuple(range(spec.num_layers)) if layer_ids is None else tuple(layer_ids)
         if len(ids) != spec.num_layers:
             raise ValueError(
@@ -93,22 +99,22 @@ class LinearVerifyScratch:
         self._layers: tuple[LayerFactorBuffers, ...] = tuple(
             LayerFactorBuffers(
                 stash_u=torch.empty(
-                    (max_verify_rows, spec.num_v_heads, spec.value_head_dim),
+                    (factor_rows, spec.num_v_heads, spec.value_head_dim),
                     dtype=torch.float32,
                     device=dev,
                 ),
                 stash_k=torch.empty(
-                    (max_verify_rows, spec.num_v_heads, spec.key_head_dim),
+                    (factor_rows, spec.num_v_heads, spec.key_head_dim),
                     dtype=torch.float32,
                     device=dev,
                 ),
                 stash_g_cum=torch.empty(
-                    (max_verify_rows, spec.num_v_heads),
+                    (factor_rows, spec.num_v_heads),
                     dtype=torch.float32,
                     device=dev,
                 ),
                 stash_g=torch.empty(
-                    (max_verify_rows, spec.num_v_heads),
+                    (factor_rows, spec.num_v_heads),
                     dtype=torch.float32,
                     device=dev,
                 ),
@@ -121,6 +127,10 @@ class LinearVerifyScratch:
             for _ in range(spec.num_layers)
         )
         self._pending: dict[int, PendingGDNCommit] = {}
+        if spec.ring:
+            for buffers in self._layers:
+                # A run may leave channels unused; what is committed there must not be garbage.
+                buffers.stash_x.zero_()
 
     @property
     def device(self) -> object:
@@ -172,17 +182,18 @@ class LinearVerifyScratch:
     ) -> None:
         """Commit ``rows[r, :counts[r]]`` of the last verify step into the state ``slots[r]``."""
         buffers = self.layer_by_id(layer_id)
-        ops.gated_delta_commit_factors(
-            state.ssm_state,
-            slots,
-            counts,
-            rows,
-            buffers.stash_u,
-            buffers.stash_k,
-            buffers.stash_g_cum,
-            buffers.stash_g,
-            mode="replay",
-        )
+        if not self.spec.ring:
+            ops.gated_delta_commit_factors(
+                state.ssm_state,
+                slots,
+                counts,
+                rows,
+                buffers.stash_u,
+                buffers.stash_k,
+                buffers.stash_g_cum,
+                buffers.stash_g,
+                mode="replay",
+            )
         ops.causal_conv1d_commit(state.conv_state, slots, counts, rows, buffers.stash_x)
 
     def pop_pending(self, state_slot: int) -> PendingGDNCommit | None:

@@ -138,7 +138,8 @@ def _structural_tag_grammar(
 ) -> str:
     tag_rules: list[str] = []
     extra_defs: list[str] = []
-    for idx, item in enumerate(spec.tags):
+    items = spec.tags if spec.preamble is None else (*spec.tags, spec.preamble)
+    for idx, item in enumerate(items):
         begin_lit = _lark_marker(item.begin, special_tokens)
         end_lit = _lark_marker(item.end, special_tokens) if item.end else ""
         if item.grammar is not None:
@@ -165,6 +166,8 @@ def _structural_tag_grammar(
     else:
         start_rule = "start: st_text? (st_any_tag st_text?)*"
 
+    if spec.preamble is not None:
+        start_rule = start_rule.replace("start: ", f"start: (st_ws? st_tag_{len(spec.tags)})* ", 1)
     lines = [
         start_rule,
         tag_union,

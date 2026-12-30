@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import subprocess
 import sys
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -20,6 +21,7 @@ from ayaka.core.types import FinishReason, RequestId
 from ayaka.entrypoints.cli.command import main
 from ayaka.scheduler.step import StepOutput
 from ayaka.tokenizers.factory import DefaultTokenizerFactory
+from inkling_tokenizer import CHAT_TEMPLATE, InklingTokenizer
 from tokenizer_fakes import BOS, FakeTokenizer
 
 torch: Any = pytest.importorskip("torch")
@@ -35,7 +37,10 @@ from tiny_model import (  # noqa: E402  # needs the importorskip above
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
+
+    from ayaka.core.params import SamplingParams
 
 pytestmark = pytest.mark.unit
 
@@ -124,6 +129,49 @@ class TestRun:
 
         assert code == 0
         assert capsys.readouterr().out == _FAKE.decode(tokens, skip_special_tokens=True) + "\n"
+
+    @pytest.mark.parametrize("quiet", [True, False])
+    def test_chat_keeps_marked_reasoning_out_of_the_answer(
+        self,
+        checkpoint: TinyCheckpoint,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        quiet: bool,
+    ) -> None:
+        tokenizer = InklingTokenizer()
+        written = (
+            "<|message_model|><|content_thinking|>17 * 23...<|end_message|>"
+            "<|message_model|><|content_text|>391<|end_message|><|content_model_end_sampling|>"
+        )
+        ids = tokenizer.encode(written)
+        service = SimpleNamespace(tokenizer=tokenizer, chat_template=CHAT_TEMPLATE)
+
+        class Scripted:
+            tokenizer = service
+
+            def __enter__(self) -> Scripted:
+                return self
+
+            def __exit__(self, *_: object) -> None: ...
+
+            def stream_chat(self, _: object, sampling: SamplingParams) -> Iterator[RequestOutput]:
+                assert not sampling.skip_special_tokens
+                for at, token in enumerate(ids, start=1):
+                    done = at == len(ids)
+                    text = tokenizer.decode([token], skip_special_tokens=False)
+                    reason = FinishReason.STOP if done else None
+                    piece = CompletionOutput(0, (token,), text, finish_reason=reason)
+                    yield RequestOutput(RequestId("r"), outputs=(piece,), finished=done)
+
+        monkeypatch.setattr(LLM, "from_config", lambda *_, **__: Scripted())
+
+        code = main(_run(checkpoint, "-p", "hi", "--chat", *(["-q"] if quiet else [])))
+
+        captured = capsys.readouterr()
+        assert code == 0
+        assert captured.out == "391\n"
+        assert captured.err.endswith("" if quiet else "\n17 * 23...\n")
+        assert not quiet or captured.err == ""
 
     def test_a_seed_makes_sampling_repeatable(
         self, checkpoint: TinyCheckpoint, capsys: pytest.CaptureFixture[str]

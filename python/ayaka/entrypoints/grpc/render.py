@@ -273,6 +273,7 @@ class RenderGrpcServer:
                 tool_choice=tool_choice,
                 start_after=start_after,
                 reasoning_open=reasoning_open,
+                thinking_enabled=rendered.thinking_enabled,
             )
         except Exception as exc:
             await abort_with_error(context, exc)
@@ -306,6 +307,7 @@ class RenderGrpcServer:
         tool_choice: str,
         start_after: int | None,
         reasoning_open: int | None,
+        thinking_enabled: bool | None,
     ) -> StructuredParams | None:
         req_out = payload.get("requested_output")
         if isinstance(req_out, dict):
@@ -350,6 +352,7 @@ class RenderGrpcServer:
             parallel_tool_calls=parallel,
             start_after=start_after,
             reasoning_open=reasoning_open,
+            thinking_enabled=thinking_enabled,
         )
         return build_tool_constraint(ctx, spelled_open=spelled)
 

@@ -13,6 +13,7 @@
 #include <stdint.h>
 
 #include "ayaka_dtype.cuh"
+#include "inkling_moe_grouped.cuh"
 #include "packed_gemm.cuh"
 
 namespace {
@@ -294,9 +295,81 @@ int32_t launch_mxfp8_inkling_moe(
     return cudaGetLastError() == cudaSuccess ? 0 : -3;
 }
 
+// MXFP8 rows for the grouped kernels: 32 weights are 32 bytes and one power-of-two scale.
+struct GroupedMxfp8 {
+    const uint8_t* weights;
+    const uint8_t* scales;
+    int32_t cols;
+
+    static constexpr int kWeightBytes = 32;
+    static constexpr int kScaleBytes = 1;
+    static constexpr int kStageCols = 128;
+
+    __device__ __forceinline__ void select(int32_t e, int32_t rows) {
+        weights += static_cast<int64_t>(e) * rows * cols;
+        scales += static_cast<int64_t>(e) * rows * (cols >> 5);
+    }
+    __device__ __forceinline__ float outer() const { return 1.0f; }
+    __device__ __forceinline__ const uint8_t* weight_row(int32_t row) const {
+        return weights + static_cast<int64_t>(row) * cols;
+    }
+    __device__ __forceinline__ const uint8_t* scale_row(int32_t row) const {
+        return scales + static_cast<int64_t>(row) * (cols >> 5);
+    }
+    __device__ static __forceinline__ uint32_t pair(const uint8_t* w, const uint8_t* sc, int half, int at) {
+        const uint32_t two = *reinterpret_cast<const uint16_t*>(w + half * 16 + at * 2);
+        const float scale = ue8m0_to_float(sc[0]);
+        return pack_two_half<__nv_bfloat16>(
+            ayaka::fp8_e4m3fn_to_f32(static_cast<uint8_t>(two & 0xFFu)) * scale,
+            ayaka::fp8_e4m3fn_to_f32(static_cast<uint8_t>(two >> 8)) * scale
+        );
+    }
+};
+
 }  // namespace
 
 extern "C" {
+
+AYAKA_API int32_t ayaka_mxfp8_inkling_moe_grouped(
+    const void* x,
+    const uint8_t* gu_weights,
+    const uint8_t* gu_scales,
+    const uint8_t* dn_weights,
+    const uint8_t* dn_scales,
+    const int32_t* sorted_experts,
+    const int32_t* order,
+    const int32_t* item_starts,
+    const float* route_weights,
+    void* act_buf,
+    float* part_buf,
+    void* out,
+    int32_t num_tokens,
+    int32_t top_k,
+    int32_t hidden,
+    int32_t inner,
+    int32_t num_items,
+    float gate_cap,
+    float up_cap,
+    void* stream
+) {
+    if (num_tokens == 0) return 0;
+    const ayaka::inkling_grouped::Launch args{
+        x, sorted_experts, order, item_starts, route_weights, act_buf, part_buf, out,
+        num_tokens, top_k, hidden, inner, num_items, gate_cap, up_cap
+    };
+    if (!gu_weights || !gu_scales || !dn_weights || !dn_scales ||
+        ((reinterpret_cast<uintptr_t>(gu_weights) | reinterpret_cast<uintptr_t>(dn_weights)) & 15u) != 0u ||
+        ((reinterpret_cast<uintptr_t>(gu_scales) | reinterpret_cast<uintptr_t>(dn_scales)) & 3u) != 0u ||
+        ayaka::inkling_grouped::check(args) != 0) {
+        return -1;
+    }
+    return ayaka::inkling_grouped::launch(
+        args,
+        GroupedMxfp8{gu_weights, gu_scales, hidden},
+        GroupedMxfp8{dn_weights, dn_scales, inner},
+        reinterpret_cast<cudaStream_t>(stream)
+    );
+}
 
 AYAKA_API int32_t ayaka_mxfp8_inkling_moe(
     const void* x,
