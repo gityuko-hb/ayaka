@@ -250,6 +250,31 @@ class TestConstraints:
         assert not self._allows(matcher, ord("}"))
         self._walk(matcher, ': "Hue"}}' + END + STOP)
 
+    def test_a_forced_call_may_come_after_reasoning(self) -> None:
+        """The template asks for reasoning; without room for it the model calls again and again."""
+        call = '<|message_model|>weather<|content_invoke_tool_json|>{"name": "weather", '
+        call += '"args": {"city": "Hue"}}' + END
+        matcher = self._matcher(self._tools("required"))
+        self._walk(matcher, f"{THINK}a < b,\n{{ so{END}")
+        assert not self._allows(matcher, MARKERS[STOP])  # reasoning alone is not a call
+        self._walk(matcher, call + STOP)
+
+    def test_reasoning_that_is_off_stays_off_beside_requests_that_reason(self) -> None:
+        """One compiler serves both, and must not hand one the other's cached grammar."""
+        pytest.importorskip("llguidance")
+        from ayaka.sampling.structured.compiler import GrammarCompiler
+
+        tokenizer = InklingTokenizer()
+        compiler = GrammarCompiler(
+            tokenizer, vocab_size=tokenizer.vocab_size, eos_token_ids=tokenizer.eos_token_ids
+        )
+        for thinking in (None, False, True, False):
+            params = self._tools("required", thinking_enabled=thinking)
+            matcher = compiler.matcher(compiler.compile(params), params)
+            matcher.accept([MARKERS["<|message_model|>"]])
+            allowed = self._allows(matcher, MARKERS["<|content_thinking|>"])
+            assert allowed is (thinking is not False)
+
     def test_a_named_tool_excludes_the_others(self) -> None:
         matcher = self._matcher(self._tools("weather"))
         matcher.accept([MARKERS["<|message_model|>"]])
