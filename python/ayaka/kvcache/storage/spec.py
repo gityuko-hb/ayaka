@@ -9,7 +9,7 @@ tensors to these geometries.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Final, Literal, cast
 
 from ayaka.core.types import KVLayoutKind
@@ -310,6 +310,9 @@ class RecurrentStateSpec:
         conv_dtype: Dtype of the convolution state.
         supports_verify: Whether speculative verification can roll this state back.
         matrix_layers: Leading layers that have a matrix; ``None`` for all of them.
+        ring: Whether the matrix is such a window, with position ``p`` in entry
+            ``p % key_head_dim``. Refused draft rows then need no undoing if the ring has an entry
+            to spare for each, see :meth:`with_draft_rows`.
     """
 
     num_layers: int
@@ -322,6 +325,7 @@ class RecurrentStateSpec:
     conv_dtype: DType = DType.BF16
     supports_verify: bool = True
     matrix_layers: int | None = None
+    ring: bool = False
 
     def __post_init__(self) -> None:
         require_int(self.num_layers, "num_layers", minimum=1)
@@ -341,6 +345,10 @@ class RecurrentStateSpec:
                 raise TypeError(f"{attr} must be a DType member")
             if val not in COMPUTE_DTYPES:
                 raise ValueError(f"{attr} must be a compute dtype, got {val.label}")
+
+    def with_draft_rows(self, rows: int) -> RecurrentStateSpec:
+        """This state with a spare ring entry for each of ``rows`` drafts, if it has rings."""
+        return replace(self, key_head_dim=self.key_head_dim + rows) if self.ring else self
 
     @property
     def num_matrix_layers(self) -> int:

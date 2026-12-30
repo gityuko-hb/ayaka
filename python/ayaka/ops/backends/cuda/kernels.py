@@ -985,6 +985,10 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         lib.ayaka_rel_attn_window_decode.argtypes = [c_vp] * 8 + [c_i32] * 6 + [c_f32, c_vp]
         lib.ayaka_rel_attn_window_decode.restype = c_i32
 
+    if hasattr(lib, "ayaka_rel_attn_ring_decode"):
+        lib.ayaka_rel_attn_ring_decode.argtypes = [c_vp] * 8 + [c_i32] * 7 + [c_f32, c_vp]
+        lib.ayaka_rel_attn_ring_decode.restype = c_i32
+
     if hasattr(lib, "ayaka_rel_attn_paged_decode"):
         lib.ayaka_rel_attn_paged_decode.argtypes = (
             [c_vp] * 11 + [c_i32] * 11 + [c_f32, c_f32, c_f32, c_vp]
@@ -5037,11 +5041,17 @@ def rel_attn_window_decode(
     *,
     scale: float,
 ) -> None:
-    """Native CUDA decode step for sliding-window relative attention."""
+    """Native CUDA decode step for sliding-window relative attention.
+
+    ``bias`` has one column per visible distance. A ring with more entries than that keeps draft
+    rows, and several rows of a step may then share a slot.
+    """
     lib = _require_lib()
     torch = require_torch(capability="ops.cuda")
-    if not hasattr(lib, "ayaka_rel_attn_window_decode"):
-        raise BackendError("ayaka_rel_attn_window_decode requires rebuilding ayaka_cuda_kernels")
+    spare = int(ring.shape[2]) != int(bias.shape[2])
+    name = "ayaka_rel_attn_ring_decode" if spare else "ayaka_rel_attn_window_decode"
+    if not hasattr(lib, name):
+        raise BackendError(f"{name} requires rebuilding ayaka_cuda_kernels")
     if not ring.is_contiguous():
         raise BackendError("rel_attn_window_decode requires contiguous ring buffer")
     qc = q.contiguous()
@@ -5055,7 +5065,7 @@ def rel_attn_window_decode(
     num_kv_heads = int(ring.shape[1]) // 2
     window = int(ring.shape[2])
     rc = int(
-        lib.ayaka_rel_attn_window_decode(
+        getattr(lib, name)(
             ctypes.c_void_p(qc.data_ptr()),
             ctypes.c_void_p(kvc.data_ptr()),
             ctypes.c_void_p(bias_c.data_ptr()),
@@ -5068,6 +5078,7 @@ def rel_attn_window_decode(
             num_heads,
             num_kv_heads,
             window,
+            *((int(bias.shape[2]),) if spare else ()),
             head_dim,
             _dtype_code(qc),
             float(scale),
@@ -5075,7 +5086,7 @@ def rel_attn_window_decode(
         )
     )
     if rc != 0:
-        raise BackendError(f"ayaka_rel_attn_window_decode failed with status {rc}")
+        raise BackendError(f"{name} failed with status {rc}")
     if out_t is not out:
         out.copy_(out_t)
 

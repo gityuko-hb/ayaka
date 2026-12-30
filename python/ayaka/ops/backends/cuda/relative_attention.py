@@ -1,6 +1,6 @@
 """Native CUDA implementation of :class:`ayaka.ops.relative_attention.RelativeAttentionOps`.
 
-Decode steps run through fused CUDA kernels (``ayaka_rel_attn_window_decode`` and
+Decode and verify steps run through fused CUDA kernels (``ayaka_rel_attn_window_decode`` and
 ``ayaka_rel_attn_paged_decode``) with zero host synchronization and full CUDA-Graph safety.
 Prefill steps and unsupported head widths (> 256) delegate to the exact PyTorch reference.
 """
@@ -41,7 +41,7 @@ def attend_paged(
     scale: float,
 ) -> None:
     if (
-        meta.mode is not ForwardMode.DECODE
+        meta.mode not in (ForwardMode.DECODE, ForwardMode.VERIFY)
         or not q.is_cuda
         or buffers.head_dim > _MAX_CUDA_HEAD_DIM
         or not kernels.has_relative_attention()
@@ -61,6 +61,9 @@ def attend_paged(
             f"has blocks of {block_size}",
             context={"op": op, "argument": "meta"},
         )
+    table, lengths = meta.block_table, meta.kv_lengths
+    if meta.mode is ForwardMode.VERIFY:
+        table, lengths = torch_rel.paged_rows(meta, table)
     bias = torch.matmul(rel_states.float(), rel_profile.float())
     kernels.rel_attn_paged_decode(
         q,
@@ -68,8 +71,8 @@ def attend_paged(
         sinks,
         buffers.k,
         buffers.v,
-        meta.block_table,
-        meta.kv_lengths,
+        table,
+        lengths,
         out,
         num_kv_heads=kv_heads,
         block_size=block_size,
@@ -122,22 +125,22 @@ def attend_window(
     require_compute_dtype(op, "ring", ring)
     if ring.shape[1] % 2:
         raise BackendError(
-            f"{op}: ring must be [slots, 2 * kv_heads, window, head_dim], got {list(ring.shape)}",
+            f"{op}: ring must be [slots, 2 * kv_heads, entries, head_dim], got {list(ring.shape)}",
             context={"op": op, "argument": "ring"},
         )
-    _, both, window, head_dim = ring.shape
+    _, both, entries, head_dim = ring.shape
     kv_heads = both // 2
     _check(op, q, rel_states, rel_profile, sinks, out, kv_heads, head_dim)
     require_like(op, "kv", kv, (q.shape[0], both, head_dim), ring.dtype)
-    if rel_profile.shape[1] != window:
+    if rel_profile.shape[1] > entries:
         raise BackendError(
-            f"{op}: rel_profile covers {rel_profile.shape[1]} distances, the window {window}",
+            f"{op}: rel_profile covers {rel_profile.shape[1]} distances, the ring {entries}",
             context={"op": op, "argument": "rel_profile"},
         )
     if slots.shape[0] != q.shape[0]:
         raise BackendError(
-            f"{op}: a decode step has one row per request, got {q.shape[0]} rows for "
-            f"{slots.shape[0]} requests",
+            f"{op}: a step without spans needs a slot per row, got {q.shape[0]} rows for "
+            f"{slots.shape[0]} slots",
             context={"op": op, "argument": "slots"},
         )
     bias = torch.matmul(rel_states.float(), rel_profile.float())

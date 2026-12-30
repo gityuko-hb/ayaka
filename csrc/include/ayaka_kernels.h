@@ -2080,6 +2080,28 @@ AYAKA_API int32_t ayaka_rel_attn_window_decode(
     void* stream
 );
 
+/* The same over rings of `window` entries of which a row sees the last `extent` positions. A batch
+   may hold several consecutive positions of one slot: all are written before any attends. */
+AYAKA_API int32_t ayaka_rel_attn_ring_decode(
+    const void* q,
+    const void* kv,
+    const float* bias,
+    const float* sinks,
+    void* ring,
+    const int32_t* slots,
+    const int32_t* positions,
+    void* out,
+    int32_t batch,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t window,
+    int32_t extent,
+    int32_t head_dim,
+    int32_t dtype_code,
+    float scale,
+    void* stream
+);
+
 AYAKA_API int32_t ayaka_rel_attn_paged_decode(
     const void* q,
     const float* bias,

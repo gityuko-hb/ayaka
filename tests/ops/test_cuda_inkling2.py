@@ -302,6 +302,60 @@ def test_cuda_relative_attention_window_decode_matches_torch(dtype: DType, head_
     torch.testing.assert_close(ring_cuda[1:4, :, 0], ring_ref[1:4, :, 0])
 
 
+@pytest.mark.parametrize("dtype", [DType.BF16, DType.FP32])
+@pytest.mark.parametrize("head_dim", [64, 66])
+def test_cuda_ring_with_spare_entries_matches_torch(dtype: DType, head_dim: int) -> None:
+    """Draft windows of two requests in one step, over rings that hold refused rows (NaN here)."""
+    _require_cuda_dll()
+    if not hasattr(cuda_kernels._require_lib(), "ayaka_rel_attn_ring_decode"):
+        pytest.skip("the native library predates the ring kernel")
+    tdtype, window, spare, heads, kv_heads, d_rel = dtype.torch_dtype, 16, 3, 8, 2, 4
+    entries = window + spare
+    torch.manual_seed(7)
+
+    def normal(*shape: int, of: Any = tdtype) -> Any:
+        return torch.randn(shape, dtype=of, device="cuda")
+
+    ring = torch.zeros((3, 2 * kv_heads, entries, head_dim), dtype=tdtype, device="cuda")
+    ring[1:].normal_()
+    starts, rows = (40, 5), (4, 2)  # one ring has wrapped, the other is not full yet
+    for slot, start, count in zip((1, 2), starts, rows, strict=True):
+        # What this step does not write and no row may see: the refused rows of the step before.
+        for position in range(start + count, start + 1 + spare):
+            ring[slot, :, position % entries] = float("nan")
+    reference = ring.clone()
+    total = sum(rows)
+    slots = torch.tensor([1] * 4 + [2] * 2, dtype=torch.int32, device="cuda")
+    positions = torch.tensor([40, 41, 42, 43, 5, 6], dtype=torch.int32, device="cuda")
+    q, kv = normal(total, heads, head_dim), normal(total, 2 * kv_heads, head_dim)
+    rel, profile = normal(total, heads, d_rel), normal(d_rel, window)
+    sinks = normal(total, heads, of=torch.float32)
+
+    def run(ops: Any, into: Any) -> Any:
+        out = torch.empty_like(q)
+        ops.attend_window(
+            q,
+            kv,
+            rel,
+            profile,
+            sinks,
+            into,
+            out,
+            scale=head_dim**-0.5,
+            slots=slots,
+            positions=positions,
+            spans=None,
+        )
+        return out
+
+    ops = load_backend(["cuda", "torch"], device="cuda", dtype=dtype, cuda_graph=True)
+    tolerance = 1e-2 if dtype is DType.BF16 else 1e-5
+    got, want = run(ops.relative_attention, ring), run(torch_rel, reference)
+    assert bool(want.isfinite().all())
+    torch.testing.assert_close(got, want, atol=tolerance, rtol=tolerance)
+    torch.testing.assert_close(ring, reference, atol=0, rtol=0, equal_nan=True)
+
+
 @pytest.mark.parametrize("layout", [KVLayoutKind.NHD, KVLayoutKind.HND])
 @pytest.mark.parametrize("codec", [RAW_CODEC, FP8_E4M3_CODEC])
 @pytest.mark.parametrize("dtype", [DType.FP32, DType.BF16])

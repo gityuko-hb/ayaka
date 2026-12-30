@@ -122,6 +122,7 @@ __global__ void rel_window_attend_decode_kernel(
     int32_t num_heads,
     int32_t num_kv_heads,
     int32_t window,
+    int32_t extent,
     int32_t head_dim,
     float scale
 ) {
@@ -136,7 +137,7 @@ __global__ void rel_window_attend_decode_kernel(
     const int32_t two_kv_heads = 2 * num_kv_heads;
 
     const T* q_ptr = q + (static_cast<int64_t>(b) * num_heads + h) * head_dim;
-    const float* bias_ptr = bias + (static_cast<int64_t>(b) * num_heads + h) * window;
+    const float* bias_ptr = bias + (static_cast<int64_t>(b) * num_heads + h) * extent;
     const T* k_ring = ring + (static_cast<int64_t>(slot) * two_kv_heads + kv_head) * window * head_dim;
     const T* v_ring = k_ring + static_cast<int64_t>(num_kv_heads) * window * head_dim;
 
@@ -169,7 +170,8 @@ __global__ void rel_window_attend_decode_kernel(
         if (dist < 0) {
             dist += window;
         }
-        if (dist > pos) {
+        // Past the extent lie the spare entries: a draft row after this one, or a refused one.
+        if (dist > pos || dist >= extent) {
             continue;
         }
         const T* k_ptr = k_ring + static_cast<int64_t>(entry) * head_dim;
@@ -697,6 +699,7 @@ int32_t launch_rel_window_decode(
     int32_t num_heads,
     int32_t num_kv_heads,
     int32_t window,
+    int32_t extent,
     int32_t head_dim,
     float scale,
     cudaStream_t st
@@ -718,13 +721,13 @@ int32_t launch_rel_window_decode(
         rel_window_attend_decode_kernel<T, true><<<dim3(num_heads, batch), kRelWarps * 32, 0, st>>>(
             reinterpret_cast<const T*>(q), bias, sinks, reinterpret_cast<const T*>(ring),
             slots, positions, reinterpret_cast<T*>(out),
-            num_heads, num_kv_heads, window, head_dim, scale
+            num_heads, num_kv_heads, window, extent, head_dim, scale
         );
     } else {
         rel_window_attend_decode_kernel<T, false><<<dim3(num_heads, batch), kRelWarps * 32, 0, st>>>(
             reinterpret_cast<const T*>(q), bias, sinks, reinterpret_cast<const T*>(ring),
             slots, positions, reinterpret_cast<T*>(out),
-            num_heads, num_kv_heads, window, head_dim, scale
+            num_heads, num_kv_heads, window, extent, head_dim, scale
         );
     }
     return cudaGetLastError() == cudaSuccess ? 0 : -3;
@@ -846,6 +849,56 @@ int32_t launch_rel_paged_decode(
 
 extern "C" {
 
+AYAKA_API int32_t ayaka_rel_attn_ring_decode(
+    const void* q,
+    const void* kv,
+    const float* bias,
+    const float* sinks,
+    void* ring,
+    const int32_t* slots,
+    const int32_t* positions,
+    void* out,
+    int32_t batch,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t window,
+    int32_t extent,
+    int32_t head_dim,
+    int32_t dtype_code,
+    float scale,
+    void* stream
+) {
+    if (batch == 0) return 0;
+    if (!q || !kv || !bias || !sinks || !ring || !slots || !positions || !out ||
+        batch < 0 || num_heads <= 0 || num_kv_heads <= 0 || (num_heads % num_kv_heads) != 0 ||
+        extent <= 0 || window < extent || head_dim <= 0) {
+        return -1;
+    }
+    if (head_dim > kMaxHeadDim) {
+        return -2;
+    }
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    if (dtype_code == AYAKA_DTYPE_BF16) {
+        return launch_rel_window_decode<__nv_bfloat16>(
+            q, kv, bias, sinks, ring, slots, positions, out,
+            batch, num_heads, num_kv_heads, window, extent, head_dim, scale, st
+        );
+    }
+    if (dtype_code == AYAKA_DTYPE_FP16) {
+        return launch_rel_window_decode<__half>(
+            q, kv, bias, sinks, ring, slots, positions, out,
+            batch, num_heads, num_kv_heads, window, extent, head_dim, scale, st
+        );
+    }
+    if (dtype_code == AYAKA_DTYPE_FP32) {
+        return launch_rel_window_decode<float>(
+            q, kv, bias, sinks, ring, slots, positions, out,
+            batch, num_heads, num_kv_heads, window, extent, head_dim, scale, st
+        );
+    }
+    return -2;
+}
+
 AYAKA_API int32_t ayaka_rel_attn_window_decode(
     const void* q,
     const void* kv,
@@ -864,35 +917,10 @@ AYAKA_API int32_t ayaka_rel_attn_window_decode(
     float scale,
     void* stream
 ) {
-    if (batch == 0) return 0;
-    if (!q || !kv || !bias || !sinks || !ring || !slots || !positions || !out ||
-        batch < 0 || num_heads <= 0 || num_kv_heads <= 0 || (num_heads % num_kv_heads) != 0 ||
-        window <= 0 || head_dim <= 0) {
-        return -1;
-    }
-    if (head_dim > kMaxHeadDim) {
-        return -2;
-    }
-    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
-    if (dtype_code == AYAKA_DTYPE_BF16) {
-        return launch_rel_window_decode<__nv_bfloat16>(
-            q, kv, bias, sinks, ring, slots, positions, out,
-            batch, num_heads, num_kv_heads, window, head_dim, scale, st
-        );
-    }
-    if (dtype_code == AYAKA_DTYPE_FP16) {
-        return launch_rel_window_decode<__half>(
-            q, kv, bias, sinks, ring, slots, positions, out,
-            batch, num_heads, num_kv_heads, window, head_dim, scale, st
-        );
-    }
-    if (dtype_code == AYAKA_DTYPE_FP32) {
-        return launch_rel_window_decode<float>(
-            q, kv, bias, sinks, ring, slots, positions, out,
-            batch, num_heads, num_kv_heads, window, head_dim, scale, st
-        );
-    }
-    return -2;
+    return ayaka_rel_attn_ring_decode(
+        q, kv, bias, sinks, ring, slots, positions, out, batch, num_heads, num_kv_heads, window,
+        window, head_dim, dtype_code, scale, stream
+    );
 }
 
 AYAKA_API int32_t ayaka_rel_attn_paged_decode(
