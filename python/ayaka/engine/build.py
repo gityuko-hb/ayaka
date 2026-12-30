@@ -873,10 +873,7 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
         max_running=running,
         max_blocks_per_request=max_blocks,
         reserve_tokens=reserve_tokens,
-        chunk_tokens=min(
-            2048 if config.scheduler.mixed_batches else config.scheduler.max_tokens_per_step,
-            budget.max_chunk_tokens,
-        ),
+        chunk_tokens=min(config.scheduler.max_tokens_per_step, budget.max_chunk_tokens),
         profile_key=key,
         profiled=previous is not None,
         quantization=None if quant is None else quant.name,
@@ -1219,7 +1216,7 @@ def build_engine(
                 config.scheduler,
                 kv,
                 max_model_len=context,
-                max_chunk_tokens=plan.max_chunk_tokens,
+                max_chunk_tokens=engine_plan.chunk_tokens,
                 eos_token_ids=service.eos_token_ids,
             )
             logger.info("scheduler backend: rust (ayaka_native.NativeSchedulerCore)")
@@ -1238,7 +1235,7 @@ def build_engine(
                 config.scheduler,
                 kv,
                 max_model_len=context,
-                max_chunk_tokens=plan.max_chunk_tokens,
+                max_chunk_tokens=engine_plan.chunk_tokens,
                 eos_token_ids=service.eos_token_ids,
             )
         max_rows = ModelRunner.required_rows(

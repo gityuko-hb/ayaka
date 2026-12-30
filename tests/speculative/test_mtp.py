@@ -268,6 +268,113 @@ def test_a_kv_pool_resize_rebinds_the_prediction_layer_to_the_new_storage(
         engine.shutdown()
 
 
+@pytest.mark.parametrize("chunk_budget", [16, 40])
+def test_mtp_mixed_batches_writes_full_prompt_kv_and_matches_plain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chunk_budget: int
+) -> None:
+    from ayaka.configs.scheduler import SchedulerConfig
+    from ayaka.core.request import GenerateRequest
+    from ayaka.core.types import RequestId
+    from ayaka.engine.build import build_engine
+    from ayaka.speculative.mtp import MTPProposer
+
+    patch_tokenizer_loading(monkeypatch)
+    d = tmp_path / f"mimo-mtp-mixed-{chunk_budget}"
+    _tiny_mimo_checkpoint(d)
+
+    source = ModelSourceConfig(str(d), offline=True)
+    cache = CacheConfig(block_size=4, num_blocks=65)
+    prompt1 = (1, 3, 5, 7, 9, 11)
+    prompt2 = tuple(10 + (i % 40) for i in range(33))
+    greedy = SamplingParams(temperature=0.0, max_tokens=6, ignore_eos=True)
+
+    with LLM.from_config(
+        EngineConfig(source=source, cache=cache), tokenizer=tiny_tokenizer()
+    ) as plain_llm:
+        plain1 = plain_llm.generate(
+            prompt1, SamplingParams(temperature=0.0, max_tokens=16, ignore_eos=True)
+        )
+        plain2 = plain_llm.generate(prompt2, greedy)
+        assert not isinstance(plain1, list)
+        assert not isinstance(plain2, list)
+        want1 = tuple(plain1.outputs[0].token_ids)
+        want2 = tuple(plain2.outputs[0].token_ids)
+
+    cfg = EngineConfig(
+        source=source,
+        cache=cache,
+        scheduler=SchedulerConfig(
+            mixed_batches=True, max_in_flight=2, max_tokens_per_step=chunk_budget
+        ),
+        speculative=SpeculativeConfig(
+            enabled=True, method="mtp", controller="fixed", fixed_k=1, max_draft_tokens=1
+        ),
+    )
+    engine = build_engine(cfg, tokenizer=tiny_tokenizer())
+    modes: list[ForwardMode] = []
+    orig_execute = engine.runner.execute
+
+    def spy_execute(step: Any, drafts: Any = None) -> Any:
+        modes.append(step.mode)
+        return orig_execute(step, drafts)
+
+    engine.runner.execute = spy_execute  # type: ignore[method-assign]
+    tokens: dict[str, list[int]] = {}
+    written_positions: int | None = None
+    try:
+        proposer = engine.runner.proposer
+        assert isinstance(proposer, MTPProposer)
+        layer_id = proposer._layer_id  # pyright: ignore[reportPrivateUsage]
+        k_buf = proposer._kv_buffers[layer_id].k  # pyright: ignore[reportPrivateUsage]
+
+        engine.add_request(
+            GenerateRequest(
+                request_id=RequestId("r1"),
+                prompt=prompt1,
+                sampling=SamplingParams(temperature=0.0, max_tokens=16, ignore_eos=True),
+            ),
+            stream=True,
+        )
+        # Advance r1 into decode.
+        for _ in range(2):
+            for out in engine.step():
+                tokens.setdefault(out.request_id, []).extend(out.outputs[0].token_ids)
+
+        # Sentinel-fill free blocks of MTP K cache before r2 enters mixed prefill.
+        r1_blocks = set(engine.kv.blocks(RequestId("r1"))[0])
+        for blk in range(1, int(k_buf.shape[0])):
+            if blk not in r1_blocks:
+                k_buf[blk].fill_(float("nan"))
+
+        engine.add_request(
+            GenerateRequest(request_id=RequestId("r2"), prompt=prompt2, sampling=greedy),
+            stream=True,
+        )
+        while engine.has_unfinished:
+            for out in engine.step():
+                tokens.setdefault(out.request_id, []).extend(out.outputs[0].token_ids)
+                if (
+                    out.request_id == "r2"
+                    and written_positions is None
+                    and out.outputs[0].token_ids
+                ):
+                    r2_blocks = engine.kv.blocks(RequestId("r2"))[0]
+                    count = 0
+                    for pos in range(len(prompt2)):
+                        blk = r2_blocks[pos // 4]
+                        slot = pos % 4
+                        if bool(torch.isfinite(k_buf[blk, slot]).all().item()):
+                            count += 1
+                    written_positions = count
+    finally:
+        engine.shutdown()
+
+    assert ForwardMode.MIXED in modes
+    assert written_positions == len(prompt2)
+    assert tuple(tokens["r1"]) == want1
+    assert tuple(tokens["r2"]) == want2
+
+
 def _bf16_step(value: float) -> float:
     """The distance between ``value`` and the next larger bf16 number (8 bits of precision)."""
     return 2.0 ** (math.frexp(value)[1] - 8)

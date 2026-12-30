@@ -228,6 +228,12 @@ class EngineCore:
     def info(self) -> EngineInfo:
         """What a server needs to know about this engine."""
         longest = self._tokenizer.max_model_len
+        runner = self._runner
+        if runner is not None and hasattr(runner, "capture_graphs"):
+            graph = runner.graph
+            cuda_graph = bool(graph is not None and graph.captured)
+        else:
+            cuda_graph = self._cuda_graph
         return EngineInfo(
             max_model_len=longest,
             max_context_tokens=min(longest, self._kv.max_context_tokens),
@@ -235,7 +241,7 @@ class EngineCore:
             device=self._device,
             dtype=self._dtype,
             backends=self._backends,
-            cuda_graph=self._cuda_graph,
+            cuda_graph=cuda_graph,
             vision=self.model_config.vision_spec,
         )
 
@@ -552,6 +558,8 @@ class EngineCore:
         new_pools = self._kv.resize(targets)
         if new_pools:
             self.runner.rebind_kv_pools(new_pools)
+            graph = getattr(self.runner, "graph", None)
+            self._cuda_graph = bool(graph is not None and getattr(graph, "captured", False))
         return self._kv.usable_counts
 
     def step(self) -> list[RequestOutput]:
@@ -605,7 +613,9 @@ class EngineCore:
                 launched, self._launched_at, 0.0, [], allow_ahead=runner.proposer is None
             )
         planned = self._clock()
-        step = scheduler.schedule(runner.plan_lookahead())
+        defer = getattr(scheduler, "defer_drafts", None)
+        lookahead = None if (defer and defer()) else runner.plan_lookahead()
+        step = scheduler.schedule(lookahead)
         schedule_seconds = self._clock() - planned
         outputs = self._deliver()
         if step is None:
@@ -919,6 +929,7 @@ class EngineCore:
             runner.release_all_speculative()
             # Synchronize in-flight async kernels/DMA and drop graphs before detaching KV pools.
             runner.release()
+        self._cuda_graph = False
         if self._recorder is not None:
             self._recorder.close()
         host_store = self._kv.host_store
