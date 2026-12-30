@@ -1,4 +1,4 @@
-"""Pure-Python multimodal PNG codec and deterministic vision preprocessing."""
+"""Image decoding (PNG in pure Python, JPEG and WebP through Pillow) and vision preprocessing."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from ayaka.utils.lazy_exports import build_lazy_exports
 
 if TYPE_CHECKING:
+    from .images import decode_image, read_image_dimensions
     from .png import (
         decode_data_url_image,
         decode_png_alpha,
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
 __all__ = [
     "aspect_ratio_preserving_size",
     "decode_data_url_image",
+    "decode_image",
     "decode_png_alpha",
     "decode_png_rgb",
     "encode_png_rgb",
@@ -37,11 +39,13 @@ __all__ = [
     "preprocess_gemma4",
     "preprocess_inkling2",
     "preprocess_qwen3_5",
+    "read_image_dimensions",
     "read_png_dimensions",
     "smart_resize",
 ]
 
 _EXPORTS = {
+    "images": ("decode_image", "read_image_dimensions"),
     "png": (
         "decode_data_url_image",
         "decode_png_alpha",

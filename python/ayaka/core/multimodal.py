@@ -23,11 +23,19 @@ MAX_IMAGE_BYTES: Final[int] = 20 * 2**20
 #: Maximum decoded pixel count per image to bound decompression work.
 MAX_IMAGE_PIXELS: Final[int] = 16_777_216
 
-#: Image MIME types accepted by the built-in decoder.
-SUPPORTED_IMAGE_MEDIA_TYPES: Final[frozenset[str]] = frozenset({"image/png"})
+#: Image MIME types a request may carry. JPEG and WebP need the ``images`` extra to decode.
+SUPPORTED_IMAGE_MEDIA_TYPES: Final[frozenset[str]] = frozenset(
+    {"image/jpeg", "image/png", "image/webp"}
+)
 
-#: PNG file signature bytes.
-_PNG_SIGNATURE: Final[bytes] = b"\x89PNG\r\n\x1a\n"
+
+def _has_signature(data: bytes, media_type: str) -> bool:
+    """Whether ``data`` starts the way files of ``media_type`` do."""
+    if media_type == "image/jpeg":
+        return data.startswith(b"\xff\xd8\xff")
+    if media_type == "image/webp":
+        return data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    return data.startswith(b"\x89PNG\r\n\x1a\n")
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,7 +43,7 @@ class ImageInput:
     """Validated encoded image bytes attached to a prompt or turn.
 
     Attributes:
-        data: Raw encoded image file bytes (PNG).
+        data: Raw encoded image file bytes (PNG, JPEG or WebP).
         media_type: Lower-case MIME media type, defaulting to ``"image/png"``.
     """
 
@@ -61,8 +69,9 @@ class ImageInput:
                 f"unsupported image media type {self.media_type!r}; "
                 f"supported: {sorted(SUPPORTED_IMAGE_MEDIA_TYPES)}"
             )
-        if normalized == "image/png" and not self.data.startswith(_PNG_SIGNATURE):
-            raise InvalidRequestError("image/png payload is missing a valid PNG header")
+        if not _has_signature(self.data, normalized):
+            kind = {"image/jpeg": "JPEG", "image/webp": "WebP"}.get(normalized, "PNG")
+            raise InvalidRequestError(f"{normalized} payload is missing a valid {kind} header")
 
 
 @dataclass(frozen=True, slots=True)
