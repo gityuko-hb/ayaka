@@ -517,3 +517,20 @@ class TestLoading:
             )
         )
         assert group.layer_ids == expected_runs
+
+    def test_write_rows_drops_padded_lm_head_stripes(self, directory: Path) -> None:
+        """F13: multi-stripe streaming of padded lm_head must drop trailing padding rows."""
+        model = _load(directory)
+        vocab = int(model.config.vocab_size)
+        padded = int(model.inkling.padded_vocab_size)
+        hidden = int(model.config.hidden_size)
+        assert padded > vocab
+        full = torch.randn(padded, hidden, dtype=model.lm_head.dtype)
+        model.lm_head.zero_()
+        # Three stripes: entirely valid, straddling vocab boundary, entirely padded.
+        cut_a = vocab // 2
+        cut_b = vocab + max(1, (padded - vocab) // 2)
+        model.write_rows("lm_head", 0, full[:cut_a])
+        model.write_rows("lm_head", cut_a, full[cut_a:cut_b])
+        model.write_rows("lm_head", cut_b, full[cut_b:])
+        assert torch.equal(model.lm_head, full[:vocab])

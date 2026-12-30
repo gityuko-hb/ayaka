@@ -1894,6 +1894,7 @@ AYAKA_API int32_t ayaka_pruned_head_topk_v2(
     int32_t zp_offset,
     float global_scale,
     int32_t plane0_tiled,
+    float logit_softcap,
     void* stream
 );
 

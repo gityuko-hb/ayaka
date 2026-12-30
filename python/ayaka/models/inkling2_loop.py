@@ -58,6 +58,7 @@ from ayaka.models.base import CausalLM
 from ayaka.ops.kvcache import RAW_CODEC
 from ayaka.utils.dtypes import DType
 from ayaka.weights.mapping import WeightMapping
+from ayaka.weights.modelopt import MXFP8, NVFP4, check_mxfp8_scales, check_nvfp4_scales
 from ayaka.weights.spec import TensorSpec
 
 if TYPE_CHECKING:
@@ -362,12 +363,60 @@ class Inkling2LoopForConditionalGeneration(CausalLM):
             tensor = tensor[: self.config.vocab_size]
         super().load_weight(name, tensor)
 
+    def write_rows(self, name: str, start: int, tensor: torch.Tensor) -> None:
+        """Drop padded rows of ``lm_head`` when the stripe loader streams it in pieces."""
+        if name == "lm_head":
+            vocab = self.config.vocab_size
+            if start >= vocab:
+                return
+            rows = tensor.reshape(-1, *self.get_parameter(name).shape[1:])
+            if start + int(rows.shape[0]) > vocab:
+                tensor = rows[: vocab - start]
+        super().write_rows(name, start, tensor)
+
     def finalize_weights(self) -> None:
         """Check the quantization scales the checkpoint brought."""
         super().finalize_weights()
+        store = self.weight_store
         for layer_id, moe in enumerate(self._moe_blocks()):
-            moe.experts.gate_up.check(f"layers.{layer_id}.mlp.experts.w13_weight")
-            moe.experts.down.check(f"layers.{layer_id}.mlp.experts.w2_weight")
+            w13_name = f"layers.{layer_id}.mlp.experts.w13_weight"
+            w2_name = f"layers.{layer_id}.mlp.experts.w2_weight"
+            moe.experts.gate_up.check(w13_name)
+            moe.experts.down.check(w2_name)
+            if store is None:
+                continue
+            gu_fmt = moe.experts.gate_up.format
+            dn_fmt = moe.experts.down.format
+            if not (
+                (gu_fmt is not None and moe.experts.gate_up.scale.is_meta)
+                or (dn_fmt is not None and moe.experts.down.scale.is_meta)
+            ):
+                continue
+            split = len(moe.experts.gate_up.paged_tensors())
+            for expert in range(self.config.num_experts):
+                views = store.resident_views(f"layers.{layer_id}.mlp.experts.{expert}")
+                if views is None:
+                    continue
+                if gu_fmt is not None and moe.experts.gate_up.scale.is_meta:
+                    if gu_fmt == NVFP4:
+                        check_nvfp4_scales(
+                            w13_name,
+                            views[1],
+                            moe.experts.gate_up.amax[expert : expert + 1],
+                            moe.experts.gate_up.denominator,
+                        )
+                    elif gu_fmt == MXFP8:
+                        check_mxfp8_scales(w13_name, views[1])
+                if dn_fmt is not None and moe.experts.down.scale.is_meta:
+                    if dn_fmt == NVFP4:
+                        check_nvfp4_scales(
+                            w2_name,
+                            views[split + 1],
+                            moe.experts.down.amax[expert : expert + 1],
+                            moe.experts.down.denominator,
+                        )
+                    elif dn_fmt == MXFP8:
+                        check_mxfp8_scales(w2_name, views[split + 1])
 
     def _moe_blocks(self) -> list[InklingMoE]:
         return [module for module in self.modules() if isinstance(module, InklingMoE)]
