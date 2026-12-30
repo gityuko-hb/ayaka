@@ -4432,6 +4432,51 @@ def has_relative_attention() -> bool:
     )
 
 
+def _validate_inkling_moe_common(
+    x: Tensor,
+    expert_ids: Tensor,
+    route_weights: Tensor,
+    out: Tensor | None,
+    *,
+    align: int,
+    name: str,
+) -> tuple[int, int, int]:
+    """Validate activation, routing, and optional output buffer for Inkling MoE kernels."""
+    torch = require_torch(capability="ops.cuda")
+    if not x.is_cuda:
+        raise ValueError(f"{name}: x must be a CUDA tensor, got device={x.device}")
+    if x.ndim != 2:
+        raise ValueError(f"{name}: x must be 2D [num_tokens, hidden], got {list(x.shape)}")
+    if x.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        raise ValueError(f"{name}: unsupported x dtype {x.dtype}")
+    num_tokens, hidden = int(x.shape[0]), int(x.shape[1])
+    if hidden <= 0 or hidden % align != 0:
+        raise ValueError(f"{name}: hidden={hidden} must be positive and divisible by {align}")
+    if expert_ids.ndim != 2 or not expert_ids.is_cuda or expert_ids.device != x.device:
+        raise ValueError(f"{name}: expert_ids must be a 2D CUDA tensor on {x.device}")
+    if int(expert_ids.shape[0]) != num_tokens or int(expert_ids.shape[1]) <= 0:
+        raise ValueError(
+            f"{name}: expert_ids shape {list(expert_ids.shape)} must be [{num_tokens}, top_k>0]"
+        )
+    top_k = int(expert_ids.shape[1])
+    if route_weights.ndim != 2 or not route_weights.is_cuda or route_weights.device != x.device:
+        raise ValueError(f"{name}: route_weights must be a 2D CUDA tensor on {x.device}")
+    if tuple(int(d) for d in route_weights.shape) != (num_tokens, top_k):
+        raise ValueError(
+            f"{name}: route_weights shape {list(route_weights.shape)} != [{num_tokens}, {top_k}]"
+        )
+    if out is not None:
+        if not out.is_cuda or out.device != x.device:
+            raise ValueError(f"{name}: out must be on {x.device}, got {out.device}")
+        if out.dtype != x.dtype:
+            raise ValueError(f"{name}: out dtype {out.dtype} must match x dtype {x.dtype}")
+        if tuple(int(d) for d in out.shape) != (num_tokens, hidden):
+            raise ValueError(
+                f"{name}: out shape {list(out.shape)} must match [{num_tokens}, {hidden}]"
+            )
+    return num_tokens, hidden, top_k
+
+
 def nvfp4_inkling_moe(
     x: Tensor,
     gu_blocks: Tensor,
@@ -4454,10 +4499,52 @@ def nvfp4_inkling_moe(
     torch = require_torch(capability="ops.cuda")
     if not hasattr(lib, "ayaka_nvfp4_inkling_moe"):
         raise BackendError("ayaka_nvfp4_inkling_moe requires rebuilding ayaka_cuda_kernels")
+    num_tokens, hidden, top_k = _validate_inkling_moe_common(
+        x, expert_ids, route_weights, out, align=16, name="nvfp4_inkling_moe"
+    )
+    if gu_blocks.ndim != 3 or not gu_blocks.is_cuda or gu_blocks.device != x.device:
+        raise ValueError(f"nvfp4_inkling_moe: gu_blocks must be 3D CUDA tensor on {x.device}")
+    if gu_blocks.dtype != torch.uint8:
+        raise ValueError(f"nvfp4_inkling_moe: gu_blocks must be uint8, got {gu_blocks.dtype}")
+    num_experts, gu_rows, gu_k_bytes = (int(d) for d in gu_blocks.shape)
+    if num_experts <= 0 or gu_rows <= 0 or gu_rows % 2 != 0 or gu_k_bytes != hidden // 2:
+        raise ValueError(
+            f"nvfp4_inkling_moe: invalid gu_blocks shape {list(gu_blocks.shape)} "
+            f"for hidden={hidden}"
+        )
+    inner = gu_rows // 2
+    if inner % 16 != 0:
+        raise ValueError(f"nvfp4_inkling_moe: inner={inner} must be divisible by 16")
+    for label, tensor, expected_shape, allowed_dtypes in (
+        (
+            "gu_scales",
+            gu_scales,
+            (num_experts, gu_rows, hidden // 16),
+            (torch.uint8, torch.float8_e4m3fn),
+        ),
+        ("gu_amax", gu_amax, (num_experts,), (torch.float32, torch.bfloat16, torch.float16)),
+        ("gu_denom", gu_denom, (1,), (torch.float32, torch.bfloat16, torch.float16)),
+        ("dn_blocks", dn_blocks, (num_experts, hidden, inner // 2), (torch.uint8,)),
+        (
+            "dn_scales",
+            dn_scales,
+            (num_experts, hidden, inner // 16),
+            (torch.uint8, torch.float8_e4m3fn),
+        ),
+        ("dn_amax", dn_amax, (num_experts,), (torch.float32, torch.bfloat16, torch.float16)),
+        ("dn_denom", dn_denom, (1,), (torch.float32, torch.bfloat16, torch.float16)),
+    ):
+        if not tensor.is_cuda or tensor.device != x.device:
+            raise ValueError(f"nvfp4_inkling_moe: {label} must be on {x.device}")
+        if tuple(int(d) for d in tensor.shape) != expected_shape:
+            raise ValueError(
+                f"nvfp4_inkling_moe: {label} shape {list(tensor.shape)} != {list(expected_shape)}"
+            )
+        if tensor.dtype not in allowed_dtypes:
+            raise ValueError(
+                f"nvfp4_inkling_moe: {label} dtype {tensor.dtype} not in {allowed_dtypes}"
+            )
     xc = x.contiguous()
-    num_tokens, hidden = int(xc.shape[0]), int(xc.shape[1])
-    top_k = int(expert_ids.shape[1])
-    inner = int(gu_blocks.shape[1]) // 2
     out_t = (
         out
         if out is not None and out.is_contiguous()
@@ -4466,6 +4553,7 @@ def nvfp4_inkling_moe(
     if num_tokens == 0:
         if out is not None and out is not out_t:
             out.copy_(out_t)
+            return out
         return out_t
     gu_b = gu_blocks.contiguous()
     gu_s = gu_scales.view(torch.uint8).contiguous()
@@ -4529,10 +4617,45 @@ def mxfp8_inkling_moe(
     torch = require_torch(capability="ops.cuda")
     if not hasattr(lib, "ayaka_mxfp8_inkling_moe"):
         raise BackendError("ayaka_mxfp8_inkling_moe requires rebuilding ayaka_cuda_kernels")
+    num_tokens, hidden, top_k = _validate_inkling_moe_common(
+        x, expert_ids, route_weights, out, align=32, name="mxfp8_inkling_moe"
+    )
+    if gu_weights.ndim != 3 or not gu_weights.is_cuda or gu_weights.device != x.device:
+        raise ValueError(f"mxfp8_inkling_moe: gu_weights must be 3D CUDA tensor on {x.device}")
+    if gu_weights.dtype not in (torch.uint8, torch.float8_e4m3fn):
+        raise ValueError(
+            f"mxfp8_inkling_moe: gu_weights must be uint8 or float8_e4m3fn, got {gu_weights.dtype}"
+        )
+    num_experts, gu_rows, gu_k = (int(d) for d in gu_weights.shape)
+    if num_experts <= 0 or gu_rows <= 0 or gu_rows % 2 != 0 or gu_k != hidden:
+        raise ValueError(
+            f"mxfp8_inkling_moe: invalid gu_weights shape {list(gu_weights.shape)} "
+            f"for hidden={hidden}"
+        )
+    inner = gu_rows // 2
+    if inner % 32 != 0:
+        raise ValueError(f"mxfp8_inkling_moe: inner={inner} must be divisible by 32")
+    for label, tensor, expected_shape, allowed_dtypes in (
+        ("gu_scales", gu_scales, (num_experts, gu_rows, hidden // 32), (torch.uint8,)),
+        (
+            "dn_weights",
+            dn_weights,
+            (num_experts, hidden, inner),
+            (torch.uint8, torch.float8_e4m3fn),
+        ),
+        ("dn_scales", dn_scales, (num_experts, hidden, inner // 32), (torch.uint8,)),
+    ):
+        if not tensor.is_cuda or tensor.device != x.device:
+            raise ValueError(f"mxfp8_inkling_moe: {label} must be on {x.device}")
+        if tuple(int(d) for d in tensor.shape) != expected_shape:
+            raise ValueError(
+                f"mxfp8_inkling_moe: {label} shape {list(tensor.shape)} != {list(expected_shape)}"
+            )
+        if tensor.dtype not in allowed_dtypes:
+            raise ValueError(
+                f"mxfp8_inkling_moe: {label} dtype {tensor.dtype} not in {allowed_dtypes}"
+            )
     xc = x.contiguous()
-    num_tokens, hidden = int(xc.shape[0]), int(xc.shape[1])
-    top_k = int(expert_ids.shape[1])
-    inner = int(gu_weights.shape[1]) // 2
     out_t = (
         out
         if out is not None and out.is_contiguous()
@@ -4541,6 +4664,7 @@ def mxfp8_inkling_moe(
     if num_tokens == 0:
         if out is not None and out is not out_t:
             out.copy_(out_t)
+            return out
         return out_t
     gu_w = gu_weights.view(torch.uint8).contiguous()
     gu_s = gu_scales.contiguous()

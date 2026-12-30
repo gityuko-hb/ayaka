@@ -657,52 +657,56 @@ __global__ void nvfp4_inkling_moe_gu_kernel(
     const float* __restrict__ gu_denom,
     const int32_t* __restrict__ expert_ids,
     T* __restrict__ act_buf,
+    int64_t num_routes,
     int32_t top_k,
     int32_t hidden,
     int32_t inner,
     float gate_cap,
     float up_cap
 ) {
-    const int32_t route = blockIdx.y;
     const int32_t warp = threadIdx.x >> 5;
     const int32_t lane = threadIdx.x & 31;
     const int32_t r = blockIdx.x * WARPS_PER_BLOCK + warp;
     if (r >= inner) {
         return;
     }
-    const int32_t tok = route / top_k;
-    const int32_t e = expert_ids[route];
     const int32_t k_blks = hidden >> 4;
     const int64_t k_bytes = hidden >> 1;
-    const int64_t gate_row = static_cast<int64_t>(e) * (2 * inner) + (2 * r);
+    const float denom = gu_denom[0];
 
-    const T* x_row = x + static_cast<int64_t>(tok) * hidden;
-    const uint8_t* gb_row = gu_blocks + gate_row * k_bytes;
-    const uint8_t* ub_row = gb_row + k_bytes;
-    const uint8_t* gs_row = gu_scales + gate_row * k_blks;
-    const uint8_t* us_row = gs_row + k_blks;
+    for (int64_t route = static_cast<int64_t>(blockIdx.y); route < num_routes; route += gridDim.y) {
+        const int64_t tok = route / top_k;
+        const int32_t e = expert_ids[route];
+        const int64_t gate_row = static_cast<int64_t>(e) * (2 * static_cast<int64_t>(inner)) + (2 * r);
 
-    float g_acc = 0.0f;
-    float u_acc = 0.0f;
-    for (int32_t blk = lane; blk < k_blks; blk += 32) {
-        float xv[16];
-        load16_f32<T>(x_row + static_cast<int64_t>(blk) * 16, xv);
-        const uint2 gw = load_u2_safe(gb_row + static_cast<int64_t>(blk) * 8);
-        const uint2 uw = load_u2_safe(ub_row + static_cast<int64_t>(blk) * 8);
-        g_acc += dot16_nvfp4_f32(gw.x, gw.y, gs_row[blk], xv);
-        u_acc += dot16_nvfp4_f32(uw.x, uw.y, us_row[blk], xv);
-    }
+        const T* x_row = x + tok * hidden;
+        const uint8_t* gb_row = gu_blocks + gate_row * k_bytes;
+        const uint8_t* ub_row = gb_row + k_bytes;
+        const uint8_t* gs_row = gu_scales + gate_row * k_blks;
+        const uint8_t* us_row = gs_row + k_blks;
+
+        float g_acc = 0.0f;
+        float u_acc = 0.0f;
+        for (int32_t blk = lane; blk < k_blks; blk += 32) {
+            float xv[16];
+            load16_f32<T>(x_row + static_cast<int64_t>(blk) * 16, xv);
+            const uint2 gw = load_u2_safe(gb_row + static_cast<int64_t>(blk) * 8);
+            const uint2 uw = load_u2_safe(ub_row + static_cast<int64_t>(blk) * 8);
+            g_acc += dot16_nvfp4_f32(gw.x, gw.y, gs_row[blk], xv);
+            u_acc += dot16_nvfp4_f32(uw.x, uw.y, us_row[blk], xv);
+        }
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        g_acc += __shfl_down_sync(0xFFFFFFFFu, g_acc, off);
-        u_acc += __shfl_down_sync(0xFFFFFFFFu, u_acc, off);
-    }
-    if (lane == 0) {
-        const float outer = gu_amax[e] / gu_denom[0];
-        const float g = g_acc * outer;
-        const float u = u_acc * outer;
-        act_buf[static_cast<int64_t>(route) * inner + r] =
-            ayaka::from_float<T>(inkling_swiglu(g, u, gate_cap, up_cap));
+        for (int off = 16; off > 0; off >>= 1) {
+            g_acc += __shfl_down_sync(0xFFFFFFFFu, g_acc, off);
+            u_acc += __shfl_down_sync(0xFFFFFFFFu, u_acc, off);
+        }
+        if (lane == 0) {
+            const float outer = gu_amax[e] / denom;
+            const float g = g_acc * outer;
+            const float u = u_acc * outer;
+            act_buf[route * inner + r] =
+                ayaka::from_float<T>(inkling_swiglu(g, u, gate_cap, up_cap));
+        }
     }
 }
 
@@ -716,11 +720,11 @@ __global__ void nvfp4_inkling_moe_down_kernel(
     const int32_t* __restrict__ expert_ids,
     const float* __restrict__ route_weights,
     T* __restrict__ out,
+    int64_t num_tokens,
     int32_t top_k,
     int32_t hidden,
     int32_t inner
 ) {
-    const int32_t tok = blockIdx.y;
     const int32_t warp = threadIdx.x >> 5;
     const int32_t lane = threadIdx.x & 31;
     const int32_t row = blockIdx.x * WARPS_PER_BLOCK + warp;
@@ -730,33 +734,35 @@ __global__ void nvfp4_inkling_moe_down_kernel(
     const int32_t in_blks = inner >> 4;
     const int64_t in_bytes = inner >> 1;
     const float inv_denom = 1.0f / dn_denom[0];
-    float total = 0.0f;
 
-    for (int32_t j = 0; j < top_k; ++j) {
-        const int32_t route = tok * top_k + j;
-        const int32_t e = expert_ids[route];
-        const T* a_row = act_buf + static_cast<int64_t>(route) * inner;
-        const int64_t dn_row = static_cast<int64_t>(e) * hidden + row;
-        const uint8_t* db_row = dn_blocks + dn_row * in_bytes;
-        const uint8_t* ds_row = dn_scales + dn_row * in_blks;
+    for (int64_t tok = static_cast<int64_t>(blockIdx.y); tok < num_tokens; tok += gridDim.y) {
+        float total = 0.0f;
+        for (int32_t j = 0; j < top_k; ++j) {
+            const int64_t route = tok * top_k + j;
+            const int32_t e = expert_ids[route];
+            const T* a_row = act_buf + route * inner;
+            const int64_t dn_row = static_cast<int64_t>(e) * hidden + row;
+            const uint8_t* db_row = dn_blocks + dn_row * in_bytes;
+            const uint8_t* ds_row = dn_scales + dn_row * in_blks;
 
-        float acc = 0.0f;
-        for (int32_t blk = lane; blk < in_blks; blk += 32) {
-            float av[16];
-            load16_f32<T>(a_row + static_cast<int64_t>(blk) * 16, av);
-            const uint2 dw = load_u2_safe(db_row + static_cast<int64_t>(blk) * 8);
-            acc += dot16_nvfp4_f32(dw.x, dw.y, ds_row[blk], av);
-        }
+            float acc = 0.0f;
+            for (int32_t blk = lane; blk < in_blks; blk += 32) {
+                float av[16];
+                load16_f32<T>(a_row + static_cast<int64_t>(blk) * 16, av);
+                const uint2 dw = load_u2_safe(db_row + static_cast<int64_t>(blk) * 8);
+                acc += dot16_nvfp4_f32(dw.x, dw.y, ds_row[blk], av);
+            }
 #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+            for (int off = 16; off > 0; off >>= 1) {
+                acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+            }
+            if (lane == 0) {
+                total = fmaf(acc * (dn_amax[e] * inv_denom), route_weights[route], total);
+            }
         }
         if (lane == 0) {
-            total = fmaf(acc * (dn_amax[e] * inv_denom), route_weights[route], total);
+            out[tok * hidden + row] = ayaka::from_float<T>(total);
         }
-    }
-    if (lane == 0) {
-        out[static_cast<int64_t>(tok) * hidden + row] = ayaka::from_float<T>(total);
     }
 }
 
@@ -784,18 +790,20 @@ int32_t launch_nvfp4_inkling_moe(
     cudaStream_t st
 ) {
     constexpr int kWarps = 4;
-    const int32_t num_routes = num_tokens * top_k;
-    const dim3 gu_grid((inner + kWarps - 1) / kWarps, num_routes);
-    const dim3 dn_grid((hidden + kWarps - 1) / kWarps, num_tokens);
+    const int64_t num_routes = static_cast<int64_t>(num_tokens) * static_cast<int64_t>(top_k);
+    const uint32_t gu_grid_y = static_cast<uint32_t>(num_routes < 65535 ? num_routes : 65535);
+    const uint32_t dn_grid_y = static_cast<uint32_t>(num_tokens < 65535 ? num_tokens : 65535);
+    const dim3 gu_grid((inner + kWarps - 1) / kWarps, gu_grid_y);
+    const dim3 dn_grid((hidden + kWarps - 1) / kWarps, dn_grid_y);
     nvfp4_inkling_moe_gu_kernel<T, kWarps><<<gu_grid, kWarps * 32, 0, st>>>(
         reinterpret_cast<const T*>(x), gu_blocks, gu_scales, gu_amax, gu_denom,
         expert_ids, reinterpret_cast<T*>(act_buf),
-        top_k, hidden, inner, gate_cap, up_cap
+        num_routes, top_k, hidden, inner, gate_cap, up_cap
     );
     nvfp4_inkling_moe_down_kernel<T, kWarps><<<dn_grid, kWarps * 32, 0, st>>>(
         reinterpret_cast<const T*>(act_buf), dn_blocks, dn_scales, dn_amax, dn_denom,
         expert_ids, route_weights, reinterpret_cast<T*>(out),
-        top_k, hidden, inner
+        static_cast<int64_t>(num_tokens), top_k, hidden, inner
     );
     return cudaGetLastError() == cudaSuccess ? 0 : -3;
 }
