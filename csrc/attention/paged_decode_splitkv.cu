@@ -6,6 +6,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include "ayaka_arch.cuh"
 #include "ayaka_dtype.cuh"
 #include "ayaka_kernels.h"
 
@@ -35,6 +36,95 @@ __device__ __forceinline__ float load_kv_elem(
     return ayaka::load_as_f32(cache, idx, dtype);
 }
 
+template <int HEAD_DIM>
+__device__ __forceinline__ void stage1_arrive_and_reduce(
+    const float* __restrict__ partial_o,
+    const float* __restrict__ partial_m,
+    const float* __restrict__ partial_l,
+    int32_t* __restrict__ counters,
+    const float* __restrict__ sinks,
+    void* __restrict__ out,
+    int b,
+    int h,
+    int kv_len,
+    int32_t num_heads,
+    int32_t num_splits,
+    int32_t dtype,
+    int tid
+) {
+    __shared__ int s_arrived;
+    const int tile_id = b * static_cast<int>(gridDim.x) + static_cast<int>(blockIdx.x);
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        s_arrived = atomicAdd(&counters[tile_id], 1) + 1;
+    }
+    __syncthreads();
+    if (s_arrived != num_splits) {
+        return;
+    }
+    __threadfence();
+    if (tid == 0) {
+        counters[tile_id] = 0;
+    }
+    int64_t out_base = (static_cast<int64_t>(b) * num_heads + h) * HEAD_DIM;
+    if (kv_len <= 0) {
+        for (int d = tid; d < HEAD_DIM; d += kThreadsPerBlock) {
+            ayaka::store_from_f32(out, out_base + d, 0.0f, dtype);
+        }
+        return;
+    }
+    int64_t base_split = (static_cast<int64_t>(b) * num_heads + h) * num_splits;
+    __shared__ float s_mg;
+    __shared__ float s_inv_l;
+    __shared__ float s_sc[16];
+    if (tid == 0) {
+        float mg = -FLT_MAX;
+        for (int s = 0; s < num_splits; ++s) {
+            if (ayaka::ptx::ld_global_cg_f32(partial_l + base_split + s) > 0.0f) {
+                mg = fmaxf(mg, ayaka::ptx::ld_global_cg_f32(partial_m + base_split + s));
+            }
+        }
+        if (sinks != nullptr) {
+            mg = fmaxf(mg, sinks[h]);
+        }
+        float lg = 0.0f;
+        for (int s = 0; s < num_splits; ++s) {
+            float ls = ayaka::ptx::ld_global_cg_f32(partial_l + base_split + s);
+            float sc = 0.0f;
+            if (ls > 0.0f && mg > -FLT_MAX) {
+                sc = __expf(ayaka::ptx::ld_global_cg_f32(partial_m + base_split + s) - mg);
+                lg += ls * sc;
+            }
+            if (s < 16) {
+                s_sc[s] = sc;
+            }
+        }
+        if (sinks != nullptr && mg > -FLT_MAX) {
+            lg += __expf(sinks[h] - mg);
+        }
+        s_mg = mg;
+        s_inv_l = (lg > 0.0f) ? (1.0f / lg) : 0.0f;
+    }
+    __syncthreads();
+    float mg = s_mg;
+    float inv_l = s_inv_l;
+    for (int d = tid; d < HEAD_DIM; d += kThreadsPerBlock) {
+        float acc = 0.0f;
+        for (int s = 0; s < num_splits; ++s) {
+            float sc = (s < 16)
+                ? s_sc[s]
+                : ((ayaka::ptx::ld_global_cg_f32(partial_l + base_split + s) > 0.0f && mg > -FLT_MAX)
+                    ? __expf(ayaka::ptx::ld_global_cg_f32(partial_m + base_split + s) - mg)
+                    : 0.0f);
+            if (sc != 0.0f) {
+                acc += ayaka::ptx::ld_global_cg_f32(partial_o + (base_split + s) * HEAD_DIM + d) * sc;
+            }
+        }
+        ayaka::store_from_f32(out, out_base + d, acc * inv_l, dtype);
+    }
+}
+
 template <int HEAD_DIM, int LAYOUT, bool IS_FP8, bool WRITE_FINAL>
 __global__ void paged_decode_splitkv_stage1_kernel(
     const void* __restrict__ q,
@@ -46,6 +136,7 @@ __global__ void paged_decode_splitkv_stage1_kernel(
     float* __restrict__ partial_o,
     float* __restrict__ partial_m,
     float* __restrict__ partial_l,
+    int32_t* __restrict__ counters,
     void* __restrict__ out,
     int32_t num_heads,
     int32_t num_kv_heads,
@@ -83,6 +174,11 @@ __global__ void paged_decode_splitkv_stage1_kernel(
             float* po = partial_o + p_idx * HEAD_DIM;
             for (int d = tid; d < HEAD_DIM; d += kThreadsPerBlock) {
                 po[d] = 0.0f;
+            }
+            if (counters != nullptr) {
+                stage1_arrive_and_reduce<HEAD_DIM>(
+                    partial_o, partial_m, partial_l, counters, sinks, out,
+                    b, h, kv_len, num_heads, num_splits, dtype, tid);
             }
         }
         return;
@@ -228,6 +324,11 @@ __global__ void paged_decode_splitkv_stage1_kernel(
             }
             po[d] = acc;
         }
+        if (counters != nullptr) {
+            stage1_arrive_and_reduce<HEAD_DIM>(
+                partial_o, partial_m, partial_l, counters, sinks, out,
+                b, h, kv_len, num_heads, num_splits, dtype, tid);
+        }
     }
 }
 
@@ -311,6 +412,7 @@ __global__ void paged_decode_group_kernel(
     float* __restrict__ partial_o,
     float* __restrict__ partial_m,
     float* __restrict__ partial_l,
+    int32_t* __restrict__ counters,
     T* __restrict__ out,
     int32_t num_heads,
     int32_t num_kv_heads,
@@ -493,14 +595,17 @@ __global__ void paged_decode_group_kernel(
     __syncthreads();
 
     const float o_scale = IS_FP8 ? v_scale * kFp8Factor : 1.0f;
+    constexpr int kDimVec4 = HEAD_DIM / 4;
+    float4* po4_out = reinterpret_cast<float4*>(partial_o);
     #pragma unroll 1
-    for (int at = tid; at < heads * HEAD_DIM; at += kThreadsPerBlock) {
-        const int h = at / HEAD_DIM;
-        const int d = at % HEAD_DIM;
+    for (int at = tid; at < heads * kDimVec4; at += kThreadsPerBlock) {
+        const int h = at / kDimVec4;
+        const int d4 = at % kDimVec4;
+        const int d = d4 * 4;
         const int64_t head = first_out + h;
         float m = -FLT_MAX;
         float l = 0.0f;
-        float o = 0.0f;
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
         if (kv_len > 0) {
             #pragma unroll
             for (int w = 0; w < kWarpsPerBlock; ++w) {
@@ -513,18 +618,165 @@ __global__ void paged_decode_group_kernel(
             for (int w = 0; w < kWarpsPerBlock; ++w) {
                 const float weight = s_l[w][h] > 0.0f ? __expf(s_m[w][h] - m) : 0.0f;
                 l += s_l[w][h] * weight;
-                o += s_o[w][h][d] * weight;
+                o0 += s_o[w][h][d + 0] * weight;
+                o1 += s_o[w][h][d + 1] * weight;
+                o2 += s_o[w][h][d + 2] * weight;
+                o3 += s_o[w][h][d + 3] * weight;
             }
             l += with_sink ? __expf(sink - m) : 0.0f;
         }
         if (num_splits == 1) {
-            out[head * HEAD_DIM + d] = ayaka::from_float<T>(l > 0.0f ? o * o_scale / l : 0.0f);
+            const float inv = l > 0.0f ? o_scale / l : 0.0f;
+            T pack[4] = {
+                ayaka::from_float<T>(o0 * inv),
+                ayaka::from_float<T>(o1 * inv),
+                ayaka::from_float<T>(o2 * inv),
+                ayaka::from_float<T>(o3 * inv),
+            };
+            *reinterpret_cast<uint2*>(out + head * HEAD_DIM + d) = *reinterpret_cast<const uint2*>(pack);
         } else {
             const int64_t part = head * num_splits + split;
-            partial_o[part * HEAD_DIM + d] = o * o_scale;
-            if (d == 0) {
+            po4_out[part * kDimVec4 + d4] = make_float4(o0 * o_scale, o1 * o_scale, o2 * o_scale, o3 * o_scale);
+            if (d4 == 0) {
                 partial_m[part] = m;
                 partial_l[part] = l;
+            }
+        }
+    }
+
+    if (num_splits > 1 && counters != nullptr) {
+        __shared__ int s_arrived;
+        const int tile_id = b * static_cast<int>(gridDim.x) + static_cast<int>(blockIdx.x);
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) {
+            s_arrived = ayaka::ptx::atomic_add_acquire(&counters[tile_id], 1) + 1;
+        }
+        __syncthreads();
+        if (s_arrived != num_splits) {
+            return;
+        }
+        if (tid == 0) {
+            counters[tile_id] = 0;
+        }
+        if (kv_len <= 0) {
+            const T zero = ayaka::from_float<T>(0.0f);
+            for (int at = tid; at < heads * HEAD_DIM; at += kThreadsPerBlock) {
+                const int h = at / HEAD_DIM;
+                const int d = at % HEAD_DIM;
+                out[(first_out + h) * HEAD_DIM + d] = zero;
+            }
+            return;
+        }
+        // Reuse dead s_o[0..2] and s_l[0]: parallel load of all (pm, pl), then float4 ld.global.cg reduction.
+        constexpr int kDimVec4 = HEAD_DIM / 4;
+        if (num_splits <= HEAD_DIM) {
+            for (int idx = tid; idx < heads * num_splits; idx += kThreadsPerBlock) {
+                const int h = idx / num_splits;
+                const int s = idx % num_splits;
+                const int64_t p = (first_out + h) * num_splits + s;
+                s_o[1][h][s] = ayaka::ptx::ld_global_cg_f32(partial_m + p);
+                s_o[2][h][s] = ayaka::ptx::ld_global_cg_f32(partial_l + p);
+            }
+            __syncthreads();
+            if (tid < heads) {
+                const int h = tid;
+                float mg = -FLT_MAX;
+                for (int s = 0; s < num_splits; ++s) {
+                    if (s_o[2][h][s] > 0.0f) {
+                        mg = fmaxf(mg, s_o[1][h][s]);
+                    }
+                }
+                if (sinks != nullptr) {
+                    mg = fmaxf(mg, sinks[first_head + h]);
+                }
+                float lg = 0.0f;
+                for (int s = 0; s < num_splits; ++s) {
+                    const float ls = s_o[2][h][s];
+                    float sc = 0.0f;
+                    if (ls > 0.0f && mg > -FLT_MAX) {
+                        sc = __expf(s_o[1][h][s] - mg);
+                        lg += ls * sc;
+                    }
+                    s_o[0][h][s] = sc;
+                }
+                if (sinks != nullptr && mg > -FLT_MAX) {
+                    lg += __expf(sinks[first_head + h] - mg);
+                }
+                s_l[0][h] = (lg > 0.0f) ? (1.0f / lg) : 0.0f;
+            }
+            __syncthreads();
+            const float4* po4 = reinterpret_cast<const float4*>(partial_o);
+            #pragma unroll 1
+            for (int at = tid; at < heads * kDimVec4; at += kThreadsPerBlock) {
+                const int h = at / kDimVec4;
+                const int d4 = at % kDimVec4;
+                const int64_t head = first_out + h;
+                const int64_t base_split = head * num_splits;
+                const float inv_l = s_l[0][h];
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                for (int s = 0; s < num_splits; ++s) {
+                    const float sc = s_o[0][h][s];
+                    if (sc != 0.0f) {
+                        const float4 v = ayaka::ptx::ld_global_cg(po4 + (base_split + s) * kDimVec4 + d4);
+                        a0 += v.x * sc;
+                        a1 += v.y * sc;
+                        a2 += v.z * sc;
+                        a3 += v.w * sc;
+                    }
+                }
+                T pack[4] = {
+                    ayaka::from_float<T>(a0 * inv_l),
+                    ayaka::from_float<T>(a1 * inv_l),
+                    ayaka::from_float<T>(a2 * inv_l),
+                    ayaka::from_float<T>(a3 * inv_l),
+                };
+                *reinterpret_cast<uint2*>(out + head * HEAD_DIM + d4 * 4) = *reinterpret_cast<const uint2*>(pack);
+            }
+        } else {
+            if (tid < heads) {
+                const int h = tid;
+                const int64_t base_split = (first_out + h) * num_splits;
+                float mg = -FLT_MAX;
+                for (int s = 0; s < num_splits; ++s) {
+                    if (ayaka::ptx::ld_global_cg_f32(partial_l + base_split + s) > 0.0f) {
+                        mg = fmaxf(mg, ayaka::ptx::ld_global_cg_f32(partial_m + base_split + s));
+                    }
+                }
+                if (sinks != nullptr) {
+                    mg = fmaxf(mg, sinks[first_head + h]);
+                }
+                float lg = 0.0f;
+                for (int s = 0; s < num_splits; ++s) {
+                    const float ls = ayaka::ptx::ld_global_cg_f32(partial_l + base_split + s);
+                    if (ls > 0.0f && mg > -FLT_MAX) {
+                        lg += ls * __expf(ayaka::ptx::ld_global_cg_f32(partial_m + base_split + s) - mg);
+                    }
+                }
+                if (sinks != nullptr && mg > -FLT_MAX) {
+                    lg += __expf(sinks[first_head + h] - mg);
+                }
+                s_m[0][h] = mg;
+                s_l[0][h] = (lg > 0.0f) ? (1.0f / lg) : 0.0f;
+            }
+            __syncthreads();
+            #pragma unroll 1
+            for (int at = tid; at < heads * HEAD_DIM; at += kThreadsPerBlock) {
+                const int h = at / HEAD_DIM;
+                const int d = at % HEAD_DIM;
+                const int64_t head = first_out + h;
+                const int64_t base_split = head * num_splits;
+                const float mg = s_m[0][h];
+                const float inv_l = s_l[0][h];
+                float acc = 0.0f;
+                for (int s = 0; s < num_splits; ++s) {
+                    const float ls = ayaka::ptx::ld_global_cg_f32(partial_l + base_split + s);
+                    if (ls > 0.0f && mg > -FLT_MAX) {
+                        const float sc = __expf(ayaka::ptx::ld_global_cg_f32(partial_m + base_split + s) - mg);
+                        acc += ayaka::ptx::ld_global_cg_f32(partial_o + (base_split + s) * HEAD_DIM + d) * sc;
+                    }
+                }
+                out[head * HEAD_DIM + d] = ayaka::from_float<T>(acc * inv_l);
             }
         }
     }
@@ -610,6 +862,7 @@ struct GroupArgs {
     float* partial_o;
     float* partial_m;
     float* partial_l;
+    int32_t* counters;
     void* out;
     int32_t batch;
     int32_t num_heads;
@@ -637,7 +890,7 @@ void launch_group(const GroupArgs& a) {
     const dim3 grid(a.num_kv_heads * tiles, a.batch, a.num_splits);
     paged_decode_group_kernel<T, IS_FP8, HEAD_DIM, HEADS><<<grid, kThreadsPerBlock, 0, a.stream>>>(
         static_cast<const T*>(a.q), a.k_cache, a.v_cache, a.block_table, a.kv_lengths, a.sinks,
-        a.partial_o, a.partial_m, a.partial_l, static_cast<T*>(a.out),
+        a.partial_o, a.partial_m, a.partial_l, a.counters, static_cast<T*>(a.out),
         a.num_heads, a.num_kv_heads, a.layout, a.block_size, shift, a.max_blocks, a.num_splits,
         a.scale, a.k_scale, a.v_scale, a.window_size);
 }
@@ -711,6 +964,7 @@ void launch_splitkv(
     float* partial_o,
     float* partial_m,
     float* partial_l,
+    int32_t* counters,
     void* out,
     int32_t batch,
     int32_t num_heads,
@@ -730,14 +984,21 @@ void launch_splitkv(
         paged_decode_splitkv_stage1_kernel<HEAD_DIM, LAYOUT, IS_FP8, true>
             <<<grid, kThreadsPerBlock, 0, stream>>>(
                 q, k_cache, v_cache, block_table, kv_lengths, sinks,
-                partial_o, partial_m, partial_l, out,
+                partial_o, partial_m, partial_l, nullptr, out,
                 num_heads, num_kv_heads, block_size, max_blocks, 1,
+                dtype, scale, k_scale, v_scale, window_size);
+    } else if (counters != nullptr) {
+        paged_decode_splitkv_stage1_kernel<HEAD_DIM, LAYOUT, IS_FP8, false>
+            <<<grid, kThreadsPerBlock, 0, stream>>>(
+                q, k_cache, v_cache, block_table, kv_lengths, sinks,
+                partial_o, partial_m, partial_l, counters, out,
+                num_heads, num_kv_heads, block_size, max_blocks, num_splits,
                 dtype, scale, k_scale, v_scale, window_size);
     } else {
         paged_decode_splitkv_stage1_kernel<HEAD_DIM, LAYOUT, IS_FP8, false>
             <<<grid, kThreadsPerBlock, 0, stream>>>(
                 q, k_cache, v_cache, block_table, kv_lengths, sinks,
-                partial_o, partial_m, partial_l, out,
+                partial_o, partial_m, partial_l, nullptr, out,
                 num_heads, num_kv_heads, block_size, max_blocks, num_splits,
                 dtype, scale, k_scale, v_scale, window_size);
         dim3 red_grid(num_heads, batch, 1);
@@ -759,6 +1020,7 @@ int32_t dispatch_layout_fp8(
     float* partial_o,
     float* partial_m,
     float* partial_l,
+    int32_t* counters,
     void* out,
     int32_t batch,
     int32_t num_heads,
@@ -779,13 +1041,13 @@ int32_t dispatch_layout_fp8(
         if (is_fp8_cache) {
             launch_splitkv<HEAD_DIM, AYAKA_LAYOUT_NHD, true>(
                 q, k_cache, v_cache, block_table, kv_lengths, sinks,
-                partial_o, partial_m, partial_l, out,
+                partial_o, partial_m, partial_l, counters, out,
                 batch, num_heads, num_kv_heads, block_size, max_blocks, num_splits,
                 dtype, scale, k_scale, v_scale, window_size, stream);
         } else {
             launch_splitkv<HEAD_DIM, AYAKA_LAYOUT_NHD, false>(
                 q, k_cache, v_cache, block_table, kv_lengths, sinks,
-                partial_o, partial_m, partial_l, out,
+                partial_o, partial_m, partial_l, counters, out,
                 batch, num_heads, num_kv_heads, block_size, max_blocks, num_splits,
                 dtype, scale, k_scale, v_scale, window_size, stream);
         }
@@ -793,13 +1055,13 @@ int32_t dispatch_layout_fp8(
         if (is_fp8_cache) {
             launch_splitkv<HEAD_DIM, AYAKA_LAYOUT_HND, true>(
                 q, k_cache, v_cache, block_table, kv_lengths, sinks,
-                partial_o, partial_m, partial_l, out,
+                partial_o, partial_m, partial_l, counters, out,
                 batch, num_heads, num_kv_heads, block_size, max_blocks, num_splits,
                 dtype, scale, k_scale, v_scale, window_size, stream);
         } else {
             launch_splitkv<HEAD_DIM, AYAKA_LAYOUT_HND, false>(
                 q, k_cache, v_cache, block_table, kv_lengths, sinks,
-                partial_o, partial_m, partial_l, out,
+                partial_o, partial_m, partial_l, counters, out,
                 batch, num_heads, num_kv_heads, block_size, max_blocks, num_splits,
                 dtype, scale, k_scale, v_scale, window_size, stream);
         }
@@ -813,7 +1075,7 @@ int32_t dispatch_layout_fp8(
 
 extern "C" {
 
-AYAKA_API int32_t ayaka_paged_decode_splitkv(
+AYAKA_API int32_t ayaka_paged_decode_splitkv_ex(
     const void* q,
     const void* k_cache,
     const void* v_cache,
@@ -823,6 +1085,7 @@ AYAKA_API int32_t ayaka_paged_decode_splitkv(
     float* partial_o,
     float* partial_m,
     float* partial_l,
+    int32_t* counters,
     void* out,
     int32_t batch,
     int32_t num_heads,
@@ -854,12 +1117,12 @@ AYAKA_API int32_t ayaka_paged_decode_splitkv(
         return -1;
     }
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
-    const GroupArgs groups{q, k_cache, v_cache, block_table, kv_lengths, sinks, partial_o, partial_m, partial_l, out,
-                           batch, num_heads, num_kv_heads, layout, block_size, max_blocks, num_splits,
+    const GroupArgs groups{q, k_cache, v_cache, block_table, kv_lengths, sinks, partial_o, partial_m, partial_l,
+                           counters, out, batch, num_heads, num_kv_heads, layout, block_size, max_blocks, num_splits,
                            scale, k_scale, v_scale, window_size, cu_stream};
     if ((layout == AYAKA_LAYOUT_NHD || layout == AYAKA_LAYOUT_HND) &&
         launch_groups(groups, head_dim, dtype, is_fp8_cache != 0)) {
-        if (num_splits > 1) {
+        if (num_splits > 1 && counters == nullptr) {
             launch_reduce(groups, head_dim, dtype);
         }
         return cudaGetLastError() == cudaSuccess ? 0 : -3;
@@ -868,30 +1131,64 @@ AYAKA_API int32_t ayaka_paged_decode_splitkv(
         case 64:
             return dispatch_layout_fp8<64>(
                 q, k_cache, v_cache, block_table, kv_lengths, sinks,
-                partial_o, partial_m, partial_l, out,
+                partial_o, partial_m, partial_l, counters, out,
                 batch, num_heads, num_kv_heads, block_size, max_blocks, num_splits,
                 layout, dtype, is_fp8_cache, scale, k_scale, v_scale, window_size, cu_stream);
         case 128:
             return dispatch_layout_fp8<128>(
                 q, k_cache, v_cache, block_table, kv_lengths, sinks,
-                partial_o, partial_m, partial_l, out,
+                partial_o, partial_m, partial_l, counters, out,
                 batch, num_heads, num_kv_heads, block_size, max_blocks, num_splits,
                 layout, dtype, is_fp8_cache, scale, k_scale, v_scale, window_size, cu_stream);
         case 192:
             return dispatch_layout_fp8<192>(
                 q, k_cache, v_cache, block_table, kv_lengths, sinks,
-                partial_o, partial_m, partial_l, out,
+                partial_o, partial_m, partial_l, counters, out,
                 batch, num_heads, num_kv_heads, block_size, max_blocks, num_splits,
                 layout, dtype, is_fp8_cache, scale, k_scale, v_scale, window_size, cu_stream);
         case 256:
             return dispatch_layout_fp8<256>(
                 q, k_cache, v_cache, block_table, kv_lengths, sinks,
-                partial_o, partial_m, partial_l, out,
+                partial_o, partial_m, partial_l, counters, out,
                 batch, num_heads, num_kv_heads, block_size, max_blocks, num_splits,
                 layout, dtype, is_fp8_cache, scale, k_scale, v_scale, window_size, cu_stream);
         default:
             return -2;
     }
+}
+
+AYAKA_API int32_t ayaka_paged_decode_splitkv(
+    const void* q,
+    const void* k_cache,
+    const void* v_cache,
+    const int32_t* block_table,
+    const int32_t* kv_lengths,
+    const float* sinks,
+    float* partial_o,
+    float* partial_m,
+    float* partial_l,
+    void* out,
+    int32_t batch,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t block_size,
+    int32_t max_blocks,
+    int32_t num_splits,
+    int32_t layout,
+    int32_t dtype,
+    int32_t is_fp8_cache,
+    float scale,
+    float k_scale,
+    float v_scale,
+    int32_t window_size,
+    void* stream
+) {
+    return ayaka_paged_decode_splitkv_ex(
+        q, k_cache, v_cache, block_table, kv_lengths, sinks,
+        partial_o, partial_m, partial_l, nullptr, out,
+        batch, num_heads, num_kv_heads, head_dim, block_size, max_blocks, num_splits,
+        layout, dtype, is_fp8_cache, scale, k_scale, v_scale, window_size, stream);
 }
 
 }  // extern "C"

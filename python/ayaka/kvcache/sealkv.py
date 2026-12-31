@@ -1099,6 +1099,7 @@ class SealKVPool:
         self._spec = spec
         self._num_raw_blocks = num_raw_blocks
         self._num_sealed_blocks = num_sealed_blocks
+        self._split_counters: dict[tuple[int, int, int], Tensor] = {}
         self._sphere_blocks = 0
 
         raw_dtype = spec.dtype.torch_dtype
@@ -1992,17 +1993,27 @@ class SealKVPool:
                 if self._sphere_blocks:
                     bt = self._rank_sealed(layer_id, buf, q_c, bt, lens, graph_mode=graph_mode)
                 po, pm, pl = partial_o, partial_m, partial_l
-                if num_splits > 1 and (po is None or pm is None or pl is None):
+                cnt: Tensor | None = None
+                if num_splits > 1:
                     batch, heads, dim = int(q_c.shape[0]), int(q_c.shape[1]), int(q_c.shape[2])
-                    po = torch.empty(
-                        (batch, heads, num_splits, dim), dtype=torch.float32, device=q_c.device
-                    )
-                    pm = torch.empty(
-                        (batch, heads, num_splits), dtype=torch.float32, device=q_c.device
-                    )
-                    pl = torch.empty(
-                        (batch, heads, num_splits), dtype=torch.float32, device=q_c.device
-                    )
+                    if po is None or pm is None or pl is None:
+                        po = torch.empty(
+                            (batch, heads, num_splits, dim), dtype=torch.float32, device=q_c.device
+                        )
+                        pm = torch.empty(
+                            (batch, heads, num_splits), dtype=torch.float32, device=q_c.device
+                        )
+                        pl = torch.empty(
+                            (batch, heads, num_splits), dtype=torch.float32, device=q_c.device
+                        )
+                    cnt_key = (int(q_c.device.index or 0), batch, heads)
+                    cnt = self._split_counters.get(cnt_key)
+                    if cnt is None and not torch.cuda.is_current_stream_capturing():
+                        fresh_cnt = torch.zeros(
+                            (batch * heads,), dtype=torch.int32, device=q_c.device
+                        )
+                        self._split_counters[cnt_key] = fresh_cnt
+                        cnt = fresh_cnt
                 cuda_kernels.sealkv_paged_decode_splitkv(
                     q_c,
                     buf.raw_k,
@@ -2025,6 +2036,7 @@ class SealKVPool:
                     partial_l=pl,
                     out_m=out_m,
                     out_l=out_l,
+                    counters=cnt,
                 )
                 return
 

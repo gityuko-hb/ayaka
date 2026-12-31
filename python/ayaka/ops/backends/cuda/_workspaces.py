@@ -9,15 +9,45 @@ from __future__ import annotations
 
 import torch
 
-__all__ = ["clear_split_workspaces", "split_workspace"]
+__all__ = ["clear_split_workspaces", "counter_workspace", "split_workspace"]
 
 #: Per device index and stream handle.
 _split_workspaces: dict[tuple[int, int], torch.Tensor] = {}
+#: Dedicated zeroed int32 counter buffers per (device index, stream handle).
+#: Every entry holds ONLY self-resetting atomic counters (never overwritten with partial sums),
+#: so a pre-allocated buffer can be reused inside CUDA Graph capture with zero cudaMemsetAsync.
+_counter_workspaces: dict[tuple[int, int], torch.Tensor] = {}
+#: Replaced buffers kept alive so previously captured CUDA Graphs never hit use-after-free.
+_retired_workspaces: list[torch.Tensor] = []
 
 
 def clear_split_workspaces() -> None:
     """Release the scratch memory. Work that is still queued on its stream keeps it valid."""
     _split_workspaces.clear()
+    _counter_workspaces.clear()
+    _retired_workspaces.clear()
+
+
+def counter_workspace(device: torch.device, stream: int, count: int) -> torch.Tensor:
+    """At least ``count`` zeroed ``int32`` counters for ``stream``.
+
+    If a large-enough counter buffer already exists for ``(device, stream)`` before CUDA Graph
+    capture begins, it is reused directly with zero ``cudaMemsetAsync`` inside the graph (every
+    kernel resets its counters to 0 before returning). If no pre-allocated buffer fits during
+    capture, a capture-local zeroed tensor is returned and not cached.
+    """
+    key = (device.index, stream)
+    found = _counter_workspaces.get(key)
+    if found is not None and found.numel() >= count:
+        return found
+    if torch.cuda.is_current_stream_capturing():
+        return torch.zeros((count,), dtype=torch.int32, device=device)
+    if found is not None:
+        _retired_workspaces.append(found)
+    alloc = max(count, 256)
+    fresh = torch.zeros((alloc,), dtype=torch.int32, device=device)
+    _counter_workspaces[key] = fresh
+    return fresh
 
 
 def split_workspace(
