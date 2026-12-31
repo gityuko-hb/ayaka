@@ -1206,6 +1206,24 @@ AYAKA_API int32_t ayaka_fused_silu_and_mul(
     void* stream
 );
 
+/* Philox-4x32-10, counter (position low, position high, stream_id, sequence).
+ * All arrays are contiguous on the current device. sequences is int32 or int64.
+ * out receives the high 24 bits of word zero scaled by 2^-24. */
+AYAKA_API int32_t ayaka_sampling_uniform(
+    const int64_t* seeds, const int64_t* positions, const void* sequences, float* out,
+    int32_t rows, int32_t sequence_bytes, int32_t stream_id, void* stream
+);
+
+/* Canonically sorted, temperature-scaled float logits and int64 token ids [rows,vocab].
+ * Parameters and out are contiguous [rows]. u is supplied by the caller, in [0,1).
+ * Workspace holds rows * (ceil(vocab/1024) + 2) doubles. Max vocab is 262144.
+ * Optional logprobs is float [rows,vocab] in token order. Buffers must be disjoint. */
+AYAKA_API int32_t ayaka_fused_sample(
+    const float* sorted, const int64_t* ids, const float* temperature, const int32_t* top_k,
+    const float* top_p, const float* min_p, const float* u, int64_t* out, float* logprobs,
+    double* workspace, int32_t rows, int32_t vocab, void* stream
+);
+
 AYAKA_API int32_t ayaka_fused_argmax(
     const void* logits,
     int64_t* out,

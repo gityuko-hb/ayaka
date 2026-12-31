@@ -48,4 +48,5 @@ def load() -> BackendFamilies:
         "kvcache": kvcache,
         "norm": norm,
         "relative_attention": relative_attention,
+        "sampling": kernels.load_sampling(),
     }
