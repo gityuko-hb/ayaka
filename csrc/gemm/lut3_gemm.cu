@@ -20,6 +20,7 @@
 
 #include "ayaka_dtype.cuh"
 #include "ayaka_kernels.h"
+#include "packed_gemm.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -27,6 +28,8 @@
 #include <stdint.h>
 
 namespace {
+
+using namespace ayaka::packed;
 
 constexpr int kWarpSize = 32;
 constexpr int kWarpsPerBlock = 4;
@@ -61,102 +64,6 @@ __device__ __forceinline__ void extract_4pairs_3bit(
     p2 = (t_in_grp < 3) ? __funnelshift_r(w1, w2, 16 + s6) : (w2 >> 2);
     p3 = w2 >> (8 + s6);
 }
-
-template <typename T>
-__device__ __forceinline__ uint32_t pack_two_half(float v0, float v1);
-
-template <>
-__device__ __forceinline__ uint32_t pack_two_half<__nv_bfloat16>(float v0, float v1) {
-    __nv_bfloat162 p = __floats2bfloat162_rn(v0, v1);
-    return *reinterpret_cast<const uint32_t*>(&p);
-}
-
-template <>
-__device__ __forceinline__ uint32_t pack_two_half<__half>(float v0, float v1) {
-    __half2 p = __floats2half2_rn(v0, v1);
-    return *reinterpret_cast<const uint32_t*>(&p);
-}
-
-template <typename T>
-__device__ __forceinline__ void mma_m16n8k16(
-    float& d0, float& d1, float& d2, float& d3,
-    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
-    uint32_t b0, uint32_t b1
-);
-
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-template <>
-__device__ __forceinline__ void mma_m16n8k16<__nv_bfloat16>(
-    float& d0, float& d1, float& d2, float& d3,
-    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
-    uint32_t b0, uint32_t b1
-) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
-    );
-}
-
-template <>
-__device__ __forceinline__ void mma_m16n8k16<__half>(
-    float& d0, float& d1, float& d2, float& d3,
-    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
-    uint32_t b0, uint32_t b1
-) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
-    );
-}
-#else
-template <>
-__device__ __forceinline__ void mma_m16n8k16<__nv_bfloat16>(
-    float&, float&, float&, float&, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t
-) {}
-template <>
-__device__ __forceinline__ void mma_m16n8k16<__half>(
-    float&, float&, float&, float&, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t
-) {}
-#endif
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-__device__ __forceinline__ void cp_async_cg_16(
-    void* smem_ptr, const void* gmem_ptr, bool valid
-) {
-    const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    const int src_bytes = valid ? 16 : 0;
-    asm volatile(
-        "cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-        :
-        : "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes)
-    );
-}
-
-__device__ __forceinline__ void cp_async_ca_4(
-    void* smem_ptr, const void* gmem_ptr, bool valid
-) {
-    const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    const int src_bytes = valid ? 4 : 0;
-    asm volatile(
-        "cp.async.ca.shared.global [%0], [%1], 4, %2;\n"
-        :
-        : "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes)
-    );
-}
-
-__device__ __forceinline__ void cp_async_commit() {
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
-}
-
-template <int N_WAIT>
-__device__ __forceinline__ void cp_async_wait() {
-    asm volatile("cp.async.wait_group %0;\n" :: "n"(N_WAIT) : "memory");
-}
-#endif
 
 /*
  * High-Occupancy SM80+ Tensor Core W3A16 GEMM with cp.async 2-Stage Double Buffering.
@@ -267,7 +174,7 @@ __global__ void lut3_mma_cpasync_kernel(
             const void* src = valid
                 ? static_cast<const void*>(x + static_cast<int64_t>(gm) * K + k_base + (vc << 3))
                 : static_cast<const void*>(x);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if AYAKA_HAS_SM80
             cp_async_cg_16(dst, src, valid);
 #else
             *reinterpret_cast<uint4*>(dst) = valid
@@ -295,7 +202,7 @@ __global__ void lut3_mma_cpasync_kernel(
                               qweight + static_cast<int64_t>(gn) * words_per_row + kb0 * 3 + (vec << 2)
                           )
                         : static_cast<const void*>(qweight);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if AYAKA_HAS_SM80
                     cp_async_cg_16(dst, src, valid);
 #else
                     *reinterpret_cast<uint4*>(dst) = valid
@@ -315,7 +222,7 @@ __global__ void lut3_mma_cpasync_kernel(
                 const void* src = valid
                     ? static_cast<const void*>(qw_row_ptr + wi)
                     : static_cast<const void*>(qweight);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if AYAKA_HAS_SM80
                 cp_async_ca_4(dst, src, valid);
 #else
                 *reinterpret_cast<uint32_t*>(dst) = valid
@@ -324,7 +231,7 @@ __global__ void lut3_mma_cpasync_kernel(
 #endif
             }
         }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if AYAKA_HAS_SM80
         cp_async_commit();
 #endif
     };
@@ -336,7 +243,7 @@ __global__ void lut3_mma_cpasync_kernel(
 
     for (int stage = 0; stage < num_stages; ++stage) {
         const int buf = stage & 1;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if AYAKA_HAS_SM80
         cp_async_wait<0>();
 #endif
         // Single barrier per stage: makes `buf` visible AND ensures all warps
