@@ -8,7 +8,9 @@ from ayaka.ops.backends.torch import linear as reference
 
 __all__ = ["CudaLinearOps"]
 
-_ROWS = 16
+# Eight rows bound padding on single-token decode while keeping a typical
+# verification window in one projection. Use the same width for prefill.
+_ROWS = 8
 
 
 class CudaLinearOps:
