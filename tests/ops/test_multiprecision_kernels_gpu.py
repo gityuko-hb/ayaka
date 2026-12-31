@@ -353,6 +353,91 @@ def test_int4_gemv_gpu(
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("m_dim", [1, 3, 4])
+@pytest.mark.parametrize("n_dim", [1, 6, 259, 264])
+@pytest.mark.parametrize(
+    ("packing", "zeros"),
+    [("packed_k", None), ("packed_k", "bytes"), ("packed_k", "nibbles"), ("marlin", None)],
+)
+def test_int4_gemv_takes_any_number_of_rows_gpu(
+    m_dim: int, n_dim: int, packing: str, zeros: str | None
+) -> None:
+    """Blocks cover 16 rows or 64 columns: the last one is partly empty here."""
+    if not torch.cuda.is_available() or not kernels.is_available():
+        pytest.skip("CUDA or native library unavailable")
+    torch.manual_seed(n_dim)
+    k_dim, group_size = 1536, 64  # one and a half steps of a warp
+    groups = k_dim // group_size
+    x = torch.randn(m_dim, k_dim, dtype=torch.bfloat16, device="cuda")
+    qw = _pack_u4_k(torch.randint(0, 16, (n_dim, k_dim), device="cuda", dtype=torch.uint8))
+    sc = (torch.rand(n_dim, groups, device="cuda") * 0.05 + 0.01).to(torch.bfloat16)
+    zp: Any = None
+    if zeros is not None:
+        zp = torch.randint(0, 16, (n_dim, groups), device="cuda", dtype=torch.uint8)
+    if zeros == "nibbles":
+        zp = _pack_u4_k(zp)
+    ref_w = dequantize_w4a16(
+        qw,
+        sc,
+        zp,
+        group_size=group_size,
+        packing="packed_k",
+        symmetric=zp is None,
+        zp_offset=0,
+        dtype=torch.float32,
+    )
+    if packing == "marlin":
+        qw, sc, _ = repack_w4a16_tensors(qw, sc, None, packing="packed_k")
+
+    def run(source: Any, target: Any) -> bool:
+        return kernels.int4_gemv(
+            source,
+            qw,
+            sc,
+            zp,
+            None,
+            target,
+            group_size=group_size,
+            packing=packing,
+            symmetric=zp is None,
+        )
+
+    guarded = torch.full((m_dim * n_dim + 64,), 7.0, dtype=x.dtype, device="cuda")
+    out = guarded[: m_dim * n_dim].view(m_dim, n_dim)
+    assert run(x, out) is True
+    ref = functional.linear(x.float(), ref_w).to(x.dtype)
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+    assert bool((guarded[m_dim * n_dim :] == 7.0).all())  # nothing written past the last row
+
+    shifted = torch.empty(m_dim * k_dim + 1, dtype=x.dtype, device="cuda")[1:]
+    assert run(shifted.view(m_dim, k_dim), out) is False  # not aligned for 16-byte reads
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("packing", ["packed_k", "marlin"])
+def test_int4_gemv_replays_in_a_cuda_graph_gpu(packing: str) -> None:
+    if not torch.cuda.is_available() or not kernels.is_available():
+        pytest.skip("CUDA or native library unavailable")
+    torch.manual_seed(5)
+    x = torch.randn(2, 1024, dtype=torch.bfloat16, device="cuda")
+    qw = _pack_u4_k(torch.randint(0, 16, (320, 1024), device="cuda", dtype=torch.uint8))
+    sc = (torch.rand(320, 8, device="cuda") * 0.05 + 0.01).to(x.dtype)
+    if packing == "marlin":
+        qw, sc, _ = repack_w4a16_tensors(qw, sc, None, packing="packed_k")
+    captured = torch.empty(2, 320, dtype=x.dtype, device="cuda")
+    eager = torch.empty_like(captured)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        assert kernels.int4_gemv(x, qw, sc, None, None, captured, packing=packing)
+    for _ in range(10):
+        x.normal_()
+        graph.replay()
+        assert kernels.int4_gemv(x, qw, sc, None, None, eager, packing=packing)
+        torch.testing.assert_close(captured, eager, atol=0.0, rtol=0.0)
+
+
+@pytest.mark.gpu
 @pytest.mark.parametrize("m_dim", [1, 2, 3, 4, 8, 20])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("with_bias", [False, True])

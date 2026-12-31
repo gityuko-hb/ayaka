@@ -6,9 +6,11 @@
  *
  * Supports:
  *   - packed_k ([N, K/8] int32, scales [N, K/G], optional u8 [N, K/G] or i32 [N, K/G/8] zeros):
- *     uint4 loads 32 INT4 weights/lane = 1,024 weights/warp/step (all in 1 group when G % 32 == 0).
+ *     a warp takes 4 rows and 1,024 weights of each per step, so the rows share one read of x.
  *   - marlin / gptq coalesced-N ([K/8, N] int32, scales [K/G, N], optional i32 [K/G, N/8] zeros):
- *     2D block (BN=64, BK_WORKERS=4) with coalesced N loads and in-block shared-memory reduction.
+ *     a thread takes 4 neighbouring columns; 8 threads split K and add up in shared memory.
+ *
+ * x is read 16 bytes at a time and must be aligned to that.
  */
 
 #include <cuda_bf16.h>
@@ -69,58 +71,147 @@ __device__ __forceinline__ float f_to_act<float>(float v) {
     return v;
 }
 
-// Dot product of 8 sequential 4-bit unsigned weights in `w` (minus `zp`) with 8 activations `x[0..7]`.
+// Two 16-bit activations of one word.
 template <typename ActT>
-__device__ __forceinline__ float dot8_int4(uint32_t w, const __half2 bias_h2, const ActT* x8) {
-    const uint32_t p0 = lop3_u4_to_f16x2(w);
-    const uint32_t p1 = lop3_u4_to_f16x2(w >> 4);
-    const uint32_t p2 = lop3_u4_to_f16x2(w >> 8);
-    const uint32_t p3 = lop3_u4_to_f16x2(w >> 12);
+__device__ __forceinline__ float2 pair_to_f(uint32_t pair);
 
-    const float2 q04 = __half22float2(__hsub2(*reinterpret_cast<const __half2*>(&p0), bias_h2));
-    const float2 q15 = __half22float2(__hsub2(*reinterpret_cast<const __half2*>(&p1), bias_h2));
-    const float2 q26 = __half22float2(__hsub2(*reinterpret_cast<const __half2*>(&p2), bias_h2));
-    const float2 q37 = __half22float2(__hsub2(*reinterpret_cast<const __half2*>(&p3), bias_h2));
+template <>
+__device__ __forceinline__ float2 pair_to_f<__nv_bfloat16>(uint32_t pair) {
+    return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pair));
+}
 
-    float acc = q04.x * act_to_f(x8[0]);
-    acc = fmaf(q15.x, act_to_f(x8[1]), acc);
-    acc = fmaf(q26.x, act_to_f(x8[2]), acc);
-    acc = fmaf(q37.x, act_to_f(x8[3]), acc);
-    acc = fmaf(q04.y, act_to_f(x8[4]), acc);
-    acc = fmaf(q15.y, act_to_f(x8[5]), acc);
-    acc = fmaf(q26.y, act_to_f(x8[6]), acc);
-    acc = fmaf(q37.y, act_to_f(x8[7]), acc);
+template <>
+__device__ __forceinline__ float2 pair_to_f<__half>(uint32_t pair) {
+    return __half22float2(*reinterpret_cast<const __half2*>(&pair));
+}
+
+// Eight consecutive activations. `src` must be aligned to 16 bytes.
+template <typename ActT>
+__device__ __forceinline__ void load_x8(const ActT* src, float (&v)[8]) {
+    const uint4 raw = *reinterpret_cast<const uint4*>(src);
+    const float2 a = pair_to_f<ActT>(raw.x);
+    const float2 b = pair_to_f<ActT>(raw.y);
+    const float2 c = pair_to_f<ActT>(raw.z);
+    const float2 d = pair_to_f<ActT>(raw.w);
+    v[0] = a.x; v[1] = a.y; v[2] = b.x; v[3] = b.y;
+    v[4] = c.x; v[5] = c.y; v[6] = d.x; v[7] = d.y;
+}
+
+template <>
+__device__ __forceinline__ void load_x8<float>(const float* src, float (&v)[8]) {
+    const float4 lo = reinterpret_cast<const float4*>(src)[0];
+    const float4 hi = reinterpret_cast<const float4*>(src)[1];
+    v[0] = lo.x; v[1] = lo.y; v[2] = lo.z; v[3] = lo.w;
+    v[4] = hi.x; v[5] = hi.y; v[6] = hi.z; v[7] = hi.w;
+}
+
+// The eight weights of `w` minus the zero point; `bias_h2` holds 1024 + zero point twice.
+__device__ __forceinline__ void unpack8(uint32_t w, const __half2 bias_h2, float (&q)[8]) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t pair = lop3_u4_to_f16x2(w >> (4 * i));
+        const float2 v = __half22float2(__hsub2(*reinterpret_cast<const __half2*>(&pair), bias_h2));
+        q[i] = v.x;
+        q[i + 4] = v.y;
+    }
+}
+
+__device__ __forceinline__ float dot8(const float (&q)[8], const float (&x)[8]) {
+    float acc = q[0] * x[0];
+#pragma unroll
+    for (int i = 1; i < 8; ++i) {
+        acc = fmaf(q[i], x[i], acc);
+    }
     return acc;
 }
 
-// Dot product of 32 sequential 4-bit weights (1 uint4 = 4 int32 words) with 32 activations.
-template <typename ActT>
-__device__ __forceinline__ float dot32_int4(uint4 w4, float zp, const ActT* x32) {
-    const __half2 bias_h2 = __float2half2_rn(1024.0f + zp);
-    float acc = dot8_int4<ActT>(w4.x, bias_h2, x32);
-    acc += dot8_int4<ActT>(w4.y, bias_h2, x32 + 8);
-    acc += dot8_int4<ActT>(w4.z, bias_h2, x32 + 16);
-    acc += dot8_int4<ActT>(w4.w, bias_h2, x32 + 24);
-    return acc;
-}
+// Where a packed_k row keeps its zero points.
+enum ZeroPoints { kSymmetric, kBytes, kNibbles };
 
-template <int ZpMode>
-__device__ __forceinline__ float load_packed_k_zp(
-    const void* qzeros, int64_t row, int32_t g, int32_t num_groups, int32_t zp_offset
-) {
-    if constexpr (ZpMode == 0) {
+template <typename ActT>
+struct PackedRow {
+    const int32_t* weights;
+    const ActT* scales;
+    const void* zeros;
+};
+
+template <ZeroPoints ZP>
+__device__ __forceinline__ float zero_point(const void* zeros, int32_t g, int32_t zp_offset) {
+    if constexpr (ZP == kSymmetric) {
         return 8.0f;
-    } else if constexpr (ZpMode == 1) {
-        // uint8 [N, num_groups]
-        const auto* zp = reinterpret_cast<const uint8_t*>(qzeros);
-        return static_cast<float>(static_cast<int32_t>(zp[row * num_groups + g]) + zp_offset);
+    } else if constexpr (ZP == kBytes) {
+        return static_cast<float>(static_cast<int32_t>(static_cast<const uint8_t*>(zeros)[g]) + zp_offset);
     } else {
-        // int32 [N, num_groups / 8]
-        const auto* zp = reinterpret_cast<const uint32_t*>(qzeros);
-        const int32_t z_cols = num_groups >> 3;
-        const uint32_t word = zp[row * z_cols + (g >> 3)];
-        const int32_t nib = static_cast<int32_t>((word >> ((g & 7) << 2)) & 0xFu);
-        return static_cast<float>(nib + zp_offset);
+        const uint32_t word = static_cast<const uint32_t*>(zeros)[g >> 3];
+        return static_cast<float>(static_cast<int32_t>((word >> ((g & 7) << 2)) & 0xFu) + zp_offset);
+    }
+}
+
+// acc[r][m] = row r times vector m, summed over the warp. A lane takes 32 weights of every row per step.
+template <ZeroPoints ZP, int ROWS, int M, typename ActT>
+__device__ __forceinline__ void packed_rows_dot(
+    const PackedRow<ActT> (&rows)[ROWS],
+    const ActT* x,
+    int64_t x_stride,
+    int32_t k_dim,
+    int32_t group_size,
+    int32_t zp_offset,
+    int32_t lane,
+    float (&acc)[ROWS][M]
+) {
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            acc[r][m] = 0.0f;
+        }
+    }
+    for (int32_t k = lane * 32; k < k_dim; k += 1024) {
+        const int32_t g = k / group_size;
+        uint4 words[ROWS];
+        __half2 bias_h2[ROWS];
+        float dot[ROWS][M];
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            words[r] = *reinterpret_cast<const uint4*>(rows[r].weights + (k >> 3));
+            bias_h2[r] = __float2half2_rn(1024.0f + zero_point<ZP>(rows[r].zeros, g, zp_offset));
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float q[ROWS][8];
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+                const uint32_t w = j == 0 ? words[r].x : j == 1 ? words[r].y : j == 2 ? words[r].z : words[r].w;
+                unpack8(w, bias_h2[r], q[r]);
+            }
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                float x8[8];
+                load_x8<ActT>(x + m * x_stride + k + 8 * j, x8);
+#pragma unroll
+                for (int r = 0; r < ROWS; ++r) {
+                    dot[r][m] = j == 0 ? dot8(q[r], x8) : dot[r][m] + dot8(q[r], x8);
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            const float sc = act_to_f(rows[r].scales[g]);
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                acc[r][m] = fmaf(dot[r][m], sc, acc[r][m]);
+            }
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                acc[r][m] += __shfl_down_sync(0xFFFFFFFFu, acc[r][m], off);
+            }
+        }
     }
 }
 
@@ -128,7 +219,10 @@ __device__ __forceinline__ float load_packed_k_zp(
 // packed_k GEMV (M=1..4): qweight [N, K/8] int32, scales [N, K/G] ActT
 // =========================================================================
 
-template <typename ActT, int WARPS_PER_BLOCK, int M, int ZpMode>
+constexpr int kWarps = 4;
+constexpr int kRowsPerWarp = 4;
+
+template <typename ActT, int M, ZeroPoints ZP>
 __global__ void int4_packed_k_gemv_kernel(
     const ActT* __restrict__ x,
     const int32_t* __restrict__ qweight,
@@ -141,46 +235,36 @@ __global__ void int4_packed_k_gemv_kernel(
     int32_t group_size,
     int32_t zp_offset
 ) {
-    const int32_t warp = threadIdx.x >> 5;
     const int32_t lane = threadIdx.x & 31;
-    const int32_t row = blockIdx.x * WARPS_PER_BLOCK + warp;
-    if (row >= n_dim) {
+    const int32_t row0 = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * kRowsPerWarp;
+    if (row0 >= n_dim) {
         return;
     }
-    const int32_t k_words = k_dim >> 3;
     const int32_t num_groups = k_dim / group_size;
-    const int32_t* w_row = qweight + static_cast<int64_t>(row) * k_words;
-    const ActT* s_row = scales + static_cast<int64_t>(row) * num_groups;
+    const int64_t zero_bytes = ZP == kBytes ? num_groups : (num_groups >> 3) * 4;
 
-    float acc[M];
+    PackedRow<ActT> rows[kRowsPerWarp];
 #pragma unroll
-    for (int m = 0; m < M; ++m) {
-        acc[m] = 0.0f;
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+        const int64_t row = min(row0 + r, n_dim - 1);  // past the end: the last row again, not written
+        rows[r].weights = qweight + row * (k_dim >> 3);
+        rows[r].scales = scales + row * num_groups;
+        rows[r].zeros = static_cast<const uint8_t*>(qzeros) + row * zero_bytes;
     }
+    float acc[kRowsPerWarp][M];
+    packed_rows_dot<ZP>(rows, x, k_dim, k_dim, group_size, zp_offset, lane, acc);
 
-    for (int32_t k = lane * 32; k < k_dim; k += 1024) {
-        const uint4 w4 = *reinterpret_cast<const uint4*>(w_row + (k >> 3));
-        const int32_t g = k / group_size;
-        const float sc = act_to_f(s_row[g]);
-        const float zp = load_packed_k_zp<ZpMode>(qzeros, row, g, num_groups, zp_offset);
-#pragma unroll
-        for (int m = 0; m < M; ++m) {
-            const ActT* xm = x + static_cast<int64_t>(m) * k_dim + k;
-            acc[m] = fmaf(dot32_int4<ActT>(w4, zp, xm), sc, acc[m]);
-        }
-    }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-#pragma unroll
-        for (int m = 0; m < M; ++m) {
-            acc[m] += __shfl_down_sync(0xFFFFFFFFu, acc[m], off);
-        }
-    }
     if (lane == 0) {
-        const float b = (bias != nullptr) ? act_to_f(bias[row]) : 0.0f;
 #pragma unroll
-        for (int m = 0; m < M; ++m) {
-            out[static_cast<int64_t>(m) * n_dim + row] = f_to_act<ActT>(acc[m] + b);
+        for (int r = 0; r < kRowsPerWarp; ++r) {
+            const int32_t row = row0 + r;
+            if (row < n_dim) {
+                const float b = (bias != nullptr) ? act_to_f(bias[row]) : 0.0f;
+#pragma unroll
+                for (int m = 0; m < M; ++m) {
+                    out[static_cast<int64_t>(m) * n_dim + row] = f_to_act<ActT>(acc[r][m] + b);
+                }
+            }
         }
     }
 }
@@ -189,7 +273,21 @@ __global__ void int4_packed_k_gemv_kernel(
 // marlin / gptq coalesced-N GEMV (M=1..4): qweight [K/8, N], scales [K/G, N]
 // =========================================================================
 
-template <typename ActT, int BN, int BK_WORKERS, int M, bool Symmetric>
+constexpr int kMarlinColumnThreads = 16;
+constexpr int kMarlinWorkers = 8;
+
+// COLS neighbouring values of one row; 4 of them need n_dim % 4 == 0 to be aligned.
+template <int COLS>
+__device__ __forceinline__ void load_columns(const int32_t* src, uint32_t (&w)[COLS]) {
+    if constexpr (COLS == 4) {
+        const uint4 v = *reinterpret_cast<const uint4*>(src);
+        w[0] = v.x; w[1] = v.y; w[2] = v.z; w[3] = v.w;
+    } else {
+        w[0] = static_cast<uint32_t>(*src);
+    }
+}
+
+template <typename ActT, int COLS, int M, bool Symmetric>
 __global__ void int4_marlin_gemv_kernel(
     const ActT* __restrict__ x,
     const int32_t* __restrict__ qweight,
@@ -202,72 +300,97 @@ __global__ void int4_marlin_gemv_kernel(
     int32_t group_size,
     int32_t zp_offset
 ) {
-    __shared__ float smem[BK_WORKERS][M][BN];
+    constexpr int BN = kMarlinColumnThreads * COLS;
+    __shared__ float smem[kMarlinWorkers][M][BN];
 
-    const int32_t tx = threadIdx.x;
+    const int32_t tx = threadIdx.x * COLS;
     const int32_t ty = threadIdx.y;
     const int32_t col = blockIdx.x * BN + tx;
     const int32_t num_groups = k_dim / group_size;
     const int32_t words_per_group = group_size >> 3;
     const int32_t z_cols = n_dim >> 3;
 
-    float acc[M];
+    float acc[COLS][M];
 #pragma unroll
-    for (int m = 0; m < M; ++m) {
-        acc[m] = 0.0f;
+    for (int c = 0; c < COLS; ++c) {
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            acc[c][m] = 0.0f;
+        }
     }
 
     if (col < n_dim) {
-        for (int32_t g = ty; g < num_groups; g += BK_WORKERS) {
-            const float sc = act_to_f(scales[static_cast<int64_t>(g) * n_dim + col]);
-            float zp = 8.0f;
+        for (int32_t g = ty; g < num_groups; g += kMarlinWorkers) {
+            __half2 bias_h2[COLS];
+            float g_acc[COLS][M];
+            uint32_t zeros = 0;
             if constexpr (!Symmetric) {
-                const uint32_t zw =
-                    static_cast<uint32_t>(qzeros[static_cast<int64_t>(g) * z_cols + (col >> 3)]);
-                zp = static_cast<float>(static_cast<int32_t>((zw >> ((col & 7) << 2)) & 0xFu) + zp_offset);
+                zeros = static_cast<uint32_t>(qzeros[static_cast<int64_t>(g) * z_cols + (col >> 3)]) >>
+                        ((col & 7) << 2);
             }
-            const __half2 bias_h2 = __float2half2_rn(1024.0f + zp);
-            const int32_t w_base = g * words_per_group;
-            const int32_t k_base = g * group_size;
-
-            float g_acc[M];
 #pragma unroll
-            for (int m = 0; m < M; ++m) {
-                g_acc[m] = 0.0f;
-            }
-            for (int32_t wi = 0; wi < words_per_group; ++wi) {
-                const uint32_t w = static_cast<uint32_t>(
-                    qweight[static_cast<int64_t>(w_base + wi) * n_dim + col]
-                );
-                const int32_t k0 = k_base + wi * 8;
+            for (int c = 0; c < COLS; ++c) {
+                const float zp =
+                    Symmetric ? 8.0f
+                              : static_cast<float>(static_cast<int32_t>((zeros >> (4 * c)) & 0xFu) + zp_offset);
+                bias_h2[c] = __float2half2_rn(1024.0f + zp);
 #pragma unroll
                 for (int m = 0; m < M; ++m) {
-                    g_acc[m] += dot8_int4<ActT>(w, bias_h2, x + static_cast<int64_t>(m) * k_dim + k0);
+                    g_acc[c][m] = 0.0f;
+                }
+            }
+            for (int32_t wi = 0; wi < words_per_group; ++wi) {
+                const int64_t word = static_cast<int64_t>(g) * words_per_group + wi;
+                uint32_t w[COLS];
+                float q[COLS][8];
+                load_columns<COLS>(qweight + word * n_dim + col, w);
+#pragma unroll
+                for (int c = 0; c < COLS; ++c) {
+                    unpack8(w[c], bias_h2[c], q[c]);
+                }
+#pragma unroll
+                for (int m = 0; m < M; ++m) {
+                    float x8[8];
+                    load_x8<ActT>(x + static_cast<int64_t>(m) * k_dim + word * 8, x8);
+#pragma unroll
+                    for (int c = 0; c < COLS; ++c) {
+                        g_acc[c][m] += dot8(q[c], x8);
+                    }
                 }
             }
 #pragma unroll
-            for (int m = 0; m < M; ++m) {
-                acc[m] = fmaf(g_acc[m], sc, acc[m]);
+            for (int c = 0; c < COLS; ++c) {
+                const float sc = act_to_f(scales[static_cast<int64_t>(g) * n_dim + col + c]);
+#pragma unroll
+                for (int m = 0; m < M; ++m) {
+                    acc[c][m] = fmaf(g_acc[c][m], sc, acc[c][m]);
+                }
             }
         }
     }
 
 #pragma unroll
-    for (int m = 0; m < M; ++m) {
-        smem[ty][m][tx] = acc[m];
+    for (int c = 0; c < COLS; ++c) {
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            smem[ty][m][tx + c] = acc[c][m];
+        }
     }
     __syncthreads();
 
     if (ty == 0 && col < n_dim) {
-        const float b = (bias != nullptr) ? act_to_f(bias[col]) : 0.0f;
 #pragma unroll
-        for (int m = 0; m < M; ++m) {
-            float sum = b;
+        for (int c = 0; c < COLS; ++c) {
+            const float b = (bias != nullptr) ? act_to_f(bias[col + c]) : 0.0f;
 #pragma unroll
-            for (int w = 0; w < BK_WORKERS; ++w) {
-                sum += smem[w][m][tx];
+            for (int m = 0; m < M; ++m) {
+                float sum = b;
+#pragma unroll
+                for (int w = 0; w < kMarlinWorkers; ++w) {
+                    sum += smem[w][m][tx + c];
+                }
+                out[static_cast<int64_t>(m) * n_dim + col + c] = f_to_act<ActT>(sum);
             }
-            out[static_cast<int64_t>(m) * n_dim + col] = f_to_act<ActT>(sum);
         }
     }
 }
@@ -276,7 +399,8 @@ __global__ void int4_marlin_gemv_kernel(
 // Indexed Paged INT4 MoE (packed_k, slot == 0 early exit)
 // =========================================================================
 
-template <typename ActT, int WARPS_PER_BLOCK, bool Symmetric>
+// Gate and up rows of two inner features per warp.
+template <typename ActT, bool Symmetric>
 __global__ void int4_indexed_moe_gu_silu_kernel(
     const ActT* __restrict__ x,
     const int32_t* __restrict__ w,
@@ -294,57 +418,44 @@ __global__ void int4_indexed_moe_gu_silu_kernel(
     int32_t group_size,
     int32_t zp_offset
 ) {
+    constexpr int FEATURES = kRowsPerWarp / 2;
     const int32_t route = blockIdx.y;
-    const int32_t warp = threadIdx.x >> 5;
     const int32_t lane = threadIdx.x & 31;
-    const int32_t row = blockIdx.x * WARPS_PER_BLOCK + warp;
-    if (row >= inner) {
+    const int32_t row0 = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * FEATURES;
+    if (row0 >= inner) {
         return;
     }
-    const int32_t slot = slot_ids[route];
-    if (slot == 0) {
-        if (lane == 0) {
-            act[static_cast<int64_t>(route) * inner + row] = f_to_act<ActT>(0.0f);
-        }
-        return;
-    }
-    const int32_t tok = tok_ids[route];
-    const int32_t k_words = hidden >> 3;
-    const int32_t num_groups = hidden / group_size;
-
-    const ActT* x_row = x + static_cast<int64_t>(tok) * xs0;
-    const int32_t* wg = w + static_cast<int64_t>(slot) * ws0 + static_cast<int64_t>(row) * k_words;
-    const int32_t* wu = wg + static_cast<int64_t>(inner) * k_words;
-    const ActT* sg = s + static_cast<int64_t>(slot) * ss0 + static_cast<int64_t>(row) * num_groups;
-    const ActT* su = sg + static_cast<int64_t>(inner) * num_groups;
-    const uint8_t* zg =
-        Symmetric ? nullptr : (zp + static_cast<int64_t>(slot) * zs0 + static_cast<int64_t>(row) * num_groups);
-    const uint8_t* zu = Symmetric ? nullptr : (zg + static_cast<int64_t>(inner) * num_groups);
-
-    float acc_g = 0.0f;
-    float acc_u = 0.0f;
-    for (int32_t k = lane * 32; k < hidden; k += 1024) {
-        const int32_t g = k / group_size;
-        const uint4 wg4 = *reinterpret_cast<const uint4*>(wg + (k >> 3));
-        const uint4 wu4 = *reinterpret_cast<const uint4*>(wu + (k >> 3));
-        const float zpg = Symmetric ? 8.0f : static_cast<float>(static_cast<int32_t>(zg[g]) + zp_offset);
-        const float zpu = Symmetric ? 8.0f : static_cast<float>(static_cast<int32_t>(zu[g]) + zp_offset);
-        acc_g = fmaf(dot32_int4<ActT>(wg4, zpg, x_row + k), act_to_f(sg[g]), acc_g);
-        acc_u = fmaf(dot32_int4<ActT>(wu4, zpu, x_row + k), act_to_f(su[g]), acc_u);
-    }
+    const int64_t slot = slot_ids[route];
+    float acc[kRowsPerWarp][1] = {};
+    if (slot != 0) {
+        const int32_t num_groups = hidden / group_size;
+        PackedRow<ActT> rows[kRowsPerWarp];
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        acc_g += __shfl_down_sync(0xFFFFFFFFu, acc_g, off);
-        acc_u += __shfl_down_sync(0xFFFFFFFFu, acc_u, off);
+        for (int r = 0; r < kRowsPerWarp; ++r) {
+            const int64_t gate = min(row0 + r / 2, inner - 1);
+            const int64_t row = (r & 1) ? gate + inner : gate;
+            rows[r].weights = w + slot * ws0 + row * (hidden >> 3);
+            rows[r].scales = s + slot * ss0 + row * num_groups;
+            rows[r].zeros = zp + (Symmetric ? 0 : slot * zs0 + row * num_groups);
+        }
+        packed_rows_dot<Symmetric ? kSymmetric : kBytes>(
+            rows, x + tok_ids[route] * xs0, 0, hidden, group_size, zp_offset, lane, acc
+        );
     }
     if (lane == 0) {
-        const float y = (acc_g / (1.0f + expf(-acc_g))) * acc_u;
-        act[static_cast<int64_t>(route) * inner + row] = f_to_act<ActT>(y);
+#pragma unroll
+        for (int f = 0; f < FEATURES; ++f) {
+            if (row0 + f < inner) {
+                const float gate = acc[2 * f][0];
+                const float y = (gate / (1.0f + expf(-gate))) * acc[2 * f + 1][0];
+                act[static_cast<int64_t>(route) * inner + row0 + f] = f_to_act<ActT>(y);
+            }
+        }
     }
 }
 
-template <typename ActT, int WARPS_PER_BLOCK, bool Symmetric>
-__global__ void int4_indexed_moe_down_2row_kernel(
+template <typename ActT, bool Symmetric>
+__global__ void int4_indexed_moe_down_kernel(
     const ActT* __restrict__ act,
     const int32_t* __restrict__ w,
     const ActT* __restrict__ s,
@@ -360,57 +471,68 @@ __global__ void int4_indexed_moe_down_2row_kernel(
     int32_t zp_offset
 ) {
     const int32_t route = blockIdx.y;
-    const int32_t warp = threadIdx.x >> 5;
     const int32_t lane = threadIdx.x & 31;
-    const int32_t row0 = (blockIdx.x * WARPS_PER_BLOCK + warp) * 2;
+    const int32_t row0 = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * kRowsPerWarp;
     if (row0 >= hidden) {
         return;
     }
-    const bool has_r1 = (row0 + 1) < hidden;
-    const int32_t slot = slot_ids[route];
-    if (slot == 0) {
-        if (lane == 0) {
-            out[static_cast<int64_t>(route) * hidden + row0] = f_to_act<ActT>(0.0f);
-            if (has_r1) {
-                out[static_cast<int64_t>(route) * hidden + row0 + 1] = f_to_act<ActT>(0.0f);
-            }
-        }
-        return;
-    }
-    const int32_t k_words = inner >> 3;
-    const int32_t num_groups = inner / group_size;
-    const ActT* a_row = act + static_cast<int64_t>(route) * inner;
-    const int32_t* w0 = w + static_cast<int64_t>(slot) * ws0 + static_cast<int64_t>(row0) * k_words;
-    const int32_t* w1 = has_r1 ? (w0 + k_words) : w0;
-    const ActT* s0 = s + static_cast<int64_t>(slot) * ss0 + static_cast<int64_t>(row0) * num_groups;
-    const ActT* s1 = has_r1 ? (s0 + num_groups) : s0;
-    const uint8_t* z0 =
-        Symmetric ? nullptr : (zp + static_cast<int64_t>(slot) * zs0 + static_cast<int64_t>(row0) * num_groups);
-    const uint8_t* z1 = (Symmetric || !has_r1) ? z0 : (z0 + num_groups);
-
-    float acc0 = 0.0f;
-    float acc1 = 0.0f;
-    for (int32_t k = lane * 32; k < inner; k += 1024) {
-        const int32_t g = k / group_size;
-        const uint4 w0_4 = *reinterpret_cast<const uint4*>(w0 + (k >> 3));
-        const float zp0 = Symmetric ? 8.0f : static_cast<float>(static_cast<int32_t>(z0[g]) + zp_offset);
-        acc0 = fmaf(dot32_int4<ActT>(w0_4, zp0, a_row + k), act_to_f(s0[g]), acc0);
-        if (has_r1) {
-            const uint4 w1_4 = *reinterpret_cast<const uint4*>(w1 + (k >> 3));
-            const float zp1 = Symmetric ? 8.0f : static_cast<float>(static_cast<int32_t>(z1[g]) + zp_offset);
-            acc1 = fmaf(dot32_int4<ActT>(w1_4, zp1, a_row + k), act_to_f(s1[g]), acc1);
-        }
-    }
+    const int64_t slot = slot_ids[route];
+    float acc[kRowsPerWarp][1] = {};
+    if (slot != 0) {
+        const int32_t num_groups = inner / group_size;
+        PackedRow<ActT> rows[kRowsPerWarp];
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, off);
-        acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, off);
+        for (int r = 0; r < kRowsPerWarp; ++r) {
+            const int64_t row = min(row0 + r, hidden - 1);
+            rows[r].weights = w + slot * ws0 + row * (inner >> 3);
+            rows[r].scales = s + slot * ss0 + row * num_groups;
+            rows[r].zeros = zp + (Symmetric ? 0 : slot * zs0 + row * num_groups);
+        }
+        packed_rows_dot<Symmetric ? kSymmetric : kBytes>(
+            rows, act + static_cast<int64_t>(route) * inner, 0, inner, group_size, zp_offset, lane, acc
+        );
     }
     if (lane == 0) {
-        out[static_cast<int64_t>(route) * hidden + row0] = f_to_act<ActT>(acc0);
-        if (has_r1) {
-            out[static_cast<int64_t>(route) * hidden + row0 + 1] = f_to_act<ActT>(acc1);
+#pragma unroll
+        for (int r = 0; r < kRowsPerWarp; ++r) {
+            if (row0 + r < hidden) {
+                out[static_cast<int64_t>(route) * hidden + row0 + r] = f_to_act<ActT>(acc[r][0]);
+            }
         }
+    }
+}
+
+bool aligned_to_16(const void* pointer) {
+    return (reinterpret_cast<uintptr_t>(pointer) & 15u) == 0;
+}
+
+template <typename ActT, int COLS, int M>
+void launch_int4_marlin(
+    const ActT* x,
+    const int32_t* qweight,
+    const ActT* scales,
+    const void* qzeros,
+    const ActT* bias,
+    ActT* out,
+    int32_t n_dim,
+    int32_t k_dim,
+    int32_t group_size,
+    bool symmetric,
+    int32_t zp_offset,
+    cudaStream_t st
+) {
+    constexpr int BN = kMarlinColumnThreads * COLS;
+    const dim3 grid((n_dim + BN - 1) / BN);
+    const dim3 block(kMarlinColumnThreads, kMarlinWorkers);
+    if (symmetric || qzeros == nullptr) {
+        int4_marlin_gemv_kernel<ActT, COLS, M, true><<<grid, block, 0, st>>>(
+            x, qweight, scales, nullptr, bias, out, n_dim, k_dim, group_size, zp_offset
+        );
+    } else {
+        int4_marlin_gemv_kernel<ActT, COLS, M, false><<<grid, block, 0, st>>>(
+            x, qweight, scales, reinterpret_cast<const int32_t*>(qzeros), bias, out,
+            n_dim, k_dim, group_size, zp_offset
+        );
     }
 }
 
@@ -431,39 +553,34 @@ int32_t launch_int4_gemv_m(
     cudaStream_t st
 ) {
     if (packing == AYAKA_INT4_MARLIN_I32ZP) {
-        constexpr int BN = 64;
-        constexpr int BK_W = 4;
-        const dim3 grid((n_dim + BN - 1) / BN);
-        const dim3 block(BN, BK_W);
-        if (symmetric || qzeros == nullptr) {
-            int4_marlin_gemv_kernel<ActT, BN, BK_W, M, true><<<grid, block, 0, st>>>(
-                x, qweight, scales, nullptr, bias, out, n_dim, k_dim, group_size, zp_offset
+        if ((n_dim & 3) == 0 && aligned_to_16(qweight)) {
+            launch_int4_marlin<ActT, 4, M>(
+                x, qweight, scales, qzeros, bias, out, n_dim, k_dim, group_size, symmetric, zp_offset, st
             );
         } else {
-            int4_marlin_gemv_kernel<ActT, BN, BK_W, M, false><<<grid, block, 0, st>>>(
-                x, qweight, scales, reinterpret_cast<const int32_t*>(qzeros), bias, out,
-                n_dim, k_dim, group_size, zp_offset
+            launch_int4_marlin<ActT, 1, M>(
+                x, qweight, scales, qzeros, bias, out, n_dim, k_dim, group_size, symmetric, zp_offset, st
             );
         }
     } else {
         if ((k_dim & 31) != 0 || (group_size & 31) != 0) {
             return -1;
         }
-        constexpr int kWarps = 4;
-        const int32_t blocks = (n_dim + kWarps - 1) / kWarps;
+        constexpr int kBlockRows = kWarps * kRowsPerWarp;
+        const int32_t blocks = (n_dim + kBlockRows - 1) / kBlockRows;
         if (symmetric || qzeros == nullptr) {
-            int4_packed_k_gemv_kernel<ActT, kWarps, M, 0><<<blocks, kWarps * 32, 0, st>>>(
+            int4_packed_k_gemv_kernel<ActT, M, kSymmetric><<<blocks, kWarps * 32, 0, st>>>(
                 x, qweight, scales, nullptr, bias, out, n_dim, k_dim, group_size, zp_offset
             );
         } else if (packing == AYAKA_INT4_PACKED_K_U8ZP) {
-            int4_packed_k_gemv_kernel<ActT, kWarps, M, 1><<<blocks, kWarps * 32, 0, st>>>(
+            int4_packed_k_gemv_kernel<ActT, M, kBytes><<<blocks, kWarps * 32, 0, st>>>(
                 x, qweight, scales, qzeros, bias, out, n_dim, k_dim, group_size, zp_offset
             );
         } else if (packing == AYAKA_INT4_PACKED_K_I32ZP) {
             if (((k_dim / group_size) & 7) != 0) {
                 return -1;
             }
-            int4_packed_k_gemv_kernel<ActT, kWarps, M, 2><<<blocks, kWarps * 32, 0, st>>>(
+            int4_packed_k_gemv_kernel<ActT, M, kNibbles><<<blocks, kWarps * 32, 0, st>>>(
                 x, qweight, scales, qzeros, bias, out, n_dim, k_dim, group_size, zp_offset
             );
         } else {
@@ -545,27 +662,28 @@ int32_t launch_int4_indexed_moe(
     int64_t dn_zs0,
     cudaStream_t st
 ) {
-    constexpr int kWarps = 4;
-    const dim3 gu_grid((inner + kWarps - 1) / kWarps, num_routes);
-    const dim3 dn_grid((hidden + kWarps * 2 - 1) / (kWarps * 2), num_routes);
+    constexpr int kInnerPerBlock = kWarps * kRowsPerWarp / 2;
+    constexpr int kHiddenPerBlock = kWarps * kRowsPerWarp;
+    const dim3 gu_grid((inner + kInnerPerBlock - 1) / kInnerPerBlock, num_routes);
+    const dim3 dn_grid((hidden + kHiddenPerBlock - 1) / kHiddenPerBlock, num_routes);
     if (symmetric) {
-        int4_indexed_moe_gu_silu_kernel<ActT, kWarps, true><<<gu_grid, kWarps * 32, 0, st>>>(
+        int4_indexed_moe_gu_silu_kernel<ActT, true><<<gu_grid, kWarps * 32, 0, st>>>(
             reinterpret_cast<const ActT*>(x), gate_up, reinterpret_cast<const ActT*>(gate_up_scale),
             nullptr, token_ids, slot_ids, reinterpret_cast<ActT*>(act_buf),
             xs0, gu_ws0, gu_ss0, 0, hidden, inner, group_size, zp_offset
         );
-        int4_indexed_moe_down_2row_kernel<ActT, kWarps, true><<<dn_grid, kWarps * 32, 0, st>>>(
+        int4_indexed_moe_down_kernel<ActT, true><<<dn_grid, kWarps * 32, 0, st>>>(
             reinterpret_cast<const ActT*>(act_buf), down, reinterpret_cast<const ActT*>(down_scale),
             nullptr, slot_ids, reinterpret_cast<ActT*>(out),
             dn_ws0, dn_ss0, 0, hidden, inner, group_size, zp_offset
         );
     } else {
-        int4_indexed_moe_gu_silu_kernel<ActT, kWarps, false><<<gu_grid, kWarps * 32, 0, st>>>(
+        int4_indexed_moe_gu_silu_kernel<ActT, false><<<gu_grid, kWarps * 32, 0, st>>>(
             reinterpret_cast<const ActT*>(x), gate_up, reinterpret_cast<const ActT*>(gate_up_scale),
             gate_up_zp, token_ids, slot_ids, reinterpret_cast<ActT*>(act_buf),
             xs0, gu_ws0, gu_ss0, gu_zs0, hidden, inner, group_size, zp_offset
         );
-        int4_indexed_moe_down_2row_kernel<ActT, kWarps, false><<<dn_grid, kWarps * 32, 0, st>>>(
+        int4_indexed_moe_down_kernel<ActT, false><<<dn_grid, kWarps * 32, 0, st>>>(
             reinterpret_cast<const ActT*>(act_buf), down, reinterpret_cast<const ActT*>(down_scale),
             down_zp, slot_ids, reinterpret_cast<ActT*>(out),
             dn_ws0, dn_ss0, dn_zs0, hidden, inner, group_size, zp_offset
@@ -596,7 +714,7 @@ AYAKA_API int32_t ayaka_int4_gemv(
     void* stream
 ) {
     if (!x || !qweight || !scales || !out || m_dim < 1 || m_dim > 4 || n_dim <= 0 || k_dim <= 0 ||
-        group_size <= 0 || (group_size & 7) != 0 || (k_dim % group_size) != 0) {
+        group_size <= 0 || (group_size & 7) != 0 || (k_dim % group_size) != 0 || !aligned_to_16(x)) {
         return -1;
     }
     const bool is_sym = (symmetric != 0) || (qzeros == nullptr);
@@ -656,7 +774,8 @@ AYAKA_API int32_t ayaka_int4_indexed_moe(
     const bool is_sym = (symmetric != 0) || (!gate_up_zp || !down_zp);
     if (!x || !gate_up || !gate_up_scale || !down || !down_scale || !token_ids || !slot_ids ||
         !act_buf || !out || num_routes <= 0 || hidden <= 0 || inner <= 0 || group_size <= 0 ||
-        (group_size & 31) != 0 || (hidden % group_size) != 0 || (inner % group_size) != 0) {
+        (group_size & 31) != 0 || (hidden % group_size) != 0 || (inner % group_size) != 0 ||
+        !aligned_to_16(x) || (xs0 & 7) != 0 || !aligned_to_16(act_buf)) {
         return -1;
     }
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
