@@ -60,12 +60,16 @@ uv sync --extra cpu --extra serve --extra structured --extra hf
 The Python package uses Hatchling. A regular install does not build the CUDA library or
 the Rust scheduler. The default ops backend is `torch` and the default scheduler is Python.
 
-For the CUDA backend, install CMake 3.24 or newer, a CUDA toolkit with `nvcc` and a compatible
+For the CUDA backend, install CMake 3.25 or newer, a CUDA toolkit with `nvcc` and a compatible
 C++ compiler. Build for your GPU's compute capability. For example, for SM 8.6 run:
 
 ```sh
 uv run python csrc/build_kernels.py --archs 86
 ```
+
+Without `--archs` the library holds code for SM 8.0, 8.6, 8.9 and 9.0, and with CUDA 12.8 or newer
+also for SM 10.0 and 12.0. That build takes longer and makes a larger file. `--usage` prints the
+registers, shared memory and stack of every kernel.
 
 The script stages the shared library in the CUDA backend's `_lib` directory. Use
 `--device cuda --backends cuda,torch` to select CUDA first and keep Torch available for

@@ -1,4 +1,13 @@
-cmake_minimum_required(VERSION 3.24)
+# 3.25 is the first version that accepts architectures such as 90a.
+cmake_minimum_required(VERSION 3.25)
+
+# project() fills CMAKE_CUDA_ARCHITECTURES with the one architecture nvcc builds for on its own, so whether the
+# caller chose any has to be asked before it.
+set(AYAKA_CHOOSE_ARCHITECTURES OFF)
+if(NOT CMAKE_CUDA_ARCHITECTURES AND "$ENV{CUDAARCHS}" STREQUAL "")
+    set(AYAKA_CHOOSE_ARCHITECTURES ON)
+endif()
+
 project(ayaka_cuda_kernels LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -6,9 +15,16 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
-if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-    set(CMAKE_CUDA_ARCHITECTURES "80;86;89;90" CACHE STRING "CUDA SM targets")
+if(AYAKA_CHOOSE_ARCHITECTURES)
+    # Code for 90a, 100a and 120a runs on exactly that generation. Newer ones (SM 10.3, 12.1) compile the PTX of
+    # SM 8.9 when the library is loaded, so keep at least one architecture without a suffix in this list.
+    set(AYAKA_ARCHITECTURES "80;86;89;90a")
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
+        list(APPEND AYAKA_ARCHITECTURES 100a 120a)
+    endif()
+    set(CMAKE_CUDA_ARCHITECTURES "${AYAKA_ARCHITECTURES}" CACHE STRING "CUDA SM targets" FORCE)
 endif()
+set(AYAKA_NVCC_THREADS 4 CACHE STRING "Architectures nvcc compiles at the same time for one file")
 
 add_library(ayaka_cuda_kernels SHARED
     kvcache/wht_int4_kernel.cu
@@ -118,7 +134,7 @@ set_target_properties(ayaka_cuda_kernels PROPERTIES
 )
 
 target_compile_options(ayaka_cuda_kernels PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math;-O3>
+    $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math;-O3;--threads=${AYAKA_NVCC_THREADS}>
 )
 # MXFP4/MXFP8 with UE8M0=0 can produce BF16/FP32 subnormal weights and results.
 set_source_files_properties(gemm/mxfp4_gemm.cu gemm/mxfp8_gemm.cu PROPERTIES COMPILE_OPTIONS "--ftz=false")
