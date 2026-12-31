@@ -2,9 +2,9 @@
  * MXFP4 (E2M1 + UE8M0 block-32) decode GEMV (M=1..4), prefill SM80 TC GEMM, batched routed
  * linear (eliminating Python per-expert loops), and indexed paged MoE (with slot == 0 early exit).
  *
- * Uses branchless 2-ALU-instruction in-register E2M1 decode (0xC8643210u packed 4-bit LUT) on
- * normal UE8M0 scales (2..252) while preserving bit-exact subnormal/overflow cast-to-T semantics
- * on extreme exponents (sc < 2 || sc > 252).
+ * E2M1 weights are decoded in registers, as FP16 numbers for the GEMV kernels and with a packed 4-bit table
+ * for the GEMM. Blocks with an extreme UE8M0 scale (sc < 2 || sc > 252) keep the subnormals and overflows of
+ * weights that were cast to T.
  */
 
 #include <math.h>
@@ -65,49 +65,132 @@ __device__ __forceinline__ uint4 load_block16(const uint8_t* bptr) {
     return make_uint4(w[0], w[1], w[2], w[3]);
 }
 
-// Dot product of 1 MXFP4 block (32 E2M1 weights = 16 bytes + 1 UE8M0 scale) with 32 activations.
-template <typename T>
-__device__ __forceinline__ float dot32_mxfp4(
-    const uint4 raw, int sc, const uint32_t* x_pairs
-) {
-    const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
-    if (sc >= 2 && sc <= 252) {
-        float acc = 0.0f;
+// The eight weights of `w`, each 2^14 times too small: the three magnitude bits of an E2M1 number, put at the
+// top of the mantissa and the low end of the exponent of an FP16 number, are the same number with another bias.
+__device__ __forceinline__ void unpack8(uint32_t w, float (&q)[8]) {
 #pragma unroll
-        for (int w = 0; w < 4; ++w) {
-            const uint32_t word = words[w];
-#pragma unroll
-            for (int b = 0; b < 4; ++b) {
-                const uint32_t byte_val = (word >> (b * 8)) & 0xFFu;
-                const float2 xf = unpack_two_half<T>(x_pairs[w * 4 + b]);
-                acc = fmaf(e2m1_x2(byte_val & 0xFu), xf.x, acc);
-                acc = fmaf(e2m1_x2(byte_val >> 4), xf.y, acc);
-            }
-        }
-        const float half_scale = __uint_as_float(static_cast<uint32_t>(sc - 1) << 23);
-        return acc * half_scale;
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t n = w >> (4 * i);
+        const uint32_t pair = ((n & 0x00070007u) << 9) | ((n & 0x00080008u) << 12);
+        const float2 v = __half22float2(*reinterpret_cast<const __half2*>(&pair));
+        q[i] = v.x;
+        q[i + 4] = v.y;
     }
-    // Preserve exact cast-to-T dequantization semantics for extreme scales (0, 1, 253..255).
-    float acc = 0.0f;
+}
+
+__device__ __forceinline__ float dot8(const float (&q)[8], const float (&x)[8]) {
+    float acc = q[0] * x[0];
 #pragma unroll
-    for (int w = 0; w < 4; ++w) {
-        const uint32_t word = words[w];
-#pragma unroll
-        for (int b = 0; b < 4; ++b) {
-            const uint8_t byte_val = static_cast<uint8_t>((word >> (b * 8)) & 0xFFu);
-            const uint32_t w_pair = pack_two_half<T>(
-                expand_exact(byte_val & 15, sc), expand_exact(byte_val >> 4, sc)
-            );
-            const float2 wf = unpack_two_half<T>(w_pair);
-            const float2 xf = unpack_two_half<T>(x_pairs[w * 4 + b]);
-            acc = fmaf(wf.x, xf.x, acc);
-            acc = fmaf(wf.y, xf.y, acc);
-        }
+    for (int i = 1; i < 8; ++i) {
+        acc = fmaf(q[i], x[i], acc);
     }
     return acc;
 }
 
-// Multi-row decode GEMV (M = 1..4): reads each weight block once and reuses across all M rows.
+// Scales for which 2^(sc - 127) and all weights of the block are normal floats.
+__device__ __forceinline__ bool is_plain_scale(int sc) {
+    return sc >= 2 && sc <= 252;
+}
+
+// One block against 32 activations for the other scales: every weight is rounded to T first, as the
+// dequantized reference does.
+template <typename T>
+__device__ __forceinline__ float dot32_exact(const uint8_t* block, int sc, const T* x) {
+    float acc = 0.0f;
+#pragma unroll 1
+    for (int i = 0; i < 16; ++i) {
+        const uint8_t byte_val = block[i];
+        const float2 w = unpack_two_half<T>(
+            pack_two_half<T>(expand_exact(byte_val & 15, sc), expand_exact(byte_val >> 4, sc))
+        );
+        acc = fmaf(w.x, ayaka::to_float(x[2 * i]), acc);
+        acc = fmaf(w.y, ayaka::to_float(x[2 * i + 1]), acc);
+    }
+    return acc;
+}
+
+constexpr int kGemvWarps = 4;
+constexpr int kGemvRows = 4;  // rows of a warp
+
+struct BlockRow {
+    const uint8_t* blocks;
+    const uint8_t* scales;
+};
+
+// acc[r][m] = row r times vector m, summed over the warp. A lane takes one block of every row per step, so the
+// rows share one read of x and the vectors one decode of the weights. x must be aligned to 16 bytes.
+template <typename T, int ROWS, int M>
+__device__ __forceinline__ void block_rows_dot(
+    const BlockRow (&rows)[ROWS],
+    const T* x,
+    int64_t x_stride,
+    int k_blks,
+    int lane,
+    float (&acc)[ROWS][M]
+) {
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            acc[r][m] = 0.0f;
+        }
+    }
+    for (int blk = lane; blk < k_blks; blk += 32) {
+        const T* x_blk = x + (static_cast<int64_t>(blk) << 5);
+        uint4 raw[ROWS];
+        int sc[ROWS];
+        float dot[ROWS][M];
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            raw[r] = load_block16(rows[r].blocks + (static_cast<int64_t>(blk) << 4));
+            sc[r] = rows[r].scales[blk];
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float q[ROWS][8];
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+                unpack8(j == 0 ? raw[r].x : j == 1 ? raw[r].y : j == 2 ? raw[r].z : raw[r].w, q[r]);
+            }
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                float x8[8];
+                load_x8<T>(x_blk + m * x_stride + 8 * j, x8);
+#pragma unroll
+                for (int r = 0; r < ROWS; ++r) {
+                    dot[r][m] = j == 0 ? dot8(q[r], x8) : dot[r][m] + dot8(q[r], x8);
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            const bool plain = is_plain_scale(sc[r]);
+            const float scale = __uint_as_float(static_cast<uint32_t>(sc[r]) << 23);
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                if (plain) {
+                    acc[r][m] = fmaf(dot[r][m] * 16384.0f, scale, acc[r][m]);
+                } else {
+                    acc[r][m] += dot32_exact<T>(
+                        rows[r].blocks + (static_cast<int64_t>(blk) << 4), sc[r], x_blk + m * x_stride
+                    );
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                acc[r][m] += __shfl_down_sync(0xffffffffu, acc[r][m], off);
+            }
+        }
+    }
+}
+
+// Decode GEMV for M = 1..4 rows of x.
 template <typename T, int M>
 __global__ void mxfp4_gemv_mrow_kernel(
     const T* __restrict__ x,
@@ -117,63 +200,27 @@ __global__ void mxfp4_gemv_mrow_kernel(
     int n,
     int k
 ) {
-    __shared__ __align__(16) T s_x[M][1024];
-
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int row = blockIdx.x * 4 + warp;
-    const bool valid_row = row < n;
-
-    const int k_blks = k >> 5;
-    const int64_t blk_row_off = static_cast<int64_t>(row) * (k >> 1);
-    const int64_t sc_row_off = static_cast<int64_t>(row) * k_blks;
-
-    float sum[M];
-#pragma unroll
-    for (int m = 0; m < M; ++m) {
-        sum[m] = 0.0f;
+    const int lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * kGemvWarps + (threadIdx.x >> 5)) * kGemvRows;
+    if (row0 >= n) {
+        return;
     }
-
-    for (int base = 0; base < k; base += 1024) {
-        const int chunk = (k - base >= 1024) ? 1024 : (k - base);
-        const int vec_count = chunk >> 3;
-        if (tid < vec_count) {
-            const int off = tid * 8;
+    BlockRow rows[kGemvRows];
 #pragma unroll
-            for (int m = 0; m < M; ++m) {
-                *reinterpret_cast<uint4*>(&s_x[m][off]) =
-                    *reinterpret_cast<const uint4*>(x + static_cast<int64_t>(m) * k + base + off);
-            }
-        }
-        __syncthreads();
-
-        const int local_blk_off = lane * 32;
-        if (valid_row && local_blk_off < chunk) {
-            const int blk_idx = (base >> 5) + lane;
-            const int sc = scales[sc_row_off + blk_idx];
-            const uint4 raw = load_block16(blocks + blk_row_off + (blk_idx << 4));
-#pragma unroll
-            for (int m = 0; m < M; ++m) {
-                const uint32_t* sx_pairs = reinterpret_cast<const uint32_t*>(&s_x[m][local_blk_off]);
-                sum[m] += dot32_mxfp4<T>(raw, sc, sx_pairs);
-            }
-        }
-        __syncthreads();
+    for (int r = 0; r < kGemvRows; ++r) {
+        const int64_t row = min(row0 + r, n - 1);  // past the end: the last row again, not written
+        rows[r] = {blocks + row * (k >> 1), scales + row * (k >> 5)};
     }
-
-    if (valid_row) {
+    float acc[kGemvRows][M];
+    block_rows_dot(rows, x, k, k >> 5, lane, acc);
+    if (lane == 0) {
 #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
+        for (int r = 0; r < kGemvRows; ++r) {
+            if (row0 + r < n) {
 #pragma unroll
-            for (int m = 0; m < M; ++m) {
-                sum[m] += __shfl_down_sync(0xffffffffu, sum[m], off);
-            }
-        }
-        if (lane == 0) {
-#pragma unroll
-            for (int m = 0; m < M; ++m) {
-                y[static_cast<int64_t>(m) * n + row] = ayaka::from_float<T>(sum[m]);
+                for (int m = 0; m < M; ++m) {
+                    y[static_cast<int64_t>(m) * n + row0 + r] = ayaka::from_float<T>(acc[r][m]);
+                }
             }
         }
     }
@@ -189,38 +236,33 @@ __global__ void mxfp4_routed_linear_kernel(
     int n,
     int k
 ) {
-    const int route = blockIdx.y;
-    const int warp = threadIdx.x >> 5;
+    const int64_t route = blockIdx.y;
     const int lane = threadIdx.x & 31;
-    const int row = blockIdx.x * 4 + warp;
-    if (row >= n) {
+    const int row0 = (blockIdx.x * kGemvWarps + (threadIdx.x >> 5)) * kGemvRows;
+    if (row0 >= n) {
         return;
     }
-    const int k_blks = k >> 5;
-    const int64_t k_bytes = k >> 1;
-    const T* x_row = x + static_cast<int64_t>(route) * k;
-    const uint8_t* b_row =
-        blocks + (static_cast<int64_t>(route) * n + row) * k_bytes;
-    const uint8_t* s_row =
-        scales + (static_cast<int64_t>(route) * n + row) * k_blks;
-
-    float acc = 0.0f;
-    for (int blk = lane; blk < k_blks; blk += 32) {
-        const uint4 raw = load_block16(b_row + (static_cast<int64_t>(blk) << 4));
-        const uint32_t* xp = reinterpret_cast<const uint32_t*>(x_row + (blk << 5));
-        acc += dot32_mxfp4<T>(raw, s_row[blk], xp);
-    }
+    BlockRow rows[kGemvRows];
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    for (int r = 0; r < kGemvRows; ++r) {
+        const int64_t row = route * n + min(row0 + r, n - 1);
+        rows[r] = {blocks + row * (k >> 1), scales + row * (k >> 5)};
     }
+    float acc[kGemvRows][1];
+    block_rows_dot(rows, x + route * k, 0, k >> 5, lane, acc);
     if (lane == 0) {
-        y[static_cast<int64_t>(route) * n + row] = ayaka::from_float<T>(acc);
+#pragma unroll
+        for (int r = 0; r < kGemvRows; ++r) {
+            if (row0 + r < n) {
+                y[route * n + row0 + r] = ayaka::from_float<T>(acc[r][0]);
+            }
+        }
     }
 }
 
-// Indexed paged MXFP4 MoE: fused gate_up + SiLU*mul (slot == 0 early exit).
-template <typename T, int WARPS_PER_BLOCK>
+// Indexed paged MXFP4 MoE, gate and up rows of two inner features per warp, then SiLU(gate) * up. Slot 0 is the
+// empty expert: zeros, and no weight is read.
+template <typename T>
 __global__ void mxfp4_indexed_moe_gu_silu_kernel(
     const T* __restrict__ x,
     const uint8_t* __restrict__ blocks,
@@ -234,52 +276,39 @@ __global__ void mxfp4_indexed_moe_gu_silu_kernel(
     int32_t hidden,
     int32_t inner
 ) {
+    constexpr int kFeatures = kGemvRows / 2;
     const int32_t route = blockIdx.y;
-    const int32_t warp = threadIdx.x >> 5;
     const int32_t lane = threadIdx.x & 31;
-    const int32_t row = blockIdx.x * WARPS_PER_BLOCK + warp;
-    if (row >= inner) {
+    const int32_t row0 = (blockIdx.x * kGemvWarps + (threadIdx.x >> 5)) * kFeatures;
+    if (row0 >= inner) {
         return;
     }
-    const int32_t slot = slot_ids[route];
-    if (slot == 0) {
-        if (lane == 0) {
-            act[static_cast<int64_t>(route) * inner + row] = ayaka::from_float<T>(0.0f);
-        }
-        return;
-    }
-    const int32_t tok = tok_ids[route];
-    const int32_t k_blks = hidden >> 5;
-    const int64_t k_bytes = hidden >> 1;
-
-    const T* x_row = x + static_cast<int64_t>(tok) * xs0;
-    const uint8_t* bg = blocks + static_cast<int64_t>(slot) * ws0 + static_cast<int64_t>(row) * k_bytes;
-    const uint8_t* bu = bg + static_cast<int64_t>(inner) * k_bytes;
-    const uint8_t* sg = scales + static_cast<int64_t>(slot) * ss0 + static_cast<int64_t>(row) * k_blks;
-    const uint8_t* su = sg + static_cast<int64_t>(inner) * k_blks;
-
-    float acc_g = 0.0f;
-    float acc_u = 0.0f;
-    for (int32_t blk = lane; blk < k_blks; blk += 32) {
-        const uint32_t* xp = reinterpret_cast<const uint32_t*>(x_row + (blk << 5));
-        const uint4 raw_g = load_block16(bg + (static_cast<int64_t>(blk) << 4));
-        const uint4 raw_u = load_block16(bu + (static_cast<int64_t>(blk) << 4));
-        acc_g += dot32_mxfp4<T>(raw_g, sg[blk], xp);
-        acc_u += dot32_mxfp4<T>(raw_u, su[blk], xp);
-    }
+    const int64_t slot = slot_ids[route];
+    float acc[kGemvRows][1] = {};
+    if (slot != 0) {
+        BlockRow rows[kGemvRows];
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        acc_g += __shfl_down_sync(0xFFFFFFFFu, acc_g, off);
-        acc_u += __shfl_down_sync(0xFFFFFFFFu, acc_u, off);
+        for (int r = 0; r < kGemvRows; ++r) {
+            const int64_t gate = min(row0 + r / 2, inner - 1);
+            const int64_t row = (r & 1) ? gate + inner : gate;
+            rows[r] = {blocks + slot * ws0 + row * (hidden >> 1), scales + slot * ss0 + row * (hidden >> 5)};
+        }
+        block_rows_dot(rows, x + tok_ids[route] * xs0, 0, hidden >> 5, lane, acc);
     }
     if (lane == 0) {
-        const float y = (acc_g / (1.0f + expf(-acc_g))) * acc_u;
-        act[static_cast<int64_t>(route) * inner + row] = ayaka::from_float<T>(y);
+#pragma unroll
+        for (int f = 0; f < kFeatures; ++f) {
+            if (row0 + f < inner) {
+                const float gate = acc[2 * f][0];
+                const float y = (gate / (1.0f + expf(-gate))) * acc[2 * f + 1][0];
+                act[static_cast<int64_t>(route) * inner + row0 + f] = ayaka::from_float<T>(y);
+            }
+        }
     }
 }
 
-template <typename T, int WARPS_PER_BLOCK>
-__global__ void mxfp4_indexed_moe_down_2row_kernel(
+template <typename T>
+__global__ void mxfp4_indexed_moe_down_kernel(
     const T* __restrict__ act,
     const uint8_t* __restrict__ blocks,
     const uint8_t* __restrict__ scales,
@@ -291,52 +320,28 @@ __global__ void mxfp4_indexed_moe_down_2row_kernel(
     int32_t inner
 ) {
     const int32_t route = blockIdx.y;
-    const int32_t warp = threadIdx.x >> 5;
     const int32_t lane = threadIdx.x & 31;
-    const int32_t row0 = (blockIdx.x * WARPS_PER_BLOCK + warp) * 2;
+    const int32_t row0 = (blockIdx.x * kGemvWarps + (threadIdx.x >> 5)) * kGemvRows;
     if (row0 >= hidden) {
         return;
     }
-    const bool has_r1 = (row0 + 1) < hidden;
-    const int32_t slot = slot_ids[route];
-    if (slot == 0) {
-        if (lane == 0) {
-            out[static_cast<int64_t>(route) * hidden + row0] = ayaka::from_float<T>(0.0f);
-            if (has_r1) {
-                out[static_cast<int64_t>(route) * hidden + row0 + 1] = ayaka::from_float<T>(0.0f);
-            }
-        }
-        return;
-    }
-    const int32_t k_blks = inner >> 5;
-    const int64_t k_bytes = inner >> 1;
-
-    const T* a_row = act + static_cast<int64_t>(route) * inner;
-    const uint8_t* b0 = blocks + static_cast<int64_t>(slot) * ws0 + static_cast<int64_t>(row0) * k_bytes;
-    const uint8_t* b1 = has_r1 ? (b0 + k_bytes) : b0;
-    const uint8_t* s0 = scales + static_cast<int64_t>(slot) * ss0 + static_cast<int64_t>(row0) * k_blks;
-    const uint8_t* s1 = has_r1 ? (s0 + k_blks) : s0;
-
-    float acc0 = 0.0f;
-    float acc1 = 0.0f;
-    for (int32_t blk = lane; blk < k_blks; blk += 32) {
-        const uint32_t* ap = reinterpret_cast<const uint32_t*>(a_row + (blk << 5));
-        const uint4 raw0 = load_block16(b0 + (static_cast<int64_t>(blk) << 4));
-        acc0 += dot32_mxfp4<T>(raw0, s0[blk], ap);
-        if (has_r1) {
-            const uint4 raw1 = load_block16(b1 + (static_cast<int64_t>(blk) << 4));
-            acc1 += dot32_mxfp4<T>(raw1, s1[blk], ap);
-        }
-    }
+    const int64_t slot = slot_ids[route];
+    float acc[kGemvRows][1] = {};
+    if (slot != 0) {
+        BlockRow rows[kGemvRows];
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, off);
-        acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, off);
+        for (int r = 0; r < kGemvRows; ++r) {
+            const int64_t row = min(row0 + r, hidden - 1);
+            rows[r] = {blocks + slot * ws0 + row * (inner >> 1), scales + slot * ss0 + row * (inner >> 5)};
+        }
+        block_rows_dot(rows, act + static_cast<int64_t>(route) * inner, 0, inner >> 5, lane, acc);
     }
     if (lane == 0) {
-        out[static_cast<int64_t>(route) * hidden + row0] = ayaka::from_float<T>(acc0);
-        if (has_r1) {
-            out[static_cast<int64_t>(route) * hidden + row0 + 1] = ayaka::from_float<T>(acc1);
+#pragma unroll
+        for (int r = 0; r < kGemvRows; ++r) {
+            if (row0 + r < hidden) {
+                out[static_cast<int64_t>(route) * hidden + row0 + r] = ayaka::from_float<T>(acc[r][0]);
+            }
         }
     }
 }
@@ -484,14 +489,16 @@ int32_t launch_mxfp4(
     auto s = reinterpret_cast<cudaStream_t>(stream);
     const auto* xp = static_cast<const T*>(x);
     auto* yp = static_cast<T*>(y);
+    constexpr int kBlockRows = kGemvWarps * kGemvRows;
+    const int32_t gemv_blocks = (n + kBlockRows - 1) / kBlockRows;
     if (m == 1) {
-        mxfp4_gemv_mrow_kernel<T, 1><<<(n + 3) / 4, 128, 0, s>>>(xp, blocks, scales, yp, n, k);
+        mxfp4_gemv_mrow_kernel<T, 1><<<gemv_blocks, kGemvWarps * 32, 0, s>>>(xp, blocks, scales, yp, n, k);
     } else if (m == 2) {
-        mxfp4_gemv_mrow_kernel<T, 2><<<(n + 3) / 4, 128, 0, s>>>(xp, blocks, scales, yp, n, k);
+        mxfp4_gemv_mrow_kernel<T, 2><<<gemv_blocks, kGemvWarps * 32, 0, s>>>(xp, blocks, scales, yp, n, k);
     } else if (m == 3) {
-        mxfp4_gemv_mrow_kernel<T, 3><<<(n + 3) / 4, 128, 0, s>>>(xp, blocks, scales, yp, n, k);
+        mxfp4_gemv_mrow_kernel<T, 3><<<gemv_blocks, kGemvWarps * 32, 0, s>>>(xp, blocks, scales, yp, n, k);
     } else if (m == 4) {
-        mxfp4_gemv_mrow_kernel<T, 4><<<(n + 3) / 4, 128, 0, s>>>(xp, blocks, scales, yp, n, k);
+        mxfp4_gemv_mrow_kernel<T, 4><<<gemv_blocks, kGemvWarps * 32, 0, s>>>(xp, blocks, scales, yp, n, k);
     } else if (m <= 16) {
         mxfp4_gemm_kernel<T, 16><<<dim3((n + 63) / 64, (m + 15) / 16), 128, 0, s>>>(
             xp, blocks, scales, yp, m, n, k
@@ -525,15 +532,16 @@ int32_t launch_mxfp4_indexed_moe(
     int64_t dn_ss0,
     cudaStream_t st
 ) {
-    constexpr int kWarps = 4;
-    const dim3 gu_grid((inner + kWarps - 1) / kWarps, num_routes);
-    const dim3 dn_grid((hidden + kWarps * 2 - 1) / (kWarps * 2), num_routes);
-    mxfp4_indexed_moe_gu_silu_kernel<T, kWarps><<<gu_grid, kWarps * 32, 0, st>>>(
+    constexpr int kInnerPerBlock = kGemvWarps * kGemvRows / 2;
+    constexpr int kHiddenPerBlock = kGemvWarps * kGemvRows;
+    const dim3 gu_grid((inner + kInnerPerBlock - 1) / kInnerPerBlock, num_routes);
+    const dim3 dn_grid((hidden + kHiddenPerBlock - 1) / kHiddenPerBlock, num_routes);
+    mxfp4_indexed_moe_gu_silu_kernel<T><<<gu_grid, kGemvWarps * 32, 0, st>>>(
         reinterpret_cast<const T*>(x), gate_up_blocks, gate_up_scales,
         token_ids, slot_ids, reinterpret_cast<T*>(act_buf),
         xs0, gu_ws0, gu_ss0, hidden, inner
     );
-    mxfp4_indexed_moe_down_2row_kernel<T, kWarps><<<dn_grid, kWarps * 32, 0, st>>>(
+    mxfp4_indexed_moe_down_kernel<T><<<dn_grid, kGemvWarps * 32, 0, st>>>(
         reinterpret_cast<const T*>(act_buf), down_blocks, down_scales,
         slot_ids, reinterpret_cast<T*>(out),
         dn_ws0, dn_ss0, hidden, inner
@@ -582,11 +590,13 @@ AYAKA_API int32_t ayaka_mxfp4_routed_linear(
     void* stream
 ) {
     if (!num_routes) return 0;
-    if (!x || !blocks || !scales || !y || num_routes < 0 || n <= 0 || k <= 0 || (k % 32) != 0) {
+    if (!x || !blocks || !scales || !y || num_routes < 0 || n <= 0 || k <= 0 || (k % 32) != 0 ||
+        (reinterpret_cast<uintptr_t>(x) & 15)) {
         return -1;
     }
     auto s = reinterpret_cast<cudaStream_t>(stream);
-    const dim3 grid((n + 3) / 4, num_routes);
+    constexpr int kBlockRows = kGemvWarps * kGemvRows;
+    const dim3 grid((n + kBlockRows - 1) / kBlockRows, num_routes);
     if (dtype == AYAKA_DTYPE_BF16) {
         mxfp4_routed_linear_kernel<__nv_bfloat16><<<grid, 128, 0, s>>>(
             static_cast<const __nv_bfloat16*>(x), blocks, scales,
@@ -626,7 +636,8 @@ AYAKA_API int32_t ayaka_mxfp4_indexed_moe(
 ) {
     if (!x || !gate_up_blocks || !gate_up_scales || !down_blocks || !down_scales ||
         !token_ids || !slot_ids || !act_buf || !out || num_routes <= 0 ||
-        hidden <= 0 || inner <= 0 || (hidden % 32) != 0 || (inner % 32) != 0) {
+        hidden <= 0 || inner <= 0 || (hidden % 32) != 0 || (inner % 32) != 0 || (xs0 % 8) != 0 ||
+        ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(act_buf)) & 15)) {
         return -1;
     }
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);

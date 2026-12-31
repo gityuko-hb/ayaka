@@ -385,7 +385,7 @@ def test_mxfp4_routed_linear_single_launch_gpu(dtype: Any) -> None:
     if not torch.cuda.is_available() or not kernels.is_available():
         pytest.skip("CUDA or native library unavailable")
     torch.manual_seed(51)
-    routes, n_dim, k_dim = 8, 128, 256
+    routes, n_dim, k_dim = 8, 131, 1120
     x = torch.randn(routes, 1, k_dim, dtype=dtype, device="cuda")
     blocks = torch.randint(
         0, 256, (routes, 1, n_dim, k_dim // 32, 16), device="cuda", dtype=torch.uint8

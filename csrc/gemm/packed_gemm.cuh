@@ -73,4 +73,24 @@ __device__ __forceinline__ float2 unpack_two_half<__half>(uint32_t pair_bits) {
     return __half22float2(*reinterpret_cast<const __half2*>(&pair_bits));
 }
 
+// Eight consecutive activations. `src` must be aligned to 16 bytes.
+template <typename T>
+__device__ __forceinline__ void load_x8(const T* src, float (&v)[8]) {
+    const uint4 a = reinterpret_cast<const uint4*>(src)[0];
+    if constexpr (sizeof(T) == sizeof(float)) {
+        const uint4 b = reinterpret_cast<const uint4*>(src)[1];
+        v[0] = __uint_as_float(a.x); v[1] = __uint_as_float(a.y);
+        v[2] = __uint_as_float(a.z); v[3] = __uint_as_float(a.w);
+        v[4] = __uint_as_float(b.x); v[5] = __uint_as_float(b.y);
+        v[6] = __uint_as_float(b.z); v[7] = __uint_as_float(b.w);
+    } else {
+        const float2 p = unpack_two_half<T>(a.x);
+        const float2 q = unpack_two_half<T>(a.y);
+        const float2 r = unpack_two_half<T>(a.z);
+        const float2 s = unpack_two_half<T>(a.w);
+        v[0] = p.x; v[1] = p.y; v[2] = q.x; v[3] = q.y;
+        v[4] = r.x; v[5] = r.y; v[6] = s.x; v[7] = s.y;
+    }
+}
+
 }  // namespace ayaka::packed

@@ -21,7 +21,11 @@ __device__ __forceinline__ void load_book_pairs(
     }
 }
 
-template <typename T>
+constexpr int kGemvWarps = 4;
+
+// M = 1..4 rows of x. A lane takes 32 weights (8 codes) of ROWS output rows per step, so the codes are read once
+// for all rows of x, and x once for the output rows of a warp. `codes` must be aligned to 8 bytes.
+template <typename T, int M, int ROWS>
 __global__ void lut2_4d_gemv_kernel(
     const T* __restrict__ x,
     const uint8_t* __restrict__ codes,
@@ -32,105 +36,97 @@ __global__ void lut2_4d_gemv_kernel(
     int k,
     int group
 ) {
-    // 4 warps/CTA (1 warp per output row), sharing 2 KiB s_book + 1 KiB s_x.
     __shared__ __align__(16) uint32_t s_book_pairs[512];
-    __shared__ __align__(16) T s_x[512];
-
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int row = blockIdx.x * 4 + warp;
-    const bool valid_row = row < n;
-    const int64_t x_row_off = static_cast<int64_t>(blockIdx.y) * k;
-    const int64_t code_row_off = static_cast<int64_t>(row) * (k >> 2);
-    const int64_t scale_row_off = static_cast<int64_t>(row) * (k / group);
-    const bool codes_u32_aligned =
-        ((reinterpret_cast<uintptr_t>(codes + code_row_off) & 3u) == 0u);
-
-    load_book_pairs<T>(book, s_book_pairs, tid);
+    load_book_pairs<T>(book, s_book_pairs, threadIdx.x);
     __syncthreads();
 
-    float sum = 0.0f;
-    int base = 0;
-
-    // Fast path: 512 elements per step (16 weights = 4 code bytes per lane, 128B coalesced/warp).
-    for (; base + 512 <= k; base += 512) {
-        // Cooperatively load 512 T elements (1 KiB = 64 x 16B) into s_x.
-        if (tid < 64) {
-            const int off = tid * 8;
-            *reinterpret_cast<uint4*>(&s_x[off]) =
-                *reinterpret_cast<const uint4*>(x + x_row_off + base + off);
-        }
-        __syncthreads();
-
-        if (valid_row) {
-            const int j0 = base + lane * 16;
-            const int byte0 = j0 >> 2;
-            uint32_t c4;
-            if (codes_u32_aligned) {
-                c4 = *reinterpret_cast<const uint32_t*>(codes + code_row_off + byte0);
-            } else {
-                const uint8_t* p = codes + code_row_off + byte0;
-                c4 = static_cast<uint32_t>(p[0])
-                    | (static_cast<uint32_t>(p[1]) << 8)
-                    | (static_cast<uint32_t>(p[2]) << 16)
-                    | (static_cast<uint32_t>(p[3]) << 24);
-            }
-            // group >= 32 and group % 32 == 0, so all 16 weights share ONE scale.
-            const float sc = ayaka::to_float(scales[scale_row_off + (j0 / group)]);
-            const uint32_t* sx_pairs = reinterpret_cast<const uint32_t*>(&s_x[lane * 16]);
-            float acc = 0.0f;
-            #pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                const uint32_t cb = (c4 >> (q * 8)) & 0xFFu;
-                const float2 w01 = unpack_two_half<T>(s_book_pairs[2 * cb + 0]);
-                const float2 w23 = unpack_two_half<T>(s_book_pairs[2 * cb + 1]);
-                const float2 x01 = unpack_two_half<T>(sx_pairs[2 * q + 0]);
-                const float2 x23 = unpack_two_half<T>(sx_pairs[2 * q + 1]);
-                acc = fmaf(w01.x, x01.x, acc);
-                acc = fmaf(w01.y, x01.y, acc);
-                acc = fmaf(w23.x, x23.x, acc);
-                acc = fmaf(w23.y, x23.y, acc);
-            }
-            sum = fmaf(acc, sc, sum);
-        }
-        __syncthreads();
+    const int lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * kGemvWarps + (threadIdx.x >> 5)) * ROWS;
+    if (row0 >= n) {
+        return;
     }
-
-    // Tail path for remaining k - base < 512 (guaranteed multiple of 32).
-    const int rem = k - base;
-    if (rem > 0) {
-        const int vec_count = rem >> 3;  // rem / 8 chunks of 16B
-        if (tid < vec_count) {
-            const int off = tid * 8;
-            *reinterpret_cast<uint4*>(&s_x[off]) =
-                *reinterpret_cast<const uint4*>(x + x_row_off + base + off);
-        }
-        __syncthreads();
-
-        if (valid_row) {
-            for (int off = lane * 4; off < rem; off += 128) {
-                const int j = base + off;
-                const uint32_t cb = codes[code_row_off + (j >> 2)];
-                const float sc = ayaka::to_float(scales[scale_row_off + (j / group)]);
-                const uint32_t* sx_pairs = reinterpret_cast<const uint32_t*>(&s_x[off]);
-                const float2 w01 = unpack_two_half<T>(s_book_pairs[2 * cb + 0]);
-                const float2 w23 = unpack_two_half<T>(s_book_pairs[2 * cb + 1]);
-                const float2 x01 = unpack_two_half<T>(sx_pairs[0]);
-                const float2 x23 = unpack_two_half<T>(sx_pairs[1]);
-                float acc = w01.x * x01.x + w01.y * x01.y + w23.x * x23.x + w23.y * x23.y;
-                sum = fmaf(acc, sc, sum);
-            }
-        }
-    }
-
-    if (valid_row) {
+    const uint2* entries = reinterpret_cast<const uint2*>(s_book_pairs);
+    const uint8_t* row_codes[ROWS];
+    const T* row_scales[ROWS];
+    float acc[ROWS][M];
+    #pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        const int64_t row = min(row0 + r, n - 1);  // past the end: the last row again, not written
+        row_codes[r] = codes + row * (k >> 2);
+        row_scales[r] = scales + row * (k / group);
         #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            sum += __shfl_down_sync(0xffffffffu, sum, off);
+        for (int i = 0; i < M; ++i) {
+            acc[r][i] = 0.0f;
         }
-        if (lane == 0) {
-            y[static_cast<int64_t>(blockIdx.y) * n + row] = ayaka::from_float<T>(sum);
+    }
+
+    for (int j = lane * 32; j < k; j += 1024) {
+        uint2 word[ROWS];
+        float dot[ROWS][M];
+        #pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            word[r] = *reinterpret_cast<const uint2*>(row_codes[r] + (j >> 2));
+            #pragma unroll
+            for (int i = 0; i < M; ++i) {
+                dot[r][i] = 0.0f;
+            }
+        }
+        #pragma unroll
+        for (int v = 0; v < 4; ++v) {
+            float xv[M][8];
+            #pragma unroll
+            for (int i = 0; i < M; ++i) {
+                load_x8<T>(x + static_cast<int64_t>(i) * k + j + 8 * v, xv[i]);
+            }
+            #pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+                const uint32_t two = (v < 2 ? word[r].x : word[r].y) >> (16 * (v & 1));
+                const uint2 e0 = entries[two & 0xFFu];
+                const uint2 e1 = entries[(two >> 8) & 0xFFu];
+                const float2 w[4] = {
+                    unpack_two_half<T>(e0.x), unpack_two_half<T>(e0.y),
+                    unpack_two_half<T>(e1.x), unpack_two_half<T>(e1.y)
+                };
+                #pragma unroll
+                for (int i = 0; i < M; ++i) {
+                    #pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        dot[r][i] = fmaf(w[q].x, xv[i][2 * q], dot[r][i]);
+                        dot[r][i] = fmaf(w[q].y, xv[i][2 * q + 1], dot[r][i]);
+                    }
+                }
+            }
+        }
+        // A group holds a multiple of 32 weights, so one scale covers the step of a lane.
+        #pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            const float scale = ayaka::to_float(row_scales[r][j / group]);
+            #pragma unroll
+            for (int i = 0; i < M; ++i) {
+                acc[r][i] = fmaf(dot[r][i], scale, acc[r][i]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        #pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            #pragma unroll
+            for (int i = 0; i < M; ++i) {
+                acc[r][i] += __shfl_down_sync(0xffffffffu, acc[r][i], off);
+            }
+        }
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            if (row0 + r < n) {
+                #pragma unroll
+                for (int i = 0; i < M; ++i) {
+                    y[static_cast<int64_t>(i) * n + row0 + r] = ayaka::from_float<T>(acc[r][i]);
+                }
+            }
         }
     }
 }
@@ -286,6 +282,25 @@ __global__ void lut2_4d_gemm_kernel(
 #endif
 }
 
+template <typename T, int M>
+void launch_gemv(
+    const void* x,
+    const uint8_t* codes,
+    const void* scales,
+    const __nv_bfloat16* book,
+    void* y,
+    int32_t n,
+    int32_t k,
+    int32_t group,
+    cudaStream_t s
+) {
+    constexpr int ROWS = 4;
+    constexpr int kBlockRows = kGemvWarps * ROWS;
+    lut2_4d_gemv_kernel<T, M, ROWS><<<(n + kBlockRows - 1) / kBlockRows, kGemvWarps * 32, 0, s>>>(
+        static_cast<const T*>(x), codes, static_cast<const T*>(scales), book, static_cast<T*>(y), n, k, group
+    );
+}
+
 template <typename T>
 int32_t launch_lut2(
     const void* x,
@@ -300,17 +315,15 @@ int32_t launch_lut2(
     void* stream
 ) {
     auto s = reinterpret_cast<cudaStream_t>(stream);
-    if (m < 4) {
-        lut2_4d_gemv_kernel<T><<<dim3((n + 3) / 4, m), 128, 0, s>>>(
-            static_cast<const T*>(x),
-            codes,
-            static_cast<const T*>(scales),
-            book,
-            static_cast<T*>(y),
-            n,
-            k,
-            group
-        );
+    const bool gemv = m <= 4 && (reinterpret_cast<uintptr_t>(codes) & 7) == 0;
+    if (gemv && m == 1) {
+        launch_gemv<T, 1>(x, codes, scales, book, y, n, k, group, s);
+    } else if (gemv && m == 2) {
+        launch_gemv<T, 2>(x, codes, scales, book, y, n, k, group, s);
+    } else if (gemv && m == 3) {
+        launch_gemv<T, 3>(x, codes, scales, book, y, n, k, group, s);
+    } else if (gemv) {
+        launch_gemv<T, 4>(x, codes, scales, book, y, n, k, group, s);
     } else if (m <= 16) {
         lut2_4d_gemm_kernel<T, 16><<<dim3((n + 63) / 64, (m + 15) / 16), 128, 0, s>>>(
             static_cast<const T*>(x),

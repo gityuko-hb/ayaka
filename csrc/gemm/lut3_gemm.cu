@@ -7,10 +7,9 @@
  *     Element i in [0..31] sits at bit offset b = 3 * i across (w0, w1, w2).
  *
  * Dual-path dispatch (both 100% CUDA Graph capture/replay safe, SM 80/86/89/90):
- *   1. Low-batch GEMV path (M < 8, or FP32):
- *      - 100% coalesced 128-byte warp loads + __shfl_sync 1-cycle LUT + bank-free SMEM s_x.
- *      - Beats BF16 cuBLAS at M=1 (1.57x on RTX 3050, 5.12x smaller weight footprint).
- *   2. Tensor Core MMA path (M >= 8, BF16 / FP16, __CUDA_ARCH__ >= 800):
+ *   1. Low-batch GEMV path (M <= 4, or FP32): four rows of the weight per warp share one read of the
+ *      activations; weights are looked up two at a time in a 512-byte table in shared memory.
+ *   2. Tensor Core MMA path (M > 4, BF16 / FP16, __CUDA_ARCH__ >= 800):
  *      - Uses PTX `mma.sync.aligned.m16n8k16.row.col.f32.{bf16,f16}.{bf16,f16}.f32`.
  *      - Each block computes a [16 x 32] output tile with 4 warps (each warp owns 8 output
  *        rows x 16 M-rows) sharing a compact [16 x 32] activation tile (1 KiB SMEM!).
@@ -363,124 +362,125 @@ __global__ void lut3_mma_cpasync_kernel(
     }
 }
 
-/*
- * Fast low-batch GEMV kernel (M < 8, or FP32).
- */
-template <typename T, int TILE_M>
-__global__ void lut3_linear_kernel(
+constexpr int kGemvRows = 4;  // rows of a warp
+
+// Low-batch kernel for M = 1..4 rows of x. A lane takes 32 weights (three words) of every row per step, so the
+// rows share one read of x and the vectors one decode of the weights. A row of 1,024 weights is read as three
+// whole cache lines, because the weights may live in host memory. x must be aligned to 16 bytes.
+template <typename T, int M>
+__global__ void lut3_gemv_kernel(
     const T* __restrict__ x,
     const uint32_t* __restrict__ qweight,
     const T* __restrict__ scales,
     const float* __restrict__ lut,
     const T* __restrict__ bias,
     T* __restrict__ out,
-    int32_t M,
     int32_t N,
     int32_t K,
     int32_t blocks_per_group
 ) {
+    __shared__ float2 s_pairs[64];  // the two weights of every 6-bit code
+    __shared__ uint32_t s_words[kWarpsPerBlock][kGemvRows][96];
+    if (threadIdx.x < 64) {
+        s_pairs[threadIdx.x] = make_float2(lut[threadIdx.x & 7], lut[threadIdx.x >> 3]);
+    }
+    __syncthreads();
+
     const int lane = threadIdx.x & (kWarpSize - 1);
-    const int warp_id = threadIdx.x >> 5;
-    const int n = blockIdx.x * kWarpsPerBlock + warp_id;
-    const int m0 = blockIdx.y * TILE_M;
-    if (n >= N || m0 >= M) {
+    const int warp = threadIdx.x >> 5;
+    const int row0 = (blockIdx.x * kWarpsPerBlock + warp) * kGemvRows;
+    if (row0 >= N) {
         return;
     }
-
-    const int m_count = min(TILE_M, M - m0);
-    const int num_blocks_k = K >> 5;
-    const int words_per_row = num_blocks_k * 3;
-    const int num_groups = num_blocks_k / blocks_per_group;
-
-    const float lut_lane = (lane < 8) ? __ldg(lut + lane) : 0.0f;
-
-    __shared__ uint32_t s_qw[kWarpsPerBlock][96];
-    __shared__ float s_x[TILE_M][32][33];
-    uint32_t* w_smem = s_qw[warp_id];
-
-    float acc[TILE_M];
+    const int blocks = K >> 5;
+    const uint32_t* row_words[kGemvRows];
+    const T* row_scales[kGemvRows];
+    float acc[kGemvRows][M];
     #pragma unroll
-    for (int tm = 0; tm < TILE_M; ++tm) {
-        acc[tm] = 0.0f;
+    for (int r = 0; r < kGemvRows; ++r) {
+        const int64_t row = min(row0 + r, N - 1);  // past the end: the last row again, not written
+        row_words[r] = qweight + row * (blocks * 3);
+        row_scales[r] = scales + row * (blocks / blocks_per_group);
+        #pragma unroll
+        for (int m = 0; m < M; ++m) {
+            acc[r][m] = 0.0f;
+        }
     }
 
-    const uint32_t* qw_row = qweight + static_cast<int64_t>(n) * words_per_row;
-    const T* sc_row = scales + static_cast<int64_t>(n) * num_groups;
-
-    const bool pow2_group = (blocks_per_group & (blocks_per_group - 1)) == 0;
-    const int group_shift = pow2_group ? (__ffs(blocks_per_group) - 1) : 0;
-
-    for (int kb_base = 0; kb_base < num_blocks_k; kb_base += kWarpSize) {
-        const int nb = min(kWarpSize, num_blocks_k - kb_base);
-        const int n_words = nb * 3;
-        const int elems_here = nb << 5;
-        const uint32_t* src = qw_row + kb_base * 3;
-
-        for (int tm = 0; tm < m_count; ++tm) {
-            const T* x_row = x + static_cast<int64_t>(m0 + tm) * K + (kb_base << 5);
-            for (int idx = threadIdx.x; idx < elems_here; idx += blockDim.x) {
-                s_x[tm][idx >> 5][idx & 31] = ayaka::to_float<T>(__ldg(x_row + idx));
+    for (int base = 0; base < blocks; base += kWarpSize) {
+        const int words_here = min(kWarpSize, blocks - base) * 3;
+        #pragma unroll
+        for (int i = lane; i < 96; i += kWarpSize) {
+            if (i < words_here) {
+                #pragma unroll
+                for (int r = 0; r < kGemvRows; ++r) {
+                    s_words[warp][r][i] = row_words[r][base * 3 + i];
+                }
             }
         }
-        for (int j = lane; j < n_words; j += kWarpSize) {
-            w_smem[j] = __ldg(src + j);
-        }
-        __syncthreads();
-
-        const bool active = (lane < nb);
-        const int kb = kb_base + lane;
-
-        uint32_t w0 = active ? w_smem[lane * 3 + 0] : 0u;
-        uint32_t w1 = active ? w_smem[lane * 3 + 1] : 0u;
-        uint32_t w2 = active ? w_smem[lane * 3 + 2] : 0u;
-
-        float sc = 0.0f;
-        if (active) {
-            const int g = pow2_group ? (kb >> group_shift) : (kb / blocks_per_group);
-            sc = ayaka::to_float<T>(__ldg(sc_row + g));
-        }
-
-        auto step_weight = [&](uint32_t q_idx, int offset) {
-            const float w_val = __shfl_sync(0xffffffffu, lut_lane, q_idx) * sc;
-            if (active) {
+        __syncwarp();
+        const int block = base + lane;
+        if (block < blocks) {
+            uint32_t w[kGemvRows][3];
+            float dot[kGemvRows][M];
+            #pragma unroll
+            for (int r = 0; r < kGemvRows; ++r) {
                 #pragma unroll
-                for (int tm = 0; tm < TILE_M; ++tm) {
-                    if (tm < m_count) {
-                        acc[tm] = fmaf(s_x[tm][lane][offset], w_val, acc[tm]);
+                for (int i = 0; i < 3; ++i) {
+                    w[r][i] = s_words[warp][r][lane * 3 + i];
+                }
+                #pragma unroll
+                for (int m = 0; m < M; ++m) {
+                    dot[r][m] = 0.0f;
+                }
+            }
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float x8[M][8];
+                #pragma unroll
+                for (int m = 0; m < M; ++m) {
+                    load_x8<T>(x + static_cast<int64_t>(m) * K + block * 32 + 8 * j, x8[m]);
+                }
+                #pragma unroll
+                for (int r = 0; r < kGemvRows; ++r) {
+                    #pragma unroll
+                    for (int p = 0; p < 4; ++p) {
+                        const int bit = (4 * j + p) * 6;
+                        const int word = bit >> 5;
+                        const int shift = bit & 31;
+                        const uint32_t code = shift <= 26
+                            ? w[r][word] >> shift
+                            : __funnelshift_r(w[r][word], w[r][min(word + 1, 2)], shift);
+                        const float2 pair = s_pairs[code & 63u];
+                        #pragma unroll
+                        for (int m = 0; m < M; ++m) {
+                            dot[r][m] = fmaf(pair.x, x8[m][2 * p], dot[r][m]);
+                            dot[r][m] = fmaf(pair.y, x8[m][2 * p + 1], dot[r][m]);
+                        }
                     }
                 }
             }
-        };
-
-        #pragma unroll
-        for (int i = 0; i < 10; ++i) {
-            step_weight(w0 & 7u, i);
-            w0 >>= 3;
+            #pragma unroll
+            for (int r = 0; r < kGemvRows; ++r) {
+                const float scale = ayaka::to_float<T>(row_scales[r][block / blocks_per_group]);
+                #pragma unroll
+                for (int m = 0; m < M; ++m) {
+                    acc[r][m] = fmaf(dot[r][m], scale, acc[r][m]);
+                }
+            }
         }
-        step_weight((w0 & 3u) | ((w1 & 1u) << 2), 10);
-        w1 >>= 1;
-        #pragma unroll
-        for (int i = 11; i < 21; ++i) {
-            step_weight(w1 & 7u, i);
-            w1 >>= 3;
-        }
-        step_weight((w1 & 1u) | ((w2 & 3u) << 1), 21);
-        w2 >>= 2;
-        #pragma unroll
-        for (int i = 22; i < 32; ++i) {
-            step_weight(w2 & 7u, i);
-            w2 >>= 3;
-        }
-        __syncthreads();
+        __syncwarp();
     }
 
-    const float b_val = (bias != nullptr) ? ayaka::to_float<T>(__ldg(bias + n)) : 0.0f;
     #pragma unroll
-    for (int tm = 0; tm < TILE_M; ++tm) {
-        if (tm < m_count) {
-            float sum = warp_reduce_sum(acc[tm]);
-            if (lane == 0) {
-                out[static_cast<int64_t>(m0 + tm) * N + n] = ayaka::from_float<T>(sum + b_val);
+    for (int r = 0; r < kGemvRows; ++r) {
+        const int row = row0 + r;
+        const float b = (bias != nullptr && row < N) ? ayaka::to_float<T>(bias[row]) : 0.0f;
+        #pragma unroll
+        for (int m = 0; m < M; ++m) {
+            const float sum = warp_reduce_sum(acc[r][m]);
+            if (lane == 0 && row < N) {
+                out[static_cast<int64_t>(m) * N + row] = ayaka::from_float<T>(sum + b);
             }
         }
     }
@@ -500,40 +500,32 @@ int32_t launch_lut3_gemv(
     int32_t blocks_per_group,
     cudaStream_t stream
 ) {
-    dim3 block(kWarpSize * kWarpsPerBlock);
-    if (M == 1) {
-        dim3 grid((N + kWarpsPerBlock - 1) / kWarpsPerBlock, 1);
-        lut3_linear_kernel<T, 1><<<grid, block, 0, stream>>>(
-            reinterpret_cast<const T*>(x),
-            reinterpret_cast<const uint32_t*>(qweight),
-            reinterpret_cast<const T*>(scales),
-            lut,
-            reinterpret_cast<const T*>(bias),
-            reinterpret_cast<T*>(out),
-            M, N, K, blocks_per_group
-        );
-    } else if (M <= 4) {
-        dim3 grid((N + kWarpsPerBlock - 1) / kWarpsPerBlock, 1);
-        lut3_linear_kernel<T, 4><<<grid, block, 0, stream>>>(
-            reinterpret_cast<const T*>(x),
-            reinterpret_cast<const uint32_t*>(qweight),
-            reinterpret_cast<const T*>(scales),
-            lut,
-            reinterpret_cast<const T*>(bias),
-            reinterpret_cast<T*>(out),
-            M, N, K, blocks_per_group
-        );
-    } else {
-        dim3 grid((N + kWarpsPerBlock - 1) / kWarpsPerBlock, (M + 7) / 8);
-        lut3_linear_kernel<T, 8><<<grid, block, 0, stream>>>(
-            reinterpret_cast<const T*>(x),
-            reinterpret_cast<const uint32_t*>(qweight),
-            reinterpret_cast<const T*>(scales),
-            lut,
-            reinterpret_cast<const T*>(bias),
-            reinterpret_cast<T*>(out),
-            M, N, K, blocks_per_group
-        );
+    if ((reinterpret_cast<uintptr_t>(x) & 15) != 0) {
+        return -2;
+    }
+    constexpr int kBlockRows = kWarpsPerBlock * kGemvRows;
+    const int32_t grid = (N + kBlockRows - 1) / kBlockRows;
+    const auto* qw = reinterpret_cast<const uint32_t*>(qweight);
+    const auto* sc = reinterpret_cast<const T*>(scales);
+    const auto* b = reinterpret_cast<const T*>(bias);
+    // Only FP32 activations, which have no Tensor Core kernel, need more than one launch.
+    for (int32_t m = 0; m < M; m += 4) {
+        const T* xm = reinterpret_cast<const T*>(x) + static_cast<int64_t>(m) * K;
+        T* om = reinterpret_cast<T*>(out) + static_cast<int64_t>(m) * N;
+        constexpr int kThreads = kWarpSize * kWarpsPerBlock;
+        switch (min(M - m, 4)) {
+            case 1:
+                lut3_gemv_kernel<T, 1><<<grid, kThreads, 0, stream>>>(xm, qw, sc, lut, b, om, N, K, blocks_per_group);
+                break;
+            case 2:
+                lut3_gemv_kernel<T, 2><<<grid, kThreads, 0, stream>>>(xm, qw, sc, lut, b, om, N, K, blocks_per_group);
+                break;
+            case 3:
+                lut3_gemv_kernel<T, 3><<<grid, kThreads, 0, stream>>>(xm, qw, sc, lut, b, om, N, K, blocks_per_group);
+                break;
+            default:
+                lut3_gemv_kernel<T, 4><<<grid, kThreads, 0, stream>>>(xm, qw, sc, lut, b, om, N, K, blocks_per_group);
+        }
     }
     return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
 }
@@ -559,7 +551,7 @@ int32_t launch_lut3_half(
         return -2;
     }
     const int32_t blocks_per_group = group_size >> 5;
-    if (M >= 4) {
+    if (M > 4) {
         if (M <= 16) {
             dim3 block(128);
             dim3 grid((N + 63) / 64, 1);

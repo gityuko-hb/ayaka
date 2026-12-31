@@ -186,10 +186,11 @@ def test_removed_flags_fail_fast() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("m_dim", [1, 4, 9, 16, 32, 64])
+@pytest.mark.parametrize("m_dim", [1, 2, 3, 4, 9, 16, 32, 64])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(("n_dim", "k_dim", "group_size"), [(256, 512, 128), (37, 1120, 32)])
 def test_cuda_lut3_linear_matches_reference_and_graph_capture(
-    m_dim: int, dtype: torch.dtype
+    m_dim: int, dtype: torch.dtype, n_dim: int, k_dim: int, group_size: int
 ) -> None:
     if not torch.cuda.is_available():
         pytest.skip("CUDA device required")
@@ -200,27 +201,34 @@ def test_cuda_lut3_linear_matches_reference_and_graph_capture(
 
     torch.manual_seed(123 + m_dim)
     device = torch.device("cuda")
-    n_dim, k_dim, group_size = 256, 512, 128
     w = torch.randn((n_dim, k_dim), dtype=dtype, device=device)
     qw, scales, lut = quantize_lut3_weights(w, group_size=group_size, lut=LLOYD_MAX_3BIT_LUT)
     x = torch.randn((m_dim, k_dim), dtype=dtype, device=device)
     bias = torch.randn((n_dim,), dtype=dtype, device=device)
 
-    out_cuda = torch.empty((m_dim, n_dim), dtype=dtype, device=device)
+    guarded = torch.full((m_dim * n_dim + 64,), 7.0, dtype=dtype, device=device)
+    out_cuda = guarded[: m_dim * n_dim].view(m_dim, n_dim)
     cuda_kernels.lut3_linear(x, qw, scales, lut, bias, out_cuda, group_size=group_size)
+    assert bool((guarded[m_dim * n_dim :] == 7.0).all())  # nothing written past the last row
 
-    # Tensor Core MMA (M >= 4, FP16/BF16) rounds unpacked B weights to compute dtype before MMA;
-    # GEMV path (M < 4 or FP32) accumulates in FP32 directly. Match the exact hardware precision.
-    ref_dtype = (
-        dtype if (m_dim >= 4 and dtype in (torch.float16, torch.bfloat16)) else torch.float32
-    )
+    # Tensor Core MMA (M > 4, FP16/BF16) rounds unpacked B weights to compute dtype before MMA;
+    # GEMV path (M <= 4 or FP32) accumulates in FP32 directly. Match the exact hardware precision.
+    ref_dtype = dtype if (m_dim > 4 and dtype in (torch.float16, torch.bfloat16)) else torch.float32
     dense_ref = dequantize_lut3(qw, scales, lut, group_size=group_size, dtype=ref_dtype)
     out_ref = torch.nn.functional.linear(x.to(ref_dtype), dense_ref, bias.to(ref_dtype)).to(dtype)
     atol = 2e-2 if dtype is torch.float16 else (0.125 if dtype is torch.bfloat16 else 1e-4)
+    if k_dim > 512:
+        atol *= 2  # kernel and reference round every weight in their own way, and there are more
     torch.testing.assert_close(out_cuda, out_ref, atol=atol, rtol=2e-2)
 
-    # Verify CUDA Graph capture & replay (only for one shape to keep test fast)
-    if m_dim == 9 and dtype is torch.bfloat16:
+    shifted = torch.empty(m_dim * k_dim + 1, dtype=dtype, device=device)[1:].view(m_dim, k_dim)
+    shifted.copy_(x)  # the kernels read 16 bytes at a time: the binding has to align this one
+    again = torch.empty_like(out_cuda)
+    cuda_kernels.lut3_linear(shifted, qw, scales, lut, bias, again, group_size=group_size)
+    torch.testing.assert_close(again, out_cuda, atol=0.0, rtol=0.0)
+
+    # Verify CUDA Graph capture & replay (only for some shapes to keep test fast)
+    if m_dim in (2, 9) and dtype is torch.bfloat16:
         out_graph = torch.empty_like(out_cuda)
         g = torch.cuda.CUDAGraph()
         # Warmup

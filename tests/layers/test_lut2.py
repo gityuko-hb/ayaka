@@ -51,14 +51,17 @@ def test_lut2_voronoi4d_beats_cartesian() -> None:
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("m", [1, 3, 4, 16, 17])
-def test_lut2_native(m: int, dtype: torch.dtype) -> None:
+@pytest.mark.parametrize("m", [1, 2, 3, 4, 16, 17])
+@pytest.mark.parametrize(("n", "k", "group"), [(37, 256, 128), (21, 1120, 32)])
+def test_lut2_native(m: int, n: int, k: int, group: int, dtype: torch.dtype) -> None:
     torch.manual_seed(28)
-    w = torch.randn(37, 256, dtype=dtype, device="cuda") / 16
-    q, s, t = quantize_lut2(w)
-    x = torch.randn(m, 256, dtype=dtype, device="cuda")
-    out = x.new_empty((m, 37))
-    assert lut2_gemm(x, q, s, t, out, 128)
+    w = torch.randn(n, k, dtype=dtype, device="cuda") / 16
+    q, s, t = quantize_lut2(w, group_size=group)
+    x = torch.randn(m, k, dtype=dtype, device="cuda")
+    guarded = x.new_full((m * n + 64,), 7.0)
+    out = guarded[: m * n].view(m, n)
+    assert lut2_gemm(x, q, s, t, out, group)
+    assert bool((guarded[m * n :] == 7.0).all())  # nothing written past the last row
     dense = dequantize_lut2(q, s, t)
     torch.testing.assert_close(out, x @ dense.T, atol=0.015625, rtol=0.01)
     graph = torch.cuda.CUDAGraph()
