@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from dataclasses import dataclass
 from typing import Any
 
@@ -351,3 +354,20 @@ def test_only_long_fresh_prompts_gather_their_keys(
     tiled = torch.empty_like(out)
     step.run(_kernels(), tiled)
     torch.testing.assert_close(out.float(), tiled.float(), rtol=1.2e-2, atol=1.2e-2)
+
+
+def test_the_layout_for_warpgroups_gives_the_same() -> None:
+    """SM 9.0 reads keys from shared memory in another order. Every GPU can take that path."""
+    _kernels()
+    result = subprocess.run(  # noqa: S603 - this file, with the setting that is read once
+        [
+            *(sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-m", "gpu"),
+            *(__file__, "-k", "own_tokens or share_keys or windows_and_sinks"),
+        ],
+        env={**os.environ, "AYAKA_CUDA_WGMMA": "always"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout[-2000:]
+    assert " passed" in result.stdout

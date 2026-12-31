@@ -273,7 +273,10 @@ __device__ __forceinline__ void decode_record(const uint8_t* record, uint8_t (&l
 
 // T is the type of the queries and the output, except for a cache with sealed blocks, which reads it from the arguments.
 // Inside a fragment the channels of E4M3 are ordered by the byte that a register keeps them in; the output undoes that.
-template <typename T, typename Cache, int HEAD_DIM, int WARPS>
+//
+// WARPGROUP: 4 warps multiply together with wgmma, which reads keys and values from shared memory itself and wants them
+// swizzled. Other generations than SM 9.0a multiply the same buffers with mma, so that the layout can be tested there.
+template <typename T, typename Cache, int HEAD_DIM, int WARPS, bool WARPGROUP = false>
 __global__ void paged_ragged_tile_kernel(const TileArgs a) {
 #if AYAKA_HAS_SM80
     using M = typename Cache::MmaType;
@@ -285,10 +288,21 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
     constexpr int kValueBytes = IS_FP8 ? 1 : 2;
     constexpr int kVecs = HEAD_DIM * kValueBytes / 16;  // 16-byte words of a token
     constexpr int kCopies = (kStageTokens * kVecs + kThreads - 1) / kThreads;
-    // 16 spare bytes: the 8 rows that ldmatrix reads together lie on different banks.
-    constexpr int kPitch = HEAD_DIM * kValueBytes + 16;
+    static_assert(!WARPGROUP || (WARPS == 4 && !IS_FP8 && !kSealed));
+    // 16 spare bytes: the 8 rows that ldmatrix reads together lie on different banks. Swizzling does that as well.
+    constexpr int kPitch = HEAD_DIM * kValueBytes + (WARPGROUP ? 0 : 16);
 
-    __shared__ __align__(16) uint8_t s_kv[2][kBuffers][kStageTokens][kPitch];
+    __shared__ __align__(WARPGROUP ? 1024 : 16) uint8_t s_kv[2][kBuffers][kStageTokens][kPitch];
+    // Where 16 bytes of a token lie. For a warpgroup a stage is cut into parts of 64 channels, with a line of 128 bytes
+    // for every token.
+    const auto word_at = [&](int which, int buf, int token, int byte) -> uint8_t* {
+        if constexpr (WARPGROUP) {
+            return s_kv[which][buf][0] + byte / 128 * (kStageTokens * 128) + token * 128 +
+                   ((byte / 16 % 8) ^ (token % 8)) * 16;
+        } else {
+            return &s_kv[which][buf][token][byte];
+        }
+    };
     // Records of sealed blocks, before they are decoded into s_kv. `if constexpr` cannot declare shared memory.
     constexpr int kKeyBytes = record_bytes<Cache, HEAD_DIM>(0);
     constexpr int kRecordBytes = kKeyBytes + record_bytes<Cache, HEAD_DIM>(1);
@@ -527,10 +541,10 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
                 const int byte = v % kVecs * 16;
                 const int64_t source = (place + token * token_stride) * kValueBytes + byte;
                 cp_async_cg_16(
-                    &s_kv[0][buf][token][byte], static_cast<const uint8_t*>(a.k_cache) + source, token < cached
+                    word_at(0, buf, token, byte), static_cast<const uint8_t*>(a.k_cache) + source, token < cached
                 );
                 cp_async_cg_16(
-                    &s_kv[1][buf][token][byte], static_cast<const uint8_t*>(a.v_cache) + source, token < cached
+                    word_at(1, buf, token, byte), static_cast<const uint8_t*>(a.v_cache) + source, token < cached
                 );
             }
         }
@@ -605,7 +619,8 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
         if (from != seen_from) {
             seen_from = from;
             const int to = s_to[from];
-            busy = warp * 16 / a.tile_heads < to && (warp * 16 + 15) / a.tile_heads >= from;
+            // The warps of a warpgroup can only multiply together.
+            busy = WARPGROUP || (warp * 16 / a.tile_heads < to && (warp * 16 + 15) / a.tile_heads >= from);
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 const bool mine = used[i] && row_of[i] >= from && row_of[i] < to;
@@ -620,13 +635,23 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
             for (int i = 0; i < 8; ++i) {
                 score[i / 4][i % 4] = 0.0f;
             }
-            if constexpr (IS_FP8) {
+            if constexpr (WARPGROUP && AYAKA_HAS_SM90A) {
+#if AYAKA_HAS_SM90A
+                wgmma_begin();
+                #pragma unroll
+                for (int s = 0; s < HEAD_DIM / 16; ++s) {  // 32 bytes of every line, 4 times a part
+                    const int byte = s / 4 * (kStageTokens * 128) + s % 4 * 32;
+                    wgmma_m64n16k16<M>(score, q[s], wgmma_matrix(s_kv[0][buf][0] + byte));
+                }
+                wgmma_end();
+#endif
+            } else if constexpr (IS_FP8) {
                 const int line = (lane & 7) + ((lane >> 3) & 1) * 8;
                 const int byte = (lane >> 4) * 16;
                 #pragma unroll
                 for (int s = 0; s < HEAD_DIM / 32; ++s) {
                     uint32_t k[4];
-                    ldmatrix_x4(k, &s_kv[0][buf][line][byte + s * 32]);
+                    ldmatrix_x4(k, word_at(0, buf, line, byte + s * 32));
                     #pragma unroll
                     for (int i = 0; i < 4; ++i) {
                         const uint32_t(&qs)[4] = q[s * 2 + i / 2];
@@ -642,7 +667,7 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
                 #pragma unroll
                 for (int s = 0; s < HEAD_DIM / 16; ++s) {
                     uint32_t k[4];
-                    ldmatrix_x4(k, &s_kv[0][buf][line][byte + s * 32]);
+                    ldmatrix_x4(k, word_at(0, buf, line, byte + s * 32));
                     #pragma unroll
                     for (int i = 0; i < 2; ++i) {
                         float(&d)[4] = score[i];
@@ -694,12 +719,23 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
                 }
             }
 
+#if AYAKA_HAS_SM90A
+            if constexpr (WARPGROUP) {
+                wgmma_begin();
+                #pragma unroll
+                for (int s = 0; s < HEAD_DIM / 64; ++s) {
+                    float(&part)[8][4] = *reinterpret_cast<float(*)[8][4]>(&o[s * 8]);
+                    wgmma_m64n64k16<M>(part, w, wgmma_matrix(s_kv[1][buf][0] + s * (kStageTokens * 128)));
+                }
+                wgmma_end();
+            }
+#endif
             const int line = (lane & 7) + ((lane >> 3) & 1) * 8;
             const int byte = (lane >> 4) * 16;
             #pragma unroll
-            for (int s = 0; s < kVecs / 2; ++s) {
+            for (int s = 0; s < (WARPGROUP && AYAKA_HAS_SM90A ? 0 : kVecs / 2); ++s) {
                 uint32_t v[4];
-                ldmatrix_x4_trans(v, &s_kv[1][buf][line][byte + s * 32]);
+                ldmatrix_x4_trans(v, word_at(1, buf, line, byte + s * 32));
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     if constexpr (IS_FP8) {  // even, then odd channels of 16

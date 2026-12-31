@@ -3,6 +3,9 @@
 #include <math.h>
 #include <stdint.h>
 
+#include <cstdlib>
+#include <cstring>
+
 #include "ayaka_dtype.cuh"
 #include "ayaka_kernels.h"
 #include "paged_ragged_tile.cuh"
@@ -256,6 +259,25 @@ int32_t dispatch_ragged(
 using ayaka::ragged::TileArgs;
 using ayaka::ragged::TilePlan;
 
+// Whether wide tiles multiply with wgmma: AYAKA_CUDA_WGMMA=1, on SM 9.0. Off by default until it has been measured on
+// such a GPU. With AYAKA_CUDA_WGMMA=always every GPU takes the kernel for it, for tests; the others use mma in it.
+bool uses_warpgroups() {
+    static const int wanted = [] {
+        const char* value = std::getenv("AYAKA_CUDA_WGMMA");
+        return value == nullptr ? 0 : std::strcmp(value, "always") == 0 ? 2 : std::strcmp(value, "1") == 0 ? 1 : 0;
+    }();
+    if (wanted != 1) {
+        return wanted == 2;
+    }
+    int device = 0;
+    int major = 0;
+    int minor = 0;
+    return cudaGetDevice(&device) == cudaSuccess &&
+           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
+           cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess && major == 9 &&
+           minor == 0;
+}
+
 template <typename T, bool IS_FP8, int HEAD_DIM>
 void launch_tiles(const TileArgs& args, const TilePlan& plan, cudaStream_t stream) {
     using Cache = std::conditional_t<IS_FP8, ayaka::ragged::Fp8Cache, ayaka::ragged::RawCache<T>>;
@@ -267,6 +289,12 @@ void launch_tiles(const TileArgs& args, const TilePlan& plan, cudaStream_t strea
     } else if (plan.warps == 2) {
         ayaka::ragged::paged_ragged_tile_kernel<T, Cache, HEAD_DIM, 2><<<grid, 64, 0, stream>>>(args);
     } else {
+        if constexpr (!IS_FP8) {
+            if (uses_warpgroups()) {
+                ayaka::ragged::paged_ragged_tile_kernel<T, Cache, HEAD_DIM, 4, true><<<grid, 128, 0, stream>>>(args);
+                return;
+            }
+        }
         ayaka::ragged::paged_ragged_tile_kernel<T, Cache, HEAD_DIM, 4><<<grid, 128, 0, stream>>>(args);
     }
 }
