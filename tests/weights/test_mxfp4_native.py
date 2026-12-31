@@ -62,3 +62,54 @@ def test_mx_extremes(m: int) -> None:
     torch.testing.assert_close(
         mxfp4_linear(x, b, s, native=True), mxfp4_linear(x, b, s), rtol=0, atol=0
     )
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("rows", [16, 32, 128])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_mx_gemm_decodes_every_weight_at_every_scale(rows: int, dtype: torch.dtype) -> None:
+    """With one-hot rows the product is the weight matrix itself, so it has to match bit for bit."""
+    codes = torch.arange(16, dtype=torch.uint8, device="cuda")
+    blocks = (codes | ((15 - codes) << 4)).expand(64, 4, 16).contiguous()
+    scales = torch.arange(256, dtype=torch.uint8, device="cuda").view(64, 4)
+    dense = dequantize_mxfp4(blocks, scales, dtype=dtype)
+    finite = dense.isfinite().all(dim=1)  # an infinite weight makes the other columns NaN
+    assert int(finite.sum()) >= 35
+    out = torch.cat(
+        [
+            mxfp4_linear(part, blocks, scales, native=True)
+            for part in torch.eye(128, dtype=dtype, device="cuda").split(rows)
+        ]
+    )
+    assert torch.equal(out[:, finite], dense.t()[:, finite])
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("m", [5, 17, 70])
+def test_mx_gemm_takes_unaligned_blocks_and_partial_tiles(m: int) -> None:
+    torch.manual_seed(m)
+    raw = torch.randint(0, 256, (41 * 5 * 16 + 1,), device="cuda", dtype=torch.uint8)
+    scales = torch.randint(115, 124, (41, 5), device="cuda", dtype=torch.uint8)
+    x = torch.randn(m, 160, device="cuda", dtype=torch.bfloat16)
+    guarded = x.new_full((m * 41 + 64,), 7.0)
+    for start in (0, 1):
+        blocks = raw[start : start + 41 * 5 * 16].view(41, 5, 16)
+        y = guarded[: m * 41].view(m, 41)
+        assert mxfp4_gemm(x, blocks, scales, y)
+        torch.testing.assert_close(y, mxfp4_linear(x, blocks, scales), rtol=0.01, atol=0.03125)
+        assert bool((guarded[m * 41 :] == 7.0).all())
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("m", [16, 32, 64])
+def test_mx_gemm_replays_in_a_cuda_graph(m: int) -> None:
+    blocks = torch.randint(0, 256, (96, 12, 16), device="cuda", dtype=torch.uint8)
+    scales = torch.randint(115, 124, (96, 12), device="cuda", dtype=torch.uint8)
+    x = torch.randn(m, 384, device="cuda", dtype=torch.bfloat16)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = mxfp4_linear(x, blocks, scales, native=True)
+    for _ in range(10):
+        x.normal_()
+        graph.replay()
+        assert torch.equal(captured, mxfp4_linear(x, blocks, scales, native=True))

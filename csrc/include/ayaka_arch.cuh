@@ -97,6 +97,17 @@ __device__ __forceinline__ void cp_async_commit() {
     asm volatile("cp.async.commit_group;\n" ::: "memory");
 }
 
+// Four 8 x 8 matrices of 16-bit values. Every lane names one row of 16 bytes: lanes 0-7 those of the first
+// matrix, 8-15 of the second, and so on. r[i] gets two neighbours of matrix i, in the layout of an MMA fragment.
+__device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* smem_row) {
+    const uint32_t src = static_cast<uint32_t>(__cvta_generic_to_shared(smem_row));
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+        : "r"(src)
+    );
+}
+
 // Waits until at most N_WAIT of the groups this thread committed last are still under way.
 template <int N_WAIT>
 __device__ __forceinline__ void cp_async_wait() {
@@ -115,6 +126,7 @@ __device__ __forceinline__ void cp_async_cg_16(void*, const void*, bool) {}
 __device__ __forceinline__ void cp_async_ca_16(void*, const void*, bool) {}
 __device__ __forceinline__ void cp_async_ca_4(void*, const void*, bool) {}
 __device__ __forceinline__ void cp_async_commit() {}
+__device__ __forceinline__ void ldmatrix_x4(uint32_t (&)[4], const void*) {}
 template <int N_WAIT>
 __device__ __forceinline__ void cp_async_wait() {}
 #endif

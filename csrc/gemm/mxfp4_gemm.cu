@@ -2,14 +2,14 @@
  * MXFP4 (E2M1 + UE8M0 block-32) decode GEMV (M=1..4), prefill SM80 TC GEMM, batched routed
  * linear (eliminating Python per-expert loops), and indexed paged MoE (with slot == 0 early exit).
  *
- * E2M1 weights are decoded in registers, as FP16 numbers for the GEMV kernels and with a packed 4-bit table
- * for the GEMM. Blocks with an extreme UE8M0 scale (sc < 2 || sc > 252) keep the subnormals and overflows of
- * weights that were cast to T.
+ * E2M1 weights are decoded in registers by moving their bits into an FP16 or BF16 number. Where the UE8M0 scale
+ * is extreme, every weight keeps the subnormal or overflow it has as a dequantized number of type T.
  */
 
 #include <math.h>
 
 #include "packed_gemm.cuh"
+#include "tile_gemm.cuh"
 
 namespace {
 
@@ -31,22 +31,8 @@ __device__ __forceinline__ float expand_exact(int nibble, int scale) {
     return __uint_as_float(sign | (exponent << 23) | fraction);
 }
 
-// Branchless in-register E2M1 * 2 decode: {0, 1, 2, 3, 4, 6, 8, 12} with IEEE sign bit.
-__device__ __forceinline__ float e2m1_x2(uint32_t nibble) {
-    const uint32_t mag2 = (0xC8643210u >> ((nibble & 7u) << 2)) & 0xFu;
-    const float v = __uint2float_rn(mag2);
-    return __uint_as_float(__float_as_uint(v) | ((nibble & 8u) << 28));
-}
-
 template <typename T>
-__device__ __forceinline__ uint32_t expand_byte_pair(uint8_t byte_val, int sc) {
-    if (sc >= 2 && sc <= 252) {
-        const float half_scale = __uint_as_float(static_cast<uint32_t>(sc - 1) << 23);
-        return pack_two_half<T>(
-            e2m1_x2(byte_val & 0xFu) * half_scale,
-            e2m1_x2(byte_val >> 4) * half_scale
-        );
-    }
+__device__ __forceinline__ uint32_t expand_byte_pair(uint32_t byte_val, int sc) {
     return pack_two_half<T>(expand_exact(byte_val & 15, sc), expand_exact(byte_val >> 4, sc));
 }
 
@@ -100,9 +86,7 @@ __device__ __forceinline__ float dot32_exact(const uint8_t* block, int sc, const
 #pragma unroll 1
     for (int i = 0; i < 16; ++i) {
         const uint8_t byte_val = block[i];
-        const float2 w = unpack_two_half<T>(
-            pack_two_half<T>(expand_exact(byte_val & 15, sc), expand_exact(byte_val >> 4, sc))
-        );
+        const float2 w = unpack_two_half<T>(expand_byte_pair<T>(byte_val, sc));
         acc = fmaf(w.x, ayaka::to_float(x[2 * i]), acc);
         acc = fmaf(w.y, ayaka::to_float(x[2 * i + 1]), acc);
     }
@@ -346,134 +330,64 @@ __global__ void mxfp4_indexed_moe_down_kernel(
     }
 }
 
-template <typename T, int BM>
-__global__ void mxfp4_gemm_kernel(
-    const T* __restrict__ x,
-    const uint8_t* __restrict__ blocks,
-    const uint8_t* __restrict__ scales,
-    T* __restrict__ y,
-    int m,
-    int n,
-    int k
-) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    // SM80 Tensor Core tiled GEMM (BM x 64 x 32):
-    // 4 warps/CTA (128 threads), 16 columns/warp (two 8-col MMA tiles),
-    // M_TILES = BM / 16 row tiles, BK = 32 (exact match to 1 MXFP4 scale block!).
-    constexpr int M_TILES = BM / 16;
-    __shared__ __align__(16) T a_smem[2][BM][32 + 8];  // +8 padding avoids bank conflicts
+// Two weights of a byte as a pair of T, for a UE8M0 scale. With the magnitude bits moved to the exponent of T the
+// weight is 2^-14 (FP16) or 2^-126 (BF16) of its value; the scale makes up for it where T can hold the factor.
+template <typename T>
+__device__ __forceinline__ uint32_t decode_pair(uint32_t byte_val, int sc);
 
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int g = lane >> 2;
-    const int t = (lane & 3) * 2;
-    const int b_byte = lane & 3;  // 2 nibbles = 1 byte per half-fragment
-
-    const int row_base = blockIdx.y * BM;
-    const int col_base = blockIdx.x * 64 + warp * 16;
-    const int k_blks = k >> 5;
-    const int k_bytes = k >> 1;
-
-    float d[M_TILES][2][4] = {};
-
-    // Stage 0 async load of A [BM, 32] (BM * 4 cp.async 16B transfers).
-    constexpr int A_VECS = BM * 4;
-    if (tid < A_VECS) {
-        const int r_loc = tid >> 2;
-        const int c_loc = (tid & 3) * 8;
-        const int r_glb = row_base + r_loc;
-        const T* src = x + (r_glb < m ? static_cast<int64_t>(r_glb) * k : 0) + c_loc;
-        cp_async_ca_16(&a_smem[0][r_loc][c_loc], src, r_glb < m);
+template <>
+__device__ __forceinline__ uint32_t decode_pair<__nv_bfloat16>(uint32_t byte_val, int sc) {
+    if (sc < 2 || sc > 128) {
+        return expand_byte_pair<__nv_bfloat16>(byte_val, sc);
     }
-    cp_async_commit();
-    cp_async_wait<0>();
-    __syncthreads();
-
-    int cur_stage = 0;
-    for (int j = 0; j < k; j += 32) {
-        const int next_j = j + 32;
-        if (next_j < k) {
-            const int next_stage = cur_stage ^ 1;
-            if (tid < A_VECS) {
-                const int r_loc = tid >> 2;
-                const int c_loc = (tid & 3) * 8;
-                const int r_glb = row_base + r_loc;
-                const T* src =
-                    x + (r_glb < m ? static_cast<int64_t>(r_glb) * k : 0) + next_j + c_loc;
-                cp_async_ca_16(&a_smem[next_stage][r_loc][c_loc], src, r_glb < m);
-            }
-            cp_async_commit();
-        }
-
-        uint32_t b_frag[2][2][2];  // [ni][k_sub][0..1]
-        const int blk_idx = j >> 5;
-        const int j_byte = j >> 1;
-#pragma unroll
-        for (int ni = 0; ni < 2; ++ni) {
-            const int n_row = col_base + ni * 8 + g;
-            if (n_row < n) {
-                const int sc = scales[static_cast<int64_t>(n_row) * k_blks + blk_idx];
-                const uint8_t* prow = blocks + static_cast<int64_t>(n_row) * k_bytes + j_byte;
-                b_frag[ni][0][0] = expand_byte_pair<T>(prow[b_byte + 0], sc);
-                b_frag[ni][0][1] = expand_byte_pair<T>(prow[b_byte + 4], sc);
-                b_frag[ni][1][0] = expand_byte_pair<T>(prow[b_byte + 8], sc);
-                b_frag[ni][1][1] = expand_byte_pair<T>(prow[b_byte + 12], sc);
-            } else {
-                b_frag[ni][0][0] = 0u;
-                b_frag[ni][0][1] = 0u;
-                b_frag[ni][1][0] = 0u;
-                b_frag[ni][1][1] = 0u;
-            }
-        }
-
-#pragma unroll
-        for (int ks = 0; ks < 2; ++ks) {
-            const int k_off = ks * 16;
-#pragma unroll
-            for (int mi = 0; mi < M_TILES; ++mi) {
-                const int r_loc = mi * 16 + g;
-                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&a_smem[cur_stage][r_loc][k_off + t]);
-                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&a_smem[cur_stage][r_loc + 8][k_off + t]);
-                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&a_smem[cur_stage][r_loc][k_off + t + 8]);
-                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&a_smem[cur_stage][r_loc + 8][k_off + t + 8]);
-#pragma unroll
-                for (int ni = 0; ni < 2; ++ni) {
-                    mma_m16n8k16<T>(
-                        d[mi][ni][0], d[mi][ni][1], d[mi][ni][2], d[mi][ni][3],
-                        a0, a1, a2, a3, b_frag[ni][ks][0], b_frag[ni][ks][1]
-                    );
-                }
-            }
-        }
-
-        if (next_j < k) {
-            cp_async_wait<0>();
-            __syncthreads();
-            cur_stage ^= 1;
-        }
-    }
-
-#pragma unroll
-    for (int mi = 0; mi < M_TILES; ++mi) {
-        const int r0 = row_base + mi * 16 + g;
-        const int r1 = r0 + 8;
-#pragma unroll
-        for (int ni = 0; ni < 2; ++ni) {
-            const int c0 = col_base + ni * 8 + t;
-            const int c1 = c0 + 1;
-            if (r0 < m) {
-                if (c0 < n) y[static_cast<int64_t>(r0) * n + c0] = ayaka::from_float<T>(d[mi][ni][0]);
-                if (c1 < n) y[static_cast<int64_t>(r0) * n + c1] = ayaka::from_float<T>(d[mi][ni][1]);
-            }
-            if (r1 < m) {
-                if (c0 < n) y[static_cast<int64_t>(r1) * n + c0] = ayaka::from_float<T>(d[mi][ni][2]);
-                if (c1 < n) y[static_cast<int64_t>(r1) * n + c1] = ayaka::from_float<T>(d[mi][ni][3]);
-            }
-        }
-    }
-#endif
+    const uint32_t two = byte_val | (byte_val << 12);
+    const uint32_t pair = ((two & 0x00070007u) << 6) | ((two & 0x00080008u) << 12);
+    const uint32_t factor = static_cast<uint32_t>(sc + 126) << 7;  // 2^(sc - 1)
+    return scale_pair<__nv_bfloat16>(pair, __ushort_as_bfloat16(static_cast<uint16_t>(factor)));
 }
+
+template <>
+__device__ __forceinline__ uint32_t decode_pair<__half>(uint32_t byte_val, int sc) {
+    if (sc < 99 || sc > 128) {
+        return expand_byte_pair<__half>(byte_val, sc);
+    }
+    const uint32_t two = byte_val | (byte_val << 12);
+    const uint32_t pair = ((two & 0x00070007u) << 9) | ((two & 0x00080008u) << 12);
+    const uint32_t factor = static_cast<uint32_t>(sc - 98) << 10;  // 2^(sc - 113)
+    return scale_pair<__half>(pair, __ushort_as_half(static_cast<uint16_t>(factor)));
+}
+
+// MXFP4 for tile_gemm: 16 bytes and one scale for 32 weights.
+struct Mxfp4Weights {
+    using Scales = uint32_t;
+
+    const uint8_t* blocks;
+    const uint8_t* exponents;
+    int k;
+
+    __device__ __forceinline__ const uint8_t* row(int64_t n, int k0) const { return blocks + n * (k >> 1) + (k0 >> 1); }
+    static constexpr __host__ __device__ int bytes(int count) { return count >> 1; }
+
+    __device__ __forceinline__ Scales scales(int64_t n, int k0, int count) const {
+        const uint8_t* src = exponents + n * (k >> 5) + (k0 >> 5);
+        uint32_t s = 0;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            s |= (i * 32 < count ? static_cast<uint32_t>(src[i]) : 127u) << (8 * i);
+        }
+        return s;
+    }
+
+    template <typename T>
+    __device__ __forceinline__ void decode(
+        const uint8_t* raw, Scales s, int step, int c, uint32_t& b0, uint32_t& b1
+    ) const {
+        const uint2 bytes8 = reinterpret_cast<const uint2*>(raw)[step];
+        const int sc = (s >> (8 * (step >> 1))) & 0xFFu;
+        b0 = decode_pair<T>((bytes8.x >> (8 * c)) & 0xFFu, sc);
+        b1 = decode_pair<T>((bytes8.y >> (8 * c)) & 0xFFu, sc);
+    }
+};
 
 template <typename T>
 int32_t launch_mxfp4(
@@ -489,24 +403,39 @@ int32_t launch_mxfp4(
     auto s = reinterpret_cast<cudaStream_t>(stream);
     const auto* xp = static_cast<const T*>(x);
     auto* yp = static_cast<T*>(y);
+    if (m > 4 && (reinterpret_cast<uintptr_t>(blocks) & 15) == 0) {
+        const Mxfp4Weights weights{blocks, scales, k};
+        const T* no_bias = nullptr;
+        // Few rows make few tiles: narrow ones keep more of them on the GPU at a time.
+        if (m <= 16) {
+            launch_tile_gemm<TileShape<16, 1, 4, 1, 128, 2>>(xp, weights, no_bias, yp, m, n, k, s);
+        } else if (m <= 32) {
+            launch_tile_gemm<TileShape<32, 1, 4, 1, 128, 2>>(xp, weights, no_bias, yp, m, n, k, s);
+        } else {
+            launch_tile_gemm<TileShape<64, 1, 8, 1, 64, 3>>(xp, weights, no_bias, yp, m, n, k, s);
+        }
+        return cudaGetLastError() == cudaSuccess ? 0 : -3;
+    }
+    // One launch, unless the weights are not aligned for the asynchronous copies.
     constexpr int kBlockRows = kGemvWarps * kGemvRows;
-    const int32_t gemv_blocks = (n + kBlockRows - 1) / kBlockRows;
-    if (m == 1) {
-        mxfp4_gemv_mrow_kernel<T, 1><<<gemv_blocks, kGemvWarps * 32, 0, s>>>(xp, blocks, scales, yp, n, k);
-    } else if (m == 2) {
-        mxfp4_gemv_mrow_kernel<T, 2><<<gemv_blocks, kGemvWarps * 32, 0, s>>>(xp, blocks, scales, yp, n, k);
-    } else if (m == 3) {
-        mxfp4_gemv_mrow_kernel<T, 3><<<gemv_blocks, kGemvWarps * 32, 0, s>>>(xp, blocks, scales, yp, n, k);
-    } else if (m == 4) {
-        mxfp4_gemv_mrow_kernel<T, 4><<<gemv_blocks, kGemvWarps * 32, 0, s>>>(xp, blocks, scales, yp, n, k);
-    } else if (m <= 16) {
-        mxfp4_gemm_kernel<T, 16><<<dim3((n + 63) / 64, (m + 15) / 16), 128, 0, s>>>(
-            xp, blocks, scales, yp, m, n, k
-        );
-    } else {
-        mxfp4_gemm_kernel<T, 32><<<dim3((n + 63) / 64, (m + 31) / 32), 128, 0, s>>>(
-            xp, blocks, scales, yp, m, n, k
-        );
+    constexpr int kThreads = kGemvWarps * 32;
+    const int32_t grid = (n + kBlockRows - 1) / kBlockRows;
+    for (int32_t first = 0; first < m; first += 4) {
+        const T* xm = xp + static_cast<int64_t>(first) * k;
+        T* ym = yp + static_cast<int64_t>(first) * n;
+        switch (min(m - first, 4)) {
+            case 1:
+                mxfp4_gemv_mrow_kernel<T, 1><<<grid, kThreads, 0, s>>>(xm, blocks, scales, ym, n, k);
+                break;
+            case 2:
+                mxfp4_gemv_mrow_kernel<T, 2><<<grid, kThreads, 0, s>>>(xm, blocks, scales, ym, n, k);
+                break;
+            case 3:
+                mxfp4_gemv_mrow_kernel<T, 3><<<grid, kThreads, 0, s>>>(xm, blocks, scales, ym, n, k);
+                break;
+            default:
+                mxfp4_gemv_mrow_kernel<T, 4><<<grid, kThreads, 0, s>>>(xm, blocks, scales, ym, n, k);
+        }
     }
     return cudaGetLastError() == cudaSuccess ? 0 : -3;
 }
