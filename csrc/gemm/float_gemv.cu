@@ -161,24 +161,32 @@ __global__ void float_gemv_2row_kernel(
     }
 }
 
-template <typename ActT, int WARPS_PER_BLOCK, int M>
+// A warp owns each dot product. Tiling the token dimension only reuses the
+// weight load. Each lane visits the same float4 groups in the same order.
+template <typename ActT, int WARPS_PER_BLOCK, int M, bool TILED = false>
 __global__ void float_gemv_mrow_kernel(
     const ActT* __restrict__ x,
     const ActT* __restrict__ w,
     const ActT* __restrict__ bias,
     ActT* __restrict__ out,
     int32_t n_dim,
-    int32_t k_dim
+    int32_t k_dim,
+    int32_t m_dim = M
 ) {
     using Tr = FloatTraits<ActT>;
     constexpr int V = Tr::kElemsPerVec;
     const int32_t warp = threadIdx.x >> 5;
     const int32_t lane = threadIdx.x & 31;
-    const int32_t row = blockIdx.x * WARPS_PER_BLOCK + warp;
-    if (row >= n_dim) {
+    const uint32_t column = TILED ? blockIdx.y + blockIdx.z * gridDim.y : blockIdx.x;
+    const uint32_t row = column * WARPS_PER_BLOCK + warp;
+    if (row >= static_cast<uint32_t>(n_dim)) {
         return;
     }
     const ActT* w_row = w + static_cast<int64_t>(row) * k_dim;
+    const int32_t start = TILED ? blockIdx.x * M : 0;
+    const int32_t valid = TILED ? min(M, m_dim - start) : M;
+    x += static_cast<int64_t>(start) * k_dim;
+    out += static_cast<int64_t>(start) * n_dim;
     float acc[M];
 #pragma unroll
     for (int m = 0; m < M; ++m) {
@@ -188,7 +196,11 @@ __global__ void float_gemv_mrow_kernel(
         const uint4 wv = *reinterpret_cast<const uint4*>(w_row + k);
 #pragma unroll
         for (int m = 0; m < M; ++m) {
-            const uint4 xv = *reinterpret_cast<const uint4*>(x + static_cast<int64_t>(m) * k_dim + k);
+            // Clamp the final tile's reads to a real row. Only valid rows
+            // are stored, so the inner loop needs no per-row branch.
+            const int input = min(m, valid - 1);
+            const auto* xp = x + static_cast<int64_t>(input) * k_dim + k;
+            const uint4 xv = *reinterpret_cast<const uint4*>(xp);
             acc[m] += Tr::dot_vec(wv, xv);
         }
     }
@@ -203,7 +215,9 @@ __global__ void float_gemv_mrow_kernel(
         const float b = (bias != nullptr) ? Tr::to_f(bias[row]) : 0.0f;
 #pragma unroll
         for (int m = 0; m < M; ++m) {
-            out[static_cast<int64_t>(m) * n_dim + row] = Tr::from_f(acc[m] + b);
+            if (m < valid) {
+                out[static_cast<int64_t>(m) * n_dim + row] = Tr::from_f(acc[m] + b);
+            }
         }
     }
 }
@@ -423,6 +437,46 @@ int32_t launch_float_indexed_moe(
 }  // namespace
 
 extern "C" {
+
+AYAKA_API int32_t ayaka_linear_f32(
+    const float* x,
+    const float* w,
+    const float* bias,
+    float* out,
+    int32_t m_dim,
+    int32_t n_dim,
+    int32_t k_dim,
+    void* stream
+) {
+    if (!x || !w || !out || m_dim < 1 || n_dim < 1 || k_dim < 1 || k_dim % 4 != 0 ||
+        n_dim > INT32_MAX - 7 || k_dim > INT32_MAX - 128 ||
+        (reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w)) % 16 != 0) {
+        return -1;
+    }
+    auto st = reinterpret_cast<cudaStream_t>(stream);
+    if (m_dim <= 4) {
+        return launch_float_gemv<float>(x, w, bias, out, m_dim, n_dim, k_dim, st);
+    }
+    constexpr int warps = 4;
+    const int blocks = 1 + (n_dim - 1) / warps;
+    // Schedule neighboring CTAs on the same weights across token tiles.
+    // Split very wide projections across Y and Z (both limited to 65535).
+    const int planes = 1 + (blocks - 1) / 65535;
+    const int height = 1 + (blocks - 1) / planes;
+    if (m_dim <= 8) {
+        const dim3 grid(1, height, planes);
+        float_gemv_mrow_kernel<float, warps, 8, true><<<grid, warps * 32, 0, st>>>(
+            x, w, bias, out, n_dim, k_dim, m_dim
+        );
+    } else {
+        constexpr int tile = 16;
+        const dim3 grid(1 + (m_dim - 1) / tile, height, planes);
+        float_gemv_mrow_kernel<float, warps, tile, true><<<grid, warps * 32, 0, st>>>(
+            x, w, bias, out, n_dim, k_dim, m_dim
+        );
+    }
+    return cudaGetLastError() == cudaSuccess ? 0 : -3;
+}
 
 AYAKA_API int32_t ayaka_float_gemv(
     const void* x,

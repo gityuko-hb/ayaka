@@ -83,12 +83,14 @@ caller’s uniform. Rebuild older libraries to enable it. Older libraries and dr
 than 262,144 tokens use Torch sampling. Keep the same backend when comparing seeded
 outputs because floating-point rounding can change a token near a CDF boundary.
 
-For dense FP32 models on `cuda,torch`, projections use fixed 8-row tiles and
-decode uses the same per-query attention reduction as speculative verification.
-This keeps batch size from changing the order of nearly tied logits in those
-operations. It can change seeded outputs relative to older builds and cost
-extra time for small batches. FP16, BF16 and quantized projections retain
-their existing execution paths.
+For dense FP32 models on `cuda,torch`, rebuild the native library to use
+batch-independent dot products. Each warp reduces the input features in the
+same order for prefill, decode and speculative verification. The kernel takes
+contiguous, 16-byte aligned weights with an input width divisible by four.
+Older libraries and other weight layouts use fixed eight-row matrix multiplies.
+Decode uses the same per-query attention reduction as verification. Seeded
+outputs can change across builds. FP16, BF16 and quantized projections keep
+their existing dispatch.
 
 Use `--disk-kv-dir DIR` to persist completed text prefix blocks across restarts. Choose a
 private directory on trusted local storage. The cache contains sensitive model activations

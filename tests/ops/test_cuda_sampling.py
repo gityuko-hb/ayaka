@@ -231,6 +231,98 @@ def test_coupled_window_and_graph_replay(ops: SamplingOps) -> None:
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize(("columns", "with_bias"), [(769, True), (2051, False)])
+def test_fp32_projection_replays_single_row_bits(columns: int, with_bias: bool) -> None:
+    from ayaka.ops.backends.cuda import kernels
+    from ayaka.ops.backends.cuda.linear import CudaLinearOps
+
+    # Exercise both single-row kernels, incomplete warps along K, and the
+    # final partial tile. A contiguous offset view still needs realignment.
+    torch.manual_seed(105)
+    k = 260
+    weight = torch.randn(columns, k, device="cuda") * 0.05
+    bias = torch.randn(columns * 2, device="cuda")[::2] if with_bias else None
+    x = torch.randn(33 * k + 1, device="cuda")[1:].view(33, k)
+    out = torch.empty((33, columns * 2), device="cuda")[:, ::2]
+    one = torch.empty_like(out, memory_format=torch.contiguous_format)
+
+    def project() -> None:
+        CudaLinearOps.linear(x, weight, bias, out)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        project()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            project()
+        for _ in range(2):
+            x.normal_()
+            graph.replay()
+            for i in range(len(x)):
+                assert kernels.linear_f32(x[i : i + 1], weight, bias, one[i : i + 1])
+            torch.testing.assert_close(
+                out, torch.nn.functional.linear(x, weight, bias), rtol=1e-4, atol=1e-5
+            )
+            assert torch.equal(out.view(torch.int32), one.view(torch.int32))
+            for m in (2, 3, 4, 5, 8, 9, 16, 17, 32):
+                actual = torch.empty_like(one[:m])
+                assert kernels.linear_f32(x[:m], weight, bias, actual)
+                assert torch.equal(actual.view(torch.int32), one[:m].view(torch.int32))
+
+
+@pytest.mark.gpu
+def test_fp32_projection_spans_multiple_grid_planes() -> None:
+    from ayaka.ops.backends.cuda import kernels
+
+    # Four output columns per block, 65535 blocks per grid Y dimension.
+    columns = 4 * 65535 + 1
+    weight = torch.randn(columns, 4, device="cuda")
+    x = torch.randn(17, 4, device="cuda")
+    out = torch.empty(17, columns, device="cuda")
+    one = torch.empty_like(out[:1])
+    assert kernels.linear_f32(x, weight, None, out)
+    for i in (0, 15, 16):
+        assert kernels.linear_f32(x[i : i + 1], weight, None, one)
+        assert torch.equal(out[i].view(torch.int32), one[0].view(torch.int32))
+
+
+@pytest.mark.gpu
+def test_fp32_projection_preserves_subnormal_weights() -> None:
+    from ayaka.ops.backends.cuda import kernels
+
+    # Flushing subnormal operands to zero would even change this normal result.
+    weight = torch.full((1, 4), 2.0**-128, dtype=torch.float32, device="cuda")
+    x = torch.ones((17, 4), dtype=torch.float32, device="cuda")
+    out = torch.empty((17, 1), dtype=torch.float32, device="cuda")
+    for m in (1, 4, 8, 17):
+        assert kernels.linear_f32(x[:m], weight, None, out[:m])
+        assert torch.equal(out[:m], torch.full_like(out[:m], 2.0**-126))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("legacy", [True, False])
+def test_fp32_projection_fallback_keeps_row_order(
+    legacy: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ayaka.ops.backends.cuda import kernels
+    from ayaka.ops.backends.cuda.linear import CudaLinearOps
+
+    if legacy:
+        monkeypatch.setattr(kernels, "_load_library", object)
+    k = 128 if legacy else 129
+    weight = torch.randn(65, k, device="cuda")
+    x = torch.randn(13, k, device="cuda")
+    out = torch.empty(13, 65, device="cuda")
+    assert not kernels.linear_f32(x, weight, None, out)
+    CudaLinearOps.linear(x, weight, None, out)
+    single = torch.empty_like(out)
+    for i in range(len(x)):
+        CudaLinearOps.linear(x[i : i + 1], weight, None, single[i : i + 1])
+    assert torch.equal(out.view(torch.int32), single.view(torch.int32))
+
+
+@pytest.mark.gpu
 def test_fp32_logits_are_identical_across_prefill_decode_and_verify() -> None:
     from ayaka.core.types import ForwardMode
     from ayaka.layers.context import ForwardContext
