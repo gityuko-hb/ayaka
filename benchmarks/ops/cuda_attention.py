@@ -16,6 +16,7 @@ every layer once per step, so the keys and values come from memory and not from 
 from __future__ import annotations
 
 import argparse
+import random
 import statistics
 import sys
 from pathlib import Path
@@ -137,8 +138,10 @@ def _case(
     # Long steps repeat less often: 100 million pairs of a query and a key take a while.
     burst = max(2, min(args.burst, int(1e8 / (max(rows, 1) * batch * length))))
     times: dict[str, list[float]] = {library.label: [] for library in libraries}
+    shuffle = random.Random(0)  # noqa: S311 - an order, not a secret
     for turn in range(-args.warmup, args.rounds):
-        for library in libraries:
+        # At its power limit a GPU is slower after a heavy burst, so the order changes.
+        for library in shuffle.sample(libraries, len(libraries)):
             turn_of = library
             library.use()
             if turn == -args.warmup:
