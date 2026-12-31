@@ -9,6 +9,9 @@
  */
 
 #include <atomic>
+#include <cstdlib>
+#include <utility>
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -23,6 +26,11 @@
 #define AYAKA_HAS_SM89 1  // mma.m16n8k32 on FP8, and conversions to and from FP8
 #else
 #define AYAKA_HAS_SM89 0
+#endif
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+#define AYAKA_HAS_SM90 1  // griddepcontrol, which lets the next launch start before this one ends
+#else
+#define AYAKA_HAS_SM90 0
 #endif
 
 namespace ayaka {
@@ -48,9 +56,64 @@ inline int cached_sm_count() {
     return count;
 }
 
+// Whether a launch may begin while the one before it on its stream still runs: programmatic dependent launch. Asked for
+// with AYAKA_CUDA_PDL=1 and only there from SM 9.0 on. Off by default until it has been measured on such a GPU.
+inline bool overlaps_launches() {
+    static const bool wanted = [] {
+        const char* value = std::getenv("AYAKA_CUDA_PDL");
+        return value != nullptr && value[0] == '1' && value[1] == '\0';
+    }();
+    if (!wanted) {
+        return false;
+    }
+    static std::atomic<int> majors[64];
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) {
+        return false;
+    }
+    int major = majors[device].load(std::memory_order_relaxed);
+    if (major == 0) {
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess) {
+            return false;
+        }
+        majors[device].store(major, std::memory_order_relaxed);
+    }
+    return major >= 9;
+}
+
+// kernel<<<grid, threads, 0, stream>>>(args...), which may overlap with the launch before it. Only for kernels that
+// begin with ptx::pdl_enter(). Errors are left to cudaGetLastError, as for <<<>>>.
+template <typename... Params, typename... Args>
+void launch(void (*kernel)(Params...), dim3 grid, dim3 threads, cudaStream_t stream, Args&&... args) {
+    cudaLaunchConfig_t config = {};
+    config.gridDim = grid;
+    config.blockDim = threads;
+    config.stream = stream;
+    cudaLaunchAttribute overlap = {};
+    if (overlaps_launches()) {
+        overlap.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        overlap.val.programmaticStreamSerializationAllowed = 1;
+        config.attrs = &overlap;
+        config.numAttrs = 1;
+    }
+    cudaLaunchKernelEx(&config, kernel, std::forward<Args>(args)...);
+}
+
 }  // namespace ayaka
 
 namespace ayaka::ptx {
+
+// The first thing a kernel started by ayaka::launch does. It waits until the launch before it is complete and its
+// results are visible, then lets the next launch come in and wait here in turn. Because the wait comes first, a chain
+// of launches stays in order: the third one waits for the second, which cannot end before the first has. The gain is
+// that a launch is already on the GPU, with its arguments and code, when the one before it ends.
+// Nothing may be read before it, not even constants that an earlier launch could have written.
+__device__ __forceinline__ void pdl_enter() {
+#if AYAKA_HAS_SM90
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
 
 // d += a @ b for one 16 x 8 tile and 16 columns of K. T is __nv_bfloat16 or __half.
 template <typename T>

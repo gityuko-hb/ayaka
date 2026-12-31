@@ -15,6 +15,7 @@
 #include <math.h>
 #include <stdint.h>
 
+#include "ayaka_arch.cuh"
 #include "ayaka_dtype.cuh"
 #include "ayaka_kernels.h"
 
@@ -56,6 +57,7 @@ __global__ void fused_qkv_neox_kernel(
     float inv_k_scale,
     float inv_v_scale
 ) {
+    ayaka::ptx::pdl_enter();
     constexpr int R = HEAD_DIM / 32;
     const int warp_in_cta = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -201,6 +203,7 @@ __global__ void fused_qkv_qknorm_rope_store_kernel(
     float inv_k_scale,
     float inv_v_scale
 ) {
+    ayaka::ptx::pdl_enter();
     __shared__ float smem[kWarpsPerBlock][kMaxHeadDim];
 
     const int warp_in_cta = threadIdx.x >> 5;
@@ -338,7 +341,7 @@ struct FastArgs {
 
 template <typename PosT, typename T, int LAYOUT, bool IS_FP8, int HEAD_DIM, bool PARTIAL>
 void launch_fast(const FastArgs<PosT>& a) {
-    fused_qkv_neox_kernel<PosT, T, LAYOUT, IS_FP8, HEAD_DIM, PARTIAL><<<a.blocks, kThreadsPerBlock, 0, a.stream>>>(
+    ayaka::launch(fused_qkv_neox_kernel<PosT, T, LAYOUT, IS_FP8, HEAD_DIM, PARTIAL>, a.blocks, kThreadsPerBlock, a.stream,
         reinterpret_cast<const T*>(a.qkv), reinterpret_cast<const T*>(a.q_norm_w),
         reinterpret_cast<const T*>(a.k_norm_w), a.cos_sin_cache, a.positions, a.slot_mapping,
         reinterpret_cast<T*>(a.q_out), a.k_cache, a.v_cache, a.num_rows, a.num_heads, a.num_kv_heads, a.rotary_dim,
@@ -442,7 +445,7 @@ int32_t launch_qkv_fused(
             launch_fast<PosT, __half>(args, head_dim, layout == AYAKA_LAYOUT_NHD, is_fp8_cache != 0);
         }
     } else {
-        fused_qkv_qknorm_rope_store_kernel<PosT><<<blocks, kThreadsPerBlock, 0, cu_stream>>>(
+        ayaka::launch(fused_qkv_qknorm_rope_store_kernel<PosT>, blocks, kThreadsPerBlock, cu_stream,
             qkv, q_norm_w, k_norm_w, cos_sin_cache, positions, slot_mapping,
             q_out, k_cache, v_cache,
             num_rows, num_heads, num_kv_heads, head_dim, rotary_dim, interleaved,

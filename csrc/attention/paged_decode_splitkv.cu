@@ -149,6 +149,7 @@ __global__ void paged_decode_splitkv_stage1_kernel(
     float v_scale,
     int32_t window_size
 ) {
+    ayaka::ptx::pdl_enter();
     constexpr int R = HEAD_DIM / 32;  // 2 for 64, 4 for 128, 6 for 192, 8 for 256
     int h = blockIdx.x;
     int b = blockIdx.y;
@@ -362,6 +363,7 @@ __global__ void paged_decode_group_kernel(
     float v_scale,
     int32_t window_size
 ) {
+    ayaka::ptx::pdl_enter();
     constexpr int kLanes = HEAD_DIM / kLaneValues;
 
     const int tid = threadIdx.x;
@@ -627,6 +629,7 @@ __global__ void paged_decode_splitkv_reduce_kernel(
     int32_t num_splits,
     int32_t dtype
 ) {
+    ayaka::ptx::pdl_enter();
     int h = blockIdx.x;
     int b = blockIdx.y;
     int tid = threadIdx.x;
@@ -721,7 +724,7 @@ void launch_group(const GroupArgs& a) {
     }
     const int32_t tiles = (a.num_heads / a.num_kv_heads + HEADS - 1) / HEADS;
     const dim3 grid(a.num_kv_heads * tiles, a.batch, a.num_splits);
-    paged_decode_group_kernel<T, IS_FP8, HEAD_DIM, HEADS><<<grid, kThreadsPerBlock, 0, a.stream>>>(
+    ayaka::launch(paged_decode_group_kernel<T, IS_FP8, HEAD_DIM, HEADS>, grid, kThreadsPerBlock, a.stream,
         static_cast<const T*>(a.q), a.k_cache, a.v_cache, a.block_table, a.kv_lengths, a.sinks,
         a.partial_o, a.partial_m, a.partial_l, a.counters, static_cast<T*>(a.out),
         a.num_heads, a.num_kv_heads, a.layout, a.block_size, shift, a.max_blocks, a.num_splits,
@@ -781,7 +784,7 @@ bool launch_groups(const GroupArgs& a, int32_t head_dim, int32_t dtype, bool is_
 
 void launch_reduce(const GroupArgs& a, int32_t head_dim, int32_t dtype) {
     const dim3 grid(a.num_heads, a.batch, 1);
-    paged_decode_splitkv_reduce_kernel<<<grid, min(head_dim, 256), 0, a.stream>>>(
+    ayaka::launch(paged_decode_splitkv_reduce_kernel, grid, min(head_dim, 256), a.stream,
         a.partial_o, a.partial_m, a.partial_l, a.kv_lengths, a.sinks, a.out,
         a.num_heads, head_dim, a.num_splits, dtype);
 }
@@ -814,29 +817,26 @@ void launch_splitkv(
 ) {
     dim3 grid(num_heads, batch, num_splits);
     if (num_splits == 1) {
-        paged_decode_splitkv_stage1_kernel<HEAD_DIM, LAYOUT, IS_FP8, true>
-            <<<grid, kThreadsPerBlock, 0, stream>>>(
+        ayaka::launch(paged_decode_splitkv_stage1_kernel<HEAD_DIM, LAYOUT, IS_FP8, true>, grid, kThreadsPerBlock, stream,
                 q, k_cache, v_cache, block_table, kv_lengths, sinks,
                 partial_o, partial_m, partial_l, nullptr, out,
                 num_heads, num_kv_heads, block_size, max_blocks, 1,
                 dtype, scale, k_scale, v_scale, window_size);
     } else if (counters != nullptr) {
-        paged_decode_splitkv_stage1_kernel<HEAD_DIM, LAYOUT, IS_FP8, false>
-            <<<grid, kThreadsPerBlock, 0, stream>>>(
+        ayaka::launch(paged_decode_splitkv_stage1_kernel<HEAD_DIM, LAYOUT, IS_FP8, false>, grid, kThreadsPerBlock, stream,
                 q, k_cache, v_cache, block_table, kv_lengths, sinks,
                 partial_o, partial_m, partial_l, counters, out,
                 num_heads, num_kv_heads, block_size, max_blocks, num_splits,
                 dtype, scale, k_scale, v_scale, window_size);
     } else {
-        paged_decode_splitkv_stage1_kernel<HEAD_DIM, LAYOUT, IS_FP8, false>
-            <<<grid, kThreadsPerBlock, 0, stream>>>(
+        ayaka::launch(paged_decode_splitkv_stage1_kernel<HEAD_DIM, LAYOUT, IS_FP8, false>, grid, kThreadsPerBlock, stream,
                 q, k_cache, v_cache, block_table, kv_lengths, sinks,
                 partial_o, partial_m, partial_l, nullptr, out,
                 num_heads, num_kv_heads, block_size, max_blocks, num_splits,
                 dtype, scale, k_scale, v_scale, window_size);
         dim3 red_grid(num_heads, batch, 1);
         int red_threads = (HEAD_DIM < 256) ? HEAD_DIM : 256;
-        paged_decode_splitkv_reduce_kernel<<<red_grid, red_threads, 0, stream>>>(
+        ayaka::launch(paged_decode_splitkv_reduce_kernel, red_grid, red_threads, stream,
             partial_o, partial_m, partial_l, kv_lengths, sinks, out,
             num_heads, HEAD_DIM, num_splits, dtype);
     }

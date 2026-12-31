@@ -400,6 +400,7 @@ __global__ void sealkv_paged_decode_stage1_kernel(
     float scale,
     int32_t window_size
 ) {
+    ayaka::ptx::pdl_enter();
     constexpr int K_BITS = KFormat % 100;
     constexpr int V_BITS = VFormat % 100;
     constexpr int R = BLOCK_W / 32;
@@ -1006,6 +1007,7 @@ __global__ void sealkv_decode_splitkv_reduce_kernel(
     int32_t num_splits,
     int32_t dtype
 ) {
+    ayaka::ptx::pdl_enter();
     int h = blockIdx.x;
     int b = blockIdx.y;
     int tid = threadIdx.x;
@@ -1103,29 +1105,26 @@ void launch_sealkv_splitkv(
     const int32_t tiles = (group_size + G_TILE - 1) / G_TILE;
     dim3 grid(num_kv_heads * tiles, batch, num_splits);
     if (num_splits == 1) {
-        sealkv_paged_decode_stage1_kernel<HEAD_DIM, BLOCK_W, CHUNKS, K_BITS, V_BITS, G_TILE, true>
-            <<<grid, kDecodeThreads, 0, cu_stream>>>(
+        ayaka::launch(sealkv_paged_decode_stage1_kernel<HEAD_DIM, BLOCK_W, CHUNKS, K_BITS, V_BITS, G_TILE, true>, grid, kDecodeThreads, cu_stream,
                 q, raw_k, raw_v, sealed_k, sealed_v, signs, block_table, kv_lengths, sinks,
                 partial_o, partial_m, partial_l, nullptr, out, out_m, out_l,
                 num_heads, num_kv_heads, max_blocks, 1, raw_layout, dtype, scale, window_size
             );
     } else if (counters != nullptr) {
-        sealkv_paged_decode_stage1_kernel<HEAD_DIM, BLOCK_W, CHUNKS, K_BITS, V_BITS, G_TILE, false>
-            <<<grid, kDecodeThreads, 0, cu_stream>>>(
+        ayaka::launch(sealkv_paged_decode_stage1_kernel<HEAD_DIM, BLOCK_W, CHUNKS, K_BITS, V_BITS, G_TILE, false>, grid, kDecodeThreads, cu_stream,
                 q, raw_k, raw_v, sealed_k, sealed_v, signs, block_table, kv_lengths, sinks,
                 partial_o, partial_m, partial_l, counters, out, out_m, out_l,
                 num_heads, num_kv_heads, max_blocks, num_splits, raw_layout, dtype, scale, window_size
             );
     } else {
-        sealkv_paged_decode_stage1_kernel<HEAD_DIM, BLOCK_W, CHUNKS, K_BITS, V_BITS, G_TILE, false>
-            <<<grid, kDecodeThreads, 0, cu_stream>>>(
+        ayaka::launch(sealkv_paged_decode_stage1_kernel<HEAD_DIM, BLOCK_W, CHUNKS, K_BITS, V_BITS, G_TILE, false>, grid, kDecodeThreads, cu_stream,
                 q, raw_k, raw_v, sealed_k, sealed_v, signs, block_table, kv_lengths, sinks,
                 partial_o, partial_m, partial_l, nullptr, out, nullptr, nullptr,
                 num_heads, num_kv_heads, max_blocks, num_splits, raw_layout, dtype, scale, window_size
             );
         dim3 rgrid(num_heads, batch, 1);
         int rthreads = (HEAD_DIM < 256) ? HEAD_DIM : 256;
-        sealkv_decode_splitkv_reduce_kernel<<<rgrid, rthreads, 0, cu_stream>>>(
+        ayaka::launch(sealkv_decode_splitkv_reduce_kernel, rgrid, rthreads, cu_stream,
             partial_o, partial_m, partial_l, kv_lengths, sinks, out, out_m, out_l,
             num_heads, HEAD_DIM, num_splits, dtype
         );
