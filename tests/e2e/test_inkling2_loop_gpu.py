@@ -97,6 +97,44 @@ def test_paged_experts_in_bf16(directory: Path) -> None:
     assert _tokens(paged) == _tokens(config)
 
 
+def test_paged_and_placed_experts_share_one_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In bf16 with rows wide enough for the slot kernels, whatever the number of slots.
+
+    The kernels are those of resident experts, so the tokens are the same if they are grouped too.
+    """
+    from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+    if not cuda_kernels.inkling_slots_fit(torch.zeros(1, 128, dtype=torch.bfloat16).cuda(), 128):
+        pytest.skip("the native library predates the slot kernels")
+    directory = write_text_checkpoint(tmp_path / "wide", hidden_size=128, intermediate_size=128)
+    config = _config(directory, DType.BF16)
+    config = replace(config, device=replace(config.device, backends=("cuda", "torch")))
+    batches: list[int] = []
+    launch = cuda_kernels.inkling_moe_slots
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        batches.append(len(args[3]))
+        return launch(*args, **kwargs)
+
+    monkeypatch.setattr(cuda_kernels, "inkling_moe_slots", spy)
+    monkeypatch.setattr(cuda_kernels, "_inkling_grouped_fits", lambda *_: True)
+    resident = _tokens(config)
+    assert not batches
+    for host, most in (
+        (HostMemoryConfig(paged_expert_slots=1), 6),
+        (HostMemoryConfig(paged_expert_slots=12), 6),
+        (HostMemoryConfig(paged_expert_slots=200), 1),
+        (HostMemoryConfig(weight_placement="auto"), 6),
+    ):
+        batches.clear()
+        assert _tokens(replace(config, host_memory=host)) == resident
+        assert batches
+        assert max(batches) <= most
+        assert host.paged_expert_slots != 1 or max(batches) > 1
+
+
 def test_native_cuda_backend_eager_and_graphed(directory: Path, expected: list[list[int]]) -> None:
     from ayaka.ops.backends.cuda import kernels as cuda_kernels
 

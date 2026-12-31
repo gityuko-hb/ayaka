@@ -15,7 +15,9 @@ stores them, gate then up for each inner unit.
 
 The experts keep the checkpoint's precision, NVFP4 or MXFP8 per matrix. Only the experts a step
 routes to are unpacked, one at a time (or a few, in the fixed-shape path), so the workspace is one
-dense expert, whatever the model's size.
+dense expert, whatever the model's size. The CUDA kernels multiply the packed weights themselves,
+also those of experts that are paged or placed: a step copies every expert it needs into the cache
+and computes all of them in one launch.
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ from torch import nn
 from torch.nn import functional
 
 from ayaka.core.errors import ModelLoadError
-from ayaka.memory.packed_experts import packed_bytes
+from ayaka.memory.packed_experts import packed_bytes, piece_offsets
 from ayaka.ops.backends.cuda import kernels as cuda_kernels
 from ayaka.weights.modelopt import (
     MXFP8,
@@ -48,6 +50,8 @@ __all__ = ["InklingExperts", "InklingMoE", "PackedMatrix"]
 
 #: (row, expert) pairs the fixed-shape path unpacks at a time.
 _GATHERED_PAIRS: Final = 4
+#: Tokens a launch over cached experts takes: bounds its FP32 workspace ``[tokens * k, H]``.
+_SLOT_TOKENS: Final = 256
 
 
 class PackedMatrix(nn.Module):
@@ -167,6 +171,7 @@ class InklingExperts(nn.Module):
             (tuple(int(d) for d in p.shape[1:]), p.dtype)
             for p in (*self.gate_up.paged_tensors(), *self.down.paged_tensors())
         )
+        self._piece_offsets, self._slot_bytes = piece_offsets(self._piece_specs)
         self._cache: PackedExpertCache | None = None
 
     @property
@@ -275,7 +280,58 @@ class InklingExperts(nn.Module):
             return self.gathered(x, ids, weights)
         if self._cache is None and self._can_use_cuda_moe(x):
             return self._cuda_moe(x, ids, weights)
+        inner = self.gate_up.weight.shape[1] // 2
+        if (
+            self._cache is not None
+            and self._can_use_cuda_moe(x)
+            and cuda_kernels.inkling_slots_fit(x, inner)
+        ):
+            tiles = [slice(at, at + _SLOT_TOKENS) for at in range(0, len(x), _SLOT_TOKENS)]
+            parts = [
+                self._from_slots(self._cache, x[rows], ids[rows], weights[rows], inner)
+                for rows in tiles
+            ]
+            return parts[0] if len(parts) == 1 else torch.cat([x[:0], *parts])
         return self._grouped(x, ids, weights)
+
+    def _from_slots(
+        self,
+        cache: PackedExpertCache,
+        x: torch.Tensor,
+        ids: torch.Tensor,
+        weights: torch.Tensor,
+        inner: int,
+    ) -> torch.Tensor:
+        """Put every expert of the step into the cache, then compute them in one launch.
+
+        The host has to know the experts to copy them, so this waits once for ``ids``.
+        """
+        routes = ids.reshape(-1).cpu().long()
+        needed = cast("list[int]", routes.unique().tolist())  # pyright: ignore[reportUnknownMemberType]
+        batches = cache.stage(self.layer_id, needed, self._slot_bytes)
+        gate_up, down = self.gate_up, self.down
+        return cuda_kernels.inkling_moe_slots(
+            x,
+            routes,
+            weights,
+            [
+                {
+                    expert: [address + offset for offset in self._piece_offsets]
+                    for expert, address in batch.addresses.items()
+                }
+                for batch in batches
+            ],
+            (gate_up.amax, gate_up.denominator, down.amax, down.denominator)
+            if gate_up.format == NVFP4
+            else (),
+            inner=inner,
+            gate_cap=self.gate_cap,
+            up_cap=self.up_cap,
+            fill=lambda index: cache.fill(self.layer_id, batches[index], self._pieces),
+        )
+
+    def _pieces(self, expert: int) -> tuple[torch.Tensor, ...]:
+        return (*self.gate_up.pieces(expert), *self.down.pieces(expert))
 
     def gathered(self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         """Every (row, expert) pair unpacks its own weights: fixed shapes, no host read."""

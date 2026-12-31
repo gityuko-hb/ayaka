@@ -311,6 +311,62 @@ def test_grouped_inkling_moe_matches_the_per_route_kernel(
     assert float(error) < 2e-3
 
 
+@pytest.mark.parametrize("fmt", [NVFP4, MXFP8], ids=["nvfp4", "mxfp8"])
+@pytest.mark.parametrize("batch", [1, 5, 24])
+@pytest.mark.parametrize("tokens", [1, 4, 65])
+def test_experts_in_slots_give_what_stacked_experts_give(
+    monkeypatch: pytest.MonkeyPatch, fmt: Any, batch: int, tokens: int
+) -> None:
+    """Bit for bit, in one launch or in many, with slots that are used again by the next batch."""
+    _require_cuda_dll()
+    device = torch.device("cuda")
+    hidden, inner, experts, top_k = 384, 256, 24, 8
+    torch.manual_seed(5)
+    gate_up = _packed(fmt, experts, 2 * inner, hidden, seed=1)
+    down = _packed(fmt, experts, hidden, inner, seed=2)
+    x = torch.randn(tokens, hidden, dtype=torch.bfloat16, device=device) * 0.5
+    if not cuda_kernels.inkling_slots_fit(x, inner):
+        pytest.skip("the native library predates the slot kernels")
+    ids = torch.stack([torch.randperm(experts, device=device)[:top_k] for _ in range(tokens)])
+    weights = torch.softmax(torch.randn(tokens, top_k, device=device), dim=-1)
+    monkeypatch.setattr(cuda_kernels, "_inkling_grouped_fits", lambda *_: True)
+    want = _run_moe(fmt, x, *gate_up, *down, ids.int(), weights)
+
+    pieces = (*gate_up[:2], *down[:2])
+    slots = [
+        torch.empty((batch, *piece.shape[1:]), dtype=torch.uint8, device=device)
+        for piece in (p.view(torch.uint8) for p in pieces)
+    ]
+    routes = ids.reshape(-1).cpu()
+    needed = torch.randperm(experts).tolist()
+    needed = [expert for expert in needed if expert in routes]
+    groups = [needed[at : at + batch] for at in range(0, len(needed), batch)]
+    filled: list[int] = []
+
+    def fill(index: int) -> None:
+        filled.append(index)
+        for slot, expert in enumerate(groups[index]):
+            for target, piece in zip(slots, pieces, strict=True):
+                target[slot].copy_(piece[expert].view(torch.uint8))
+
+    got = cuda_kernels.inkling_moe_slots(
+        x,
+        routes,
+        weights,
+        [
+            {expert: [t[slot].data_ptr() for t in slots] for slot, expert in enumerate(group)}
+            for group in groups
+        ],
+        (*gate_up[2:], *down[2:]),
+        inner=inner,
+        gate_cap=4.0,
+        up_cap=25.0,
+        fill=fill,
+    )
+    assert filled == list(range(len(groups)))
+    assert torch.equal(got, want)
+
+
 def test_inkling_moe_items_cover_every_route_once() -> None:
     if not torch.cuda.is_available():
         pytest.skip("CUDA device required")

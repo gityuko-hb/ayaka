@@ -14,6 +14,10 @@ the oldest entries belong to the layer that runs next, and a cache smaller than 
 never hits. The order is known, so the victim is taken from the layer whose next run is farthest
 away; within that layer, it is the least recently used expert. This assumes nothing about which
 experts a layer will route to.
+
+A layer that knows all the experts it needs asks for them at once (:meth:`PackedExpertCache.stage`).
+They come in batches: the experts of a batch are on the device at the same time, and one launch can
+compute all of them. There is one batch unless the layer needs more experts than there are slots.
 """
 
 from __future__ import annotations
@@ -27,7 +31,7 @@ import torch
 from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
     from torch import nn
 
@@ -35,9 +39,11 @@ if TYPE_CHECKING:
 
 __all__ = [
     "PACKED_CACHE_PREFIX",
+    "ExpertBatch",
     "PackedCacheStats",
     "PackedExpertCache",
     "packed_bytes",
+    "piece_offsets",
     "split_slots",
 ]
 
@@ -54,6 +60,18 @@ def _aligned(nbytes: int) -> int:
 def packed_bytes(pieces: Sequence[torch.Tensor]) -> int:
     """Bytes of the slot that holds ``pieces``, each aligned to 16 bytes."""
     return sum(_aligned(piece.numel() * piece.element_size()) for piece in pieces)
+
+
+def piece_offsets(
+    specs: Sequence[tuple[tuple[int, ...], torch.dtype]],
+) -> tuple[tuple[int, ...], int]:
+    """Where each piece of an expert starts in its slot, and the bytes of the slot."""
+    offsets: list[int] = []
+    start = 0
+    for shape, dtype in specs:
+        offsets.append(start)
+        start += _aligned(_shape_numel(shape) * dtype.itemsize)
+    return tuple(offsets), start
 
 
 def split_slots(slots: int, layers_by_size: Mapping[int, int]) -> dict[int, int]:
@@ -83,6 +101,20 @@ class PackedCacheStats:
         """Share of lookups served without a copy; ``0`` before the first one."""
         looked_up = self.hits + self.misses
         return self.hits / looked_up if looked_up else 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class ExpertBatch:
+    """Experts of one layer that are on the device at the same time.
+
+    Attributes:
+        addresses: ``{expert: device address of its bytes}``.
+        uploads: ``(expert, memory)`` of the experts to copy before the batch is computed, and after
+            the batch before it: that one may still read the same slots.
+    """
+
+    addresses: dict[int, int]
+    uploads: tuple[tuple[int, torch.Tensor], ...]
 
 
 class PackedExpertCache:
@@ -182,8 +214,7 @@ class PackedExpertCache:
         if store is None:
             raise RuntimeError("fetch_placed requires attach_store() first")
         layer, expert = key
-        if layer != self._order[self._cursor]:
-            self._cursor = (self._cursor + self._distance(layer)) % len(self._order)
+        self._seek(layer)
         owned_loc = self._owned.get(key)
         if owned_loc is not None:
             size, idx = owned_loc
@@ -206,6 +237,79 @@ class PackedExpertCache:
         resident[expert] = slot
         return self._views_from_specs(storage[slot], piece_specs)
 
+    def stage(self, layer: int, experts: Sequence[int], nbytes: int) -> tuple[ExpertBatch, ...]:
+        """Give every one of ``experts`` a slot of ``nbytes`` bytes, in as few batches as fit.
+
+        The caller fills each batch with :meth:`fill` and computes it before it fills the next one.
+        The first batch has everything that is on the device already.
+        """
+        self._seek(layer)
+        size = _aligned(nbytes)
+        storage = self._storage.get(size)
+        if storage is None:
+            raise ValueError(f"no slots of {size} bytes; the cache has {sorted(self._storage)}")
+        resident = self._resident[size].setdefault(layer, OrderedDict())
+        base = storage.data_ptr()
+        addresses: dict[int, int] = {}
+        missing: list[int] = []
+        in_use: set[int] = set()
+        for expert in experts:
+            owned = self._owned.get((layer, expert))
+            if owned is not None:
+                addresses[expert] = self._owned_storage[owned[0]].data_ptr() + owned[0] * owned[1]
+            elif expert in resident:
+                addresses[expert] = base + resident[expert] * size
+                resident.move_to_end(expert)
+                in_use.add(expert)
+            else:
+                missing.append(expert)
+        self._hits += len(addresses)
+        self._misses += len(missing)
+        batches: list[ExpertBatch] = []
+        uploads: list[tuple[int, torch.Tensor]] = []
+        for expert in missing:
+            slot = self._free[size].pop() if self._free[size] else None
+            if slot is None and len(in_use) == len(storage):
+                # Every slot serves this batch. The next one may take all of them.
+                batches.append(ExpertBatch(addresses, tuple(uploads)))
+                addresses, uploads = {}, []
+                in_use.clear()
+            if slot is None:
+                slot = self._evict(size, keep=(layer, in_use))
+            resident[expert] = slot
+            in_use.add(expert)
+            addresses[expert] = base + slot * size
+            uploads.append((expert, storage[slot]))
+        batches.append(ExpertBatch(addresses, tuple(uploads)))
+        return tuple(batches)
+
+    def fill(
+        self,
+        layer: int,
+        batch: ExpertBatch,
+        pieces: Callable[[int], Sequence[torch.Tensor]] | None = None,
+    ) -> None:
+        """Copy the experts of ``batch`` that are not on the device yet.
+
+        They come from the :class:`WeightStore`, or without one from ``pieces``, which gives the
+        host tensors of an expert.
+        """
+        try:
+            for expert, memory in batch.uploads:
+                if self._store is not None:
+                    self._store.read_into(self._unit_names[layer, expert], memory)
+                elif pieces is not None:
+                    held = pieces(expert)
+                    for view, piece in zip(self._views(memory, held), held, strict=True):
+                        view.copy_(piece, non_blocking=piece.is_pinned())
+                else:
+                    raise RuntimeError("a cache without a store needs the pieces of an expert")
+                self._uploaded += len(memory)
+        except BaseException:
+            # The slots of this batch and of later ones are booked but hold something else.
+            self._forget()
+            raise
+
     @property
     def stats(self) -> PackedCacheStats:
         """Counters since construction or :meth:`clear`."""
@@ -213,11 +317,14 @@ class PackedExpertCache:
 
     def clear(self) -> None:
         """Forget every resident expert and reset the counters; the slots stay allocated."""
+        self._forget()
+        self._cursor = len(self._order) - 1
+        self._hits = self._misses = self._evictions = self._uploaded = 0
+
+    def _forget(self) -> None:
         for size, resident in self._resident.items():
             resident.clear()
             self._free[size] = list(range(len(self._storage[size])))
-        self._cursor = len(self._order) - 1
-        self._hits = self._misses = self._evictions = self._uploaded = 0
 
     def fetch(
         self, key: tuple[int, int], pieces: Sequence[torch.Tensor]
@@ -233,8 +340,7 @@ class PackedExpertCache:
         if storage is None:
             raise ValueError(f"no slots of {size} bytes; the cache has {sorted(self._storage)}")
         layer, expert = key
-        if layer != self._order[self._cursor]:
-            self._cursor = (self._cursor + self._distance(layer)) % len(self._order)
+        self._seek(layer)
         resident = self._resident[size].setdefault(layer, OrderedDict())
         slot = resident.get(expert)
         if slot is not None:
@@ -258,13 +364,27 @@ class PackedExpertCache:
                 return ahead
         raise ValueError(f"layer {layer} is not one of the layers the cache was made for")
 
-    def _evict(self, size: int) -> int:
-        """Take the slot of the expert whose layer runs again last."""
-        held = {layer: experts for layer, experts in self._resident[size].items() if experts}
+    def _evict(self, size: int, keep: tuple[int, Collection[int]] = (-1, ())) -> int:
+        """Take the slot of the expert whose layer runs again last.
+
+        ``keep`` names a layer and the experts of it that must stay.
+        """
+        kept_layer, kept = keep
+        held = {
+            layer: experts
+            for layer, experts in self._resident[size].items()
+            if len(experts) > (len(kept) if layer == kept_layer else 0)
+        }
         victim = max(held, key=self._distance)
-        _, slot = held[victim].popitem(last=False)
+        experts = held[victim]
+        kept = kept if victim == kept_layer else ()
         self._evictions += 1
-        return slot
+        return experts.pop(next(expert for expert in experts if expert not in kept))
+
+    def _seek(self, layer: int) -> None:
+        """Move on to the next run of ``layer``, unless it is the one being served."""
+        if layer != self._order[self._cursor]:
+            self._cursor = (self._cursor + self._distance(layer)) % len(self._order)
 
     @staticmethod
     def _views(slab: torch.Tensor, pieces: Sequence[torch.Tensor]) -> tuple[torch.Tensor, ...]:
