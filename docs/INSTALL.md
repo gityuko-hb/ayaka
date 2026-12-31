@@ -77,6 +77,12 @@ other operations. To use SealKV, choose `--kv-dtype sealkv_k4v4`, `sealkv_k4v2` 
 `sealkv_k2v2`. SealKV supports `--host-kv` on CUDA with prefix caching and
 `--host-kv-codec raw`. MTP speculation is unsupported with SealKV.
 
+With `cuda,torch`, the native sampler uses the same Philox counters for plain decoding and
+speculative verification. It sorts logits on the GPU, then filters and draws using the
+caller’s uniform. Rebuild older libraries to enable it. Older libraries and draws wider
+than 262,144 tokens use Torch sampling. Keep the same backend when comparing seeded
+outputs because floating-point rounding can change a token near a CDF boundary.
+
 Use `--disk-kv-dir DIR` to persist completed text prefix blocks across restarts. Choose a
 private directory on trusted local storage. The cache contains sensitive model activations
 and is unencrypted. Set `--disk-kv-max-mb` to bound its size. Disk caching requires prefix

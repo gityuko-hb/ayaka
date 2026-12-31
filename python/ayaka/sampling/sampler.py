@@ -82,7 +82,8 @@ class Sampler:
             self._draw(logits, batch, out)
             return []
         ops = self._ops
-        x = logits.float()  # the transforms change their own copy, never the model's logits
+        # float() aliases fp32 model logits. A replay or a verification pass may reuse them.
+        x = logits.to(torch.float32, copy=True)
         if controls.bitmask is not None:
             ops.apply_token_bitmask(x, controls.bitmask)
         if controls.bias is not None:

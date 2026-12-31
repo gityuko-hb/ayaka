@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
     from torch import Tensor
 
+    from ayaka.ops.sampling import SamplingOps
     from ayaka.ops.sealkv_tiered import PartialAttentionState
 
 __all__ = [
@@ -84,6 +85,7 @@ __all__ = [
     "int4_gemv",
     "int4_indexed_moe",
     "is_available",
+    "load_sampling",
     "lut2_gemm",
     "lut3_linear",
     "mla_attention",
@@ -877,6 +879,12 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
             c_vp,
         ]
         lib.ayaka_fp8_indexed_moe.restype = c_i32
+
+    if hasattr(lib, "ayaka_sampling_uniform") and hasattr(lib, "ayaka_fused_sample"):
+        lib.ayaka_sampling_uniform.argtypes = [c_vp] * 4 + [c_i32] * 3 + [c_vp]
+        lib.ayaka_sampling_uniform.restype = c_i32
+        lib.ayaka_fused_sample.argtypes = [c_vp] * 10 + [c_i32, c_i32, c_vp]
+        lib.ayaka_fused_sample.restype = c_i32
 
     if hasattr(lib, "ayaka_fused_argmax"):
         lib.ayaka_fused_argmax.argtypes = [
@@ -4129,6 +4137,21 @@ def fused_silu_and_mul(gate_up: Tensor, out: Tensor) -> bool:
     if rc != 0:
         raise BackendError(f"ayaka_fused_silu_and_mul failed with status {rc}")
     return True
+
+
+def load_sampling() -> SamplingOps:
+    """Older optional libraries can still serve all their other families."""
+    from ayaka.ops.backends.cuda.sampling import CudaSamplingOps
+    from ayaka.ops.backends.torch import sampling
+
+    lib = _load_library()
+    if (
+        lib is None
+        or not hasattr(lib, "ayaka_sampling_uniform")
+        or not hasattr(lib, "ayaka_fused_sample")
+    ):
+        return sampling
+    return CudaSamplingOps(lib)
 
 
 def fused_argmax(logits: Tensor, out: Tensor) -> bool:

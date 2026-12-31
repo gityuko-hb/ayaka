@@ -408,14 +408,15 @@ register_backend(
     BackendCaps(
         name="cuda",
         families=frozenset(
-            {"activation", "attention", "kvcache", "mla", "norm", "relative_attention"}
+            {"activation", "attention", "kvcache", "mla", "norm", "relative_attention", "sampling"}
         ),
         platforms=frozenset({"linux", "win32"}),
         devices=frozenset({"cuda"}),
         dtypes=frozenset(COMPUTE_DTYPES),
         graph_safe=frozenset(
-            {"activation", "attention", "kvcache", "mla", "norm", "relative_attention"}
+            {"activation", "attention", "kvcache", "mla", "norm", "relative_attention", "sampling"}
         ),
+        external_uniform=True,
         multi_row_attention=True,
     ),
     _load_cuda,

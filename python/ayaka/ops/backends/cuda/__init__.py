@@ -50,4 +50,5 @@ def load() -> BackendFamilies:
         "mla": mla,
         "norm": norm,
         "relative_attention": relative_attention,
+        "sampling": kernels.load_sampling(),
     }

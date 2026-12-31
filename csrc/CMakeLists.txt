@@ -61,6 +61,7 @@ add_library(ayaka_cuda_kernels SHARED
     ops/pruned_head_batched.cu
     ops/pruned_head_build.cu
     ops/vocab_tiled_head.cu
+    ops/fused_sampling.cu
     ops/paged_pool_host.cc
     ops/paged_replay.cc
     linear_attn/gdn_conv_verify.cu
@@ -149,6 +150,8 @@ set_source_files_properties(
     gemm/mxfp4_gemm.cu gemm/mxfp8_gemm.cu ops/pruned_head.cu ops/pruned_head_batched.cu ops/vocab_tiled_head.cu
     PROPERTIES COMPILE_OPTIONS "--ftz=false"
 )
+# Preserve small probabilities and round the canonical CDF comparisons in fp32.
+set_source_files_properties(ops/fused_sampling.cu PROPERTIES COMPILE_OPTIONS "--ftz=false;--prec-div=true")
 # SealKV Tiered index builder computes certified conservative upper bounds (round-up FP16/UINT4)
 # and requires IEEE-accurate sqrt/div/subnormals rather than --use_fast_math approximations.
 set_source_files_properties(

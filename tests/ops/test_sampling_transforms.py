@@ -155,6 +155,24 @@ class TestPenalties:
 
 
 class TestLogprobs:
+    def test_disabled_top_p_keeps_the_tail_after_cdf_rounds_to_one(self) -> None:
+        logits = torch.tensor([[0.0, -22.0], [-2e38, -1e38]])
+        kept = torch.empty_like(logits)
+        token = torch.empty(2, dtype=torch.int64)
+        ops.sample(
+            logits,
+            torch.tensor([1.0, 0.01]),
+            torch.zeros(2, dtype=torch.int32),
+            torch.ones(2),
+            torch.zeros(2),
+            torch.zeros(2),
+            token,
+            kept_logprobs=kept,
+        )
+        assert token.tolist() == [0, 1]
+        torch.testing.assert_close(kept[0], torch.log_softmax(logits[0], dim=0))
+        assert kept[1].tolist() == [-math.inf, 0.0]
+
     def test_log_softmax_matches_torch_and_keeps_masks(self) -> None:
         logits = torch.randn(2, VOCAB)
         logits[0, 4] = -math.inf

@@ -1,0 +1,277 @@
+"""External-uniform parity and speculative-window invariants on the native backend."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from ayaka.core.params import SamplingParams
+from ayaka.ops.backend import available_backends, load_backend
+from ayaka.ops.sampling import DrawStream, SamplingOps
+from ayaka.sampling.rng import draw_uniform
+from ayaka.utils.dtypes import DType
+
+torch: Any = pytest.importorskip("torch")
+
+
+@pytest.mark.unit
+def test_cuda_declares_graph_safe_external_sampling() -> None:
+    caps = next(c for c in available_backends() if c.name == "cuda")
+    assert "sampling" in caps.families & caps.graph_safe
+    assert caps.external_uniform
+
+
+@pytest.mark.unit
+def test_legacy_library_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ayaka.ops.backends.cuda import kernels
+    from ayaka.ops.backends.torch import sampling
+
+    monkeypatch.setattr(kernels, "_load_library", object)
+    assert kernels.load_sampling() is sampling
+
+
+@pytest.fixture
+def ops() -> SamplingOps:
+    from ayaka.ops.backends.cuda.sampling import CudaSamplingOps
+
+    backend = load_backend(("cuda", "torch"), device="cuda", dtype=DType.FP32, cuda_graph=True)
+    assert backend.providers["sampling"] == "cuda"
+    assert isinstance(backend.sampling, CudaSamplingOps), "rebuild csrc with fused sampling"
+    return backend.sampling
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("stream", list(DrawStream))
+@pytest.mark.parametrize("wide", [False, True])
+def test_uniform_matches_host(ops: SamplingOps, stream: DrawStream, wide: bool) -> None:
+    seeds = [0, 17, 2**63 - 1, 256]
+    positions = [2**32, 2**63 - 1, 0, 52]
+    sequences = [1, 0, 2**32 - 1 if wide else 2**31 - 1, 7]
+    out = torch.empty(8, device="cuda")[::2]
+    ops.uniform(
+        torch.tensor(seeds, device="cuda"),
+        torch.tensor(positions, device="cuda"),
+        torch.tensor(sequences, dtype=torch.int64 if wide else torch.int32, device="cuda"),
+        out,
+        stream=stream,
+    )
+    assert out.tolist() == [
+        draw_uniform(s, p, stream=stream, sequence=q)
+        for s, p, q in zip(seeds, positions, sequences, strict=True)
+    ]
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("vocab", [9, 1024, 1025, 4097, 131072, 262144])
+def test_canonical_draw(ops: SamplingOps, dtype: Any, vocab: int) -> None:
+    from ayaka.ops.backends.torch import sampling as reference
+
+    # Non-contiguous input, tied extrema, masked ids and top-k crossing a tile.
+    x = torch.zeros((7, vocab + 1), device="cuda", dtype=dtype)[:, 1:]
+    x[0, 2:] = -torch.inf
+    x[1, 0] = -0.0
+    x[2, -1] = 7
+    x[3, :2] = -torch.inf
+    x[4:, 4:] = -torch.inf
+    x[4:, :4] = torch.tensor([0.1, 0.2, 0.4, 0.3], device="cuda").log()
+    t = torch.tensor([1, 1, 0, 1, 1, 1, 0.5], device="cuda")
+    k = torch.tensor([0, 3, 0, 1025, 3, 0, 0], dtype=torch.int32, device="cuda")
+    p = torch.tensor([1, 1, 1, 1, 0.7, 1, 0.95], device="cuda")
+    m = torch.tensor([0, 0, 0, 0, 0, 0.6, 0.4], device="cuda")
+    u = torch.tensor([0.5, 1 - 2**-24, 0.5, 1 - 2**-24, 0.99, 0.99, 0.4], device="cuda")
+    expected = torch.empty(7, dtype=torch.int64, device="cuda")
+    got = torch.empty(14, dtype=torch.int64, device="cuda")[::2]
+    logs = torch.empty((vocab, 7), device="cuda").T
+    ref = torch.empty_like(logs)
+    reference.sample(x, t, k, p, m, u, expected, kept_logprobs=ref)
+    ops.sample(x, t, k, p, m, u, got, kept_logprobs=logs)
+    assert got.tolist()[:6] == [1, 2, vocab - 1, min(vocab - 1, 1026), 3, 3]
+    assert torch.equal(got, expected)
+    # A disabled filter must keep the full row, even when its CDF rounds to one early.
+    torch.testing.assert_close(logs[2], torch.log_softmax(x[2].float(), dim=0))
+    torch.testing.assert_close(logs, ref, atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.gpu
+def test_filter_and_draw_at_tile_boundaries(ops: SamplingOps) -> None:
+    # Top-p reaches its threshold on rank 1023. For min-p, rank 1024
+    # is the first rejected token. Both leave exactly one tile.
+    x = torch.zeros((3, 2048), device="cuda")
+    x[1, 1024:] = -1
+    ones = torch.ones(3, device="cuda")
+    out = torch.empty(3, dtype=torch.int64, device="cuda")
+    logs = torch.empty_like(x)
+    ops.sample(
+        x,
+        ones,
+        torch.zeros(3, dtype=torch.int32, device="cuda"),
+        torch.tensor([0.5, 1.0, 1.0], device="cuda"),
+        torch.tensor([0.0, 0.5, 0.0], device="cuda"),
+        torch.tensor([1 - 2**-24, 1 - 2**-24, 0.5], device="cuda"),
+        out,
+        kept_logprobs=logs,
+    )
+    assert out.tolist() == [1023, 1023, 1024]
+    assert logs.isfinite().sum(-1).tolist() == [1024, 1024, 2048]
+
+
+@pytest.mark.gpu
+def test_wider_than_scan_capacity_uses_torch(ops: SamplingOps) -> None:
+    x = torch.zeros((1, 262145), device="cuda")
+    x[0, -1] = 1
+    one = torch.ones(1, device="cuda")
+    out = torch.empty(1, dtype=torch.int64, device="cuda")
+    ops.sample(x, one, one.int(), one, one * 0, one * 0.5, out)
+    assert out.item() == x.shape[1] - 1
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_extreme_temperature_scaling(ops: SamplingOps, dtype: Any) -> None:
+    logits = torch.tensor([[2e38, 3e38, -1e38], [-2e38, -1e38, -3e38]], dtype=dtype, device="cuda")
+    ones = torch.ones(2, device="cuda")
+    out = torch.empty(2, dtype=torch.int64, device="cuda")
+    logs = torch.empty_like(logits, dtype=torch.float32)
+    ops.sample(
+        logits,
+        ones * 0.01,
+        ones.int() * 0,
+        ones,
+        ones * 0,
+        ones * 0.6,
+        out,
+        kept_logprobs=logs,
+    )
+    assert out.tolist() == [1, 1]
+    assert logs.exp().tolist() == [[0, 1, 0], [0, 1, 0]]
+
+
+@pytest.mark.gpu
+def test_coupled_window_and_graph_replay(ops: SamplingOps) -> None:
+    from ayaka.ops.backends.torch import sampling as reference
+    from ayaka.sampling.batch import SamplingBatch, SamplingRow
+    from ayaka.sampling.logits import LogitControls
+    from ayaka.sampling.sampler import Sampler
+
+    sampler = Sampler(ops)
+    params = SamplingParams(temperature=0.8)
+    rows = [
+        SamplingRow(params=params, seed=121, position=2**32 + i, sequence=i % 2) for i in range(4)
+    ]
+    batch = SamplingBatch.build(rows, device="cuda")
+    x = torch.randn(4, 4096, generator=torch.Generator().manual_seed(71)).cuda()
+    # A draft and target share the same draw despite occupying different physical rows.
+    x[3].copy_(x[0])
+    out = torch.empty(4, dtype=torch.int64, device="cuda")
+    mask = torch.full((4, 128), -1, dtype=torch.int32, device="cuda")
+    controls = LogitControls(bitmask=mask, bias=None, penalties=None, logprobs=(None,) * 4)
+    original = x.clone()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        sampler.sample(x, batch, out, controls)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g, stream=stream):
+            sampler.sample(x, batch, out, controls)
+        for step, (k, p, m) in enumerate(((0, 1, 0), (50, 0.9, 0), (0, 0.95, 0.07), (0, 0.5, 0))):
+            batch.positions.add_(1)
+            batch.positions[3] = batch.positions[0]
+            batch.sequences[3] = batch.sequences[0]
+            batch.seeds.add_(step)
+            batch.top_k.fill_(k)
+            batch.top_p.fill_(p)
+            batch.min_p.fill_(m)
+            batch.temperature[1] = 0
+            mask[:, step] = 0
+            g.replay()
+            assert out[0].item() == out[3].item()
+            expected = torch.empty_like(out)
+            Sampler(reference).sample(x, batch, expected, controls)
+            assert torch.equal(out, expected)
+            for r in range(4):
+                uniform = draw_uniform(
+                    int(batch.seeds[r]), int(batch.positions[r]), sequence=int(batch.sequences[r])
+                )
+                one = torch.empty_like(out[:1])
+                logits = x[r : r + 1].clone()
+                ops.apply_token_bitmask(logits, mask[r : r + 1])
+                ops.sample(
+                    logits,
+                    batch.temperature[r : r + 1],
+                    batch.top_k[r : r + 1],
+                    batch.top_p[r : r + 1],
+                    batch.min_p[r : r + 1],
+                    torch.tensor([uniform], device="cuda"),
+                    one,
+                )
+                assert torch.equal(out[r : r + 1], one)
+        assert torch.equal(original, x)
+
+
+@pytest.mark.gpu
+def test_speculative_runner_keeps_plain_tokens(ops: SamplingOps) -> None:
+    from dataclasses import replace
+
+    from adversarial_proposers import RandomProposer
+    from ayaka.configs.speculative import SpeculativeConfig
+    from ayaka.core.request import TokenizedRequest
+    from ayaka.core.types import ForwardMode, RequestId
+    from ayaka.execution.runner import ModelRunner
+    from ayaka.speculative.policy import FixedController
+    from tiny_model import build_tiny_stack
+
+    def generate(width: int) -> tuple[list[int], bool]:
+        stack = build_tiny_stack(device="cuda")
+        # This model has tiny attention heads. Isolate the CUDA sampling family.
+        stack.model.ops = replace(stack.model.ops, sampling=ops)
+        runner = ModelRunner(
+            stack.model,
+            [stack.pool],
+            stack.kv.table,
+            max_rows=ModelRunner.required_rows(token_budget=16, max_running=4, lookahead=width),
+            device="cuda",
+            speculative=SpeculativeConfig(
+                enabled=width > 0, max_draft_tokens=max(1, width), controller="fixed", fixed_k=width
+            ),
+            proposer=RandomProposer(stack.config.vocab_size, seed=5) if width else None,
+            controller=FixedController(width),
+        )
+        request = TokenizedRequest(
+            request_id=RequestId("coupled"),
+            prompt_token_ids=(45, 36, 37, 45, 36, 37),
+            sampling=SamplingParams(
+                max_tokens=16, seed=123, temperature=0.8, top_k=50, top_p=0.9, min_p=0.01
+            ),
+        )
+        stack.scheduler.add_request(request)
+        runner.admit_speculative(
+            request.request_id,
+            request.prompt_token_ids,
+            sampling=request.sampling,
+            has_constraint=False,
+            prediction=(),
+        )
+        emitted: list[int] = []
+        verified = False
+        for _ in range(40):
+            step = stack.scheduler.schedule(runner.plan_lookahead())
+            if step is None:
+                break
+            verified |= step.mode is ForwardMode.VERIFY and max(step.rows_per_request) > 1
+            stack.scheduler.update(runner.execute(step))
+            for event in stack.scheduler.take_events():
+                emitted.extend(event.token_ids)
+                if event.finished:
+                    runner.release_speculative(event.request_id)
+                elif event.token_ids:
+                    runner.commit_speculative(event.request_id, event.token_ids)
+            stack.kv.check_integrity()
+        assert len(emitted) == 16
+        return emitted, verified
+
+    plain, _ = generate(0)
+    window, verified = generate(3)
+    assert verified
+    assert window == plain
