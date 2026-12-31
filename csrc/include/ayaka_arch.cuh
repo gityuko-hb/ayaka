@@ -8,6 +8,7 @@
  * that generation; __CUDA_ARCH__ is the same with and without it.
  */
 
+#include <atomic>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -23,6 +24,31 @@
 #else
 #define AYAKA_HAS_SM89 0
 #endif
+
+namespace ayaka {
+
+// Cached SM count of the current CUDA device (queried once per device, zero hot-path overhead).
+inline int cached_sm_count() {
+    static std::atomic<int> sms[64];
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) {
+        return 16;
+    }
+    int count = sms[device].load(std::memory_order_relaxed);
+    if (count == 0) {
+        int queried = 16;
+        if (cudaDeviceGetAttribute(&queried, cudaDevAttrMultiProcessorCount, device) == cudaSuccess &&
+            queried > 0) {
+            count = queried;
+        } else {
+            count = 16;
+        }
+        sms[device].store(count, std::memory_order_relaxed);
+    }
+    return count;
+}
+
+}  // namespace ayaka
 
 namespace ayaka::ptx {
 

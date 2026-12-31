@@ -108,6 +108,86 @@ __device__ __forceinline__ void load_mean_chunk(
     }
 }
 
+template <int K_BLK_BYTES, int V_BLK_BYTES>
+__device__ __forceinline__ void sealkv_cp_async_block(
+    uint8_t* dst, const uint8_t* k_src, const uint8_t* v_src, int lane
+) {
+    constexpr int kKVec4 = K_BLK_BYTES >> 4;
+    constexpr int kVVec4 = V_BLK_BYTES >> 4;
+    #pragma unroll
+    for (int i = lane; i < kKVec4; i += 32) {
+        ayaka::ptx::cp_async_cg_16(dst + (i << 4), k_src + (i << 4), true);
+    }
+    uint8_t* dst_v = dst + K_BLK_BYTES;
+    #pragma unroll
+    for (int i = lane; i < kVVec4; i += 32) {
+        ayaka::ptx::cp_async_cg_16(dst_v + (i << 4), v_src + (i << 4), true);
+    }
+}
+
+template <int R>
+__device__ __forceinline__ void load_raw_vec(
+    const void* __restrict__ ptr, int64_t idx, int32_t dtype, float (&dst)[R]
+) {
+    if (dtype == AYAKA_DTYPE_BF16) {
+        const auto* p = reinterpret_cast<const __nv_bfloat16*>(ptr) + idx;
+        if constexpr (R == 2) {
+            const uint32_t raw = *reinterpret_cast<const uint32_t*>(p);
+            const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw));
+            dst[0] = f.x;
+            dst[1] = f.y;
+        } else if constexpr (R == 4) {
+            const uint2 raw = *reinterpret_cast<const uint2*>(p);
+            const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+            const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+            dst[0] = f0.x;
+            dst[1] = f0.y;
+            dst[2] = f1.x;
+            dst[3] = f1.y;
+        } else {
+            const uint4 raw = *reinterpret_cast<const uint4*>(p);
+            const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+            const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+            const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.z));
+            const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.w));
+            dst[0] = f0.x; dst[1] = f0.y; dst[2] = f1.x; dst[3] = f1.y;
+            dst[4] = f2.x; dst[5] = f2.y; dst[6] = f3.x; dst[7] = f3.y;
+        }
+        return;
+    }
+    if (dtype == AYAKA_DTYPE_FP16) {
+        const auto* p = reinterpret_cast<const __half*>(ptr) + idx;
+        if constexpr (R == 2) {
+            const uint32_t raw = *reinterpret_cast<const uint32_t*>(p);
+            const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&raw));
+            dst[0] = f.x;
+            dst[1] = f.y;
+        } else if constexpr (R == 4) {
+            const uint2 raw = *reinterpret_cast<const uint2*>(p);
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+            dst[0] = f0.x;
+            dst[1] = f0.y;
+            dst[2] = f1.x;
+            dst[3] = f1.y;
+        } else {
+            const uint4 raw = *reinterpret_cast<const uint4*>(p);
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+            const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
+            const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&raw.w));
+            dst[0] = f0.x; dst[1] = f0.y; dst[2] = f1.x; dst[3] = f1.y;
+            dst[4] = f2.x; dst[5] = f2.y; dst[6] = f3.x; dst[7] = f3.y;
+        }
+        return;
+    }
+    const auto* p = reinterpret_cast<const float*>(ptr) + idx;
+    #pragma unroll
+    for (int j = 0; j < R; ++j) {
+        dst[j] = p[j];
+    }
+}
+
 // Single-launch atomic arrive + Last-CTA-Reduces for SealKV Split-KV.
 // Called by every split CTA of (blockIdx.x, blockIdx.y) after its partial_o/m/l are written,
 // including kv_len <= 0 and idle splits (blk_start >= blk_end), so the counter always reaches
@@ -124,6 +204,7 @@ __device__ __forceinline__ void sealkv_arrive_and_reduce(
     float* __restrict__ out_l,
     int b,
     int h_base,
+    int heads,
     int kv_len,
     int32_t num_heads,
     int32_t num_splits,
@@ -147,6 +228,9 @@ __device__ __forceinline__ void sealkv_arrive_and_reduce(
     if (kv_len <= 0) {
         #pragma unroll
         for (int g = 0; g < G_TILE; ++g) {
+            if (g >= heads) {
+                break;
+            }
             int64_t bh_idx = static_cast<int64_t>(b) * num_heads + (h_base + g);
             if (tid == 0) {
                 if (out_m) out_m[bh_idx] = -FLT_MAX;
@@ -167,7 +251,7 @@ __device__ __forceinline__ void sealkv_arrive_and_reduce(
     __shared__ float s_sc[G_TILE][kMaxFastSplits];
     __shared__ float s_inv_l[G_TILE];
     if (num_splits <= kMaxFastSplits) {
-        for (int idx = tid; idx < G_TILE * num_splits; idx += kDecodeThreads) {
+        for (int idx = tid; idx < heads * num_splits; idx += kDecodeThreads) {
             const int g = idx / num_splits;
             const int s = idx % num_splits;
             const int64_t p = (static_cast<int64_t>(b) * num_heads + (h_base + g)) * num_splits + s;
@@ -175,7 +259,7 @@ __device__ __forceinline__ void sealkv_arrive_and_reduce(
             s_pl[g][s] = ayaka::ptx::ld_global_cg_f32(partial_l + p);
         }
         __syncthreads();
-        if (tid < G_TILE) {
+        if (tid < heads) {
             const int g = tid;
             const int h = h_base + g;
             const int64_t bh_idx = static_cast<int64_t>(b) * num_heads + h;
@@ -207,7 +291,7 @@ __device__ __forceinline__ void sealkv_arrive_and_reduce(
         }
         __syncthreads();
         const float4* po4 = reinterpret_cast<const float4*>(partial_o);
-        for (int at = tid; at < G_TILE * kDimVec4; at += kDecodeThreads) {
+        for (int at = tid; at < heads * kDimVec4; at += kDecodeThreads) {
             const int g = at / kDimVec4;
             const int d4 = at % kDimVec4;
             const int64_t bh_idx = static_cast<int64_t>(b) * num_heads + (h_base + g);
@@ -237,6 +321,9 @@ __device__ __forceinline__ void sealkv_arrive_and_reduce(
     __shared__ float s_inv_l_fb;
     #pragma unroll
     for (int g = 0; g < G_TILE; ++g) {
+        if (g >= heads) {
+            break;
+        }
         int h = h_base + g;
         int64_t bh_idx = static_cast<int64_t>(b) * num_heads + h;
         int64_t base_split = bh_idx * num_splits;
@@ -316,20 +403,25 @@ __global__ void sealkv_paged_decode_stage1_kernel(
     constexpr int K_BITS = KFormat % 100;
     constexpr int V_BITS = VFormat % 100;
     constexpr int R = BLOCK_W / 32;
+    constexpr int32_t k_row_bytes = (HEAD_DIM * K_BITS) >> 3;
+    constexpr int32_t k_scales_off = kBlockSize * k_row_bytes;
+    constexpr int32_t k_mean_codes_off = k_scales_off + kBlockSize * 2;
+    constexpr int32_t k_mean_scale_off = k_mean_codes_off + (HEAD_DIM >> 1);
+    constexpr int32_t k_blk_bytes = (k_mean_scale_off + 2 + 15) & ~15;
+
+    constexpr int32_t v_row_bytes = (HEAD_DIM * V_BITS) >> 3;
+    constexpr int32_t v_scales_off = kBlockSize * v_row_bytes;
+    constexpr int32_t v_mean_codes_off = v_scales_off + kBlockSize * 2;
+    constexpr int32_t v_mean_scale_off = v_mean_codes_off + (HEAD_DIM >> 1);
+    constexpr int32_t v_blk_bytes = (v_mean_scale_off + 2 + 15) & ~15;
+    constexpr int32_t kStageBytes = k_blk_bytes + v_blk_bytes;
     const float inv_sqrt_block = rsqrtf(static_cast<float>(BLOCK_W));
-    const int32_t k_blk_bytes = block_total_bytes(HEAD_DIM, K_BITS);
-    const int32_t k_scales_off = block_scales_offset(HEAD_DIM, K_BITS);
-    const int32_t k_mean_codes_off = block_mean_codes_offset(HEAD_DIM, K_BITS);
-    const int32_t k_mean_scale_off = block_mean_scale_offset(HEAD_DIM, K_BITS);
-    const int32_t k_row_bytes = (HEAD_DIM * K_BITS) >> 3;
 
-    const int32_t v_blk_bytes = block_total_bytes(HEAD_DIM, V_BITS);
-    const int32_t v_scales_off = block_scales_offset(HEAD_DIM, V_BITS);
-    const int32_t v_mean_codes_off = block_mean_codes_offset(HEAD_DIM, V_BITS);
-    const int32_t v_mean_scale_off = block_mean_scale_offset(HEAD_DIM, V_BITS);
-    const int32_t v_row_bytes = (HEAD_DIM * V_BITS) >> 3;
-
-    int h_base = blockIdx.x * G_TILE;
+    const int group_size = num_heads / num_kv_heads;
+    const int tiles = (group_size + G_TILE - 1) / G_TILE;
+    const int kv_h = static_cast<int>(blockIdx.x) / tiles;
+    const int h_base = kv_h * group_size + (static_cast<int>(blockIdx.x) % tiles) * G_TILE;
+    const int heads = min(G_TILE, (kv_h + 1) * group_size - h_base);
     int b = blockIdx.y;
     int split_id = blockIdx.z;
     int tid = threadIdx.x;
@@ -343,6 +435,9 @@ __global__ void sealkv_paged_decode_stage1_kernel(
         if constexpr (WRITE_FINAL) {
             #pragma unroll
             for (int g = 0; g < G_TILE; ++g) {
+                if (g >= heads) {
+                    break;
+                }
                 int64_t bh_idx = static_cast<int64_t>(b) * num_heads + (h_base + g);
                 if (tid == 0) {
                     if (out_m) out_m[bh_idx] = -FLT_MAX;
@@ -356,6 +451,9 @@ __global__ void sealkv_paged_decode_stage1_kernel(
         } else {
             #pragma unroll
             for (int g = 0; g < G_TILE; ++g) {
+                if (g >= heads) {
+                    break;
+                }
                 int64_t p_idx = (static_cast<int64_t>(b) * num_heads + (h_base + g)) * num_splits + split_id;
                 if (tid == 0) {
                     partial_m[p_idx] = -FLT_MAX;
@@ -369,7 +467,7 @@ __global__ void sealkv_paged_decode_stage1_kernel(
             if (counters != nullptr) {
                 sealkv_arrive_and_reduce<HEAD_DIM, G_TILE>(
                     partial_o, partial_m, partial_l, counters, sinks, out, out_m, out_l,
-                    b, h_base, kv_len, num_heads, num_splits, dtype, tid
+                    b, h_base, heads, kv_len, num_heads, num_splits, dtype, tid
                 );
             }
         }
@@ -382,6 +480,8 @@ __global__ void sealkv_paged_decode_stage1_kernel(
     __shared__ float smem_q_raw[G_TILE][HEAD_DIM];
     // Stage block scores in SMEM to prevent register spills across G_TILE query heads.
     __shared__ float smem_scores[kDecodeWarps][G_TILE][kBlockSize];
+    // Per-warp 2-stage cp.async.cg double buffer for sealed (k_rec + v_rec) blocks.
+    __shared__ alignas(16) uint8_t smem_rec[kDecodeWarps][2][kStageBytes];
 
     int win_start = (window_size > 0 && kv_len > window_size) ? (kv_len - window_size) : 0;
     int first_blk = win_start / kBlockSize;
@@ -399,6 +499,9 @@ __global__ void sealkv_paged_decode_stage1_kernel(
         if constexpr (!WRITE_FINAL) {
             #pragma unroll
             for (int g = 0; g < G_TILE; ++g) {
+                if (g >= heads) {
+                    break;
+                }
                 int64_t p_idx = (static_cast<int64_t>(b) * num_heads + (h_base + g)) * num_splits + split_id;
                 if (tid == 0) {
                     partial_m[p_idx] = -FLT_MAX;
@@ -412,32 +515,32 @@ __global__ void sealkv_paged_decode_stage1_kernel(
             if (counters != nullptr) {
                 sealkv_arrive_and_reduce<HEAD_DIM, G_TILE>(
                     partial_o, partial_m, partial_l, counters, sinks, out, out_m, out_l,
-                    b, h_base, kv_len, num_heads, num_splits, dtype, tid
+                    b, h_base, heads, kv_len, num_heads, num_splits, dtype, tid
                 );
             }
         }
         return;
     }
 
-    int group_size = num_heads / num_kv_heads;
-    int kv_h = h_base / group_size;
-
     // Load G_TILE query heads ONCE into both smem_q_raw (for zero-FWHT raw blocks) and q_rot.
     float q_rot[G_TILE][CHUNKS][R];
     #pragma unroll
     for (int g = 0; g < G_TILE; ++g) {
-        int64_t q_base = (static_cast<int64_t>(b) * num_heads + (h_base + g)) * HEAD_DIM;
+        int h = h_base + (g < heads ? g : 0);
+        int64_t q_base = (static_cast<int64_t>(b) * num_heads + h) * HEAD_DIM;
         #pragma unroll
         for (int c = 0; c < CHUNKS; ++c) {
             int chunk_off = c * BLOCK_W + lane * R;
+            float q_raw[R];
+            load_raw_vec<R>(q, q_base + chunk_off, dtype, q_raw);
             #pragma unroll
             for (int j = 0; j < R; ++j) {
                 int col = chunk_off + j;
-                float q_scaled = ayaka::load_as_f32(q, q_base + col, dtype) * scale;
+                float q_scaled = q_raw[j] * scale;
                 if (warp_id == 0) {
                     smem_q_raw[g][col] = q_scaled;
                 }
-                q_rot[g][c][j] = q_scaled * signs[col];
+                q_rot[g][c][j] = q_scaled * __ldg(signs + col);
             }
             fwht_warp_block<R>(q_rot[g][c], lane);
             #pragma unroll
@@ -465,34 +568,80 @@ __global__ void sealkv_paged_decode_stage1_kernel(
     }
 
     const int32_t* req_blocks = block_table + static_cast<int64_t>(b) * max_blocks;
-
-    // Each warp steps across logical 16-token blocks, sharing every KV load across G_TILE query heads!
-    for (int blk_idx = blk_start + warp_id; blk_idx < blk_end; blk_idx += kDecodeWarps) {
-        int32_t entry = req_blocks[blk_idx];
-        if (entry == 0) {
-            continue;
+    const bool can_cpasync =
+        ((reinterpret_cast<uintptr_t>(sealed_k) | reinterpret_cast<uintptr_t>(sealed_v)) & 15u) == 0u;
+    int stage = 0;
+    bool prefetched = false;
+    const int first_warp_blk = blk_start + warp_id;
+    if (can_cpasync && first_warp_blk < blk_end) {
+        int32_t e0 = __ldg(req_blocks + first_warp_blk);
+        if (e0 < 0) {
+            int64_t ps0 = static_cast<int64_t>(-e0);
+            sealkv_cp_async_block<k_blk_bytes, v_blk_bytes>(
+                smem_rec[warp_id][0],
+                sealed_k + (ps0 * num_kv_heads + kv_h) * k_blk_bytes,
+                sealed_v + (ps0 * num_kv_heads + kv_h) * v_blk_bytes,
+                lane
+            );
+            ayaka::ptx::cp_async_commit();
+            prefetched = true;
         }
+    }
+
+    // Each warp steps across logical 16-token blocks with 2-stage cp.async double-buffering!
+    for (int blk_idx = first_warp_blk; blk_idx < blk_end; blk_idx += kDecodeWarps) {
+        int32_t entry = __ldg(req_blocks + blk_idx);
+        bool next_prefetched = false;
+        const int next_blk = blk_idx + kDecodeWarps;
+        if (can_cpasync && next_blk < blk_end) {
+            int32_t e_next = __ldg(req_blocks + next_blk);
+            if (e_next < 0) {
+                int64_t ps_next = static_cast<int64_t>(-e_next);
+                sealkv_cp_async_block<k_blk_bytes, v_blk_bytes>(
+                    smem_rec[warp_id][stage ^ 1],
+                    sealed_k + (ps_next * num_kv_heads + kv_h) * k_blk_bytes,
+                    sealed_v + (ps_next * num_kv_heads + kv_h) * v_blk_bytes,
+                    lane
+                );
+                ayaka::ptx::cp_async_commit();
+                next_prefetched = true;
+            }
+        }
+        if (prefetched) {
+            if (next_prefetched) {
+                ayaka::ptx::cp_async_wait<1>();
+            } else {
+                ayaka::ptx::cp_async_wait<0>();
+            }
+            __syncwarp();
+        }
+
         int blk_tok_base = blk_idx * kBlockSize;
         int tok_lo = (win_start > blk_tok_base) ? (win_start - blk_tok_base) : 0;
         int tok_hi = kv_len - blk_tok_base;
         if (tok_hi > kBlockSize) {
             tok_hi = kBlockSize;
         }
-        if (tok_lo >= tok_hi) {
-            continue;
-        }
 
-        float m_blk[G_TILE];
-        #pragma unroll
-        for (int g = 0; g < G_TILE; ++g) {
-            m_blk[g] = -FLT_MAX;
-        }
+        if (entry != 0 && tok_lo < tok_hi) {
+            float m_blk[G_TILE];
+            #pragma unroll
+            for (int g = 0; g < G_TILE; ++g) {
+                m_blk[g] = -FLT_MAX;
+            }
 
-        if (entry < 0) {
-            // === HOT PATH: Sealed BMS + RHT compressed block ===
-            int64_t phys_sealed = static_cast<int64_t>(-entry);
-            const uint8_t* k_rec = sealed_k + (phys_sealed * num_kv_heads + kv_h) * k_blk_bytes;
-            const uint8_t* v_rec = sealed_v + (phys_sealed * num_kv_heads + kv_h) * v_blk_bytes;
+            if (entry < 0) {
+                // === HOT PATH: Sealed BMS + RHT compressed block ===
+                const uint8_t* k_rec;
+                const uint8_t* v_rec;
+                if (prefetched) {
+                    k_rec = smem_rec[warp_id][stage];
+                    v_rec = smem_rec[warp_id][stage] + k_blk_bytes;
+                } else {
+                    int64_t phys_sealed = static_cast<int64_t>(-entry);
+                    k_rec = sealed_k + (phys_sealed * num_kv_heads + kv_h) * k_blk_bytes;
+                    v_rec = sealed_v + (phys_sealed * num_kv_heads + kv_h) * v_blk_bytes;
+                }
 
             // 1. Amortized key-mean inner product q'_g . mu_hat_k computed ONCE per 16 tokens for all G_TILE heads.
             float mk_hat = __half2float(*reinterpret_cast<const __half*>(k_rec + k_mean_scale_off));
@@ -649,10 +798,7 @@ __global__ void sealkv_paged_decode_stage1_kernel(
                 for (int c = 0; c < CHUNKS; ++c) {
                     int chunk_off = c * BLOCK_W + lane * R;
                     float k_val[R];
-                    #pragma unroll
-                    for (int j = 0; j < R; ++j) {
-                        k_val[j] = ayaka::load_as_f32(raw_k, kv_base + chunk_off + j, dtype);
-                    }
+                    load_raw_vec<R>(raw_k, kv_base + chunk_off, dtype, k_val);
                     #pragma unroll
                     for (int g = 0; g < G_TILE; ++g) {
                         #pragma unroll
@@ -710,10 +856,7 @@ __global__ void sealkv_paged_decode_stage1_kernel(
                         ? (((phys_raw * kBlockSize + t) * num_kv_heads + kv_h) * HEAD_DIM)
                         : (((phys_raw * num_kv_heads + kv_h) * kBlockSize + t) * HEAD_DIM);
                     float v_val[R];
-                    #pragma unroll
-                    for (int j = 0; j < R; ++j) {
-                        v_val[j] = ayaka::load_as_f32(raw_v, kv_base + chunk_off + j, dtype);
-                    }
+                    load_raw_vec<R>(raw_v, kv_base + chunk_off, dtype, v_val);
                     #pragma unroll
                     for (int g = 0; g < G_TILE; ++g) {
                         float w = __shfl_sync(0xFFFFFFFFu, w_lane[g], t);
@@ -737,6 +880,12 @@ __global__ void sealkv_paged_decode_stage1_kernel(
                 }
             }
         }
+        }  // if (entry != 0 && tok_lo < tok_hi)
+        stage ^= 1;
+        prefetched = next_prefetched;
+    }
+    if (prefetched) {
+        ayaka::ptx::cp_async_wait<0>();
     }
 
     // Apply ONE inverse RHT per head and reduce across the 4 warps reusing a single small smem_o[4][HEAD_DIM].
@@ -749,6 +898,9 @@ __global__ void sealkv_paged_decode_stage1_kernel(
 
     #pragma unroll
     for (int g = 0; g < G_TILE; ++g) {
+        if (g >= heads) {
+            break;
+        }
         int h = h_base + g;
         #pragma unroll
         for (int c = 0; c < CHUNKS; ++c) {
@@ -834,7 +986,7 @@ __global__ void sealkv_paged_decode_stage1_kernel(
         if (counters != nullptr) {
             sealkv_arrive_and_reduce<HEAD_DIM, G_TILE>(
                 partial_o, partial_m, partial_l, counters, sinks, out, out_m, out_l,
-                b, h_base, kv_len, num_heads, num_splits, dtype, tid
+                b, h_base, heads, kv_len, num_heads, num_splits, dtype, tid
             );
         }
     }
@@ -947,7 +1099,9 @@ void launch_sealkv_splitkv(
     int32_t window_size,
     cudaStream_t cu_stream
 ) {
-    dim3 grid(num_heads / G_TILE, batch, num_splits);
+    const int32_t group_size = num_heads / num_kv_heads;
+    const int32_t tiles = (group_size + G_TILE - 1) / G_TILE;
+    dim3 grid(num_kv_heads * tiles, batch, num_splits);
     if (num_splits == 1) {
         sealkv_paged_decode_stage1_kernel<HEAD_DIM, BLOCK_W, CHUNKS, K_BITS, V_BITS, G_TILE, true>
             <<<grid, kDecodeThreads, 0, cu_stream>>>(
@@ -1007,9 +1161,14 @@ void dispatch_gtile(
     int32_t window_size,
     cudaStream_t cu_stream
 ) {
-    int32_t group_size = num_heads / num_kv_heads;
+    const int32_t group_size = num_heads / num_kv_heads;
+    const int32_t sms = ayaka::cached_sm_count();
+    auto fills_gpu = [&](int32_t gt) -> bool {
+        const int32_t tiles = (group_size + gt - 1) / gt;
+        return static_cast<int64_t>(batch) * num_kv_heads * tiles * num_splits >= sms;
+    };
     if constexpr (HEAD_DIM <= 128) {
-        if ((group_size % 4) == 0) {
+        if (group_size >= 4 && fills_gpu(4)) {
             launch_sealkv_splitkv<HEAD_DIM, BLOCK_W, CHUNKS, K_BITS, V_BITS, 4>(
                 q, raw_k, raw_v, sealed_k, sealed_v, signs, block_table, kv_lengths, sinks,
                 partial_o, partial_m, partial_l, counters, out, out_m, out_l, batch, num_heads, num_kv_heads,
@@ -1017,7 +1176,7 @@ void dispatch_gtile(
             );
             return;
         }
-        if ((group_size % 3) == 0) {
+        if (group_size == 3 && fills_gpu(3)) {
             launch_sealkv_splitkv<HEAD_DIM, BLOCK_W, CHUNKS, K_BITS, V_BITS, 3>(
                 q, raw_k, raw_v, sealed_k, sealed_v, signs, block_table, kv_lengths, sinks,
                 partial_o, partial_m, partial_l, counters, out, out_m, out_l, batch, num_heads, num_kv_heads,
@@ -1026,7 +1185,7 @@ void dispatch_gtile(
             return;
         }
     }
-    if ((group_size % 2) == 0) {
+    if (group_size >= 2 && fills_gpu(2)) {
         launch_sealkv_splitkv<HEAD_DIM, BLOCK_W, CHUNKS, K_BITS, V_BITS, 2>(
             q, raw_k, raw_v, sealed_k, sealed_v, signs, block_table, kv_lengths, sinks,
             partial_o, partial_m, partial_l, counters, out, out_m, out_l, batch, num_heads, num_kv_heads,
