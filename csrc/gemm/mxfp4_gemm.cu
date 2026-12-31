@@ -360,6 +360,8 @@ __device__ __forceinline__ uint32_t decode_pair<__half>(uint32_t byte_val, int s
 // MXFP4 for tile_gemm: 16 bytes and one scale for 32 weights.
 struct Mxfp4Weights {
     using Scales = uint32_t;
+    static constexpr int kTableWords = 0;
+    static constexpr bool kAligned = true;
 
     const uint8_t* blocks;
     const uint8_t* exponents;
@@ -380,7 +382,7 @@ struct Mxfp4Weights {
 
     template <typename T>
     __device__ __forceinline__ void decode(
-        const uint8_t* raw, Scales s, int step, int c, uint32_t& b0, uint32_t& b1
+        const uint8_t* raw, const uint32_t*, Scales s, int step, int c, uint32_t& b0, uint32_t& b1
     ) const {
         const uint2 bytes8 = reinterpret_cast<const uint2*>(raw)[step];
         const int sc = (s >> (8 * (step >> 1))) & 0xFFu;

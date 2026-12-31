@@ -8,10 +8,15 @@
  * registers, once for all rows of the tile. A policy provides:
  *
  *   Scales                          what a thread keeps of the scales of the weights of a stage
- *   row(n, k0)                      where weight k0 of output row n starts, aligned to 16 bytes
+ *   kTableWords                     words of a lookup table in shared memory, or 0
+ *   kAligned                        whether every stage of every row starts at a multiple of 16 bytes; if not, a
+ *                                   stage has to be a multiple of 16 bytes long
+ *   fill<T>(table, tid, threads)    fills the table; thread `tid` of `threads` does its part
+ *   row(n, k0)                      where weight k0 of output row n starts
  *   bytes(count)                    bytes of `count` weights of one row
  *   scales(n, k0, count)            reads the scales of `count` weights
- *   decode(raw, s, step, c, b0, b1) weights 16 * step + {2c, 2c + 1} and {2c + 8, 2c + 9} as pairs of T
+ *   decode<T>(raw, table, s, step, c, b0, b1)
+ *                                   weights 16 * step + {2c, 2c + 1} and {2c + 8, 2c + 9} as pairs of T
  */
 
 #include "packed_gemm.cuh"
@@ -51,11 +56,13 @@ __global__ void tile_gemm_kernel(
     constexpr int kThreads = Shape::kThreads;
     constexpr int kWarpRows = BM / Shape::M_WARPS;
     constexpr int M_SUB = kWarpRows / 16;
-    constexpr int kRowBytes = Weights::bytes(kStageK);
+    constexpr int kRowBytes = Weights::bytes(kStageK) + (Weights::kAligned ? 0 : 16);
+    static_assert(Weights::bytes(kStageK) % 16 == 0);
     constexpr int kPitch = kStageK + 8;  // 16 more bytes a row: ldmatrix reads 8 rows from different banks
     constexpr int kRowVecs = kRowBytes / 16;
     __shared__ __align__(16) T s_a[STAGES][BM][kPitch];
     __shared__ __align__(16) uint8_t s_b[STAGES][BN][kRowBytes];
+    __shared__ __align__(16) uint32_t s_table[Weights::kTableWords > 0 ? Weights::kTableWords : 1];
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -85,8 +92,14 @@ __global__ void tile_gemm_kernel(
         for (int v = tid; v < BN * kRowVecs; v += kThreads) {
             const int r = v / kRowVecs;
             const int byte = (v % kRowVecs) * 16;
-            const bool valid = col_base + r < n && byte < row_bytes;
-            cp_async_cg_16(&s_b[buf][r][byte], weights.row(valid ? col_base + r : 0, valid ? k0 : 0) + (valid ? byte : 0), valid);
+            if (col_base + r < n) {
+                // Whole 16-byte words that hold at least one weight; what a row does not fill is never used.
+                const uint8_t* src = weights.row(col_base + r, k0);
+                const int shift = Weights::kAligned ? 0 : reinterpret_cast<uintptr_t>(src) & 15;
+                if (byte < shift + row_bytes) {
+                    cp_async_cg_16(&s_b[buf][r][byte], src - shift + byte, true);
+                }
+            }
         }
         cp_async_commit();
     };
@@ -111,6 +124,15 @@ __global__ void tile_gemm_kernel(
         }
     }
 
+    if constexpr (Weights::kTableWords > 0) {
+        weights.template fill<T>(s_table, tid, kThreads);  // visible after the barrier of the first stage
+    }
+    int shifts[N_SUB];
+    #pragma unroll
+    for (int ns = 0; ns < N_SUB; ++ns) {
+        const int row = min(col_base + warp_col + ns * 8 + g, n - 1);
+        shifts[ns] = Weights::kAligned ? 0 : reinterpret_cast<uintptr_t>(weights.row(row, 0)) & 15;
+    }
     typename Weights::Scales next_scales[N_SUB];
     read_scales(0, next_scales);
     #pragma unroll
@@ -146,7 +168,9 @@ __global__ void tile_gemm_kernel(
             uint32_t b[N_SUB][2];
             #pragma unroll
             for (int ns = 0; ns < N_SUB; ++ns) {
-                weights.template decode<T>(s_b[buf][warp_col + ns * 8 + g], scales[ns], step, c, b[ns][0], b[ns][1]);
+                weights.template decode<T>(
+                    s_b[buf][warp_col + ns * 8 + g] + shifts[ns], s_table, scales[ns], step, c, b[ns][0], b[ns][1]
+                );
             }
             #pragma unroll
             for (int ms = 0; ms < M_SUB; ++ms) {
@@ -188,6 +212,37 @@ __global__ void tile_gemm_kernel(
     }
 #endif
 }
+
+// One scale of type T for every `size` weights of a row, a multiple of 32.
+template <typename T>
+struct GroupScales {
+    struct Stage {
+        T of[4];  // of 32 weights each
+    };
+
+    const T* values;
+    int groups;  // of a row
+    int blocks;  // of 32 weights in a group
+    int shift;   // log2(blocks), or -1
+
+    GroupScales(const T* scales, int k, int size) : values(scales), groups(k / size), blocks(size / 32), shift(-1) {
+        for (int s = 0; s < 31; ++s) {
+            if (blocks == 1 << s) {
+                shift = s;
+            }
+        }
+    }
+
+    __device__ __forceinline__ Stage stage(int64_t n, int k0, int count) const {
+        Stage s;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int block = (k0 >> 5) + (i * 32 < count ? i : 0);
+            s.of[i] = values[n * groups + (shift >= 0 ? block >> shift : block / blocks)];
+        }
+        return s;
+    }
+};
 
 template <typename Shape, typename Weights, typename T>
 void launch_tile_gemm(

@@ -9,17 +9,13 @@
  * Dual-path dispatch (both 100% CUDA Graph capture/replay safe, SM 80/86/89/90):
  *   1. Low-batch GEMV path (M <= 4, or FP32): four rows of the weight per warp share one read of the
  *      activations; weights are looked up two at a time in a 512-byte table in shared memory.
- *   2. Tensor Core MMA path (M > 4, BF16 / FP16, __CUDA_ARCH__ >= 800):
- *      - Uses PTX `mma.sync.aligned.m16n8k16.row.col.f32.{bf16,f16}.{bf16,f16}.f32`.
- *      - Each block computes a [16 x 32] output tile with 4 warps (each warp owns 8 output
- *        rows x 16 M-rows) sharing a compact [16 x 32] activation tile (1 KiB SMEM!).
- *      - Each warp unpacks 3-bit weights directly into BF16x2/FP16x2 MMA B-fragments
- *        via warp-register LUT without materializing dequantized weights in HBM or SMEM!
+ *   2. Tensor Core path (M > 4, BF16 / FP16): the shared tile loop of tile_gemm.cuh.
  */
 
 #include "ayaka_dtype.cuh"
 #include "ayaka_kernels.h"
 #include "packed_gemm.cuh"
+#include "tile_gemm.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -41,326 +37,47 @@ __device__ __forceinline__ float warp_reduce_sum(float val) {
     return val;
 }
 
-// Branchless 6-bit pair extractor: returns bits [3*idx .. 3*idx+5] in low 6 bits.
-// For a warp lane with t_in_grp = lane & 3 in {0, 1, 2, 3}:
-//   pair 0 (col0    = 0,2,4,6):     bits 0,6,12,18   (all in w0)
-//   pair 1 (col1    = 8,10,12,14):  bits 24,30,36,42 (w0..w1)
-//   pair 2 (col0+16 = 16,18,20,22): bits 48,54,60,66 (w1..w2)
-//   pair 3 (col1+16 = 24,26,28,30): bits 72,78,84,90 (all in w2)
-__device__ __forceinline__ void extract_4pairs_3bit(
-    uint32_t w0,
-    uint32_t w1,
-    uint32_t w2,
-    int t_in_grp,
-    uint32_t& p0,
-    uint32_t& p1,
-    uint32_t& p2,
-    uint32_t& p3
-) {
-    const int s6 = t_in_grp * 6;
-    p0 = w0 >> s6;
-    p1 = (t_in_grp < 2) ? __funnelshift_r(w0, w1, 24 + s6) : (w1 >> (s6 - 8));
-    p2 = (t_in_grp < 3) ? __funnelshift_r(w1, w2, 16 + s6) : (w2 >> 2);
-    p3 = w2 >> (8 + s6);
-}
+// LUT-3 for tile_gemm: three words name 32 weights of the codebook, a group of weights has one scale.
+template <typename ScaleT>
+struct Lut3Weights {
+    using Scales = typename GroupScales<ScaleT>::Stage;
+    static constexpr int kTableWords = 128;  // the two weights of every 6-bit code
+    static constexpr bool kAligned = false;
 
-/*
- * High-Occupancy SM80+ Tensor Core W3A16 GEMM with cp.async 2-Stage Double Buffering.
- *   - CTA tile: [TILE_M x 64] with WARPS_M=1 x 4 N-warps (128 threads, 1 __syncthreads()/stage):
- *     * TILE_M=16, WARPS_M=1, KB_STAGE=4 (K=128): 14.8 KiB SMEM, 80 regs, 0 spills
- *     * TILE_M=32, WARPS_M=1, KB_STAGE=4 (K=128): 23.5 KiB SMEM, 95 regs, 0 spills
- *     * TILE_M=64, WARPS_M=1, KB_STAGE=4 (K=128): 40.96 KiB SMEM, 138 regs, 0 spills
- *       (dequantizes B-fragments once and reuses across all 4 M-subtiles = 64 rows!)
- *   - Uses coalesced 16-byte cp.async.cg for both A and 3-bit qweight (48B/row),
- *     branchless __funnelshift_r 6-bit pair unpacking, and 1-cycle __shfl_sync LUT.
- */
-template <typename T, int TILE_M, int WARPS_M, int KB_STAGE>
-__global__ void lut3_mma_cpasync_kernel(
-    const T* __restrict__ x,
-    const uint32_t* __restrict__ qweight,
-    const T* __restrict__ scales,
-    const float* __restrict__ lut,
-    const T* __restrict__ bias,
-    T* __restrict__ out,
-    int32_t M,
-    int32_t N,
-    int32_t K,
-    int32_t blocks_per_group
-) {
-    constexpr int kThreads = WARPS_M * 4 * 32;
-    constexpr int kWarpM = TILE_M / WARPS_M;       // 16 or 32 rows per warp
-    constexpr int kMSub = kWarpM / 16;             // 1 or 2 -> zero register spills!
-    constexpr int kStageK = KB_STAGE * 32;         // 64 or 128 K-elements per stage
-    constexpr int kStageStride = kStageK + 8;      // +8 halfs padding for bank-free uint4
-    constexpr int kQwWords = KB_STAGE * 3;         // 6 or 12 uint32 words per N-row
-    constexpr int kQwStride = (kQwWords == 6) ? 8 : 12;
+    const uint32_t* words;
+    const float* lut;
+    GroupScales<ScaleT> groups;
+    int k;
 
-    const int tid = threadIdx.x;
-    const int warp_id = tid >> 5;
-    const int warp_m = warp_id >> 2;               // 0..WARPS_M-1
-    const int warp_n = warp_id & 3;                // 0..3
-    const int lane = tid & 31;
-    const int group_id = lane >> 2;                // 0..7
-    const int t_in_grp = lane & 3;                 // 0..3
-
-    const int m0 = blockIdx.y * TILE_M;
-    const int n_cta = blockIdx.x * 64;
-    if (m0 >= M || n_cta >= N) {
-        return;
-    }
-
-    const int num_blocks_k = K >> 5;
-    const int words_per_row = num_blocks_k * 3;
-    const int num_groups = num_blocks_k / blocks_per_group;
-    const bool pow2_group = (blocks_per_group & (blocks_per_group - 1)) == 0;
-    const int group_shift = pow2_group ? (__ffs(blocks_per_group) - 1) : 0;
-
-    // 8-entry LUT across lanes 0..7 -> 1-cycle __shfl_sync lookup, zero local-mem spill.
-    const float lut_lane = (lane < 8) ? __ldg(lut + lane) : 0.0f;
-
-    __shared__ __align__(16) T s_a[2][TILE_M][kStageStride];
-    __shared__ __align__(16) uint32_t s_qw[2][64][kQwStride];
-
-    float c0[kMSub][2];
-    float c1[kMSub][2];
-    float c2[kMSub][2];
-    float c3[kMSub][2];
-    #pragma unroll
-    for (int ms = 0; ms < kMSub; ++ms) {
-        #pragma unroll
-        for (int ns = 0; ns < 2; ++ns) {
-            c0[ms][ns] = 0.0f;
-            c1[ms][ns] = 0.0f;
-            c2[ms][ns] = 0.0f;
-            c3[ms][ns] = 0.0f;
+    template <typename T>
+    __device__ __forceinline__ void fill(uint32_t* table, int tid, int) const {
+        if (tid < 64) {
+            reinterpret_cast<float2*>(table)[tid] = make_float2(lut[tid & 7], lut[tid >> 3]);
         }
     }
-
-    const int warp_m_base = warp_m * kWarpM;
-    const int warp_n_base = n_cta + warp_n * 16;
-    const int row0_n = warp_n_base + group_id;
-    const int row1_n = warp_n_base + 8 + group_id;
-
-    const int col0 = t_in_grp * 2;
-    const int col1 = col0 + 8;
-
-    const int num_stages = (num_blocks_k + KB_STAGE - 1) / KB_STAGE;
-
-    // Division-free cooperative cp.async loader for stage_idx -> buf (KB_STAGE == 4 -> K=128).
-    constexpr int kVecsPerRow = kStageK >> 3;        // 16 (power of 2 -> >> 4, & 15)
-    constexpr int kTotalAVecs = TILE_M * kVecsPerRow;
-    constexpr int kQwThreadsPerRow = kThreads / 64;  // 2 (WARPS_M=1) or 4 (WARPS_M=2)
-    constexpr int kQwWordsPerThread = kQwWords / kQwThreadsPerRow;  // 6 or 3
-    const int qw_ln = tid / kQwThreadsPerRow;        // shift by 1 or 2
-    const int qw_w0 = (tid % kQwThreadsPerRow) * kQwWordsPerThread;
-    const int qw_gn = n_cta + qw_ln;
-    const bool qw_row_aligned16 = ((words_per_row & 3) == 0);
-
-    auto issue_stage = [&](int stage_idx, int buf) {
-        const int kb0 = stage_idx * KB_STAGE;
-        const int blocks_here = min(KB_STAGE, num_blocks_k - kb0);
-        const int k_base = kb0 << 5;
-        const int vecs_valid = (blocks_here << 5) >> 3;
-        const int max_w = blocks_here * 3;
-
-        #pragma unroll
-        for (int v = tid; v < kTotalAVecs; v += kThreads) {
-            const int r = v >> 4;
-            const int vc = v & 15;
-            const int gm = m0 + r;
-            const bool valid = (gm < M) && (vc < vecs_valid);
-            void* dst = &s_a[buf][r][vc << 3];
-            const void* src = valid
-                ? static_cast<const void*>(x + static_cast<int64_t>(gm) * K + k_base + (vc << 3))
-                : static_cast<const void*>(x);
-#if AYAKA_HAS_SM80
-            cp_async_cg_16(dst, src, valid);
-#else
-            *reinterpret_cast<uint4*>(dst) = valid
-                ? __ldg(reinterpret_cast<const uint4*>(src))
-                : make_uint4(0u, 0u, 0u, 0u);
-#endif
-        }
-
-        // Coalesced 16-byte cp.async.cg path for s_qw (64 rows x 3 uint4 = 48B/row).
-        // Group 4 consecutive threads per row (vec = tid & 3 in {0, 1, 2}) so each
-        // warp accesses 8 consecutive rows with 3-thread contiguous 48-byte bursts.
-        if (qw_row_aligned16 && blocks_here == KB_STAGE) {
-            constexpr int kRowsPerPass = kThreads >> 2;  // 32 (WARPS_M=1) or 64 (WARPS_M=2)
-            const int vec = tid & 3;
-            const int row_base = tid >> 2;
-            if (vec < 3) {
-                #pragma unroll
-                for (int r_off = 0; r_off < 64; r_off += kRowsPerPass) {
-                    const int ln = r_off + row_base;
-                    const int gn = n_cta + ln;
-                    const bool valid = (gn < N);
-                    void* dst = &s_qw[buf][ln][vec << 2];
-                    const void* src = valid
-                        ? static_cast<const void*>(
-                              qweight + static_cast<int64_t>(gn) * words_per_row + kb0 * 3 + (vec << 2)
-                          )
-                        : static_cast<const void*>(qweight);
-#if AYAKA_HAS_SM80
-                    cp_async_cg_16(dst, src, valid);
-#else
-                    *reinterpret_cast<uint4*>(dst) = valid
-                        ? __ldg(reinterpret_cast<const uint4*>(src))
-                        : make_uint4(0u, 0u, 0u, 0u);
-#endif
-                }
-            }
-        } else {
-            const uint32_t* qw_row_ptr =
-                qweight + static_cast<int64_t>(qw_gn < N ? qw_gn : 0) * words_per_row + kb0 * 3;
-            #pragma unroll
-            for (int j = 0; j < kQwWordsPerThread; ++j) {
-                const int wi = qw_w0 + j;
-                const bool valid = (qw_gn < N) && (wi < max_w);
-                void* dst = &s_qw[buf][qw_ln][wi];
-                const void* src = valid
-                    ? static_cast<const void*>(qw_row_ptr + wi)
-                    : static_cast<const void*>(qweight);
-#if AYAKA_HAS_SM80
-                cp_async_ca_4(dst, src, valid);
-#else
-                *reinterpret_cast<uint32_t*>(dst) = valid
-                    ? __ldg(reinterpret_cast<const uint32_t*>(src))
-                    : 0u;
-#endif
-            }
-        }
-#if AYAKA_HAS_SM80
-        cp_async_commit();
-#endif
-    };
-
-    // Prologue: prefetch stage 0 into buffer 0.
-    if (num_stages > 0) {
-        issue_stage(0, 0);
+    __device__ __forceinline__ const uint8_t* row(int64_t n, int k0) const {
+        return reinterpret_cast<const uint8_t*>(words + n * (k >> 5) * 3 + (k0 >> 5) * 3);
     }
+    static constexpr __host__ __device__ int bytes(int count) { return (count >> 5) * 12; }
+    __device__ __forceinline__ Scales scales(int64_t n, int k0, int count) const { return groups.stage(n, k0, count); }
 
-    for (int stage = 0; stage < num_stages; ++stage) {
-        const int buf = stage & 1;
-#if AYAKA_HAS_SM80
-        cp_async_wait<0>();
-#endif
-        // Single barrier per stage: makes `buf` visible AND ensures all warps
-        // finished reading `buf ^ 1` from `stage - 1` before prefetching `stage + 1`.
-        __syncthreads();
-
-        if (stage + 1 < num_stages) {
-            issue_stage(stage + 1, buf ^ 1);
-        }
-
-        const int kb0 = stage * KB_STAGE;
-        const int blocks_here = min(KB_STAGE, num_blocks_k - kb0);
-        const int g0 = pow2_group ? (kb0 >> group_shift) : (kb0 / blocks_per_group);
-        const float sc0_base = (row0_n < N)
-            ? ayaka::to_float<T>(__ldg(scales + static_cast<int64_t>(row0_n) * num_groups + g0))
-            : 0.0f;
-        const float sc1_base = (row1_n < N)
-            ? ayaka::to_float<T>(__ldg(scales + static_cast<int64_t>(row1_n) * num_groups + g0))
-            : 0.0f;
-
-        #pragma unroll
-        for (int b = 0; b < KB_STAGE; ++b) {
-            if (b >= blocks_here) {
-                break;
-            }
-            const int kb = kb0 + b;
-            const int k_off = b << 5;
-            const int g = pow2_group ? (kb >> group_shift) : (kb / blocks_per_group);
-
-            // 1) Dequantize BOTH N-subtiles (sub = 0, 1) ONCE per 32-weight block
-            //    and reuse across all kMSub M-tiles (cuts dequant ALU by 2x at M=64!).
-            uint32_t b0_lo[2], b1_lo[2], b0_hi[2], b1_hi[2];
-            #pragma unroll
-            for (int sub = 0; sub < 2; ++sub) {
-                const int gn = (sub == 0) ? row0_n : row1_n;
-                const int local_n = warp_n * 16 + sub * 8 + group_id;
-                const uint32_t w0 = s_qw[buf][local_n][b * 3 + 0];
-                const uint32_t w1 = s_qw[buf][local_n][b * 3 + 1];
-                const uint32_t w2 = s_qw[buf][local_n][b * 3 + 2];
-                float sc = (sub == 0) ? sc0_base : sc1_base;
-                if (g != g0 && gn < N) {
-                    sc = ayaka::to_float<T>(
-                        __ldg(scales + static_cast<int64_t>(gn) * num_groups + g)
-                    );
-                }
-
-                uint32_t p0, p1, p2, p3;
-                extract_4pairs_3bit(w0, w1, w2, t_in_grp, p0, p1, p2, p3);
-
-                const float v00 = __shfl_sync(0xffffffffu, lut_lane, p0 & 7u) * sc;
-                const float v01 = __shfl_sync(0xffffffffu, lut_lane, (p0 >> 3) & 7u) * sc;
-                const float v10 = __shfl_sync(0xffffffffu, lut_lane, p1 & 7u) * sc;
-                const float v11 = __shfl_sync(0xffffffffu, lut_lane, (p1 >> 3) & 7u) * sc;
-                b0_lo[sub] = pack_two_half<T>(v00, v01);
-                b1_lo[sub] = pack_two_half<T>(v10, v11);
-
-                const float u00 = __shfl_sync(0xffffffffu, lut_lane, p2 & 7u) * sc;
-                const float u01 = __shfl_sync(0xffffffffu, lut_lane, (p2 >> 3) & 7u) * sc;
-                const float u10 = __shfl_sync(0xffffffffu, lut_lane, p3 & 7u) * sc;
-                const float u11 = __shfl_sync(0xffffffffu, lut_lane, (p3 >> 3) & 7u) * sc;
-                b0_hi[sub] = pack_two_half<T>(u00, u01);
-                b1_hi[sub] = pack_two_half<T>(u10, u11);
-            }
-
-            // 2) Stream A fragments one M-subtile at a time (8 regs vs 8*kMSub regs!)
-            //    and execute 4 Tensor Core MMAs per M-subtile against b[0..1].
-            #pragma unroll
-            for (int ms = 0; ms < kMSub; ++ms) {
-                const int mr = warp_m_base + ms * 16 + group_id;
-                const uint32_t a0_lo = *reinterpret_cast<const uint32_t*>(&s_a[buf][mr][k_off + col0]);
-                const uint32_t a1_lo = *reinterpret_cast<const uint32_t*>(&s_a[buf][mr + 8][k_off + col0]);
-                const uint32_t a2_lo = *reinterpret_cast<const uint32_t*>(&s_a[buf][mr][k_off + col1]);
-                const uint32_t a3_lo = *reinterpret_cast<const uint32_t*>(&s_a[buf][mr + 8][k_off + col1]);
-
-                const uint32_t a0_hi = *reinterpret_cast<const uint32_t*>(&s_a[buf][mr][k_off + col0 + 16]);
-                const uint32_t a1_hi = *reinterpret_cast<const uint32_t*>(&s_a[buf][mr + 8][k_off + col0 + 16]);
-                const uint32_t a2_hi = *reinterpret_cast<const uint32_t*>(&s_a[buf][mr][k_off + col1 + 16]);
-                const uint32_t a3_hi = *reinterpret_cast<const uint32_t*>(&s_a[buf][mr + 8][k_off + col1 + 16]);
-
-                #pragma unroll
-                for (int sub = 0; sub < 2; ++sub) {
-                    mma_m16n8k16<T>(
-                        c0[ms][sub], c1[ms][sub], c2[ms][sub], c3[ms][sub],
-                        a0_lo, a1_lo, a2_lo, a3_lo,
-                        b0_lo[sub], b1_lo[sub]
-                    );
-                    mma_m16n8k16<T>(
-                        c0[ms][sub], c1[ms][sub], c2[ms][sub], c3[ms][sub],
-                        a0_hi, a1_hi, a2_hi, a3_hi,
-                        b0_hi[sub], b1_hi[sub]
-                    );
-                }
-            }
-        }
+    template <typename T>
+    __device__ __forceinline__ void decode(
+        const uint8_t* raw, const uint32_t* table, const Scales& s, int step, int c, uint32_t& b0, uint32_t& b1
+    ) const {
+        // Both pairs lie in 30 bits: weights 2c and 2c + 1, and 24 bits further 2c + 8 and 2c + 9.
+        const uint32_t* w = reinterpret_cast<const uint32_t*>(raw);
+        const int bit = 48 * step + 6 * c;
+        const int word = bit >> 5;
+        const uint32_t window = __funnelshift_r(w[word], w[min(word + 1, 11)], bit & 31);
+        const float2* pairs = reinterpret_cast<const float2*>(table);
+        const float2 p0 = pairs[window & 63u];
+        const float2 p1 = pairs[(window >> 24) & 63u];
+        const float scale = ayaka::to_float<T>(s.of[step >> 1]);
+        b0 = pack_two_half<T>(p0.x * scale, p0.y * scale);
+        b1 = pack_two_half<T>(p1.x * scale, p1.y * scale);
     }
-
-    // Write back [kWarpM x 16] outputs for this warp with optional bias.
-    #pragma unroll
-    for (int sub = 0; sub < 2; ++sub) {
-        const int nc0 = warp_n_base + sub * 8 + 2 * t_in_grp;
-        const int nc1 = nc0 + 1;
-        const float b0 = (bias != nullptr && nc0 < N) ? ayaka::to_float<T>(__ldg(bias + nc0)) : 0.0f;
-        const float b1 = (bias != nullptr && nc1 < N) ? ayaka::to_float<T>(__ldg(bias + nc1)) : 0.0f;
-        #pragma unroll
-        for (int ms = 0; ms < kMSub; ++ms) {
-            const int r0 = m0 + warp_m_base + ms * 16 + group_id;
-            const int r1 = r0 + 8;
-            if (r0 < M) {
-                if (nc0 < N) out[static_cast<int64_t>(r0) * N + nc0] = ayaka::from_float<T>(c0[ms][sub] + b0);
-                if (nc1 < N) out[static_cast<int64_t>(r0) * N + nc1] = ayaka::from_float<T>(c1[ms][sub] + b1);
-            }
-            if (r1 < M) {
-                if (nc0 < N) out[static_cast<int64_t>(r1) * N + nc0] = ayaka::from_float<T>(c2[ms][sub] + b0);
-                if (nc1 < N) out[static_cast<int64_t>(r1) * N + nc1] = ayaka::from_float<T>(c3[ms][sub] + b1);
-            }
-        }
-    }
-}
+};
 
 constexpr int kGemvRows = 4;  // rows of a warp
 
@@ -552,42 +269,22 @@ int32_t launch_lut3_half(
     }
     const int32_t blocks_per_group = group_size >> 5;
     if (M > 4) {
+        if ((reinterpret_cast<uintptr_t>(x) & 15) != 0) {
+            return -2;
+        }
+        const auto* xp = reinterpret_cast<const T*>(x);
+        const auto* bp = reinterpret_cast<const T*>(bias);
+        auto* op = reinterpret_cast<T*>(out);
+        const Lut3Weights<T> weights{
+            reinterpret_cast<const uint32_t*>(qweight), lut,
+            GroupScales<T>(reinterpret_cast<const T*>(scales), K, group_size), K
+        };
         if (M <= 16) {
-            dim3 block(128);
-            dim3 grid((N + 63) / 64, 1);
-            lut3_mma_cpasync_kernel<T, 16, 1, 4><<<grid, block, 0, stream>>>(
-                reinterpret_cast<const T*>(x),
-                reinterpret_cast<const uint32_t*>(qweight),
-                reinterpret_cast<const T*>(scales),
-                lut,
-                reinterpret_cast<const T*>(bias),
-                reinterpret_cast<T*>(out),
-                M, N, K, blocks_per_group
-            );
+            launch_tile_gemm<TileShape<16, 1, 4, 1, 128, 2>>(xp, weights, bp, op, M, N, K, stream);
         } else if (M <= 32) {
-            dim3 block(128);
-            dim3 grid((N + 63) / 64, 1);
-            lut3_mma_cpasync_kernel<T, 32, 1, 4><<<grid, block, 0, stream>>>(
-                reinterpret_cast<const T*>(x),
-                reinterpret_cast<const uint32_t*>(qweight),
-                reinterpret_cast<const T*>(scales),
-                lut,
-                reinterpret_cast<const T*>(bias),
-                reinterpret_cast<T*>(out),
-                M, N, K, blocks_per_group
-            );
+            launch_tile_gemm<TileShape<32, 1, 4, 1, 128, 2>>(xp, weights, bp, op, M, N, K, stream);
         } else {
-            dim3 block(128);
-            dim3 grid((N + 63) / 64, (M + 63) / 64);
-            lut3_mma_cpasync_kernel<T, 64, 1, 4><<<grid, block, 0, stream>>>(
-                reinterpret_cast<const T*>(x),
-                reinterpret_cast<const uint32_t*>(qweight),
-                reinterpret_cast<const T*>(scales),
-                lut,
-                reinterpret_cast<const T*>(bias),
-                reinterpret_cast<T*>(out),
-                M, N, K, blocks_per_group
-            );
+            launch_tile_gemm<TileShape<64, 1, 8, 1, 128, 2>>(xp, weights, bp, op, M, N, K, stream);
         }
         return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
     }
