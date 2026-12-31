@@ -22,6 +22,14 @@ def test_cuda_declares_graph_safe_external_sampling() -> None:
     assert caps.external_uniform
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [DType.FP16, DType.BF16])
+def test_fp32_projections_leave_lower_precision_dispatch_alone(dtype: DType) -> None:
+    backend = load_backend(("cuda", "torch"), device="cuda", dtype=dtype, cuda_graph=True)
+    assert backend.providers["linear"] == "torch"
+    assert backend.providers["sampling"] == "cuda"
+
+
 @pytest.mark.unit
 def test_legacy_library_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
     from ayaka.ops.backends.cuda import kernels
@@ -223,21 +231,63 @@ def test_coupled_window_and_graph_replay(ops: SamplingOps) -> None:
 
 
 @pytest.mark.gpu
-def test_speculative_runner_keeps_plain_tokens(ops: SamplingOps) -> None:
-    from dataclasses import replace
+def test_fp32_logits_are_identical_across_prefill_decode_and_verify() -> None:
+    from ayaka.core.types import ForwardMode
+    from ayaka.layers.context import ForwardContext
+    from tiny_model import build_tiny_stack, tiny_gpt2_config
 
+    # A nearly tied pair can swap ranks on a one-ulp change. Check every logit,
+    # not only the token selected by one particular uniform.
+    stack = build_tiny_stack(
+        device="cuda",
+        backends=("cuda", "torch"),
+        config=tiny_gpt2_config(hidden_size=256, head_dim=64, intermediate_size=1024),
+        block_size=16,
+    )
+    model = stack.model
+    assert model.ops.providers["linear"] == "cuda"
+    buffers = {i: stack.pool.buffers(i) for i in range(stack.config.num_layers)}
+    tokens = torch.arange(109, device="cuda", dtype=torch.int64) + 32
+    table = torch.arange(1, 8, device="cuda", dtype=torch.int32)[None, :]
+
+    def step(mode: ForwardMode, start: int, end: int) -> Any:
+        meta = model.ops.attention.plan(
+            mode,
+            torch.tensor([end - start], device="cuda", dtype=torch.int32),
+            torch.tensor([end], device="cuda", dtype=torch.int32),
+            table,
+            16,
+        )
+        context = ForwardContext(attention=meta, kv_buffers=buffers)
+        return model.compute_logits(model(tokens[start:end], context))
+
+    with torch.inference_mode():
+        prompt = step(ForwardMode.PREFILL, 0, 92)
+        plain = torch.cat([step(ForwardMode.DECODE, i, i + 1) for i in range(92, 109)])
+        split = torch.cat([step(ForwardMode.PREFILL, 0, 27), step(ForwardMode.PREFILL, 27, 92)])
+        verify = step(ForwardMode.VERIFY, 92, 109)
+        assert torch.equal(prompt.view(torch.int32), split.view(torch.int32))
+        assert torch.equal(plain.view(torch.int32), verify.view(torch.int32))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("filtered", [False, True])
+def test_speculative_runner_keeps_plain_tokens(filtered: bool) -> None:
     from adversarial_proposers import RandomProposer
     from ayaka.configs.speculative import SpeculativeConfig
     from ayaka.core.request import TokenizedRequest
     from ayaka.core.types import ForwardMode, RequestId
     from ayaka.execution.runner import ModelRunner
     from ayaka.speculative.policy import FixedController
-    from tiny_model import build_tiny_stack
+    from tiny_model import build_tiny_stack, tiny_gpt2_config
 
     def generate(width: int) -> tuple[list[int], bool]:
-        stack = build_tiny_stack(device="cuda")
-        # This model has tiny attention heads. Isolate the CUDA sampling family.
-        stack.model.ops = replace(stack.model.ops, sampling=ops)
+        stack = build_tiny_stack(
+            device="cuda",
+            backends=("cuda", "torch"),
+            block_size=16,
+            config=tiny_gpt2_config(hidden_size=256, head_dim=64, intermediate_size=1024),
+        )
         runner = ModelRunner(
             stack.model,
             [stack.pool],
@@ -254,7 +304,12 @@ def test_speculative_runner_keeps_plain_tokens(ops: SamplingOps) -> None:
             request_id=RequestId("coupled"),
             prompt_token_ids=(45, 36, 37, 45, 36, 37),
             sampling=SamplingParams(
-                max_tokens=16, seed=123, temperature=0.8, top_k=50, top_p=0.9, min_p=0.01
+                max_tokens=16,
+                seed=123,
+                temperature=0.8,
+                top_k=50 if filtered else 0,
+                top_p=0.9 if filtered else 1.0,
+                min_p=0.01 if filtered else 0.0,
             ),
         )
         stack.scheduler.add_request(request)

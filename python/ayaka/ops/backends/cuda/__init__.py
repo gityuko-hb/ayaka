@@ -35,6 +35,7 @@ def load() -> BackendFamilies:
         norm,
         relative_attention,
     )
+    from ayaka.ops.backends.cuda.linear import CudaLinearOps
 
     if not kernels.is_available():
         raise CapabilityError(
@@ -46,6 +47,7 @@ def load() -> BackendFamilies:
         "activation": activation,
         "attention": attention,
         "kvcache": kvcache,
+        "linear": CudaLinearOps(),
         "norm": norm,
         "relative_attention": relative_attention,
         "sampling": kernels.load_sampling(),

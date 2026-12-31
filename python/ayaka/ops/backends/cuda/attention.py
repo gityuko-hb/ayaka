@@ -270,7 +270,9 @@ def attend(
     bt = meta.block_table
     kv_lens = meta.kv_lengths
 
-    if meta.mode is ForwardMode.DECODE:
+    # In fp32 a different reduction order can reverse nearly tied logits.
+    # Use the same per-query reduction for prefill, plain decode and VERIFY.
+    if meta.mode is ForwardMode.DECODE and q_c.dtype != torch.float32:
         batch = int(q_c.shape[0])
         if isinstance(meta.plan, CudaDecodeGraphPlan) or (
             isinstance(meta.plan, CudaAttentionPlan) and meta.plan.num_splits > 0
