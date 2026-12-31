@@ -11,8 +11,9 @@ import torch
 
 __all__ = ["clear_split_workspaces", "counter_workspace", "split_workspace"]
 
-#: Per device index and stream handle.
-_split_workspaces: dict[tuple[int, int], torch.Tensor] = {}
+#: Per device index, stream handle and use. The counters come first and the sums after them, so two
+#: uses with a different number of counters cannot share the memory.
+_split_workspaces: dict[tuple[int, int, str], torch.Tensor] = {}
 #: Dedicated zeroed int32 counter buffers per (device index, stream handle).
 #: Every entry holds ONLY self-resetting atomic counters (never overwritten with partial sums),
 #: so a pre-allocated buffer can be reused inside CUDA Graph capture with zero cudaMemsetAsync.
@@ -51,9 +52,11 @@ def counter_workspace(device: torch.device, stream: int, count: int) -> torch.Te
 
 
 def split_workspace(
-    device: torch.device, stream: int, size: int, counter_bytes: int
+    device: torch.device, stream: int, size: int, counter_bytes: int, use: str = "product"
 ) -> torch.Tensor:
     """``size`` bytes for the current stream, whose first ``counter_bytes`` are zero.
+
+    ``counter_bytes`` is always the same for one ``use``.
 
     A CUDA graph that is being captured gets memory of its own, and clears it in every replay: what
     is allocated and cleared during a capture has not happened yet when the capture ends, so it
@@ -61,7 +64,7 @@ def split_workspace(
     """
     if torch.cuda.is_current_stream_capturing():
         return _cleared(device, size, counter_bytes)
-    key = (device.index, stream)
+    key = (device.index, stream, use)
     found = _split_workspaces.get(key)
     if found is None or found.numel() < size:
         found = _split_workspaces[key] = _cleared(device, size, counter_bytes)

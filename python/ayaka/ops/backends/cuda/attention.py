@@ -286,27 +286,16 @@ def attend(
             splits = meta.plan.num_splits
         else:
             splits = choose_num_splits(batch, heads, device=q_c.device)
-        po, pm, pl, cnt = _splitkv_workspace(q_c.device, batch, heads, buffers.head_dim, splits)
-        paged_decode_splitkv(
+        _attend_decode(
             q_c,
-            buffers.k,
-            buffers.v,
+            buffers,
             bt,
             kv_lens,
             out,
-            block_size=buffers.block_size,
-            layout=buffers.layout,
-            is_fp8=is_fp8,
             scale=scale,
-            k_scale=buffers.k_scale,
-            v_scale=buffers.v_scale,
             window=window,
             sinks=sinks_f32,
             num_splits=splits,
-            partial_o=po,
-            partial_m=pm,
-            partial_l=pl,
-            counters=cnt,
         )
         return
 
@@ -340,15 +329,30 @@ def attend(
         )
         return
 
+    # The rows of decoding requests at the end of a mixed step share no keys with their neighbours.
+    decodes = _decodes_at_the_end(meta)
+    rows = int(q_c.shape[0]) - decodes
+    if decodes:
+        _attend_decode(
+            q_c[rows:],
+            buffers,
+            bt[-decodes:],
+            kv_lens[-decodes:],
+            out[rows:],
+            scale=scale,
+            window=window,
+            sinks=sinks_f32,
+            num_splits=_default_decode_splits(decodes),
+        )
     paged_ragged_attention(
-        q_c,
+        q_c[:rows],
         buffers.k,
         buffers.v,
         bt,
         kv_lens,
-        meta.request_of_row,
-        meta.positions,
-        out,
+        meta.request_of_row[:rows],
+        meta.positions[:rows],
+        out[:rows],
         block_size=buffers.block_size,
         layout=buffers.layout,
         is_fp8=is_fp8,
@@ -358,6 +362,52 @@ def attend(
         window=window,
         sinks=sinks_f32,
     )
+
+
+def _attend_decode(
+    q: torch.Tensor,
+    buffers: KVBuffers,
+    block_table: torch.Tensor,
+    kv_lengths: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    scale: float,
+    window: int | None,
+    sinks: torch.Tensor | None,
+    num_splits: int,
+) -> None:
+    """One row per request, which sees everything its request has cached."""
+    batch, heads = int(q.shape[0]), int(q.shape[1])
+    po, pm, pl, cnt = _splitkv_workspace(q.device, batch, heads, buffers.head_dim, num_splits)
+    paged_decode_splitkv(
+        q,
+        buffers.k,
+        buffers.v,
+        block_table,
+        kv_lengths,
+        out,
+        block_size=buffers.block_size,
+        layout=buffers.layout,
+        is_fp8=buffers.codec == FP8_E4M3_CODEC,
+        scale=scale,
+        k_scale=buffers.k_scale,
+        v_scale=buffers.v_scale,
+        window=window,
+        sinks=sinks,
+        num_splits=num_splits,
+        partial_o=po,
+        partial_m=pm,
+        partial_l=pl,
+        counters=cnt,
+    )
+
+
+def _decodes_at_the_end(meta: AttentionMetadata) -> int:
+    """How many requests at the end of a planned mixed step have one row, after a longer one."""
+    rows = meta.plan.host_rows if isinstance(meta.plan, CudaAttentionPlan) else None
+    if meta.mode is not ForwardMode.MIXED or rows is None or max(rows, default=0) < 2:
+        return 0
+    return next(count for count, n in enumerate(reversed(rows)) if n != 1)
 
 
 def decode_bucket_compatible(batch: int, bucket: int) -> bool:
