@@ -155,8 +155,14 @@ def test_every_slice_reuses_the_same_two_buffers(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(ops, "SLICE_BYTES", 4 * 32 * 16)
     stored, scale, x, bias = _case(72, 32, "block", (16, 16), seed=6)
 
-    for _ in range(3):
-        ops.scaled_linear(x, stored, scale, bias, x.new_empty((3, 5, 72)), block=(16, 16))
+    # A second engine can warm up on a cached profile after inference.
+    first = x.new_empty((3, 5, 72))
+    second = torch.empty_like(first)
+    with torch.inference_mode():
+        ops.scaled_linear(x, stored, scale, bias, first, block=(16, 16))
+    with torch.no_grad():
+        ops.scaled_linear(x, stored, scale, bias, second, block=(16, 16))
+    assert torch.equal(first, second)
 
     assert len(ops._workspaces) == 1  # one pair for this device, dtype and size
     [(exact, rounded)] = ops._workspaces.values()

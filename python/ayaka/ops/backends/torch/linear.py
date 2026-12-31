@@ -88,10 +88,13 @@ def _workspace(
     key = (device, dtype, elements)
     found = _workspaces.get(key)
     if found is None:
-        found = (
-            torch.empty(elements, dtype=torch.float32, device=device),
-            torch.empty(elements, dtype=dtype, device=device),
-        )
+        # A draft can allocate these under inference_mode before a later
+        # engine's prefill warmup writes them under no_grad at the same address.
+        with torch.inference_mode(False):
+            found = (
+                torch.empty(elements, dtype=torch.float32, device=device),
+                torch.empty(elements, dtype=dtype, device=device),
+            )
         _workspaces[key] = found
     return found
 
