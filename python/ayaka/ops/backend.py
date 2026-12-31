@@ -119,6 +119,7 @@ class BackendCaps:
     multi_row_attention: bool = False
     attention_head_dims: frozenset[int] | None = None
     min_compute_capability: tuple[int, int] | None = None
+    linear_dtypes: frozenset[DType] | None = None
 
     def __post_init__(self) -> None:
         require_text(self.name, "name")
@@ -282,6 +283,8 @@ def _rejection(
 ) -> str | None:
     if family not in caps.families:
         return _NOT_IMPLEMENTED
+    if family == "linear" and caps.linear_dtypes is not None and dtype not in caps.linear_dtypes:
+        return _NOT_IMPLEMENTED
     problems: list[str] = []
     if sys.platform not in caps.platforms:
         problems.append(f"does not run on {sys.platform}")
@@ -404,18 +407,19 @@ register_backend(
     _load_torch,
 )
 
+_CUDA_FAMILIES: Final[frozenset[FamilyName]] = frozenset(
+    {"activation", "attention", "kvcache", "linear", "mla", "norm", "relative_attention", "sampling"}
+)
+
 register_backend(
     BackendCaps(
         name="cuda",
-        families=frozenset(
-            {"activation", "attention", "kvcache", "mla", "norm", "relative_attention", "sampling"}
-        ),
+        families=_CUDA_FAMILIES,
         platforms=frozenset({"linux", "win32"}),
         devices=frozenset({"cuda"}),
         dtypes=frozenset(COMPUTE_DTYPES),
-        graph_safe=frozenset(
-            {"activation", "attention", "kvcache", "mla", "norm", "relative_attention", "sampling"}
-        ),
+        graph_safe=_CUDA_FAMILIES,
+        linear_dtypes=frozenset({DType.FP32}),
         external_uniform=True,
         multi_row_attention=True,
     ),
