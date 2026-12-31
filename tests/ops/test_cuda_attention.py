@@ -96,6 +96,101 @@ def test_cuda_decode_splitkv_matches_torch(
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("head_dim", [64, 128, 192, 256])
+@pytest.mark.parametrize(
+    ("num_heads", "num_kv_heads"), [(3, 3), (4, 2), (8, 2), (14, 2), (16, 2), (10, 1)]
+)
+@pytest.mark.parametrize("is_fp8", [False, True])
+@pytest.mark.parametrize("num_splits", [1, 4])
+def test_cuda_decode_shares_keys_between_heads(
+    head_dim: int, num_heads: int, num_kv_heads: int, is_fp8: bool, num_splits: int
+) -> None:
+    """Every head group size against FP32 softmax attention, on lengths around the chunk edges."""
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
+    from ayaka.ops.backends.cuda import kernels
+
+    if not kernels.is_available():
+        pytest.skip("ayaka_cuda_kernels not built")
+
+    torch.manual_seed(head_dim + num_heads)
+    lengths = [0, 1, 3, 18, 130]
+    block_size = 16 if num_heads % 4 else 12  # a power of two or not
+    layout = KVLayoutKind.NHD if num_heads % 3 else KVLayoutKind.HND
+    dtype = torch.bfloat16 if head_dim != 64 else torch.float16
+    window = 40 if num_kv_heads == 2 else None
+    blocks = -(-max(lengths) // block_size)
+    cache = [
+        torch.randn(len(lengths) * blocks + 1, block_size, num_kv_heads, head_dim, device="cuda")
+        for _ in range(2)
+    ]
+    scales = (0.25, 0.5) if is_fp8 else (1.0, 1.0)
+    if is_fp8:
+        stored = [(c / s).to(torch.float8_e4m3fn) for c, s in zip(cache, scales, strict=True)]
+    else:
+        stored = [c.to(dtype) for c in cache]
+    if layout is KVLayoutKind.HND:
+        stored = [c.transpose(1, 2).contiguous() for c in stored]
+    table = 1 + torch.randperm(len(lengths) * blocks, device="cuda").to(torch.int32)
+    table = table.view(len(lengths), blocks)
+    q = torch.randn(len(lengths), num_heads, head_dim, dtype=dtype, device="cuda")
+    sinks = torch.randn(num_heads, device="cuda") if num_heads == 8 else None
+
+    expected = torch.zeros(q.shape, device="cuda")
+    for request, length in enumerate(lengths):
+        if not length:
+            continue  # a padding request gets zeros
+        first = max(0, length - window) if window else 0
+        kv = []
+        for tensor, factor in zip(stored, scales, strict=True):
+            flat = tensor[table[request].long()].float() * factor
+            if layout is KVLayoutKind.HND:
+                flat = flat.transpose(1, 2)
+            flat = flat.reshape(-1, num_kv_heads, head_dim)[first:length]
+            kv.append(flat.repeat_interleave(num_heads // num_kv_heads, 1))
+        scores = torch.einsum("hd,thd->ht", q[request].float(), kv[0]) * head_dim**-0.5
+        if sinks is not None:
+            scores = torch.cat([scores, sinks[:, None]], 1)
+        weights = scores.softmax(-1)[:, : length - first]
+        expected[request] = torch.einsum("ht,thd->hd", weights, kv[1])
+
+    room = (len(lengths), num_heads, num_splits)
+    partial = {
+        "partial_o": torch.empty((*room, head_dim), device="cuda"),
+        "partial_m": torch.empty(room, device="cuda"),
+        "partial_l": torch.empty(room, device="cuda"),
+    }
+
+    def run(target: object) -> None:
+        kernels.paged_decode_splitkv(
+            q,
+            stored[0],
+            stored[1],
+            table,
+            torch.tensor(lengths, dtype=torch.int32, device="cuda"),
+            target,  # type: ignore[arg-type]  # torch is imported inside the test
+            block_size=block_size,
+            layout=layout,
+            is_fp8=is_fp8,
+            scale=head_dim**-0.5,
+            k_scale=scales[0],
+            v_scale=scales[1],
+            window=window,
+            sinks=sinks,
+            num_splits=num_splits,
+            **(partial if num_splits > 1 else {}),
+        )
+
+    out = torch.empty_like(q)
+    run(out)
+    torch.testing.assert_close(out.float(), expected, atol=2e-2, rtol=1e-2)
+    again = torch.empty_like(q)
+    run(again)
+    assert torch.equal(out, again)
+
+
+@pytest.mark.gpu
 @pytest.mark.parametrize("mode", [ForwardMode.PREFILL, ForwardMode.MIXED, ForwardMode.VERIFY])
 def test_cuda_ragged_attention_matches_torch_across_modes(mode: ForwardMode) -> None:
     torch = pytest.importorskip("torch")
