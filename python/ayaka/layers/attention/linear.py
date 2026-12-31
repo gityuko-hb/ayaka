@@ -77,6 +77,7 @@ class _BaseDeltaAttention(nn.Module):
         self.use_qk_l2norm = use_qk_l2norm
         self.norm_eps = norm_eps
         self.scale = key_head_dim**-0.5
+        self._gdn_counters: dict[tuple[int, int], torch.Tensor] = {}
 
         def _q(proj: str) -> QuantMethod | None:
             if quant_map is not None and proj in quant_map:
@@ -197,6 +198,16 @@ class _BaseDeltaAttention(nn.Module):
                     dtype=hidden.dtype,
                     device=hidden.device,
                 )
+                cnt: torch.Tensor | None = None
+                if self.num_v_heads > self.num_k_heads and rows * self.num_k_heads < 32:
+                    cnt_key = (int(hidden.device.index or 0), rows)
+                    cnt = self._gdn_counters.get(cnt_key)
+                    if cnt is None and not torch.cuda.is_current_stream_capturing():
+                        fresh_cnt = torch.zeros(
+                            (rows * self.num_k_heads,), dtype=torch.int32, device=hidden.device
+                        )
+                        self._gdn_counters[cnt_key] = fresh_cnt
+                        cnt = fresh_cnt
                 if cuda_kernels.gdn_decode_fused(
                     mixed_raw,
                     z,
@@ -219,6 +230,7 @@ class _BaseDeltaAttention(nn.Module):
                     scale=self.scale,
                     norm_eps=self.norm_eps,
                     use_qk_l2norm=self.use_qk_l2norm,
+                    counters=cnt,
                 ):
                     return self.out_proj(normed.reshape(rows, self.value_dim))
 

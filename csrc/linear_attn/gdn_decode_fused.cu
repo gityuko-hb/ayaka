@@ -17,6 +17,7 @@
  * 100% CUDA-Graph-safe (reads state_slots on device, zero host synchronization).
  */
 
+#include "ayaka_arch.cuh"
 #include "ayaka_dtype.cuh"
 #include "ayaka_kernels.h"
 
@@ -61,6 +62,79 @@ __device__ __forceinline__ float block_reduce_sum(float v, float* smem_warps) {
     return smem_warps[0];
 }
 
+__device__ __forceinline__ float load_as_f32_ldg(const void* __restrict__ base, int64_t idx, int32_t dtype) {
+    if (dtype == AYAKA_DTYPE_BF16) {
+        return __bfloat162float(__ldg(reinterpret_cast<const __nv_bfloat16*>(base) + idx));
+    }
+    if (dtype == AYAKA_DTYPE_FP16) {
+        return __half2float(__ldg(reinterpret_cast<const __half*>(base) + idx));
+    }
+    return __ldg(reinterpret_cast<const float*>(base) + idx);
+}
+
+// Vectorized 4-tap conv1d helpers (64-bit uint2 for BF16/FP16, 128-bit float4 for FP32).
+template <typename T>
+__device__ __forceinline__ void load4_typed_ldg(const T* __restrict__ src, float (&out)[4]);
+
+template <>
+__device__ __forceinline__ void load4_typed_ldg<__nv_bfloat16>(const __nv_bfloat16* __restrict__ src, float (&out)[4]) {
+    const uint2 raw = __ldg(reinterpret_cast<const uint2*>(src));
+    const float2 p0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+    const float2 p1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+    out[0] = p0.x; out[1] = p0.y; out[2] = p1.x; out[3] = p1.y;
+}
+
+template <>
+__device__ __forceinline__ void load4_typed_ldg<__half>(const __half* __restrict__ src, float (&out)[4]) {
+    const uint2 raw = __ldg(reinterpret_cast<const uint2*>(src));
+    const float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+    const float2 p1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+    out[0] = p0.x; out[1] = p0.y; out[2] = p1.x; out[3] = p1.y;
+}
+
+template <>
+__device__ __forceinline__ void load4_typed_ldg<float>(const float* __restrict__ src, float (&out)[4]) {
+    const float4 v = __ldg(reinterpret_cast<const float4*>(src));
+    out[0] = v.x; out[1] = v.y; out[2] = v.z; out[3] = v.w;
+}
+
+__device__ __forceinline__ void load4_state(const void* __restrict__ base, int64_t off, int32_t dtype, float (&out)[4]) {
+    if (dtype == AYAKA_DTYPE_BF16) {
+        const uint2 raw = *reinterpret_cast<const uint2*>(reinterpret_cast<const __nv_bfloat16*>(base) + off);
+        const float2 p0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+        const float2 p1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+        out[0] = p0.x; out[1] = p0.y; out[2] = p1.x; out[3] = p1.y;
+    } else if (dtype == AYAKA_DTYPE_FP16) {
+        const uint2 raw = *reinterpret_cast<const uint2*>(reinterpret_cast<const __half*>(base) + off);
+        const float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+        const float2 p1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+        out[0] = p0.x; out[1] = p0.y; out[2] = p1.x; out[3] = p1.y;
+    } else {
+        const float4 v = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(base) + off);
+        out[0] = v.x; out[1] = v.y; out[2] = v.z; out[3] = v.w;
+    }
+}
+
+__device__ __forceinline__ void store4_state(void* __restrict__ base, int64_t off, int32_t dtype, const float (&v)[4]) {
+    if (dtype == AYAKA_DTYPE_BF16) {
+        const __nv_bfloat162 p0 = __floats2bfloat162_rn(v[0], v[1]);
+        const __nv_bfloat162 p1 = __floats2bfloat162_rn(v[2], v[3]);
+        uint2 raw;
+        raw.x = *reinterpret_cast<const uint32_t*>(&p0);
+        raw.y = *reinterpret_cast<const uint32_t*>(&p1);
+        *reinterpret_cast<uint2*>(reinterpret_cast<__nv_bfloat16*>(base) + off) = raw;
+    } else if (dtype == AYAKA_DTYPE_FP16) {
+        const __half2 p0 = __floats2half2_rn(v[0], v[1]);
+        const __half2 p1 = __floats2half2_rn(v[2], v[3]);
+        uint2 raw;
+        raw.x = *reinterpret_cast<const uint32_t*>(&p0);
+        raw.y = *reinterpret_cast<const uint32_t*>(&p1);
+        *reinterpret_cast<uint2*>(reinterpret_cast<__half*>(base) + off) = raw;
+    } else {
+        *reinterpret_cast<float4*>(reinterpret_cast<float*>(base) + off) = make_float4(v[0], v[1], v[2], v[3]);
+    }
+}
+
 template <typename T>
 __device__ __forceinline__ float conv1d_step_channel(
     const T* __restrict__ mixed_raw_row,
@@ -76,16 +150,32 @@ __device__ __forceinline__ float conv1d_step_channel(
     const int64_t state_base = (slot * static_cast<int64_t>(conv_dim) + c) * kernel_size;
     const T* w = conv1d_weight + static_cast<int64_t>(c) * kernel_size;
     float acc = 0.0f;
-    for (int32_t tap = 0; tap + 1 < kernel_size; ++tap) {
-        const float val = ayaka::load_as_f32(conv_state, state_base + tap + 1, conv_state_dtype);
-        ayaka::store_from_f32(conv_state, state_base + tap, val, conv_state_dtype);
-        acc = fmaf(val, ayaka::to_float<T>(w[tap]), acc);
+    const bool vec4_ok =
+        (kernel_size == 4) &&
+        (((reinterpret_cast<uintptr_t>(conv_state) | reinterpret_cast<uintptr_t>(conv1d_weight)) & 15u) == 0u);
+    if (vec4_ok) {
+        float st[4];
+        float wt[4];
+        load4_state(conv_state, state_base, conv_state_dtype, st);
+        load4_typed_ldg<T>(w, wt);
+        const float x_val = ayaka::to_float<T>(__ldg(&mixed_raw_row[c]));
+        const float shifted[4] = {st[1], st[2], st[3], x_val};
+        store4_state(conv_state, state_base, conv_state_dtype, shifted);
+        acc = fmaf(shifted[0], wt[0],
+              fmaf(shifted[1], wt[1],
+              fmaf(shifted[2], wt[2], shifted[3] * wt[3])));
+    } else {
+        for (int32_t tap = 0; tap + 1 < kernel_size; ++tap) {
+            const float val = ayaka::load_as_f32(conv_state, state_base + tap + 1, conv_state_dtype);
+            ayaka::store_from_f32(conv_state, state_base + tap, val, conv_state_dtype);
+            acc = fmaf(val, ayaka::to_float<T>(__ldg(&w[tap])), acc);
+        }
+        const float x_val = ayaka::to_float<T>(__ldg(&mixed_raw_row[c]));
+        ayaka::store_from_f32(conv_state, state_base + kernel_size - 1, x_val, conv_state_dtype);
+        acc = fmaf(x_val, ayaka::to_float<T>(__ldg(&w[kernel_size - 1])), acc);
     }
-    const float x_val = ayaka::to_float<T>(mixed_raw_row[c]);
-    ayaka::store_from_f32(conv_state, state_base + kernel_size - 1, x_val, conv_state_dtype);
-    acc = fmaf(x_val, ayaka::to_float<T>(w[kernel_size - 1]), acc);
     if (conv1d_bias != nullptr) {
-        acc += ayaka::to_float<T>(conv1d_bias[c]);
+        acc += ayaka::to_float<T>(__ldg(&conv1d_bias[c]));
     }
     const float y = acc / (1.0f + expf(-acc));
     return ayaka::to_float<T>(ayaka::from_float<T>(y));
@@ -106,12 +196,72 @@ __device__ __forceinline__ float conv1d_eval_shifted_channel(
     const int64_t state_base = (slot * static_cast<int64_t>(conv_dim) + c) * kernel_size;
     const T* w = conv1d_weight + static_cast<int64_t>(c) * kernel_size;
     float acc = 0.0f;
-    for (int32_t tap = 0; tap < kernel_size; ++tap) {
-        const float val = ayaka::load_as_f32(conv_state, state_base + tap, conv_state_dtype);
-        acc = fmaf(val, ayaka::to_float<T>(w[tap]), acc);
+    const bool vec4_ok =
+        (kernel_size == 4) &&
+        (((reinterpret_cast<uintptr_t>(conv_state) | reinterpret_cast<uintptr_t>(conv1d_weight)) & 15u) == 0u);
+    if (vec4_ok) {
+        float st[4];
+        float wt[4];
+        load4_state(conv_state, state_base, conv_state_dtype, st);
+        load4_typed_ldg<T>(w, wt);
+        acc = fmaf(st[0], wt[0], fmaf(st[1], wt[1], fmaf(st[2], wt[2], st[3] * wt[3])));
+    } else {
+        for (int32_t tap = 0; tap < kernel_size; ++tap) {
+            const float val = ayaka::load_as_f32(conv_state, state_base + tap, conv_state_dtype);
+            acc = fmaf(val, ayaka::to_float<T>(__ldg(&w[tap])), acc);
+        }
     }
     if (conv1d_bias != nullptr) {
-        acc += ayaka::to_float<T>(conv1d_bias[c]);
+        acc += ayaka::to_float<T>(__ldg(&conv1d_bias[c]));
+    }
+    const float y = acc / (1.0f + expf(-acc));
+    return ayaka::to_float<T>(ayaka::from_float<T>(y));
+}
+
+// Read-only conv1d + SiLU on UNSHIFTED conv_state[slot, c, 1..K-1] + mixed_raw_row[c].
+// Optionally captures the 4 shifted taps into `out_shifted` so the last-reader CTA can commit
+// conv_state without re-reading global memory.
+template <typename T>
+__device__ __forceinline__ float conv1d_eval_unshifted_channel(
+    const T* __restrict__ mixed_raw_row,
+    const T* __restrict__ conv1d_weight,
+    const T* __restrict__ conv1d_bias,
+    const void* __restrict__ conv_state,
+    int32_t conv_state_dtype,
+    int64_t slot,
+    int32_t conv_dim,
+    int32_t c,
+    int32_t kernel_size,
+    float (&out_shifted)[4]
+) {
+    const int64_t state_base = (slot * static_cast<int64_t>(conv_dim) + c) * kernel_size;
+    const T* w = conv1d_weight + static_cast<int64_t>(c) * kernel_size;
+    float acc = 0.0f;
+    const float x_val = ayaka::to_float<T>(__ldg(&mixed_raw_row[c]));
+    const bool vec4_ok =
+        (kernel_size == 4) &&
+        (((reinterpret_cast<uintptr_t>(conv_state) | reinterpret_cast<uintptr_t>(conv1d_weight)) & 15u) == 0u);
+    if (vec4_ok) {
+        float st[4];
+        float wt[4];
+        load4_state(conv_state, state_base, conv_state_dtype, st);
+        load4_typed_ldg<T>(w, wt);
+        out_shifted[0] = st[1];
+        out_shifted[1] = st[2];
+        out_shifted[2] = st[3];
+        out_shifted[3] = x_val;
+        acc = fmaf(out_shifted[0], wt[0],
+              fmaf(out_shifted[1], wt[1],
+              fmaf(out_shifted[2], wt[2], out_shifted[3] * wt[3])));
+    } else {
+        for (int32_t tap = 0; tap + 1 < kernel_size; ++tap) {
+            const float val = ayaka::load_as_f32(conv_state, state_base + tap + 1, conv_state_dtype);
+            acc = fmaf(val, ayaka::to_float<T>(__ldg(&w[tap])), acc);
+        }
+        acc = fmaf(x_val, ayaka::to_float<T>(__ldg(&w[kernel_size - 1])), acc);
+    }
+    if (conv1d_bias != nullptr) {
+        acc += ayaka::to_float<T>(__ldg(&conv1d_bias[c]));
     }
     const float y = acc / (1.0f + expf(-acc));
     return ayaka::to_float<T>(ayaka::from_float<T>(y));
@@ -150,7 +300,9 @@ __global__ void gdn_shift_qk_conv_state_kernel(
 }
 
 // Per-v_head register-resident float4 kernel: grid = (num_v_heads, batch), doubling SM count on B=1
-// when HV > HK. Reads already-shifted q/k conv_state read-only (in L2) and updates its own v conv_state.
+// when HV > HK. When qk_counters != nullptr (single-launch Last-Reader-Writes), reads unshifted q/k
+// conv_state read-only and the last CTA of each (row, hk) group writes the shifted q/k conv_state
+// and resets its counter to 0 (eliminating gdn_shift_qk_conv_state_kernel).
 template <typename T, int32_t DV_VEC, int32_t K_ROWS, int32_t BLOCK_THREADS>
 __global__ void gdn_decode_fused_vhead_vec4_kernel(
     const T* __restrict__ mixed_raw,
@@ -165,6 +317,7 @@ __global__ void gdn_decode_fused_vhead_vec4_kernel(
     void* __restrict__ conv_state,
     float* __restrict__ ssm_state,
     const int32_t* __restrict__ state_slots,
+    int32_t* __restrict__ qk_counters,
     T* __restrict__ out,
     int32_t num_k_heads,
     int32_t num_v_heads,
@@ -179,6 +332,7 @@ __global__ void gdn_decode_fused_vhead_vec4_kernel(
 ) {
     constexpr int32_t DV = DV_VEC * 4;
     constexpr int32_t kSplits = BLOCK_THREADS / DV_VEC;
+    constexpr int32_t kRedStride = DV_VEC + 1;
     constexpr int32_t kWarps = BLOCK_THREADS / 32;
     static_assert(BLOCK_THREADS % DV_VEC == 0, "BLOCK_THREADS must be divisible by DV_VEC");
 
@@ -207,11 +361,12 @@ __global__ void gdn_decode_fused_vhead_vec4_kernel(
     __shared__ float s_k[256];
     __shared__ float s_v[DV];
     __shared__ float s_norm_w[DV];
-    __shared__ float4 s_red_v4[kSplits * DV_VEC];
+    __shared__ float4 s_red_v4[kSplits * kRedStride];
     __shared__ float4 s_delta_v4[DV_VEC];
     __shared__ float s_warp[kWarps];
     __shared__ float s_decay;
     __shared__ float s_beta;
+    __shared__ int32_t s_qk_arrived;
 
     auto reduce_sum = [&](float val) -> float {
         const int32_t lane = tid & 31;
@@ -235,20 +390,32 @@ __global__ void gdn_decode_fused_vhead_vec4_kernel(
         return s_warp[0];
     };
 
-    // Load norm_weight, eval read-only shifted q/k, update exclusive v conv_state, compute gates — ALL IN PARALLEL!
+    // Load norm_weight, eval q/k (unshifted if single-launch, else already shifted), update v conv_state, compute gates.
     if (tid < DV) {
-        s_norm_w[tid] = ayaka::load_as_f32(norm_weight, tid, norm_weight_dtype);
+        s_norm_w[tid] = load_as_f32_ldg(norm_weight, tid, norm_weight_dtype);
     }
+    float qk_shifted[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    int32_t qk_chan = -1;
     if (BLOCK_THREADS >= 512 && key_head_dim <= 128 && DV <= 128) {
         if (tid < key_head_dim) {
-            s_q[tid] = conv1d_eval_shifted_channel<T>(
-                conv1d_weight, conv1d_bias, conv_state, conv_state_dtype,
-                slot, conv_dim, hk * key_head_dim + tid, conv_kernel_size);
+            qk_chan = hk * key_head_dim + tid;
+            s_q[tid] = (qk_counters != nullptr)
+                ? conv1d_eval_unshifted_channel<T>(
+                    mixed_row, conv1d_weight, conv1d_bias, conv_state, conv_state_dtype,
+                    slot, conv_dim, qk_chan, conv_kernel_size, qk_shifted)
+                : conv1d_eval_shifted_channel<T>(
+                    conv1d_weight, conv1d_bias, conv_state, conv_state_dtype,
+                    slot, conv_dim, qk_chan, conv_kernel_size);
         } else if (tid >= 128 && tid < 128 + key_head_dim) {
             const int32_t dk = tid - 128;
-            s_k[dk] = conv1d_eval_shifted_channel<T>(
-                conv1d_weight, conv1d_bias, conv_state, conv_state_dtype,
-                slot, conv_dim, key_dim + hk * key_head_dim + dk, conv_kernel_size);
+            qk_chan = key_dim + hk * key_head_dim + dk;
+            s_k[dk] = (qk_counters != nullptr)
+                ? conv1d_eval_unshifted_channel<T>(
+                    mixed_row, conv1d_weight, conv1d_bias, conv_state, conv_state_dtype,
+                    slot, conv_dim, qk_chan, conv_kernel_size, qk_shifted)
+                : conv1d_eval_shifted_channel<T>(
+                    conv1d_weight, conv1d_bias, conv_state, conv_state_dtype,
+                    slot, conv_dim, qk_chan, conv_kernel_size);
         } else if (tid >= 256 && tid < 256 + DV) {
             const int32_t dv = tid - 256;
             s_v[dv] = conv1d_step_channel<T>(
@@ -257,12 +424,23 @@ __global__ void gdn_decode_fused_vhead_vec4_kernel(
         }
     } else {
         for (int32_t dk = tid; dk < key_head_dim; dk += BLOCK_THREADS) {
-            s_q[dk] = conv1d_eval_shifted_channel<T>(
-                conv1d_weight, conv1d_bias, conv_state, conv_state_dtype,
-                slot, conv_dim, hk * key_head_dim + dk, conv_kernel_size);
-            s_k[dk] = conv1d_eval_shifted_channel<T>(
-                conv1d_weight, conv1d_bias, conv_state, conv_state_dtype,
-                slot, conv_dim, key_dim + hk * key_head_dim + dk, conv_kernel_size);
+            const int32_t cq = hk * key_head_dim + dk;
+            const int32_t ck = key_dim + hk * key_head_dim + dk;
+            float dummy[4];
+            s_q[dk] = (qk_counters != nullptr)
+                ? conv1d_eval_unshifted_channel<T>(
+                    mixed_row, conv1d_weight, conv1d_bias, conv_state, conv_state_dtype,
+                    slot, conv_dim, cq, conv_kernel_size, dummy)
+                : conv1d_eval_shifted_channel<T>(
+                    conv1d_weight, conv1d_bias, conv_state, conv_state_dtype,
+                    slot, conv_dim, cq, conv_kernel_size);
+            s_k[dk] = (qk_counters != nullptr)
+                ? conv1d_eval_unshifted_channel<T>(
+                    mixed_row, conv1d_weight, conv1d_bias, conv_state, conv_state_dtype,
+                    slot, conv_dim, ck, conv_kernel_size, dummy)
+                : conv1d_eval_shifted_channel<T>(
+                    conv1d_weight, conv1d_bias, conv_state, conv_state_dtype,
+                    slot, conv_dim, ck, conv_kernel_size);
         }
         for (int32_t dv = tid; dv < DV; dv += BLOCK_THREADS) {
             s_v[dv] = conv1d_step_channel<T>(
@@ -274,14 +452,60 @@ __global__ void gdn_decode_fused_vhead_vec4_kernel(
         const int64_t ab_idx = static_cast<int64_t>(row) * num_v_heads + hv;
         const float av = ayaka::to_float<T>(a[ab_idx]);
         const float bv = ayaka::to_float<T>(b[ab_idx]);
-        const float alv = ayaka::load_as_f32(a_log, hv, gate_param_dtype);
-        const float dtv = ayaka::load_as_f32(dt_bias, hv, gate_param_dtype);
+        const float alv = load_as_f32_ldg(a_log, hv, gate_param_dtype);
+        const float dtv = load_as_f32_ldg(dt_bias, hv, gate_param_dtype);
         const float gx = av + dtv;
         const float sp = (gx > 20.0f) ? gx : log1pf(expf(gx));
         s_decay = expf(-expf(alv) * sp);
         s_beta = 1.0f / (1.0f + expf(-bv));
     }
     __syncthreads();
+
+    // Last-Reader-Writes: once all `group` v-head CTAs sharing (row, hk) finish reading old
+    // conv_state, the last CTA commits the shifted q/k conv_state and resets its counter to 0.
+    if (qk_counters != nullptr) {
+        const int32_t cnt_idx = row * num_k_heads + hk;
+        __threadfence();
+        if (tid == 0) {
+            s_qk_arrived = ayaka::ptx::atomic_add_acquire(&qk_counters[cnt_idx], 1) + 1;
+        }
+        __syncthreads();
+        if (s_qk_arrived == group) {
+            if (tid == 0) {
+                qk_counters[cnt_idx] = 0;
+            }
+            if (BLOCK_THREADS >= 512 && key_head_dim <= 128 && DV <= 128 && conv_kernel_size == 4 &&
+                ((reinterpret_cast<uintptr_t>(conv_state) | reinterpret_cast<uintptr_t>(conv1d_weight)) & 15u) == 0u) {
+                if (qk_chan >= 0) {
+                    const int64_t sb = (static_cast<int64_t>(slot) * conv_dim + qk_chan) * 4;
+                    store4_state(conv_state, sb, conv_state_dtype, qk_shifted);
+                }
+            } else {
+                for (int32_t dk = tid; dk < key_head_dim; dk += BLOCK_THREADS) {
+                    const int32_t cq = hk * key_head_dim + dk;
+                    const int32_t ck = key_dim + hk * key_head_dim + dk;
+                    const int64_t sbq = (static_cast<int64_t>(slot) * conv_dim + cq) * conv_kernel_size;
+                    const int64_t sbk = (static_cast<int64_t>(slot) * conv_dim + ck) * conv_kernel_size;
+                    for (int32_t tap = 0; tap + 1 < conv_kernel_size; ++tap) {
+                        ayaka::store_from_f32(
+                            conv_state, sbq + tap,
+                            ayaka::load_as_f32(conv_state, sbq + tap + 1, conv_state_dtype),
+                            conv_state_dtype);
+                        ayaka::store_from_f32(
+                            conv_state, sbk + tap,
+                            ayaka::load_as_f32(conv_state, sbk + tap + 1, conv_state_dtype),
+                            conv_state_dtype);
+                    }
+                    ayaka::store_from_f32(
+                        conv_state, sbq + conv_kernel_size - 1,
+                        ayaka::to_float<T>(mixed_row[cq]), conv_state_dtype);
+                    ayaka::store_from_f32(
+                        conv_state, sbk + conv_kernel_size - 1,
+                        ayaka::to_float<T>(mixed_row[ck]), conv_state_dtype);
+                }
+            }
+        }
+    }
 
     if (use_qk_l2norm) {
         float q_ss = 0.0f;
@@ -328,14 +552,14 @@ __global__ void gdn_decode_fused_vhead_vec4_kernel(
             kv_part.w = fmaf(sv.w, kv, kv_part.w);
         }
     }
-    s_red_v4[lane_k * DV_VEC + lane_v] = kv_part;
+    s_red_v4[lane_k * kRedStride + lane_v] = kv_part;
     __syncthreads();
 
     if (tid < DV_VEC) {
         float4 kv_tot = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
         for (int32_t s = 0; s < kSplits; ++s) {
-            const float4 p = s_red_v4[s * DV_VEC + tid];
+            const float4 p = s_red_v4[s * kRedStride + tid];
             kv_tot.x += p.x;
             kv_tot.y += p.y;
             kv_tot.z += p.z;
@@ -372,7 +596,7 @@ __global__ void gdn_decode_fused_vhead_vec4_kernel(
             y_part.w = fmaf(sv.w, qv, y_part.w);
         }
     }
-    s_red_v4[lane_k * DV_VEC + lane_v] = y_part;
+    s_red_v4[lane_k * kRedStride + lane_v] = y_part;
     __syncthreads();
 
     float y_t[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -381,7 +605,7 @@ __global__ void gdn_decode_fused_vhead_vec4_kernel(
         float4 y_tot = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
         for (int32_t s = 0; s < kSplits; ++s) {
-            const float4 p = s_red_v4[s * DV_VEC + tid];
+            const float4 p = s_red_v4[s * kRedStride + tid];
             y_tot.x += p.x;
             y_tot.y += p.y;
             y_tot.z += p.z;
@@ -442,6 +666,7 @@ __global__ void gdn_decode_fused_vec4_kernel(
 ) {
     constexpr int32_t DV = DV_VEC * 4;
     constexpr int32_t kSplits = kFastThreads / DV_VEC;
+    constexpr int32_t kRedStride = DV_VEC + 1;
     static_assert(kFastThreads % DV_VEC == 0, "kFastThreads must be divisible by DV_VEC");
 
     const int32_t hk = static_cast<int32_t>(blockIdx.x);
@@ -473,7 +698,7 @@ __global__ void gdn_decode_fused_vec4_kernel(
     __shared__ float s_k[256];
     __shared__ float s_v[DV];
     __shared__ float s_norm_w[DV];
-    __shared__ float4 s_red_v4[kSplits * DV_VEC];
+    __shared__ float4 s_red_v4[kSplits * kRedStride];
     __shared__ float4 s_delta_v4[DV_VEC];
     __shared__ float s_warp[kFastWarps];
     __shared__ float s_decay;
@@ -481,7 +706,7 @@ __global__ void gdn_decode_fused_vec4_kernel(
 
     // Load norm_weight once for all value heads in this key-head group.
     for (int32_t d = tid; d < DV; d += kFastThreads) {
-        s_norm_w[d] = ayaka::load_as_f32(norm_weight, d, norm_weight_dtype);
+        s_norm_w[d] = load_as_f32_ldg(norm_weight, d, norm_weight_dtype);
     }
 
     // Step 1: Causal conv1d + SiLU for q and k (once per key head -> 100% race-free!).
@@ -553,8 +778,8 @@ __global__ void gdn_decode_fused_vec4_kernel(
             const int64_t ab_idx = static_cast<int64_t>(row) * num_v_heads + hv;
             const float av = ayaka::to_float<T>(a[ab_idx]);
             const float bv = ayaka::to_float<T>(b[ab_idx]);
-            const float alv = ayaka::load_as_f32(a_log, hv, gate_param_dtype);
-            const float dtv = ayaka::load_as_f32(dt_bias, hv, gate_param_dtype);
+            const float alv = load_as_f32_ldg(a_log, hv, gate_param_dtype);
+            const float dtv = load_as_f32_ldg(dt_bias, hv, gate_param_dtype);
             const float gx = av + dtv;
             const float sp = (gx > 20.0f) ? gx : log1pf(expf(gx));
             const float g_val = -expf(alv) * sp;
@@ -587,7 +812,7 @@ __global__ void gdn_decode_fused_vec4_kernel(
                 kv_part.w = fmaf(sv.w, kv, kv_part.w);
             }
         }
-        s_red_v4[lane_k * DV_VEC + lane_v] = kv_part;
+        s_red_v4[lane_k * kRedStride + lane_v] = kv_part;
         __syncthreads();
 
         // 3c. Reduce kv_mem across kSplits and compute delta = (v - kv_mem) * beta.
@@ -595,7 +820,7 @@ __global__ void gdn_decode_fused_vec4_kernel(
             float4 kv_tot = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
             for (int32_t s = 0; s < kSplits; ++s) {
-                const float4 p = s_red_v4[s * DV_VEC + tid];
+                const float4 p = s_red_v4[s * kRedStride + tid];
                 kv_tot.x += p.x;
                 kv_tot.y += p.y;
                 kv_tot.z += p.z;
@@ -633,7 +858,7 @@ __global__ void gdn_decode_fused_vec4_kernel(
                 y_part.w = fmaf(sv.w, qv, y_part.w);
             }
         }
-        s_red_v4[lane_k * DV_VEC + lane_v] = y_part;
+        s_red_v4[lane_k * kRedStride + lane_v] = y_part;
         __syncthreads();
 
         // 3e. Reduce y across kSplits + fused gated RMSNorm -> out[row, hv, :].
@@ -643,7 +868,7 @@ __global__ void gdn_decode_fused_vec4_kernel(
             float4 y_tot = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
             for (int32_t s = 0; s < kSplits; ++s) {
-                const float4 p = s_red_v4[s * DV_VEC + tid];
+                const float4 p = s_red_v4[s * kRedStride + tid];
                 y_tot.x += p.x;
                 y_tot.y += p.y;
                 y_tot.z += p.z;
@@ -778,8 +1003,8 @@ __global__ void gdn_decode_fused_generic_kernel(
             const int64_t ab_idx = static_cast<int64_t>(row) * num_v_heads + hv;
             const float av = ayaka::to_float<T>(a[ab_idx]);
             const float bv = ayaka::to_float<T>(b[ab_idx]);
-            const float alv = ayaka::load_as_f32(a_log, hv, gate_param_dtype);
-            const float dtv = ayaka::load_as_f32(dt_bias, hv, gate_param_dtype);
+            const float alv = load_as_f32_ldg(a_log, hv, gate_param_dtype);
+            const float dtv = load_as_f32_ldg(dt_bias, hv, gate_param_dtype);
             const float gx = av + dtv;
             const float sp = (gx > 20.0f) ? gx : log1pf(expf(gx));
             s_decay = expf(-expf(alv) * sp);
@@ -841,6 +1066,7 @@ int32_t launch_gdn_decode_fused_typed(
     void* conv_state,
     float* ssm_state,
     const int32_t* state_slots,
+    int32_t* counters,
     void* out,
     int32_t batch,
     int32_t num_k_heads,
@@ -868,17 +1094,19 @@ int32_t launch_gdn_decode_fused_typed(
     const bool ssm_aligned = (reinterpret_cast<uintptr_t>(ssm_state) & 15u) == 0u;
     if (ssm_aligned && value_head_dim == 128 && key_head_dim <= 128) {
         if (num_v_heads > num_k_heads && batch * num_k_heads < 32) {
-            const int32_t conv_dim = 2 * num_k_heads * key_head_dim + num_v_heads * value_head_dim;
-            const int32_t qk_dim = 2 * num_k_heads * key_head_dim;
-            const dim3 shift_grid(static_cast<uint32_t>((qk_dim + 255) / 256),
-                                  static_cast<uint32_t>(batch));
-            gdn_shift_qk_conv_state_kernel<T><<<shift_grid, 256, 0, stream>>>(
-                mr, conv_state, state_slots, num_k_heads, key_head_dim, conv_dim, conv_kernel_size,
-                conv_state_dtype);
+            if (counters == nullptr) {
+                const int32_t conv_dim = 2 * num_k_heads * key_head_dim + num_v_heads * value_head_dim;
+                const int32_t qk_dim = 2 * num_k_heads * key_head_dim;
+                const dim3 shift_grid(static_cast<uint32_t>((qk_dim + 255) / 256),
+                                      static_cast<uint32_t>(batch));
+                gdn_shift_qk_conv_state_kernel<T><<<shift_grid, 256, 0, stream>>>(
+                    mr, conv_state, state_slots, num_k_heads, key_head_dim, conv_dim, conv_kernel_size,
+                    conv_state_dtype);
+            }
             const dim3 vgrid(static_cast<uint32_t>(num_v_heads), static_cast<uint32_t>(batch));
             gdn_decode_fused_vhead_vec4_kernel<T, 32, 8, 512><<<vgrid, 512, 0, stream>>>(
                 mr, zp, ap, bp, a_log, dt_bias, cw, cb, norm_weight, conv_state, ssm_state,
-                state_slots, op, num_k_heads, num_v_heads, key_head_dim, conv_kernel_size, scale,
+                state_slots, counters, op, num_k_heads, num_v_heads, key_head_dim, conv_kernel_size, scale,
                 norm_eps, use_qk_l2norm, conv_state_dtype, gate_param_dtype, norm_weight_dtype);
         } else {
             gdn_decode_fused_vec4_kernel<T, 32, 16><<<grid, kFastThreads, 0, stream>>>(
@@ -910,7 +1138,7 @@ int32_t launch_gdn_decode_fused_typed(
 
 }  // namespace
 
-extern "C" AYAKA_API int32_t ayaka_gdn_decode_fused(
+extern "C" AYAKA_API int32_t ayaka_gdn_decode_fused_ex(
     const void* mixed_raw,
     const void* z,
     const void* a,
@@ -923,6 +1151,7 @@ extern "C" AYAKA_API int32_t ayaka_gdn_decode_fused(
     void* conv_state,
     float* ssm_state,
     const int32_t* state_slots,
+    int32_t* counters,
     void* out,
     int32_t batch,
     int32_t num_k_heads,
@@ -958,20 +1187,56 @@ extern "C" AYAKA_API int32_t ayaka_gdn_decode_fused(
     if (dtype == AYAKA_DTYPE_BF16) {
         return launch_gdn_decode_fused_typed<__nv_bfloat16>(
             mixed_raw, z, a, b, a_log, dt_bias, conv1d_weight, conv1d_bias, norm_weight,
-            conv_state, ssm_state, state_slots, out, batch, num_k_heads, num_v_heads, key_head_dim,
+            conv_state, ssm_state, state_slots, counters, out, batch, num_k_heads, num_v_heads, key_head_dim,
             value_head_dim, conv_kernel_size, scale, norm_eps, use_qk_l2norm, conv_state_dtype,
             gate_param_dtype, norm_weight_dtype, cu_stream);
     }
     if (dtype == AYAKA_DTYPE_FP16) {
         return launch_gdn_decode_fused_typed<__half>(
             mixed_raw, z, a, b, a_log, dt_bias, conv1d_weight, conv1d_bias, norm_weight,
-            conv_state, ssm_state, state_slots, out, batch, num_k_heads, num_v_heads, key_head_dim,
+            conv_state, ssm_state, state_slots, counters, out, batch, num_k_heads, num_v_heads, key_head_dim,
             value_head_dim, conv_kernel_size, scale, norm_eps, use_qk_l2norm, conv_state_dtype,
             gate_param_dtype, norm_weight_dtype, cu_stream);
     }
     return launch_gdn_decode_fused_typed<float>(
         mixed_raw, z, a, b, a_log, dt_bias, conv1d_weight, conv1d_bias, norm_weight,
-        conv_state, ssm_state, state_slots, out, batch, num_k_heads, num_v_heads, key_head_dim,
+        conv_state, ssm_state, state_slots, counters, out, batch, num_k_heads, num_v_heads, key_head_dim,
         value_head_dim, conv_kernel_size, scale, norm_eps, use_qk_l2norm, conv_state_dtype,
         gate_param_dtype, norm_weight_dtype, cu_stream);
+}
+
+extern "C" AYAKA_API int32_t ayaka_gdn_decode_fused(
+    const void* mixed_raw,
+    const void* z,
+    const void* a,
+    const void* b,
+    const void* a_log,
+    const void* dt_bias,
+    const void* conv1d_weight,
+    const void* conv1d_bias,
+    const void* norm_weight,
+    void* conv_state,
+    float* ssm_state,
+    const int32_t* state_slots,
+    void* out,
+    int32_t batch,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t key_head_dim,
+    int32_t value_head_dim,
+    int32_t conv_kernel_size,
+    float scale,
+    float norm_eps,
+    int32_t use_qk_l2norm,
+    int32_t dtype,
+    int32_t conv_state_dtype,
+    int32_t gate_param_dtype,
+    int32_t norm_weight_dtype,
+    void* stream
+) {
+    return ayaka_gdn_decode_fused_ex(
+        mixed_raw, z, a, b, a_log, dt_bias, conv1d_weight, conv1d_bias, norm_weight,
+        conv_state, ssm_state, state_slots, nullptr, out, batch, num_k_heads, num_v_heads,
+        key_head_dim, value_head_dim, conv_kernel_size, scale, norm_eps, use_qk_l2norm,
+        dtype, conv_state_dtype, gate_param_dtype, norm_weight_dtype, stream);
 }

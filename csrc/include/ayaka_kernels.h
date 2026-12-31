@@ -2203,6 +2203,42 @@ AYAKA_API int32_t ayaka_gdn_decode_fused(
     void* stream
 );
 
+/* Single-launch fused GDN decode: when counters != NULL and HV > HK on small batches,
+ * eliminates the separate gdn_shift_qk_conv_state_kernel launch via Last-Reader-Writes
+ * atomic counters (caller zeroes >= batch * num_k_heads int32 elements once; kernel resets
+ * them to 0). When counters == NULL, behaves identically to ayaka_gdn_decode_fused.
+ */
+AYAKA_API int32_t ayaka_gdn_decode_fused_ex(
+    const void* mixed_raw,
+    const void* z,
+    const void* a,
+    const void* b,
+    const void* a_log,
+    const void* dt_bias,
+    const void* conv1d_weight,
+    const void* conv1d_bias,
+    const void* norm_weight,
+    void* conv_state,
+    float* ssm_state,
+    const int32_t* state_slots,
+    int32_t* counters,
+    void* out,
+    int32_t batch,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t key_head_dim,
+    int32_t value_head_dim,
+    int32_t conv_kernel_size,
+    float scale,
+    float norm_eps,
+    int32_t use_qk_l2norm,
+    int32_t dtype,
+    int32_t conv_state_dtype,
+    int32_t gate_param_dtype,
+    int32_t norm_weight_dtype,
+    void* stream
+);
+
 /* Single-pass fused post-MoE/MLP residual combine + next-layer RMSNorm:
  *   residual = residual + moe_out + (shared_out ? sigmoid(shared_gate) * shared_out : 0)
  *   out_normed = rmsnorm(residual, norm_weight + weight_offset, eps)

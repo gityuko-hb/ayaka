@@ -865,6 +865,16 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
             c_vp,
         ]
         lib.ayaka_gdn_decode_fused.restype = c_i32
+    if hasattr(lib, "ayaka_gdn_decode_fused_ex"):
+        lib.ayaka_gdn_decode_fused_ex.argtypes = [
+            *([c_vp] * 14),
+            *([c_i32] * 6),
+            c_f32,
+            c_f32,
+            *([c_i32] * 5),
+            c_vp,
+        ]
+        lib.ayaka_gdn_decode_fused_ex.restype = c_i32
 
     if hasattr(lib, "ayaka_post_combine_rmsnorm"):
         lib.ayaka_post_combine_rmsnorm.argtypes = [
@@ -4715,6 +4725,9 @@ def has_gdn_decode_fused() -> bool:
     return lib is not None and hasattr(lib, "ayaka_gdn_decode_fused")
 
 
+_SINGLE_LAUNCH_GDN: bool = True
+
+
 def gdn_decode_fused(
     mixed_raw: Tensor,
     z: Tensor,
@@ -4738,6 +4751,7 @@ def gdn_decode_fused(
     scale: float,
     norm_eps: float,
     use_qk_l2norm: bool = True,
+    counters: Tensor | None = None,
 ) -> bool:
     """Launch the single-kernel fused Gated DeltaNet decode step on CUDA."""
     lib = _load_library()
@@ -4796,6 +4810,50 @@ def gdn_decode_fused(
         else state_slots.to(torch.int32).contiguous()
     )
     batch = int(mr_c.shape[0])
+    stream = _current_stream_ptr(mr_c)
+    if (
+        _SINGLE_LAUNCH_GDN
+        and num_v_heads > num_k_heads
+        and batch * num_k_heads < 32
+        and hasattr(lib, "ayaka_gdn_decode_fused_ex")
+    ):
+        cnt = counters
+        if cnt is None and batch > 0 and num_k_heads > 0:
+            cnt = _decode_split_counters(mr_c, stream, batch * num_k_heads)
+        cnt_ptr = ctypes.c_void_p(cnt.data_ptr()) if cnt is not None else ctypes.c_void_p(0)
+        rc = int(
+            lib.ayaka_gdn_decode_fused_ex(
+                ctypes.c_void_p(mr_c.data_ptr()),
+                ctypes.c_void_p(z_c.data_ptr()),
+                ctypes.c_void_p(a_c.data_ptr()),
+                ctypes.c_void_p(b_c.data_ptr()),
+                ctypes.c_void_p(al_c.data_ptr()),
+                ctypes.c_void_p(dt_c.data_ptr()),
+                ctypes.c_void_p(cw_c.data_ptr()),
+                ctypes.c_void_p(0 if cb_c is None else cb_c.data_ptr()),
+                ctypes.c_void_p(nw_c.data_ptr()),
+                ctypes.c_void_p(conv_state.data_ptr()),
+                ctypes.c_void_p(ssm_state.data_ptr()),
+                ctypes.c_void_p(slots_c.data_ptr()),
+                cnt_ptr,
+                ctypes.c_void_p(out.data_ptr()),
+                batch,
+                int(num_k_heads),
+                int(num_v_heads),
+                int(key_head_dim),
+                int(value_head_dim),
+                int(conv_kernel_size),
+                ctypes.c_float(float(scale)),
+                ctypes.c_float(float(norm_eps)),
+                1 if use_qk_l2norm else 0,
+                dtype_code,
+                conv_state_code,
+                gate_param_code,
+                norm_w_code,
+                ctypes.c_void_p(stream),
+            )
+        )
+        return rc == 0
     rc = int(
         lib.ayaka_gdn_decode_fused(
             ctypes.c_void_p(mr_c.data_ptr()),
@@ -4824,7 +4882,7 @@ def gdn_decode_fused(
             conv_state_code,
             gate_param_code,
             norm_w_code,
-            ctypes.c_void_p(_current_stream_ptr(mr_c)),
+            ctypes.c_void_p(stream),
         )
     )
     return rc == 0
