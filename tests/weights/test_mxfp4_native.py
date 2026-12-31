@@ -26,15 +26,18 @@ def test_mx_signed_zero_overflow_underflow() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("m", [1, 3, 4, 17])
+@pytest.mark.parametrize("m", [1, 2, 3, 4, 17])
+@pytest.mark.parametrize("width", [4, 35])  # blocks of 32 weights; a warp takes 32 per step
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_mx_fused(m: int, dtype: torch.dtype) -> None:
+def test_mx_fused(m: int, width: int, dtype: torch.dtype) -> None:
     torch.manual_seed(12)
-    blocks = torch.randint(0, 256, (39, 4, 16), device="cuda", dtype=torch.uint8)
-    scales = torch.randint(117, 126, (39, 4), device="cuda", dtype=torch.uint8)
-    x = torch.randn(m, 128, device="cuda", dtype=dtype)
-    y = x.new_empty((m, 39))
+    blocks = torch.randint(0, 256, (39, width, 16), device="cuda", dtype=torch.uint8)
+    scales = torch.randint(115, 124, (39, width), device="cuda", dtype=torch.uint8)
+    x = torch.randn(m, 32 * width, device="cuda", dtype=dtype)
+    guarded = x.new_full((m * 39 + 64,), 7.0)
+    y = guarded[: m * 39].view(m, 39)
     assert mxfp4_gemm(x, blocks, scales, y)
+    assert bool((guarded[m * 39 :] == 7.0).all())  # nothing written past the last row
     torch.testing.assert_close(y, mxfp4_linear(x, blocks, scales), rtol=0.01, atol=0.015625)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -50,8 +53,9 @@ def test_mx_fused(m: int, dtype: torch.dtype) -> None:
 
 
 @pytest.mark.gpu
-def test_mx_extremes() -> None:
-    x = torch.ones((1, 32), device="cuda", dtype=torch.bfloat16)
+@pytest.mark.parametrize("m", [1, 2, 4, 5])
+def test_mx_extremes(m: int) -> None:
+    x = torch.ones((m, 32), device="cuda", dtype=torch.bfloat16)
     b = torch.zeros((5, 1, 16), device="cuda", dtype=torch.uint8)
     b[:, 0, 0] = torch.tensor([1, 8, 1, 7, 15], device="cuda", dtype=torch.uint8)
     s = torch.tensor([[0], [255], [255], [254], [254]], device="cuda", dtype=torch.uint8)

@@ -2619,6 +2619,8 @@ def lut3_linear(
     if not hasattr(lib, "ayaka_lut3_linear"):
         raise BackendError("ayaka_cuda_kernels was built without ayaka_lut3_linear")
     flat_x = x.reshape(-1, x.shape[-1]).contiguous()
+    if flat_x.data_ptr() % 16:  # the kernels read 16 bytes at a time
+        flat_x = flat_x.clone()
     flat_out = out.view(-1, out.shape[-1])
     m_dim, k_dim = int(flat_x.shape[0]), int(flat_x.shape[1])
     n_dim = int(qweight.shape[0])
