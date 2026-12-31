@@ -132,9 +132,15 @@ struct Int4Weights {
 
 template <typename T, WeightLayout LAYOUT, ZeroPoints ZP>
 void launch(
-    const T* x, const Int4Weights<T, LAYOUT, ZP>& weights, const T* bias, T* out, int m, cudaStream_t stream
+    const T* x,
+    const Int4Weights<T, LAYOUT, ZP>& weights,
+    const T* bias,
+    T* out,
+    int m,
+    cudaStream_t stream,
+    const SplitWorkspace& workspace
 ) {
-    launch_tiles(x, weights, bias, out, m, weights.n, weights.k, stream);
+    launch_tiles(x, weights, bias, out, m, weights.n, weights.k, stream, workspace);
 }
 
 template <typename T>
@@ -151,7 +157,8 @@ int32_t launch_layout(
     int32_t group_size,
     int32_t packing,
     int32_t zp_offset,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const SplitWorkspace& workspace
 ) {
     const auto* xp = static_cast<const T*>(x);
     const auto* w = reinterpret_cast<const uint32_t*>(qweight);
@@ -162,23 +169,36 @@ int32_t launch_layout(
     const BlockGroups index(group_size);
     if (packing == AYAKA_INT4_MARLIN_I32ZP) {
         if (qzeros == nullptr) {
-            launch<T, kColumns, kSymmetric>(xp, {w, s, nullptr, n, k, groups, index, 0}, b, o, m, stream);
+            launch<T, kColumns, kSymmetric>(xp, {w, s, nullptr, n, k, groups, index, 0}, b, o, m, stream, workspace);
         } else {
-            launch<T, kColumns, kNibbles>(xp, {w, s, qzeros, n, k, groups, index, zp_offset}, b, o, m, stream);
+            launch<T, kColumns, kNibbles>(xp, {w, s, qzeros, n, k, groups, index, zp_offset}, b, o, m, stream, workspace);
         }
     } else if (qzeros == nullptr) {
-        launch<T, kRows, kSymmetric>(xp, {w, s, nullptr, n, k, groups, index, 0}, b, o, m, stream);
+        launch<T, kRows, kSymmetric>(xp, {w, s, nullptr, n, k, groups, index, 0}, b, o, m, stream, workspace);
     } else if (packing == AYAKA_INT4_PACKED_K_U8ZP) {
-        launch<T, kRows, kBytes>(xp, {w, s, qzeros, n, k, groups, index, zp_offset}, b, o, m, stream);
+        launch<T, kRows, kBytes>(xp, {w, s, qzeros, n, k, groups, index, zp_offset}, b, o, m, stream, workspace);
     } else {
-        launch<T, kRows, kNibbles>(xp, {w, s, qzeros, n, k, groups, index, zp_offset}, b, o, m, stream);
+        launch<T, kRows, kNibbles>(xp, {w, s, qzeros, n, k, groups, index, zp_offset}, b, o, m, stream, workspace);
     }
     return cudaGetLastError() == cudaSuccess ? 0 : -3;
 }
 
 }  // namespace
 
-extern "C" AYAKA_API int32_t ayaka_int4_gemm(
+extern "C" AYAKA_API int64_t ayaka_split_workspace_bytes(
+    int32_t m, int32_t n, int32_t k, int64_t* counter_bytes
+) {
+    const GpuShape gpu = gpu_shape();
+    if (!may_split(gpu, m, n, k)) {
+        return 0;
+    }
+    if (counter_bytes != nullptr) {
+        *counter_bytes = split_counter_bytes(gpu);
+    }
+    return split_workspace_bytes(gpu);
+}
+
+extern "C" AYAKA_API int32_t ayaka_int4_gemm_ex(
     const void* x,
     const int32_t* qweight,
     const void* scales,
@@ -193,6 +213,8 @@ extern "C" AYAKA_API int32_t ayaka_int4_gemm(
     int32_t symmetric,
     int32_t zp_offset,
     int32_t dtype_code,
+    void* workspace,
+    int64_t workspace_bytes,
     void* stream
 ) {
     if (!x || !qweight || !scales || !out || m_dim <= 0 || n_dim <= 0 || k_dim <= 0 || group_size <= 0 ||
@@ -219,15 +241,39 @@ extern "C" AYAKA_API int32_t ayaka_int4_gemm(
             return -1;
     }
     auto st = reinterpret_cast<cudaStream_t>(stream);
+    const SplitWorkspace split{workspace, workspace_bytes};
     if (dtype_code == AYAKA_DTYPE_BF16) {
         return launch_layout<__nv_bfloat16>(
-            x, qweight, scales, zeros, bias, out, m_dim, n_dim, k_dim, group_size, packing, zp_offset, st
+            x, qweight, scales, zeros, bias, out, m_dim, n_dim, k_dim, group_size, packing, zp_offset, st, split
         );
     }
     if (dtype_code == AYAKA_DTYPE_FP16) {
         return launch_layout<__half>(
-            x, qweight, scales, zeros, bias, out, m_dim, n_dim, k_dim, group_size, packing, zp_offset, st
+            x, qweight, scales, zeros, bias, out, m_dim, n_dim, k_dim, group_size, packing, zp_offset, st, split
         );
     }
     return -2;
+}
+
+extern "C" AYAKA_API int32_t ayaka_int4_gemm(
+    const void* x,
+    const int32_t* qweight,
+    const void* scales,
+    const void* qzeros,
+    const void* bias,
+    void* out,
+    int32_t m_dim,
+    int32_t n_dim,
+    int32_t k_dim,
+    int32_t group_size,
+    int32_t packing,
+    int32_t symmetric,
+    int32_t zp_offset,
+    int32_t dtype_code,
+    void* stream
+) {
+    return ayaka_int4_gemm_ex(
+        x, qweight, scales, qzeros, bias, out, m_dim, n_dim, k_dim, group_size, packing, symmetric, zp_offset, dtype_code,
+        nullptr, 0, stream
+    );
 }

@@ -1775,6 +1775,58 @@ AYAKA_API int32_t ayaka_int4_gemm(
     void* stream
 );
 
+/* Products for 5 to 32 rows can split their tiles along k, so that a narrow weight keeps the whole GPU busy. The
+ * blocks of a tile meet in scratch memory and the last one adds up, in one launch and always in the same order.
+ *
+ * ayaka_split_workspace_bytes says how much memory that takes on the current device and how many bytes at its start
+ * are counters. It is the same for every product, or 0 for one that is not split. The caller sets the counters to zero once; every launch leaves them at zero.
+ * The memory is aligned to 128 bytes, and launches that share it must run one after the other, so each stream has its
+ * own. Without it (NULL, 0) the _ex functions do the same as the ones they extend. */
+AYAKA_API int64_t ayaka_split_workspace_bytes(int32_t m, int32_t n, int32_t k, int64_t* counter_bytes);
+AYAKA_API int32_t ayaka_int4_gemm_ex(
+    const void* x,
+    const int32_t* qweight,
+    const void* scales,
+    const void* qzeros,
+    const void* bias,
+    void* out,
+    int32_t m_dim,
+    int32_t n_dim,
+    int32_t k_dim,
+    int32_t group_size,
+    int32_t packing,
+    int32_t symmetric,
+    int32_t zp_offset,
+    int32_t dtype_code,
+    void* workspace,
+    int64_t workspace_bytes,
+    void* stream
+);
+AYAKA_API int32_t ayaka_mxfp4_gemm_ex(
+    const void* x, const uint8_t* blocks, const uint8_t* scales, void* out,
+    int32_t m, int32_t n, int32_t k, int32_t dtype, void* workspace, int64_t workspace_bytes, void* stream
+);
+AYAKA_API int32_t ayaka_lut2_4d_gemm_ex(
+    const void* x, const uint8_t* codes, const void* scales, const void* table,
+    void* out, int32_t m, int32_t n, int32_t k, int32_t group, int32_t dtype, void* workspace, int64_t workspace_bytes, void* stream
+);
+AYAKA_API int32_t ayaka_lut3_linear_ex(
+    const void* x,
+    const int32_t* qweight,
+    const void* scales,
+    const float* lut,
+    const void* bias,
+    void* out,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t group_size,
+    int32_t dtype,
+    void* workspace,
+    int64_t workspace_bytes,
+    void* stream
+);
+
 AYAKA_API int32_t ayaka_int4_indexed_moe(
     const void* x,
     const int32_t* gate_up,

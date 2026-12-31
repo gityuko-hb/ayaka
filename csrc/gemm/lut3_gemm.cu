@@ -266,7 +266,8 @@ int32_t launch_lut3_half(
     int32_t N,
     int32_t K,
     int32_t group_size,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const SplitWorkspace& workspace
 ) {
     if (M <= 0 || N <= 0 || K <= 0) {
         return 0;
@@ -285,9 +286,9 @@ int32_t launch_lut3_half(
         const auto* words = reinterpret_cast<const uint32_t*>(qweight);
         const GroupScales<T> groups(reinterpret_cast<const T*>(scales), K, group_size);
         if ((K & 127) == 0 && (reinterpret_cast<uintptr_t>(qweight) & 15) == 0) {
-            launch_tiles(xp, Lut3Weights<T, true>{words, lut, groups, K}, bp, op, M, N, K, stream);
+            launch_tiles(xp, Lut3Weights<T, true>{words, lut, groups, K}, bp, op, M, N, K, stream, workspace);
         } else {
-            launch_tiles(xp, Lut3Weights<T, false>{words, lut, groups, K}, bp, op, M, N, K, stream);
+            launch_tiles(xp, Lut3Weights<T, false>{words, lut, groups, K}, bp, op, M, N, K, stream, workspace);
         }
         return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
     }
@@ -297,6 +298,45 @@ int32_t launch_lut3_half(
 }  // namespace
 
 extern "C" {
+
+AYAKA_API int32_t ayaka_lut3_linear_ex(
+    const void* x,
+    const int32_t* qweight,
+    const void* scales,
+    const float* lut,
+    const void* bias,
+    void* out,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t group_size,
+    int32_t dtype,
+    void* workspace,
+    int64_t workspace_bytes,
+    void* stream
+) {
+    cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
+    const SplitWorkspace split{workspace, workspace_bytes};
+    switch (dtype) {
+        case AYAKA_DTYPE_BF16:
+            return launch_lut3_half<__nv_bfloat16>(
+                x, qweight, scales, lut, bias, out, M, N, K, group_size, cu_stream, split
+            );
+        case AYAKA_DTYPE_FP16:
+            return launch_lut3_half<__half>(
+                x, qweight, scales, lut, bias, out, M, N, K, group_size, cu_stream, split
+            );
+        case AYAKA_DTYPE_FP32: {
+            if (M <= 0 || N <= 0 || K <= 0) return 0;
+            if ((K & 31) != 0 || group_size <= 0 || (group_size & 31) != 0 || (K % group_size) != 0) return -2;
+            return launch_lut3_gemv<float>(
+                x, qweight, scales, lut, bias, out, M, N, K, group_size >> 5, cu_stream
+            );
+        }
+        default:
+            return -3;
+    }
+}
 
 AYAKA_API int32_t ayaka_lut3_linear(
     const void* x,
@@ -312,26 +352,7 @@ AYAKA_API int32_t ayaka_lut3_linear(
     int32_t dtype,
     void* stream
 ) {
-    cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
-    switch (dtype) {
-        case AYAKA_DTYPE_BF16:
-            return launch_lut3_half<__nv_bfloat16>(
-                x, qweight, scales, lut, bias, out, M, N, K, group_size, cu_stream
-            );
-        case AYAKA_DTYPE_FP16:
-            return launch_lut3_half<__half>(
-                x, qweight, scales, lut, bias, out, M, N, K, group_size, cu_stream
-            );
-        case AYAKA_DTYPE_FP32: {
-            if (M <= 0 || N <= 0 || K <= 0) return 0;
-            if ((K & 31) != 0 || group_size <= 0 || (group_size & 31) != 0 || (K % group_size) != 0) return -2;
-            return launch_lut3_gemv<float>(
-                x, qweight, scales, lut, bias, out, M, N, K, group_size >> 5, cu_stream
-            );
-        }
-        default:
-            return -3;
-    }
+    return ayaka_lut3_linear_ex(x, qweight, scales, lut, bias, out, M, N, K, group_size, dtype, nullptr, 0, stream);
 }
 
 /* Breakthrough 1: Zero-HBM 4 KiB Super-Page LUT-3 linear path.
