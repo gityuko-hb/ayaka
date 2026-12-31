@@ -1,15 +1,15 @@
-"""Dense fp32 projections with a fixed row count for prefill, decode and verify."""
+"""Dense FP32 projections with one reduction order for prefill, decode and verify."""
 
 from __future__ import annotations
 
 import torch
 
+from ayaka.ops.backends.cuda import kernels
 from ayaka.ops.backends.torch import linear as reference
 
 __all__ = ["CudaLinearOps"]
 
-# Eight rows bound padding on single-token decode while keeping a typical
-# verification window in one projection. Use the same width for prefill.
+# Fixed cuBLAS shape for older libraries and unsupported weight layouts.
 _ROWS = 8
 
 
@@ -24,6 +24,8 @@ class CudaLinearOps:
     def linear(
         x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None, out: torch.Tensor
     ) -> None:
+        if kernels.linear_f32(x, weight, bias, out):
+            return
         if (
             not x.is_cuda
             or x.dtype != torch.float32

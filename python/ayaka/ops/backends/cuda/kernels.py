@@ -72,6 +72,7 @@ __all__ = [
     "int4_gemv",
     "int4_indexed_moe",
     "is_available",
+    "linear_f32",
     "load_sampling",
     "lut2_gemm",
     "lut3_linear",
@@ -815,6 +816,9 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
             c_vp,
         ]
         lib.ayaka_nvfp4_indexed_moe.restype = c_i32
+    if hasattr(lib, "ayaka_linear_f32"):
+        lib.ayaka_linear_f32.argtypes = [c_vp] * 4 + [c_i32] * 3 + [c_vp]
+        lib.ayaka_linear_f32.restype = c_i32
     if hasattr(lib, "ayaka_float_gemv"):
         lib.ayaka_float_gemv.argtypes = [c_vp] * 4 + [c_i32] * 4 + [c_vp]
         lib.ayaka_float_gemv.restype = c_i32
@@ -3679,6 +3683,61 @@ def fp8_indexed_moe(
         )
     )
     return rc == 0
+
+
+def linear_f32(x: Tensor, weight: Tensor, bias: Tensor | None, out: Tensor) -> bool:
+    """Project dense FP32 rows with a batch-independent reduction, if supported."""
+    lib = _load_library()
+    if lib is None or not hasattr(lib, "ayaka_linear_f32"):
+        return False
+    torch = require_torch(capability="ops.cuda")
+    if (
+        not x.is_cuda
+        or x.dtype != torch.float32
+        or x.ndim != 2
+        or weight.ndim != 2
+        or weight.shape[1] != x.shape[1]
+        or not weight.is_contiguous()
+        or weight.data_ptr() % 16
+        or x.shape[1] % 4
+        or out.shape != (x.shape[0], weight.shape[0])
+        or any(t.device != x.device or t.dtype != x.dtype for t in (weight, out))
+        or (
+            bias is not None
+            and (
+                bias.shape != (weight.shape[0],) or bias.device != x.device or bias.dtype != x.dtype
+            )
+        )
+    ):
+        return False
+    m, k = x.shape
+    n = weight.shape[0]
+    if min(m, n, k) <= 0 or max(m, n, k) > 2**31 - 128:
+        return False
+
+    # Input/output views can differ between prefill and graph replay. Keep
+    # them on the same reduction even for a contiguous slice with an offset.
+    x = x.contiguous()
+    if x.data_ptr() % 16:
+        x = x.clone()
+    if bias is not None:
+        bias = bias.contiguous()
+    dst = out if out.is_contiguous() else torch.empty(out.shape, dtype=x.dtype, device=x.device)
+    rc = lib.ayaka_linear_f32(
+        x.data_ptr(),
+        weight.data_ptr(),
+        None if bias is None else bias.data_ptr(),
+        dst.data_ptr(),
+        m,
+        n,
+        k,
+        _current_stream_ptr(x),
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_linear_f32 failed with status {rc}")
+    if dst is not out:
+        out.copy_(dst)
+    return True
 
 
 def float_gemv(

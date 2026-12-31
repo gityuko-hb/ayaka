@@ -1686,6 +1686,19 @@ AYAKA_API int32_t ayaka_nvfp4_indexed_moe(
     void* stream
 );
 
+/* Dense FP32 [M,K] x [N,K]^T + optional [N] bias. X and W must be 16-byte
+ * aligned, K a multiple of four. The reduction order is independent of M. */
+AYAKA_API int32_t ayaka_linear_f32(
+    const float* x,
+    const float* w,
+    const float* bias,
+    float* out,
+    int32_t m_dim,
+    int32_t n_dim,
+    int32_t k_dim,
+    void* stream
+);
+
 /* Vectorized float/BF16/FP16 GEMV (M=1..4) and indexed paged MoE (with slot=0 skip). */
 AYAKA_API int32_t ayaka_float_gemv(
     const void* x,
