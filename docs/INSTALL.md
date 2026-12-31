@@ -79,7 +79,7 @@ caller’s uniform. Rebuild older libraries to enable it. Older libraries and dr
 than 262,144 tokens use Torch sampling. Keep the same backend when comparing seeded
 outputs because floating-point rounding can change a token near a CDF boundary.
 
-For dense FP32 models on `cuda,torch`, projections use fixed 16-row tiles and
+For dense FP32 models on `cuda,torch`, projections use fixed 8-row tiles and
 decode uses the same per-query attention reduction as speculative verification.
 This keeps batch size from changing the order of nearly tied logits in those
 operations. It can change seeded outputs relative to older builds and cost
