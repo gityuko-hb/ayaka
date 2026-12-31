@@ -316,6 +316,7 @@ struct NativeIoDaemonState {
     // Wake / shutdown control
     alignas(64) std::atomic<uint32_t> wake_word{0u};
     alignas(64) std::atomic<bool> stop_flag{false};
+    alignas(64) std::atomic<bool> verify_crc{false};
 
     // Telemetry
     std::atomic<uint64_t> stat_requests{0ULL};
@@ -397,6 +398,27 @@ static void free_mapped_host(void* ptr, bool cuda_mapped) {
         free(ptr);
 #endif
     }
+}
+
+static constexpr uint32_t kSuperPageMagic = 0x50535941u;  // "AYSP"
+static constexpr uint32_t kSuperPageFooterBytes = 32u;
+static constexpr int32_t kErrBadCrc = -74;  // -EBADMSG
+
+static bool verify_superpage_in_place(const uint8_t* page, uint32_t sp_bytes) {
+    if (!page || sp_bytes < kSuperPageFooterBytes) {
+        return false;
+    }
+    const uint8_t* footer = page + (sp_bytes - kSuperPageFooterBytes);
+    uint32_t magic = 0u;
+    uint32_t payload_len = 0u;
+    uint32_t stored_crc = 0u;
+    memcpy(&magic, footer + 0u, sizeof(uint32_t));
+    memcpy(&payload_len, footer + 24u, sizeof(uint32_t));
+    memcpy(&stored_crc, footer + 28u, sizeof(uint32_t));
+    if (magic != kSuperPageMagic || payload_len > sp_bytes - kSuperPageFooterBytes) {
+        return false;
+    }
+    return ayaka_crc32c(0u, page, static_cast<uint64_t>(sp_bytes - 4u)) == stored_crc;
 }
 
 // Service one layer doorbell read request on stack (0 heap allocations, 0 Python, 0 GIL).
@@ -492,12 +514,26 @@ static void service_layer_read(NativeIoDaemonState* st, int32_t layer_id) {
     descs[sqe_count++] = cur;
 
     int32_t rc = st->ops->submit_batch(st->arena_handle, descs, sqe_count);
+    uint32_t crc_failures = 0u;
+    if (rc == 0 && st->verify_crc.load(std::memory_order_acquire)) {
+        for (uint32_t i = 0u; i < valid_n; ++i) {
+            const uint8_t* page = reinterpret_cast<const uint8_t*>(
+                static_cast<uintptr_t>(pairs[i].host_addr)
+            );
+            if (!verify_superpage_in_place(page, pairs[i].nbytes)) {
+                ++crc_failures;
+            }
+        }
+    }
     if (rc != 0) {
         db->error_code = static_cast<uint32_t>(rc);
         st->stat_errors.fetch_add(1ULL, std::memory_order_relaxed);
     } else if (invalid_count > 0u) {
         db->error_code = static_cast<uint32_t>(-5);
-        st->stat_errors.fetch_add(1ULL, std::memory_order_relaxed);
+        st->stat_errors.fetch_add(1ULL + static_cast<uint64_t>(crc_failures), std::memory_order_relaxed);
+    } else if (crc_failures > 0u) {
+        db->error_code = static_cast<uint32_t>(kErrBadCrc);
+        st->stat_errors.fetch_add(static_cast<uint64_t>(crc_failures), std::memory_order_relaxed);
     } else {
         db->error_code = 0u;
     }
@@ -743,6 +779,15 @@ AYAKA_API int32_t ayaka_io_daemon_wake(void* handle) {
         return -1;
     }
     wake_futex(reinterpret_cast<NativeIoDaemonState*>(handle));
+    return 0;
+}
+
+AYAKA_API int32_t ayaka_io_daemon_set_verify_crc(void* handle, int32_t enabled) {
+    if (!handle) {
+        return -1;
+    }
+    NativeIoDaemonState* st = reinterpret_cast<NativeIoDaemonState*>(handle);
+    st->verify_crc.store(enabled != 0, std::memory_order_release);
     return 0;
 }
 

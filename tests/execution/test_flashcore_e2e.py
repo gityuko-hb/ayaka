@@ -653,3 +653,130 @@ def test_flashcore_engine_wiring_dense_over_vram_eviction(tmp_path: Path) -> Non
         assert st.daemon_stats.total_pages_read > 0, "Expected real NVMe SuperPage reads!"
     finally:
         mgr.close()
+
+
+@pytest.mark.gpu
+def test_flashcore_pager_verify_crc_live_read_and_calibrate(tmp_path: Path) -> None:
+    """FlashCorePager(verify_crc=True) calibrates cleanly and flags corrupted live NVMe reads."""
+    import ctypes
+
+    import torch
+
+    from ayaka.kvcache.io_link import NativeIoDaemon
+    from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+    if not torch.cuda.is_available() or not cuda_kernels.is_available():
+        pytest.skip("CUDA + native kernels required")
+
+    torch.manual_seed(99)
+    device = torch.device("cuda")
+    num_layers, num_heads, num_kv_heads, head_dim = 2, 8, 2, 128
+    block_size, sink_blocks, window_blocks, num_sealed = 16, 1, 1, 8
+    total_blocks = sink_blocks + num_sealed + window_blocks
+    kv_len = total_blocks * block_size
+    scale = 1.0 / math.sqrt(head_dim)
+
+    spec = SealKVSpec(
+        num_layers=num_layers,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        dtype=DType.BF16,
+        layout=KVLayoutKind.NHD,
+        codec=SEALKV_K4V2_CODEC,
+        sink_blocks=sink_blocks,
+        window_blocks=window_blocks,
+    )
+    pool = SealKVPool(
+        spec,
+        num_raw_blocks=total_blocks + 4,
+        num_sealed_blocks=num_sealed + 4,
+        device=device,
+    )
+    cfg = _base_model_cfg(
+        architecture="Qwen3_5ForCausalLM",
+        num_layers=8,
+        num_attention_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        layer_types=tuple(
+            "full_attention" if i in (3, 7) else "linear_attention" for i in range(8)
+        ),
+    )
+    schedule = LookaheadSchedule.from_model_config(cfg)
+    arena_path = tmp_path / "flashcore_crc.arena"
+    pager = FlashCorePager(
+        pool,
+        schedule=schedule,
+        arena_path=arena_path,
+        arena_bytes=4 * 1024 * 1024,
+        max_batch=1,
+        max_blocks=32,
+        top_k_blocks=num_sealed,
+        slots_per_bank=16,
+        index_per_kv_head=True,
+        rope_dim=0,
+        verify_crc=True,
+    )
+    try:
+        assert pager.verify_crc is True
+        assert pager.daemon.verify_crc is True
+
+        raw_ids = list(range(1, total_blocks + 1))
+        for li in range(num_layers):
+            buf = pool.buffers(li)
+            buf.raw_k[1 : total_blocks + 1].normal_(0.0, 0.25)
+            buf.raw_v[1 : total_blocks + 1].normal_(0.0, 0.25)
+        src_raw = torch.tensor(
+            raw_ids[sink_blocks : sink_blocks + num_sealed], dtype=torch.int32, device=device
+        )
+        dst_sealed = torch.arange(1, num_sealed + 1, dtype=torch.int32, device=device)
+        pool.seal_blocks_all_layers(src_raw, dst_sealed)
+
+        spilled = [1, 3, 5, 7]
+        offs = pager.spill_sealed_blocks_batch(0, spilled, drain=True)
+        assert all(pager.verify_spilled_block(0, sid) for sid in spilled)
+
+        # Synthetic zero-page calibration probe must not trigger false CRC errors.
+        pager.calibrate_targets()
+        assert pager.daemon.verify_crc is True
+        assert pager.stats().daemon_stats.total_errors == 0
+
+        full_row = (
+            raw_ids[:sink_blocks]
+            + [-sid for sid in range(1, num_sealed + 1)]
+            + raw_ids[sink_blocks + num_sealed :]
+        )
+        hbm_row = [0 if (e < 0 and (-e) in spilled) else e for e in full_row]
+        idx_bt = torch.tensor([full_row], dtype=torch.int32, device=device)
+        hbm_bt = torch.tensor([hbm_row], dtype=torch.int32, device=device)
+        kv_lens = torch.tensor([kv_len], dtype=torch.int32, device=device)
+        q = torch.randn(1, num_heads, head_dim, device=device, dtype=torch.bfloat16) * 0.5
+        out = torch.empty_like(q)
+
+        pager.wake()
+        pager.emit_lookahead(0, q, idx_bt, hbm_bt, kv_lens, top_k=num_sealed)
+        pager.attend_layer(0, q, hbm_bt, kv_lens, out, scale=scale, top_k=num_sealed)
+        torch.cuda.synchronize(device)
+        assert pager.stats().daemon_stats.total_errors == 0
+
+        # Flip 1 bit in spilled block 1 on disk -> live decode read must detect CRC mismatch.
+        with arena_path.open("r+b") as fh:
+            fh.seek(offs[0] + 128)
+            orig = fh.read(1)
+            fh.seek(offs[0] + 128)
+            fh.write(bytes([orig[0] ^ 0x01]))
+        assert pager.verify_spilled_block(0, spilled[0]) is False
+
+        pager.emit_lookahead(0, q, idx_bt, hbm_bt, kv_lens, top_k=num_sealed)
+        pager.attend_layer(0, q, hbm_bt, kv_lens, out, scale=scale, top_k=num_sealed)
+        torch.cuda.synchronize(device)
+
+        db0_err = ctypes.c_int32(
+            ctypes.c_uint32.from_address(
+                pager.daemon.doorbells_host_ptr + 0 * NativeIoDaemon.DOORBELL_STRIDE_BYTES + 8
+            ).value
+        ).value
+        assert db0_err == -74
+        assert pager.stats().daemon_stats.total_errors >= 1
+    finally:
+        pager.close()

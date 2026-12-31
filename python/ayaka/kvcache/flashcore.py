@@ -321,6 +321,7 @@ class FlashCorePager:
             ring=self._ring,
             queue_depth=queue_depth,
             pin_core=pin_core,
+            verify_crc=self._verify_crc,
         )
 
         # Arena append-only circular cursor & per-layer BLAKE2b Seal-Once dedup index
@@ -501,6 +502,11 @@ class FlashCorePager:
     @property
     def max_persistent_blocks(self) -> int:
         return self._max_persistent_blocks
+
+    @property
+    def verify_crc(self) -> bool:
+        """Whether live SuperPageV2 reads verify hardware CRC32C footers."""
+        return self._verify_crc
 
     def is_paged_layer(self, layer_id: int) -> bool:
         """Return True iff ``layer_id`` is actively paged with a valid ``L - d`` trigger."""
@@ -727,15 +733,22 @@ class FlashCorePager:
                 ctypes.c_uint64.from_address(cmd_addr + 8 + i * 8).value = off
                 ctypes.c_uint32.from_address(cmd_addr + 8 + 4096 + i * 4).value = i
             stream = int(torch.cuda.current_stream(self._device).cuda_stream)
-            torch.cuda.synchronize(self._device)
-            t0 = time.perf_counter()
-            iters = 4
-            for _ in range(iters):
-                self._daemon.stream_signal_req(0, stream)
-                self._daemon.stream_wait_and_rearm(0, stream)
-            torch.cuda.synchronize(self._device)
-            elapsed = max(time.perf_counter() - t0, 1e-6)
-            measured_bw_bytes_s = (iters * n_probe * self._superpage_bytes) / elapsed
+            restore_crc = self._verify_crc
+            if restore_crc:
+                self._daemon.set_verify_crc(False)
+            try:
+                torch.cuda.synchronize(self._device)
+                t0 = time.perf_counter()
+                iters = 4
+                for _ in range(iters):
+                    self._daemon.stream_signal_req(0, stream)
+                    self._daemon.stream_wait_and_rearm(0, stream)
+                torch.cuda.synchronize(self._device)
+                elapsed = max(time.perf_counter() - t0, 1e-6)
+                measured_bw_bytes_s = (iters * n_probe * self._superpage_bytes) / elapsed
+            finally:
+                if restore_crc:
+                    self._daemon.set_verify_crc(True)
 
         eff_bw = min(measured_bw_bytes_s, pcie_bw_gbps * 1e9)
         for li in range(self._num_pool_layers):

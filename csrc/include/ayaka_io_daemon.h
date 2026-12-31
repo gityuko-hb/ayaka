@@ -89,6 +89,9 @@ AYAKA_API int32_t ayaka_io_daemon_destroy(void* handle);
 /* Wake the daemon from deep idle (WaitOnAddress / futex) at step start. */
 AYAKA_API int32_t ayaka_io_daemon_wake(void* handle);
 
+/* Enable or disable live-read SuperPageV2 footer + CRC32C verification (0 = off, non-zero = on). */
+AYAKA_API int32_t ayaka_io_daemon_set_verify_crc(void* handle, int32_t enabled);
+
 /* Return fixed UVA host & device pointers to the per-layer doorbells[num_layers] and cmds[num_layers]. */
 AYAKA_API int32_t ayaka_io_daemon_get_ptrs(
     void* handle,
