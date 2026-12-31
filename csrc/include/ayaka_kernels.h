@@ -740,6 +740,48 @@ AYAKA_API int32_t ayaka_sealkv_paged_ragged_attention(
     void* stream
 );
 
+/* The same attention on Tensor Cores: neighbouring rows, and the query heads that share a key/value head, decode a
+ * sealed block once together. BF16 and FP16 only, anything else is handed to ayaka_sealkv_paged_ragged_attention.
+ * The scratch memory works as for ayaka_paged_ragged_attention_ex, and both may use the same. */
+AYAKA_API int64_t ayaka_sealkv_paged_ragged_workspace_bytes(
+    int32_t total_rows,
+    int32_t num_requests,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t dtype,
+    int64_t* counter_bytes
+);
+AYAKA_API int32_t ayaka_sealkv_paged_ragged_attention_ex(
+    const void* q,
+    const void* raw_k,
+    const void* raw_v,
+    const uint8_t* sealed_k,
+    const uint8_t* sealed_v,
+    const float* signs,
+    const int32_t* block_table,
+    const int32_t* kv_lengths,
+    const int32_t* request_of_row,
+    const int32_t* row_positions,
+    const float* sinks,
+    void* out,
+    int32_t total_rows,
+    int32_t num_requests,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t max_blocks,
+    int32_t raw_layout,
+    int32_t dtype,
+    int32_t k_bits,
+    int32_t v_bits,
+    float scale,
+    int32_t window_size,
+    void* workspace,
+    int64_t workspace_bytes,
+    void* stream
+);
+
 /* Universal-SM 3-bit LUT-3 (W3A16) weight-only linear GEMM/GEMV.
  * x:          [M, K] in compute dtype (BF16/FP16/FP32)
  * qweight:    [N, (K / 32) * 3] int32 (32 3-bit indices packed per 3 uint32 words)

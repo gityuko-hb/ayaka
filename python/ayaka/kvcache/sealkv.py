@@ -2073,14 +2073,19 @@ class SealKVPool:
     ) -> None:
         """Run fused ragged PREFILL/VERIFY/MIXED attention directly over mixed Raw + Sealed VRAM.
 
-        The fused kernel decodes a sealed block again for every query row. A long chunk has
+        The fused kernel decodes a sealed block again for every few rows. A long chunk has
         hundreds of rows over the same blocks, so with ``unseal`` the blocks are decoded once
-        into scratch and a dense kernel runs over them.
+        into scratch and a kernel for raw blocks runs over them. The requests of a mixed step that
+        only decode are not in ``unseal``: they are at the end and go to :meth:`decode_attend`.
         """
         buf = self.buffers(layer_id)
         if q.device.type == "cuda":
             from ayaka.ops.backends.cuda import kernels as cuda_kernels
-            from ayaka.ops.backends.cuda._prefill import fits_sdpa, prefill_sdpa
+            from ayaka.ops.backends.cuda._prefill import (
+                decodes_at_the_end,
+                fits_sdpa,
+                prefill_sdpa,
+            )
 
             if cuda_kernels.is_available() and (
                 not self._spec.paired or cuda_kernels.has_sealkv_pairs()
@@ -2096,18 +2101,34 @@ class SealKVPool:
                     if sinks is not None and sinks.dtype != torch.float32
                     else (sinks.contiguous() if sinks is not None else None)
                 )
+                if decodes := decodes_at_the_end(host_rows):
+                    rows = int(q_c.shape[0]) - decodes
+                    self.decode_attend(
+                        layer_id,
+                        q_c[rows:],
+                        bt[-decodes:],
+                        lens[-decodes:],
+                        out[rows:],
+                        scale=scale,
+                        window=window,
+                        sinks=sinks,
+                    )
+                    q_c, out = q_c[:rows], out[:rows]
+                    req_row, pos = req_row[:rows], pos[:rows]
+                    bt, lens = bt[:-decodes], lens[:-decodes]
+                    host_rows = host_rows[:-decodes] if host_rows else None
+                    host_lengths = host_lengths[:-decodes] if host_lengths else None
                 nhd = buf.layout is KVLayoutKind.NHD
                 raw_k = buf.raw_k if nhd else buf.raw_k.permute(0, 2, 1, 3)
                 raw_v = buf.raw_v if nhd else buf.raw_v.permute(0, 2, 1, 3)
+                plain = q_c.dtype in (torch.float16, torch.bfloat16) and q_c.dtype == raw_k.dtype
+                dense: tuple[tuple[int, ...], tuple[int, ...]] | None = None
                 if (
-                    (not has_sealed or not self._sphere_blocks or unseal is not None)
+                    plain
                     and sinks_f32 is None
                     and window is None
-                    and q_c.dtype in (torch.float16, torch.bfloat16)
-                    and q_c.dtype == raw_k.dtype
                     and host_rows is not None
                     and host_lengths is not None
-                    and (not has_sealed or (unseal is not None and unseal.fits(raw_k)))
                     and fits_sdpa(
                         host_rows,
                         host_lengths,
@@ -2117,27 +2138,46 @@ class SealKVPool:
                         SEALKV_BLOCK_SIZE,
                     )
                 ):
-                    table = bt
-                    if unseal is not None:
-                        raw_k = raw_k.index_select(0, unseal.raw)
-                        raw_v = raw_v.index_select(0, unseal.raw)
-                        table = unseal.table
-                        for sealed, target, bits in (
-                            (buf.sealed_k, raw_k, buf.k_bits),
-                            (buf.sealed_v, raw_v, buf.v_bits),
-                        ):
-                            cuda_kernels.sealkv_unseal_blocks(
-                                sealed,
-                                buf.signs,
-                                unseal.source,
-                                unseal.target,
-                                target,
-                                layout=KVLayoutKind.NHD,
-                                bits=self._spec.native_format(bits),
-                            )
-                    prefill_sdpa(
-                        q_c, raw_k, raw_v, table, host_rows, host_lengths, out, scale=scale
+                    dense = host_rows, host_lengths
+                tiles = plain and cuda_kernels.has_ragged_tiles()
+                if has_sealed and unseal is not None and unseal.fits(raw_k) and (tiles or dense):
+                    raw_k = raw_k.index_select(0, unseal.raw)
+                    raw_v = raw_v.index_select(0, unseal.raw)
+                    for sealed, target, bits in (
+                        (buf.sealed_k, raw_k, buf.k_bits),
+                        (buf.sealed_v, raw_v, buf.v_bits),
+                    ):
+                        cuda_kernels.sealkv_unseal_blocks(
+                            sealed,
+                            buf.signs,
+                            unseal.source,
+                            unseal.target,
+                            target,
+                            layout=KVLayoutKind.NHD,
+                            bits=self._spec.native_format(bits),
+                        )
+                    if dense is not None and not tiles:
+                        prefill_sdpa(q_c, raw_k, raw_v, unseal.table, *dense, out, scale=scale)
+                        return
+                    cuda_kernels.paged_ragged_attention(
+                        q_c,
+                        raw_k,
+                        raw_v,
+                        unseal.table,
+                        lens,
+                        req_row,
+                        pos,
+                        out,
+                        block_size=SEALKV_BLOCK_SIZE,
+                        layout=KVLayoutKind.NHD,
+                        is_fp8=False,
+                        scale=scale,
+                        window=window,
+                        sinks=sinks_f32,
                     )
+                    return
+                if dense is not None and not has_sealed:
+                    prefill_sdpa(q_c, raw_k, raw_v, bt, *dense, out, scale=scale)
                     return
                 if not has_sealed:
                     # Fresh prefill has zero sealed blocks: bypass WHT overhead completely.
@@ -2160,12 +2200,13 @@ class SealKVPool:
                         sinks=sinks_f32,
                     )
                     return
-                if (
+                ranked = bool(
                     self._sphere_blocks
                     and bt.size(1) > self._sphere_blocks
                     and q_c.size(0) <= bt.size(0) * 8
                     and q_c.size(0) * bt.size(1) <= 2**22
-                ):
+                )
+                if ranked:
                     lens = torch.minimum(lens.index_select(0, req_row), pos + 1)
                     bt = self._rank_sealed(layer_id, buf, q_c, bt, lens, req_row)
                     req_row = torch.arange(q_c.size(0), device=q_c.device, dtype=torch.int32)
@@ -2187,6 +2228,7 @@ class SealKVPool:
                     scale=scale,
                     window=window,
                     sinks=sinks_f32,
+                    shared_blocks=not ranked,
                 )
                 return
 

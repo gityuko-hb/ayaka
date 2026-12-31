@@ -2381,6 +2381,20 @@ class SealKVSessionManager:
         graph_bufs.row_positions[:bucket].copy_(h_pos, non_blocking=True)
         graph_bufs.slot_mapping[:bucket].copy_(h_slot, non_blocking=True)
 
+    def _unseal_plan(
+        self, blocks: Sequence[Sequence[int]], host_rows: tuple[int, ...] | None
+    ) -> SealKVUnsealPlan | None:
+        """Decode the sealed blocks of a chunk once, if enough rows read them to pay for it."""
+        if max(host_rows or (0,)) < _UNSEAL_ROWS:
+            return None
+        from ayaka.ops.backends.cuda import kernels
+        from ayaka.ops.backends.cuda._prefill import decodes_at_the_end
+
+        if max(host_rows or (0,)) < _UNSEAL_ROWS_FOR_SDPA and not kernels.has_ragged_tiles():
+            return None
+        decodes = decodes_at_the_end(host_rows)
+        return SealKVUnsealPlan.of(blocks[: len(blocks) - decodes], self._pool.device)
+
     def make_step_view(
         self,
         request_ids: Sequence[str],
@@ -2439,11 +2453,7 @@ class SealKVSessionManager:
             has_sealed=has_sealed,
             host_rows=host_rows,
             host_lengths=tuple(int(v) for v in kv_lengths),
-            unseal=(
-                SealKVUnsealPlan.of(rows, self._pool.device)
-                if has_sealed and not is_decode and max(host_rows or (0,)) >= 512
-                else None
-            ),
+            unseal=None if is_decode or not has_sealed else self._unseal_plan(rows, host_rows),
             index_block_table=idx_bt,
             flashcore_pager=self._flashcore_pager,
             flashcore_active=flashcore_active and is_decode and self._flashcore_pager is not None,
@@ -2453,6 +2463,10 @@ class SealKVSessionManager:
         )
 
 
+#: Rows of a chunk from which its sealed blocks are decoded once into scratch: with the Tensor Core
+#: kernel, and with SDPA, which :func:`~ayaka.ops.backends.cuda._prefill.fits_sdpa` limits as well.
+_UNSEAL_ROWS: Final = 128
+_UNSEAL_ROWS_FOR_SDPA: Final = 512
 #: Blocks of one :class:`_KVTile`. It bounds the FP32 copy of the keys and values of a step.
 _TILE_BLOCKS: Final = 64
 #: Query rows scored at once against one tile, or against the cold groups of their request.

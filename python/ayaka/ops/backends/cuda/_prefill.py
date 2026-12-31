@@ -15,6 +15,17 @@ _MAX_SCRATCH = 256 * 1024**2
 _MIN_ROWS = 512
 
 
+def decodes_at_the_end(host_rows: tuple[int, ...] | None) -> int:
+    """How many requests at the end of a step have one row, after a longer one.
+
+    A mixed step ends with the rows of decoding requests. They share no keys with their neighbours,
+    so the decode kernel is the better one for them.
+    """
+    if host_rows is None or max(host_rows, default=0) < 2:
+        return 0
+    return next(count for count, rows in enumerate(reversed(host_rows)) if rows != 1)
+
+
 def _rows_at_once(
     count: int, length: int, heads: int, kv_heads: int, width: int, block_size: int
 ) -> int:

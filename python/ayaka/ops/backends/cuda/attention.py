@@ -16,7 +16,7 @@ import torch
 from ayaka.core.errors import BackendError
 from ayaka.core.types import ForwardMode
 from ayaka.ops.attention import AttentionMetadata
-from ayaka.ops.backends.cuda._prefill import fits_sdpa, prefill_sdpa
+from ayaka.ops.backends.cuda._prefill import decodes_at_the_end, fits_sdpa, prefill_sdpa
 from ayaka.ops.backends.cuda.kernels import (
     build_decode_metadata_gpu,
     paged_decode_splitkv,
@@ -329,8 +329,9 @@ def attend(
         )
         return
 
-    # The rows of decoding requests at the end of a mixed step share no keys with their neighbours.
-    decodes = _decodes_at_the_end(meta)
+    decodes = 0
+    if meta.mode is ForwardMode.MIXED and isinstance(meta.plan, CudaAttentionPlan):
+        decodes = decodes_at_the_end(meta.plan.host_rows)
     rows = int(q_c.shape[0]) - decodes
     if decodes:
         _attend_decode(
@@ -400,14 +401,6 @@ def _attend_decode(
         partial_l=pl,
         counters=cnt,
     )
-
-
-def _decodes_at_the_end(meta: AttentionMetadata) -> int:
-    """How many requests at the end of a planned mixed step have one row, after a longer one."""
-    rows = meta.plan.host_rows if isinstance(meta.plan, CudaAttentionPlan) else None
-    if meta.mode is not ForwardMode.MIXED or rows is None or max(rows, default=0) < 2:
-        return 0
-    return next(count for count, n in enumerate(reversed(rows)) if n != 1)
 
 
 def decode_bucket_compatible(batch: int, bucket: int) -> bool:

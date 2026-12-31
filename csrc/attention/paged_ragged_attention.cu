@@ -258,15 +258,16 @@ using ayaka::ragged::TilePlan;
 
 template <typename T, bool IS_FP8, int HEAD_DIM>
 void launch_tiles(const TileArgs& args, const TilePlan& plan, cudaStream_t stream) {
+    using Cache = std::conditional_t<IS_FP8, ayaka::ragged::Fp8Cache, ayaka::ragged::RawCache<T>>;
     const dim3 grid(plan.row_tiles, plan.kv_tiles, plan.splits);
     if (plan.warps == 1) {
         if constexpr (HEAD_DIM <= 192) {
-            ayaka::ragged::paged_ragged_tile_kernel<T, IS_FP8, HEAD_DIM, 1><<<grid, 32, 0, stream>>>(args);
+            ayaka::ragged::paged_ragged_tile_kernel<T, Cache, HEAD_DIM, 1><<<grid, 32, 0, stream>>>(args);
         }
     } else if (plan.warps == 2) {
-        ayaka::ragged::paged_ragged_tile_kernel<T, IS_FP8, HEAD_DIM, 2><<<grid, 64, 0, stream>>>(args);
+        ayaka::ragged::paged_ragged_tile_kernel<T, Cache, HEAD_DIM, 2><<<grid, 64, 0, stream>>>(args);
     } else {
-        ayaka::ragged::paged_ragged_tile_kernel<T, IS_FP8, HEAD_DIM, 4><<<grid, 128, 0, stream>>>(args);
+        ayaka::ragged::paged_ragged_tile_kernel<T, Cache, HEAD_DIM, 4><<<grid, 128, 0, stream>>>(args);
     }
 }
 
@@ -362,14 +363,10 @@ AYAKA_API int64_t ayaka_paged_ragged_workspace_bytes(
         return 0;
     }
     const TilePlan plan = ayaka::ragged::plan_tiles(total_rows, num_requests, num_heads, num_kv_heads, head_dim);
-    if (plan.splits == 1) {
-        return 0;
-    }
     if (counter_bytes != nullptr) {
         *counter_bytes = ayaka::ragged::split_counter_bytes();
     }
-    const int64_t blocks = static_cast<int64_t>(plan.row_tiles) * plan.kv_tiles * plan.splits;
-    return ayaka::ragged::split_counter_bytes() + blocks * plan.warps * 32 * (head_dim / 8 + 1) * sizeof(float4);
+    return ayaka::ragged::workspace_bytes(plan, head_dim);
 }
 
 AYAKA_API int32_t ayaka_paged_ragged_attention_ex(
@@ -414,11 +411,6 @@ AYAKA_API int32_t ayaka_paged_ragged_attention_ex(
         return -1;
     }
     TilePlan plan = ayaka::ragged::plan_tiles(total_rows, num_requests, num_heads, num_kv_heads, head_dim);
-    const int64_t needed = ayaka_paged_ragged_workspace_bytes(
-        total_rows, num_requests, num_heads, num_kv_heads, head_dim, block_size, dtype, nullptr);
-    if (workspace == nullptr || workspace_bytes < needed) {
-        plan.splits = 1;
-    }
     int block_shift = -1;
     for (int s = 0; s < 31; ++s) {
         if (block_size == 1 << s) {
@@ -436,21 +428,16 @@ AYAKA_API int32_t ayaka_paged_ragged_attention_ex(
     args.row_positions = row_positions;
     args.sinks = sinks;
     args.out = out;
-    if (plan.splits > 1) {
-        args.counters = static_cast<int32_t*>(workspace);
-        args.sums = reinterpret_cast<float4*>(static_cast<uint8_t*>(workspace) + ayaka::ragged::split_counter_bytes());
-    }
     args.total_rows = total_rows;
     args.num_heads = num_heads;
     args.num_kv_heads = num_kv_heads;
     args.max_blocks = max_blocks;
     args.layout = layout;
+    args.dtype = dtype;
     args.block_size = block_size;
     args.block_shift = block_shift;
     args.window_size = window_size;
-    args.tile_heads = plan.tile_heads;
-    args.tile_rows = plan.tile_rows;
-    args.splits = plan.splits;
+    ayaka::ragged::apply_plan(args, plan, head_dim, workspace, workspace_bytes);
     args.k_factor = is_fp8_cache ? scale * k_scale * fp8 : scale;
     args.v_factor = is_fp8_cache ? v_scale * fp8 : 1.0f;
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
