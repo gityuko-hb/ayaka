@@ -7,6 +7,11 @@ events; the table gives the median over the rounds and the quartiles. A long pro
 every burst, so the launches are queued before the first one starts: otherwise a small kernel would
 be timed at the pace of Python, about 20 us a launch, which is not what a CUDA graph pays.
 
+The launches of a burst go around copies of the weight, up to 256 MB together, because a model does
+not fit into the L2 cache either: with one copy a small weight is read from L2 and every kernel
+looks faster than it is in decode. The long product before a burst also clears L2. ``--one-weight``
+measures the cached case.
+
 ``cublas`` is the dense product of the same shape in BF16. ``triton`` runs where Ayaka would use it,
 from 5 rows on. A ``-moe`` format times both launches of the indexed experts: ``N`` is the inner
 width, ``K`` the hidden width, and every row is a route. ``difference`` is the largest difference of
@@ -45,6 +50,9 @@ SHAPES = "6144x4096,4096x4096,24576x4096,4096x12288,2048x1024,6144x1024,1024x307
 MOE_SHAPES = "768x2048"
 MOE_SLOTS = 9
 GROUP = 128
+#: Bytes of weights a burst reads before it comes back to the first one. L2 is 48 MB on an L4.
+COLD_BYTES = 256 * 2**20
+BITS = {"bf16": 16, "fp8": 8, "lut2": 2, "lut3": 3}  # the others take 4
 DTYPE = torch.bfloat16
 
 type Launch = Callable[[torch.Tensor, torch.Tensor], object]
@@ -179,19 +187,24 @@ class _Blocker:
 
 
 def _burst(
-    launch: Launch, x: torch.Tensor, out: torch.Tensor, count: int, blocker: _Blocker
+    launches: list[Launch], x: torch.Tensor, out: torch.Tensor, count: int, blocker: _Blocker
 ) -> float:
     """Microseconds of GPU time per launch."""
     start, stop = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
     blocker()
     start.record()
-    for _ in range(count):
-        launch(x, out)
+    for turn in range(count):
+        launches[turn % len(launches)](x, out)
     stop.record()
     if start.query():
         raise SystemExit("the burst was not queued in time: use a smaller --burst")
     stop.synchronize()
     return start.elapsed_time(stop) * 1000 / count
+
+
+def _dense(n: int, k: int) -> Launch:
+    weight = torch.randn(n, k, dtype=DTYPE, device="cuda")
+    return lambda x, out: torch.mm(x, weight.t(), out=out)
 
 
 def _case(
@@ -204,37 +217,46 @@ def _case(
     args: argparse.Namespace,
 ) -> dict[str, Any]:
     moe = name.endswith("-moe")
-    native, triton = (_moe_format(name, n, k, rows), None) if moe else _format(name, n, k)
+    size = n * k * BITS.get(name.removesuffix("-moe"), 4) // 8
+    # The experts are 3 N x K weights each, and every route reads another one.
+    size *= 3 * min(rows, MOE_SLOTS - 1) if moe else 1
+    copies = 1 if args.one_weight else min(args.burst, -(-COLD_BYTES // size))
+    pairs = [
+        (_moe_format(name, n, k, rows), None) if moe else _format(name, n, k) for _ in range(copies)
+    ]
+    native = [pair[0] for pair in pairs]
+    triton = [pair[1] for pair in pairs if pair[1] is not None]
     x = torch.randn(rows, k, dtype=DTYPE, device="cuda")
     out = torch.empty(rows, k if moe else n, dtype=DTYPE, device="cuda")
-    variants: dict[str, tuple[_Library | None, Launch]] = {}
+    variants: dict[str, tuple[_Library | None, list[Launch]]] = {}
     results: dict[str, torch.Tensor] = {}
     for library in libraries:
         library.use()
-        if native(x, out) is False:
+        if native[0](x, out) is False:
             continue  # this library has no kernel for the case
         results[library.label] = out.float().clone()
         variants[library.label] = (library, native)
     if args.compare and not moe:
-        dense = torch.randn(n, k, dtype=DTYPE, device="cuda")
-        variants["cublas"] = (None, lambda x, out: torch.mm(x, dense.t(), out=out))
-        if triton is not None and rows > 4:
+        dense_copies = 1 if args.one_weight else min(args.burst, -(-COLD_BYTES // (2 * n * k)))
+        variants["cublas"] = (None, [_dense(n, k) for _ in range(dense_copies)])
+        if triton and rows > 4:
             variants["triton"] = (None, triton)
 
-    for library, launch in variants.values():  # the first call of a kernel also loads it
+    for library, launches in variants.values():  # the first call of a kernel also loads it
         if library is not None:
             library.use()
-        launch(x, out)
+        launches[0](x, out)
     torch.cuda.synchronize()
     times: dict[str, list[float]] = {label: [] for label in variants}
     for turn in range(-args.warmup, args.rounds):
-        for label, (library, launch) in variants.items():
+        for label, (library, launches) in variants.items():
             if library is not None:
                 library.use()
-            took = _burst(launch, x, out, args.burst, blocker)
+            took = _burst(launches, x, out, args.burst, blocker)
             if turn >= 0:
                 times[label].append(took)
-    row: dict[str, Any] = {"format": name, "n": n, "k": k, "rows": rows, "variants": {}}
+    row: dict[str, Any] = {"format": name, "n": n, "k": k, "rows": rows, "copies": copies}
+    row["variants"] = {}
     first = next(iter(results.values()), None)
     for label, values in times.items():
         low, median, high = statistics.quantiles(values, n=4)
@@ -268,6 +290,7 @@ def main() -> None:
     parser.add_argument("--rounds", type=int, default=11)
     parser.add_argument("--burst", type=int, default=20, help="launches per round")
     parser.add_argument("--warmup", type=int, default=2, help="rounds that are not counted")
+    parser.add_argument("--one-weight", action="store_true", help="let small weights stay in L2")
     parser.add_argument("--compare", action="store_true", help="also time cuBLAS and Triton")
     parser.add_argument("--out")
     args = parser.parse_args()
