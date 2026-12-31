@@ -2085,6 +2085,7 @@ class SealKVPool:
                 decodes_at_the_end,
                 fits_sdpa,
                 prefill_sdpa,
+                sdpa_beats_tiles,
             )
 
             if cuda_kernels.is_available() and (
@@ -2176,7 +2177,11 @@ class SealKVPool:
                         sinks=sinks_f32,
                     )
                     return
-                if dense is not None and not has_sealed:
+                if (
+                    dense is not None
+                    and not has_sealed
+                    and (not tiles or sdpa_beats_tiles(*dense, q_c.shape[2]))
+                ):
                     prefill_sdpa(q_c, raw_k, raw_v, bt, *dense, out, scale=scale)
                     return
                 if not has_sealed:

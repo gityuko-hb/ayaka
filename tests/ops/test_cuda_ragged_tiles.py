@@ -299,3 +299,54 @@ def test_a_mixed_step_sends_its_decode_rows_to_the_decode_kernel(
     )
     assert decoded == [2]
     torch.testing.assert_close(out.float(), step.expected(), rtol=1.2e-2, atol=1.2e-2)
+
+
+@pytest.mark.parametrize(
+    ("rows", "lengths", "dim", "gathers"),
+    [
+        ((600,), (900,), 128, False),  # a chunk after cached context
+        ((600, 700), (600, 700), 128, False),
+        ((4096,), (4096,), 128, False),
+        ((4096,), (4096,), 64, True),
+        ((8192,), (8192,), 128, True),
+        ((8192,), (8200,), 128, False),
+    ],
+)
+def test_only_long_fresh_prompts_gather_their_keys(
+    rows: tuple[int, ...],
+    lengths: tuple[int, ...],
+    dim: int,
+    gathers: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ayaka.core.types import ForwardMode
+    from ayaka.ops.backends.cuda import attention
+    from ayaka.ops.kvcache import RAW_CODEC, KVBuffers
+
+    _kernels()
+    step = _step(tuple(zip(rows, lengths, strict=True)), heads=2, kv_heads=1, dim=dim)
+    counts, cached = (torch.tensor(values, dtype=torch.int32) for values in (rows, lengths))
+    meta = attention.plan_with_mirrors(
+        ForwardMode.PREFILL,
+        counts.cuda(),
+        cached.cuda(),
+        step.table,
+        16,
+        host_inputs=(counts, cached, step.table.cpu()),
+    )
+    used: list[str] = []
+    for name in ("prefill_sdpa", "paged_ragged_attention"):
+        call = getattr(attention, name)
+
+        def spy(*args: Any, _name: str = name, _call: Any = call, **named: Any) -> None:
+            used.append(_name)
+            _call(*args, **named)
+
+        monkeypatch.setattr(attention, name, spy)
+    buffers = KVBuffers(k=step.keys, v=step.values, layout=step.options["layout"], codec=RAW_CODEC)
+    out = torch.empty_like(step.q)
+    attention.attend(step.q, buffers, meta, out, scale=step.options["scale"])
+    assert used == ["prefill_sdpa" if gathers else "paged_ragged_attention"]
+    tiled = torch.empty_like(out)
+    step.run(_kernels(), tiled)
+    torch.testing.assert_close(out.float(), tiled.float(), rtol=1.2e-2, atol=1.2e-2)

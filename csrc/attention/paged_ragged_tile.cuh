@@ -663,12 +663,14 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
                 s = seen ? s * a.k_factor : -FLT_MAX;
                 top[slot] = fmaxf(top[slot], s);
             }
+            bool risen = false;
             float keep[2];
             float sum[2] = {0.0f, 0.0f};
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 top[i] = quad_max(top[i]);
                 keep[i] = __expf(m[i] - top[i]);
+                risen |= m[i] != top[i];
                 m[i] = top[i];
             }
             uint32_t w[4];
@@ -685,9 +687,11 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
             for (int i = 0; i < 2; ++i) {
                 l[i] = l[i] * keep[i] + quad_sum(sum[i]);
             }
-            #pragma unroll
-            for (int i = 0; i < kGroups * 4; ++i) {
-                o[i / 4][i % 4] *= keep[(i >> 1) & 1];
+            if (__any_sync(0xFFFFFFFFu, risen)) {  // after some stages that is rare, and a factor of 1 changes nothing
+                #pragma unroll
+                for (int i = 0; i < kGroups * 4; ++i) {
+                    o[i / 4][i % 4] *= keep[(i >> 1) & 1];
+                }
             }
 
             const int line = (lane & 7) + ((lane >> 3) & 1) * 8;

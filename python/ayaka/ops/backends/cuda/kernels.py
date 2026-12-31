@@ -2725,10 +2725,14 @@ def flashcore_promote_uva_slots(
         raise BackendError(f"ayaka_flashcore_promote_uva_slots failed with status {rc}")
 
 
-def has_ragged_tiles() -> bool:
-    """Whether steps with several rows run on Tensor Cores, over raw and over sealed blocks."""
+def has_ragged_tiles(block_size: int = 16) -> bool:
+    """Whether BF16 and FP16 steps with several rows run on Tensor Cores, raw blocks and sealed."""
     lib = _load_library()
-    return lib is not None and hasattr(lib, "ayaka_sealkv_paged_ragged_attention_ex")
+    return (
+        lib is not None
+        and block_size % 16 == 0
+        and hasattr(lib, "ayaka_sealkv_paged_ragged_attention_ex")
+    )
 
 
 def sealkv_paged_ragged_attention(

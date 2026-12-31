@@ -60,6 +60,16 @@ def fits_sdpa(
     return True
 
 
+def sdpa_beats_tiles(rows: tuple[int, ...], lengths: tuple[int, ...], width: int) -> bool:
+    """Whether fused SDPA is faster than the Tensor Core kernel for paged blocks.
+
+    With cached context SDPA needs a mask, and its kernel for that takes twice as long and more.
+    For fresh prompts both are within a few percent of each other up to these lengths (measured on
+    an L4), and the paged kernel needs no copy of the keys and values.
+    """
+    return rows == lengths and min(rows, default=0) >= (4096 if width <= 64 else 8192)
+
+
 def prefill_sdpa(
     q: torch.Tensor,
     keys: torch.Tensor,
