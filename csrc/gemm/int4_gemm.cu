@@ -57,6 +57,7 @@ struct Int4Weights {
     static constexpr int kTableWords = 0;
     static constexpr WeightLayout kLayout = LAYOUT;
     static constexpr bool kSlowDecode = false;
+    static constexpr bool kStageScale = false;
     static constexpr bool kAligned = true;
 
     const uint32_t* words;  // [n, k / 8], or [k / 8, n] for kColumns

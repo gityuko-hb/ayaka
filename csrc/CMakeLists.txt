@@ -48,6 +48,7 @@ add_library(ayaka_cuda_kernels SHARED
     gemm/mxfp8_gemm.cu
     gemm/nvfp4_gemm.cu
     gemm/fp8_block_gemv.cu
+    gemm/fp8_block_gemm.cu
     gemm/float_gemv.cu
     gemm/int4_gemv.cu
     gemm/int4_gemm.cu

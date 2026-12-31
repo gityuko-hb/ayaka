@@ -15,6 +15,8 @@
  *   kAligned                        whether every stage of every row starts at a multiple of 16 bytes; if not, a
  *                                   stage has to be a multiple of 16 bytes long
  *   kSlowDecode                     whether decoding needs all the warps a tile can have
+ *   kStageScale                     whether stage_scale(s) applies to all weights of a stage. The sum of the stage is
+ *                                   then multiplied by it, and decode leaves it out
  *   lookup<T>(table, tid, threads)  what a thread needs to look weights up. Fills the table first, if there is one
  *   row(n, k0)                      where weight k0 of output row n starts
  *   bytes(count)                    bytes of `count` weights of one row (kRows)
@@ -74,8 +76,11 @@ __global__ void tile_gemm_kernel(
     static_assert(kLineBytes % 16 == 0);
     constexpr int kPitch = kStageK + 8;  // 16 more bytes a row: ldmatrix reads 8 rows from different banks
     constexpr int kLineVecs = kLineBytes / 16;
+    // The lanes of a warp read 8 lines at the same place. With a byte per weight those lie on one bank, unless each
+    // line has 16 spare bytes. Smaller weights share words between lanes and do not gain from it.
+    constexpr int kLinePitch = kLineBytes + (kByRow && Weights::bytes(64) >= 64 ? 16 : 0);
     __shared__ __align__(16) T s_a[STAGES][BM][kPitch];
-    __shared__ __align__(16) uint8_t s_b[STAGES][kLines][kLineBytes];
+    __shared__ __align__(16) uint8_t s_b[STAGES][kLines][kLinePitch];
     __shared__ __align__(16) uint32_t s_table[Weights::kTableWords > 0 ? Weights::kTableWords : 1];
 
     const int tid = threadIdx.x;
@@ -83,8 +88,9 @@ __global__ void tile_gemm_kernel(
     const int lane = tid & 31;
     const int g = lane >> 2;
     const int c = lane & 3;
-    const int row_base = blockIdx.y * BM;
-    const int col_base = blockIdx.x * BN;
+    // Blocks start in the order of x. All rows of y come first, while their weights are still in L2.
+    const int row_base = blockIdx.x * BM;
+    const int col_base = blockIdx.y * BN;
     const int warp_col = warp % Shape::N_WARPS * 8 * N_SUB;
     const int warp_row = warp / Shape::N_WARPS * kWarpRows;
     const int stages = (k + kStageK - 1) / kStageK;
@@ -193,6 +199,7 @@ __global__ void tile_gemm_kernel(
     }
     int buf = 0;
     int next_buf = STAGES - 1;
+    float sum[M_SUB][N_SUB][4];  // of the current stage, if it has a scale of its own
     for (int stage = 0; stage < stages; ++stage) {
         // Stages later than this one stay under way.
         cp_async_wait<STAGES - 2>();
@@ -211,6 +218,13 @@ __global__ void tile_gemm_kernel(
         if (stage + 1 < stages) {
             read_scales(stage + 1, next_scales);
         }
+        float(&acc)[M_SUB][N_SUB][4] = Weights::kStageScale ? sum : d;
+        if constexpr (Weights::kStageScale) {
+            #pragma unroll
+            for (int i = 0; i < M_SUB * N_SUB * 4; ++i) {
+                sum[i / (N_SUB * 4)][i / 4 % N_SUB][i % 4] = 0.0f;
+            }
+        }
 
         #pragma unroll
         for (int step = 0; step < kStageK / 16; ++step) {
@@ -218,7 +232,7 @@ __global__ void tile_gemm_kernel(
             #pragma unroll
             for (int ns = 0; ns < N_SUB; ++ns) {
                 const int col = warp_col + ns * 8 + g;
-                weights.template decode<T, kLineBytes>(
+                weights.template decode<T, kLinePitch>(
                     kByRow ? s_b[buf][col] + shifts[ns] : s_b[buf][0] + col * 4,
                     lookup, scales[ns], step, c, b[ns][0], b[ns][1]
                 );
@@ -232,9 +246,19 @@ __global__ void tile_gemm_kernel(
                 #pragma unroll
                 for (int ns = 0; ns < N_SUB; ++ns) {
                     mma_m16n8k16<T>(
-                        d[ms][ns][0], d[ms][ns][1], d[ms][ns][2], d[ms][ns][3],
+                        acc[ms][ns][0], acc[ms][ns][1], acc[ms][ns][2], acc[ms][ns][3],
                         a[0], a[1], a[2], a[3], b[ns][0], b[ns][1]
                     );
+                }
+            }
+        }
+        if constexpr (Weights::kStageScale) {
+            #pragma unroll
+            for (int ns = 0; ns < N_SUB; ++ns) {
+                const float scale = Weights::stage_scale(scales[ns]);
+                #pragma unroll
+                for (int i = 0; i < M_SUB * 4; ++i) {
+                    d[i / 4][ns][i % 4] = fmaf(sum[i / 4][ns][i % 4], scale, d[i / 4][ns][i % 4]);
                 }
             }
         }
@@ -313,27 +337,39 @@ template <typename Shape, typename Weights, typename T>
 void launch_tile_gemm(
     const T* x, const Weights& weights, const T* bias, T* y, int m, int n, int k, cudaStream_t stream
 ) {
-    const dim3 grid((n + Shape::BN - 1) / Shape::BN, (m + Shape::BM - 1) / Shape::BM);
+    const dim3 grid((m + Shape::BM - 1) / Shape::BM, (n + Shape::BN - 1) / Shape::BN);
     tile_gemm_kernel<Weights, T, Shape><<<grid, Shape::kThreads, 0, stream>>>(
         x, weights, bias, y, m, n, k
     );
 }
 
-// SMs of the current device, asked for once per device.
-inline int sm_count() {
-    static std::atomic<int> known[64];
+// What the choice of a tile shape needs to know about a GPU.
+struct GpuShape {
+    int sms = 1;
+    int shared_bytes = 0;  // of one SM
+};
+
+// The current device, asked for once.
+inline GpuShape gpu_shape() {
+    static std::atomic<uint64_t> known[64];
+    GpuShape gpu;
     int device = 0;
     if (cudaGetDevice(&device) != cudaSuccess || device >= 64) {
-        return 1;
+        return gpu;
     }
-    int count = known[device].load(std::memory_order_relaxed);
-    if (count == 0) {
-        if (cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device) != cudaSuccess || count < 1) {
-            count = 1;
+    uint64_t packed = known[device].load(std::memory_order_relaxed);
+    if (packed == 0) {
+        if (cudaDeviceGetAttribute(&gpu.sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
+            cudaDeviceGetAttribute(&gpu.shared_bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) !=
+                cudaSuccess) {
+            return GpuShape{};
         }
-        known[device].store(count, std::memory_order_relaxed);
+        packed = static_cast<uint64_t>(gpu.sms) << 32 | static_cast<uint32_t>(gpu.shared_bytes);
+        known[device].store(packed, std::memory_order_relaxed);
     }
-    return count;
+    gpu.sms = static_cast<int>(packed >> 32);
+    gpu.shared_bytes = static_cast<int>(packed & 0xFFFFFFFFu);
+    return gpu;
 }
 
 // Launch a tile shape for this product; the thresholds were measured on an L4. `bias` may be null.
@@ -346,7 +382,7 @@ void launch_tiles(
 ) {
     constexpr bool kShortStages = Weights::bytes(64) % 16 == 0;
     const auto tiles = [&](int rows, int columns) { return ((m + rows - 1) / rows) * ((n + columns - 1) / columns); };
-    const int sms = sm_count();
+    const int sms = gpu_shape().sms;
     if (m <= 16) {
         launch_tile_gemm<TileShape<16, 1, 4, 1, 128, 2>>(x, weights, bias, y, m, n, k, stream);
     } else if (m <= 32) {

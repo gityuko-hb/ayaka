@@ -173,7 +173,7 @@ def scaled_linear(
     if can_use_scaled_mm(flat_x, weight, scale, block=block):
         scaled_mm_linear(flat_x, weight, scale, bias, flat_out, input_scale=input_scale)
         return
-    if block == (128, 128) and _native_fp8_decode(flat_x, weight, scale, bias, flat_out):
+    if block == (128, 128) and _native_block_fp8(flat_x, weight, scale, bias, flat_out):
         return
     if flat_x.is_cuda and has_triton():
         from ayaka.ops.backends.triton.fp8_block import (
@@ -200,22 +200,33 @@ def scaled_linear(
         flat_out[:, start:stop] = functional.linear(flat_x, dense, part_bias)
 
 
-def _native_fp8_decode(
+#: Rows up to which a block-FP8 product keeps 16-bit activations. More rows are bound by the Tensor
+#: Cores and not by memory, and those multiply FP8 by FP8 twice as fast (``sm_89``+).
+_EXACT_FP8_ROWS: Final = 32
+
+
+def _native_block_fp8(
     flat_x: torch.Tensor,
     weight: torch.Tensor,
     scale: torch.Tensor,
     bias: torch.Tensor | None,
     flat_out: torch.Tensor,
 ) -> bool:
-    """Run one to four rows on the native library. ``False`` when it cannot take them."""
+    """Run a 128x128 block-FP8 product on the native library. ``False`` when it cannot."""
     if weight.dtype != torch.float8_e4m3fn or flat_x.dtype not in (torch.float16, torch.bfloat16):
         return False
     capability = device_compute_capability(flat_x.device)
-    if capability is None or capability < (8, 0) or not 1 <= flat_x.shape[0] <= 4:
+    if capability is None or capability < (8, 0) or not flat_x.shape[0]:
         return False
     from ayaka.ops.backends.cuda import kernels as cuda_kernels
 
-    return cuda_kernels.fp8_block128_gemv(flat_x, weight, scale, bias, flat_out)
+    rows = int(flat_x.shape[0])
+    if rows <= 4:
+        return cuda_kernels.fp8_block128_gemv(flat_x, weight, scale, bias, flat_out)
+    rounded = rows > _EXACT_FP8_ROWS and capability >= (8, 9)
+    return cuda_kernels.fp8_block128_gemm(
+        flat_x, weight, scale, bias, flat_out, fp8_activations=rounded
+    )
 
 
 def slice_rows(out_features: int, in_features: int, block: tuple[int, int] | None) -> int:

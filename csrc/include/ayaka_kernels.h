@@ -1825,6 +1825,43 @@ AYAKA_API int32_t ayaka_fp8_block128_gemv(
     void* stream
 );
 
+/* The same product for any number of rows, on Tensor Cores. Activations keep their 16 bits. k_dim is a multiple of
+ * 16; x and w are aligned to 16 bytes. Returns -1 for anything else. */
+AYAKA_API int32_t ayaka_fp8_block128_gemm(
+    const void* x,
+    const void* w,
+    const float* scale,
+    const void* bias,
+    void* out,
+    int32_t m_dim,
+    int32_t n_dim,
+    int32_t k_dim,
+    int64_t stride_sn,
+    int64_t stride_sk,
+    int32_t dtype_code,
+    void* stream
+);
+
+/* The same product with activations rounded to FP8 first, for SM 8.9 and newer; the caller checks the device. Every
+ * 128 activations of a row get a scale of their own. k_dim is a multiple of 128. `scratch` holds the rounded
+ * activations: ayaka_fp8_block128_scratch_bytes(m_dim, k_dim) bytes, aligned to 16. Two launches on `stream`. */
+AYAKA_API int64_t ayaka_fp8_block128_scratch_bytes(int32_t m_dim, int32_t k_dim);
+AYAKA_API int32_t ayaka_fp8_block128_gemm_fp8(
+    const void* x,
+    const void* w,
+    const float* scale,
+    const void* bias,
+    void* out,
+    void* scratch,
+    int32_t m_dim,
+    int32_t n_dim,
+    int32_t k_dim,
+    int64_t stride_sn,
+    int64_t stride_sk,
+    int32_t dtype_code,
+    void* stream
+);
+
 AYAKA_API int32_t ayaka_fp8_indexed_moe(
     const void* x,
     const void* gate_up,

@@ -372,6 +372,7 @@ struct Mxfp4Weights {
     static constexpr int kTableWords = 0;
     static constexpr WeightLayout kLayout = kRows;
     static constexpr bool kSlowDecode = true;
+    static constexpr bool kStageScale = false;
     static constexpr bool kAligned = true;
 
     const uint8_t* blocks;

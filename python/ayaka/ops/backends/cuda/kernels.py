@@ -36,6 +36,7 @@ __all__ = [
     "flashcore_update_controllers",
     "float_gemv",
     "float_indexed_moe",
+    "fp8_block128_gemm",
     "fp8_block128_gemv",
     "fp8_channel_gemv",
     "fp8_channel_indexed_moe",
@@ -673,6 +674,43 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         ]
         lib.ayaka_fp8_block128_gemv.restype = c_i32
 
+    if hasattr(lib, "ayaka_fp8_block128_gemm"):
+        lib.ayaka_fp8_block128_gemm.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i64,
+            c_i64,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_fp8_block128_gemm.restype = c_i32
+
+    if hasattr(lib, "ayaka_fp8_block128_gemm_fp8"):
+        lib.ayaka_fp8_block128_gemm_fp8.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i64,
+            c_i64,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_fp8_block128_gemm_fp8.restype = c_i32
+
+        lib.ayaka_fp8_block128_scratch_bytes.argtypes = [c_i32, c_i32]
+        lib.ayaka_fp8_block128_scratch_bytes.restype = c_i64
     if hasattr(lib, "ayaka_fp8_indexed_moe"):
         lib.ayaka_fp8_indexed_moe.argtypes = [
             c_vp,
@@ -3549,8 +3587,48 @@ def fp8_block128_gemv(
     out: Tensor,
 ) -> bool:
     """Vectorized ``uint4`` CUDA FP8 block-128x128 GEMV for ``M=1..4`` BF16/FP16 decode."""
+    if not 1 <= int(x.shape[0]) <= 4:
+        return False
+    return _fp8_block128_product("ayaka_fp8_block128_gemv", x, weight, scale, bias, out)
+
+
+def fp8_block128_gemm(
+    x: Tensor,
+    weight: Tensor,
+    scale: Tensor,
+    bias: Tensor | None,
+    out: Tensor,
+    *,
+    fp8_activations: bool = False,
+) -> bool:
+    """FP8 block-128x128 product on Tensor Cores for any number of BF16/FP16 rows (SM 8.0+).
+
+    ``fp8_activations`` rounds every 128 activations of a row to E4M3 with a scale of their own
+    first, which needs SM 8.9 and takes one byte of temporary memory per activation.
+    """
+    torch = require_torch(capability="cuda_kernels")
+    if not x.is_cuda or torch.cuda.get_device_capability(x.device) < (
+        8,
+        9 if fp8_activations else 0,
+    ):
+        return False
+    symbol = "ayaka_fp8_block128_gemm_fp8" if fp8_activations else "ayaka_fp8_block128_gemm"
+    return _fp8_block128_product(symbol, x, weight, scale, bias, out, scratch=fp8_activations)
+
+
+def _fp8_block128_product(
+    symbol: str,
+    x: Tensor,
+    weight: Tensor,
+    scale: Tensor,
+    bias: Tensor | None,
+    out: Tensor,
+    *,
+    scratch: bool = False,
+) -> bool:
+    """Check the tensors of a block-FP8 product and launch it. ``False`` if it is refused."""
     lib = _load_library()
-    if lib is None or not hasattr(lib, "ayaka_fp8_block128_gemv"):
+    if lib is None or not hasattr(lib, symbol):
         return False
     if (
         not x.is_cuda
@@ -3565,20 +3643,27 @@ def fp8_block128_gemv(
         return False
     m_dim = int(x.shape[0])
     n_dim, k_dim = int(weight.shape[0]), int(weight.shape[1])
-    if m_dim < 1 or m_dim > 4 or k_dim <= 0 or (k_dim & 127) != 0 or n_dim <= 0:
+    if m_dim < 1 or k_dim <= 0 or (k_dim & 127) != 0 or n_dim <= 0:
         return False
     dtype_code = _dtype_code(x)
     if dtype_code not in (_DTYPE_BF16, _DTYPE_FP16) or _dtype_code(out) != dtype_code:
         return False
     if bias is not None and _dtype_code(bias) != dtype_code:
         return False
+    held: list[Tensor] = []
+    if scratch:
+        # Freed on return: the allocator hands it out again only to later work on this stream, and a
+        # CUDA graph that is being captured keeps it.
+        size = int(lib.ayaka_fp8_block128_scratch_bytes(m_dim, k_dim))
+        held.append(x.new_empty((size,), dtype=require_torch(capability="cuda_kernels").uint8))
     rc = int(
-        lib.ayaka_fp8_block128_gemv(
+        getattr(lib, symbol)(
             ctypes.c_void_p(x.data_ptr()),
             ctypes.c_void_p(weight.data_ptr()),
             ctypes.c_void_p(scale.data_ptr()),
             ctypes.c_void_p(0 if bias is None else bias.data_ptr()),
             ctypes.c_void_p(out.data_ptr()),
+            *(ctypes.c_void_p(tensor.data_ptr()) for tensor in held),
             m_dim,
             n_dim,
             k_dim,
