@@ -24,6 +24,11 @@
 #else
 #define AYAKA_HAS_SM89 0
 #endif
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) && (__CUDA_ARCH__ >= 1200)
+#define AYAKA_HAS_SM120A 1  // mma.m16n8k64 on FP4 with block scales. Only code for 120a and 121a has it
+#else
+#define AYAKA_HAS_SM120A 0
+#endif
 
 namespace ayaka {
 

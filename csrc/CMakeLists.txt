@@ -47,6 +47,7 @@ add_library(ayaka_cuda_kernels SHARED
     gemm/lut3_gemm.cu
     gemm/lut2_4d_gemm.cu
     gemm/mxfp4_gemm.cu
+    gemm/mxfp4_w4a4.cu
     gemm/mxfp8_gemm.cu
     gemm/nvfp4_gemm.cu
     gemm/fp8_block_gemv.cu
