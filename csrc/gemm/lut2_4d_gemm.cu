@@ -134,11 +134,11 @@ __global__ void lut2_4d_gemv_kernel(
 }
 
 // LUT-2 for tile_gemm: a byte names four weights of the codebook, a group of weights has one scale.
-template <typename ScaleT>
+template <typename ScaleT, bool ALIGNED>
 struct Lut2Weights {
     using Scales = typename GroupScales<ScaleT>::Stage;
     static constexpr int kTableWords = 512;
-    static constexpr bool kAligned = false;
+    static constexpr bool kAligned = ALIGNED;
 
     const uint8_t* codes;
     const __nv_bfloat16* book;
@@ -146,8 +146,9 @@ struct Lut2Weights {
     int k;
 
     template <typename T>
-    __device__ __forceinline__ void fill(uint32_t* table, int tid, int threads) const {
+    __device__ __forceinline__ const uint32_t* lookup(uint32_t* table, int tid, int threads) const {
         load_book_pairs<T>(book, table, tid, threads);
+        return table;
     }
     __device__ __forceinline__ const uint8_t* row(int64_t n, int k0) const { return codes + n * (k >> 2) + (k0 >> 2); }
     static constexpr __host__ __device__ int bytes(int count) { return count >> 2; }
@@ -183,6 +184,18 @@ void launch_gemv(
     );
 }
 
+template <typename Weights, typename T>
+void launch_tiles(const T* x, const Weights& weights, T* y, int m, int n, int k, cudaStream_t s) {
+    const T* no_bias = nullptr;
+    if (m <= 16) {
+        launch_tile_gemm<TileShape<16, 1, 4, 1, 128, 2>>(x, weights, no_bias, y, m, n, k, s);
+    } else if (m <= 32) {
+        launch_tile_gemm<TileShape<32, 1, 4, 1, 128, 2>>(x, weights, no_bias, y, m, n, k, s);
+    } else {
+        launch_tile_gemm<TileShape<64, 1, 8, 1, 64, 3>>(x, weights, no_bias, y, m, n, k, s);
+    }
+}
+
 template <typename T>
 int32_t launch_lut2(
     const void* x,
@@ -209,14 +222,12 @@ int32_t launch_lut2(
     } else {
         const auto* xp = static_cast<const T*>(x);
         const auto* sp = static_cast<const T*>(scales);
-        const Lut2Weights<T> weights{codes, book, GroupScales<T>(sp, k, group), k};
-        const T* no_bias = nullptr;
-        if (m <= 16) {
-            launch_tile_gemm<TileShape<16, 1, 4, 1, 128, 2>>(xp, weights, no_bias, static_cast<T*>(y), m, n, k, s);
-        } else if (m <= 32) {
-            launch_tile_gemm<TileShape<32, 1, 4, 1, 128, 2>>(xp, weights, no_bias, static_cast<T*>(y), m, n, k, s);
+        auto* yp = static_cast<T*>(y);
+        const GroupScales<T> groups(sp, k, group);
+        if ((k & 63) == 0 && (reinterpret_cast<uintptr_t>(codes) & 15) == 0) {
+            launch_tiles(xp, Lut2Weights<T, true>{codes, book, groups, k}, yp, m, n, k, s);
         } else {
-            launch_tile_gemm<TileShape<64, 1, 8, 1, 64, 3>>(xp, weights, no_bias, static_cast<T*>(y), m, n, k, s);
+            launch_tiles(xp, Lut2Weights<T, false>{codes, book, groups, k}, yp, m, n, k, s);
         }
     }
     return cudaGetLastError() == cudaSuccess ? 0 : -3;

@@ -11,12 +11,13 @@
  *   kTableWords                     words of a lookup table in shared memory, or 0
  *   kAligned                        whether every stage of every row starts at a multiple of 16 bytes; if not, a
  *                                   stage has to be a multiple of 16 bytes long
- *   fill<T>(table, tid, threads)    fills the table; thread `tid` of `threads` does its part
+ *   lookup<T>(table, tid, threads)  what a thread needs to look weights up. Fills the table first, if there is one
  *   row(n, k0)                      where weight k0 of output row n starts
  *   bytes(count)                    bytes of `count` weights of one row
  *   scales(n, k0, count)            reads the scales of `count` weights
- *   decode<T>(raw, table, s, step, c, b0, b1)
- *                                   weights 16 * step + {2c, 2c + 1} and {2c + 8, 2c + 9} as pairs of T
+ *   decode<T>(raw, lookup, s, step, c, b0, b1)
+ *                                   weights 16 * step + {2c, 2c + 1} and {2c + 8, 2c + 9} as pairs of T; all
+ *                                   lanes of a warp call it together
  */
 
 #include "packed_gemm.cuh"
@@ -124,9 +125,8 @@ __global__ void tile_gemm_kernel(
         }
     }
 
-    if constexpr (Weights::kTableWords > 0) {
-        weights.template fill<T>(s_table, tid, kThreads);  // visible after the barrier of the first stage
-    }
+    // A table is visible after the barrier of the first stage.
+    const auto lookup = weights.template lookup<T>(s_table, tid, kThreads);
     int shifts[N_SUB];
     #pragma unroll
     for (int ns = 0; ns < N_SUB; ++ns) {
@@ -169,7 +169,7 @@ __global__ void tile_gemm_kernel(
             #pragma unroll
             for (int ns = 0; ns < N_SUB; ++ns) {
                 weights.template decode<T>(
-                    s_b[buf][warp_col + ns * 8 + g] + shifts[ns], s_table, scales[ns], step, c, b[ns][0], b[ns][1]
+                    s_b[buf][warp_col + ns * 8 + g] + shifts[ns], lookup, scales[ns], step, c, b[ns][0], b[ns][1]
                 );
             }
             #pragma unroll

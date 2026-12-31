@@ -367,6 +367,8 @@ struct Mxfp4Weights {
     const uint8_t* exponents;
     int k;
 
+    template <typename T>
+    __device__ __forceinline__ int lookup(uint32_t*, int, int) const { return 0; }
     __device__ __forceinline__ const uint8_t* row(int64_t n, int k0) const { return blocks + n * (k >> 1) + (k0 >> 1); }
     static constexpr __host__ __device__ int bytes(int count) { return count >> 1; }
 
@@ -382,7 +384,7 @@ struct Mxfp4Weights {
 
     template <typename T>
     __device__ __forceinline__ void decode(
-        const uint8_t* raw, const uint32_t*, Scales s, int step, int c, uint32_t& b0, uint32_t& b1
+        const uint8_t* raw, int, Scales s, int step, int c, uint32_t& b0, uint32_t& b1
     ) const {
         const uint2 bytes8 = reinterpret_cast<const uint2*>(raw)[step];
         const int sc = (s >> (8 * (step >> 1))) & 0xFFu;
