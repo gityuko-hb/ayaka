@@ -10,6 +10,14 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
     set(CMAKE_CUDA_ARCHITECTURES "80;86;89;90" CACHE STRING "CUDA SM targets")
 endif()
 
+# Keep the standard expf and subnormal handling for inverse-CDF draws. A fast
+# exponential can move a prefix across the caller's 24-bit uniform.
+add_library(ayaka_sampling OBJECT ops/fused_sampling.cu)
+target_include_directories(ayaka_sampling PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_definitions(ayaka_sampling PRIVATE AYAKA_BUILD_SHARED=1)
+target_compile_options(ayaka_sampling PRIVATE -O3)
+set_target_properties(ayaka_sampling PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 add_library(ayaka_cuda_kernels SHARED
     kvcache/wht_int4_kernel.cu
     kvcache/fp8_codec_kernel.cu
@@ -38,7 +46,7 @@ add_library(ayaka_cuda_kernels SHARED
     ops/fused_norm_act.cu
     ops/host_mailbox.cu
     ops/pruned_head.cu
-    ops/fused_sampling.cu
+    $<TARGET_OBJECTS:ayaka_sampling>
     ops/paged_pool_host.cc
     ops/paged_replay.cc
     linear_attn/gdn_conv_verify.cu
@@ -71,7 +79,7 @@ if(MSVC)
     # lends buffers and returns opaque handles freed by the same DLL.
     if(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY AND
        (NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY OR CMAKE_CUDA_RUNTIME_LIBRARY STREQUAL "Static"))
-        set_property(TARGET ayaka_cuda_kernels PROPERTY
+        set_property(TARGET ayaka_cuda_kernels ayaka_sampling PROPERTY
             MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     endif()
     set_source_files_properties(
@@ -121,8 +129,6 @@ set_target_properties(ayaka_cuda_kernels PROPERTIES
 target_compile_options(ayaka_cuda_kernels PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math;-O3>
 )
-# Preserve small probabilities and round the canonical CDF comparisons in fp32.
-set_source_files_properties(ops/fused_sampling.cu PROPERTIES COMPILE_OPTIONS "--ftz=false;--prec-div=true")
 # MXFP4/MXFP8 with UE8M0=0 can produce BF16/FP32 subnormal weights and results.
 set_source_files_properties(gemm/mxfp4_gemm.cu gemm/mxfp8_gemm.cu PROPERTIES COMPILE_OPTIONS "--ftz=false")
 # SealKV Tiered index builder computes certified conservative upper bounds (round-up FP16/UINT4)
