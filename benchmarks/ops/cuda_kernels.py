@@ -221,6 +221,11 @@ def _case(
         if triton is not None and rows > 4:
             variants["triton"] = (None, triton)
 
+    for library, launch in variants.values():  # the first call of a kernel also loads it
+        if library is not None:
+            library.use()
+        launch(x, out)
+    torch.cuda.synchronize()
     times: dict[str, list[float]] = {label: [] for label in variants}
     for turn in range(-args.warmup, args.rounds):
         for label, (library, launch) in variants.items():
