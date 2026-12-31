@@ -1,4 +1,5 @@
 #include "packed_gemm.cuh"
+#include "tile_gemm.cuh"
 
 namespace {
 
@@ -7,11 +8,12 @@ using namespace ayaka::packed;
 template <typename T>
 __device__ __forceinline__ void load_book_pairs(
     const __nv_bfloat16* __restrict__ book,
-    uint32_t (&s_book_pairs)[512],
-    int tid
+    uint32_t* s_book_pairs,
+    int tid,
+    int threads
 ) {
     // 256 4D entries x 4 BF16 = 512 packed T2 pairs (2 KiB SMEM).
-    for (int i = tid; i < 256; i += 128) {
+    for (int i = tid; i < 256; i += threads) {
         float v0 = ayaka::to_float(book[4 * i + 0]);
         float v1 = ayaka::to_float(book[4 * i + 1]);
         float v2 = ayaka::to_float(book[4 * i + 2]);
@@ -37,7 +39,7 @@ __global__ void lut2_4d_gemv_kernel(
     int group
 ) {
     __shared__ __align__(16) uint32_t s_book_pairs[512];
-    load_book_pairs<T>(book, s_book_pairs, threadIdx.x);
+    load_book_pairs<T>(book, s_book_pairs, threadIdx.x, kGemvWarps * 32);
     __syncthreads();
 
     const int lane = threadIdx.x & 31;
@@ -131,156 +133,37 @@ __global__ void lut2_4d_gemv_kernel(
     }
 }
 
-template <typename T, int BM>
-__global__ void lut2_4d_gemm_kernel(
-    const T* __restrict__ x,
-    const uint8_t* __restrict__ codes,
-    const T* __restrict__ scales,
-    const __nv_bfloat16* __restrict__ book,
-    T* __restrict__ y,
-    int m,
-    int n,
-    int k,
-    int group
-) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    // CTA tile: [BM x 64], BK = 32, 4 warps (each warp owns M_TILES x 2 m16n8k16 tiles).
-    // Padded A stride = 40 elements (80 B, 16B aligned) avoids 4-way SMEM bank conflicts.
-    constexpr int M_TILES = BM / 16;
-    constexpr int A_STRIDE = 40;
-    __shared__ __align__(16) T a_smem[2][BM][A_STRIDE];
-    __shared__ __align__(16) uint32_t s_book_pairs[512];
+// LUT-2 for tile_gemm: a byte names four weights of the codebook, a group of weights has one scale.
+template <typename ScaleT, bool ALIGNED>
+struct Lut2Weights {
+    using Scales = typename GroupScales<ScaleT>::Stage;
+    static constexpr int kTableWords = 512;
+    static constexpr bool kAligned = ALIGNED;
 
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int g = lane >> 2;         // 0..7
-    const int t = (lane & 3) * 2;    // 0, 2, 4, 6
-    const int byte_off = t >> 2;     // 0, 0, 1, 1
-    const int pair_sel = (t >> 1) & 1;
+    const uint8_t* codes;
+    const __nv_bfloat16* book;
+    GroupScales<ScaleT> groups;
+    int k;
 
-    const int row_base = blockIdx.y * BM;
-    const int col_base = blockIdx.x * 64 + warp * 16;
-    const int k_codes = k >> 2;
-    const int k_groups = k / group;
-
-    load_book_pairs<T>(book, s_book_pairs, tid);
-
-    // Stage 0 async load of A[BM x 32] (64 chunks for BM=16, 128 chunks for BM=32).
-    constexpr int A_CHUNKS = BM * 4;
-    if (tid < A_CHUNKS) {
-        const int r_loc = tid >> 2;
-        const int c_loc = (tid & 3) * 8;
-        const int r_glb = row_base + r_loc;
-        const T* src = x + (r_glb < m ? static_cast<int64_t>(r_glb) * k : 0) + c_loc;
-        cp_async_ca_16(&a_smem[0][r_loc][c_loc], src, r_glb < m);
+    template <typename T>
+    __device__ __forceinline__ const uint32_t* lookup(uint32_t* table, int tid, int threads) const {
+        load_book_pairs<T>(book, table, tid, threads);
+        return table;
     }
-    cp_async_commit();
-    cp_async_wait<0>();
-    __syncthreads();
+    __device__ __forceinline__ const uint8_t* row(int64_t n, int k0) const { return codes + n * (k >> 2) + (k0 >> 2); }
+    static constexpr __host__ __device__ int bytes(int count) { return count >> 2; }
+    __device__ __forceinline__ Scales scales(int64_t n, int k0, int count) const { return groups.stage(n, k0, count); }
 
-    float d[M_TILES][2][4];
-    #pragma unroll
-    for (int mi = 0; mi < M_TILES; ++mi) {
-        #pragma unroll
-        for (int ni = 0; ni < 2; ++ni) {
-            d[mi][ni][0] = 0.0f;
-            d[mi][ni][1] = 0.0f;
-            d[mi][ni][2] = 0.0f;
-            d[mi][ni][3] = 0.0f;
-        }
+    template <typename T>
+    __device__ __forceinline__ void decode(
+        const uint8_t* raw, const uint32_t* table, const Scales& s, int step, int c, uint32_t& b0, uint32_t& b1
+    ) const {
+        const uint8_t* code = raw + 4 * step + (c >> 1);
+        const T scale = s.of[step >> 1];
+        b0 = scale_pair<T>(table[2 * code[0] + (c & 1)], scale);
+        b1 = scale_pair<T>(table[2 * code[2] + (c & 1)], scale);
     }
-
-    int cur_stage = 0;
-    for (int j = 0; j < k; j += 32) {
-        const int next_j = j + 32;
-        if (next_j < k) {
-            const int next_stage = cur_stage ^ 1;
-            if (tid < A_CHUNKS) {
-                const int r_loc = tid >> 2;
-                const int c_loc = (tid & 3) * 8;
-                const int r_glb = row_base + r_loc;
-                const T* src =
-                    x + (r_glb < m ? static_cast<int64_t>(r_glb) * k : 0) + next_j + c_loc;
-                cp_async_ca_16(&a_smem[next_stage][r_loc][c_loc], src, r_glb < m);
-            }
-            cp_async_commit();
-        }
-
-        // Load B fragments for both N-tiles and both k_sub halves (0..15 and 16..31).
-        uint32_t b_frag[2][2][2];  // [ni][k_sub][0..1]
-        const int grp_idx = j / group;
-        const int j_byte = j >> 2;
-        #pragma unroll
-        for (int ni = 0; ni < 2; ++ni) {
-            const int n_row = col_base + ni * 8 + g;
-            if (n_row < n) {
-                const T sc = scales[static_cast<int64_t>(n_row) * k_groups + grp_idx];
-                const uint8_t* prow = codes + static_cast<int64_t>(n_row) * k_codes + j_byte;
-                const uint32_t c0 = prow[byte_off + 0];
-                const uint32_t c1 = prow[byte_off + 2];
-                const uint32_t c2 = prow[byte_off + 4];
-                const uint32_t c3 = prow[byte_off + 6];
-                b_frag[ni][0][0] = scale_pair<T>(s_book_pairs[2 * c0 + pair_sel], sc);
-                b_frag[ni][0][1] = scale_pair<T>(s_book_pairs[2 * c1 + pair_sel], sc);
-                b_frag[ni][1][0] = scale_pair<T>(s_book_pairs[2 * c2 + pair_sel], sc);
-                b_frag[ni][1][1] = scale_pair<T>(s_book_pairs[2 * c3 + pair_sel], sc);
-            } else {
-                b_frag[ni][0][0] = 0u;
-                b_frag[ni][0][1] = 0u;
-                b_frag[ni][1][0] = 0u;
-                b_frag[ni][1][1] = 0u;
-            }
-        }
-
-        // Two k_sub steps of 16 each, reusing A across 2 N-tiles and B across M_TILES.
-        #pragma unroll
-        for (int ks = 0; ks < 2; ++ks) {
-            const int k_off = ks * 16;
-            #pragma unroll
-            for (int mi = 0; mi < M_TILES; ++mi) {
-                const int r_loc = mi * 16 + g;
-                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&a_smem[cur_stage][r_loc][k_off + t]);
-                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&a_smem[cur_stage][r_loc + 8][k_off + t]);
-                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&a_smem[cur_stage][r_loc][k_off + t + 8]);
-                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&a_smem[cur_stage][r_loc + 8][k_off + t + 8]);
-                #pragma unroll
-                for (int ni = 0; ni < 2; ++ni) {
-                    mma_m16n8k16<T>(
-                        d[mi][ni][0], d[mi][ni][1], d[mi][ni][2], d[mi][ni][3],
-                        a0, a1, a2, a3, b_frag[ni][ks][0], b_frag[ni][ks][1]
-                    );
-                }
-            }
-        }
-
-        if (next_j < k) {
-            cp_async_wait<0>();
-            __syncthreads();
-            cur_stage ^= 1;
-        }
-    }
-
-    #pragma unroll
-    for (int mi = 0; mi < M_TILES; ++mi) {
-        const int r0 = row_base + mi * 16 + g;
-        const int r1 = r0 + 8;
-        #pragma unroll
-        for (int ni = 0; ni < 2; ++ni) {
-            const int c0 = col_base + ni * 8 + t;
-            const int c1 = c0 + 1;
-            if (r0 < m) {
-                if (c0 < n) y[static_cast<int64_t>(r0) * n + c0] = ayaka::from_float<T>(d[mi][ni][0]);
-                if (c1 < n) y[static_cast<int64_t>(r0) * n + c1] = ayaka::from_float<T>(d[mi][ni][1]);
-            }
-            if (r1 < m) {
-                if (c0 < n) y[static_cast<int64_t>(r1) * n + c0] = ayaka::from_float<T>(d[mi][ni][2]);
-                if (c1 < n) y[static_cast<int64_t>(r1) * n + c1] = ayaka::from_float<T>(d[mi][ni][3]);
-            }
-        }
-    }
-#endif
-}
+};
 
 template <typename T, int M>
 void launch_gemv(
@@ -299,6 +182,18 @@ void launch_gemv(
     lut2_4d_gemv_kernel<T, M, ROWS><<<(n + kBlockRows - 1) / kBlockRows, kGemvWarps * 32, 0, s>>>(
         static_cast<const T*>(x), codes, static_cast<const T*>(scales), book, static_cast<T*>(y), n, k, group
     );
+}
+
+template <typename Weights, typename T>
+void launch_tiles(const T* x, const Weights& weights, T* y, int m, int n, int k, cudaStream_t s) {
+    const T* no_bias = nullptr;
+    if (m <= 16) {
+        launch_tile_gemm<TileShape<16, 1, 4, 1, 128, 2>>(x, weights, no_bias, y, m, n, k, s);
+    } else if (m <= 32) {
+        launch_tile_gemm<TileShape<32, 1, 4, 1, 128, 2>>(x, weights, no_bias, y, m, n, k, s);
+    } else {
+        launch_tile_gemm<TileShape<64, 1, 8, 1, 64, 3>>(x, weights, no_bias, y, m, n, k, s);
+    }
 }
 
 template <typename T>
@@ -324,30 +219,16 @@ int32_t launch_lut2(
         launch_gemv<T, 3>(x, codes, scales, book, y, n, k, group, s);
     } else if (gemv) {
         launch_gemv<T, 4>(x, codes, scales, book, y, n, k, group, s);
-    } else if (m <= 16) {
-        lut2_4d_gemm_kernel<T, 16><<<dim3((n + 63) / 64, (m + 15) / 16), 128, 0, s>>>(
-            static_cast<const T*>(x),
-            codes,
-            static_cast<const T*>(scales),
-            book,
-            static_cast<T*>(y),
-            m,
-            n,
-            k,
-            group
-        );
     } else {
-        lut2_4d_gemm_kernel<T, 32><<<dim3((n + 63) / 64, (m + 31) / 32), 128, 0, s>>>(
-            static_cast<const T*>(x),
-            codes,
-            static_cast<const T*>(scales),
-            book,
-            static_cast<T*>(y),
-            m,
-            n,
-            k,
-            group
-        );
+        const auto* xp = static_cast<const T*>(x);
+        const auto* sp = static_cast<const T*>(scales);
+        auto* yp = static_cast<T*>(y);
+        const GroupScales<T> groups(sp, k, group);
+        if ((k & 63) == 0 && (reinterpret_cast<uintptr_t>(codes) & 15) == 0) {
+            launch_tiles(xp, Lut2Weights<T, true>{codes, book, groups, k}, yp, m, n, k, s);
+        } else {
+            launch_tiles(xp, Lut2Weights<T, false>{codes, book, groups, k}, yp, m, n, k, s);
+        }
     }
     return cudaGetLastError() == cudaSuccess ? 0 : -3;
 }
