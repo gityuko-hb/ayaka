@@ -2778,6 +2778,29 @@ AYAKA_API int32_t ayaka_rel_attn_ring_decode(
     void* stream
 );
 
+/* `rows` consecutive positions from `start` of the request in `slot`, each over the last `extent` positions: the
+ * ring holds those before the step, `kv` the step's own. Then the rows are written to the ring. bias is
+ * [rows, num_heads, extent], sinks [rows, num_heads], ring [slots, 2 * num_kv_heads, entries, head_dim]. */
+AYAKA_API int32_t ayaka_rel_attn_window_prefill(
+    const void* q,
+    const void* kv,
+    const float* bias,
+    const float* sinks,
+    void* ring,
+    void* out,
+    int32_t slot,
+    int32_t rows,
+    int32_t start,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t entries,
+    int32_t extent,
+    int32_t head_dim,
+    int32_t dtype_code,
+    float scale,
+    void* stream
+);
+
 AYAKA_API int32_t ayaka_rel_attn_paged_decode(
     const void* q,
     const float* bias,
@@ -2804,6 +2827,107 @@ AYAKA_API int32_t ayaka_rel_attn_paged_decode(
     float scale,
     float k_scale,
     float v_scale,
+    void* stream
+);
+
+/* The small operations of an Inkling 2 layer (ops/inkling_layer.cu), BF16 or FP32. FP32 inside; graph-safe. */
+#define AYAKA_INKLING_MAX_BLOCKS 16
+
+/* out [num_queries, num_rows, hidden]: per query, the softmax-weighted sum of the RMS-normalized blocks.
+ * `blocks` and `block_dtypes` are host arrays; each block is [num_rows, hidden]. num_queries is 1, 3 or 4. */
+AYAKA_API int32_t ayaka_inkling_residual_attention(
+    const void* const* blocks,
+    const int32_t* block_dtypes,
+    const float* query,
+    float* out,
+    int32_t num_blocks,
+    int32_t num_queries,
+    int32_t num_rows,
+    int32_t hidden,
+    float eps,
+    void* stream
+);
+
+/* out [num_rows, parts * hidden]: `first` and, unless null, `second`, normalized and times `gain` if given. */
+AYAKA_API int32_t ayaka_inkling_rms_norm(
+    const void* first,
+    const void* second,
+    const void* gain,
+    void* out,
+    int32_t num_rows,
+    int32_t hidden,
+    float eps,
+    int32_t first_dtype,
+    int32_t second_dtype,
+    int32_t out_dtype,
+    void* stream
+);
+
+/* out = (1 - tanh(forget @ low)) * x + tanh(gain @ low) * message; low [num_rows, rank], weights [hidden, rank]. */
+AYAKA_API int32_t ayaka_inkling_gate_merge(
+    const void* low,
+    const void* forget,
+    const void* gain,
+    const float* x,
+    const float* message,
+    float* out,
+    int32_t num_rows,
+    int32_t hidden,
+    int32_t rank,
+    int32_t dtype,
+    void* stream
+);
+
+/* Depthwise causal convolution of [rows, channels], plus its input, times `factor`; `state`
+ * [slots, state_channels, num_taps - 1] moves on by the rows of each request.
+ * Request r has the rows row_bounds[r] .. row_bounds[r + 1], or row r alone when row_bounds is null.
+ * taps is [channels, num_taps], oldest first; with dynamic_taps [rows, heads * num_taps] it is
+ * [num_taps, channels], the current token first, like dynamic_taps. num_taps is 2 to 5. */
+AYAKA_API int32_t ayaka_inkling_short_conv(
+    const void* x,
+    const void* taps,
+    const void* dynamic_taps,
+    void* state,
+    const int32_t* slots,
+    const int32_t* row_bounds,
+    void* out,
+    int32_t num_requests,
+    int32_t channels,
+    int32_t state_channels,
+    int32_t first_channel,
+    int32_t heads,
+    int32_t num_taps,
+    float factor,
+    int32_t dtype,
+    void* stream
+);
+
+/* [num_rows, heads, dim] vectors times `gain` [heads, dim] if given; clip != 0: scaled down to an L2 norm of
+ * `limit`, else RMS-normalized with epsilon `limit`. With `positions` [num_rows], the rounded vector then grows by
+ * 1 + growth_alpha * log(max((position + 1) / growth_floor, 1)). */
+AYAKA_API int32_t ayaka_inkling_head_vectors(
+    const void* x,
+    const void* gain,
+    const int64_t* positions,
+    void* out,
+    int32_t num_rows,
+    int32_t heads,
+    int32_t dim,
+    int32_t clip,
+    float limit,
+    float growth_floor,
+    float growth_alpha,
+    int32_t dtype,
+    void* stream
+);
+
+/* out = a * sigmoid(b) over `count` elements. */
+AYAKA_API int32_t ayaka_inkling_sigmoid_product(
+    const void* a,
+    const void* b,
+    void* out,
+    int64_t count,
+    int32_t dtype,
     void* stream
 );
 

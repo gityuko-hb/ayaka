@@ -10,6 +10,9 @@
  *        raw BF16/FP16/FP32 or FP8 E4M3FN) with learned relative bias (zero for dist >= extent)
  *        and per-query sinks.
  *
+ *   3. ayaka_rel_attn_window_prefill:
+ *        consecutive rows of one request over the ring and the keys of the step itself, then the ring write.
+ *
  * Supports any head_dim in [1, 256], BF16/FP16/FP32, zero host sync, 100% CUDA-Graph safe.
  */
 
@@ -317,6 +320,169 @@ __global__ void rel_window_attend_decode_kernel(
             }
         }
     }
+}
+
+// =========================================================================
+// 1b. Sliding-Window Relative Attention Prefill (many rows of one request)
+// =========================================================================
+
+constexpr int kPrefillWarps = 8;
+
+// The part of a vector one lane holds: four consecutive elements per register group, or every 32nd element.
+template <typename T, bool VEC4, int REGS>
+__device__ __forceinline__ void load_lane(const T* ptr, int32_t lane, int32_t head_dim, float (&r)[REGS]) {
+    if constexpr (VEC4) {
+#pragma unroll
+        for (int g = 0; g < REGS / 4; ++g) {
+            const int32_t d = (lane + g * 32) * 4;
+            const float4 v = d < head_dim ? load4_raw_f32<T>(ptr + d) : make_float4(0, 0, 0, 0);
+            r[4 * g] = v.x; r[4 * g + 1] = v.y; r[4 * g + 2] = v.z; r[4 * g + 3] = v.w;
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < REGS; ++i) {
+            const int32_t d = lane + i * 32;
+            r[i] = d < head_dim ? ayaka::to_float<T>(ptr[d]) : 0.0f;
+        }
+    }
+}
+
+// A warp takes one (row, head) and walks its keys, oldest first. The warps of a block have the same KV head and
+// neighbouring rows, so they walk nearly the same keys and find them in L1.
+template <typename T, bool VEC4, int REGS>
+__global__ void rel_window_attend_prefill_kernel(
+    const T* __restrict__ q,
+    const T* __restrict__ kv,
+    const float* __restrict__ bias,
+    const float* __restrict__ sinks,
+    const T* __restrict__ ring,
+    T* __restrict__ out,
+    int32_t rows,
+    int32_t start,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t entries,
+    int32_t extent,
+    int32_t head_dim,
+    float scale
+) {
+    const int32_t lane = threadIdx.x & 31;
+    const int32_t group = num_heads / num_kv_heads;
+    const int32_t kv_head = blockIdx.x;
+    const int32_t query = blockIdx.y * kPrefillWarps + (threadIdx.x >> 5);
+    if (query >= rows * group) {
+        return;
+    }
+    const int32_t row = query / group;
+    const int32_t at = row * num_heads + kv_head * group + query % group;
+    const int32_t position = start + row;
+    const float* bias_row = bias + static_cast<int64_t>(at) * extent;
+    const T* old_keys = ring + static_cast<int64_t>(kv_head) * entries * head_dim;
+    const T* old_values = old_keys + static_cast<int64_t>(num_kv_heads) * entries * head_dim;
+    const T* new_keys = kv + static_cast<int64_t>(kv_head) * head_dim;
+    const T* new_values = new_keys + static_cast<int64_t>(num_kv_heads) * head_dim;
+    const int64_t new_stride = 2 * static_cast<int64_t>(num_kv_heads) * head_dim;
+
+    float query_regs[REGS];
+    load_lane<T, VEC4>(q + static_cast<int64_t>(at) * head_dim, lane, head_dim, query_regs);
+#pragma unroll
+    for (int i = 0; i < REGS; ++i) {
+        query_regs[i] *= scale;
+    }
+    float acc[REGS] = {};
+    float top = sinks[at];  // the sink is the first key: weight 1, value zero
+    float total = 1.0f;
+    const int32_t oldest = max(0, position - extent + 1);
+    for (int32_t p = oldest; p <= position; ++p) {
+        const bool old = p < start;
+        const int64_t offset = old ? static_cast<int64_t>(p % entries) * head_dim
+                                   : static_cast<int64_t>(p - start) * new_stride;
+        float key[REGS];
+        load_lane<T, VEC4>((old ? old_keys : new_keys) + offset, lane, head_dim, key);
+        float dot = 0.0f;
+#pragma unroll
+        for (int i = 0; i < REGS; ++i) {
+            dot = fmaf(query_regs[i], key[i], dot);
+        }
+        const float logit = warp_sum(dot) + bias_row[position - p];
+        const float new_top = fmaxf(top, logit);
+        const float carry = expf(top - new_top);
+        const float weight = expf(logit - new_top);
+        top = new_top;
+        total = fmaf(total, carry, weight);
+        float value[REGS];
+        load_lane<T, VEC4>((old ? old_values : new_values) + offset, lane, head_dim, value);
+#pragma unroll
+        for (int i = 0; i < REGS; ++i) {
+            acc[i] = fmaf(acc[i], carry, weight * value[i]);
+        }
+    }
+    const float inverse = 1.0f / total;
+    T* target = out + static_cast<int64_t>(at) * head_dim;
+#pragma unroll
+    for (int i = 0; i < REGS; ++i) {
+        const int32_t d = VEC4 ? (lane + (i >> 2) * 32) * 4 + (i & 3) : lane + i * 32;
+        if (d < head_dim) {
+            target[d] = ayaka::from_float<T>(acc[i] * inverse);
+        }
+    }
+}
+
+// The last min(rows, entries) rows of a step, at their positions.
+template <typename T>
+__global__ void rel_window_append_ring_kernel(
+    const T* __restrict__ kv,
+    T* __restrict__ ring,
+    int32_t rows,
+    int32_t start,
+    int32_t two_kv_heads,
+    int32_t entries,
+    int32_t head_dim
+) {
+    const int32_t row = rows - 1 - static_cast<int32_t>(blockIdx.y);
+    const int32_t h = blockIdx.x;
+    const T* src = kv + (static_cast<int64_t>(row) * two_kv_heads + h) * head_dim;
+    T* dst = ring + (static_cast<int64_t>(h) * entries + (start + row) % entries) * head_dim;
+    for (int32_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        dst[d] = src[d];
+    }
+}
+
+template <typename T, bool VEC4, int REGS>
+void launch_rel_window_attend_prefill(
+    const T* q, const T* kv, const float* bias, const float* sinks, const T* ring, T* out, int32_t rows,
+    int32_t start, int32_t num_heads, int32_t num_kv_heads, int32_t entries, int32_t extent, int32_t head_dim,
+    float scale, cudaStream_t st
+) {
+    const int32_t queries = rows * (num_heads / num_kv_heads);
+    const dim3 grid(num_kv_heads, (queries + kPrefillWarps - 1) / kPrefillWarps);
+    rel_window_attend_prefill_kernel<T, VEC4, REGS><<<grid, kPrefillWarps * 32, 0, st>>>(
+        q, kv, bias, sinks, ring, out, rows, start, num_heads, num_kv_heads, entries, extent, head_dim, scale
+    );
+}
+
+template <typename T>
+int32_t launch_rel_window_prefill(
+    const void* q_ptr, const void* kv_ptr, const float* bias, const float* sinks, void* ring_ptr, void* out_ptr,
+    int32_t slot, int32_t rows, int32_t start, int32_t num_heads, int32_t num_kv_heads, int32_t entries,
+    int32_t extent, int32_t head_dim, float scale, cudaStream_t st
+) {
+    const T* q = static_cast<const T*>(q_ptr);
+    const T* kv = static_cast<const T*>(kv_ptr);
+    T* out = static_cast<T*>(out_ptr);
+    T* ring = static_cast<T*>(ring_ptr) + static_cast<int64_t>(slot) * 2 * num_kv_heads * entries * head_dim;
+    const auto aligned = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; };
+    const bool vec4 = head_dim % 4 == 0 && aligned(q) && aligned(kv) && aligned(ring);
+    const auto attend = vec4 ? (head_dim <= 128 ? launch_rel_window_attend_prefill<T, true, 4>
+                                                : launch_rel_window_attend_prefill<T, true, 8>)
+                             : launch_rel_window_attend_prefill<T, false, 8>;
+    attend(
+        q, kv, bias, sinks, ring, out, rows, start, num_heads, num_kv_heads, entries, extent, head_dim, scale, st
+    );
+    rel_window_append_ring_kernel<T><<<dim3(2 * num_kv_heads, rows < entries ? rows : entries), 64, 0, st>>>(
+        kv, ring, rows, start, 2 * num_kv_heads, entries, head_dim
+    );
+    return cudaGetLastError() == cudaSuccess ? 0 : -3;
 }
 
 // =========================================================================
@@ -921,6 +1087,53 @@ AYAKA_API int32_t ayaka_rel_attn_window_decode(
         q, kv, bias, sinks, ring, slots, positions, out, batch, num_heads, num_kv_heads, window,
         window, head_dim, dtype_code, scale, stream
     );
+}
+
+AYAKA_API int32_t ayaka_rel_attn_window_prefill(
+    const void* q,
+    const void* kv,
+    const float* bias,
+    const float* sinks,
+    void* ring,
+    void* out,
+    int32_t slot,
+    int32_t rows,
+    int32_t start,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t entries,
+    int32_t extent,
+    int32_t head_dim,
+    int32_t dtype_code,
+    float scale,
+    void* stream
+) {
+    if (!q || !kv || !bias || !sinks || !ring || !out || slot < 0 || rows <= 0 || start < 0 || num_heads <= 0 ||
+        num_kv_heads <= 0 || num_heads % num_kv_heads != 0 || extent <= 0 || entries < extent || head_dim <= 0 ||
+        start > INT32_MAX - rows ||
+        static_cast<int64_t>(rows) * (num_heads / num_kv_heads) > static_cast<int64_t>(65535) * kPrefillWarps) {
+        return -1;
+    }
+    if (head_dim > kMaxHeadDim) {
+        return -2;
+    }
+    const auto st = static_cast<cudaStream_t>(stream);
+    switch (dtype_code) {
+        case AYAKA_DTYPE_BF16:
+            return launch_rel_window_prefill<__nv_bfloat16>(
+                q, kv, bias, sinks, ring, out, slot, rows, start, num_heads, num_kv_heads, entries, extent, head_dim,
+                scale, st);
+        case AYAKA_DTYPE_FP16:
+            return launch_rel_window_prefill<__half>(
+                q, kv, bias, sinks, ring, out, slot, rows, start, num_heads, num_kv_heads, entries, extent, head_dim,
+                scale, st);
+        case AYAKA_DTYPE_FP32:
+            return launch_rel_window_prefill<float>(
+                q, kv, bias, sinks, ring, out, slot, rows, start, num_heads, num_kv_heads, entries, extent, head_dim,
+                scale, st);
+        default:
+            return -2;
+    }
 }
 
 AYAKA_API int32_t ayaka_rel_attn_paged_decode(

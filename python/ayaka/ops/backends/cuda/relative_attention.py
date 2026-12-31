@@ -2,7 +2,9 @@
 
 Decode and verify steps run through fused CUDA kernels (``ayaka_rel_attn_window_decode`` and
 ``ayaka_rel_attn_paged_decode``) with zero host synchronization and full CUDA-Graph safety.
-Prefill steps and unsupported head widths (> 256) delegate to the exact PyTorch reference.
+A prefill over the sliding window has a kernel too (``ayaka_rel_attn_window_prefill``), launched
+once per request. Prefill over the paged cache and unsupported head widths (> 256) delegate to the
+exact PyTorch reference.
 """
 
 from __future__ import annotations
@@ -99,7 +101,7 @@ def attend_window(
     spans: tuple[WindowSpan, ...] | None,
 ) -> None:
     if (
-        spans is not None
+        (spans is not None and not kernels.has_relative_window_prefill())
         or not q.is_cuda
         or not ring.is_contiguous()
         or ring.ndim != 4
@@ -137,14 +139,34 @@ def attend_window(
             f"{op}: rel_profile covers {rel_profile.shape[1]} distances, the ring {entries}",
             context={"op": op, "argument": "rel_profile"},
         )
-    if slots.shape[0] != q.shape[0]:
+    if spans is None and slots.shape[0] != q.shape[0]:
         raise BackendError(
             f"{op}: a step without spans needs a slot per row, got {q.shape[0]} rows for "
             f"{slots.shape[0]} slots",
             context={"op": op, "argument": "slots"},
         )
     bias = torch.matmul(rel_states.float(), rel_profile.float())
-    kernels.rel_attn_window_decode(q, kv, bias, sinks, ring, slots, positions, out, scale=scale)
+    if spans is None:
+        kernels.rel_attn_window_decode(q, kv, bias, sinks, ring, slots, positions, out, scale=scale)
+        return
+    sinks, target = sinks.float(), out if out.is_contiguous() else torch.empty_like(q)
+    for slot, first, count, start in spans:
+        if not count:
+            continue
+        rows = slice(first, first + count)
+        kernels.rel_attn_window_prefill(
+            q[rows],
+            kv[rows],
+            bias[rows],
+            sinks[rows],
+            ring,
+            target[rows],
+            slot=slot,
+            start=start,
+            scale=scale,
+        )
+    if target is not out:
+        out.copy_(target)
 
 
 def advance_window(ring: torch.Tensor, kv: torch.Tensor, start: int) -> None:

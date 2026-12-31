@@ -20,12 +20,15 @@ from ayaka.utils.torch_utils import require_torch
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
+    import torch
     from torch import Tensor
 
     from ayaka.ops.sampling import SamplingOps
     from ayaka.ops.sealkv_tiered import PartialAttentionState
 
 __all__ = [
+    "INKLING_MAX_BLOCKS",
+    "INKLING_TAPS",
     "PRUNED_HEAD_BATCHED_ROW_STATE_BYTES",
     "PRUNED_HEAD_BATCHED_SURV_CAP",
     "PRUNED_HEAD_MAX_BATCH",
@@ -69,12 +72,14 @@ __all__ = [
     "has_decode_segments",
     "has_gdn_decode_fused",
     "has_gdn_verify",
+    "has_inkling_layer_ops",
     "has_inkling_moe",
     "has_post_combine_rmsnorm",
     "has_pruned_head",
     "has_pruned_head_batched",
     "has_pruned_head_builder",
     "has_relative_attention",
+    "has_relative_window_prefill",
     "has_sealkv_pairs",
     "has_sealkv_tiered",
     "has_signed_sphere",
@@ -82,6 +87,12 @@ __all__ = [
     "has_vocab_tiled_head",
     "host_register_uva",
     "host_unregister_uva",
+    "inkling_gate_merge",
+    "inkling_head_vectors",
+    "inkling_residual_attention",
+    "inkling_rms_norm",
+    "inkling_short_conv",
+    "inkling_sigmoid_product",
     "int4_gemm",
     "int4_gemv",
     "int4_indexed_moe",
@@ -111,6 +122,7 @@ __all__ = [
     "pruned_head_work_bytes",
     "rel_attn_paged_decode",
     "rel_attn_window_decode",
+    "rel_attn_window_prefill",
     "reshape_and_cache",
     "sealkv_block_bytes",
     "sealkv_cold_smem_attention_v2",
@@ -1307,6 +1319,28 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
             [c_vp] * 11 + [c_i32] * 11 + [c_f32, c_f32, c_f32, c_vp]
         )
         lib.ayaka_rel_attn_paged_decode.restype = c_i32
+
+    if hasattr(lib, "ayaka_rel_attn_window_prefill"):
+        lib.ayaka_rel_attn_window_prefill.argtypes = [c_vp] * 6 + [c_i32] * 9 + [c_f32, c_vp]
+        lib.ayaka_rel_attn_window_prefill.restype = c_i32
+
+    if hasattr(lib, "ayaka_inkling_residual_attention"):
+        lib.ayaka_inkling_residual_attention.argtypes = [c_vp] * 4 + [c_i32] * 4 + [c_f32, c_vp]
+        lib.ayaka_inkling_residual_attention.restype = c_i32
+        lib.ayaka_inkling_rms_norm.argtypes = (
+            [c_vp] * 4 + [c_i32, c_i32, c_f32] + [c_i32] * 3 + [c_vp]
+        )
+        lib.ayaka_inkling_rms_norm.restype = c_i32
+        lib.ayaka_inkling_gate_merge.argtypes = [c_vp] * 6 + [c_i32] * 4 + [c_vp]
+        lib.ayaka_inkling_gate_merge.restype = c_i32
+        lib.ayaka_inkling_short_conv.argtypes = [c_vp] * 7 + [c_i32] * 6 + [c_f32, c_i32, c_vp]
+        lib.ayaka_inkling_short_conv.restype = c_i32
+        lib.ayaka_inkling_head_vectors.argtypes = (
+            [c_vp] * 4 + [c_i32] * 4 + [c_f32] * 3 + [c_i32, c_vp]
+        )
+        lib.ayaka_inkling_head_vectors.restype = c_i32
+        lib.ayaka_inkling_sigmoid_product.argtypes = [c_vp] * 3 + [c_i64, c_i32, c_vp]
+        lib.ayaka_inkling_sigmoid_product.restype = c_i32
 
 
 def _load_library() -> ctypes.CDLL | None:
@@ -6177,6 +6211,12 @@ def has_relative_attention() -> bool:
     )
 
 
+def has_relative_window_prefill() -> bool:
+    """Return True if the sliding-window prefill kernel is available."""
+    lib = _load_library()
+    return lib is not None and hasattr(lib, "ayaka_rel_attn_window_prefill")
+
+
 #: Routes one item of the grouped kernels multiplies at once (``kItemRoutes``).
 _INKLING_ITEM_ROUTES: Final = 16
 #: Tokens per grouped launch: bounds its FP32 workspace ``[tokens * top_k, hidden]``.
@@ -6641,6 +6681,63 @@ def rel_attn_window_decode(
         out.copy_(out_t)
 
 
+def rel_attn_window_prefill(
+    q: Tensor,
+    kv: Tensor,
+    bias: Tensor,
+    sinks: Tensor,
+    ring: Tensor,
+    out: Tensor,
+    *,
+    slot: int,
+    start: int,
+    scale: float,
+) -> None:
+    """Attend from consecutive rows of one request, from position ``start``, then store them.
+
+    ``bias`` is FP32 ``[rows, heads, distances]`` and ``sinks`` FP32 ``[rows, heads]``. ``q``,
+    ``kv``, ``ring`` and ``out`` are as in ``RelativeAttentionOps.attend_window``.
+    """
+    lib = _require_lib()
+    torch = require_torch(capability="ops.cuda")
+    name = "ayaka_rel_attn_window_prefill"
+    if not hasattr(lib, name):
+        raise BackendError(f"{name} requires rebuilding ayaka_cuda_kernels")
+    rows, heads, head_dim = (int(d) for d in q.shape)
+    _, both, entries, _ = (int(d) for d in ring.shape)
+    tensors = (q, kv, bias, sinks, ring, out)
+    if (
+        not 0 <= slot < int(ring.shape[0])
+        or tuple(kv.shape) != (rows, both, head_dim)
+        or tuple(sinks.shape) != (rows, heads)
+        or tuple(bias.shape[:2]) != (rows, heads)
+        or out.shape != q.shape
+        or bias.dtype != torch.float32
+        or sinks.dtype != torch.float32
+        or any(t.dtype != q.dtype for t in (kv, ring, out))
+        or not all(t.is_cuda and t.is_contiguous() for t in tensors)
+    ):
+        raise BackendError(f"{name}: the arguments do not fit together")
+    rc = int(
+        getattr(lib, name)(
+            *(ctypes.c_void_p(t.data_ptr()) for t in tensors),
+            slot,
+            rows,
+            start,
+            heads,
+            both // 2,
+            entries,
+            int(bias.shape[2]),
+            head_dim,
+            _dtype_code(q),
+            float(scale),
+            ctypes.c_void_p(_current_stream_ptr(q)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"{name} failed with status {rc}")
+
+
 def rel_attn_paged_decode(
     q: Tensor,
     bias: Tensor,
@@ -6724,3 +6821,279 @@ def rel_attn_paged_decode(
         raise BackendError(f"ayaka_rel_attn_paged_decode failed with status {rc}")
     if out_t is not out:
         out.copy_(out_t)
+
+
+#: Most blocks :func:`inkling_residual_attention` mixes (``AYAKA_INKLING_MAX_BLOCKS``).
+INKLING_MAX_BLOCKS: Final[int] = 16
+#: Numbers of queries it has a kernel for.
+_INKLING_QUERIES: Final = (1, 3, 4)
+#: Numbers of taps :func:`inkling_short_conv` has a kernel for.
+INKLING_TAPS: Final = (2, 3, 4, 5)
+
+
+def has_inkling_layer_ops() -> bool:
+    """Return True if the fused small operations of an Inkling 2 layer are available."""
+    lib = _load_library()
+    return lib is not None and hasattr(lib, "ayaka_inkling_residual_attention")
+
+
+def _inkling_pointer(
+    op: str, name: str, tensor: Tensor, shape: tuple[int, ...], *dtypes: torch.dtype
+) -> ctypes.c_void_p:
+    """The address of a contiguous CUDA tensor of ``shape`` and one of ``dtypes``."""
+    if (
+        tuple(tensor.shape) != shape
+        or tensor.dtype not in dtypes
+        or not tensor.is_cuda
+        or not tensor.is_contiguous()
+    ):
+        raise BackendError(
+            f"{op}: {name} must be a contiguous CUDA tensor {list(shape)} of "
+            f"{' or '.join(map(str, dtypes))}, got {list(tensor.shape)} {tensor.dtype} "
+            f"on {tensor.device}",
+            context={"op": op, "argument": name},
+        )
+    return ctypes.c_void_p(tensor.data_ptr())
+
+
+def _inkling_launch(op: str, like: Tensor, *arguments: object) -> None:
+    lib = _require_lib()
+    if not hasattr(lib, op):
+        raise BackendError(f"{op} requires rebuilding ayaka_cuda_kernels")
+    rc = int(getattr(lib, op)(*arguments, ctypes.c_void_p(_current_stream_ptr(like))))
+    if rc != 0:
+        raise BackendError(f"{op} failed with status {rc}")
+
+
+def inkling_residual_attention(query: Tensor, blocks: Sequence[Tensor], *, eps: float) -> Tensor:
+    """``[Q, N, H]`` FP32: per query, the softmax-weighted sum of the RMS-normalized ``blocks``.
+
+    ``query`` is ``[Q, H]`` FP32 with one, three or four rows; each block ``[N, H]`` BF16 or FP32.
+    """
+    torch = require_torch(capability="ops.cuda")
+    op = "ayaka_inkling_residual_attention"
+    count, hidden = int(query.shape[0]), int(query.shape[1])
+    if count not in _INKLING_QUERIES or not 0 < len(blocks) <= INKLING_MAX_BLOCKS:
+        raise BackendError(f"{op}: no kernel for {count} queries over {len(blocks)} blocks")
+    rows = int(blocks[0].shape[0])
+    pointers = (ctypes.c_void_p * len(blocks))(
+        *(
+            _inkling_pointer(op, "blocks", b, (rows, hidden), torch.bfloat16, torch.float32)
+            for b in blocks
+        )
+    )
+    dtypes = (ctypes.c_int32 * len(blocks))(*(_dtype_code(b) for b in blocks))
+    out = torch.empty((count, rows, hidden), dtype=torch.float32, device=query.device)
+    if rows:
+        _inkling_launch(
+            op,
+            query,
+            ctypes.cast(pointers, ctypes.c_void_p),
+            ctypes.cast(dtypes, ctypes.c_void_p),
+            _inkling_pointer(op, "query", query, (count, hidden), torch.float32),
+            ctypes.c_void_p(out.data_ptr()),
+            len(blocks),
+            count,
+            rows,
+            hidden,
+            eps,
+        )
+    return out
+
+
+def inkling_rms_norm(
+    x: Tensor,
+    second: Tensor | None = None,
+    *,
+    gain: Tensor | None = None,
+    eps: float,
+    dtype: torch.dtype,
+) -> Tensor:
+    """``x`` ``[N, H]`` RMS-normalized in FP32, times ``gain`` ``[H]``, rounded to ``dtype``.
+
+    With ``second``, the result is ``[N, 2 * H]``: both, side by side.
+    """
+    torch = require_torch(capability="ops.cuda")
+    op = "ayaka_inkling_rms_norm"
+    rows, hidden = int(x.shape[0]), int(x.shape[1])
+    held = (torch.bfloat16, torch.float32)
+    parts = 1 if second is None else 2
+    out = torch.empty((rows, parts * hidden), dtype=dtype, device=x.device)
+    if rows:
+        _inkling_launch(
+            op,
+            x,
+            _inkling_pointer(op, "x", x, (rows, hidden), *held),
+            None
+            if second is None
+            else _inkling_pointer(op, "second", second, (rows, hidden), *held),
+            None if gain is None else _inkling_pointer(op, "gain", gain, (hidden,), dtype),
+            ctypes.c_void_p(out.data_ptr()),
+            rows,
+            hidden,
+            eps,
+            _dtype_code(x),
+            _dtype_code(x if second is None else second),
+            _dtype_code(out),
+        )
+    return out
+
+
+def inkling_gate_merge(
+    low: Tensor, forget: Tensor, gain: Tensor, x: Tensor, message: Tensor
+) -> Tensor:
+    """``(1 - tanh(forget @ low)) * x + tanh(gain @ low) * message``, FP32 ``[N, H]``.
+
+    ``low`` is ``[N, R]``; ``forget`` and ``gain`` ``[H, R]``; ``x`` and ``message`` FP32.
+    """
+    torch = require_torch(capability="ops.cuda")
+    op = "ayaka_inkling_gate_merge"
+    (rows, hidden), rank = (int(d) for d in x.shape), int(low.shape[1])
+    out = torch.empty_like(x)
+    if rows:
+        _inkling_launch(
+            op,
+            x,
+            _inkling_pointer(op, "low", low, (rows, rank), low.dtype),
+            _inkling_pointer(op, "forget", forget, (hidden, rank), low.dtype),
+            _inkling_pointer(op, "gain", gain, (hidden, rank), low.dtype),
+            _inkling_pointer(op, "x", x, (rows, hidden), torch.float32),
+            _inkling_pointer(op, "message", message, (rows, hidden), torch.float32),
+            ctypes.c_void_p(out.data_ptr()),
+            rows,
+            hidden,
+            rank,
+            _dtype_code(low),
+        )
+    return out
+
+
+def inkling_short_conv(
+    x: Tensor,
+    taps: Tensor,
+    dynamic_taps: Tensor | None,
+    state: Tensor,
+    slots: Tensor,
+    row_bounds: Tensor | None,
+    *,
+    first_channel: int,
+    heads: int,
+    num_taps: int,
+    factor: float,
+) -> Tensor:
+    """``factor * (convolution + x)`` of ``x`` ``[N, C]``, and move ``state`` on by its rows.
+
+    Args:
+        x: The inputs, in the compute dtype.
+        taps: ``[C, K]``, oldest first; with ``dynamic_taps`` ``[K, C]``, the current token first.
+        dynamic_taps: ``[N, heads * K]``, the current token first, or ``None``.
+        state: ``[slots, channels, K - 1]``, of which the convolution owns ``C`` channels.
+        slots: ``[B]`` int32 state slot of each request.
+        row_bounds: ``[B + 1]`` int32 first row of each request, or ``None`` for one row each.
+        first_channel: Where its channels start in ``state``.
+        heads: Heads of the dynamic form.
+        num_taps: ``K``, 2 to 5.
+        factor: What the sum is multiplied by.
+    """
+    torch = require_torch(capability="ops.cuda")
+    op = "ayaka_inkling_short_conv"
+    rows, channels = int(x.shape[0]), int(x.shape[1])
+    if num_taps not in INKLING_TAPS:
+        raise BackendError(f"{op}: no kernel for {num_taps} taps")
+    requests = int(slots.shape[0])
+    if row_bounds is None and requests != rows:
+        raise BackendError(f"{op}: {rows} rows need as many slots, got {requests}")
+    layout = (channels, num_taps) if dynamic_taps is None else (num_taps, channels)
+    out = torch.empty_like(x)
+    if rows:
+        _inkling_launch(
+            op,
+            x,
+            _inkling_pointer(op, "x", x, (rows, channels), x.dtype),
+            _inkling_pointer(op, "taps", taps, layout, x.dtype),
+            None
+            if dynamic_taps is None
+            else _inkling_pointer(
+                op, "dynamic_taps", dynamic_taps, (rows, heads * num_taps), x.dtype
+            ),
+            _inkling_pointer(
+                op, "state", state, (*map(int, state.shape[:2]), num_taps - 1), x.dtype
+            ),
+            _inkling_pointer(op, "slots", slots, (requests,), torch.int32),
+            None
+            if row_bounds is None
+            else _inkling_pointer(op, "row_bounds", row_bounds, (requests + 1,), torch.int32),
+            ctypes.c_void_p(out.data_ptr()),
+            requests,
+            channels,
+            int(state.shape[1]),
+            first_channel,
+            heads,
+            num_taps,
+            factor,
+            _dtype_code(x),
+        )
+    return out
+
+
+def inkling_head_vectors(
+    x: Tensor,
+    *,
+    gain: Tensor | None = None,
+    clip: float | None = None,
+    eps: float = 0.0,
+    positions: Tensor | None = None,
+    growth: tuple[float, float] = (1.0, 0.0),
+) -> Tensor:
+    """``[N, heads, D]`` vectors, clipped or normalized, and rounded.
+
+    Args:
+        x: The vectors, in the compute dtype.
+        gain: ``[heads, D]`` factors, or ``None``.
+        clip: Scale longer vectors down to this L2 norm; ``None`` divides by the RMS instead.
+        eps: Epsilon of the RMS norm.
+        positions: ``[N]`` int64: the rounded vectors grow with the logarithm of the position.
+        growth: ``(floor, alpha)`` of ``1 + alpha * log(max((position + 1) / floor, 1))``.
+    """
+    torch = require_torch(capability="ops.cuda")
+    op = "ayaka_inkling_head_vectors"
+    rows, heads, dim = (int(d) for d in x.shape)
+    out = torch.empty_like(x)
+    if rows:
+        _inkling_launch(
+            op,
+            x,
+            _inkling_pointer(op, "x", x, (rows, heads, dim), x.dtype),
+            None if gain is None else _inkling_pointer(op, "gain", gain, (heads, dim), x.dtype),
+            None
+            if positions is None
+            else _inkling_pointer(op, "positions", positions, (rows,), torch.int64),
+            ctypes.c_void_p(out.data_ptr()),
+            rows,
+            heads,
+            dim,
+            int(clip is not None),
+            eps if clip is None else clip,
+            *growth,
+            _dtype_code(x),
+        )
+    return out
+
+
+def inkling_sigmoid_product(a: Tensor, b: Tensor) -> Tensor:
+    """``a * sigmoid(b)`` in FP32, rounded to the dtype both have."""
+    torch = require_torch(capability="ops.cuda")
+    op = "ayaka_inkling_sigmoid_product"
+    out = torch.empty_like(a)
+    if a.numel():
+        shape = tuple(int(d) for d in a.shape)
+        _inkling_launch(
+            op,
+            a,
+            _inkling_pointer(op, "a", a, shape, a.dtype),
+            _inkling_pointer(op, "b", b, shape, a.dtype),
+            ctypes.c_void_p(out.data_ptr()),
+            int(a.numel()),
+            _dtype_code(a),
+        )
+    return out

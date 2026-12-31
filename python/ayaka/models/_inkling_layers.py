@@ -14,6 +14,11 @@ A run's fixed-size state has two parts, both in the request's recurrent state sl
 
 Convolutions, norms, residual attention and gates compute in float32 on inputs rounded to the
 compute dtype, as the reference does; the states hold those inputs, so they lose nothing.
+
+Written with torch operators, these small steps are most of the kernels a forward pass launches. On
+a GPU with the ``cuda`` backend each is one fused kernel instead (``fused``, see
+:func:`fused_layer_ops`); the torch form stays the reference, and runs where there is no kernel for
+the case.
 """
 
 from __future__ import annotations
@@ -28,6 +33,7 @@ from torch.nn import functional
 
 from ayaka.core.errors import EngineError
 from ayaka.layers.linear import Linear
+from ayaka.ops.backends.cuda import kernels as cuda_kernels
 from ayaka.ops.relative_attention import WindowSpan
 
 if TYPE_CHECKING:
@@ -46,6 +52,7 @@ __all__ = [
     "RMSScale",
     "ShortConv",
     "conv_channels",
+    "fused_layer_ops",
     "residual_attention",
     "rms_normalize",
 ]
@@ -53,6 +60,12 @@ __all__ = [
 #: Epsilon of the norms without a weight inside the attention residuals; the checkpoint's
 #: ``rms_norm_eps`` is for the others.
 _RESIDUAL_EPS = 1e-6
+
+
+def fused_layer_ops(ops: OpsBackend) -> bool:
+    """Whether the small steps of a layer run as fused kernels: the ``cuda`` backend is in use and
+    its library has them."""
+    return "cuda" in ops.providers.values() and cuda_kernels.has_inkling_layer_ops()
 
 
 def rms_normalize(x: torch.Tensor, eps: float) -> torch.Tensor:
@@ -67,36 +80,52 @@ def _clip(x: torch.Tensor, threshold: float) -> torch.Tensor:
     return x * torch.clamp(threshold / (norm + 1e-6), max=1.0)
 
 
-def residual_attention(query: torch.Tensor, blocks: Sequence[torch.Tensor]) -> torch.Tensor:
+def residual_attention(
+    query: torch.Tensor, blocks: Sequence[torch.Tensor], *, fused: bool = False
+) -> torch.Tensor:
     """Read the block states of the stream with learned queries.
 
     Args:
         query: ``[Q, H]``.
         blocks: The completed blocks and the current partial one, each ``[N, H]``.
+        fused: Use the CUDA kernel when the rows are on a GPU.
 
     Returns:
         ``[N, Q, H]`` float32: for each query, the softmax-weighted sum of the normalized blocks.
     """
+    if fused and query.is_cuda and len(blocks) <= cuda_kernels.INKLING_MAX_BLOCKS:
+        mixed = cuda_kernels.inkling_residual_attention(query, blocks, eps=_RESIDUAL_EPS)
+        return mixed.transpose(0, 1)
     states = rms_normalize(torch.stack(list(blocks), dim=1), _RESIDUAL_EPS)
     logits = torch.matmul(states, query.float().t()) * query.shape[-1] ** -0.5  # [N, blocks, Q]
     return torch.matmul(torch.softmax(logits, dim=1).transpose(1, 2), states)
 
 
 class RMSScale(nn.Module):
-    """RMS normalization with a gain: float32 inside and out."""
+    """RMS normalization with a gain: float32 inside, rounded to the dtype of the gain."""
 
     def __init__(
-        self, width: int, eps: float, *, dtype: torch.dtype, device: torch.device | str | None
+        self,
+        width: int,
+        eps: float,
+        *,
+        dtype: torch.dtype,
+        device: torch.device | str | None,
+        fused: bool = False,
     ) -> None:
         super().__init__()
         self.eps = eps
+        self._fused = fused
         self.weight = nn.Parameter(
             torch.empty(width, dtype=dtype, device=device), requires_grad=False
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Normalize ``[..., width]``; the caller rounds to the compute dtype."""
-        return self.weight * rms_normalize(x, self.eps)
+        """Normalize ``[..., width]``."""
+        weight = self.weight
+        if self._fused and x.is_cuda and x.ndim == 2 and x.is_contiguous():
+            return cuda_kernels.inkling_rms_norm(x, gain=weight, eps=self.eps, dtype=weight.dtype)
+        return (weight * rms_normalize(x, self.eps)).to(weight.dtype)
 
 
 class MessageGate(nn.Module):
@@ -114,9 +143,11 @@ class MessageGate(nn.Module):
         *,
         dtype: torch.dtype,
         device: torch.device | str | None,
+        fused: bool = False,
     ) -> None:
         super().__init__()
         self.eps = eps
+        self._fused = fused
 
         def matrix(rows: int, cols: int) -> nn.Parameter:
             return nn.Parameter(
@@ -129,8 +160,16 @@ class MessageGate(nn.Module):
 
     def forward(self, x: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
         """``[N, H]`` and ``[N, H]`` to ``[N, H]``, float32."""
+        down = self.down_weight
+        if self._fused and x.is_cuda:
+            x, message = x.float().contiguous(), message.float().contiguous()
+            both = cuda_kernels.inkling_rms_norm(x, message, eps=self.eps, dtype=down.dtype)
+            low = functional.linear(both, down)
+            return cuda_kernels.inkling_gate_merge(
+                low, self.forget_weight, self.gain_weight, x, message
+            )
         pair = torch.cat((rms_normalize(x, self.eps), rms_normalize(message, self.eps)), dim=-1)
-        hidden = functional.linear(pair.to(self.down_weight.dtype), self.down_weight).float()
+        hidden = functional.linear(pair.to(down.dtype), down).float()
         forget = torch.tanh(functional.linear(hidden, self.forget_weight.float()))
         gain = torch.tanh(functional.linear(hidden, self.gain_weight.float()))
         return (1 - forget) * x.float() + gain * message.float()
@@ -150,6 +189,9 @@ class InklingStep:
         offsets: ``[N]`` int64 index of each row in its request's draft window, or ``None`` for any
             other step. Such a step leaves the convolution states as they are: it does not know yet
             which rows will be accepted.
+        conv_slots: int32 state slot of each group of consecutive rows a convolution walks: a
+            request of a prefill, a row of a decode step.
+        conv_bounds: ``[groups + 1]`` int32 first row of each group, or ``None`` for one row each.
     """
 
     context: ForwardContext
@@ -158,6 +200,8 @@ class InklingStep:
     spans: tuple[WindowSpan, ...] | None
     capture: StateCheckpointCapture | None
     row_slots: torch.Tensor
+    conv_slots: torch.Tensor
+    conv_bounds: torch.Tensor | None = None
     offsets: torch.Tensor | None = None
 
     @classmethod
@@ -179,9 +223,10 @@ class InklingStep:
             request = context.attention.request_of_row.long()
             row = torch.arange(positions.shape[0], device=positions.device)
             offsets = row - linear.cu_seqlens.long()[request]
-            return cls(context, positions, slots, None, None, slots[request], offsets)
+            rows = slots[request]
+            return cls(context, positions, slots, None, None, rows, rows.int(), offsets=offsets)
         if not linear.is_prefill:
-            return cls(context, positions, slots, None, None, slots)
+            return cls(context, positions, slots, None, None, slots, slots.int())
         bounds, slot_ids = _host_ints(linear.cu_seqlens), _host_ints(slots)
         firsts = bounds[: len(slot_ids)]
         starts = _host_ints(positions[linear.cu_seqlens[:-1].long().clamp(max=len(positions) - 1)])
@@ -189,7 +234,8 @@ class InklingStep:
             WindowSpan(slot, first, stop - first, start)
             for slot, first, stop, start in zip(slot_ids, firsts, bounds[1:], starts, strict=True)
         )
-        return cls(context, positions, slots, spans, context.checkpoint_capture, slots)
+        groups = (slots.int(), linear.cu_seqlens[: len(slot_ids) + 1].int())
+        return cls(context, positions, slots, spans, context.checkpoint_capture, slots, *groups)
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -280,6 +326,7 @@ class ShortConv(nn.Module):
         first_channel: Where its channels start in the state of a run.
         dynamic_heads: Heads of the dynamic form, or ``None`` for the static one.
         input_size: Width of the hidden state the dynamic taps are projected from.
+        fused: Use the CUDA kernel when the rows are on a GPU.
     """
 
     def __init__(
@@ -292,8 +339,10 @@ class ShortConv(nn.Module):
         input_size: int = 0,
         dtype: torch.dtype,
         device: torch.device | str | None,
+        fused: bool = False,
     ) -> None:
         super().__init__()
+        self._fused = fused and taps in cuda_kernels.INKLING_TAPS
         self.taps = taps
         self.channels = slice(first_channel, first_channel + width)
         self.heads = dynamic_heads
@@ -317,6 +366,10 @@ class ShortConv(nn.Module):
         ``hidden`` ``[N, H]`` is what the dynamic taps are projected from. The second result is the
         inputs a checkpoint of the step needs, or ``None`` when it takes none.
         """
+        divisor = self.taps + 1 if self.heads is None else 2 * self.taps + 1
+        # A draft window keeps the state and a checkpoint needs the inputs: torch form.
+        if self._fused and x.is_cuda and run.stash is None and run.step.capture is None:
+            return self._fused_forward(x, run, hidden, 1 / math.sqrt(divisor)), None
         inputs = x.float()
         taps = self._taps(hidden)
         state = run.conv[:, self.channels]
@@ -348,8 +401,27 @@ class ShortConv(nn.Module):
                     out[rows] = (windows * taps[rows]).sum(-1)
                 state[slot] = context[:, count:].to(state.dtype)
             tail = _ConvTail(self.channels, padded) if run.step.capture is not None else None
-        divisor = self.taps + 1 if self.heads is None else 2 * self.taps + 1
         return ((out + inputs) / math.sqrt(divisor)).to(x.dtype), tail
+
+    def _fused_forward(
+        self, x: torch.Tensor, run: InklingRun, hidden: torch.Tensor | None, factor: float
+    ) -> torch.Tensor:
+        """The same in one kernel, which also advances the state."""
+        taps, dynamic = self.weight[:, 0] if self.heads is None else self.static_w, None
+        if self.heads is not None:
+            dynamic = functional.linear(self._need(hidden), self.weight_proj)
+        return cuda_kernels.inkling_short_conv(
+            x,
+            taps,
+            dynamic,
+            run.conv,
+            run.step.conv_slots,
+            run.step.conv_bounds,
+            first_channel=self.channels.start,
+            heads=self.heads or 1,
+            num_taps=self.taps,
+            factor=factor,
+        )
 
     def _draft_windows(
         self, inputs: torch.Tensor, state: torch.Tensor, slots: torch.Tensor, offsets: torch.Tensor
@@ -373,12 +445,16 @@ class ShortConv(nn.Module):
         """The taps of every row, oldest first: ``[C, K]``, or ``[N, C, K]`` when dynamic."""
         if self.heads is None:
             return self.weight[:, 0].float()
-        if hidden is None:
-            raise ValueError("a dynamic convolution needs the hidden states of its rows")
-        dynamic = functional.linear(hidden, self.weight_proj).float()
-        dynamic = dynamic.view(hidden.shape[0], self.heads, 1, self.taps)
+        dynamic = functional.linear(self._need(hidden), self.weight_proj).float()
+        dynamic = dynamic.view(dynamic.shape[0], self.heads, 1, self.taps)
         static = self.static_w.float().t().reshape(self.heads, -1, self.taps)
         return (static + dynamic).flatten(1, 2).flip(-1)
+
+    @staticmethod
+    def _need(hidden: torch.Tensor | None) -> torch.Tensor:
+        if hidden is None:
+            raise ValueError("a dynamic convolution needs the hidden states of its rows")
+        return hidden
 
 
 class InklingAttention(nn.Module):
@@ -410,6 +486,7 @@ class InklingAttention(nn.Module):
         self.qk_clip, self.rel_clip = inkling.qk_clip, inkling.rel_clip
         self.log_scale = (inkling.log_scale_floor, inkling.log_scale_alpha)
         self._ops = ops
+        self._fused = fused_layer_ops(ops)
         hidden, taps = config.hidden_size, inkling.conv_kernel_size
         width, kv_width = self.num_heads * self.head_dim, self.num_kv_heads * self.head_dim
         extent = config.sliding_window if local else inkling.rel_extent
@@ -431,6 +508,7 @@ class InklingAttention(nn.Module):
                 input_size=hidden,
                 dtype=dtype,
                 device=device,
+                fused=self._fused,
             )
 
         self.q_proj, self.k_proj, self.v_proj = linear(width), linear(kv_width), linear(kv_width)
@@ -458,8 +536,14 @@ class InklingAttention(nn.Module):
         sinks = self.sink_proj(q_in)
         keys, k_tail = self.k_conv(self.k_proj(k_in), run, k_in)
         values, v_tail = self.v_conv(self.v_proj(v_in), run, v_in)
-        k = _clip(keys.view(rows, kv_heads, dim).float(), self.qk_clip).to(dtype)
-        v = rms_normalize(values.view(rows, kv_heads, dim), self.eps).to(dtype)
+        keys, values = keys.view(rows, kv_heads, dim), values.view(rows, kv_heads, dim)
+        fused = self._fused and q.is_cuda
+        if fused:
+            k = cuda_kernels.inkling_head_vectors(keys, clip=self.qk_clip)
+            v = cuda_kernels.inkling_head_vectors(values, eps=self.eps)
+        else:
+            k = _clip(keys.float(), self.qk_clip).to(dtype)
+            v = rms_normalize(values, self.eps).to(dtype)
         attended = torch.empty_like(q)
         update: _RingUpdate | None = None
         if self.local:
@@ -498,14 +582,23 @@ class InklingAttention(nn.Module):
                 self._ops.relative_attention.attend_paged(
                     q, rel, self.rel_profile, sinks, buffers, meta, attended, scale=self.scale
                 )
-        gate = torch.sigmoid(self.gate_proj(q_in).float())
-        out = self.o_proj((attended.reshape(rows, heads * dim).float() * gate).to(dtype))
+        attended, gate = attended.reshape(rows, heads * dim), self.gate_proj(q_in)
+        if fused:
+            gated = cuda_kernels.inkling_sigmoid_product(attended, gate)
+        else:
+            gated = (attended.float() * torch.sigmoid(gate.float())).to(dtype)
+        out = self.o_proj(gated)
         return out, [tail for tail in (k_tail, v_tail) if tail is not None], update
 
     def _scaled(
         self, x: torch.Tensor, scale: torch.Tensor, threshold: float, run: InklingRun
     ) -> torch.Tensor:
         """Learned scale, L2 clip and, in full-attention layers, the growth with the position."""
+        if self._fused and x.is_cuda:
+            positions = None if self.local else run.step.positions
+            return cuda_kernels.inkling_head_vectors(
+                x, gain=scale, clip=threshold, positions=positions, growth=self.log_scale
+            )
         clipped = _clip(x.float() * scale.float(), threshold).to(x.dtype)
         if self.local:
             return clipped

@@ -14,6 +14,7 @@ from ayaka.ops.backend import load_backend  # noqa: E402
 from ayaka.ops.backends.cuda import kernels as cuda_kernels  # noqa: E402
 from ayaka.ops.backends.torch import relative_attention as torch_rel  # noqa: E402
 from ayaka.ops.kvcache import FP8_E4M3_CODEC, RAW_CODEC, KVBuffers  # noqa: E402
+from ayaka.ops.relative_attention import WindowSpan  # noqa: E402
 from ayaka.utils.dtypes import DType  # noqa: E402
 from ayaka.weights.modelopt import (  # noqa: E402
     MXFP8,
@@ -468,6 +469,62 @@ def test_cuda_ring_with_spare_entries_matches_torch(dtype: DType, head_dim: int)
     assert bool(want.isfinite().all())
     torch.testing.assert_close(got, want, atol=tolerance, rtol=tolerance)
     torch.testing.assert_close(ring, reference, atol=0, rtol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("dtype", [DType.BF16, DType.FP32])
+@pytest.mark.parametrize(("head_dim", "window"), [(6, 16), (128, 16), (256, 40)])
+def test_cuda_window_prefill_matches_torch(dtype: DType, head_dim: int, window: int) -> None:
+    """Chunks of several requests in one step, shorter and longer than the ring, twice in a row."""
+    _require_cuda_dll()
+    if not cuda_kernels.has_relative_window_prefill():
+        pytest.skip("the native library predates the prefill kernel")
+    tdtype, heads, kv_heads, d_rel, spare = dtype.torch_dtype, 6, 2, 4, 3
+    torch.manual_seed(11)
+
+    def normal(*shape: int, of: Any = tdtype) -> Any:
+        return torch.randn(shape, dtype=of, device="cuda")
+
+    ops = load_backend(["cuda", "torch"], device="cuda", dtype=dtype)
+    # Entries no token has written are NaN: reading one would show.
+    ring = torch.full(
+        (5, 2 * kv_heads, window + spare, head_dim), float("nan"), dtype=tdtype, device="cuda"
+    )
+    reference = ring.clone()
+    starts = {3: 0, 1: 0, 4: 0}
+    for counts in ((1, 7, 50), (30, 0, 1), (5, 64, 200)):
+        spans, first = [], 0
+        for (slot, start), count in zip(starts.items(), counts, strict=True):
+            spans.append(WindowSpan(slot, first, count, start))
+            first += count
+        q, kv = normal(first, heads, head_dim), normal(first, 2 * kv_heads, head_dim)
+        rel, profile = normal(first, heads, d_rel), normal(d_rel, window)
+        sinks = normal(first, heads)
+        slots = torch.tensor(list(starts), device="cuda")
+        positions = torch.cat(
+            [torch.arange(span.start, span.start + span.rows, device="cuda") for span in spans]
+        )
+        outs = []
+        for backend, into in ((ops.relative_attention, ring), (torch_rel, reference)):
+            out = torch.empty_like(q)
+            backend.attend_window(
+                q,
+                kv,
+                rel,
+                profile,
+                sinks,
+                into,
+                out,
+                scale=head_dim**-0.5,
+                slots=slots,
+                positions=positions,
+                spans=tuple(spans),
+            )
+            outs.append(out)
+        tolerance = 1e-2 if dtype is DType.BF16 else 1e-5
+        assert bool(outs[1].isfinite().all())
+        torch.testing.assert_close(*outs, atol=tolerance, rtol=tolerance)
+        torch.testing.assert_close(ring, reference, atol=0, rtol=0, equal_nan=True)
+        starts = {span.slot: span.start + span.rows for span in spans}
 
 
 @pytest.mark.parametrize("layout", [KVLayoutKind.NHD, KVLayoutKind.HND])

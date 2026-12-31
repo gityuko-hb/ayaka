@@ -49,6 +49,7 @@ from ayaka.models._inkling_layers import (
     RMSScale,
     ShortConv,
     conv_channels,
+    fused_layer_ops,
     residual_attention,
 )
 from ayaka.models._inkling_moe import InklingExperts, InklingMoE
@@ -148,13 +149,19 @@ class _InklingLayer(nn.Module):
         hidden = config.hidden_size
         self.local = config.layer_types[layer_id] == "sliding_attention"
         self.starts_block = layer_id % inkling.block_layers == 0
+        self._fused = fused = fused_layer_ops(ops)
 
         def norm() -> RMSScale:
-            return RMSScale(hidden, config.norm_eps, dtype=dtype, device=device)
+            return RMSScale(hidden, config.norm_eps, dtype=dtype, device=device, fused=fused)
 
         def conv(first_channel: int) -> ShortConv:
             return ShortConv(
-                hidden, inkling.conv_kernel_size, first_channel, dtype=dtype, device=device
+                hidden,
+                inkling.conv_kernel_size,
+                first_channel,
+                dtype=dtype,
+                device=device,
+                fused=fused,
             )
 
         self.attn = InklingAttention(
@@ -181,7 +188,12 @@ class _InklingLayer(nn.Module):
             self.gates = nn.ModuleDict(
                 {
                     stream: MessageGate(
-                        hidden, inkling.loop_gate_rank, config.norm_eps, dtype=dtype, device=device
+                        hidden,
+                        inkling.loop_gate_rank,
+                        config.norm_eps,
+                        dtype=dtype,
+                        device=device,
+                        fused=fused,
                     )
                     for stream in _STREAMS
                 }
@@ -212,20 +224,22 @@ class _InklingLayer(nn.Module):
             block that just ended and the result does not contain it.
         """
         dtype = x.dtype
-        mixed = x[:, None] if attn_query is None else residual_attention(attn_query, (*blocks, x))
+        mixed = x[:, None]
+        if attn_query is not None:
+            mixed = residual_attention(attn_query, (*blocks, x), fused=self._fused)
         inputs = [mixed[:, min(index, mixed.shape[1] - 1)] for index in range(3)]
         if messages is not None:
             inputs = [self._merge(i, value, messages) for i, value in enumerate(inputs)]
         if self.local:
             # One norm, and without messages one input: do not compute it three times.
-            q_in = self.attn_norm(inputs[0]).to(dtype)
+            q_in = self.attn_norm(inputs[0])
             same = messages is None
-            k_in = q_in if same else self.attn_norm(inputs[1]).to(dtype)
-            v_in = q_in if same else self.attn_norm(inputs[2]).to(dtype)
+            k_in = q_in if same else self.attn_norm(inputs[1])
+            v_in = q_in if same else self.attn_norm(inputs[2])
         else:
-            q_in = self.q_input_norm(inputs[0]).to(dtype)
-            k_in = self.k_input_norm(inputs[1]).to(dtype)
-            v_in = self.v_input_norm(inputs[2]).to(dtype)
+            q_in = self.q_input_norm(inputs[0])
+            k_in = self.k_input_norm(inputs[1])
+            v_in = self.v_input_norm(inputs[2])
         attended, tails, ring = self.attn(q_in, k_in, v_in, run)
         attended, tail = self.attn_conv(attended, run)
         if tail is not None:
@@ -236,10 +250,10 @@ class _InklingLayer(nn.Module):
             blocks = (*blocks, x)
         else:
             partial = x.float() + partial
-        mlp_in = residual_attention(mlp_query, (*blocks, partial))[:, 0]
+        mlp_in = residual_attention(mlp_query, (*blocks, partial), fused=self._fused)[:, 0]
         if messages is not None:
             mlp_in = self._merge(3, mlp_in, messages)
-        routed, tail = self.mlp_conv(self.mlp(self.mlp_norm(mlp_in).to(dtype)), run)
+        routed, tail = self.mlp_conv(self.mlp(self.mlp_norm(mlp_in)), run)
         if tail is not None:
             tails.append(tail)
         run.snapshot(tails, ring)
@@ -303,7 +317,10 @@ class Inkling2LoopForConditionalGeneration(CausalLM):
         self.embed_tokens = TokenEmbedding(
             inkling.padded_vocab_size, hidden, ops=ops, dtype=torch_dtype, device=device
         )
-        self.embed_norm = RMSScale(hidden, config.norm_eps, dtype=torch_dtype, device=device)
+        self._fused = fused = fused_layer_ops(ops)
+        self.embed_norm = RMSScale(
+            hidden, config.norm_eps, dtype=torch_dtype, device=device, fused=fused
+        )
         self._vision = VisionLifecycle(
             Inkling2VisionTower(config, dtype=torch_dtype, device="meta")
             if config.has_vision
@@ -334,7 +351,7 @@ class Inkling2LoopForConditionalGeneration(CausalLM):
         # Two rows per core layer: (query, experts) and (key, value).
         self.message_queries = fp32(2 * len(inkling.loop_layers), hidden)
         self.message_kv_queries = fp32(2 * len(inkling.loop_layers), hidden)
-        self.norm = RMSScale(hidden, config.norm_eps, dtype=torch_dtype, device=device)
+        self.norm = RMSScale(hidden, config.norm_eps, dtype=torch_dtype, device=device, fused=fused)
         self.lm_head = nn.Parameter(
             torch.empty(config.vocab_size, hidden, dtype=torch_dtype, device=device),
             requires_grad=False,
@@ -617,7 +634,10 @@ class Inkling2LoopForConditionalGeneration(CausalLM):
                 sink.record_state(run, x)
             layer = self.layers[layer_id]
             attn_query = self.attn_queries[layer_id - 1] if layer_id else None
-            messages = residual_attention(self._message_query(layer_id), bank) if pass_id else None
+            messages = None
+            if pass_id:
+                query = self._message_query(layer_id)
+                messages = residual_attention(query, bank, fused=self._fused)
             after = layer(
                 x,
                 blocks,
@@ -629,8 +649,8 @@ class Inkling2LoopForConditionalGeneration(CausalLM):
             if layer.starts_block:
                 blocks.append(x)
             x = after
-        mixed = residual_attention(self.output_query.view(1, -1), (*blocks, x))[:, 0]
-        out = self.norm(mixed).to(x.dtype)
+        query = self.output_query.view(1, -1)
+        out = self.norm(residual_attention(query, (*blocks, x), fused=self._fused)[:, 0])
         if sink is not None:
             sink.record_state(len(self.schedule), out)
         return out
@@ -663,8 +683,7 @@ class Inkling2LoopForConditionalGeneration(CausalLM):
 
     def embed_input_ids(self, token_ids: torch.Tensor) -> torch.Tensor:
         """Normalized token embeddings; image features go beside them as the tower gives them."""
-        embedded = self.embed_tokens(token_ids)
-        return self.embed_norm(embedded).to(embedded.dtype)
+        return self.embed_norm(self.embed_tokens(token_ids))
 
     # -- images ------------------------------------------------------------------------------
 

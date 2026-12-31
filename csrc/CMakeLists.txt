@@ -36,6 +36,22 @@ target_compile_options(ayaka_sampling PRIVATE
 )
 set_target_properties(ayaka_sampling PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
+# These kernels must agree with torch in FP32. --use_fast_math turns tanhf into an instruction with a relative
+# error of 2^-11 and cannot be switched off again for one file of a target, so they are a target of their own.
+add_library(ayaka_inkling_layer OBJECT ops/inkling_layer.cu)
+target_include_directories(ayaka_inkling_layer PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}
+)
+target_compile_definitions(ayaka_inkling_layer PRIVATE AYAKA_BUILD_SHARED=1)
+set_target_properties(ayaka_inkling_layer PROPERTIES
+    CUDA_SEPARABLE_COMPILATION OFF
+    POSITION_INDEPENDENT_CODE ON
+)
+target_compile_options(ayaka_inkling_layer PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3;--threads=${AYAKA_NVCC_THREADS}>
+)
+
 add_library(ayaka_cuda_kernels SHARED
     kvcache/wht_int4_kernel.cu
     kvcache/fp8_codec_kernel.cu
@@ -72,6 +88,7 @@ add_library(ayaka_cuda_kernels SHARED
     ops/pruned_head_build.cu
     ops/vocab_tiled_head.cu
     $<TARGET_OBJECTS:ayaka_sampling>
+    $<TARGET_OBJECTS:ayaka_inkling_layer>
     ops/paged_pool_host.cc
     ops/paged_replay.cc
     linear_attn/gdn_conv_verify.cu
@@ -105,7 +122,7 @@ if(MSVC)
     # lends buffers and returns opaque handles freed by the same DLL.
     if(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY AND
        (NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY OR CMAKE_CUDA_RUNTIME_LIBRARY STREQUAL "Static"))
-        set_property(TARGET ayaka_cuda_kernels ayaka_sampling PROPERTY
+        set_property(TARGET ayaka_cuda_kernels ayaka_sampling ayaka_inkling_layer PROPERTY
             MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     endif()
     set_source_files_properties(
