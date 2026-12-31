@@ -2,7 +2,7 @@
  * Ayaka Wave P1/P2 — 1-Launch Fused QKV Split + Optional Head QK-RMSNorm + RoPE + KV Cache Store.
  *
  * Includes:
- *   - Zero-SMEM, register-only fast path for head_dim=128, rotary_dim=128, NeoX RoPE (Qwen3 / Llama)
+ *   - Zero-SMEM, register-only fast path for head_dim 64, 128, 192 and 256 with NeoX RoPE over a multiple of 64 channels
  *   - Direct int32 positions entrypoint (eliminates 36x int32->int64 casts/step)
  *   - General SMEM path supporting arbitrary head_dim <= 256, partial/interleaved RoPE, BF16/FP16/FP32,
  *     Raw & FP8 E4M3FN KV caches in NHD or HND layout.
@@ -32,11 +32,12 @@ __device__ __forceinline__ float warp_sum_f32(float v) {
     return v;
 }
 
-/* Zero-SMEM in-register fast path for head_dim == 128, rotary_dim == 128, NeoX halves (interleaved == 0).
- * Lane l holds elements (l, l+32, l+64, l+96) so RoPE pairs (l, l+64) and (l+32, l+96) stay in registers!
+/* Zero-SMEM in-register fast path for NeoX halves (interleaved == 0). Lane l holds the channels l, l + 32, l + 64, ...
+ * The two channels of a RoPE pair are rotary_dim / 2 apart, a multiple of 32, so they stay in the registers of one lane.
+ * PARTIAL: rotary_dim is smaller than HEAD_DIM, and the channels behind it stay as they are.
  */
-template <typename PosT, typename T, int LAYOUT, bool IS_FP8>
-__global__ void fused_qkv_hd128_neox_kernel(
+template <typename PosT, typename T, int LAYOUT, bool IS_FP8, int HEAD_DIM, bool PARTIAL>
+__global__ void fused_qkv_neox_kernel(
     const T* __restrict__ qkv,
     const T* __restrict__ q_norm_w,
     const T* __restrict__ k_norm_w,
@@ -49,11 +50,13 @@ __global__ void fused_qkv_hd128_neox_kernel(
     int32_t num_rows,
     int32_t num_heads,
     int32_t num_kv_heads,
+    int32_t rotary_dim,
     int32_t block_size,
     float eps,
     float inv_k_scale,
     float inv_v_scale
 ) {
+    constexpr int R = HEAD_DIM / 32;
     const int warp_in_cta = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int32_t total_heads = num_heads + 2 * num_kv_heads;
@@ -65,7 +68,18 @@ __global__ void fused_qkv_hd128_neox_kernel(
 
     const int32_t row = static_cast<int32_t>(global_warp / total_heads);
     const int32_t h_idx = static_cast<int32_t>(global_warp % total_heads);
-    const int64_t src_base = (static_cast<int64_t>(row) * total_heads + h_idx) * 128;
+    const int64_t src_base = (static_cast<int64_t>(row) * total_heads + h_idx) * HEAD_DIM;
+
+    // Where the channels of a key or value go in the cache.
+    const auto cache_base = [&](int64_t slot, int32_t kv_h) {
+        const int64_t blk_id = slot / block_size;
+        const int64_t tok_off = slot % block_size;
+        if constexpr (LAYOUT == AYAKA_LAYOUT_NHD) {
+            return ((blk_id * block_size + tok_off) * num_kv_heads + kv_h) * HEAD_DIM;
+        } else {
+            return ((blk_id * num_kv_heads + kv_h) * block_size + tok_off) * HEAD_DIM;
+        }
+    };
 
     // Fast path for V heads
     if (h_idx >= num_heads + num_kv_heads) {
@@ -73,28 +87,22 @@ __global__ void fused_qkv_hd128_neox_kernel(
         if (slot < 0) {
             return;
         }
-        const int32_t kv_h = h_idx - num_heads - num_kv_heads;
-        const int64_t blk_id = slot / block_size;
-        const int64_t tok_off = slot % block_size;
-        int64_t dst_base;
-        if constexpr (LAYOUT == AYAKA_LAYOUT_NHD) {
-            dst_base = ((blk_id * block_size + tok_off) * num_kv_heads + kv_h) * 128;
-        } else {
-            dst_base = ((blk_id * num_kv_heads + kv_h) * block_size + tok_off) * 128;
-        }
+        const int64_t dst_base = cache_base(slot, h_idx - num_heads - num_kv_heads);
         const T* src = qkv + src_base;
         if constexpr (IS_FP8) {
             uint8_t* dst = reinterpret_cast<uint8_t*>(v_cache) + dst_base;
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
+            for (int j = 0; j < R; ++j) {
                 int d = lane + j * 32;
                 dst[d] = ayaka::f32_to_fp8_e4m3fn(ayaka::to_float<T>(src[d]) * inv_v_scale);
             }
         } else {
-            // Coalesced 64-bit (4x BF16/FP16) copy: 32 lanes * 4 elems = 128 elems!
+            // Coalesced 64-bit (4x BF16/FP16) copy
             const uint2* src64 = reinterpret_cast<const uint2*>(src);
             uint2* dst64 = reinterpret_cast<uint2*>(reinterpret_cast<T*>(v_cache) + dst_base);
-            dst64[lane] = src64[lane];
+            for (int i = lane; i < HEAD_DIM / 4; i += 32) {
+                dst64[i] = src64[i];
+            }
         }
         return;
     }
@@ -106,71 +114,64 @@ __global__ void fused_qkv_hd128_neox_kernel(
     }
 
     const T* src = qkv + src_base;
-    float r0 = ayaka::to_float<T>(src[lane]);
-    float r1 = ayaka::to_float<T>(src[lane + 32]);
-    float r2 = ayaka::to_float<T>(src[lane + 64]);
-    float r3 = ayaka::to_float<T>(src[lane + 96]);
+    float v[R];
+    #pragma unroll
+    for (int j = 0; j < R; ++j) {
+        v[j] = ayaka::to_float<T>(src[lane + j * 32]);
+    }
 
     // Optional QK-RMSNorm entirely in registers
     const T* norm_w = is_q ? q_norm_w : k_norm_w;
     if (norm_w != nullptr) {
-        float ss = fmaf(r0, r0, fmaf(r1, r1, fmaf(r2, r2, r3 * r3)));
-        float inv_rms = rsqrtf(warp_sum_f32(ss) * (1.0f / 128.0f) + eps);
-        r0 = r0 * inv_rms * ayaka::to_float<T>(norm_w[lane]);
-        r1 = r1 * inv_rms * ayaka::to_float<T>(norm_w[lane + 32]);
-        r2 = r2 * inv_rms * ayaka::to_float<T>(norm_w[lane + 64]);
-        r3 = r3 * inv_rms * ayaka::to_float<T>(norm_w[lane + 96]);
+        float ss = v[R - 1] * v[R - 1];
+        #pragma unroll
+        for (int j = R - 2; j >= 0; --j) {
+            ss = fmaf(v[j], v[j], ss);
+        }
+        const float inv_rms = rsqrtf(warp_sum_f32(ss) * (1.0f / HEAD_DIM) + eps);
+        #pragma unroll
+        for (int j = 0; j < R; ++j) {
+            v[j] = v[j] * inv_rms * ayaka::to_float<T>(norm_w[lane + j * 32]);
+        }
     }
 
-    // NeoX RoPE (rotary_dim = 128, half = 64): pairs (r0, r2) and (r1, r3) are in the same lane!
+    // NeoX RoPE: channel d turns with channel d + rotary_dim / 2.
     if (cos_sin_cache != nullptr) {
-        const int64_t pos = static_cast<int64_t>(positions[row]);
-        const float* cos_ptr = cos_sin_cache + pos * 128;
-        const float* sin_ptr = cos_ptr + 64;
-
-        const float c0 = cos_ptr[lane];
-        const float s0 = sin_ptr[lane];
-        const float nr0 = r0 * c0 - r2 * s0;
-        const float nr2 = r2 * c0 + r0 * s0;
-        r0 = nr0;
-        r2 = nr2;
-
-        const float c1 = cos_ptr[lane + 32];
-        const float s1 = sin_ptr[lane + 32];
-        const float nr1 = r1 * c1 - r3 * s1;
-        const float nr3 = r3 * c1 + r1 * s1;
-        r1 = nr1;
-        r3 = nr3;
+        const int rotary = PARTIAL ? rotary_dim : HEAD_DIM;
+        const float* cos_ptr = cos_sin_cache + static_cast<int64_t>(positions[row]) * rotary;
+        const float* sin_ptr = cos_ptr + rotary / 2;
+        #pragma unroll
+        for (int half = PARTIAL ? 1 : R / 2; half <= R / 2; ++half) {
+            if (rotary == half * 64) {
+                #pragma unroll
+                for (int j = 0; j < half; ++j) {
+                    const float c = cos_ptr[lane + j * 32];
+                    const float s = sin_ptr[lane + j * 32];
+                    const float x0 = v[j];
+                    const float x1 = v[j + half];
+                    v[j] = x0 * c - x1 * s;
+                    v[j + half] = x1 * c + x0 * s;
+                }
+            }
+        }
     }
 
     if (is_q) {
-        T* dst = q_out + (static_cast<int64_t>(row) * num_heads + h_idx) * 128;
-        dst[lane] = ayaka::from_float<T>(r0);
-        dst[lane + 32] = ayaka::from_float<T>(r1);
-        dst[lane + 64] = ayaka::from_float<T>(r2);
-        dst[lane + 96] = ayaka::from_float<T>(r3);
-    } else {
-        const int32_t kv_h = h_idx - num_heads;
-        const int64_t blk_id = slot / block_size;
-        const int64_t tok_off = slot % block_size;
-        int64_t dst_base;
-        if constexpr (LAYOUT == AYAKA_LAYOUT_NHD) {
-            dst_base = ((blk_id * block_size + tok_off) * num_kv_heads + kv_h) * 128;
-        } else {
-            dst_base = ((blk_id * num_kv_heads + kv_h) * block_size + tok_off) * 128;
+        T* dst = q_out + (static_cast<int64_t>(row) * num_heads + h_idx) * HEAD_DIM;
+        #pragma unroll
+        for (int j = 0; j < R; ++j) {
+            dst[lane + j * 32] = ayaka::from_float<T>(v[j]);
         }
-        if constexpr (IS_FP8) {
-            uint8_t* dst = reinterpret_cast<uint8_t*>(k_cache) + dst_base;
-            dst[lane] = ayaka::f32_to_fp8_e4m3fn(r0 * inv_k_scale);
-            dst[lane + 32] = ayaka::f32_to_fp8_e4m3fn(r1 * inv_k_scale);
-            dst[lane + 64] = ayaka::f32_to_fp8_e4m3fn(r2 * inv_k_scale);
-            dst[lane + 96] = ayaka::f32_to_fp8_e4m3fn(r3 * inv_k_scale);
-        } else {
-            T* dst = reinterpret_cast<T*>(k_cache) + dst_base;
-            dst[lane] = ayaka::from_float<T>(r0);
-            dst[lane + 32] = ayaka::from_float<T>(r1);
-            dst[lane + 64] = ayaka::from_float<T>(r2);
-            dst[lane + 96] = ayaka::from_float<T>(r3);
+    } else {
+        const int64_t dst_base = cache_base(slot, h_idx - num_heads);
+        #pragma unroll
+        for (int j = 0; j < R; ++j) {
+            if constexpr (IS_FP8) {
+                reinterpret_cast<uint8_t*>(k_cache)[dst_base + lane + j * 32] =
+                    ayaka::f32_to_fp8_e4m3fn(v[j] * inv_k_scale);
+            } else {
+                reinterpret_cast<T*>(k_cache)[dst_base + lane + j * 32] = ayaka::from_float<T>(v[j]);
+            }
         }
     }
 }
@@ -311,61 +312,71 @@ __global__ void fused_qkv_qknorm_rope_store_kernel(
     }
 }
 
-template <typename PosT, typename T>
-void dispatch_hd128(
-    const void* qkv,
-    const void* q_norm_w,
-    const void* k_norm_w,
-    const float* cos_sin_cache,
-    const PosT* positions,
-    const int64_t* slot_mapping,
-    void* q_out,
-    void* k_cache,
-    void* v_cache,
-    int32_t num_rows,
-    int32_t num_heads,
-    int32_t num_kv_heads,
-    int32_t block_size,
-    int32_t layout,
-    int32_t is_fp8_cache,
-    float eps,
-    float inv_k,
-    float inv_v,
-    int blocks,
-    cudaStream_t cu_stream
-) {
-    if (layout == AYAKA_LAYOUT_NHD) {
-        if (is_fp8_cache) {
-            fused_qkv_hd128_neox_kernel<PosT, T, AYAKA_LAYOUT_NHD, true>
-                <<<blocks, kThreadsPerBlock, 0, cu_stream>>>(
-                    reinterpret_cast<const T*>(qkv), reinterpret_cast<const T*>(q_norm_w),
-                    reinterpret_cast<const T*>(k_norm_w), cos_sin_cache, positions, slot_mapping,
-                    reinterpret_cast<T*>(q_out), k_cache, v_cache, num_rows, num_heads,
-                    num_kv_heads, block_size, eps, inv_k, inv_v);
-        } else {
-            fused_qkv_hd128_neox_kernel<PosT, T, AYAKA_LAYOUT_NHD, false>
-                <<<blocks, kThreadsPerBlock, 0, cu_stream>>>(
-                    reinterpret_cast<const T*>(qkv), reinterpret_cast<const T*>(q_norm_w),
-                    reinterpret_cast<const T*>(k_norm_w), cos_sin_cache, positions, slot_mapping,
-                    reinterpret_cast<T*>(q_out), k_cache, v_cache, num_rows, num_heads,
-                    num_kv_heads, block_size, eps, inv_k, inv_v);
+// What a launch of the fast path passes on, after its types and widths are known.
+template <typename PosT>
+struct FastArgs {
+    const void* qkv;
+    const void* q_norm_w;
+    const void* k_norm_w;
+    const float* cos_sin_cache;
+    const PosT* positions;
+    const int64_t* slot_mapping;
+    void* q_out;
+    void* k_cache;
+    void* v_cache;
+    int32_t num_rows;
+    int32_t num_heads;
+    int32_t num_kv_heads;
+    int32_t rotary_dim;
+    int32_t block_size;
+    float eps;
+    float inv_k;
+    float inv_v;
+    int blocks;
+    cudaStream_t stream;
+};
+
+template <typename PosT, typename T, int LAYOUT, bool IS_FP8, int HEAD_DIM, bool PARTIAL>
+void launch_fast(const FastArgs<PosT>& a) {
+    fused_qkv_neox_kernel<PosT, T, LAYOUT, IS_FP8, HEAD_DIM, PARTIAL><<<a.blocks, kThreadsPerBlock, 0, a.stream>>>(
+        reinterpret_cast<const T*>(a.qkv), reinterpret_cast<const T*>(a.q_norm_w),
+        reinterpret_cast<const T*>(a.k_norm_w), a.cos_sin_cache, a.positions, a.slot_mapping,
+        reinterpret_cast<T*>(a.q_out), a.k_cache, a.v_cache, a.num_rows, a.num_heads, a.num_kv_heads, a.rotary_dim,
+        a.block_size, a.eps, a.inv_k, a.inv_v);
+}
+
+template <typename PosT, typename T, int LAYOUT, bool IS_FP8, int HEAD_DIM>
+void launch_fast(const FastArgs<PosT>& a) {
+    if constexpr (HEAD_DIM > 64) {
+        if (a.cos_sin_cache != nullptr && a.rotary_dim < HEAD_DIM) {
+            return launch_fast<PosT, T, LAYOUT, IS_FP8, HEAD_DIM, true>(a);
         }
+    }
+    launch_fast<PosT, T, LAYOUT, IS_FP8, HEAD_DIM, false>(a);
+}
+
+template <typename PosT, typename T, int HEAD_DIM>
+void launch_fast(const FastArgs<PosT>& a, bool nhd, bool fp8) {
+    if (nhd) {
+        fp8 ? launch_fast<PosT, T, AYAKA_LAYOUT_NHD, true, HEAD_DIM>(a)
+            : launch_fast<PosT, T, AYAKA_LAYOUT_NHD, false, HEAD_DIM>(a);
     } else {
-        if (is_fp8_cache) {
-            fused_qkv_hd128_neox_kernel<PosT, T, AYAKA_LAYOUT_HND, true>
-                <<<blocks, kThreadsPerBlock, 0, cu_stream>>>(
-                    reinterpret_cast<const T*>(qkv), reinterpret_cast<const T*>(q_norm_w),
-                    reinterpret_cast<const T*>(k_norm_w), cos_sin_cache, positions, slot_mapping,
-                    reinterpret_cast<T*>(q_out), k_cache, v_cache, num_rows, num_heads,
-                    num_kv_heads, block_size, eps, inv_k, inv_v);
-        } else {
-            fused_qkv_hd128_neox_kernel<PosT, T, AYAKA_LAYOUT_HND, false>
-                <<<blocks, kThreadsPerBlock, 0, cu_stream>>>(
-                    reinterpret_cast<const T*>(qkv), reinterpret_cast<const T*>(q_norm_w),
-                    reinterpret_cast<const T*>(k_norm_w), cos_sin_cache, positions, slot_mapping,
-                    reinterpret_cast<T*>(q_out), k_cache, v_cache, num_rows, num_heads,
-                    num_kv_heads, block_size, eps, inv_k, inv_v);
-        }
+        fp8 ? launch_fast<PosT, T, AYAKA_LAYOUT_HND, true, HEAD_DIM>(a)
+            : launch_fast<PosT, T, AYAKA_LAYOUT_HND, false, HEAD_DIM>(a);
+    }
+}
+
+template <typename PosT, typename T>
+void launch_fast(const FastArgs<PosT>& a, int32_t head_dim, bool nhd, bool fp8) {
+    switch (head_dim) {
+        case 64:
+            return launch_fast<PosT, T, 64>(a, nhd, fp8);
+        case 128:
+            return launch_fast<PosT, T, 128>(a, nhd, fp8);
+        case 192:
+            return launch_fast<PosT, T, 192>(a, nhd, fp8);
+        default:
+            return launch_fast<PosT, T, 256>(a, nhd, fp8);
     }
 }
 
@@ -417,22 +428,18 @@ int32_t launch_qkv_fused(
     const float inv_v = (v_scale != 0.0f) ? (1.0f / v_scale) : 1.0f;
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
 
-    const bool fast_hd128 =
-        (head_dim == 128) &&
-        (cos_sin_cache == nullptr || (rotary_dim == 128 && interleaved == 0)) &&
-        (dtype == AYAKA_DTYPE_BF16 || dtype == AYAKA_DTYPE_FP16);
+    const bool fast = (head_dim == 64 || head_dim == 128 || head_dim == 192 || head_dim == 256) &&
+                      (cos_sin_cache == nullptr || (rotary_dim >= 64 && rotary_dim % 64 == 0 && interleaved == 0)) &&
+                      (dtype == AYAKA_DTYPE_BF16 || dtype == AYAKA_DTYPE_FP16);
 
-    if (fast_hd128) {
+    if (fast) {
+        const FastArgs<PosT> args = {
+            qkv, q_norm_w, k_norm_w, cos_sin_cache, positions, slot_mapping, q_out, k_cache, v_cache, num_rows,
+            num_heads, num_kv_heads, rotary_dim, block_size, eps, inv_k, inv_v, blocks, cu_stream};
         if (dtype == AYAKA_DTYPE_BF16) {
-            dispatch_hd128<PosT, __nv_bfloat16>(
-                qkv, q_norm_w, k_norm_w, cos_sin_cache, positions, slot_mapping,
-                q_out, k_cache, v_cache, num_rows, num_heads, num_kv_heads,
-                block_size, layout, is_fp8_cache, eps, inv_k, inv_v, blocks, cu_stream);
+            launch_fast<PosT, __nv_bfloat16>(args, head_dim, layout == AYAKA_LAYOUT_NHD, is_fp8_cache != 0);
         } else {
-            dispatch_hd128<PosT, __half>(
-                qkv, q_norm_w, k_norm_w, cos_sin_cache, positions, slot_mapping,
-                q_out, k_cache, v_cache, num_rows, num_heads, num_kv_heads,
-                block_size, layout, is_fp8_cache, eps, inv_k, inv_v, blocks, cu_stream);
+            launch_fast<PosT, __half>(args, head_dim, layout == AYAKA_LAYOUT_NHD, is_fp8_cache != 0);
         }
     } else {
         fused_qkv_qknorm_rope_store_kernel<PosT><<<blocks, kThreadsPerBlock, 0, cu_stream>>>(
