@@ -95,6 +95,18 @@ def test_canonical_draw(ops: SamplingOps, dtype: Any, vocab: int) -> None:
 
 
 @pytest.mark.gpu
+def test_uniform_just_below_a_prefix(ops: SamplingOps) -> None:
+    # The seventh prefix is exactly 7/10. Its rounded fp32 value is a
+    # possible Philox draw and lies strictly below the true crossing.
+    x = torch.zeros((2, 10), device="cuda")
+    u = torch.tensor([11744051, 11744052], device="cuda", dtype=torch.float32) * 2**-24
+    ones = torch.ones_like(u)
+    out = torch.empty(2, dtype=torch.int64, device="cuda")
+    ops.sample(x, ones, torch.zeros_like(u, dtype=torch.int32), ones, ones * 0, u, out)
+    assert out.tolist() == [6, 7]
+
+
+@pytest.mark.gpu
 def test_filter_and_draw_at_tile_boundaries(ops: SamplingOps) -> None:
     # Top-p reaches its threshold on rank 1023. For min-p, rank 1024
     # is the first rejected token. Both leave exactly one tile.

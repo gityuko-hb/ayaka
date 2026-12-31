@@ -144,15 +144,17 @@ __global__ void pick(const float* sorted, const int64_t* ids, const float* tempe
     if (last >= base && last < base + kItems) kept = prefix[last - base];
     __syncthreads();
 
-    const float target = u[row] * float(kept * inv);
-    if (t < tail && float(partial * inv) > target) atomicMin(&selected_tile, t);
+    // Compare in the original mass units. Rounding the prefix to fp32 can
+    // turn a strict crossing into equality with the 24-bit uniform.
+    const double target = double(u[row]) * kept;
+    if (t < tail && partial > target) atomicMin(&selected_tile, t);
     __syncthreads();
     const int tile = selected_tile;
     const int start = tile * kTile + t * kItems;
     if (tile != tail) scan_tile(x, n, start, cumulative[tile], storage, prefix);
     #pragma unroll
     for (int j = 0; j < kItems; ++j) {
-        if (start + j <= last && float(prefix[j] * inv) > target) {
+        if (start + j <= last && prefix[j] > target) {
             atomicMin(&selected, start + j);
             break;
         }
