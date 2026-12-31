@@ -42,6 +42,8 @@ template <typename ScaleT, bool ALIGNED>
 struct Lut3Weights {
     using Scales = typename GroupScales<ScaleT>::Stage;
     static constexpr int kTableWords = 0;
+    static constexpr WeightLayout kLayout = kRows;
+    static constexpr bool kSlowDecode = false;
     static constexpr bool kAligned = ALIGNED;
 
     const uint32_t* words;
@@ -58,9 +60,14 @@ struct Lut3Weights {
         return reinterpret_cast<const uint8_t*>(words + n * (k >> 5) * 3 + (k0 >> 5) * 3);
     }
     static constexpr __host__ __device__ int bytes(int count) { return (count >> 5) * 12; }
-    __device__ __forceinline__ Scales scales(int64_t n, int k0, int count) const { return groups.stage(n, k0, count); }
+    template <int STAGE_K>
+    __device__ __forceinline__ int64_t stride() const { return bytes(STAGE_K); }
+    template <int STAGE_K>
+    __device__ __forceinline__ Scales scales(int64_t n, int k0, int count) const {
+        return groups.template stage<STAGE_K>(n, k0, count);
+    }
 
-    template <typename T>
+    template <typename T, int>
     __device__ __forceinline__ void decode(
         const uint8_t* raw, float own, const Scales& s, int step, int c, uint32_t& b0, uint32_t& b1
     ) const {
@@ -246,19 +253,6 @@ int32_t launch_lut3_gemv(
     return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
 }
 
-template <typename Weights, typename T>
-void launch_lut3_tiles(
-    const T* x, const Weights& weights, const T* bias, T* out, int M, int N, int K, cudaStream_t stream
-) {
-    if (M <= 16) {
-        launch_tile_gemm<TileShape<16, 1, 4, 1, 128, 2>>(x, weights, bias, out, M, N, K, stream);
-    } else if (M <= 32) {
-        launch_tile_gemm<TileShape<32, 1, 4, 1, 128, 2>>(x, weights, bias, out, M, N, K, stream);
-    } else {
-        launch_tile_gemm<TileShape<64, 1, 8, 1, 128, 2>>(x, weights, bias, out, M, N, K, stream);
-    }
-}
-
 template <typename T>
 int32_t launch_lut3_half(
     const void* x,
@@ -290,9 +284,9 @@ int32_t launch_lut3_half(
         const auto* words = reinterpret_cast<const uint32_t*>(qweight);
         const GroupScales<T> groups(reinterpret_cast<const T*>(scales), K, group_size);
         if ((K & 127) == 0 && (reinterpret_cast<uintptr_t>(qweight) & 15) == 0) {
-            launch_lut3_tiles(xp, Lut3Weights<T, true>{words, lut, groups, K}, bp, op, M, N, K, stream);
+            launch_tiles(xp, Lut3Weights<T, true>{words, lut, groups, K}, bp, op, M, N, K, stream);
         } else {
-            launch_lut3_tiles(xp, Lut3Weights<T, false>{words, lut, groups, K}, bp, op, M, N, K, stream);
+            launch_tiles(xp, Lut3Weights<T, false>{words, lut, groups, K}, bp, op, M, N, K, stream);
         }
         return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
     }

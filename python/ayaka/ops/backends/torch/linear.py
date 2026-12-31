@@ -469,10 +469,12 @@ def w4a16_linear(
     if x.is_cuda:
         flat_x = x.reshape(-1, in_features)
         flat_out = out.view(-1, out_features)
-        if 1 <= int(flat_x.shape[0]) <= 4 and packing in ("packed_k", "marlin", "gptq"):
+        if int(flat_x.shape[0]) and packing in ("packed_k", "marlin", "gptq"):
             from ayaka.ops.backends.cuda import kernels as cuda_kernels
 
-            if cuda_kernels.int4_gemv(
+            few = int(flat_x.shape[0]) <= 4
+            native = cuda_kernels.int4_gemv if few else cuda_kernels.int4_gemm
+            if native(
                 flat_x,
                 qweight,
                 scales,

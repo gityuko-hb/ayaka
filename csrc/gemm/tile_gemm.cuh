@@ -9,20 +9,30 @@
  *
  *   Scales                          what a thread keeps of the scales of the weights of a stage
  *   kTableWords                     words of a lookup table in shared memory, or 0
+ *   kLayout                         kRows: the weights of an output row are neighbours in memory.
+ *                                   kColumns: a word holds 8 weights of one row, its neighbour those of the next
+ *                                   row; the number of rows is a multiple of 4
  *   kAligned                        whether every stage of every row starts at a multiple of 16 bytes; if not, a
  *                                   stage has to be a multiple of 16 bytes long
+ *   kSlowDecode                     whether decoding needs all the warps a tile can have
  *   lookup<T>(table, tid, threads)  what a thread needs to look weights up. Fills the table first, if there is one
  *   row(n, k0)                      where weight k0 of output row n starts
- *   bytes(count)                    bytes of `count` weights of one row
- *   scales(n, k0, count)            reads the scales of `count` weights
- *   decode<T>(raw, lookup, s, step, c, b0, b1)
+ *   bytes(count)                    bytes of `count` weights of one row (kRows)
+ *   stride<STAGE_K>()               bytes from a stage to the next one
+ *   scales<STAGE_K>(n, k0, count)   reads the scales of a stage; only `count` weights are left of the row
+ *   decode<T, PITCH>(raw, lookup, s, step, c, b0, b1)
  *                                   weights 16 * step + {2c, 2c + 1} and {2c + 8, 2c + 9} as pairs of T; all
- *                                   lanes of a warp call it together
+ *                                   lanes of a warp call it together. For kColumns the next word of a row is
+ *                                   PITCH bytes further
  */
+
+#include <atomic>
 
 #include "packed_gemm.cuh"
 
 namespace ayaka::packed {
+
+enum WeightLayout { kRows, kColumns };
 
 // The tile of one block. M_WARPS x N_WARPS warps share it; a warp owns N_SUB pieces of 8 columns. STAGES buffers of
 // STAGE_K columns of K are filled in turn.
@@ -57,12 +67,15 @@ __global__ void tile_gemm_kernel(
     constexpr int kThreads = Shape::kThreads;
     constexpr int kWarpRows = BM / Shape::M_WARPS;
     constexpr int M_SUB = kWarpRows / 16;
-    constexpr int kRowBytes = Weights::bytes(kStageK) + (Weights::kAligned ? 0 : 16);
-    static_assert(Weights::bytes(kStageK) % 16 == 0);
+    // The packed weights of a stage: a line for each output row, or for each word along K.
+    constexpr bool kByRow = Weights::kLayout == kRows;
+    constexpr int kLines = kByRow ? BN : kStageK / 8;
+    constexpr int kLineBytes = kByRow ? Weights::bytes(kStageK) + (Weights::kAligned ? 0 : 16) : BN * 4;
+    static_assert(kLineBytes % 16 == 0);
     constexpr int kPitch = kStageK + 8;  // 16 more bytes a row: ldmatrix reads 8 rows from different banks
-    constexpr int kRowVecs = kRowBytes / 16;
+    constexpr int kLineVecs = kLineBytes / 16;
     __shared__ __align__(16) T s_a[STAGES][BM][kPitch];
-    __shared__ __align__(16) uint8_t s_b[STAGES][BN][kRowBytes];
+    __shared__ __align__(16) uint8_t s_b[STAGES][kLines][kLineBytes];
     __shared__ __align__(16) uint32_t s_table[Weights::kTableWords > 0 ? Weights::kTableWords : 1];
 
     const int tid = threadIdx.x;
@@ -76,31 +89,66 @@ __global__ void tile_gemm_kernel(
     const int warp_row = warp / Shape::N_WARPS * kWarpRows;
     const int stages = (k + kStageK - 1) / kStageK;
 
-    auto copy_stage = [&](int stage) {
-        const int buf = stage % STAGES;
-        const int k0 = stage * kStageK;
-        const int count = min(kStageK, k - k0);
-        #pragma unroll
-        for (int v = tid; v < BM * (kStageK / 8); v += kThreads) {
-            const int r = v / (kStageK / 8);
-            const int col = v % (kStageK / 8) * 8;
-            const bool valid = row_base + r < m && col < count;
-            const T* src = valid ? x + static_cast<int64_t>(row_base + r) * k + k0 + col : x;
-            cp_async_cg_16(&s_a[buf][r][col], src, valid);
-        }
-        const int row_bytes = Weights::bytes(count);
-        #pragma unroll
-        for (int v = tid; v < BN * kRowVecs; v += kThreads) {
-            const int r = v / kRowVecs;
-            const int byte = (v % kRowVecs) * 16;
-            if (col_base + r < n) {
+    // What this thread copies in every stage. The sources advance by one stage with each copy, so the loop does no
+    // address arithmetic of its own.
+    constexpr int kRowVecs = kStageK / 8;
+    constexpr int kACopies = BM * kRowVecs / kThreads;
+    constexpr int kBCopies = (kLines * kLineVecs + kThreads - 1) / kThreads;
+    static_assert(BM * kRowVecs % kThreads == 0);
+    const T* a_src[kACopies];
+    bool a_valid[kACopies];
+    #pragma unroll
+    for (int i = 0; i < kACopies; ++i) {
+        const int v = tid + i * kThreads;
+        const int row = row_base + v / kRowVecs;
+        a_valid[i] = row < m;
+        a_src[i] = x + static_cast<int64_t>(min(row, m - 1)) * k + v % kRowVecs * 8;
+    }
+    const uint8_t* b_src[kBCopies];
+    int b_end[kBCopies];  // weights of the stage that have to exist for this copy, none of them in an empty line
+    #pragma unroll
+    for (int i = 0; i < kBCopies; ++i) {
+        const int v = tid + i * kThreads;
+        const int line = v / kLineVecs;
+        const int byte = v % kLineVecs * 16;
+        b_src[i] = nullptr;
+        b_end[i] = kStageK + 1;
+        if (v < kLines * kLineVecs) {
+            if constexpr (!kByRow) {
+                if (col_base + byte / 4 < n) {
+                    b_src[i] = weights.row(col_base, line * 8) + byte;
+                    b_end[i] = line * 8 + 1;
+                }
+            } else if (col_base + line < n) {
                 // Whole 16-byte words that hold at least one weight; what a row does not fill is never used.
-                const uint8_t* src = weights.row(col_base + r, k0);
+                const uint8_t* src = weights.row(col_base + line, 0);
                 const int shift = Weights::kAligned ? 0 : reinterpret_cast<uintptr_t>(src) & 15;
-                if (byte < shift + row_bytes) {
-                    cp_async_cg_16(&s_b[buf][r][byte], src - shift + byte, true);
+                b_src[i] = src - shift + byte;
+                b_end[i] = byte <= shift ? 1 : (byte - shift) * 128 / Weights::bytes(128) + 1;
+                if (byte >= shift + Weights::bytes(kStageK)) {
+                    b_end[i] = kStageK + 1;
                 }
             }
+        }
+    }
+    const int64_t b_stride = weights.template stride<kStageK>();
+
+    auto copy_stage = [&](int stage, int buf) {
+        const int count = min(kStageK, k - stage * kStageK);
+        #pragma unroll
+        for (int i = 0; i < kACopies; ++i) {
+            const int v = tid + i * kThreads;
+            const int col = v % kRowVecs * 8;
+            cp_async_cg_16(&s_a[buf][v / kRowVecs][col], a_src[i], a_valid[i] && col < count);
+            a_src[i] += kStageK;
+        }
+        #pragma unroll
+        for (int i = 0; i < kBCopies; ++i) {
+            const int v = tid + i * kThreads;
+            if (b_end[i] <= count) {
+                cp_async_cg_16(&s_b[buf][v / kLineVecs][v % kLineVecs * 16], b_src[i], true);
+            }
+            b_src[i] += b_stride;
         }
         cp_async_commit();
     };
@@ -109,7 +157,7 @@ __global__ void tile_gemm_kernel(
         #pragma unroll
         for (int ns = 0; ns < N_SUB; ++ns) {
             const int row = min(col_base + warp_col + ns * 8 + g, n - 1);
-            s[ns] = weights.scales(row, k0, min(kStageK, k - k0));
+            s[ns] = weights.template scales<kStageK>(row, k0, k - k0);
         }
     };
 
@@ -138,18 +186,20 @@ __global__ void tile_gemm_kernel(
     #pragma unroll
     for (int stage = 0; stage < STAGES - 1; ++stage) {
         if (stage < stages) {
-            copy_stage(stage);
+            copy_stage(stage, stage);
         } else {
             cp_async_commit();
         }
     }
+    int buf = 0;
+    int next_buf = STAGES - 1;
     for (int stage = 0; stage < stages; ++stage) {
         // Stages later than this one stay under way.
         cp_async_wait<STAGES - 2>();
         // One barrier for two things: this stage is visible, and nobody still reads the buffer that is filled next.
         __syncthreads();
         if (stage + STAGES - 1 < stages) {
-            copy_stage(stage + STAGES - 1);
+            copy_stage(stage + STAGES - 1, next_buf);
         } else {
             cp_async_commit();
         }
@@ -162,14 +212,15 @@ __global__ void tile_gemm_kernel(
             read_scales(stage + 1, next_scales);
         }
 
-        const int buf = stage % STAGES;
         #pragma unroll
         for (int step = 0; step < kStageK / 16; ++step) {
             uint32_t b[N_SUB][2];
             #pragma unroll
             for (int ns = 0; ns < N_SUB; ++ns) {
-                weights.template decode<T>(
-                    s_b[buf][warp_col + ns * 8 + g] + shifts[ns], lookup, scales[ns], step, c, b[ns][0], b[ns][1]
+                const int col = warp_col + ns * 8 + g;
+                weights.template decode<T, kLineBytes>(
+                    kByRow ? s_b[buf][col] + shifts[ns] : s_b[buf][0] + col * 4,
+                    lookup, scales[ns], step, c, b[ns][0], b[ns][1]
                 );
             }
             #pragma unroll
@@ -187,6 +238,8 @@ __global__ void tile_gemm_kernel(
                 }
             }
         }
+        next_buf = buf;  // the one that is free after the next barrier
+        buf = buf + 1 == STAGES ? 0 : buf + 1;
     }
 
     #pragma unroll
@@ -213,7 +266,22 @@ __global__ void tile_gemm_kernel(
 #endif
 }
 
-// One scale of type T for every `size` weights of a row, a multiple of 32.
+// Finds the group of a block of 32 weights, for groups of any number of blocks.
+struct BlockGroups {
+    int blocks;  // in a group
+    int shift;   // log2(blocks), or -1
+
+    explicit BlockGroups(int group_size) : blocks(group_size / 32), shift(-1) {
+        for (int s = 0; s < 31; ++s) {
+            if (blocks == 1 << s) {
+                shift = s;
+            }
+        }
+    }
+    __device__ __forceinline__ int of(int block) const { return shift >= 0 ? block >> shift : block / blocks; }
+};
+
+// One scale of type T for every group of a row.
 template <typename T>
 struct GroupScales {
     struct Stage {
@@ -222,23 +290,20 @@ struct GroupScales {
 
     const T* values;
     int groups;  // of a row
-    int blocks;  // of 32 weights in a group
-    int shift;   // log2(blocks), or -1
+    BlockGroups index;
 
-    GroupScales(const T* scales, int k, int size) : values(scales), groups(k / size), blocks(size / 32), shift(-1) {
-        for (int s = 0; s < 31; ++s) {
-            if (blocks == 1 << s) {
-                shift = s;
-            }
-        }
-    }
+    GroupScales(const T* scales, int k, int size) : values(scales), groups(k / size), index(size) {}
 
+    template <int STAGE_K>
     __device__ __forceinline__ Stage stage(int64_t n, int k0, int count) const {
+        const T* row = values + n * groups;
+        const int first = index.of(k0 >> 5);
         Stage s;
+        s.of[0] = row[first];
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int block = (k0 >> 5) + (i * 32 < count ? i : 0);
-            s.of[i] = values[n * groups + (shift >= 0 ? block >> shift : block / blocks)];
+        for (int i = 1; i < STAGE_K / 32; ++i) {
+            const int group = i * 32 < count ? index.of((k0 >> 5) + i) : first;
+            s.of[i] = group == first ? s.of[0] : row[group];
         }
         return s;
     }
@@ -252,6 +317,51 @@ void launch_tile_gemm(
     tile_gemm_kernel<Weights, T, Shape><<<grid, Shape::kThreads, 0, stream>>>(
         x, weights, bias, y, m, n, k
     );
+}
+
+// SMs of the current device, asked for once per device.
+inline int sm_count() {
+    static std::atomic<int> known[64];
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess || device >= 64) {
+        return 1;
+    }
+    int count = known[device].load(std::memory_order_relaxed);
+    if (count == 0) {
+        if (cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device) != cudaSuccess || count < 1) {
+            count = 1;
+        }
+        known[device].store(count, std::memory_order_relaxed);
+    }
+    return count;
+}
+
+// Launch a tile shape for this product; the thresholds were measured on an L4. `bias` may be null.
+//
+// Wide tiles read the activations less often, and few warps per tile decode less at a time. Both only pay while
+// there are enough tiles to keep every SM busy; a small product wants many warps on few columns.
+template <typename Weights, typename T>
+void launch_tiles(
+    const T* x, const Weights& weights, const T* bias, T* y, int m, int n, int k, cudaStream_t stream
+) {
+    constexpr bool kShortStages = Weights::bytes(64) % 16 == 0;
+    const auto tiles = [&](int rows, int columns) { return ((m + rows - 1) / rows) * ((n + columns - 1) / columns); };
+    const int sms = sm_count();
+    if (m <= 16) {
+        launch_tile_gemm<TileShape<16, 1, 4, 1, 128, 2>>(x, weights, bias, y, m, n, k, stream);
+    } else if (m <= 32) {
+        launch_tile_gemm<TileShape<32, 1, 4, 1, 128, 2>>(x, weights, bias, y, m, n, k, stream);
+    } else if (kShortStages && m > 64 && 2 * tiles(64, 128) >= 3 * sms) {
+        if constexpr (kShortStages) {
+            launch_tile_gemm<TileShape<64, 1, 8, 2, 64, 3>>(x, weights, bias, y, m, n, k, stream);
+        }
+    } else if (!Weights::kSlowDecode && tiles(64, 64) >= sms) {
+        launch_tile_gemm<TileShape<64, 1, 4, 2, 128, 2>>(x, weights, bias, y, m, n, k, stream);
+    } else if constexpr (kShortStages) {
+        launch_tile_gemm<TileShape<64, 1, 8, 1, 64, 3>>(x, weights, bias, y, m, n, k, stream);
+    } else {
+        launch_tile_gemm<TileShape<64, 1, 8, 1, 128, 2>>(x, weights, bias, y, m, n, k, stream);
+    }
 }
 
 }  // namespace ayaka::packed

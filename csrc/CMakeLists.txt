@@ -50,6 +50,7 @@ add_library(ayaka_cuda_kernels SHARED
     gemm/fp8_block_gemv.cu
     gemm/float_gemv.cu
     gemm/int4_gemv.cu
+    gemm/int4_gemm.cu
     ops/fused_qkv_rope_store.cu
     ops/fused_norm_act.cu
     ops/host_mailbox.cu
