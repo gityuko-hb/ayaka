@@ -10,7 +10,7 @@ torch: Any = pytest.importorskip("torch")
 from torch.nn import functional  # noqa: E402
 
 from ayaka.ops.backends.cuda import kernels  # noqa: E402
-from ayaka.ops.backends.triton.fp8_block import triton_block_fp8_linear  # noqa: E402
+from ayaka.ops.backends.torch import linear  # noqa: E402
 from ayaka.ops.backends.triton.moe_offload import triton_indexed_moe_rows  # noqa: E402
 
 
@@ -66,8 +66,33 @@ def test_cuda_fp8_block128_gemv_matches_fp32_reference(
     torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
 
     via_linear = torch.empty_like(out)
-    triton_block_fp8_linear(x, w, s, bias, via_linear, block=(128, 128))
+    linear.scaled_linear(x, w, s, bias, via_linear, block=(128, 128))
     torch.testing.assert_close(via_linear, out, atol=0.0, rtol=0.0)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("rows", [1, 4, 5])
+def test_block_fp8_decodes_natively_without_triton(
+    rows: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not torch.cuda.is_available() or not kernels.is_available():
+        pytest.skip("CUDA or native library unavailable")
+    monkeypatch.setattr(linear, "has_triton", lambda: False)
+    sliced: list[int] = []
+    slice_rows = linear.slice_rows
+    monkeypatch.setattr(
+        linear, "slice_rows", lambda *shape: sliced.append(rows) or slice_rows(*shape)
+    )
+    torch.manual_seed(rows)
+    x = torch.randn(rows, 512, dtype=torch.bfloat16, device="cuda")
+    w = (torch.randn(384, 512, device="cuda") * 0.4).to(torch.float8_e4m3fn)
+    s = torch.rand(3, 4, dtype=torch.float32, device="cuda") * 0.3 + 0.05
+    out = torch.empty(rows, 384, dtype=torch.bfloat16, device="cuda")
+    linear.scaled_linear(x, w, s, None, out, block=(128, 128))
+
+    assert bool(sliced) is (rows > 4)  # more rows have no native kernel
+    dense = w.float() * s.repeat_interleave(128, 0).repeat_interleave(128, 1)
+    torch.testing.assert_close(out.float(), x.float() @ dense.t(), rtol=0.02, atol=0.05)
 
 
 @pytest.mark.gpu

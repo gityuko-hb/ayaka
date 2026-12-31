@@ -9,7 +9,12 @@ from torch.nn import functional
 
 from ayaka.core.errors import BackendError
 from ayaka.ops.backends.torch._checks import require_compute_dtype, require_like
-from ayaka.ops.backends.torch.fp8_gemm import can_use_scaled_mm, has_triton, scaled_mm_linear
+from ayaka.ops.backends.torch.fp8_gemm import (
+    can_use_scaled_mm,
+    device_compute_capability,
+    has_triton,
+    scaled_mm_linear,
+)
 
 if TYPE_CHECKING:
     from ayaka.ops.linear import W4Packing
@@ -168,6 +173,8 @@ def scaled_linear(
     if can_use_scaled_mm(flat_x, weight, scale, block=block):
         scaled_mm_linear(flat_x, weight, scale, bias, flat_out, input_scale=input_scale)
         return
+    if block == (128, 128) and _native_fp8_decode(flat_x, weight, scale, bias, flat_out):
+        return
     if flat_x.is_cuda and has_triton():
         from ayaka.ops.backends.triton.fp8_block import (
             can_use_triton_block_fp8,
@@ -191,6 +198,24 @@ def scaled_linear(
         dense.copy_(rows)
         part_bias = None if bias is None else bias[start:stop]
         flat_out[:, start:stop] = functional.linear(flat_x, dense, part_bias)
+
+
+def _native_fp8_decode(
+    flat_x: torch.Tensor,
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    bias: torch.Tensor | None,
+    flat_out: torch.Tensor,
+) -> bool:
+    """Run one to four rows on the native library. ``False`` when it cannot take them."""
+    if weight.dtype != torch.float8_e4m3fn or flat_x.dtype not in (torch.float16, torch.bfloat16):
+        return False
+    capability = device_compute_capability(flat_x.device)
+    if capability is None or capability < (8, 0) or not 1 <= flat_x.shape[0] <= 4:
+        return False
+    from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+    return cuda_kernels.fp8_block128_gemv(flat_x, weight, scale, bias, flat_out)
 
 
 def slice_rows(out_features: int, in_features: int, block: tuple[int, int] | None) -> int:

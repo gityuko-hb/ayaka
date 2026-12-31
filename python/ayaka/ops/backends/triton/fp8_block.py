@@ -387,11 +387,6 @@ def triton_block_fp8_linear(
     if m_dim == 0 or n_dim == 0:
         return
     group_n, group_k = block
-    if 1 <= m_dim <= 4 and group_n == 128 and group_k == 128 and (k_dim & 127) == 0:
-        from ayaka.ops.backends.cuda import kernels as cuda_kernels
-
-        if cuda_kernels.fp8_block128_gemv(flat_x, weight, scale, bias, flat_out):
-            return
     triton, gemv_kernel, w8a16_kernel, fp8dot_kernel, _, _ = _kernels()
     b_ptr = bias if bias is not None else flat_out
     stride_b = 0 if bias is None else bias.stride(0)
