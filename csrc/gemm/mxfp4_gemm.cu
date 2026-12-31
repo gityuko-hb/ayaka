@@ -330,37 +330,48 @@ __global__ void mxfp4_indexed_moe_down_kernel(
     }
 }
 
-// Two weights of a byte as a pair of T, for a UE8M0 scale. With the magnitude bits moved to the exponent of T the
-// weight is 2^-14 (FP16) or 2^-126 (BF16) of its value; the scale makes up for it where T can hold the factor.
+// Two weights of a byte as a pair of T. With the magnitude bits moved to the exponent of T a weight is 2^-14 (FP16)
+// or 2^-126 (BF16) of its value. scale_factor makes up for that and applies the UE8M0 scale; it is zero for the
+// scales where T cannot hold the factor, and those take the exact path.
 template <typename T>
-__device__ __forceinline__ uint32_t decode_pair(uint32_t byte_val, int sc);
-
+struct Shifted;
 template <>
-__device__ __forceinline__ uint32_t decode_pair<__nv_bfloat16>(uint32_t byte_val, int sc) {
-    if (sc < 2 || sc > 128) {
-        return expand_byte_pair<__nv_bfloat16>(byte_val, sc);
+struct Shifted<__nv_bfloat16> {
+    static constexpr int kMantissa = 6;
+    static __device__ __forceinline__ __nv_bfloat16 scale_factor(int sc) {
+        return __ushort_as_bfloat16(static_cast<uint16_t>(sc < 2 || sc > 128 ? 0 : (sc + 126) << 7));  // 2^(sc - 1)
+    }
+    static __device__ __forceinline__ bool is_zero(__nv_bfloat16 v) { return __bfloat16_as_ushort(v) == 0; }
+};
+template <>
+struct Shifted<__half> {
+    static constexpr int kMantissa = 9;
+    static __device__ __forceinline__ __half scale_factor(int sc) {
+        return __ushort_as_half(static_cast<uint16_t>(sc < 99 || sc > 128 ? 0 : (sc - 98) << 10));  // 2^(sc - 113)
+    }
+    static __device__ __forceinline__ bool is_zero(__half v) { return __half_as_ushort(v) == 0; }
+};
+
+template <typename T>
+__device__ __forceinline__ uint32_t decode_pair(uint32_t byte_val, T factor, int sc) {
+    if (Shifted<T>::is_zero(factor)) {
+        return expand_byte_pair<T>(byte_val, sc);
     }
     const uint32_t two = byte_val | (byte_val << 12);
-    const uint32_t pair = ((two & 0x00070007u) << 6) | ((two & 0x00080008u) << 12);
-    const uint32_t factor = static_cast<uint32_t>(sc + 126) << 7;  // 2^(sc - 1)
-    return scale_pair<__nv_bfloat16>(pair, __ushort_as_bfloat16(static_cast<uint16_t>(factor)));
-}
-
-template <>
-__device__ __forceinline__ uint32_t decode_pair<__half>(uint32_t byte_val, int sc) {
-    if (sc < 99 || sc > 128) {
-        return expand_byte_pair<__half>(byte_val, sc);
-    }
-    const uint32_t two = byte_val | (byte_val << 12);
-    const uint32_t pair = ((two & 0x00070007u) << 9) | ((two & 0x00080008u) << 12);
-    const uint32_t factor = static_cast<uint32_t>(sc - 98) << 10;  // 2^(sc - 113)
-    return scale_pair<__half>(pair, __ushort_as_half(static_cast<uint16_t>(factor)));
+    const uint32_t pair = ((two & 0x00070007u) << Shifted<T>::kMantissa) | ((two & 0x00080008u) << 12);
+    return scale_pair<T>(pair, factor);
 }
 
 // MXFP4 for tile_gemm: 16 bytes and one scale for 32 weights.
+template <typename ActT>
 struct Mxfp4Weights {
-    using Scales = uint32_t;
+    struct Scales {
+        uint32_t exponents;  // four bytes, of 32 weights each
+        ActT factor[4];
+    };
     static constexpr int kTableWords = 0;
+    static constexpr WeightLayout kLayout = kRows;
+    static constexpr bool kSlowDecode = true;
     static constexpr bool kAligned = true;
 
     const uint8_t* blocks;
@@ -372,24 +383,31 @@ struct Mxfp4Weights {
     __device__ __forceinline__ const uint8_t* row(int64_t n, int k0) const { return blocks + n * (k >> 1) + (k0 >> 1); }
     static constexpr __host__ __device__ int bytes(int count) { return count >> 1; }
 
+    template <int STAGE_K>
+    __device__ __forceinline__ int64_t stride() const { return bytes(STAGE_K); }
+    template <int STAGE_K>
     __device__ __forceinline__ Scales scales(int64_t n, int k0, int count) const {
         const uint8_t* src = exponents + n * (k >> 5) + (k0 >> 5);
-        uint32_t s = 0;
+        Scales s;
+        s.exponents = 0;
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            s |= (i * 32 < count ? static_cast<uint32_t>(src[i]) : 127u) << (8 * i);
+        for (int i = 0; i < STAGE_K / 32; ++i) {
+            const int sc = i * 32 < count ? src[i] : 127;
+            s.exponents |= static_cast<uint32_t>(sc) << (8 * i);
+            s.factor[i] = Shifted<ActT>::scale_factor(sc);
         }
         return s;
     }
 
-    template <typename T>
+    template <typename T, int>
     __device__ __forceinline__ void decode(
-        const uint8_t* raw, int, Scales s, int step, int c, uint32_t& b0, uint32_t& b1
+        const uint8_t* raw, int, const Scales& s, int step, int c, uint32_t& b0, uint32_t& b1
     ) const {
         const uint2 bytes8 = reinterpret_cast<const uint2*>(raw)[step];
-        const int sc = (s >> (8 * (step >> 1))) & 0xFFu;
-        b0 = decode_pair<T>((bytes8.x >> (8 * c)) & 0xFFu, sc);
-        b1 = decode_pair<T>((bytes8.y >> (8 * c)) & 0xFFu, sc);
+        const int sc = (s.exponents >> (8 * (step >> 1))) & 0xFFu;
+        const ActT factor = s.factor[step >> 1];
+        b0 = decode_pair<ActT>((bytes8.x >> (8 * c)) & 0xFFu, factor, sc);
+        b1 = decode_pair<ActT>((bytes8.y >> (8 * c)) & 0xFFu, factor, sc);
     }
 };
 
@@ -408,16 +426,9 @@ int32_t launch_mxfp4(
     const auto* xp = static_cast<const T*>(x);
     auto* yp = static_cast<T*>(y);
     if (m > 4 && (reinterpret_cast<uintptr_t>(blocks) & 15) == 0) {
-        const Mxfp4Weights weights{blocks, scales, k};
+        const Mxfp4Weights<T> weights{blocks, scales, k};
         const T* no_bias = nullptr;
-        // Few rows make few tiles: narrow ones keep more of them on the GPU at a time.
-        if (m <= 16) {
-            launch_tile_gemm<TileShape<16, 1, 4, 1, 128, 2>>(xp, weights, no_bias, yp, m, n, k, s);
-        } else if (m <= 32) {
-            launch_tile_gemm<TileShape<32, 1, 4, 1, 128, 2>>(xp, weights, no_bias, yp, m, n, k, s);
-        } else {
-            launch_tile_gemm<TileShape<64, 1, 8, 1, 64, 3>>(xp, weights, no_bias, yp, m, n, k, s);
-        }
+        launch_tiles(xp, weights, no_bias, yp, m, n, k, s);
         return cudaGetLastError() == cudaSuccess ? 0 : -3;
     }
     // One launch, unless the weights are not aligned for the asynchronous copies.

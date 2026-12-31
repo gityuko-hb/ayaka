@@ -16,6 +16,7 @@ from ayaka.memory.placement import WeightAccess  # noqa: E402
 from ayaka.models.registry import resolve_model  # noqa: E402
 from ayaka.ops.backend import load_backend  # noqa: E402
 from ayaka.ops.backends.cuda import kernels  # noqa: E402
+from ayaka.ops.backends.torch import linear as torch_linear  # noqa: E402
 from ayaka.ops.backends.torch.linear import dequantize_w4a16  # noqa: E402
 from ayaka.utils.dtypes import DType  # noqa: E402
 from ayaka.weights.mxfp4 import dequantize_mxfp4, mxfp4_linear  # noqa: E402
@@ -411,6 +412,163 @@ def test_int4_gemv_takes_any_number_of_rows_gpu(
 
     shifted = torch.empty(m_dim * k_dim + 1, dtype=x.dtype, device="cuda")[1:]
     assert run(shifted.view(m_dim, k_dim), out) is False  # not aligned for 16-byte reads
+
+
+def _int4_weight(
+    n_dim: int, k_dim: int, group_size: int, packing: str, zeros: str | None, dtype: Any
+) -> tuple[Any, Any, Any, Any]:
+    """Random weights, scales and zero points in one layout, and the same weight dequantized."""
+    groups = k_dim // group_size
+    qw = _pack_u4_k(torch.randint(0, 16, (n_dim, k_dim), device="cuda", dtype=torch.uint8))
+    sc = (torch.rand(n_dim, groups, device="cuda") * 0.05 + 0.01).to(dtype)
+    zp: Any = None
+    if zeros is not None:
+        zp = torch.randint(0, 16, (n_dim, groups), device="cuda", dtype=torch.uint8)
+    if zeros == "nibbles":
+        zp = _pack_u4_k(zp)
+    dense = dequantize_w4a16(
+        qw,
+        sc,
+        zp,
+        group_size=group_size,
+        packing="packed_k",
+        symmetric=zp is None,
+        zp_offset=1,
+        dtype=dtype,
+    )
+    if packing == "marlin":
+        qw, sc, zp = repack_w4a16_tensors(qw, sc, zp, packing="packed_k")
+    return qw, sc, zp, dense
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("rows", [16, 32, 128])
+@pytest.mark.parametrize("group_size", [32, 128])
+@pytest.mark.parametrize(
+    ("packing", "zeros"),
+    [
+        ("packed_k", None),
+        ("packed_k", "bytes"),
+        ("packed_k", "nibbles"),
+        ("marlin", None),
+        ("marlin", "nibbles"),
+    ],
+)
+def test_int4_gemm_decodes_every_weight_gpu(
+    packing: str, zeros: str | None, group_size: int, rows: int, dtype: Any
+) -> None:
+    """With one-hot rows the product is the weight matrix itself, so it has to match bit for bit."""
+    if not torch.cuda.is_available() or not kernels.is_available():
+        pytest.skip("CUDA or native library unavailable")
+    torch.manual_seed(rows)
+    n_dim, k_dim = 200, 1024
+    qw, sc, zp, dense = _int4_weight(n_dim, k_dim, group_size, packing, zeros, dtype)
+    first = 384  # rows that touch groups in the middle, on both sides of a stage
+    x = torch.eye(k_dim, dtype=dtype, device="cuda")[first : first + rows]
+    out = torch.empty(rows, n_dim, dtype=dtype, device="cuda")
+    assert kernels.int4_gemm(
+        x,
+        qw,
+        sc,
+        zp,
+        None,
+        out,
+        group_size=group_size,
+        packing=packing,
+        symmetric=zp is None,
+        zp_offset=1,
+    )
+    assert torch.equal(out, dense.t()[first : first + rows])
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("m_dim", [1, 5, 17, 70])
+@pytest.mark.parametrize(
+    ("packing", "zeros", "n_dim"),
+    [
+        ("packed_k", None, 259),
+        ("packed_k", "bytes", 37),
+        ("marlin", None, 44),
+        ("marlin", None, 264),
+    ],
+)
+def test_int4_gemm_fills_partial_tiles_and_adds_bias_gpu(
+    m_dim: int, packing: str, zeros: str | None, n_dim: int
+) -> None:
+    if not torch.cuda.is_available() or not kernels.is_available():
+        pytest.skip("CUDA or native library unavailable")
+    torch.manual_seed(m_dim)
+    k_dim, group_size = 1120, 32  # the last stage of 128 columns is not full
+    qw, sc, zp, dense = _int4_weight(n_dim, k_dim, group_size, packing, zeros, torch.bfloat16)
+    x = torch.randn(m_dim, k_dim, dtype=torch.bfloat16, device="cuda")
+    bias = torch.randn(n_dim, dtype=x.dtype, device="cuda")
+    guarded = torch.full((m_dim * n_dim + 64,), 7.0, dtype=x.dtype, device="cuda")
+    out = guarded[: m_dim * n_dim].view(m_dim, n_dim)
+
+    def run(target: Any) -> bool:
+        return kernels.int4_gemm(
+            x,
+            qw,
+            sc,
+            zp,
+            bias,
+            target,
+            group_size=group_size,
+            packing=packing,
+            symmetric=zp is None,
+            zp_offset=1,
+        )
+
+    assert run(out)
+    ref = functional.linear(x.float(), dense.float(), bias.float()).to(x.dtype)
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+    assert bool((guarded[m_dim * n_dim :] == 7.0).all())  # nothing written past the last row
+
+    captured = torch.empty_like(out)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        assert run(captured)
+    for _ in range(10):
+        x.normal_()
+        graph.replay()
+        assert run(out)
+        assert torch.equal(captured, out)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("m_dim", [3, 8, 40])
+def test_w4a16_linear_needs_neither_triton_nor_dequantized_weights_gpu(
+    m_dim: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not torch.cuda.is_available() or not kernels.is_available():
+        pytest.skip("CUDA or native library unavailable")
+    torch.manual_seed(m_dim)
+    qw, sc, zp, dense = _int4_weight(96, 1024, 128, "marlin", "nibbles", torch.bfloat16)
+    x = torch.randn(m_dim, 1024, dtype=torch.bfloat16, device="cuda")
+    out = torch.empty(m_dim, 96, dtype=x.dtype, device="cuda")
+
+    def refuse(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("the weight was dequantized")
+
+    monkeypatch.setattr(torch_linear, "has_triton", lambda: False)
+    monkeypatch.setattr(torch_linear, "dequantize_w4a16", refuse)
+    torch_linear.w4a16_linear(x, qw, sc, zp, None, out, packing="marlin", zp_offset=1)
+    ref = functional.linear(x.float(), dense.float()).to(x.dtype)
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.gpu
+def test_int4_gemm_refuses_what_it_cannot_copy_gpu() -> None:
+    if not torch.cuda.is_available() or not kernels.is_available():
+        pytest.skip("CUDA or native library unavailable")
+    qw, sc, _, _ = _int4_weight(42, 256, 128, "marlin", None, torch.bfloat16)
+    x = torch.randn(8, 256, dtype=torch.bfloat16, device="cuda")
+    out = torch.empty(8, 42, dtype=x.dtype, device="cuda")
+    assert not kernels.int4_gemm(x, qw, sc, None, None, out, packing="marlin")  # 42 % 4 != 0
+    assert not kernels.int4_gemm(
+        x.float(), qw, sc.float(), None, None, out.float(), packing="marlin"
+    )
 
 
 @pytest.mark.gpu

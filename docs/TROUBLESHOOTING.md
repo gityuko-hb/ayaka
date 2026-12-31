@@ -34,9 +34,10 @@ for example Phi-4 (14B) in bf16, 29 GB, on a 24 GB GPU, or an 8B model in bf16 o
   on an NVIDIA L4; [results](https://github.com/gityuko-hb/ayaka/tree/c12a14f2a90b3e75dfad568201bda81d26d2d0bc/benchmarks/results/2026-11-29-nvidia-l4/m07-quant), [record](EXPERIMENTS.md)).
 - **W4A16** (safetensors 4-bit AWQ, GPTQ, or `compressed-tensors` `pack-quantized` INT4, such as
   `Qwen/Qwen3-8B-AWQ` or `casperhansen/llama-3.2-3b-instruct-awq`). On NVIDIA `sm_80`+ GPUs (A100, RTX 30-series,
-  L4, RTX 40-series) with the optional `triton` extra (`uv sync --extra cu130 --extra triton`), Ayaka repacks
-  weights at startup and runs fast Triton W4A16 kernels inside CUDA graphs (2.32x bf16 decode on Qwen3-8B-AWQ on
-  L4, fitting 8B in 5,816 MiB and 3B in 2,148 MiB).
+  L4, RTX 40-series) with the native CUDA library ([build it](INSTALL.md)) or the optional `triton` extra
+  (`uv sync --extra cu130 --extra triton`), Ayaka repacks weights at startup and multiplies them in their packed
+  form inside CUDA graphs (2.32x bf16 decode on Qwen3-8B-AWQ on L4 with Triton, fitting 8B in 5,816 MiB and 3B in
+  2,148 MiB). With neither, every step dequantizes the weights.
 - **Fallback on older GPUs (`sm < 80`) or CPU.** Without native GPU kernels (`sm < 80`, CPU, or `fp32`), FP8 falls
   back to slice dequantization and W4A16 falls back to reference dequantization, which is much slower than 16-bit
   weights. On `sm_80` / `sm_86` GPUs (no native FP8 tensor cores), FP8 runs through weight-only W8A16 Triton

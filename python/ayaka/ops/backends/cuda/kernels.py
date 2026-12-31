@@ -68,6 +68,7 @@ __all__ = [
     "has_sealkv_tiered",
     "has_signed_sphere",
     "has_tiled_sphere",
+    "int4_gemm",
     "int4_gemv",
     "int4_indexed_moe",
     "is_available",
@@ -826,6 +827,9 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
     if hasattr(lib, "ayaka_int4_gemv"):
         lib.ayaka_int4_gemv.argtypes = [c_vp] * 6 + [c_i32] * 8 + [c_vp]
         lib.ayaka_int4_gemv.restype = c_i32
+    if hasattr(lib, "ayaka_int4_gemm"):
+        lib.ayaka_int4_gemm.argtypes = [c_vp] * 6 + [c_i32] * 8 + [c_vp]
+        lib.ayaka_int4_gemm.restype = c_i32
     if hasattr(lib, "ayaka_int4_indexed_moe"):
         lib.ayaka_int4_indexed_moe.argtypes = (
             [c_vp] * 11 + [c_i32] * 6 + [c_i64] * 7 + [c_i32, c_vp]
@@ -3906,8 +3910,76 @@ def int4_gemv(
     zp_offset: int = 0,
 ) -> bool:
     """Vectorized CUDA INT4 W4A16 GEMV for ``M=1..4`` (``packed_k`` & ``marlin``/``gptq``)."""
+    if not 1 <= int(x.shape[0]) <= 4:
+        return False
+    return _int4_product(
+        "ayaka_int4_gemv",
+        x,
+        qweight,
+        scales,
+        qzeros,
+        bias,
+        out,
+        group_size=group_size,
+        packing=packing,
+        symmetric=symmetric,
+        zp_offset=zp_offset,
+    )
+
+
+def int4_gemm(
+    x: Tensor,
+    qweight: Tensor,
+    scales: Tensor,
+    qzeros: Tensor | None,
+    bias: Tensor | None,
+    out: Tensor,
+    *,
+    group_size: int = 128,
+    packing: str = "packed_k",
+    symmetric: bool = True,
+    zp_offset: int = 0,
+) -> bool:
+    """INT4 W4A16 product on Tensor Cores for any number of rows, in the layouts of ``int4_gemv``.
+
+    ``False``, without a launch, for FP32 activations, groups that are not a multiple of 32,
+    tensors that are not aligned to 16 bytes and marlin weights with an odd number of rows.
+    """
+    torch = require_torch(capability="cuda_kernels")
+    if not x.is_cuda or torch.cuda.get_device_capability(x.device)[0] < 8:
+        return False
+    return _int4_product(
+        "ayaka_int4_gemm",
+        x,
+        qweight,
+        scales,
+        qzeros,
+        bias,
+        out,
+        group_size=group_size,
+        packing=packing,
+        symmetric=symmetric,
+        zp_offset=zp_offset,
+    )
+
+
+def _int4_product(
+    symbol: str,
+    x: Tensor,
+    qweight: Tensor,
+    scales: Tensor,
+    qzeros: Tensor | None,
+    bias: Tensor | None,
+    out: Tensor,
+    *,
+    group_size: int,
+    packing: str,
+    symmetric: bool,
+    zp_offset: int,
+) -> bool:
+    """Check the tensors of an INT4 product and launch it. ``False`` if the kernel refuses them."""
     lib = _load_library()
-    if lib is None or not hasattr(lib, "ayaka_int4_gemv"):
+    if lib is None or not hasattr(lib, symbol):
         return False
     torch = require_torch(capability="cuda_kernels")
     if (
@@ -3927,7 +3999,7 @@ def int4_gemv(
     m_dim = int(x.shape[0])
     k_dim = int(x.shape[1])
     n_dim = int(out.shape[1])
-    if m_dim < 1 or m_dim > 4 or n_dim <= 0 or k_dim <= 0 or group_size <= 0:
+    if m_dim < 1 or n_dim <= 0 or k_dim <= 0 or group_size <= 0:
         return False
     dtype_code = _dtype_code(x)
     if _dtype_code(scales) != dtype_code or _dtype_code(out) != dtype_code:
@@ -3951,7 +4023,7 @@ def int4_gemv(
     else:
         return False
     rc = int(
-        lib.ayaka_int4_gemv(
+        getattr(lib, symbol)(
             ctypes.c_void_p(x.data_ptr()),
             ctypes.c_void_p(qweight.data_ptr()),
             ctypes.c_void_p(scales.data_ptr()),

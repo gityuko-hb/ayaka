@@ -1754,6 +1754,27 @@ AYAKA_API int32_t ayaka_int4_gemv(
     void* stream
 );
 
+/* INT4 W4A16 product for any number of rows, on Tensor Cores: arguments and layouts of ayaka_int4_gemv, BF16 or
+ * FP16 only. Group sizes are multiples of 32; x and qweight are aligned to 16 bytes; marlin / gptq weights need
+ * n_dim % 4 == 0. Returns -1 for anything else. */
+AYAKA_API int32_t ayaka_int4_gemm(
+    const void* x,
+    const int32_t* qweight,
+    const void* scales,
+    const void* qzeros,
+    const void* bias,
+    void* out,
+    int32_t m_dim,
+    int32_t n_dim,
+    int32_t k_dim,
+    int32_t group_size,
+    int32_t packing,
+    int32_t symmetric,
+    int32_t zp_offset,
+    int32_t dtype_code,
+    void* stream
+);
+
 AYAKA_API int32_t ayaka_int4_indexed_moe(
     const void* x,
     const int32_t* gate_up,
