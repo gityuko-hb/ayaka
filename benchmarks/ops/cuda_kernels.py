@@ -13,10 +13,10 @@ looks faster than it is in decode. The long product before a burst also clears L
 measures the cached case.
 
 ``cublas`` is the dense product of the same shape in BF16. ``triton`` runs where Ayaka would use it,
-from 5 rows on. A ``-moe`` format times both launches of the indexed experts: ``N`` is the inner
-width, ``K`` the hidden width, and every row is a route. ``difference`` is the largest difference of
-a result from the first library's, relative to its largest value: a faster kernel that computes
-something else shows up here.
+from 5 rows on. ``fp8-dot`` rounds the activations of more than 4 rows to FP8. A ``-moe`` format
+times both launches of the indexed experts: ``N`` is the inner width, ``K`` the hidden width, and
+every row is a route. ``difference`` is the largest difference of a result from the first library's,
+relative to its largest value: a faster kernel that computes something else shows up here.
 
     uv run python benchmarks/ops/cuda_kernels.py \\
         --library before=<old .so> --library after=<new .so> --formats int4,fp8 --rows 1,2,4
@@ -52,7 +52,7 @@ MOE_SLOTS = 9
 GROUP = 128
 #: Bytes of weights a burst reads before it comes back to the first one. L2 is 48 MB on an L4.
 COLD_BYTES = 256 * 2**20
-BITS = {"bf16": 16, "fp8": 8, "lut2": 2, "lut3": 3}  # the others take 4
+BITS = {"bf16": 16, "fp8": 8, "fp8-dot": 8, "lut2": 2, "lut3": 3}  # the others take 4
 DTYPE = torch.bfloat16
 
 type Launch = Callable[[torch.Tensor, torch.Tensor], object]
@@ -70,12 +70,24 @@ def _scales(*shape: int, dtype: torch.dtype = DTYPE) -> torch.Tensor:
     return (torch.rand(shape, device="cuda") + 0.5).to(dtype)
 
 
+def _by_rows(few: str, many: str, **many_options: Any) -> Callable[..., bool]:
+    """One binding for up to four rows, another for more, which this checkout may not have yet."""
+
+    def launch(x: torch.Tensor, *args: Any, **options: Any) -> bool:
+        if x.shape[0] <= 4:
+            return getattr(kernels, few)(x, *args, **options)
+        product = getattr(kernels, many, None)
+        return product is not None and product(x, *args, **options, **many_options)
+
+    return launch
+
+
 def _format(name: str, n: int, k: int) -> tuple[Launch, Launch | None]:
     """The native launch of a random ``n x k`` weight in this format, and the Triton one."""
     if name == "bf16":
         dense = torch.randn(n, k, dtype=DTYPE, device="cuda")
         return lambda x, out: kernels.float_gemv(x, dense, None, out), None
-    if name == "fp8":
+    if name in ("fp8", "fp8-dot"):
         weight = torch.randn(n, k, device="cuda").to(torch.float8_e4m3fn)
         scale = _scales(-(-n // GROUP), k // GROUP, dtype=torch.float32)
 
@@ -84,7 +96,9 @@ def _format(name: str, n: int, k: int) -> tuple[Launch, Launch | None]:
 
             triton_block_fp8_linear(x, weight, scale, None, out, block=(GROUP, GROUP))
 
-        return lambda x, out: kernels.fp8_block128_gemv(x, weight, scale, None, out), triton_fp8
+        rounded = {"fp8_activations": True} if name == "fp8-dot" else {}
+        native_fp8 = _by_rows("fp8_block128_gemv", "fp8_block128_gemm", **rounded)
+        return lambda x, out: native_fp8(x, weight, scale, None, out), triton_fp8
     if name in ("int4", "int4-marlin"):
         marlin = name == "int4-marlin"
         packed = _words(k // 8, n) if marlin else _words(n, k // 8)
@@ -98,8 +112,9 @@ def _format(name: str, n: int, k: int) -> tuple[Launch, Launch | None]:
                 x, packed, groups, None, None, out, group_size=GROUP, symmetric=True, zp_offset=0
             )
 
+        native_int4 = _by_rows("int4_gemv", "int4_gemm")
         return (
-            lambda x, out: kernels.int4_gemv(
+            lambda x, out: native_int4(
                 x, packed, groups, None, None, out, group_size=GROUP, packing=packing
             ),
             triton_int4 if marlin else None,
@@ -154,7 +169,7 @@ def _moe_format(name: str, n: int, k: int, rows: int) -> Launch:
 
 
 FORMATS = (
-    *("bf16", "fp8", "int4", "int4-marlin", "mxfp4", "nvfp4", "lut2", "lut3"),
+    *("bf16", "fp8", "fp8-dot", "int4", "int4-marlin", "mxfp4", "nvfp4", "lut2", "lut3"),
     *("fp8-moe", "int4-moe", "mxfp4-moe"),
 )
 
