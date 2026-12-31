@@ -119,12 +119,6 @@ def _quantize_fp8_block(w: Any, block: int = 128) -> tuple[Any, Any]:
     return q, scale
 
 
-def _dequant_fp8_block(w: Any, scale: Any, block: int = 128) -> Any:
-    rows, cols = w.shape
-    expanded = scale.float().repeat_interleave(block, 0).repeat_interleave(block, 1)
-    return w.float() * expanded[:rows, :cols]
-
-
 def _encode_safetensors(tensors: dict[str, Any]) -> dict[str, Any]:
     return {
         name: fp8_data(val) if val.dtype == torch.float8_e4m3fn else tensor_data(val)

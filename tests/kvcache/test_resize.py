@@ -266,8 +266,7 @@ def test_engine_resize_kv_pool_deepseek_mla_grow_and_shrink(tmp_path: Any) -> No
     from ayaka.configs.model_source import ModelSourceConfig
     from ayaka.models.deepseek_mla import DeepseekV2ForCausalLM
     from ayaka.ops.backend import load_backend
-
-    safetensors_torch: Any = pytest.importorskip("safetensors.torch")
+    from safetensors_files import write_torch_safetensors
 
     raw_cfg = {
         "architectures": ["DeepseekV2ForCausalLM"],
@@ -322,7 +321,7 @@ def test_engine_resize_kv_pool_deepseek_mla_grow_and_shrink(tmp_path: Any) -> No
         else:
             hf_name = f"model.{name}".replace(".attn.", ".self_attn.")
             hf_state[hf_name] = tensor
-    safetensors_torch.save_file(hf_state, str(ckpt_dir / "model.safetensors"))
+    write_torch_safetensors(ckpt_dir / "model.safetensors", hf_state)
 
     cfg = EngineConfig(
         source=ModelSourceConfig(str(ckpt_dir), offline=True),

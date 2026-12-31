@@ -124,10 +124,10 @@ def test_hybrid_qwen3_5_disk_prefix_restart_and_corruption_fallback(tmp_path: Pa
     from ayaka.engine.build import build_engine
     from ayaka.models.qwen3_5 import Qwen3_5ForConditionalGeneration
     from ayaka.ops.backend import load_backend
+    from safetensors_files import write_torch_safetensors
     from tiny_model import tiny_tokenizer
     from tokenizer_fakes import FakeTokenizer
 
-    safetensors: Any = pytest.importorskip("safetensors.torch")
     model_dir = tmp_path / "model"
     disk_dir = tmp_path / "disk"
     model_dir.mkdir()
@@ -174,7 +174,7 @@ def test_hybrid_qwen3_5_disk_prefix_restart_and_corruption_fallback(tmp_path: Pa
         for spec in model.checkpoint_specs()
     }
     (model_dir / "config.json").write_text(json.dumps(raw_cfg), encoding="utf-8")
-    safetensors.save_file(state, str(model_dir / "model.safetensors"))
+    write_torch_safetensors(model_dir / "model.safetensors", state)
 
     engine_cfg = EngineConfig(
         source=ModelSourceConfig(str(model_dir), offline=True),
@@ -300,12 +300,12 @@ def test_restart_partial_prefix_reuses_vram_blocks_with_disk_gdn_checkpoint(
     from ayaka.kvcache.storage.pool import KVPool
     from ayaka.kvcache.storage.spec import KVGroup, KVSpec
     from ayaka.utils.dtypes import DType
+    from safetensors_files import write_torch_safetensors
 
     model_dir = tmp_path / "model"
     disk_dir = tmp_path / "disk"
     model_dir.mkdir()
-    safetensors: Any = pytest.importorskip("safetensors.torch")
-    safetensors.save_file({"w": torch.zeros(1)}, str(model_dir / "model.safetensors"))
+    write_torch_safetensors(model_dir / "model.safetensors", {"w": torch.zeros(1)})
     spec = KVSpec(
         num_layers=1,
         num_kv_heads=1,
@@ -382,12 +382,12 @@ def test_prepare_disk_prefix_prefetches_when_gdn_state_only_on_disk(tmp_path: Pa
     from ayaka.kvcache.storage.pool import KVPool
     from ayaka.kvcache.storage.spec import KVGroup, KVSpec
     from ayaka.utils.dtypes import DType
+    from safetensors_files import write_torch_safetensors
 
     model_dir = tmp_path / "model"
     disk_dir = tmp_path / "disk"
     model_dir.mkdir()
-    safetensors: Any = pytest.importorskip("safetensors.torch")
-    safetensors.save_file({"w": torch.zeros(1)}, str(model_dir / "model.safetensors"))
+    write_torch_safetensors(model_dir / "model.safetensors", {"w": torch.zeros(1)})
     spec = KVSpec(
         num_layers=1,
         num_kv_heads=1,

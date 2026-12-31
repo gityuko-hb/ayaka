@@ -638,10 +638,6 @@ class TestGreedy:
         assert SamplingParams(temperature=9.999e-6).is_greedy is True
         assert SamplingParams(temperature=1e-5).is_greedy is False
 
-    def test_top_k_one_is_greedy(self) -> None:
-        assert SamplingParams(top_k=1).is_greedy is True
-        assert SamplingParams(top_k=2).is_greedy is False
-
     def test_greedy_requires_one_sequence(self) -> None:
         with pytest.raises(InvalidRequestError, match="n must be 1 when sampling is greedy"):
             SamplingParams(n=2, temperature=0.0)

@@ -312,12 +312,6 @@ def test_every_request_ends_when_random_aborts_hit_it_at_any_moment(seed: int) -
 # -- order follows the policy --------------------------------------------------------
 
 
-def _policy_key(world: World, request_id: RequestId) -> tuple[int, int]:
-    request = next(r for r in world.requests if r.request_id == request_id)
-    order = world.requests.index(request)
-    return (-request.priority if world.policy == "priority" else 0, order)
-
-
 @pytest.mark.parametrize("policy", ["fcfs", "priority"])
 @pytest.mark.parametrize("seed", SEEDS)
 def test_requests_are_admitted_in_the_order_the_policy_gives(policy: str, seed: int) -> None:
@@ -428,17 +422,26 @@ def _sweep_world() -> World:
 
 @pytest.mark.parametrize("point", ["between", "in_flight"])
 @pytest.mark.parametrize("target", ["a", "b", "c"])
-@pytest.mark.parametrize("iteration", range(0, 24))
-def test_an_abort_injected_at_each_step_leaves_the_books_clean(
-    iteration: int, target: str, point: str
-) -> None:
-    world = _sweep_world()
+def test_an_abort_injected_at_each_step_leaves_the_books_clean(target: str, point: str) -> None:
+    request_id = rid(target)
+    baseline = _sweep_world()
+    drive(baseline)
+    # All three requests arrive at iteration zero. The scheduler stays busy until completion.
+    last = max(i for i, step in enumerate(baseline.steps) if request_id in step.request_ids)
+    assert not baseline.scheduler.abort(request_id)
 
-    drive(world, abort_at=(iteration, point, rid(target)))
+    for iteration in range(last + 1):
+        world = _sweep_world()
+        drive(world, abort_at=(iteration, point, request_id))
 
-    _check_outcome(world)
-    finals = {e.request_id: e.finish_reason for e in world.events if e.finished}
-    assert set(finals) == {rid("a"), rid("b"), rid("c")}
+        assert world.aborted == {request_id}, (target, point, iteration)
+        _check_outcome(world)
+        # An in-flight step that completes the request wins over a simultaneous cancellation.
+        natural_end = point == "in_flight" and iteration == last
+        expected = FinishReason.LENGTH if natural_end else FinishReason.CANCELLED
+        assert world.final_event(request_id).finish_reason is expected, (target, point, iteration)
+        finals = {e.request_id for e in world.events if e.finished}
+        assert finals == {rid("a"), rid("b"), rid("c")}
 
 
 def test_the_sweep_reaches_every_phase_of_a_request() -> None:

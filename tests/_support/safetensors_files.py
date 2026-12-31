@@ -16,6 +16,7 @@ import numpy as np
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from pathlib import Path
+    from typing import Any
 
 #: A tensor to write: safetensors dtype token, shape, payload bytes.
 type TensorData = tuple[str, tuple[int, ...], bytes]
@@ -63,6 +64,45 @@ def write_raw(
     length = len(padded) if declared_length is None else declared_length
     path.write_bytes(struct.pack("<Q", length) + padded + payload)
     return path
+
+
+def write_torch_safetensors(
+    path: Path,
+    tensors: Mapping[str, Any],
+    *,
+    metadata: Mapping[str, str] | None = None,
+) -> Path:
+    """Write a mapping of PyTorch tensors to ``path`` without the ``safetensors`` package."""
+    import torch
+
+    tokens = {
+        torch.float64: "F64",
+        torch.float32: "F32",
+        torch.float16: "F16",
+        torch.bfloat16: "BF16",
+        torch.int64: "I64",
+        torch.int32: "I32",
+        torch.int16: "I16",
+        torch.int8: "I8",
+        torch.uint8: "U8",
+        torch.bool: "BOOL",
+    }
+    fp8_e4m3 = getattr(torch, "float8_e4m3fn", None)
+    if fp8_e4m3 is not None:
+        tokens[fp8_e4m3] = "F8_E4M3"
+    fp8_e5m2 = getattr(torch, "float8_e5m2", None)
+    if fp8_e5m2 is not None:
+        tokens[fp8_e5m2] = "F8_E5M2"
+
+    encoded: dict[str, TensorData] = {}
+    for name, tensor in tensors.items():
+        token = tokens.get(tensor.dtype)
+        if token is None:
+            raise ValueError(f"unsupported safetensors dtype {tensor.dtype} for {name!r}")
+        cpu = tensor.detach().cpu().contiguous()
+        raw = cpu.reshape(-1).view(torch.uint8).numpy().tobytes()
+        encoded[name] = (token, tuple(cpu.shape), raw)
+    return write_safetensors(path, encoded, metadata=metadata)
 
 
 def write_entries(path: Path, entries: Mapping[str, object], payload: bytes = b"") -> Path:

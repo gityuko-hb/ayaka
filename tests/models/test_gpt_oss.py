@@ -144,6 +144,7 @@ def test_gpt_oss_mxfp4_gathered_vs_grouped_paths_agree() -> None:
     torch.testing.assert_close(grouped, gathered, rtol=3e-2, atol=3e-2)
 
 
+@pytest.mark.unit
 def test_gathered_experts_unpack_a_few_weights_at_a_time(monkeypatch: pytest.MonkeyPatch) -> None:
     """A decode batch must not unpack the weights of all its experts at once.
 

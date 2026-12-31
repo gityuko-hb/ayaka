@@ -525,8 +525,8 @@ def test_qwen35_moe_stacked_3d_matches_split_2d_safetensors(tmp_path: Any, use_f
     from ayaka.core.errors import ModelLoadError
     from ayaka.model_loader.loader import load_model
     from ayaka.weights.quant import read_quant_format
+    from safetensors_files import write_torch_safetensors
 
-    safetensors: Any = pytest.importorskip("safetensors.torch")
     raw = _moe_config()
     raw["text_config"].update(
         hidden_size=128,
@@ -609,8 +609,8 @@ def test_qwen35_moe_stacked_3d_matches_split_2d_safetensors(tmp_path: Any, use_f
     stacked_dir.mkdir()
     (split_dir / "config.json").write_text(json.dumps(raw), encoding="utf-8")
     (stacked_dir / "config.json").write_text(json.dumps(raw), encoding="utf-8")
-    safetensors.save_file(split_state, str(split_dir / "model.safetensors"))
-    safetensors.save_file(stacked_state, str(stacked_dir / "model.safetensors"))
+    write_torch_safetensors(split_dir / "model.safetensors", split_state)
+    write_torch_safetensors(stacked_dir / "model.safetensors", stacked_state)
 
     m_split = load_model(ModelSourceConfig(str(split_dir), offline=True), DeviceConfig())
     m_stacked = load_model(ModelSourceConfig(str(stacked_dir), offline=True), DeviceConfig())
@@ -647,7 +647,7 @@ def test_qwen35_moe_stacked_3d_matches_split_2d_safetensors(tmp_path: Any, use_f
     mixed_state["layers.0.mlp.experts.0.down_proj.weight"] = split_state[
         "layers.0.mlp.experts.0.down_proj.weight"
     ]
-    safetensors.save_file(mixed_state, str(mixed_dir / "model.safetensors"))
+    write_torch_safetensors(mixed_dir / "model.safetensors", mixed_state)
     with pytest.raises(ModelLoadError, match="mixes stacked 3D and per-expert 2D"):
         load_model(ModelSourceConfig(str(mixed_dir), offline=True), DeviceConfig())
 
