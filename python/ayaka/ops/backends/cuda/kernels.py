@@ -3324,8 +3324,8 @@ def _sm_count(device: int) -> int:
 def mla_splits(q_nope: Tensor) -> int:
     """How many blocks share the tokens of a few query heads in :func:`mla_attention`.
 
-    The number decides how a result is rounded. So it is the same for up to 8 rows, and for more
-    than 8, like the splits of ordinary attention: a CUDA graph may hold more rows than a step has.
+    The number decides how a result is rounded, and a CUDA graph may hold more rows than a step has.
+    So it changes with the rows only between 8 and 9, and past ``_MLA_SPLIT_VECTORS`` query vectors.
     """
     rows, heads = int(q_nope.shape[0]), int(q_nope.shape[1])
     if rows * heads > _MLA_SPLIT_VECTORS:
