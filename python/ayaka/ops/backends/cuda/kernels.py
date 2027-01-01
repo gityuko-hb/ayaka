@@ -379,6 +379,21 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         ]
         lib.ayaka_paged_ragged_attention_ex.restype = c_i32
 
+    if hasattr(lib, "ayaka_paged_ragged_attention_part"):
+        lib.ayaka_paged_ragged_state_bytes.argtypes = [c_i32] * 6
+        lib.ayaka_paged_ragged_state_bytes.restype = ctypes.c_int64
+        lib.ayaka_paged_ragged_attention_part.argtypes = [
+            *[c_vp] * 9,
+            *[c_i32] * 9,
+            *[c_f32] * 3,
+            c_vp,
+            *[c_i32] * 2,
+            c_vp,
+            ctypes.c_int64,
+            c_vp,
+        ]
+        lib.ayaka_paged_ragged_attention_part.restype = c_i32
+
     lib.ayaka_build_decode_metadata_gpu.argtypes = [
         c_vp,
         c_vp,
@@ -1818,6 +1833,120 @@ def paged_ragged_attention(
     )
     if rc != 0:
         raise BackendError(f"{name} failed with status {rc}")
+
+
+def covers_ragged_parts(q: Tensor, num_kv_heads: int, block_size: int) -> bool:
+    """Whether :func:`paged_ragged_part` takes queries like ``q`` over blocks of this size."""
+    lib = _load_library()
+    if lib is None or not hasattr(lib, "ayaka_paged_ragged_attention_part"):
+        return False
+    rows, heads, dim = (int(size) for size in q.shape)
+    shape = (max(rows, 1), heads, num_kv_heads, dim, block_size, _dtype_code(q))
+    return int(lib.ayaka_paged_ragged_state_bytes(*shape)) > 0
+
+
+def ragged_part_state(q: Tensor, k_part: Tensor) -> Tensor:
+    """Memory for the unfinished softmax of ``q`` between launches of :func:`paged_ragged_part`.
+
+    ``[dim / 8 + 1, n, 4]``, FP32. The last row holds the largest scores and the sums of the weights
+    of two query vectors, every other row two output channels of each.
+    """
+    torch = require_torch(capability="ops.cuda")
+    heads, dim = int(q.shape[1]), int(q.shape[2])
+    shape = (int(q.shape[0]), heads, int(k_part.shape[2]), dim, int(k_part.shape[1]))
+    size = int(_require_lib().ayaka_paged_ragged_state_bytes(*shape, _dtype_code(q)))
+    vectors = dim // 8 + 1
+    state: Tensor = torch.empty(
+        (vectors, size // 16 // vectors, 4), dtype=torch.float32, device=q.device
+    )
+    return state
+
+
+def paged_ragged_part(
+    q: Tensor,
+    k_part: Tensor,
+    v_part: Tensor,
+    tokens: int,
+    positions: Tensor,
+    out: Tensor,
+    state: Tensor,
+    *,
+    scale: float,
+    sinks: Tensor | None = None,
+    resume: bool,
+    finish: bool,
+) -> None:
+    """Add one part of the tokens to the softmax of ``q`` in ``state``.
+
+    Args:
+        q: ``[rows, heads, dim]`` queries of one request, the same for every part.
+        k_part: ``[blocks, block_size, kv_heads, dim]`` keys, tokens in order from the first block.
+        v_part: Their values.
+        tokens: How many tokens the part has; 0 adds nothing.
+        positions: ``[rows]`` positions of the rows, counted from the first token of the part.
+            Negative for a row before it.
+        out: Where the output goes with ``finish``.
+        state: From :func:`ragged_part_state`.
+        scale: Attention logit scale factor.
+        sinks: Optional FP32 logits ``[heads]``, used with ``finish``.
+        resume: Whether ``state`` holds the parts before.
+        finish: Whether this is the last part.
+    """
+    torch = require_torch(capability="ops.cuda")
+    lib = _require_lib()
+    blocks, block_size, kv_heads, dim = (int(size) for size in k_part.shape)
+    rows, heads = int(q.shape[0]), int(q.shape[1])
+    stream = _current_stream_ptr(q)
+    table = torch.arange(blocks, dtype=torch.int32, device=q.device)
+    lengths = torch.full((1,), tokens, dtype=torch.int32, device=q.device)
+    requests = torch.zeros((rows,), dtype=torch.int32, device=q.device)
+    relative = positions.to(torch.int32).contiguous()
+    logits = None if sinks is None else sinks.float().contiguous()
+    shape = (1, heads, kv_heads, dim, block_size)
+    scratch = _ragged_scratch(lib.ayaka_paged_ragged_workspace_bytes, stream, q, *shape)
+    rc = int(
+        lib.ayaka_paged_ragged_attention_part(
+            q.data_ptr(),
+            k_part.data_ptr(),
+            v_part.data_ptr(),
+            table.data_ptr(),
+            lengths.data_ptr(),
+            requests.data_ptr(),
+            relative.data_ptr(),
+            None if logits is None else logits.data_ptr(),
+            out.data_ptr(),
+            rows,
+            heads,
+            kv_heads,
+            dim,
+            block_size,
+            blocks,
+            _LAYOUT_NHD,
+            _dtype_code(q),
+            0,
+            float(scale),
+            1.0,
+            1.0,
+            state.data_ptr(),
+            int(resume),
+            int(finish),
+            *scratch,
+            stream,
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_paged_ragged_attention_part failed with status {rc}")
+
+
+def join_ragged_parts(states: Tensor, out: Tensor) -> None:
+    """Join softmaxes of the same queries over different tokens, ``[states, *out.shape]``."""
+    ends = states[:, -1]
+    scores, sums = ends[..., :2], ends[..., 2:]
+    top = scores.amax(0)
+    weights = (scores - top).exp()
+    out[:-1] = (states[:, :-1] * weights.repeat_interleave(2, -1)[:, None]).sum(0)
+    out[-1, :, :2] = top
+    out[-1, :, 2:] = (sums * weights).sum(0)
 
 
 def build_decode_metadata_gpu(

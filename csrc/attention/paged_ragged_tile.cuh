@@ -49,6 +49,9 @@ struct TileArgs {
     void* out;
     float4* sums;       // [tiles, splits, vectors of a thread, threads], only for split tiles
     int32_t* counters;  // [tiles], zero before the launch and after it
+    float4* state;      // [vectors of a thread, tiles, threads], only for a softmax over several launches
+    int32_t resume;     // the state holds the tokens of the launches before
+    int32_t finish;     // no launch follows: write the output and not the state
     int32_t total_rows;
     int32_t num_heads;
     int32_t num_kv_heads;
@@ -273,7 +276,10 @@ __device__ __forceinline__ void decode_record(const uint8_t* record, uint8_t (&l
 
 // T is the type of the queries and the output, except for a cache with sealed blocks, which reads it from the arguments.
 // Inside a fragment the channels of E4M3 are ordered by the byte that a register keeps them in; the output undoes that.
-template <typename T, typename Cache, int HEAD_DIM, int WARPS>
+//
+// STATEFUL: several launches with the same rows, each over other tokens, add up to one softmax. What a thread has summed
+// up waits in `state` in between, in the order of its registers.
+template <typename T, typename Cache, int HEAD_DIM, int WARPS, bool STATEFUL = false>
 __global__ void paged_ragged_tile_kernel(const TileArgs a) {
 #if AYAKA_HAS_SM80
     using M = typename Cache::MmaType;
@@ -789,6 +795,42 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
         }
     }
 
+    if constexpr (STATEFUL) {
+        const int64_t stride = static_cast<int64_t>(gridDim.x) * gridDim.y * kThreads;  // from vector to vector
+        float4* mine = a.state + (static_cast<int64_t>(blockIdx.y) * gridDim.x + blockIdx.x) * kThreads + tid;
+        if (a.resume != 0) {
+            const float4 before = mine[kGroups * stride];  // m and l of both slots
+            const float from[2] = {before.x, before.y};
+            const float weight[2] = {before.z, before.w};
+            float old[2];
+            float own[2];
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const float top = fmaxf(from[i], m[i]);
+                old[i] = __expf(from[i] - top);
+                own[i] = __expf(m[i] - top);
+                l[i] = weight[i] * old[i] + l[i] * own[i];
+                m[i] = top;
+            }
+            #pragma unroll
+            for (int i = 0; i < kGroups; ++i) {
+                const float4 sum = mine[i * stride];
+                o[i][0] = sum.x * old[0] + o[i][0] * own[0];
+                o[i][1] = sum.y * old[0] + o[i][1] * own[0];
+                o[i][2] = sum.z * old[1] + o[i][2] * own[1];
+                o[i][3] = sum.w * old[1] + o[i][3] * own[1];
+            }
+        }
+        if (a.finish == 0) {
+            #pragma unroll
+            for (int i = 0; i < kGroups; ++i) {
+                mine[i * stride] = make_float4(o[i][0], o[i][1], o[i][2], o[i][3]);
+            }
+            mine[kGroups * stride] = make_float4(m[0], m[1], l[0], l[1]);
+            return;
+        }
+    }
+
     if constexpr (kSealed) {
         if (kReadAgain) {
             read_signs(signs);
@@ -918,6 +960,12 @@ inline int64_t workspace_bytes(const TilePlan& plan, int head_dim) {
     }
     const int64_t blocks = static_cast<int64_t>(plan.row_tiles) * plan.kv_tiles * plan.splits;
     return split_counter_bytes() + blocks * plan.warps * 32 * (head_dim / 8 + 1) * sizeof(float4);
+}
+
+// What a softmax over several launches keeps between them.
+inline int64_t state_bytes(const TilePlan& plan, int head_dim) {
+    const int64_t tiles = static_cast<int64_t>(plan.row_tiles) * plan.kv_tiles;
+    return tiles * (head_dim / 8 + 1) * plan.warps * 32 * sizeof(float4);
 }
 
 // Puts the plan into the arguments. Without enough scratch memory nothing is split.

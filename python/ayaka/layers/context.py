@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from torch import Tensor
 
     from ayaka.core.types import ForwardMode
-    from ayaka.ops.attention import AttentionMetadata
+    from ayaka.ops.attention import AttentionMetadata, ShardedAttention
     from ayaka.ops.kvcache import KVBuffers, LatentKVBuffers, SealKVStepView
     from ayaka.ops.linear_attention import (
         LinearAttentionMetadata,
@@ -159,6 +159,8 @@ class ForwardContext:
         bidirectional_spans: Half-open ``(start, end)`` token intervals in the step batch
             where vision sliding attention uses bidirectional masking.
         feature_sink: Optional collector for intermediate post-layer hidden states.
+        sharded_attention: The attention layers, if this is one of several ranks that each hold a
+            part of the sequence; they then need no cache tensors here.
         rotary_rows: Rows of the rotary table that a layer has computed, for the layers after it.
             Empty while the model has a table.
     """
@@ -178,6 +180,7 @@ class ForwardContext:
     sealkv: SealKVStepView | None = None
     linear_verify: LinearVerifyStepView | None = None
     on_layer_end: Callable[[int, Tensor, Tensor | None], None] | None = None
+    sharded_attention: ShardedAttention | None = None
     rotary_rows: RotaryRows = field(default_factory=RotaryRows)
 
     def __post_init__(self) -> None:

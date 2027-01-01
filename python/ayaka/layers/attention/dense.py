@@ -163,8 +163,14 @@ class Attention(nn.Module):
         # KV cache store (7 launches + 5 HBM round-trips) into ONE single CUDA kernel launch!
         # Dual Chunk Attention requires chunk-modulo key rotation and 3-domain query rotation,
         # so skip the absolute-position fused fast-path when DCA is active.
+        sharded = context.sharded_attention
+        if sharded is not None and (self.dca is not None or self.window is not None):
+            raise EngineError(
+                "attention over several ranks supports neither dual chunks nor a sliding window"
+            )
         if (
             self.dca is None
+            and sharded is None
             and qkv.is_cuda
             and self.qk_norm in (None, "head")
             and self.head_dim <= 256
@@ -306,6 +312,11 @@ class Attention(nn.Module):
         if self.rotary is not None:
             self.rotary(context.positions, q, k, context.rotary_rows.for_layer(self.layer_id))
 
+        if sharded is not None:
+            attended = sharded.attend(
+                self.layer_id, context.positions, q, k, v, scale=self.scale, sinks=self.sinks
+            )
+            return self.o_proj(attended.reshape(rows, q_width))
         attended = torch.empty_like(q)
         if context.sealkv is not None and context.sealkv.has_layer(self.layer_id):
             context.sealkv.store_raw(self.layer_id, k, v)
