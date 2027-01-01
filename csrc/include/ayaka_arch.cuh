@@ -180,6 +180,47 @@ __device__ __forceinline__ void mma_m16n8k32_e4m3(float (&d)[4], const uint32_t 
 #endif
 }
 
+// d += a @ b for one 16 x 8 tile and 32 columns of K, both signed int8 (SM 80 through SM 120 Blackwell).
+__device__ __forceinline__ void mma_m16n8k32_s8(
+    int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+    );
+}
+
+// d += popc(a ^ b) for one 16 x 8 tile and 256 columns of K, 1-bit XOR+POPC (SM 80 through SM 90).
+__device__ __forceinline__ void mma_m16n8k256_b1_xor(
+    int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && (__CUDA_ARCH__ < 1000)
+    asm volatile(
+        "mma.sync.aligned.m16n8k256.row.col.s32.b1.b1.s32.xor.popc "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+    );
+#endif
+}
+
+// Streaming 128-bit global load with L1::evict_first hint (keeps KV cache and activations warm in L2).
+__device__ __forceinline__ uint4 ld_global_evict_first_u4(const uint4* src) {
+    uint4 v;
+    asm volatile(
+        "ld.global.L1::evict_first.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(src)
+    );
+    return v;
+}
+
 // Waits until at most N_WAIT of the groups this thread committed last are still under way.
 template <int N_WAIT>
 __device__ __forceinline__ void cp_async_wait() {
@@ -194,6 +235,13 @@ template <>
 __device__ __forceinline__ void mma_m16n8k16<__half>(
     float&, float&, float&, float&, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t
 ) {}
+__device__ __forceinline__ void mma_m16n8k32_s8(
+    int32_t&, int32_t&, int32_t&, int32_t&, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t
+) {}
+__device__ __forceinline__ void mma_m16n8k256_b1_xor(
+    int32_t&, int32_t&, int32_t&, int32_t&, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t
+) {}
+__device__ __forceinline__ uint4 ld_global_evict_first_u4(const uint4* src) { return *src; }
 __device__ __forceinline__ void cp_async_cg_16(void*, const void*, bool) {}
 __device__ __forceinline__ void cp_async_ca_16(void*, const void*, bool) {}
 __device__ __forceinline__ void cp_async_ca_4(void*, const void*, bool) {}

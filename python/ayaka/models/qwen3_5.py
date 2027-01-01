@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from ayaka.core.multimodal import ImageInput, ImageSpan
     from ayaka.core.types import KVLayoutKind
     from ayaka.layers.context import ForwardContext
+    from ayaka.layers.embedding.pruned import PrunedHeadDescriptor
     from ayaka.layers.quantization.method import QuantMethod
     from ayaka.memory.placement import WeightRole
     from ayaka.ops.backend import OpsBackend
@@ -719,6 +720,9 @@ class Qwen3_5ForConditionalGeneration(CausalLM):  # noqa: N801 -- matches Huggin
 
     def plain_head_weight(self) -> torch.Tensor | None:
         return self.lm_head.plain_weight()
+
+    def pruned_head_descriptor(self) -> PrunedHeadDescriptor | None:
+        return self.lm_head.pruned_descriptor()
 
     def has_vision_tower(self) -> bool:
         return self._vision.has_tower

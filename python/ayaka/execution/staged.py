@@ -45,6 +45,7 @@ class StagedDecode:
     all_greedy: bool
     group_block_rows: tuple[torch.Tensor, ...] = ()
     state_slots: torch.Tensor | None = None
+    pruned_topk: bool = False
 
 
 @dataclass(frozen=True, slots=True, eq=False)

@@ -12,6 +12,7 @@ from ayaka.layers.linear import Linear
 from ayaka.layers.quantization.method import UNQUANTIZED
 
 if TYPE_CHECKING:
+    from ayaka.layers.embedding.pruned import PrunedHeadDescriptor
     from ayaka.layers.quantization.method import QuantMethod
     from ayaka.ops.backend import OpsBackend
 
@@ -140,6 +141,44 @@ class LMHead(Linear):
     def plain_weight(self) -> torch.Tensor | None:
         """The weight, or ``None`` if the head does more than multiply by it (quantized, a bias)."""
         return self.weight if self.method is UNQUANTIZED and self.bias is None else None
+
+    def pruned_descriptor(
+        self, *, logit_softcap: float | None = None
+    ) -> PrunedHeadDescriptor | None:
+        """Describe this head for :class:`~ayaka.layers.embedding.pruned.PrunedHead`, or ``None``.
+
+        Supports unquantized float heads (``FP32``, ``BF16``, ``FP16``) and FP8 quantized heads
+        (``FP8_BLOCK128`` and ``FP8_CHANNEL`` / per-tensor FP8) without bias.
+        """
+        if self.bias is not None:
+            return None
+        from ayaka.layers.embedding.pruned import PrunedHeadDescriptor
+        from ayaka.memory.expert_format import ExpertWeightFormat
+
+        if self.method is UNQUANTIZED:
+            return PrunedHeadDescriptor(weight=self.weight, logit_softcap=logit_softcap)
+        from ayaka.layers.quantization.fp8 import Fp8Method
+
+        if isinstance(self.method, Fp8Method) and self.weight_scale is not None:
+            fmt = self.method.format
+            if fmt is None:
+                return None
+            if fmt.scale_layout == "block" and fmt.block == (128, 128):
+                return PrunedHeadDescriptor(
+                    weight=self.weight,
+                    weight_format=ExpertWeightFormat.FP8_BLOCK128,
+                    scales=self.weight_scale,
+                    group_size=128,
+                    logit_softcap=logit_softcap,
+                )
+            if fmt.scale_layout in ("channel", "tensor"):
+                return PrunedHeadDescriptor(
+                    weight=self.weight,
+                    weight_format=ExpertWeightFormat.FP8_CHANNEL,
+                    scales=self.weight_scale.reshape(-1),
+                    logit_softcap=logit_softcap,
+                )
+        return None
 
     def tie_weights(self, embedding: TokenEmbedding) -> None:
         """Share the table of ``embedding`` as this head's weight, as GPT-2 does.

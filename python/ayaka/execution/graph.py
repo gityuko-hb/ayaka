@@ -308,6 +308,8 @@ class GraphRunner:
         self._verify_meta: dict[int, AttentionMetadata] = {}
         # (bucket, greedy, masked)
         self._graphs: dict[tuple[int, bool, bool], torch.cuda.CUDAGraph | SplitGraph] = {}
+        # (bucket, masked) for exact top_k <= 64 via PrunedHead v3 (bucket <= 4 only)
+        self._pruned_topk_graphs: dict[tuple[int, bool], torch.cuda.CUDAGraph | SplitGraph] = {}
         # Paged experts: the host stages the routed ones between the graphs of a step.
         self._paged = paged_experts(model)
         # (bucket, greedy) for VERIFY steps
@@ -405,6 +407,7 @@ class GraphRunner:
     def release(self) -> None:
         """Drop captured CUDA graphs, metadata, and buffer views to free device memory."""
         self._graphs.clear()
+        self._pruned_topk_graphs.clear()
         self._meta.clear()
         self._verify_graphs.clear()
         self._verify_meta.clear()
@@ -458,10 +461,26 @@ class GraphRunner:
                     for _ in range(builder.num_groups)
                 )
                 self._meta[bucket] = metas
+                pruned_head = self._model.pruned_head
+                use_pruned_bucket = (
+                    pruned_head is not None
+                    and bucket <= 4
+                    and (bucket == 1 or pruned_head.max_batch >= 1)
+                )
+                if use_pruned_bucket and pruned_head is not None:
+                    try:
+                        pruned_head.ensure_batch(bucket, sampling=True)
+                    except Exception:
+                        use_pruned_bucket = False
                 for greedy in (True, False):
                     for masked in (False, True):
                         self._graphs[bucket, greedy, masked] = self._capture_one(
                             bucket, greedy, masked, metas
+                        )
+                if use_pruned_bucket and pruned_head is not None:
+                    for masked in (False, True):
+                        self._pruned_topk_graphs[bucket, masked] = self._capture_one(
+                            bucket, False, masked, metas, use_pruned_topk=True
                         )
                 torch.cuda.synchronize(self._device)
                 after = torch.cuda.memory_reserved(self._device)
@@ -476,6 +495,8 @@ class GraphRunner:
                 for greedy in (True, False):
                     for masked in (False, True):
                         self._graphs.pop((bucket, greedy, masked), None)
+                for masked in (False, True):
+                    self._pruned_topk_graphs.pop((bucket, masked), None)
                 torch.cuda.empty_cache()
                 logger.warning(
                     "dropping decode CUDA graph bucket %d due to out-of-memory: %s",
@@ -578,7 +599,13 @@ class GraphRunner:
         builder.reset_graph_inputs(bucket)
 
     def _capture_one(
-        self, bucket: int, greedy: bool, masked: bool, metas: tuple[AttentionMetadata, ...]
+        self,
+        bucket: int,
+        greedy: bool,
+        masked: bool,
+        metas: tuple[AttentionMetadata, ...],
+        *,
+        use_pruned_topk: bool = False,
     ) -> Any:
         tokens, batch, sampled = self._builder.graph_views(bucket)
         batch = replace(batch, all_greedy=greedy)
@@ -627,14 +654,37 @@ class GraphRunner:
             else None
         )
 
-        pruned = self._model.pruned_head if greedy and not masked and bucket == 1 else None
+        pruned = self._model.pruned_head
+        use_pruned_greedy = (
+            pruned is not None
+            and greedy
+            and (bucket == 1 or (bucket <= 4 and pruned.max_batch >= bucket))
+            and (not masked or pruned.max_batch >= bucket)
+        )
+        # Fallback for legacy v2 builds where masked / B > 1 are unavailable.
+        if use_pruned_greedy and pruned is not None and (masked or bucket > 1):
+            from ayaka.ops.backends.cuda import kernels
+
+            if not kernels.has_pruned_head():
+                use_pruned_greedy = False
+        pruned_topk = pruned if (use_pruned_topk and pruned is not None and bucket <= 4) else None
+        sampling_ops = self._model.ops.sampling
 
         def body() -> None:
             hidden = self._model(tokens, context)
             if self._hidden_buf is not None:
                 self._hidden_buf[:bucket].copy_(hidden)
-            if pruned is not None:
-                pruned.argmax(hidden, sampled)
+            if use_pruned_greedy and pruned is not None:
+                pruned.argmax(hidden, sampled, bitmask=controls.bitmask if controls else None)
+                return
+            if pruned_topk is not None:
+                pruned_topk.sample_topk(
+                    hidden,
+                    batch,
+                    sampled,
+                    sampling_ops=sampling_ops,
+                    bitmask=controls.bitmask if controls else None,
+                )
                 return
             logits = self._model.compute_logits(hidden)
             self._sampler.sample(logits, batch, sampled, controls)
@@ -774,7 +824,10 @@ class GraphRunner:
             self._stage_host_embeds(staged.count, bucket, gpu_chained=gpu_chained)
         if self._paged is not None:
             self._paged.graph_rows = staged.count
-        self._graphs[bucket, staged.all_greedy, masked].replay()
+        if staged.pruned_topk and (bucket, masked) in self._pruned_topk_graphs:
+            self._pruned_topk_graphs[bucket, masked].replay()
+        else:
+            self._graphs[bucket, staged.all_greedy, masked].replay()
         self.replays += 1
         return staged
 

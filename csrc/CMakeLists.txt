@@ -141,8 +141,11 @@ set_target_properties(ayaka_cuda_kernels PROPERTIES
 target_compile_options(ayaka_cuda_kernels PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math;-O3;--threads=${AYAKA_NVCC_THREADS}>
 )
-# MXFP4/MXFP8 with UE8M0=0 can produce BF16/FP32 subnormal weights and results.
-set_source_files_properties(gemm/mxfp4_gemm.cu gemm/mxfp8_gemm.cu PROPERTIES COMPILE_OPTIONS "--ftz=false")
+# MXFP4/MXFP8 with UE8M0=0 and FP32 Stage-5 reductions preserve subnormal weights and results.
+set_source_files_properties(
+    gemm/mxfp4_gemm.cu gemm/mxfp8_gemm.cu ops/pruned_head.cu
+    PROPERTIES COMPILE_OPTIONS "--ftz=false"
+)
 # SealKV Tiered index builder computes certified conservative upper bounds (round-up FP16/UINT4)
 # and requires IEEE-accurate sqrt/div/subnormals rather than --use_fast_math approximations.
 set_source_files_properties(

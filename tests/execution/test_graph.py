@@ -538,3 +538,71 @@ def test_launch_verify_has_no_implicit_synchronization(
         _sync_debug("default")
     sampled = runner.builder.read_sampled(staged.num_rows)
     assert len(sampled) == staged.num_rows
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [DType.BF16, DType.FP32])
+def test_pruned_head_graphs_match_eager_for_greedy_topk_and_masks(dtype: DType) -> None:
+    """PrunedHead v3 wires greedy, top_k <= 64, and llguidance masks for buckets 1..4."""
+    results: list[dict[str, list[TokenId]]] = []
+    for use_pruned in (False, True):
+        stack = _gpu_stack(("cuda", "torch"), dtype, cuda_graph=use_pruned)
+        if use_pruned:
+            stack.model.build_pruned_head()
+            assert stack.model.pruned_head is not None
+            captured = stack.runner.capture_graphs((1, 2, 4))
+            assert [item.bucket for item in captured] == [1, 2, 4]
+            graph = stack.runner.graph
+            assert graph is not None
+            assert set(graph._pruned_topk_graphs.keys()) == {
+                (1, False),
+                (1, True),
+                (2, False),
+                (2, True),
+                (4, False),
+                (4, True),
+            }
+        _constrain(stack, "greedy_masked", "topk_masked")
+        # 4 concurrent requests -> exercises bucket=4, then shrinks through bucket=2 and bucket=1!
+        stack.scheduler.add_request(_request("greedy_plain", _prompt(1, 7), max_tokens=10))
+        stack.scheduler.add_request(_request("greedy_masked", _prompt(2, 9), max_tokens=8))
+        stack.scheduler.add_request(
+            _request(
+                "topk_plain",
+                _prompt(3, 5),
+                max_tokens=10,
+                temperature=0.8,
+                top_k=32,
+                top_p=0.9,
+                min_p=0.05,
+                seed=7,
+            )
+        )
+        stack.scheduler.add_request(
+            _request(
+                "topk_masked",
+                _prompt(4, 6),
+                max_tokens=6,
+                temperature=0.9,
+                top_k=16,
+                top_p=0.95,
+                seed=11,
+            )
+        )
+        emitted, steps = _run_constrained(stack)
+        stack.kv.check_integrity()
+        results.append(emitted)
+        if use_pruned:
+            graph = stack.runner.graph
+            assert graph is not None
+            decode_steps = sum(step.mode is ForwardMode.DECODE for step in steps)
+            assert graph.replays == decode_steps > 0
+
+    eager, pruned_graphed = results
+    assert pruned_graphed == eager
+    for name in ("greedy_masked", "topk_masked"):
+        cycle = _Cycle(stack.config.vocab_size)
+        assert len(pruned_graphed[name]) > 1
+        for token in pruned_graphed[name]:
+            assert token in cycle.allowed()
+            cycle.consume_token(token)

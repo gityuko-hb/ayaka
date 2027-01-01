@@ -2,25 +2,37 @@
 
 Supports all 9 ``ExpertWeightFormat`` head encodings (``FP32``, ``BF16``, ``FP16``,
 ``FP8_BLOCK128``, ``FP8_CHANNEL``, ``INT4_G128_SYM``, ``INT4_G128_ASYM``, ``MXFP4_BLK32``,
-``NVFP4_BLK16``) and both greedy ``argmax`` and exact ``topk`` (``1 <= k <= 64``) with
-bit-exact smallest-ID tie-breaking matching the dense native head.
+``NVFP4_BLK16``), batched decode ``B = 1..4``, greedy ``argmax``, exact ``topk``
+(``1 <= k <= 64``), exact ``min_p`` pruning, and native ``llguidance`` token bitmask
+filtering with bit-exact smallest-ID tie-breaking matching the dense native head.
 
 For each row ``w`` of the head, centered around mean ``mu`` and deflated by rank-``_RANK``
 orthonormal directions ``P``::
 
     w = mu + (coords_i8 * coord_scale) @ P + residual
 
-The residual is quantized into 4 bit-planes (``plane0`` = sign/MSB .. ``plane3`` = LSB):
-- Pass 1 scans ONLY ``plane0`` (1 bit/elem = 63.6 MB for 248,320 x 2,048) + ``coords_i8``
-  (15.9 MB) + ``meta1`` (4.0 MB) = 83.5 MB using Ampere/Ada/Hopper ``mma.b1.xor.popc``.
-- Passes 2, 3, and 4 progressively read ``plane1``, ``plane2``, and ``plane3`` ONLY for rows
-  whose Cauchy-Schwarz upper bound still reaches the ``k``-th exact seed logit.
-- Pass 5 evaluates the exact native format dot product ONLY for the surviving rows.
+When ``dim >= 256`` and ``dim % 256 == 0``, the residual is rotated by a deterministic
+orthogonal 2-Stage Strided Block-RHT (``H_256 x 2``) that flattens heavy-tailed activation
+and weight outliers, then quantized into 4 bit-planes (``plane0`` = MSB .. ``plane3`` = LSB)
+sharing one unified lane-swizzled ``[tiles16, dim // 256, 32, 4]`` layout across Ampere,
+Ada, Hopper (``mma.b1.xor.popc``), and Blackwell (``mma.s8``):
+
+- Tier-0 exact seed evaluates up to 512 hot vocabulary rows before Pass 1 to establish a
+  sharp initial threshold ``tau_0``.
+- Pass 1 scans ``plane0`` + ``coords_i8`` + ``meta1`` ONCE for all ``B = 1..4`` rows using
+  1-MMA ``q_int8`` for ``dim < 4096`` (half the MMA instructions of 16-bit Pass 1) and
+  adaptive ``q_int16`` for ``dim >= 4096`` (eliminating Stage-4 ``plane0``/``plane1`` re-reads).
+- Passes 2, 3, and 4 progressively refine surviving rows (``q_int8`` on Stage 2 when Pass 1
+  used ``q_int8`` else ``q_int16``, ``q_int16`` on Stage 3 with Stage-3 re-seed, and pure
+  ``q_int16`` on Stage 4).
+- Pass 5 verifies surviving rows with vectorized ``uint4`` warp-per-row native dot products
+  (matching ``ayaka_linear_f32`` reduction order bit-for-bit in FP32).
 """
 
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, cast
 
 import torch
@@ -28,11 +40,15 @@ from torch import nn
 
 from ayaka.core.errors import BackendError
 from ayaka.memory.expert_format import ExpertWeightFormat
+from ayaka.ops.sampling import DrawStream
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-__all__ = ["PrunedHead"]
+    from ayaka.ops.sampling import SamplingOps
+    from ayaka.sampling.batch import SamplingBatch
+
+__all__ = ["PrunedHead", "PrunedHeadDescriptor"]
 
 #: Directions kept in INT8 per-row scaled coordinates beside the 4 bit-planes.
 _RANK: Final = 64
@@ -44,8 +60,11 @@ _STEPS: Final = (0.28, 0.30, 0.32, 0.34, 0.37, 0.41)
 _SUM_SLACK: Final = 2.0**-12
 #: Covers norm rounding computed during index construction.
 _NORM_SLACK: Final = 1.0 + 2.0**-10
-#: Exact upper bound factor for ||q - q_int16|| / ||q|| <= sqrt(dim) / 65534 (with slack).
-_Q16_ERR_SLACK: Final = 1.01
+#: Maximum hot vocabulary rows pre-evaluated in Tier-0 before Pass 1.
+_MAX_TIER0: Final = 512
+#: Deterministic Rademacher sign seeds matching ``csrc/ops/pruned_head.cu`` bit-for-bit.
+_RHT_SEED1: Final = 0x13579BDF
+_RHT_SEED2: Final = 0x2468ACE1
 
 _FLOAT_DTYPE_TO_FORMAT: Final[dict[torch.dtype, ExpertWeightFormat]] = {
     torch.float32: ExpertWeightFormat.FP32,
@@ -54,8 +73,67 @@ _FLOAT_DTYPE_TO_FORMAT: Final[dict[torch.dtype, ExpertWeightFormat]] = {
 }
 
 
+@dataclass(frozen=True, slots=True)
+class PrunedHeadDescriptor:
+    """Self-contained description of an output head weight that :class:`PrunedHead` can index."""
+
+    weight: torch.Tensor
+    weight_format: ExpertWeightFormat | None = None
+    scales: torch.Tensor | None = None
+    zeros: torch.Tensor | None = None
+    group_size: int = 0
+    zp_offset: int = 0
+    global_scale: float = 1.0
+    logit_softcap: float | None = None
+
+    def resolved_shape(self) -> tuple[int, int]:
+        """Return ``(vocab_size, hidden_size)`` of the described head."""
+        _, vocab, dim, _ = _infer_head_shape_and_format(
+            self.weight,
+            weight_format=self.weight_format,
+            scales=self.scales,
+            zeros=self.zeros,
+            group_size=self.group_size,
+        )
+        return vocab, dim
+
+
 def _align16(n: int) -> int:
     return (n + 15) & ~15
+
+
+def _rht_signs(dim: int, seed: int, device: torch.device) -> torch.Tensor:
+    """Deterministic ±1 Rademacher sign vector matching ``rht_sign()`` in CUDA bit-for-bit."""
+    k = torch.arange(dim, dtype=torch.int64, device=device)
+    h = ((k * 0x9E3779B1) & 0xFFFFFFFF) ^ seed
+    h = h ^ (h >> 16)
+    h = (h * 0x85EBCA6B) & 0xFFFFFFFF
+    h = h ^ (h >> 13)
+    return torch.where((h & 1) != 0, -1.0, 1.0).to(torch.float32)
+
+
+def _fwht_256(x: torch.Tensor) -> torch.Tensor:
+    """Orthonormal 256-point Walsh-Hadamard transform on the last dim (matches ``fwht_256``)."""
+    lead = x.shape[:-1]
+    y = x
+    for shift in range(8):
+        stride = 1 << shift
+        y = y.reshape(*lead, 256 // (2 * stride), 2, stride)
+        a = y[..., 0, :]
+        b = y[..., 1, :]
+        y = torch.stack((a + b, a - b), dim=-2).reshape(*lead, 256)
+    return y * 0.0625
+
+
+def _apply_rht_rows(rows: torch.Tensor, s1: torch.Tensor, s2: torch.Tensor) -> torch.Tensor:
+    """Apply the orthogonal 2-Stage Strided Block-RHT (``H_256 x 2``) to ``[N, dim]`` float32."""
+    n_rows, dim = int(rows.shape[0]), int(rows.shape[1])
+    n_blks = dim // 256
+    if n_blks == 1:
+        return _fwht_256(rows * s1)
+    y = _fwht_256((rows * s1).reshape(n_rows, n_blks, 256))
+    y = y.transpose(1, 2).reshape(n_rows, dim)
+    return _fwht_256((y * s2).reshape(n_rows, n_blks, 256)).reshape(n_rows, dim)
 
 
 def _infer_head_shape_and_format(
@@ -125,11 +203,11 @@ def _infer_head_shape_and_format(
     raise ValueError(f"unsupported pruned head format {weight_format!r}")
 
 
-def _can_tile_plane0(device: torch.device, dim: int) -> bool:
+def _can_tile_planes(device: torch.device, dim: int, *, allow_blackwell: bool) -> bool:
     if device.type != "cuda" or dim % 256 != 0:
         return False
     major, _ = torch.cuda.get_device_capability(device)
-    return 8 <= major < 10
+    return major >= 8 if allow_blackwell else (8 <= major < 10)
 
 
 def _pack_bitplane(bits: torch.Tensor) -> torch.Tensor:
@@ -141,8 +219,29 @@ def _pack_bitplane(bits: torch.Tensor) -> torch.Tensor:
     return packed_i64.to(torch.uint32).contiguous()
 
 
+def _swizzle_plane(plane: torch.Tensor, vocab: int, dim: int) -> torch.Tensor:
+    """Lane-swizzle ``[vocab, dim // 32]`` uint32 into ``[tiles16, dim // 256, 32, 4]``."""
+    words = dim // 32
+    tiles16 = (vocab + 15) // 16
+    pad_rows = tiles16 * 16 - vocab
+    padded = (
+        torch.cat(
+            (plane, torch.zeros((pad_rows, words), dtype=torch.uint32, device=plane.device)),
+            dim=0,
+        )
+        if pad_rows > 0
+        else plane
+    )
+    return (
+        padded.reshape(tiles16, 2, 8, dim // 256, 2, 4)
+        .permute(0, 3, 2, 5, 4, 1)
+        .reshape(tiles16, dim // 256, 32, 4)
+        .contiguous()
+    )
+
+
 class PrunedHead(nn.Module):
-    """Universal bit-exact pruned output head for greedy ``argmax`` and exact ``topk`` (``<= 64``).
+    """Universal bit-exact pruned output head for ``argmax``, ``topk`` (``<= 64``), and ``min_p``.
 
     Args:
         weight: Native head weights on a CUDA device. Kept by reference, never copied.
@@ -158,6 +257,11 @@ class PrunedHead(nn.Module):
         group_size: Quantization group size for INT4 (default ``128``).
         zp_offset: Zero-point offset for asymmetric INT4 (``0`` or ``1``).
         global_scale: Tensor global scale for ``NVFP4_BLK16`` (default ``1.0``).
+        logit_softcap: Optional positive ``C`` for ``C * tanh(z / C)``.
+        use_rht: Enable 2-Stage Strided Block-RHT when ``dim >= 256`` and ``dim % 256 == 0``
+            (default ``True`` when the v3 kernel is built).
+        max_batch: Initial scratch capacity in batch rows (``1..4``; auto-grows outside graphs
+            via :meth:`ensure_batch`).
     """
 
     plane0: torch.Tensor
@@ -169,6 +273,7 @@ class PrunedHead(nn.Module):
     meta234: torch.Tensor
     basis: torch.Tensor
     mean: torch.Tensor
+    tier0_rows: torch.Tensor
     work: torch.Tensor
     state: torch.Tensor
 
@@ -183,6 +288,8 @@ class PrunedHead(nn.Module):
         zp_offset: int = 0,
         global_scale: float = 1.0,
         logit_softcap: float | None = None,
+        use_rht: bool | None = None,
+        max_batch: int = 1,
     ) -> None:
         super().__init__()
         if logit_softcap is not None and (not math.isfinite(logit_softcap) or logit_softcap <= 0.0):
@@ -209,8 +316,10 @@ class PrunedHead(nn.Module):
 
         from ayaka.ops.backends.cuda import kernels
 
-        if not kernels.has_pruned_head_v2():
-            raise BackendError("the native CUDA kernels were built without pruned_head v2")
+        if not kernels.has_pruned_head():
+            raise BackendError("the native CUDA kernels were built without pruned_head")
+        if max_batch < 1 or max_batch > kernels.PRUNED_HEAD_MAX_BATCH:
+            raise ValueError(f"max_batch out of supported range: {max_batch}")
 
         # Keep native head references outside nn.Module parameter tree so state_dict() stays empty.
         self._head: tuple[torch.Tensor, ...] = (weight,)
@@ -223,73 +332,82 @@ class PrunedHead(nn.Module):
         self.zp_offset = int(zp_offset)
         self.global_scale = float(global_scale)
         self.logit_softcap: float | None = None if logit_softcap is None else float(logit_softcap)
-        self._plane0_tiled = _can_tile_plane0(weight.device, dim)
+        self._use_rht = (
+            bool(use_rht if use_rht is not None else True) and dim >= 256 and dim % 256 == 0
+        )
+        self._planes_tiled = _can_tile_planes(weight.device, dim, allow_blackwell=True)
+        self._max_batch = max_batch
+        # Lazy sampling scratch (kept out of buffers() so index_bytes() matches buffer footprint).
+        self._sample_cap: int = 0
+        self._sample_ids: torch.Tensor | None = None
+        self._sample_vals: torch.Tensor | None = None
+        self._sample_u: torch.Tensor | None = None
+        self._sample_pos: torch.Tensor | None = None
+        self._minp_ids: torch.Tensor | None = None
+        self._minp_vals: torch.Tensor | None = None
+        self._minp_zeros_k: torch.Tensor | None = None
+        self._minp_ones_p: torch.Tensor | None = None
+
         words = dim // 32
+        dev = weight.device
+        rht_s1 = _rht_signs(dim, _RHT_SEED1, dev) if self._use_rht else None
+        rht_s2 = _rht_signs(dim, _RHT_SEED2, dev) if self._use_rht else None
 
         with torch.inference_mode(False), torch.no_grad():
             mean = self._mean_row()
             basis = self._directions(mean, _RANK)
-            p0_raw = torch.empty((vocab, words), dtype=torch.uint32, device=weight.device)
-            p1_raw = torch.empty((vocab, words), dtype=torch.uint32, device=weight.device)
-            p2_raw = torch.empty((vocab, words), dtype=torch.uint32, device=weight.device)
+            p0_raw = torch.empty((vocab, words), dtype=torch.uint32, device=dev)
+            p1_raw = torch.empty((vocab, words), dtype=torch.uint32, device=dev)
+            p2_raw = torch.empty((vocab, words), dtype=torch.uint32, device=dev)
+            p3_raw = torch.empty((vocab, words), dtype=torch.uint32, device=dev)
+            row_norms = torch.empty(vocab, dtype=torch.float32, device=dev)
+
+            work_bytes = kernels.pruned_head_work_bytes(vocab, dim, _RANK, max_batch)
+            state_ints = (max_batch * kernels.PRUNED_HEAD_ROW_STATE_BYTES) // 4
             tables: dict[str, torch.Tensor] = {
-                "plane3": torch.empty((vocab, words), dtype=torch.uint32, device=weight.device),
-                "coords": torch.empty((vocab, _RANK), dtype=torch.int8, device=weight.device),
-                "meta1": torch.zeros((vocab, 4), dtype=torch.float32, device=weight.device),
-                "meta234": torch.zeros((vocab, 8), dtype=torch.float32, device=weight.device),
+                "coords": torch.empty((vocab, _RANK), dtype=torch.int8, device=dev),
+                "meta1": torch.zeros((vocab, 4), dtype=torch.float32, device=dev),
+                "meta234": torch.zeros((vocab, 8), dtype=torch.float32, device=dev),
                 "basis": basis,
                 "mean": mean,
-                "work": torch.zeros(
-                    kernels.pruned_head_work_bytes_v2(vocab, dim, _RANK),
-                    dtype=torch.uint8,
-                    device=weight.device,
-                ),
-                "state": torch.zeros(
-                    kernels.PRUNED_HEAD_V2_STATE_BYTES // 4,
-                    dtype=torch.int32,
-                    device=weight.device,
-                ),
+                "work": torch.zeros(work_bytes, dtype=torch.uint8, device=dev),
+                "state": torch.zeros(state_ints, dtype=torch.int32, device=dev),
             }
             for name, table in tables.items():
                 self.register_buffer(name, table, persistent=False)
 
             for start, chunk in self._chunks():
-                self._index(start, chunk, p0_raw, p1_raw, p2_raw)
+                self._index(start, chunk, p0_raw, p1_raw, p2_raw, p3_raw, row_norms, rht_s1, rht_s2)
 
-            if self._plane0_tiled:
-                tiles16 = (vocab + 15) // 16
-                pad_rows = tiles16 * 16 - vocab
+            tier0 = self._build_tier0_rows(row_norms)
+            self.register_buffer("tier0_rows", tier0, persistent=False)
 
-                def _swizzle(plane: torch.Tensor) -> torch.Tensor:
-                    padded = (
-                        torch.cat(
-                            (
-                                plane,
-                                torch.zeros(
-                                    (pad_rows, words), dtype=torch.uint32, device=weight.device
-                                ),
-                            ),
-                            dim=0,
-                        )
-                        if pad_rows > 0
-                        else plane
-                    )
-                    # Lane-swizzled [tiles16, dim/256, 32, 4] uint32 for coalesced uint4 mma.b1
-                    return (
-                        padded.reshape(tiles16, 2, 8, dim // 256, 2, 4)
-                        .permute(0, 3, 2, 5, 4, 1)
-                        .reshape(tiles16, dim // 256, 32, 4)
-                        .contiguous()
-                    )
-
-                p0_final = _swizzle(p0_raw)
-                p1_final = _swizzle(p1_raw)
-                p2_final = _swizzle(p2_raw)
+            if self._planes_tiled:
+                p0_final = _swizzle_plane(p0_raw, vocab, dim)
+                p1_final = _swizzle_plane(p1_raw, vocab, dim)
+                p2_final = _swizzle_plane(p2_raw, vocab, dim)
+                p3_final = _swizzle_plane(p3_raw, vocab, dim)
             else:
-                p0_final, p1_final, p2_final = p0_raw, p1_raw, p2_raw
+                p0_final, p1_final, p2_final, p3_final = p0_raw, p1_raw, p2_raw, p3_raw
             self.register_buffer("plane0", p0_final, persistent=False)
             self.register_buffer("plane1", p1_final, persistent=False)
             self.register_buffer("plane2", p2_final, persistent=False)
+            self.register_buffer("plane3", p3_final, persistent=False)
+
+    @classmethod
+    def from_descriptor(cls, descriptor: PrunedHeadDescriptor, *, max_batch: int = 1) -> PrunedHead:
+        """Construct a :class:`PrunedHead` from a :class:`PrunedHeadDescriptor`."""
+        return cls(
+            descriptor.weight,
+            weight_format=descriptor.weight_format,
+            scales=descriptor.scales,
+            zeros=descriptor.zeros,
+            group_size=descriptor.group_size,
+            zp_offset=descriptor.zp_offset,
+            global_scale=descriptor.global_scale,
+            logit_softcap=descriptor.logit_softcap,
+            max_batch=max_batch,
+        )
 
     @staticmethod
     def supports(
@@ -328,43 +446,162 @@ class PrunedHead(nn.Module):
         return False
 
     @staticmethod
-    def index_bytes(vocab_size: int, hidden_size: int) -> int:
-        """Exact device bytes of the v2 bit-planar index + scratch buffers."""
+    def supports_descriptor(descriptor: PrunedHeadDescriptor) -> bool:
+        """Whether ``descriptor`` describes an output head that :class:`PrunedHead` can index."""
+        if descriptor.logit_softcap is not None and (
+            not math.isfinite(descriptor.logit_softcap) or descriptor.logit_softcap <= 0.0
+        ):
+            return False
+        if not PrunedHead.supports(
+            descriptor.weight,
+            weight_format=descriptor.weight_format,
+            group_size=descriptor.group_size,
+        ):
+            return False
+        fmt = descriptor.weight_format
+        if fmt is not None and not fmt.is_float and descriptor.scales is None:
+            return False
+        return not (fmt is ExpertWeightFormat.INT4_G128_ASYM and descriptor.zeros is None)
+
+    @staticmethod
+    def index_bytes(vocab_size: int, hidden_size: int, *, max_batch: int = 1) -> int:
+        """Exact device bytes of the bit-planar index + scratch buffers."""
         words = hidden_size // 32
         p_rows = ((vocab_size + 15) // 16) * 16 if hidden_size % 256 == 0 else vocab_size
-        planes = (3 * p_rows + vocab_size) * words * 4
+        planes = 4 * p_rows * words * 4
         coords = vocab_size * _RANK
         metas = vocab_size * (4 + 8) * 4
         basis_mean = 4 * hidden_size * (_RANK + 1)
+        tier0 = min(vocab_size, _MAX_TIER0) * 4
         scan_blocks = (vocab_size + 63) // 64
+        b = max_batch
         work = 0
         for sz in (
-            hidden_size * 4,
-            _RANK * 4,
-            8 * words * 4,
-            8 * words * 4,
-            vocab_size * 4,
-            vocab_size * 4,
-            vocab_size * 4,
-            vocab_size * 4,
-            vocab_size * 4,
-            scan_blocks * 4,
-            scan_blocks * 4,
-            128 * 8,
-            128 * 4,
-            vocab_size * 4,
-            vocab_size * 4,
-            vocab_size * 8,
-            ((vocab_size + 31) // 32) * 4,
-            16 * 4 * 4,
+            b * hidden_size * 4,
+            b * hidden_size * 4,
+            b * _RANK * 4,
+            b * 8 * words * 4,
+            b * 8 * words * 4,
+            b * 8 * words * 4,
+            b * hidden_size,
+            b * hidden_size,
+            b * hidden_size,
+            b * vocab_size * 4,
+            b * vocab_size * 4,
+            b * vocab_size * 4,
+            b * vocab_size * 4,
+            b * vocab_size * 4,
+            b * scan_blocks * 4,
+            b * scan_blocks * 4,
+            b * _MAX_TIER0 * 8,
+            b * _MAX_TIER0 * 4,
+            b * 128 * 8,
+            b * vocab_size * 4,
+            b * vocab_size * 4,
+            b * vocab_size * 8,
+            b * ((vocab_size + 31) // 32) * 4,
         ):
             work = _align16(work + sz)
-        return planes + coords + metas + basis_mean + work + 640
+        return planes + coords + metas + basis_mean + tier0 + work + b * 1024
+
+    @property
+    def max_batch(self) -> int:
+        """Current scratch capacity in batch rows."""
+        return self._max_batch
+
+    @property
+    def use_rht(self) -> bool:
+        """Whether this index uses the 2-Stage Strided Block-RHT rotation."""
+        return self._use_rht
 
     @property
     def rows_read(self) -> int:
-        """Rows read in full during Pass 5 of the last :meth:`argmax` / :meth:`topk`."""
+        """Rows read in full during Pass 5 of row 0 in the last call."""
         return int(self.state[5].item())
+
+    def rows_read_batch(self, batch: int) -> list[int]:
+        """Per-row Pass-5 exact rows read from the last batched call."""
+        stride = 256  # PRUNED_HEAD_ROW_STATE_BYTES // 4
+        return [int(self.state[b * stride + 5].item()) for b in range(batch)]
+
+    def ensure_batch(self, max_batch: int, *, sampling: bool = False) -> None:
+        """Ensure scratch/state buffers hold ``max_batch`` rows (call outside CUDA graphs)."""
+        from ayaka.ops.backends.cuda import kernels
+
+        if max_batch < 1 or max_batch > kernels.PRUNED_HEAD_MAX_BATCH:
+            raise ValueError(
+                f"PrunedHead supports batch in [1, {kernels.PRUNED_HEAD_MAX_BATCH}], "
+                f"got {max_batch}"
+            )
+        dev = self._head[0].device
+        if max_batch > self._max_batch:
+            work_bytes = kernels.pruned_head_work_bytes(
+                self.vocab_size, self.hidden_size, _RANK, max_batch
+            )
+            state_ints = (max_batch * kernels.PRUNED_HEAD_ROW_STATE_BYTES) // 4
+            self.register_buffer(
+                "work", torch.zeros(work_bytes, dtype=torch.uint8, device=dev), persistent=False
+            )
+            self.register_buffer(
+                "state", torch.zeros(state_ints, dtype=torch.int32, device=dev), persistent=False
+            )
+            self._max_batch = max_batch
+        if sampling and max_batch > self._sample_cap:
+            self._ensure_sample_scratch(max_batch)
+
+    def _ensure_sample_scratch(
+        self, batch: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        from ayaka.ops.backends.cuda import kernels
+
+        if (
+            self._sample_ids is None
+            or self._sample_vals is None
+            or self._sample_u is None
+            or self._sample_pos is None
+            or batch > self._sample_cap
+        ):
+            dev = self._head[0].device
+            k_cap = min(kernels.PRUNED_HEAD_MAX_TOPK, self.vocab_size)
+            self._sample_ids = torch.empty((batch, k_cap), dtype=torch.int64, device=dev)
+            self._sample_vals = torch.empty((batch, k_cap), dtype=torch.float32, device=dev)
+            self._sample_u = torch.empty(batch, dtype=torch.float32, device=dev)
+            self._sample_pos = torch.empty(batch, dtype=torch.int64, device=dev)
+            self._sample_cap = batch
+        return self._sample_ids, self._sample_vals, self._sample_u, self._sample_pos
+
+    def _ensure_minp_scratch(
+        self, batch: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        from ayaka.ops.backends.cuda import kernels
+
+        if (
+            self._minp_ids is None
+            or self._minp_vals is None
+            or self._minp_zeros_k is None
+            or self._minp_ones_p is None
+            or int(self._minp_ids.shape[0]) < batch
+        ):
+            dev = self._head[0].device
+            width = min(kernels.PRUNED_HEAD_MINP_MAX_CANDS, self.vocab_size)
+            self._minp_ids = torch.empty((batch, width), dtype=torch.int64, device=dev)
+            self._minp_vals = torch.empty((batch, width), dtype=torch.float32, device=dev)
+            self._minp_zeros_k = torch.zeros(batch, dtype=torch.int32, device=dev)
+            self._minp_ones_p = torch.ones(batch, dtype=torch.float32, device=dev)
+        return self._minp_ids, self._minp_vals, self._minp_zeros_k, self._minp_ones_p
+
+    def _build_tier0_rows(self, row_norms: torch.Tensor) -> torch.Tensor:
+        """Select up to 512 hot vocabulary rows: first 256 low IDs + top-norm remaining rows."""
+        dev = row_norms.device
+        vocab = self.vocab_size
+        if vocab <= _MAX_TIER0:
+            return torch.arange(vocab, dtype=torch.int32, device=dev)
+        low_count = _MAX_TIER0 // 2
+        low_ids = torch.arange(low_count, dtype=torch.int32, device=dev)
+        rem_norms = row_norms[low_count:]
+        top_rem = torch.topk(rem_norms, _MAX_TIER0 - low_count, largest=True, sorted=False).indices
+        hi_ids = (top_rem + low_count).to(torch.int32)
+        return torch.cat((low_ids, hi_ids), dim=0).contiguous()
 
     def _dequant_chunk(self, start: int, end: int) -> torch.Tensor:
         """Unpack rows ``[start, end)`` of the native head into float32 ``[rows, hidden]``."""
@@ -375,7 +612,6 @@ class PrunedHead(nn.Module):
         s = self._scales[0]
         if fmt is ExpertWeightFormat.FP8_BLOCK128:
             sub = w[start:end].float()
-            # Handle arbitrary row boundaries cleanly by gathering row_idx // 128
             row_blks = torch.arange(start, end, device=w.device) // 128
             sc = s[row_blks].float().repeat_interleave(128, dim=1)[:, : self.hidden_size]
             return sub * sc
@@ -422,7 +658,6 @@ class PrunedHead(nn.Module):
             sc_u8 = s[start:end].to(torch.int32)
             sc_f = torch.ldexp(torch.ones_like(sc_u8, dtype=torch.float32), sc_u8 - 127)
             return vals * sc_f.repeat_interleave(32, dim=1)
-        # NVFP4_BLK16
         sc_raw = s[start:end]
         fp8_s = sc_raw.view(torch.float8_e4m3fn) if sc_raw.dtype == torch.uint8 else sc_raw
         sc_f = torch.nan_to_num(fp8_s.to(torch.float32), nan=0.0).repeat_interleave(16, dim=1)
@@ -465,23 +700,37 @@ class PrunedHead(nn.Module):
         p0_raw: torch.Tensor,
         p1_raw: torch.Tensor,
         p2_raw: torch.Tensor,
+        p3_raw: torch.Tensor,
+        row_norms: torch.Tensor,
+        rht_s1: torch.Tensor | None,
+        rht_s2: torch.Tensor | None,
     ) -> None:
         """Build 4 bit-planes, int8 coords, and rigorous per-stage bounds for ``[start, end)``."""
         end = start + int(chunk.shape[0])
         dim = self.hidden_size
+        chunk_norms = _norms(chunk)
+        row_norms[start:end] = chunk_norms[:, 0]
         centred = chunk - self.mean
         directions = self.basis.transpose(0, 1)
 
-        # Quantize rank-64 coordinates to int8 per row (half the HBM traffic of FP16 coords).
         coords_f = centred @ directions
         c_max = coords_f.abs().amax(dim=1, keepdim=True)
         c_scale = torch.where(c_max > 0, c_max / 127.0, torch.ones_like(c_max))
         coords_i8 = (coords_f / c_scale).round().clamp(-127.0, 127.0).to(torch.int8)
         coords_q = coords_i8.float() * c_scale
-        residual = centred - coords_q @ self.basis
+        residual_raw = centred - coords_q @ self.basis
+        # Rigorous per-row slack in original coordinates (residual inside P + FP32 sum slack).
+        slack = _NORM_SLACK * _norms(residual_raw @ directions)[:, 0]
+        slack = slack + _SUM_SLACK * (chunk_norms + _norms(self.mean))[:, 0]
+
+        # Rotate residual by the orthogonal 2-Stage Block-RHT to crush outliers before 4-bit quant.
+        if rht_s1 is not None and rht_s2 is not None:
+            residual = _apply_rht_rows(residual_raw, rht_s1, rht_s2)
+        else:
+            residual = residual_raw
         rad0 = _norms(residual)[:, 0]
 
-        # Optimal 4-bit uniform quantization per row (identical accuracy to v1).
+        # Optimal 4-bit uniform quantization per row.
         scale = residual.square().mean(1, keepdim=True).sqrt().clamp_min(1e-30)
         best = torch.full_like(scale, torch.inf)
         step4 = torch.zeros_like(scale)
@@ -496,7 +745,6 @@ class PrunedHead(nn.Module):
             step4 = torch.where(better, fitted, step4)
             codes = torch.where(better, candidate.to(torch.uint8), codes)
 
-        # Extract the 4 bit-planes (b3=MSB/sign, b2, b1, b0=LSB).
         bit3 = (codes >> 3) & 1
         bit2 = (codes >> 2) & 1
         bit1 = (codes >> 1) & 1
@@ -504,14 +752,14 @@ class PrunedHead(nn.Module):
         p0_raw[start:end] = _pack_bitplane(bit3)
         p1_raw[start:end] = _pack_bitplane(bit2)
         p2_raw[start:end] = _pack_bitplane(bit1)
-        self.plane3[start:end] = _pack_bitplane(bit0)
+        p3_raw[start:end] = _pack_bitplane(bit0)
         self.coords[start:end] = coords_i8
 
         u3 = bit3.float() * 2.0 - 1.0
         u2 = bit2.float() * 2.0 - 1.0
         u1 = bit1.float() * 2.0 - 1.0
 
-        # Stage 1 (1-bit plane0): optimal step s1 and exact radius rad1.
+        # Stage 1 (1-bit plane0): optimal step s1 and exact orthogonal radius rad1.
         s1 = (residual * u3).sum(1, keepdim=True) / float(dim)
         rad1 = _norms(residual - s1 * u3)[:, 0]
 
@@ -533,16 +781,11 @@ class PrunedHead(nn.Module):
         s3 = (residual * lev3).sum(1, keepdim=True) / lev3.square().sum(1, keepdim=True)
         rad3 = _norms(residual - s3 * lev3)[:, 0]
 
-        # Rigorous per-row slack (residual inside P + FP32 sum slack) & q_int16 error bound.
-        slack = _NORM_SLACK * _norms(residual @ directions)[:, 0]
-        slack = slack + _SUM_SLACK * (_norms(chunk) + _norms(self.mean))[:, 0]
-        q16_ratio = _Q16_ERR_SLACK * (math.sqrt(dim) / 65534.0)
-
         m1 = self.meta1[start:end]
         m1[:, 0] = c_scale[:, 0]
         m1[:, 1] = s1[:, 0]
-        # Pass 1 folds ||r_v|| * ||q - q_hat|| <= q16_ratio * rad0 * ||q|| directly into rad1_eff.
-        m1[:, 2] = _NORM_SLACK * (rad1 + q16_ratio * rad0)
+        # Kernel computes rad0 from sqrt(rad1^2 + dim * s1^2) and multiplies by exact ||q - q_hat||.
+        m1[:, 2] = _NORM_SLACK * rad1
         m1[:, 3] = slack
 
         m2 = self.meta234[start:end]
@@ -555,12 +798,19 @@ class PrunedHead(nn.Module):
         m2[:, 6] = _NORM_SLACK * best[:, 0]
         m2[:, 7] = _NORM_SLACK * rad0
 
-    def argmax(self, hidden: torch.Tensor, out: torch.Tensor) -> None:
-        """Write the greedy token of ``hidden`` (``[1, hidden]``) to ``out`` (``[1]`` int64).
+    def argmax(
+        self,
+        hidden: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        bitmask: torch.Tensor | None = None,
+        force_s8: bool = False,
+    ) -> None:
+        """Write greedy token(s) of ``hidden`` (``[B, hidden]``, ``B <= 4``) to ``out`` (``[B]``).
 
-        CUDA-Graph-safe (launches kernels only, zero host sync).
+        CUDA-Graph-safe when :meth:`ensure_batch` has already prepared ``B`` (zero host sync).
         """
-        self.topk(hidden, 1, out)
+        self.topk(hidden, 1, out, bitmask=bitmask, force_s8=force_s8)
 
     def topk(
         self,
@@ -568,17 +818,29 @@ class PrunedHead(nn.Module):
         k: int,
         out_ids: torch.Tensor,
         out_vals: torch.Tensor | None = None,
+        *,
+        bitmask: torch.Tensor | None = None,
+        force_s8: bool = False,
     ) -> None:
         """Write exact top-``k`` (``1 <= k <= 64``) token IDs (and optional logits) of ``hidden``.
 
-        Matches dense ``linear(hidden, head)`` (and optional ``C * tanh(z / C)`` when
-        ``logit_softcap`` is set, exploiting strict monotonicity to preserve exact ordering)
-        followed by descending sort with smallest-ID tie-breaking. CUDA-Graph-safe.
+        Supports ``B = 1..4`` rows (``hidden`` shape ``[B, hidden]``), optional ``logit_softcap``,
+        and optional ``llguidance`` ``bitmask`` (``[B, ceil(vocab / 32)]`` int32/uint32).
+        CUDA-Graph-safe once :meth:`ensure_batch` covers ``B``.
         """
         from ayaka.ops.backends.cuda import kernels
 
-        kernels.pruned_head_topk_v2(
-            hidden,
+        batch = int(hidden.shape[0]) if hidden.ndim == 2 else 1
+        if batch > self._max_batch:
+            self.ensure_batch(batch)
+        h_in = hidden if hidden.is_contiguous() else hidden.contiguous()
+        mask_in = (
+            None
+            if bitmask is None
+            else (bitmask if bitmask.is_contiguous() else bitmask.contiguous())
+        )
+        kernels.pruned_head(
+            h_in,
             self._head[0],
             head_scales=self._scales[0] if self._scales else None,
             head_zeros=self._zeros[0] if self._zeros else None,
@@ -591,21 +853,181 @@ class PrunedHead(nn.Module):
             meta234=self.meta234,
             basis=self.basis,
             mean=self.mean,
+            tier0_rows=self.tier0_rows,
+            token_bitmask=mask_in,
             work=self.work,
             state=self.state,
             out_ids=out_ids,
             out_vals=out_vals,
+            batch=batch,
             vocab=self.vocab_size,
             dim=self.hidden_size,
             rank=_RANK,
             top_k=k,
+            out_width=k,
             weight_format=int(self.weight_format),
             group_size=self.group_size,
             zp_offset=self.zp_offset,
             global_scale=self.global_scale,
-            plane0_tiled=self._plane0_tiled,
+            planes_tiled=self._planes_tiled,
+            use_rht=self._use_rht,
+            force_s8=force_s8,
             logit_softcap=self.logit_softcap or 0.0,
         )
+
+    def sample_topk(
+        self,
+        hidden: torch.Tensor,
+        batch: SamplingBatch,
+        out: torch.Tensor,
+        *,
+        sampling_ops: SamplingOps,
+        bitmask: torch.Tensor | None = None,
+        k: int = 64,
+        force_s8: bool = False,
+    ) -> None:
+        """Exact canonical Philox-4x32-10 sampling for steps with ``top_k <= 64`` (or greedy).
+
+        Produces bit-exact tokens matching dense ``compute_logits`` + ``Sampler.sample`` for
+        every row whose sampling config is greedy or has ``1 <= top_k <= k <= 64`` (with any
+        ``temperature``, ``top_p``, ``min_p``, and optional ``bitmask``). CUDA-Graph-safe once
+        :meth:`ensure_batch(B, sampling=True)` has been called outside capture.
+        """
+        from ayaka.ops.backends.cuda import kernels
+
+        rows = int(hidden.shape[0])
+        k_eff = min(k, kernels.PRUNED_HEAD_MAX_TOPK, self.vocab_size)
+        if rows > self._max_batch:
+            self.ensure_batch(rows, sampling=True)
+        s_ids, s_vals, s_u, s_pos = self._ensure_sample_scratch(rows)
+
+        ids = s_ids[:rows] if int(s_ids.shape[1]) == k_eff else s_ids[:rows, :k_eff].contiguous()
+        vals = (
+            s_vals[:rows] if int(s_vals.shape[1]) == k_eff else s_vals[:rows, :k_eff].contiguous()
+        )
+        u = s_u[:rows]
+        pos = s_pos[:rows]
+
+        self.topk(hidden, k_eff, ids, vals, bitmask=bitmask, force_s8=force_s8)
+        # Sort the k_eff <= 64 pairs by vocab_id ascending so any canonical tie-break on
+        # column index inside sampling_ops.sample matches full-vocab canonical vocab_id order.
+        perm_ids, order = torch.sort(ids, dim=-1)
+        perm_vals = torch.gather(vals, 1, order)
+        sampling_ops.uniform(
+            batch.seeds, batch.positions, batch.sequences, u, stream=DrawStream.PICK
+        )
+        sampling_ops.sample(
+            perm_vals,
+            batch.temperature,
+            batch.top_k,
+            batch.top_p,
+            batch.min_p,
+            u,
+            pos,
+        )
+        out.copy_(torch.gather(perm_ids, 1, pos.unsqueeze(1)).squeeze(1))
+
+    def sample_minp(
+        self,
+        hidden: torch.Tensor,
+        batch: SamplingBatch,
+        out: torch.Tensor,
+        *,
+        sampling_ops: SamplingOps,
+        bitmask: torch.Tensor | None = None,
+        force_s8: bool = False,
+    ) -> bool:
+        """Exact canonical sampling for ``top_k == 0, top_p >= 1.0, min_p > 0`` rows.
+
+        Returns ``True`` if every row fit within the ``512``-candidate fast path (``out`` is
+        populated bit-exact with dense sampling), or ``False`` if any row overflowed so the
+        caller should run the dense logits + canonical histogram sampler instead.
+        """
+        from ayaka.ops.backends.cuda import kernels
+
+        rows = int(hidden.shape[0])
+        if rows > kernels.PRUNED_HEAD_MAX_BATCH:
+            return False
+        if rows > self._max_batch:
+            self.ensure_batch(rows, sampling=True)
+        _, _, s_u, s_pos = self._ensure_sample_scratch(rows)
+        m_ids, m_vals, m_zeros_k, m_ones_p = self._ensure_minp_scratch(rows)
+
+        width = int(m_ids.shape[1])
+        ids = m_ids[:rows]
+        vals = m_vals[:rows]
+        h_in = hidden if hidden.is_contiguous() else hidden.contiguous()
+        mask_in = (
+            None
+            if bitmask is None
+            else (bitmask if bitmask.is_contiguous() else bitmask.contiguous())
+        )
+        temp_in = (
+            batch.temperature
+            if batch.temperature.is_contiguous()
+            else batch.temperature.contiguous()
+        )
+        minp_in = batch.min_p if batch.min_p.is_contiguous() else batch.min_p.contiguous()
+
+        kernels.pruned_head(
+            h_in,
+            self._head[0],
+            head_scales=self._scales[0] if self._scales else None,
+            head_zeros=self._zeros[0] if self._zeros else None,
+            plane0=self.plane0,
+            plane1=self.plane1,
+            plane2=self.plane2,
+            plane3=self.plane3,
+            coords=self.coords,
+            meta1=self.meta1,
+            meta234=self.meta234,
+            basis=self.basis,
+            mean=self.mean,
+            tier0_rows=self.tier0_rows,
+            token_bitmask=mask_in,
+            temperature=temp_in,
+            min_p=minp_in,
+            work=self.work,
+            state=self.state,
+            out_ids=ids,
+            out_vals=vals,
+            batch=rows,
+            vocab=self.vocab_size,
+            dim=self.hidden_size,
+            rank=_RANK,
+            top_k=0,
+            out_width=width,
+            weight_format=int(self.weight_format),
+            group_size=self.group_size,
+            zp_offset=self.zp_offset,
+            global_scale=self.global_scale,
+            planes_tiled=self._planes_tiled,
+            use_rht=self._use_rht,
+            force_s8=force_s8,
+            logit_softcap=self.logit_softcap or 0.0,
+        )
+        stride = kernels.PRUNED_HEAD_ROW_STATE_BYTES // 4
+        if bool((self.state.view(-1, stride)[:rows, 13] != 0).any().item()):
+            return False
+
+        u = s_u[:rows]
+        pos = s_pos[:rows]
+        perm_ids, order = torch.sort(ids, dim=-1)
+        perm_vals = torch.gather(vals, 1, order)
+        sampling_ops.uniform(
+            batch.seeds, batch.positions, batch.sequences, u, stream=DrawStream.PICK
+        )
+        sampling_ops.sample(
+            perm_vals,
+            temp_in,
+            m_zeros_k[:rows],
+            m_ones_p[:rows],
+            minp_in,
+            u,
+            pos,
+        )
+        out.copy_(torch.gather(perm_ids, 1, pos.unsqueeze(1)).squeeze(1))
+        return True
 
 
 def _norms(rows: torch.Tensor) -> torch.Tensor:
