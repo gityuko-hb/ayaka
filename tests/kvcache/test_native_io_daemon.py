@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import ctypes
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -188,6 +188,190 @@ def test_native_io_daemon_cuda_graph_replays_and_coalesced_reads(tmp_path: Path)
         assert db2_err != 0
         assert daemon.stats().total_errors == 1
         assert daemon.bg_inflight() == 0
+    finally:
+        daemon.close()
+        ring.close()
+
+
+@pytest.mark.unit
+def test_native_io_daemon_verify_crc_binding_and_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NativeIoDaemon forwards verify_crc to C ABI and refuses silent ignore on old libraries."""
+    import ayaka.kvcache.io_link as io_link_mod
+
+    class _FakeRing:
+        host_ptr = 0x1000
+        total_bytes = 65536
+        slot_bytes = 8192
+
+    calls: list[int] = []
+    destroyed: list[int] = []
+
+    class _FakeLib:
+        def ayaka_io_daemon_create(
+            self,
+            _path: bytes,
+            _total: ctypes.c_uint64,
+            _qd: ctypes.c_uint32,
+            _layers: ctypes.c_int32,
+            _rptr: ctypes.c_void_p,
+            _rbytes: ctypes.c_uint64,
+            _rslot: ctypes.c_uint32,
+            _pin: ctypes.c_int32,
+            handle_out: Any,
+        ) -> int:
+            ctypes.cast(handle_out, ctypes.POINTER(ctypes.c_void_p))[0] = 0xCAFE
+            return 0
+
+        def ayaka_io_daemon_get_ptrs(
+            self,
+            _h: ctypes.c_void_p,
+            _db_h: object,
+            _db_d: object,
+            _cmd_h: object,
+            _cmd_d: object,
+        ) -> int:
+            return 0
+
+        def ayaka_io_daemon_set_verify_crc(
+            self, _h: ctypes.c_void_p, enabled: ctypes.c_int32
+        ) -> int:
+            calls.append(int(enabled.value))
+            return 0
+
+        def ayaka_io_daemon_destroy(self, _h: ctypes.c_void_p) -> int:
+            destroyed.append(1)
+            return 0
+
+    monkeypatch.setattr(io_link_mod, "_bind_arena_io", lambda: _FakeLib())
+    daemon = NativeIoDaemon(
+        tmp_path / "fake.arena",
+        total_bytes=65536,
+        num_layers=2,
+        ring=_FakeRing(),  # type: ignore[arg-type]
+        verify_crc=True,
+    )
+    try:
+        assert daemon.verify_crc is True
+        assert calls == [1]
+        daemon.set_verify_crc(False)
+        assert daemon.verify_crc is False
+        assert calls == [1, 0]
+    finally:
+        daemon.close()
+    assert destroyed == [1]
+
+    class _OldFakeLib(_FakeLib):
+        ayaka_io_daemon_set_verify_crc = None  # type: ignore[assignment]
+
+    monkeypatch.setattr(io_link_mod, "_bind_arena_io", lambda: _OldFakeLib())
+    # Default verify_crc=False stays compatible with older native libraries.
+    d_off = NativeIoDaemon(
+        tmp_path / "old_off.arena",
+        total_bytes=65536,
+        num_layers=2,
+        ring=_FakeRing(),  # type: ignore[arg-type]
+        verify_crc=False,
+    )
+    try:
+        assert d_off.verify_crc is False
+    finally:
+        d_off.close()
+
+    # Enabling verify_crc=True on an older library must fail loudly and clean up its handle.
+    destroyed.clear()
+    with pytest.raises(RuntimeError, match="ayaka_io_daemon_set_verify_crc"):
+        NativeIoDaemon(
+            tmp_path / "old_on.arena",
+            total_bytes=65536,
+            num_layers=2,
+            ring=_FakeRing(),  # type: ignore[arg-type]
+            verify_crc=True,
+        )
+    assert destroyed == [1]
+
+
+@pytest.mark.gpu
+def test_native_io_daemon_live_read_verify_crc_detects_corruption(tmp_path: Path) -> None:
+    """verify_crc=True catches 1-bit payload corruption on live daemon reads (-74 / -EBADMSG)."""
+    torch = pytest.importorskip("torch")
+    from ayaka.memory.pinned_ring import ZeroBouncePinnedRing
+
+    if not torch.cuda.is_available() or load_native_kernels() is None:
+        pytest.skip("CUDA or native library unavailable")
+
+    slot_bytes = 8192
+    num_slots = 8
+    arena_path = tmp_path / "crc_live.arena"
+    ring = ZeroBouncePinnedRing(num_slots=num_slots, slot_bytes=slot_bytes, register_cuda=True)
+    daemon = NativeIoDaemon(
+        arena_path,
+        total_bytes=4 * 1024 * 1024,
+        num_layers=2,
+        ring=ring,
+        queue_depth=64,
+        verify_crc=True,
+    )
+    try:
+        ring_view = ring.buffer.view(num_slots, slot_bytes)
+        payload_len = 6848
+        for idx in range(2):
+            page = bytearray(slot_bytes)
+            payload = bytes(((idx + 1) * 53 + j) & 0xFF for j in range(payload_len))
+            page[:payload_len] = payload
+            pack_superpage_footer(
+                page,
+                payload_len=payload_len,
+                digest16=blake2b_16(payload),
+                codec_ver=2,
+                flags=0x24,
+            )
+            ring_view[idx].copy_(torch.frombuffer(page, dtype=torch.uint8))
+            assert daemon.enqueue_bg_write(idx * slot_bytes, idx * slot_bytes, slot_bytes)
+        assert daemon.drain_bg_writes(timeout_ms=5000)
+
+        stream = torch.cuda.Stream()
+
+        def read_page(arena_page_idx: int, dst_slot: int) -> int:
+            cmd_ptr = daemon.cmd_host_ptr(0)
+            ctypes.c_uint32.from_address(cmd_ptr + 0).value = 1
+            ctypes.c_uint32.from_address(cmd_ptr + 4).value = slot_bytes
+            ctypes.c_uint64.from_address(cmd_ptr + 8).value = arena_page_idx * slot_bytes
+            ctypes.c_uint32.from_address(cmd_ptr + 8 + 512 * 8).value = dst_slot
+            with torch.cuda.stream(stream):
+                daemon.wake()
+                daemon.stream_signal_req(0, int(stream.cuda_stream))
+                daemon.stream_wait_and_rearm(0, int(stream.cuda_stream))
+            stream.synchronize()
+            raw_err = ctypes.c_uint32.from_address(daemon.doorbells_host_ptr + 8).value
+            return ctypes.c_int32(raw_err).value
+
+        # 1. Valid SuperPageV2 passes live CRC32C check with 0 errors.
+        assert read_page(0, 4) == 0
+        assert read_page(1, 5) == 0
+        assert daemon.stats().total_errors == 0
+
+        # 2. Flip 1 bit in page 0 on disk.
+        with arena_path.open("r+b") as fh:
+            fh.seek(1234)
+            orig = fh.read(1)
+            fh.seek(1234)
+            fh.write(bytes([orig[0] ^ 0x01]))
+
+        # 3. With verify_crc=False, live read skips CRC32C and reports 0 errors.
+        daemon.set_verify_crc(False)
+        assert read_page(0, 4) == 0
+        assert daemon.stats().total_errors == 0
+
+        # 4. With verify_crc=True, live read catches the 1-bit corruption (-EBADMSG = -74).
+        daemon.set_verify_crc(True)
+        assert read_page(0, 4) == -74
+        assert daemon.stats().total_errors == 1
+
+        # 5. Clean page 1 still reads cleanly with 0 additional errors.
+        assert read_page(1, 5) == 0
+        assert daemon.stats().total_errors == 1
     finally:
         daemon.close()
         ring.close()

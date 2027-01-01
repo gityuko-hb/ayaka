@@ -271,6 +271,9 @@ def _bind_arena_io() -> ctypes.CDLL | None:
         lib.ayaka_io_daemon_destroy.restype = i32
         lib.ayaka_io_daemon_wake.argtypes = [vp]
         lib.ayaka_io_daemon_wake.restype = i32
+        if hasattr(lib, "ayaka_io_daemon_set_verify_crc"):
+            lib.ayaka_io_daemon_set_verify_crc.argtypes = [vp, i32]
+            lib.ayaka_io_daemon_set_verify_crc.restype = i32
         lib.ayaka_io_daemon_get_ptrs.argtypes = [
             vp,
             ctypes.POINTER(vp),
@@ -976,6 +979,8 @@ class NativeIoDaemon:
     REQ_FLAG_OFFSET: Final[int] = 0
     #: Byte offset of ``done_flag`` inside ``AyakaLayerDoorbell``.
     DONE_FLAG_OFFSET: Final[int] = 4
+    #: Byte offset of ``error_code`` inside ``AyakaLayerDoorbell``.
+    ERROR_CODE_OFFSET: Final[int] = 8
 
     def __init__(
         self,
@@ -986,6 +991,7 @@ class NativeIoDaemon:
         ring: ZeroBouncePinnedRing,
         queue_depth: int = 256,
         pin_core: int = -1,
+        verify_crc: bool = False,
     ) -> None:
         require_int(total_bytes, "total_bytes", minimum=ARENA_PAGE_BYTES)
         require_int(num_layers, "num_layers", minimum=1)
@@ -1030,6 +1036,35 @@ class NativeIoDaemon:
         self.doorbells_dev_ptr: int = int(db_d.value)
         self.cmds_host_ptr: int = int(cmd_h.value or 0)
         self.cmds_dev_ptr: int = int(cmd_d.value)
+        self._verify_crc: bool = False
+        try:
+            self.set_verify_crc(bool(verify_crc))
+        except BaseException:
+            self.close()
+            raise
+
+    @property
+    def verify_crc(self) -> bool:
+        """Whether live reads verify SuperPageV2 footers with hardware CRC32C."""
+        return self._verify_crc
+
+    def set_verify_crc(self, enabled: bool) -> None:
+        """Enable or disable live-read SuperPageV2 footer + CRC32C verification."""
+        flag = bool(enabled)
+        if self._handle is None:
+            raise RuntimeError("NativeIoDaemon is closed")
+        setter = getattr(self._lib, "ayaka_io_daemon_set_verify_crc", None)
+        if setter is None:
+            if flag:
+                raise RuntimeError(
+                    "loaded native library lacks ayaka_io_daemon_set_verify_crc; rebuild csrc/"
+                )
+            self._verify_crc = False
+            return
+        rc = int(setter(self._handle, ctypes.c_int32(1 if flag else 0)))
+        if rc != 0:
+            raise RuntimeError(f"ayaka_io_daemon_set_verify_crc failed with status {rc}")
+        self._verify_crc = flag
 
     @property
     def backend(self) -> str:
@@ -1045,6 +1080,20 @@ class NativeIoDaemon:
         return (
             self.doorbells_dev_ptr + layer_id * self.DOORBELL_STRIDE_BYTES + self.DONE_FLAG_OFFSET
         )
+
+    def error_code_dev_ptr(self, layer_id: int) -> int:
+        return (
+            self.doorbells_dev_ptr + layer_id * self.DOORBELL_STRIDE_BYTES + self.ERROR_CODE_OFFSET
+        )
+
+    def doorbell_error_code(self, layer_id: int) -> int:
+        """Read the signed ``error_code`` from pinned UVA ``AyakaLayerDoorbell[layer_id]``."""
+        if self._handle is None or self.doorbells_host_ptr == 0:
+            return 0
+        raw = ctypes.c_uint32.from_address(
+            self.doorbells_host_ptr + layer_id * self.DOORBELL_STRIDE_BYTES + self.ERROR_CODE_OFFSET
+        ).value
+        return int(ctypes.c_int32(raw).value)
 
     def cmd_dev_ptr(self, layer_id: int) -> int:
         return self.cmds_dev_ptr + layer_id * self.CMD_STRIDE_BYTES

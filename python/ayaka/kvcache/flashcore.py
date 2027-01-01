@@ -321,6 +321,7 @@ class FlashCorePager:
             ring=self._ring,
             queue_depth=queue_depth,
             pin_core=pin_core,
+            verify_crc=self._verify_crc,
         )
 
         # Arena append-only circular cursor & per-layer BLAKE2b Seal-Once dedup index
@@ -501,6 +502,11 @@ class FlashCorePager:
     @property
     def max_persistent_blocks(self) -> int:
         return self._max_persistent_blocks
+
+    @property
+    def verify_crc(self) -> bool:
+        """Whether live SuperPageV2 reads verify hardware CRC32C footers."""
+        return self._verify_crc
 
     def is_paged_layer(self, layer_id: int) -> bool:
         """Return True iff ``layer_id`` is actively paged with a valid ``L - d`` trigger."""
@@ -727,15 +733,22 @@ class FlashCorePager:
                 ctypes.c_uint64.from_address(cmd_addr + 8 + i * 8).value = off
                 ctypes.c_uint32.from_address(cmd_addr + 8 + 4096 + i * 4).value = i
             stream = int(torch.cuda.current_stream(self._device).cuda_stream)
-            torch.cuda.synchronize(self._device)
-            t0 = time.perf_counter()
-            iters = 4
-            for _ in range(iters):
-                self._daemon.stream_signal_req(0, stream)
-                self._daemon.stream_wait_and_rearm(0, stream)
-            torch.cuda.synchronize(self._device)
-            elapsed = max(time.perf_counter() - t0, 1e-6)
-            measured_bw_bytes_s = (iters * n_probe * self._superpage_bytes) / elapsed
+            restore_crc = self._verify_crc
+            if restore_crc:
+                self._daemon.set_verify_crc(False)
+            try:
+                torch.cuda.synchronize(self._device)
+                t0 = time.perf_counter()
+                iters = 4
+                for _ in range(iters):
+                    self._daemon.stream_signal_req(0, stream)
+                    self._daemon.stream_wait_and_rearm(0, stream)
+                torch.cuda.synchronize(self._device)
+                elapsed = max(time.perf_counter() - t0, 1e-6)
+                measured_bw_bytes_s = (iters * n_probe * self._superpage_bytes) / elapsed
+            finally:
+                if restore_crc:
+                    self._daemon.set_verify_crc(True)
 
         eff_bw = min(measured_bw_bytes_s, pcie_bw_gbps * 1e9)
         for li in range(self._num_pool_layers):
@@ -938,8 +951,19 @@ class FlashCorePager:
         k_top = min(self._top_k_blocks if top_k is None else top_k, self._max_cands)
 
         # 1. Wait for NativeIoDaemon done_flag == 1 (0% SM spin) and re-arm to 0
-        stream_ptr = int(torch.cuda.current_stream(self._device).cuda_stream)
+        cur_stream = torch.cuda.current_stream(self._device)
+        stream_ptr = int(cur_stream.cuda_stream)
         self._daemon.stream_wait_and_rearm(pool_idx, stream_ptr)
+        capturing = bool(torch.cuda.is_current_stream_capturing())
+        if self._verify_crc and not capturing:
+            # In eager mode with CRC verification enabled, fail fast before corrupt cold pages
+            # can enter attention or be promoted back into HBM cache.
+            cur_stream.synchronize()
+            err = self._daemon.doorbell_error_code(pool_idx)
+            if err != 0:
+                raise RuntimeError(
+                    f"FlashCore live NVMe read failed on layer {pool_idx} (error_code={err})"
+                )
 
         # 2. Rotate real post-RoPE query + exact pre-RHT subspace norms for In-Cache Reselection
         if num_heads != self._idx_heads:
@@ -1002,6 +1026,14 @@ class FlashCorePager:
             q_rope_norm=q_rn,
             q_nope_norm=q_nn,
         )
+        if self._verify_crc and capturing:
+            # Under CUDA graph capture/replay, zero cold_counts and promo_counts on-device if
+            # the daemon flagged a CRC or I/O error so corrupt pages are neither read nor cached.
+            cuda_kernels.flashcore_guard_io_error(
+                self._daemon.error_code_dev_ptr(pool_idx),
+                cold_counts,
+                promo_counts,
+            )
 
         # 3. Hot/Warm HBM Attention exporting exact (out_m, out_l)
         hot_m, hot_l = self._ensure_hot_ml_buffers(batch, num_heads)
@@ -1160,6 +1192,20 @@ class FlashCorePager:
             )
 
         return _hook
+
+    def check_io_errors(self) -> None:
+        """Raise ``RuntimeError`` if any paged layer doorbell recorded a live I/O or CRC error.
+
+        Intended for callers that run :meth:`attend_layer` inside a CUDA graph (where eager host
+        synchronization is disallowed): invoke after step/graph synchronization to fail fast.
+        """
+        for lid in self._schedule.paged_layers:
+            pool_idx = self._schedule.layer_to_pool_idx[lid]
+            err = self._daemon.doorbell_error_code(pool_idx)
+            if err != 0:
+                raise RuntimeError(
+                    f"FlashCore live NVMe read failed on layer {pool_idx} (error_code={err})"
+                )
 
     def stats(self) -> FlashCoreStats:
         """Return live pager, controller, and native I/O daemon telemetry."""

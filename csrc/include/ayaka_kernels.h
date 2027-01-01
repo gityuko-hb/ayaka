@@ -1339,6 +1339,16 @@ AYAKA_API int32_t ayaka_flashcore_promote_uva_slots(
     void* stream
 );
 
+/* CUDA-Graph-safe guard: if pinned UVA doorbell error_code != 0, zero cold_counts and promo_counts
+ * so corrupted NVMe SuperPages cannot enter cold attention or be promoted into HBM cache. */
+AYAKA_API int32_t ayaka_flashcore_guard_io_error(
+    uint64_t doorbell_error_dev_ptr,
+    int32_t* cold_counts,
+    int32_t* promo_counts,
+    int32_t batch,
+    void* stream
+);
+
 /* Breakthrough 1: Zero-HBM 4 KiB Super-Page LUT-3 linear path (pinned UVA slab -> SMEM). */
 AYAKA_API int32_t ayaka_lut3_superpage_linear(
     const void* x,
