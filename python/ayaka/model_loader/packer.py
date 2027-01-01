@@ -388,7 +388,7 @@ def _verify_mapped_entries(aypk: AypkFile, entries: list[AypkTensorEntry]) -> No
     """Verify CRC32 of mapped entries in parallel over positioned reads."""
     if not aypk.has_checksums or not entries:
         return
-    with ShardFile(aypk.path, size=aypk.size) as file:
+    with ShardFile(aypk.path, size=aypk.size, mtime_ns=aypk.mtime_ns) as file:
 
         def check(entry: AypkTensorEntry, buffer: torch.Tensor) -> None:
             checksum = 0
@@ -615,7 +615,13 @@ def _fill_from_aypk(
 
     copy_bytes = sum(entry.nbytes for entry, _ in copies)
     use_direct, drop_cache = resolve_direct_io(direct_io, copy_bytes)
-    with ShardFile(aypk.path, size=aypk.size, direct=use_direct, drop_cache=drop_cache) as file:
+    with ShardFile(
+        aypk.path,
+        size=aypk.size,
+        mtime_ns=aypk.mtime_ns,
+        direct=use_direct,
+        drop_cache=drop_cache,
+    ) as file:
 
         def copy(item: tuple[AypkTensorEntry, torch.Tensor | None], buffer: torch.Tensor) -> None:
             entry, target = item
