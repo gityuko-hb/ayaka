@@ -92,6 +92,7 @@ __all__ = [
     "mxfp4_gemm",
     "mxfp4_indexed_moe",
     "mxfp4_routed_linear",
+    "mxfp4_w4a4_gemm",
     "mxfp8_inkling_moe",
     "nvfp4_gemm",
     "nvfp4_indexed_moe",
@@ -997,6 +998,11 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
     if hasattr(lib, "ayaka_mxfp4_gemm"):
         lib.ayaka_mxfp4_gemm.argtypes = [c_vp] * 4 + [c_i32] * 4 + [c_vp]
         lib.ayaka_mxfp4_gemm.restype = c_i32
+    if hasattr(lib, "ayaka_mxfp4_w4a4_gemm"):
+        lib.ayaka_mxfp4_w4a4_scratch_bytes.argtypes = [c_i32] * 2
+        lib.ayaka_mxfp4_w4a4_scratch_bytes.restype = c_i64
+        lib.ayaka_mxfp4_w4a4_gemm.argtypes = [c_vp] * 4 + [c_i32] * 4 + [c_vp] * 2
+        lib.ayaka_mxfp4_w4a4_gemm.restype = c_i32
     if hasattr(lib, "ayaka_mxfp4_routed_linear"):
         lib.ayaka_mxfp4_routed_linear.argtypes = [c_vp] * 4 + [c_i32] * 4 + [c_vp]
         lib.ayaka_mxfp4_routed_linear.restype = c_i32
@@ -3079,18 +3085,8 @@ def sealkv_paged_ragged_attention(
         raise BackendError(f"{name} failed with status {rc}")
 
 
-def mxfp4_gemm(x: Tensor, blocks: Tensor, scales: Tensor, out: Tensor) -> bool:
-    """Fused E2M1 plus UE8M0 load. Return False when fallback is needed."""
-    lib = _load_library()
+def _check_mxfp4(x: Tensor, blocks: Tensor, scales: Tensor, out: Tensor) -> None:
     torch = require_torch(capability="ops.cuda")
-    if (
-        lib is None
-        or not hasattr(lib, "ayaka_mxfp4_gemm")
-        or not x.is_cuda
-        or torch.cuda.get_device_capability(x.device)[0] < 8
-        or x.data_ptr() % 16
-    ):
-        return False
     if x.ndim != 2 or blocks.ndim != 3 or x.size(1) % 32:
         raise ValueError("invalid MXFP4 matrices")
     m, k = x.shape
@@ -3107,12 +3103,63 @@ def mxfp4_gemm(x: Tensor, blocks: Tensor, scales: Tensor, out: Tensor) -> bool:
         or any(a.device != x.device or not a.is_contiguous() for a in args)
     ):
         raise ValueError("invalid MXFP4 tensors")
+
+
+def mxfp4_gemm(x: Tensor, blocks: Tensor, scales: Tensor, out: Tensor) -> bool:
+    """Fused E2M1 plus UE8M0 load. Return False when fallback is needed."""
+    lib = _load_library()
+    torch = require_torch(capability="ops.cuda")
+    if (
+        lib is None
+        or not hasattr(lib, "ayaka_mxfp4_gemm")
+        or not x.is_cuda
+        or torch.cuda.get_device_capability(x.device)[0] < 8
+        or x.data_ptr() % 16
+    ):
+        return False
+    _check_mxfp4(x, blocks, scales, out)
+    m, k = x.shape
+    n = blocks.size(0)
+    args = (x, blocks, scales, out)
     with torch.cuda.device(x.device):
         rc = _launch_product(
             lib, "ayaka_mxfp4_gemm", x, n, *(a.data_ptr() for a in args), m, n, k, _dtype_code(x)
         )
     if rc:
         raise BackendError(f"MXFP4 GEMM failed with status {rc}")
+    return True
+
+
+def mxfp4_w4a4_gemm(x: Tensor, blocks: Tensor, scales: Tensor, out: Tensor) -> bool:
+    """The product of :func:`mxfp4_gemm` with ``x`` rounded to MXFP4 as well.
+
+    It equals the product with :func:`~ayaka.weights.mxfp4.quantize_mxfp4` of ``x``, which has 3
+    significant bits per value: other results than W4A16, so only a caller that asked for it may
+    use it. SM 12.0 has an instruction for it. On other GPUs it is slower than :func:`mxfp4_gemm`.
+    """
+    lib = _load_library()
+    torch = require_torch(capability="ops.cuda")
+    if (
+        lib is None
+        or not hasattr(lib, "ayaka_mxfp4_w4a4_gemm")
+        or not x.is_cuda
+        or torch.cuda.get_device_capability(x.device)[0] < 8
+        or blocks.data_ptr() % 16
+    ):
+        return False
+    _check_mxfp4(x, blocks, scales, out)
+    m, k = x.shape
+    scratch = x.new_empty(
+        (max(int(lib.ayaka_mxfp4_w4a4_scratch_bytes(m, k)), 1),), dtype=torch.uint8
+    )
+    with torch.cuda.device(x.device):
+        rc = lib.ayaka_mxfp4_w4a4_gemm(
+            *(a.data_ptr() for a in (x, blocks, scales, out)),
+            *(m, blocks.size(0), k, _dtype_code(x)),
+            *(scratch.data_ptr(), _current_stream_ptr(x)),
+        )
+    if rc:
+        raise BackendError(f"MXFP4 W4A4 GEMM failed with status {rc}")
     return True
 
 

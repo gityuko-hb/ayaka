@@ -2114,6 +2114,15 @@ AYAKA_API int32_t ayaka_mxfp4_gemm_ex(
     const void* x, const uint8_t* blocks, const uint8_t* scales, void* out,
     int32_t m, int32_t n, int32_t k, int32_t dtype, void* workspace, int64_t workspace_bytes, void* stream
 );
+/* The product of ayaka_mxfp4_gemm with activations rounded to MXFP4 too (W4A4): for every 32 of a row a power of two, and
+ * 3 significant bits for each. It is less exact, so nothing but a request of the caller may choose it. SM 12.0 multiplies
+ * two such matrices in one instruction; the others compute the same with 16-bit products and gain nothing.
+ * scratch takes ayaka_mxfp4_w4a4_scratch_bytes(m, k) bytes, aligned to 16. */
+AYAKA_API int64_t ayaka_mxfp4_w4a4_scratch_bytes(int32_t m, int32_t k);
+AYAKA_API int32_t ayaka_mxfp4_w4a4_gemm(
+    const void* x, const uint8_t* blocks, const uint8_t* scales, void* y,
+    int32_t m, int32_t n, int32_t k, int32_t dtype, void* scratch, void* stream
+);
 AYAKA_API int32_t ayaka_lut2_4d_gemm_ex(
     const void* x, const uint8_t* codes, const void* scales, const void* table,
     void* out, int32_t m, int32_t n, int32_t k, int32_t group, int32_t dtype, void* workspace, int64_t workspace_bytes, void* stream

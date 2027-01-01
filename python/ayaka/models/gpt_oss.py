@@ -9,6 +9,7 @@ from torch import nn
 from torch.nn import functional
 
 from ayaka.core.errors import ModelLoadError
+from ayaka.core.types import ForwardMode
 from ayaka.kvcache.storage.spec import KVGroup, KVSpec
 from ayaka.layers.attention.dense import Attention
 from ayaka.layers.embedding.token import LMHead, TokenEmbedding
@@ -151,7 +152,9 @@ class _GptOssExperts(nn.Module):
             requires_grad=False,
         )
 
-    def _gate_up_linear(self, x: torch.Tensor, expert_idx: int | torch.Tensor) -> torch.Tensor:
+    def _gate_up_linear(
+        self, x: torch.Tensor, expert_idx: int | torch.Tensor, *, allow_w4a4: bool = False
+    ) -> torch.Tensor:
         if self.mxfp4:
             if self.native_mxfp4 and x.is_cuda:
                 return (
@@ -160,6 +163,7 @@ class _GptOssExperts(nn.Module):
                         self.gate_up_proj_blocks[expert_idx],
                         self.gate_up_proj_scales[expert_idx],
                         native=True,
+                        allow_w4a4=allow_w4a4,
                     )
                     + self.gate_up_proj_bias[expert_idx]
                 )
@@ -178,7 +182,9 @@ class _GptOssExperts(nn.Module):
             return x @ w + bias
         return torch.einsum("rkd,rkdo->rko", x, w) + bias
 
-    def _down_linear(self, x: torch.Tensor, expert_idx: int | torch.Tensor) -> torch.Tensor:
+    def _down_linear(
+        self, x: torch.Tensor, expert_idx: int | torch.Tensor, *, allow_w4a4: bool = False
+    ) -> torch.Tensor:
         if self.mxfp4:
             if self.native_mxfp4 and x.is_cuda:
                 return (
@@ -187,6 +193,7 @@ class _GptOssExperts(nn.Module):
                         self.down_proj_blocks[expert_idx],
                         self.down_proj_scales[expert_idx],
                         native=True,
+                        allow_w4a4=allow_w4a4,
                     )
                     + self.down_proj_bias[expert_idx]
                 )
@@ -210,6 +217,8 @@ class _GptOssExperts(nn.Module):
         hidden: torch.Tensor,
         router_indices: torch.Tensor,
         routing_weights: torch.Tensor,
+        *,
+        allow_w4a4: bool = False,
     ) -> torch.Tensor:
         rows = hidden.shape[0]
         if rows == 0:
@@ -243,9 +252,9 @@ class _GptOssExperts(nn.Module):
                 continue
             top_k_pos, token_idx = torch.where(expert_mask[expert_idx])
             current_state = hidden[token_idx]
-            gate_up = self._gate_up_linear(current_state, expert_idx)
+            gate_up = self._gate_up_linear(current_state, expert_idx, allow_w4a4=allow_w4a4)
             gated = _gpt_oss_swiglu(gate_up, alpha=self.alpha, limit=self.limit)
-            out = self._down_linear(gated, expert_idx)
+            out = self._down_linear(gated, expert_idx, allow_w4a4=allow_w4a4)
             weighted = out * routing_weights[token_idx, top_k_pos, None]
             next_states.index_add_(0, token_idx, weighted.to(hidden.dtype))
         return next_states
@@ -282,11 +291,11 @@ class _GptOssMoE(nn.Module):
             device=device,
         )
 
-    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+    def forward(self, hidden: torch.Tensor, *, allow_w4a4: bool = False) -> torch.Tensor:
         logits = self.router(hidden)
         top_vals, top_idx = torch.topk(logits, self.top_k, dim=-1)
         weights = functional.softmax(top_vals, dim=-1, dtype=top_vals.dtype)
-        return self.experts(hidden, top_idx, weights)
+        return self.experts(hidden, top_idx, weights, allow_w4a4=allow_w4a4)
 
 
 class _GptOssBlock(nn.Module):
@@ -338,7 +347,10 @@ class _GptOssBlock(nn.Module):
             h = x
         h = self.attn(h, context)
         self.post_attention_layernorm.fused_add(h, residual)
-        return self.mlp(h), residual
+        # Only quantize activations to MXFP4 (W4A4) on pure PREFILL steps; keep W4A16 on
+        # DECODE, VERIFY, and MIXED regardless of batch size so accuracy never depends on batching.
+        allow_w4a4 = context.attention.mode is ForwardMode.PREFILL
+        return self.mlp(h, allow_w4a4=allow_w4a4), residual
 
 
 class GptOssForCausalLM(CausalLM):
@@ -405,6 +417,8 @@ class GptOssForCausalLM(CausalLM):
         )
         if mxfp4 and self.embed_tokens.weight.device.type != "meta":
             mxfp4_lut(self.embed_tokens.weight.device, torch_dtype)
+        if mxfp4 and "cuda" in ops.providers.values():
+            self.enable_native_mxfp4(True)
         self.tie_weights()
 
     def initialize_buffers(self) -> None:
