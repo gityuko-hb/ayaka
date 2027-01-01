@@ -2236,44 +2236,24 @@ AYAKA_API int32_t ayaka_fp8_indexed_moe(
     void* stream
 );
 
-/* The greedy token of one BF16 hidden state, from a 4-bit index of a BF16 output head. The token is the
- * one that a dense BF16 product and ayaka_fused_argmax give: exact logits are rounded to BF16, and the
- * smallest id wins a tie. The index is built by ayaka.layers.embedding.pruned.
- * hidden: [dim] BF16. head: [vocab, dim] BF16.
- * codes:  [vocab, dim / 2] two 4-bit codes to a byte, the first in the low bits; 16-byte aligned.
- * coords: [vocab, rank] FP16. rows: [vocab, 4] float32 (16 * step, radius, slack, unused).
- * basis:  [rank, dim] float32. mean: [dim] float32.
- * work:   ayaka_pruned_head_work_floats() float32, 16-byte aligned.
- * state:  AYAKA_PRUNED_HEAD_STATE_BYTES bytes; its int32 at 5 counts the rows that were read in full.
- * dim is a multiple of 32 and rank one of 64. Returns 0, -1 for a bad argument, -3 for a CUDA error.
- */
-#define AYAKA_PRUNED_HEAD_STATE_BYTES 64
+/* Universal multi-precision exact PrunedHead (B = 1..4):
+ *   - 2-Stage Strided Block-RHT (H_256 x 2), adaptive q_int8/q_int16 (H < 4096) or full q_int16 (H >= 4096)
+ *   - Tier-0 hot-vocab exact seed + Stage-3 re-seed + parallel 256-thread finalize
+ *   - Warp-per-row vectorized uint4 Stage-5 verifier (all 9 formats, FP32 bit-exact with float_gemv)
+ *   - Shared lane-swizzled plane0..3 (b1 XOR+POPC on SM80..90a; s8 Tensor Core on SM100/120 Blackwell)
+ *   - Optional llguidance token bitmask fast-path + exact min_p pruning mode (top_k == 0)
+ * state: batch * AYAKA_PRUNED_HEAD_ROW_STATE_BYTES bytes; int32 at offset 5 of each row counts Pass-5 rows. */
 #define AYAKA_PRUNED_HEAD_MAX_TOPK 64
-#define AYAKA_PRUNED_HEAD_V2_STATE_BYTES 640
-AYAKA_API int64_t ayaka_pruned_head_work_floats(int32_t vocab, int32_t dim, int32_t rank);
-AYAKA_API int32_t ayaka_pruned_head_argmax(
-    const void* hidden,
-    const void* head,
-    const uint8_t* codes,
-    const void* coords,
-    const float* rows,
-    const float* basis,
-    const float* mean,
-    float* work,
-    void* state,
-    int64_t* out,
+#define AYAKA_PRUNED_HEAD_MAX_BATCH 4
+#define AYAKA_PRUNED_HEAD_ROW_STATE_BYTES 1024
+#define AYAKA_PRUNED_HEAD_MINP_MAX_CANDS 512
+AYAKA_API int64_t ayaka_pruned_head_work_bytes(
     int32_t vocab,
     int32_t dim,
     int32_t rank,
-    void* stream
+    int32_t max_batch
 );
-
-/* Universal multi-precision exact PrunedHead v2 (bit-planar 1+1+1+1 progressive cascade with
- * Ampere/Ada/Hopper b1 XOR+POPC Tensor Core scan, supporting all 9 AyakaWeightFormat head formats
- * and exact top_k <= 64 with smallest-ID tie-breaking).
- * state: AYAKA_PRUNED_HEAD_V2_STATE_BYTES bytes; its int32 at offset 5 counts Pass-4 exact rows read. */
-AYAKA_API int64_t ayaka_pruned_head_work_bytes_v2(int32_t vocab, int32_t dim, int32_t rank);
-AYAKA_API int32_t ayaka_pruned_head_topk_v2(
+AYAKA_API int32_t ayaka_pruned_head(
     const void* hidden,
     const void* head,
     const void* head_scales,
@@ -2287,21 +2267,30 @@ AYAKA_API int32_t ayaka_pruned_head_topk_v2(
     const float* meta234,
     const float* basis,
     const float* mean,
+    const int32_t* tier0_rows,
+    int32_t num_tier0,
+    const uint32_t* token_bitmask,
+    const float* temperature,
+    const float* min_p,
     void* work,
     void* state,
     int64_t* out_ids,
     float* out_vals,
+    int32_t batch,
     int32_t vocab,
     int32_t dim,
     int32_t rank,
     int32_t top_k,
+    int32_t out_width,
     int32_t weight_format,
     int32_t hidden_dtype,
     int32_t scale_dtype,
     int32_t group_size,
     int32_t zp_offset,
     float global_scale,
-    int32_t plane0_tiled,
+    int32_t planes_tiled,
+    int32_t use_rht,
+    int32_t force_s8,
     float logit_softcap,
     void* stream
 );

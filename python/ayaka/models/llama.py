@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 
     from ayaka.configs.model import ModelConfig
     from ayaka.layers.context import ForwardContext
+    from ayaka.layers.embedding.pruned import PrunedHeadDescriptor
     from ayaka.ops.backend import OpsBackend
     from ayaka.utils.dtypes import DType
     from ayaka.weights.quant import QuantFormat
@@ -301,6 +302,9 @@ class LlamaForCausalLM(CausalLM):
 
     def plain_head_weight(self) -> torch.Tensor | None:
         return self.lm_head.plain_weight()
+
+    def pruned_head_descriptor(self) -> PrunedHeadDescriptor | None:
+        return self.lm_head.pruned_descriptor()
 
 
 def _check_supported(config: ModelConfig) -> None:

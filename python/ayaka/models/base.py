@@ -68,7 +68,7 @@ if TYPE_CHECKING:
     from ayaka.core.multimodal import ImageInput, ImageSpan
     from ayaka.core.types import KVLayoutKind
     from ayaka.layers.context import ForwardContext
-    from ayaka.layers.embedding.pruned import PrunedHead
+    from ayaka.layers.embedding.pruned import PrunedHead, PrunedHeadDescriptor
     from ayaka.layers.quantization.method import QuantMethod
     from ayaka.memory.packed_experts import PackedExpertCache
     from ayaka.memory.placement import WeightRole, WeightUnit
@@ -263,19 +263,33 @@ class CausalLM(nn.Module, ABC):
         """
         return None
 
+    def pruned_head_descriptor(self) -> PrunedHeadDescriptor | None:
+        """Describe this model's output head for :class:`PrunedHead`, or ``None`` if unsupported.
+
+        Defaults to wrapping :meth:`plain_head_weight` and :meth:`plain_head_softcap`; models
+        with an :class:`~ayaka.layers.embedding.token.LMHead` override this to expose quantized
+        heads (such as ``FP8_BLOCK128`` / ``FP8_CHANNEL``) as well.
+        """
+        weight = self.plain_head_weight()
+        if weight is None:
+            return None
+        from ayaka.layers.embedding.pruned import PrunedHeadDescriptor
+
+        return PrunedHeadDescriptor(weight=weight, logit_softcap=self.plain_head_softcap())
+
     def build_pruned_head(self) -> None:
-        """Index the output head for greedy decoding. Call after the weights are loaded.
+        """Index the output head for pruned decoding. Call after the weights are loaded.
 
         Raises:
-            ValueError: If the model has no plain head, or not one that can be indexed.
+            ValueError: If the model has no indexable output head.
             BackendError: If the native kernels do not have the pruned head.
         """
         from ayaka.layers.embedding.pruned import PrunedHead
 
-        weight = self.plain_head_weight()
-        if weight is None:
-            raise ValueError(f"{self.config.architecture} has no plain output head to index")
-        self.pruned_head = PrunedHead(weight, logit_softcap=self.plain_head_softcap())
+        descriptor = self.pruned_head_descriptor()
+        if descriptor is None:
+            raise ValueError(f"{self.config.architecture} has no output head to index")
+        self.pruned_head = PrunedHead.from_descriptor(descriptor)
 
     def tie_weights(self) -> None:
         """Make parameters that share a table the same object again.

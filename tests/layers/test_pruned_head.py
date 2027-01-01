@@ -14,12 +14,18 @@ from ayaka.configs.model_source import ModelSourceConfig  # noqa: E402
 from ayaka.core.errors import ConfigError, UnsupportedFeatureError  # noqa: E402
 from ayaka.engine._plan_helpers import pruned_head_bytes  # noqa: E402
 from ayaka.entrypoints.cli._flags import build_parser  # noqa: E402
-from ayaka.layers.embedding.pruned import PrunedHead  # noqa: E402
+from ayaka.layers.embedding.pruned import PrunedHead, PrunedHeadDescriptor  # noqa: E402
+from ayaka.layers.embedding.token import LMHead  # noqa: E402
+from ayaka.layers.quantization.fp8 import Fp8Method  # noqa: E402
 from ayaka.memory.expert_format import ExpertWeightFormat  # noqa: E402
+from ayaka.models.gpt2 import GPT2LMHeadModel  # noqa: E402
 from ayaka.models.llama import LlamaForCausalLM  # noqa: E402
 from ayaka.ops.backend import load_backend  # noqa: E402
 from ayaka.ops.backends.cuda import kernels  # noqa: E402
+from ayaka.ops.sampling import DrawStream  # noqa: E402
+from ayaka.sampling.batch import SamplingBatch  # noqa: E402
 from ayaka.utils.dtypes import DType  # noqa: E402
+from ayaka.weights.quant import QuantFormat  # noqa: E402
 from llama_support import llama_config  # noqa: E402
 
 
@@ -198,7 +204,7 @@ def test_the_flag_needs_cuda_graphs_with_a_bucket_of_one() -> None:
 
 @pytest.mark.unit
 def test_the_plan_refuses_a_head_it_cannot_index(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(kernels, "has_pruned_head_v2", lambda: True)
+    monkeypatch.setattr(kernels, "has_pruned_head", lambda: True)
 
     def planned(dtype: DType, *, hidden_size: int = 64, wanted: bool = True) -> int:
         ops = load_backend(("torch",), device="cpu", dtype=DType.FP32)
@@ -391,3 +397,343 @@ def test_all_nine_weight_formats_match_dense_topk(
         for row in range(h.shape[0]):
             index.topk(h[row : row + 1], k, out_ids)
             assert out_ids.tolist() == expected[row]
+
+
+@pytest.mark.gpu
+def test_rht_tightens_heavy_tail_outliers_with_zero_soundness_error() -> None:
+    """2-Stage Block-RHT crushes heavy-tail coordinate outliers and keeps bit-exact parity."""
+    gen = torch.Generator("cuda").manual_seed(77)
+    vocab, dim = 16_384, 512
+    g_raw = torch.randn((vocab, dim), generator=gen, device="cuda")
+    chi2 = (
+        torch.randn((vocab, dim, 3), generator=gen, device="cuda").square().sum(-1).clamp_min(0.1)
+    )
+    head = (g_raw / (chi2 / 3.0).sqrt() * 0.025).bfloat16().contiguous()
+    wanted = torch.randint(0, vocab, (4,), generator=gen, device="cuda")
+    hidden = (
+        (torch.randn((4, dim), generator=gen, device="cuda") * 0.35 + 1.8 * head[wanted].float())
+        .bfloat16()
+        .contiguous()
+    )
+
+    idx_rht = PrunedHead(head, use_rht=True, max_batch=4)
+    idx_plain = PrunedHead(head, use_rht=False, max_batch=4)
+    assert idx_rht.use_rht is True
+    assert idx_plain.use_rht is False
+
+    ratio_rht = float(
+        (idx_rht.meta234[:, 6] / idx_rht.meta234[:, 7].clamp_min(1e-8)).median().item()
+    )
+    ratio_plain = float(
+        (idx_plain.meta234[:, 6] / idx_plain.meta234[:, 7].clamp_min(1e-8)).median().item()
+    )
+    assert ratio_rht < ratio_plain * 0.70
+
+    out_ids = torch.empty((4, 64), dtype=torch.int64, device="cuda")
+    idx_rht.topk(hidden, 64, out_ids)
+    expected = _dense_topk(head, hidden, 64)
+    assert [row.tolist() for row in out_ids] == expected
+
+    out_arg = torch.empty(1, dtype=torch.int64, device="cuda")
+    idx_rht.argmax(hidden[:1], out_arg)
+    rht_read = idx_rht.rows_read
+    idx_plain.argmax(hidden[:1], out_arg)
+    plain_read = idx_plain.rows_read
+    assert rht_read < plain_read
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("batch", [1, 2, 3, 4])
+@pytest.mark.parametrize("k", [1, 16, 64])
+def test_blackwell_s8_mma_matches_dense_for_batched_b1_to_b4(batch: int, k: int) -> None:
+    """Blackwell mma_m16n8k32_s8 path (force_s8=True) matches dense on both sharp & flat rows."""
+    head, hidden = _head(4099, 512, seed=400 + batch * 17 + k)
+    # Include both sharp rows and a flat/noisy row that triggers fused23_s8 (surv1 >= vocab/4).
+    mixed = hidden[:batch].clone()
+    mixed[-1] = mixed[-1] * 0.02
+    index = PrunedHead(head, use_rht=True, max_batch=batch)
+    out_ids = torch.empty((batch, k), dtype=torch.int64, device="cuda")
+    out_vals = torch.empty((batch, k), dtype=torch.float32, device="cuda")
+    index.topk(mixed, k, out_ids, out_vals, force_s8=True)
+    expected = _dense_topk(head, mixed, k)
+    assert [row.tolist() for row in out_ids] == expected
+    ref_logits = torch.nn.functional.linear(mixed.float(), head.float()).to(mixed.dtype).float()
+    for b in range(batch):
+        assert torch.equal(out_vals[b], ref_logits[b, out_ids[b]])
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("batch", [1, 2, 3, 4])
+def test_batched_sample_topk_matches_dense_and_cuda_graph(batch: int) -> None:
+    """PrunedHead.sample_topk matches PR #372 canonical sampling bit-exact inside CUDA graphs."""
+    ops = load_backend(("cuda", "torch"), device="cuda", dtype=DType.BF16, cuda_graph=True)
+    head, hidden = _head(4103, 512, seed=500 + batch)
+    index = PrunedHead(head, use_rht=True)
+    index.ensure_batch(batch, sampling=True)
+
+    # Mix greedy row (temperature=0, top_k=0) and stochastic top_k <= 64 rows with top_p & min_p.
+    temps = [0.8, 0.0, 1.1, 0.65][:batch]
+    top_ks = [64, 0, 32, 16][:batch]
+    top_ps = [0.9, 1.0, 0.95, 0.85][:batch]
+    min_ps = [0.05, 0.0, 0.02, 0.0][:batch]
+    sb = SamplingBatch(
+        seeds=torch.tensor([11, 22, 33, 44][:batch], dtype=torch.int64, device="cuda"),
+        positions=torch.tensor([3, 4, 5, 6][:batch], dtype=torch.int64, device="cuda"),
+        sequences=torch.zeros(batch, dtype=torch.int32, device="cuda"),
+        temperature=torch.tensor(temps, dtype=torch.float32, device="cuda"),
+        top_k=torch.tensor(top_ks, dtype=torch.int32, device="cuda"),
+        top_p=torch.tensor(top_ps, dtype=torch.float32, device="cuda"),
+        min_p=torch.tensor(min_ps, dtype=torch.float32, device="cuda"),
+        all_greedy=False,
+    )
+
+    fed = hidden[:batch].clone()
+    out = torch.empty(batch, dtype=torch.int64, device="cuda")
+    # Warmup + capture in CUDA graph
+    for _ in range(2):
+        index.sample_topk(fed, sb, out, sampling_ops=ops.sampling)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        index.sample_topk(fed, sb, out, sampling_ops=ops.sampling)
+
+    u = torch.empty(batch, dtype=torch.float32, device="cuda")
+    ref = torch.empty(batch, dtype=torch.int64, device="cuda")
+    for start in range(0, 16, batch):
+        h_slice = hidden[start : start + batch]
+        if h_slice.shape[0] < batch:
+            break
+        fed.copy_(h_slice)
+        graph.replay()
+        logits = torch.nn.functional.linear(h_slice, head)
+        ops.sampling.uniform(sb.seeds, sb.positions, sb.sequences, u, stream=DrawStream.PICK)
+        ops.sampling.sample(logits, sb.temperature, sb.top_k, sb.top_p, sb.min_p, u, ref)
+        assert out.tolist() == ref.tolist()
+
+
+@pytest.mark.gpu
+def test_llguidance_token_bitmask_fast_path_matches_dense() -> None:
+    """Token bitmask filtering skips disallowed tokens (including all Tier-0 rows & <k allowed)."""
+    ops = load_backend(("cuda", "torch"), device="cuda", dtype=DType.BF16, cuda_graph=True)
+    vocab, dim = 4099, 256
+    head, hidden = _head(vocab, dim, seed=600)
+    index = PrunedHead(head, use_rht=True, max_batch=4)
+    index.ensure_batch(4, sampling=True)
+
+    words = (vocab + 31) // 32
+    masks = torch.zeros((4, words), dtype=torch.int32, device="cuda")
+    # Row 0: mask out ALL Tier-0 rows (0..511), allow only 600..1200
+    for tok in range(600, 1200):
+        masks[0, tok // 32] |= 1 << (tok % 32)
+    # Row 1: allow ONLY 3 tokens (fewer than k=16 / k=64 -> tests -inf padding!)
+    for tok in (777, 1500, 3999):
+        masks[1, tok // 32] |= 1 << (tok % 32)
+    # Row 2: allow even tokens only
+    masks[2] = torch.tensor(0x55555555, dtype=torch.int32, device="cuda")
+    # Row 3: allow only the last word (tail bits >= 4064)
+    for tok in range(4064, vocab):
+        masks[3, tok // 32] |= 1 << (tok % 32)
+
+    h4 = hidden[:4].contiguous()
+    logits_f32 = torch.nn.functional.linear(h4, head).float()
+    ops.sampling.apply_token_bitmask(logits_f32, masks)
+
+    # 1. Masked greedy argmax
+    out_g = torch.empty(4, dtype=torch.int64, device="cuda")
+    ref_g = torch.empty(4, dtype=torch.int64, device="cuda")
+    index.argmax(h4, out_g, bitmask=masks)
+    ops.sampling.argmax(logits_f32, ref_g)
+    assert out_g.tolist() == ref_g.tolist()
+
+    # 2. Masked sample_topk (k <= 64, including row 1 with only 3 allowed tokens!)
+    sb = SamplingBatch(
+        seeds=torch.tensor([1, 2, 3, 4], dtype=torch.int64, device="cuda"),
+        positions=torch.tensor([10, 11, 12, 13], dtype=torch.int64, device="cuda"),
+        sequences=torch.zeros(4, dtype=torch.int32, device="cuda"),
+        temperature=torch.tensor([0.8, 0.9, 0.7, 1.0], dtype=torch.float32, device="cuda"),
+        top_k=torch.tensor([32, 64, 16, 8], dtype=torch.int32, device="cuda"),
+        top_p=torch.tensor([0.9, 0.95, 1.0, 0.9], dtype=torch.float32, device="cuda"),
+        min_p=torch.tensor([0.05, 0.0, 0.02, 0.0], dtype=torch.float32, device="cuda"),
+        all_greedy=False,
+    )
+    out_s = torch.empty(4, dtype=torch.int64, device="cuda")
+    ref_s = torch.empty(4, dtype=torch.int64, device="cuda")
+    u = torch.empty(4, dtype=torch.float32, device="cuda")
+    index.sample_topk(h4, sb, out_s, sampling_ops=ops.sampling, bitmask=masks)
+    ops.sampling.uniform(sb.seeds, sb.positions, sb.sequences, u, stream=DrawStream.PICK)
+    ops.sampling.sample(logits_f32, sb.temperature, sb.top_k, sb.top_p, sb.min_p, u, ref_s)
+    assert out_s.tolist() == ref_s.tolist()
+
+
+@pytest.mark.gpu
+def test_exact_minp_pruning_matches_dense_and_detects_overflow() -> None:
+    """Exact min_p (top_k=0, top_p=1.0) matches dense PR #372 bit-exact & reports overflow."""
+    ops = load_backend(("cuda", "torch"), device="cuda", dtype=DType.BF16, cuda_graph=True)
+    head, hidden = _head(4099, 256, seed=700)
+    index = PrunedHead(head, use_rht=True, max_batch=4)
+    index.ensure_batch(4, sampling=True)
+
+    # Sharp queries: well within 512 candidates
+    sharp = (hidden[:4].float() * 2.5).bfloat16().contiguous()
+    sb = SamplingBatch(
+        seeds=torch.tensor([101, 202, 303, 404], dtype=torch.int64, device="cuda"),
+        positions=torch.tensor([1, 2, 3, 4], dtype=torch.int64, device="cuda"),
+        sequences=torch.zeros(4, dtype=torch.int32, device="cuda"),
+        temperature=torch.tensor([0.7, 0.9, 0.5, 0.8], dtype=torch.float32, device="cuda"),
+        top_k=torch.zeros(4, dtype=torch.int32, device="cuda"),
+        top_p=torch.ones(4, dtype=torch.float32, device="cuda"),
+        min_p=torch.tensor([0.05, 0.1, 0.02, 0.15], dtype=torch.float32, device="cuda"),
+        all_greedy=False,
+    )
+    out = torch.empty(4, dtype=torch.int64, device="cuda")
+    ref = torch.empty(4, dtype=torch.int64, device="cuda")
+    u = torch.empty(4, dtype=torch.float32, device="cuda")
+    ok = index.sample_minp(sharp, sb, out, sampling_ops=ops.sampling)
+    assert ok is True
+    logits = torch.nn.functional.linear(sharp, head)
+    ops.sampling.uniform(sb.seeds, sb.positions, sb.sequences, u, stream=DrawStream.PICK)
+    ops.sampling.sample(logits, sb.temperature, sb.top_k, sb.top_p, sb.min_p, u, ref)
+    assert out.tolist() == ref.tolist()
+
+    # Zero hidden state -> all 4,099 logits equal 0.0 -> overflows 512 cap cleanly!
+    flat = torch.zeros_like(sharp)
+    assert index.sample_minp(flat, sb, out, sampling_ops=ops.sampling) is False
+
+
+@pytest.mark.gpu
+def test_fp32_stage5_batch_invariance_and_linear_f32_parity() -> None:
+    """FP32 Stage 5 is batch-invariant and matches ayaka_linear_f32 bit-for-bit when available."""
+    base_bf16, base_h = _head(2053, 256, seed=800)
+    head_f32 = base_bf16.float().contiguous()
+    hidden_f32 = base_h[:4].float().contiguous()
+
+    index = PrunedHead(head_f32, use_rht=True, max_batch=4)
+    out_ids = torch.empty((4, 32), dtype=torch.int64, device="cuda")
+    out_vals = torch.empty((4, 32), dtype=torch.float32, device="cuda")
+    index.topk(hidden_f32, 32, out_ids, out_vals)
+
+    # Batch-invariant float4 warp reduction: B=1 must match row 0 of B=4 bit-for-bit.
+    single_ids = torch.empty((1, 32), dtype=torch.int64, device="cuda")
+    single_vals = torch.empty((1, 32), dtype=torch.float32, device="cuda")
+    index.topk(hidden_f32[:1].contiguous(), 32, single_ids, single_vals)
+    assert single_ids[0].tolist() == out_ids[0].tolist()
+    assert torch.equal(single_vals[0], out_vals[0])
+
+    linear_f32 = getattr(kernels, "linear_f32", None)
+    if callable(linear_f32):
+        dense_logits = torch.empty((4, 2053), dtype=torch.float32, device="cuda")
+        assert linear_f32(hidden_f32, head_f32, None, dense_logits)
+        for b in range(4):
+            assert torch.equal(out_vals[b], dense_logits[b, out_ids[b]])
+    else:
+        dense_logits = torch.nn.functional.linear(hidden_f32, head_f32)
+        for b in range(4):
+            assert torch.allclose(out_vals[b], dense_logits[b, out_ids[b]], atol=1e-4, rtol=1e-5)
+
+
+@pytest.mark.gpu
+def test_quantized_fp8_lmhead_descriptor_and_softcap_parity() -> None:
+    """LMHead.pruned_descriptor() indexes FP8 heads & Gemma-4 softcap matches dense bit-exact."""
+    ops = load_backend(("cuda", "torch"), device="cuda", dtype=DType.BF16, cuda_graph=True)
+    vocab, dim = 1024, 256
+    base_bf16, base_h = _head(vocab, dim, seed=900)
+    w_f32 = base_bf16.float()
+
+    # FP8_BLOCK128 LMHead
+    qfmt_blk = QuantFormat(
+        producer="fp8",
+        weight_dtype=DType.FP8_E4M3,
+        scale_layout="block",
+        block=(128, 128),
+        scale_name="weight_scale_inv",
+    )
+    lm_blk = LMHead(
+        dim, vocab, ops=ops, dtype=torch.bfloat16, device="cuda", quant=Fp8Method(qfmt_blk)
+    )
+    vb, db = vocab // 128, dim // 128
+    w_blk = w_f32.reshape(vb, 128, db, 128)
+    sc_blk = (w_blk.abs().amax(dim=(1, 3)) / 448.0).clamp_min(1e-12).float().contiguous()
+    lm_blk.weight.copy_(
+        (w_blk / sc_blk[:, None, :, None]).reshape(vocab, dim).to(torch.float8_e4m3fn)
+    )
+    assert lm_blk.weight_scale is not None
+    lm_blk.weight_scale.copy_(sc_blk)
+
+    desc = lm_blk.pruned_descriptor(logit_softcap=30.0)
+    assert desc is not None
+    assert desc.weight_format is ExpertWeightFormat.FP8_BLOCK128
+    assert PrunedHead.supports_descriptor(desc)
+
+    idx = PrunedHead.from_descriptor(desc, max_batch=2)
+    h2 = base_h[:2].contiguous()
+    out_ids = torch.empty((2, 16), dtype=torch.int64, device="cuda")
+    out_vals = torch.empty((2, 16), dtype=torch.float32, device="cuda")
+    idx.topk(h2, 16, out_ids, out_vals)
+
+    w_ref = idx._dequant_chunk(0, vocab)
+    raw = torch.nn.functional.linear(h2.float(), w_ref)
+    capped = (torch.tanh(raw.double() / 30.0) * 30.0).float()
+    for b in range(2):
+        pairs = sorted(enumerate(capped[b].tolist()), key=lambda p: (-p[1], p[0]))
+        assert out_ids[b].tolist() == [p[0] for p in pairs[:16]]
+
+
+@pytest.mark.unit
+def test_models_expose_pruned_head_descriptor() -> None:
+    """Models with LMHead expose pruned_head_descriptor() on meta tensors."""
+    ops = load_backend(("torch",), device="cpu", dtype=DType.FP32)
+    llama = LlamaForCausalLM(llama_config(hidden_size=64), ops=ops, dtype=DType.BF16, device="meta")
+    desc = llama.pruned_head_descriptor()
+    assert isinstance(desc, PrunedHeadDescriptor)
+    assert PrunedHead.supports_descriptor(desc)
+    assert desc.resolved_shape() == (llama.config.vocab_size, 64)
+
+    gpt2_cfg = llama_config(hidden_size=64)
+    from dataclasses import replace
+
+    gpt2 = GPT2LMHeadModel(
+        replace(
+            gpt2_cfg,
+            architecture="GPT2LMHeadModel",
+            num_kv_heads=gpt2_cfg.num_attention_heads,
+            head_dim=64 // gpt2_cfg.num_attention_heads,
+            hidden_act="gelu_new",
+            max_position_embeddings=256,
+        ),
+        ops=ops,
+        dtype=DType.BF16,
+        device="meta",
+    )
+    gpt2_desc = gpt2.pruned_head_descriptor()
+    assert isinstance(gpt2_desc, PrunedHeadDescriptor)
+    assert PrunedHead.supports_descriptor(gpt2_desc)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("force_s8", [False, True])
+def test_pruned_head_wide_dim_pass1_q16_parity(force_s8: bool) -> None:
+    """At H >= 4096, full q_int16 Pass 1 (b1 & s8) matches dense for B=1 and B=4."""
+    vocab, dim = 4096, 4096
+    head, _ = _head(vocab, dim, seed=1050)
+    idx = PrunedHead(head, use_rht=True, max_batch=4)
+    ops = load_backend(("cuda", "torch"), device="cuda", dtype=DType.BF16, cuda_graph=True)
+
+    for batch in (1, 4):
+        targets = torch.linspace(700, vocab - 50, batch, device="cuda").long()
+        gen = torch.Generator(device="cuda").manual_seed(1150 + batch)
+        noise = torch.randn((batch, dim), generator=gen, device="cuda", dtype=torch.float32) * 0.25
+        h = (head[targets].float() * 2.5 + noise).bfloat16().contiguous()
+
+        dense = torch.nn.functional.linear(h, head)
+        ref_arg = torch.empty(batch, dtype=torch.int64, device="cuda")
+        ops.sampling.argmax(dense, ref_arg)
+
+        out_arg = torch.empty(batch, dtype=torch.int64, device="cuda")
+        idx.argmax(h, out_arg, force_s8=force_s8)
+        assert out_arg.tolist() == ref_arg.tolist()
+
+        out_ids = torch.empty((batch, 16), dtype=torch.int64, device="cuda")
+        out_vals = torch.empty((batch, 16), dtype=torch.float32, device="cuda")
+        idx.topk(h, 16, out_ids, out_vals, force_s8=force_s8)
+        for b in range(batch):
+            pairs = sorted(enumerate(dense[b].float().tolist()), key=lambda p: (-p[1], p[0]))
+            assert out_ids[b].tolist() == [p[0] for p in pairs[:16]]

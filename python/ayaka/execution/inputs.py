@@ -632,6 +632,9 @@ class InputBuilder:
             self._state_slots.push(bucket)
 
         all_greedy = all(params.is_greedy for params in step.sampling_params)
+        pruned_topk = (not all_greedy) and all(
+            params.is_greedy or (1 <= params.top_k <= 64) for params in step.sampling_params
+        )
         if not all_greedy:
             logit_counts = (1,) * count
             self._fill_sampling_host(step, logit_counts)
@@ -657,6 +660,7 @@ class InputBuilder:
             state_slots=self._state_slots.device[:bucket]
             if (step.state_slots or self._has_linear_attention)
             else None,
+            pruned_topk=pruned_topk,
         )
 
     def _take_placeholders(self, step: StepInput) -> None:

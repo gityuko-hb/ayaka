@@ -71,8 +71,8 @@ def test_pruned_head_rejects_invalid_softcap() -> None:
 @pytest.mark.gpu
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_pruned_head_v2_softcap_exact_argmax_topk_and_graph(dtype: Any) -> None:
-    if not torch.cuda.is_available() or not cuda_kernels.has_pruned_head_v2():
-        pytest.skip("CUDA device and pruned_head v2 kernel required")
+    if not torch.cuda.is_available() or not cuda_kernels.has_pruned_head():
+        pytest.skip("CUDA device and pruned_head kernel required")
     device = torch.device("cuda")
     vocab, dim, softcap, top_k = 4096, 128, 30.0, 16
     gen = torch.Generator(device=device).manual_seed(17)
@@ -430,8 +430,8 @@ def test_inkling2_weight_placement_auto_end_to_end_and_scale_check(tmp_path: Pat
 @pytest.mark.gpu
 def test_pruned_head_v2_softcap_saturation_tie_breaking_and_topk() -> None:
     """F09: saturated logits keep exact dense FP32/BF16 softcap tie-breaking and graph parity."""
-    if not torch.cuda.is_available() or not cuda_kernels.has_pruned_head_v2():
-        pytest.skip("CUDA device and pruned_head v2 kernel required")
+    if not torch.cuda.is_available() or not cuda_kernels.has_pruned_head():
+        pytest.skip("CUDA device and pruned_head kernel required")
     device = torch.device("cuda")
     torch.manual_seed(77)
 

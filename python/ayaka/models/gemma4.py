@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from ayaka.configs.model import ModelConfig
     from ayaka.core.multimodal import ImageInput
     from ayaka.layers.context import ForwardContext
+    from ayaka.layers.embedding.pruned import PrunedHeadDescriptor
     from ayaka.ops.attention import AttentionMetadata
     from ayaka.ops.backend import OpsBackend
     from ayaka.ops.kvcache import KVBuffers
@@ -684,3 +685,13 @@ class Gemma4ForConditionalGeneration(CausalLM):
         if cap is not None:
             logits = torch.tanh(logits / cap) * cap
         return logits
+
+    def plain_head_weight(self) -> torch.Tensor | None:
+        return self.lm_head.plain_weight()
+
+    def plain_head_softcap(self) -> float | None:
+        cap = self.config.final_logit_softcapping
+        return None if cap is None or cap <= 0.0 else float(cap)
+
+    def pruned_head_descriptor(self) -> PrunedHeadDescriptor | None:
+        return self.lm_head.pruned_descriptor(logit_softcap=self.plain_head_softcap())

@@ -385,21 +385,26 @@ def pruned_head_bytes(model: CausalLM, config: EngineConfig) -> int:
     from ayaka.layers.embedding.pruned import PrunedHead
     from ayaka.ops.backends.cuda import kernels
 
-    weight = model.plain_head_weight()
-    if weight is None or not PrunedHead.supports(weight):
-        head = "none" if weight is None else f"{weight.dtype} {list(weight.shape)}"
+    weight_desc = model.pruned_head_descriptor()
+    if weight_desc is None or not PrunedHead.supports_descriptor(weight_desc):
+        head = (
+            "none"
+            if weight_desc is None
+            else f"{weight_desc.weight.dtype} {list(weight_desc.weight.shape)}"
+        )
         raise UnsupportedFeatureError(
             f"{model.config.architecture} has no output head that pruned_head can index: it needs "
             f"a supported weight whose width is at least 64 and a multiple of 32, and nothing "
-            f"after the product (plain head: {head})",
+            f"after the product (head: {head})",
             context={"features": ("pruned_head",)},
         )
-    if not kernels.has_pruned_head_v2():
+    if not kernels.has_pruned_head():
         raise BackendError(
             "pruned_head needs the native CUDA kernels of this version; build them with "
             "`uv run python csrc/build_kernels.py`"
         )
-    return PrunedHead.index_bytes(int(weight.shape[0]), int(weight.shape[1]))
+    vocab, hidden = weight_desc.resolved_shape()
+    return PrunedHead.index_bytes(vocab, hidden)
 
 
 def device_weights_bytes(model: CausalLM, config: EngineConfig) -> int:
