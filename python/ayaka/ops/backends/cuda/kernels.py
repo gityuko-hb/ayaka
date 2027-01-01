@@ -25,6 +25,8 @@ if TYPE_CHECKING:
     from ayaka.ops.sealkv_tiered import PartialAttentionState
 
 __all__ = [
+    "PRUNED_HEAD_BATCHED_ROW_STATE_BYTES",
+    "PRUNED_HEAD_BATCHED_SURV_CAP",
     "PRUNED_HEAD_MAX_BATCH",
     "PRUNED_HEAD_MAX_TOPK",
     "PRUNED_HEAD_MINP_MAX_CANDS",
@@ -68,11 +70,13 @@ __all__ = [
     "has_inkling_moe",
     "has_post_combine_rmsnorm",
     "has_pruned_head",
+    "has_pruned_head_batched",
     "has_relative_attention",
     "has_sealkv_pairs",
     "has_sealkv_tiered",
     "has_signed_sphere",
     "has_tiled_sphere",
+    "has_vocab_tiled_head",
     "int4_gemm",
     "int4_gemv",
     "int4_indexed_moe",
@@ -94,6 +98,8 @@ __all__ = [
     "paged_ragged_attention",
     "post_combine_rmsnorm",
     "pruned_head",
+    "pruned_head_batched",
+    "pruned_head_batched_work_bytes",
     "pruned_head_work_bytes",
     "rel_attn_paged_decode",
     "rel_attn_window_decode",
@@ -121,6 +127,8 @@ __all__ = [
     "sphere_tiled_scratch_elems",
     "sphere_topk_cofetch",
     "symm_allreduce_1shot",
+    "vocab_tiled_merge_argmax",
+    "vocab_tiled_merge_topk",
     "wht_int4_decode",
     "wht_int4_encode",
 ]
@@ -156,6 +164,10 @@ PRUNED_HEAD_MAX_BATCH: Final[int] = 4
 PRUNED_HEAD_ROW_STATE_BYTES: Final[int] = 1024
 #: Maximum ``min_p`` candidates returned per row by :func:`pruned_head`.
 PRUNED_HEAD_MINP_MAX_CANDS: Final[int] = 512
+#: Per-row survivor cap before the overflow valve trips in :func:`pruned_head_batched`.
+PRUNED_HEAD_BATCHED_SURV_CAP: Final[int] = 4096
+#: Per-row state bytes for :func:`pruned_head_batched` (1024 B/row).
+PRUNED_HEAD_BATCHED_ROW_STATE_BYTES: Final[int] = 1024
 
 _lib_cache: ctypes.CDLL | None = None
 _lib_probed: bool = False
@@ -883,6 +895,39 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
             c_vp,  # stream
         ]
         lib.ayaka_pruned_head.restype = c_i32
+    if hasattr(lib, "ayaka_pruned_head_batched"):
+        lib.ayaka_pruned_head_batched_work_bytes.argtypes = [c_i32, c_i32, c_i32, c_i32]
+        lib.ayaka_pruned_head_batched_work_bytes.restype = c_i64
+        lib.ayaka_pruned_head_batched.argtypes = [
+            *([c_vp] * 14),  # hidden..tier0_rows
+            c_i32,  # num_tier0
+            *([c_vp] * 8),  # token_bitmask..out_vals
+            *([c_i32] * 11),  # batch..zp_offset
+            c_f32,  # global_scale
+            *([c_i32] * 2),  # planes_tiled, use_rht
+            c_f32,  # logit_softcap
+            c_vp,  # stream
+        ]
+        lib.ayaka_pruned_head_batched.restype = c_i32
+    if hasattr(lib, "ayaka_vocab_tiled_merge_argmax") and hasattr(
+        lib, "ayaka_vocab_tiled_merge_topk"
+    ):
+        lib.ayaka_vocab_tiled_merge_argmax.argtypes = [
+            *([c_vp] * 4),
+            *([c_i32] * 5),
+            c_f32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_vocab_tiled_merge_argmax.restype = c_i32
+        lib.ayaka_vocab_tiled_merge_topk.argtypes = [
+            *([c_vp] * 5),
+            *([c_i32] * 6),
+            c_f32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_vocab_tiled_merge_topk.restype = c_i32
 
     if hasattr(lib, "ayaka_gdn_decode_fused"):
         lib.ayaka_gdn_decode_fused.argtypes = [
@@ -4066,6 +4111,229 @@ def has_pruned_head() -> bool:
     """Whether the native library has the unified :func:`pruned_head` kernel."""
     lib = _load_library()
     return lib is not None and hasattr(lib, "ayaka_pruned_head")
+
+
+def has_pruned_head_batched() -> bool:
+    """Whether the native library has the high-batch :func:`pruned_head_batched` kernel."""
+    lib = _load_library()
+    return lib is not None and hasattr(lib, "ayaka_pruned_head_batched")
+
+
+def has_vocab_tiled_head() -> bool:
+    """Whether the native library has the Vocab-Tiled merge kernels."""
+    lib = _load_library()
+    return (
+        lib is not None
+        and hasattr(lib, "ayaka_vocab_tiled_merge_argmax")
+        and hasattr(lib, "ayaka_vocab_tiled_merge_topk")
+    )
+
+
+def pruned_head_batched_work_bytes(
+    vocab_size: int, hidden_size: int, rank: int, max_batch: int
+) -> int:
+    """Size in bytes of the scratch buffer of :func:`pruned_head_batched`."""
+    return int(
+        _require_lib().ayaka_pruned_head_batched_work_bytes(
+            vocab_size, hidden_size, rank, max_batch
+        )
+    )
+
+
+def pruned_head_batched(
+    hidden: Tensor,
+    head: Tensor,
+    *,
+    head_scales: Tensor | None,
+    head_zeros: Tensor | None,
+    plane0: Tensor,
+    plane1: Tensor,
+    plane2: Tensor,
+    plane3: Tensor,
+    coords: Tensor,
+    meta1: Tensor,
+    meta234: Tensor,
+    basis: Tensor,
+    mean: Tensor,
+    tier0_rows: Tensor | None,
+    token_bitmask: Tensor | None = None,
+    temperature: Tensor | None = None,
+    min_p: Tensor | None = None,
+    work: Tensor,
+    state: Tensor,
+    overflow_flags: Tensor,
+    out_ids: Tensor,
+    out_vals: Tensor | None = None,
+    batch: int,
+    vocab: int,
+    dim: int,
+    rank: int,
+    top_k: int = 1,
+    out_width: int = 1,
+    weight_format: int = 1,
+    group_size: int = 0,
+    zp_offset: int = 0,
+    global_scale: float = 1.0,
+    planes_tiled: bool = False,
+    use_rht: bool = False,
+    logit_softcap: float = 0.0,
+) -> None:
+    """Run Regime 2 high-batch Single-Pass W4A8/W4A16 + Row-Grouped Stage-5 :class:`PrunedHead`."""
+    lib = _require_lib()
+    if not hasattr(lib, "ayaka_pruned_head_batched"):
+        raise BackendError("ayaka_cuda_kernels was built without ayaka_pruned_head_batched")
+    hidden_dtype = _dtype_code(hidden)
+    if hidden_dtype < 0:
+        raise ValueError(f"unsupported hidden dtype for pruned_head_batched: {hidden.dtype}")
+    scale_dtype = hidden_dtype
+    if head_scales is not None and str(head_scales.dtype) in (
+        "torch.bfloat16",
+        "torch.float16",
+        "torch.float32",
+    ):
+        scale_dtype = _dtype_code(head_scales)
+    if batch <= 0 or batch > 65535:
+        raise ValueError(f"batch must be in [1, 65535], got {batch}")
+    if top_k < 0 or top_k > PRUNED_HEAD_MAX_TOPK or top_k > vocab:
+        raise ValueError(f"top_k must be in [0, min({PRUNED_HEAD_MAX_TOPK}, {vocab})], got {top_k}")
+    if overflow_flags.numel() < batch or str(overflow_flags.dtype) != "torch.uint8":
+        raise ValueError("overflow_flags must be a uint8 CUDA tensor of length >= batch")
+    if out_ids.numel() < batch * out_width or str(out_ids.dtype) != "torch.int64":
+        raise ValueError("out_ids must be an int64 CUDA tensor of length >= batch * out_width")
+    if out_vals is not None and (
+        out_vals.numel() < batch * out_width or str(out_vals.dtype) != "torch.float32"
+    ):
+        raise ValueError("out_vals must be a float32 CUDA tensor of length >= batch * out_width")
+    if state.nbytes < batch * PRUNED_HEAD_BATCHED_ROW_STATE_BYTES:
+        raise ValueError("state buffer is too small for pruned_head_batched")
+    num_tier0 = 0 if tier0_rows is None else int(tier0_rows.numel())
+    rc = int(
+        lib.ayaka_pruned_head_batched(
+            ctypes.c_void_p(hidden.data_ptr()),
+            ctypes.c_void_p(head.data_ptr()),
+            ctypes.c_void_p(0 if head_scales is None else head_scales.data_ptr()),
+            ctypes.c_void_p(0 if head_zeros is None else head_zeros.data_ptr()),
+            ctypes.c_void_p(plane0.data_ptr()),
+            ctypes.c_void_p(plane1.data_ptr()),
+            ctypes.c_void_p(plane2.data_ptr()),
+            ctypes.c_void_p(plane3.data_ptr()),
+            ctypes.c_void_p(coords.data_ptr()),
+            ctypes.c_void_p(meta1.data_ptr()),
+            ctypes.c_void_p(meta234.data_ptr()),
+            ctypes.c_void_p(basis.data_ptr()),
+            ctypes.c_void_p(mean.data_ptr()),
+            ctypes.c_void_p(0 if tier0_rows is None else tier0_rows.data_ptr()),
+            int(num_tier0),
+            ctypes.c_void_p(0 if token_bitmask is None else token_bitmask.data_ptr()),
+            ctypes.c_void_p(0 if temperature is None else temperature.data_ptr()),
+            ctypes.c_void_p(0 if min_p is None else min_p.data_ptr()),
+            ctypes.c_void_p(work.data_ptr()),
+            ctypes.c_void_p(state.data_ptr()),
+            ctypes.c_void_p(overflow_flags.data_ptr()),
+            ctypes.c_void_p(out_ids.data_ptr()),
+            ctypes.c_void_p(0 if out_vals is None else out_vals.data_ptr()),
+            int(batch),
+            int(vocab),
+            int(dim),
+            int(rank),
+            int(top_k),
+            int(out_width),
+            int(weight_format),
+            int(hidden_dtype),
+            int(scale_dtype),
+            int(group_size),
+            int(zp_offset),
+            ctypes.c_float(float(global_scale)),
+            1 if planes_tiled else 0,
+            1 if use_rht else 0,
+            ctypes.c_float(float(logit_softcap)),
+            ctypes.c_void_p(_current_stream_ptr(hidden)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_pruned_head_batched failed with status {rc}")
+
+
+def vocab_tiled_merge_argmax(
+    tile_logits: Tensor,
+    *,
+    running_keys: Tensor,
+    out_ids: Tensor | None,
+    vocab_offset: int,
+    total_vocab: int,
+    token_bitmask: Tensor | None = None,
+    logit_softcap: float = 0.0,
+    is_last_tile: bool = False,
+) -> None:
+    """Merge one ``[batch, tile_vocab]`` logit tile into running exact argmax keys."""
+    lib = _require_lib()
+    if not hasattr(lib, "ayaka_vocab_tiled_merge_argmax"):
+        raise BackendError("ayaka_cuda_kernels was built without ayaka_vocab_tiled_merge_argmax")
+    dtype_code = _dtype_code(tile_logits)
+    if dtype_code < 0:
+        raise ValueError(f"unsupported tile_logits dtype: {tile_logits.dtype}")
+    batch, tile_vocab = int(tile_logits.shape[0]), int(tile_logits.shape[1])
+    rc = int(
+        lib.ayaka_vocab_tiled_merge_argmax(
+            ctypes.c_void_p(tile_logits.data_ptr()),
+            ctypes.c_void_p(0 if token_bitmask is None else token_bitmask.data_ptr()),
+            ctypes.c_void_p(running_keys.data_ptr()),
+            ctypes.c_void_p(0 if out_ids is None else out_ids.data_ptr()),
+            batch,
+            tile_vocab,
+            int(vocab_offset),
+            int(total_vocab),
+            dtype_code,
+            ctypes.c_float(float(logit_softcap)),
+            1 if is_last_tile else 0,
+            ctypes.c_void_p(_current_stream_ptr(tile_logits)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_vocab_tiled_merge_argmax failed with status {rc}")
+
+
+def vocab_tiled_merge_topk(
+    tile_logits: Tensor,
+    *,
+    running_keys: Tensor,
+    out_ids: Tensor | None,
+    out_vals: Tensor | None,
+    vocab_offset: int,
+    total_vocab: int,
+    top_k: int,
+    token_bitmask: Tensor | None = None,
+    logit_softcap: float = 0.0,
+    is_last_tile: bool = False,
+) -> None:
+    """Merge one ``[batch, tile_vocab]`` logit tile into running exact ``top_k <= 64`` keys."""
+    lib = _require_lib()
+    if not hasattr(lib, "ayaka_vocab_tiled_merge_topk"):
+        raise BackendError("ayaka_cuda_kernels was built without ayaka_vocab_tiled_merge_topk")
+    dtype_code = _dtype_code(tile_logits)
+    if dtype_code < 0:
+        raise ValueError(f"unsupported tile_logits dtype: {tile_logits.dtype}")
+    batch, tile_vocab = int(tile_logits.shape[0]), int(tile_logits.shape[1])
+    rc = int(
+        lib.ayaka_vocab_tiled_merge_topk(
+            ctypes.c_void_p(tile_logits.data_ptr()),
+            ctypes.c_void_p(0 if token_bitmask is None else token_bitmask.data_ptr()),
+            ctypes.c_void_p(running_keys.data_ptr()),
+            ctypes.c_void_p(0 if out_ids is None else out_ids.data_ptr()),
+            ctypes.c_void_p(0 if out_vals is None else out_vals.data_ptr()),
+            batch,
+            tile_vocab,
+            int(vocab_offset),
+            int(total_vocab),
+            int(top_k),
+            dtype_code,
+            ctypes.c_float(float(logit_softcap)),
+            1 if is_last_tile else 0,
+            ctypes.c_void_p(_current_stream_ptr(tile_logits)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_vocab_tiled_merge_topk failed with status {rc}")
 
 
 def pruned_head_work_bytes(vocab_size: int, hidden_size: int, rank: int, max_batch: int = 1) -> int:
