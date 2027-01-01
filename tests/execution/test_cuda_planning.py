@@ -72,8 +72,15 @@ def test_a_chunk_cut_to_the_limit_attends_like_a_whole_one(
     torch.testing.assert_close(cut, whole, atol=1e-6, rtol=1e-6)
 
 
-@pytest.mark.parametrize(("batch", "expected"), [(7, None), (8, None), (9, 16)])
-def test_sparse_decode_buckets(batch: int, expected: int | None) -> None:
+@pytest.mark.parametrize(
+    ("batch", "segments", "expected"),
+    [(7, False, None), (8, False, None), (9, False, 16), (1, True, 16), (8, True, 16)],
+)
+def test_sparse_decode_buckets(
+    monkeypatch: pytest.MonkeyPatch, batch: int, segments: bool, expected: int | None
+) -> None:
+    """Without the kernel that rounds alike in every batch a step needs a bucket of its own kind."""
+    monkeypatch.setattr(attention, "has_decode_segments", lambda: segments)
     graph: Any = SimpleNamespace(
         _graphs={16: True},
         _buckets=(16,),

@@ -24,7 +24,9 @@ from ayaka.ops.backends.cuda._prefill import (
 )
 from ayaka.ops.backends.cuda.kernels import (
     build_decode_metadata_gpu,
+    has_decode_segments,
     has_ragged_tiles,
+    paged_decode_segments,
     paged_decode_splitkv,
     paged_ragged_attention,
 )
@@ -141,8 +143,12 @@ def _splitkv_workspace(
 
 
 def _default_decode_splits(batch: int) -> int:
-    """Deterministic Split-KV count shared by eager and CUDA-graph decode."""
-    if batch <= 8:
+    """Deterministic Split-KV count shared by eager and CUDA-graph decode.
+
+    Only for what :func:`paged_decode_segments` does not take. It rounds the same way in a batch of
+    any size, so next to it the other kernel has to as well.
+    """
+    if batch <= 8 or has_decode_segments():
         return 4
     return 1
 
@@ -388,6 +394,23 @@ def _attend_decode(
     num_splits: int,
 ) -> None:
     """One row per request, which sees everything its request has cached."""
+    if paged_decode_segments(
+        q,
+        buffers.k,
+        buffers.v,
+        block_table,
+        kv_lengths,
+        out,
+        block_size=buffers.block_size,
+        layout=buffers.layout,
+        is_fp8=buffers.codec == FP8_E4M3_CODEC,
+        scale=scale,
+        k_scale=buffers.k_scale,
+        v_scale=buffers.v_scale,
+        window=window,
+        sinks=sinks,
+    ):
+        return
     batch, heads = int(q.shape[0]), int(q.shape[1])
     po, pm, pl, cnt = _splitkv_workspace(q.device, batch, heads, buffers.head_dim, num_splits)
     paged_decode_splitkv(

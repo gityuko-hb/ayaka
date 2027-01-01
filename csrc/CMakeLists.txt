@@ -36,6 +36,7 @@ add_library(ayaka_cuda_kernels SHARED
     kvcache/sealkv_tiered_index_kernel.cu
     kvcache/flashcore_ops.cu
     attention/paged_decode_splitkv.cu
+    attention/paged_decode_segments.cu
     attention/paged_ragged_attention.cu
     attention/sealkv_paged_decode.cu
     attention/sealkv_paged_ragged.cu

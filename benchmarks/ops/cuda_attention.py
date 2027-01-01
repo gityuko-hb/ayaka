@@ -46,9 +46,8 @@ MODELS = {
 
 
 def _splits(batch: int) -> int:
-    from ayaka.ops.backends.cuda.attention import _default_decode_splits
-
-    return _default_decode_splits(batch)
+    """What Ayaka used with libraries that do not choose the number of blocks themselves."""
+    return 4 if batch <= 8 else 1
 
 
 class _Sdpa:
@@ -114,19 +113,15 @@ def _case(
                     scale=dim**-0.5,
                 )
                 return
-            kernels.paged_decode_splitkv(
-                q,
-                *pair,
-                table,
-                lengths,
-                out,
-                block_size=BLOCK,
-                layout=KVLayoutKind.NHD,
-                is_fp8=fp8,
-                scale=dim**-0.5,
-                num_splits=splits,
-                **partial,
-            )
+            inputs = (q, *pair, table, lengths, out)
+            options: dict[str, Any] = {
+                "block_size": BLOCK,
+                "layout": KVLayoutKind.NHD,
+                "is_fp8": fp8,
+                "scale": dim**-0.5,
+            }
+            if args.splits or not kernels.paged_decode_segments(*inputs, **options):
+                kernels.paged_decode_splitkv(*inputs, **options, num_splits=splits, **partial)
 
         return run
 
