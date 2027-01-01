@@ -198,3 +198,44 @@ class LMHead(Linear):
                 f"a {embedding.weight.dtype} embedding of shape {list(embedding.weight.shape)}"
             )
         self.weight = embedding.weight
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Project ``x`` onto the vocabulary; streams tiles when ``weight`` is host-resident."""
+        if self.weight.device == x.device:
+            return super().forward(x)
+        # Host-UVA offloaded untied LMHead fallback (e.g. logprobs/penalties outside PrunedHead).
+        tile = 16384
+        flat = x.reshape(-1, self.in_features)
+        out = flat.new_empty((flat.shape[0], self.out_features))
+        for start in range(0, self.out_features, tile):
+            end = min(self.out_features, start + tile)
+            w_tile = self.weight[start:end].to(x.device, non_blocking=True)
+            s_tile = None
+            if self.weight_scale is not None:
+                if self.weight_scale.shape[0] == self.out_features:
+                    s_tile = self.weight_scale[start:end].to(x.device, non_blocking=True)
+                elif self.weight_scale.ndim == 2 and self.weight_scale.shape[0] == (
+                    (self.out_features + 127) // 128
+                ):
+                    s_tile = self.weight_scale[start // 128 : (end + 127) // 128].to(
+                        x.device, non_blocking=True
+                    )
+                else:
+                    s_tile = self.weight_scale.to(x.device, non_blocking=True)
+            z_tile = (
+                self.weight_zero_point[start:end].to(x.device, non_blocking=True)
+                if self.weight_zero_point is not None
+                else None
+            )
+            self.method.apply(
+                self._ops,
+                flat,
+                w_tile,
+                s_tile,
+                None,
+                out[:, start:end],
+                zero_point=z_tile,
+                input_scale=self.input_scale,
+                packing=self._runtime_packing,
+            )
+        return out.view(*x.shape[:-1], self.out_features)

@@ -105,6 +105,7 @@ WEIGHT_CACHE_BUFFERS: Final = frozenset(
         "pruned_head.meta234",
         "pruned_head.basis",
         "pruned_head.mean",
+        "pruned_head.tier0_rows",
         "pruned_head.work",
         "pruned_head.state",
     }

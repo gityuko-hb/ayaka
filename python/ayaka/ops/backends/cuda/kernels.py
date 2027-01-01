@@ -71,12 +71,15 @@ __all__ = [
     "has_post_combine_rmsnorm",
     "has_pruned_head",
     "has_pruned_head_batched",
+    "has_pruned_head_builder",
     "has_relative_attention",
     "has_sealkv_pairs",
     "has_sealkv_tiered",
     "has_signed_sphere",
     "has_tiled_sphere",
     "has_vocab_tiled_head",
+    "host_register_uva",
+    "host_unregister_uva",
     "int4_gemm",
     "int4_gemv",
     "int4_indexed_moe",
@@ -100,6 +103,7 @@ __all__ = [
     "pruned_head",
     "pruned_head_batched",
     "pruned_head_batched_work_bytes",
+    "pruned_head_build_chunk",
     "pruned_head_work_bytes",
     "rel_attn_paged_decode",
     "rel_attn_window_decode",
@@ -127,6 +131,7 @@ __all__ = [
     "sphere_tiled_scratch_elems",
     "sphere_topk_cofetch",
     "symm_allreduce_1shot",
+    "symm_allreduce_max_f32",
     "vocab_tiled_merge_argmax",
     "vocab_tiled_merge_topk",
     "wht_int4_decode",
@@ -406,6 +411,9 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
     if hasattr(lib, "ayaka_symm_allreduce_1shot"):
         lib.ayaka_symm_allreduce_1shot.argtypes = [c_vp, c_vp, c_i32, c_i64, c_i32, c_vp]
         lib.ayaka_symm_allreduce_1shot.restype = c_i32
+    if hasattr(lib, "ayaka_symm_allreduce_max_f32"):
+        lib.ayaka_symm_allreduce_max_f32.argtypes = [c_vp, c_vp, c_i32, c_i64, c_vp]
+        lib.ayaka_symm_allreduce_max_f32.restype = c_i32
 
     if hasattr(lib, "ayaka_sealkv_block_bytes"):
         lib.ayaka_sealkv_block_bytes.argtypes = [c_i32, c_i32]
@@ -928,6 +936,24 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
             c_vp,
         ]
         lib.ayaka_vocab_tiled_merge_topk.restype = c_i32
+    if hasattr(lib, "ayaka_pruned_head_build_chunk"):
+        lib.ayaka_pruned_head_build_chunk.argtypes = [
+            *([c_vp] * 9),
+            *([c_i32] * 6),
+            c_f32,
+            c_vp,
+        ]
+        lib.ayaka_pruned_head_build_chunk.restype = c_i32
+    if hasattr(lib, "ayaka_host_register_uva"):
+        lib.ayaka_host_register_uva.argtypes = [
+            c_vp,
+            c_i64,
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(c_i32),
+        ]
+        lib.ayaka_host_register_uva.restype = c_i32
+        lib.ayaka_host_unregister_uva.argtypes = [c_vp]
+        lib.ayaka_host_unregister_uva.restype = c_i32
 
     if hasattr(lib, "ayaka_gdn_decode_fused"):
         lib.ayaka_gdn_decode_fused.argtypes = [
@@ -1909,6 +1935,28 @@ def symm_allreduce_1shot(peer_tensors: Sequence[Tensor], out: Tensor) -> None:
     )
     if rc != 0:
         raise BackendError(f"ayaka_symm_allreduce_1shot failed with status {rc}")
+
+
+def symm_allreduce_max_f32(peer_tensors: Sequence[Tensor], out: Tensor) -> None:
+    """CUDA-Graph-safe 1-shot symmetric AllReduce (max FP32) across 2, 4, or 8 peers."""
+    lib = _require_lib()
+    if not hasattr(lib, "ayaka_symm_allreduce_max_f32"):
+        raise BackendError("ayaka_cuda_kernels was built without ayaka_symm_allreduce_max_f32")
+    world_size = len(peer_tensors)
+    if world_size not in (2, 4, 8):
+        raise BackendError(f"symm_allreduce_max_f32 requires 2, 4, or 8 peers, got {world_size}")
+    ptrs_arr = (ctypes.c_void_p * world_size)(*(t.data_ptr() for t in peer_tensors))
+    rc = int(
+        lib.ayaka_symm_allreduce_max_f32(
+            ctypes.byref(ptrs_arr),
+            ctypes.c_void_p(out.data_ptr()),
+            world_size,
+            int(out.numel()),
+            ctypes.c_void_p(_current_stream_ptr(out)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_symm_allreduce_max_f32 failed with status {rc}")
 
 
 def sealkv_block_bytes(head_dim: int, bits: int) -> int:
@@ -4119,6 +4167,94 @@ def has_pruned_head_batched() -> bool:
     return lib is not None and hasattr(lib, "ayaka_pruned_head_batched")
 
 
+def has_pruned_head_builder() -> bool:
+    """Whether the native library has the fused CUDA :func:`pruned_head_build_chunk` builder."""
+    lib = _load_library()
+    return lib is not None and hasattr(lib, "ayaka_pruned_head_build_chunk")
+
+
+def host_register_uva(tensor: Tensor) -> tuple[int, bool]:
+    """Register a contiguous CPU tensor for zero-copy CUDA UVA reads.
+
+    Returns ``(device_ptr, registered_here)``. Call :func:`host_unregister_uva` on
+    ``tensor.data_ptr()`` only when ``registered_here`` is ``True``.
+    """
+    lib = _require_lib()
+    if not hasattr(lib, "ayaka_host_register_uva"):
+        raise BackendError("ayaka_cuda_kernels was built without ayaka_host_register_uva")
+    if tensor.is_cuda or not tensor.is_contiguous():
+        raise ValueError("host_register_uva requires a contiguous CPU tensor")
+    dev_ptr = ctypes.c_uint64(0)
+    registered = ctypes.c_int32(0)
+    rc = int(
+        lib.ayaka_host_register_uva(
+            ctypes.c_void_p(tensor.data_ptr()),
+            ctypes.c_int64(int(tensor.nbytes)),
+            ctypes.byref(dev_ptr),
+            ctypes.byref(registered),
+        )
+    )
+    if rc != 0 or dev_ptr.value == 0:
+        raise BackendError(f"ayaka_host_register_uva failed with status {rc}")
+    return int(dev_ptr.value), bool(registered.value)
+
+
+def host_unregister_uva(host_ptr: int) -> None:
+    """Unregister a host pointer previously registered by :func:`host_register_uva`."""
+    lib = _load_library()
+    if lib is None or not hasattr(lib, "ayaka_host_unregister_uva") or host_ptr == 0:
+        return
+    lib.ayaka_host_unregister_uva(ctypes.c_void_p(host_ptr))
+
+
+def pruned_head_build_chunk(
+    residual_raw: Tensor,
+    c_scale: Tensor,
+    slack: Tensor,
+    *,
+    plane0: Tensor,
+    plane1: Tensor,
+    plane2: Tensor,
+    plane3: Tensor,
+    meta1: Tensor,
+    meta234: Tensor,
+    row_offset: int,
+    vocab: int,
+    dim: int,
+    use_rht: bool,
+    planes_tiled: bool,
+    norm_slack: float,
+) -> None:
+    """Run fused CUDA RHT + 4-bit quant + warp-ballot packing + OLS/radii for a vocab chunk."""
+    lib = _require_lib()
+    if not hasattr(lib, "ayaka_pruned_head_build_chunk"):
+        raise BackendError("ayaka_cuda_kernels was built without ayaka_pruned_head_build_chunk")
+    num_rows = int(residual_raw.shape[0])
+    rc = int(
+        lib.ayaka_pruned_head_build_chunk(
+            ctypes.c_void_p(residual_raw.data_ptr()),
+            ctypes.c_void_p(c_scale.data_ptr()),
+            ctypes.c_void_p(slack.data_ptr()),
+            ctypes.c_void_p(plane0.data_ptr()),
+            ctypes.c_void_p(plane1.data_ptr()),
+            ctypes.c_void_p(plane2.data_ptr()),
+            ctypes.c_void_p(plane3.data_ptr()),
+            ctypes.c_void_p(meta1.data_ptr()),
+            ctypes.c_void_p(meta234.data_ptr()),
+            int(row_offset),
+            int(num_rows),
+            int(vocab),
+            int(dim),
+            1 if use_rht else 0,
+            1 if planes_tiled else 0,
+            ctypes.c_float(float(norm_slack)),
+            ctypes.c_void_p(_current_stream_ptr(residual_raw)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_pruned_head_build_chunk failed with status {rc}")
+
+
 def has_vocab_tiled_head() -> bool:
     """Whether the native library has the Vocab-Tiled merge kernels."""
     lib = _load_library()
@@ -4177,6 +4313,9 @@ def pruned_head_batched(
     planes_tiled: bool = False,
     use_rht: bool = False,
     logit_softcap: float = 0.0,
+    head_dev_ptr: int | None = None,
+    head_scales_dev_ptr: int | None = None,
+    head_zeros_dev_ptr: int | None = None,
 ) -> None:
     """Run Regime 2 high-batch Single-Pass W4A8/W4A16 + Row-Grouped Stage-5 :class:`PrunedHead`."""
     lib = _require_lib()
@@ -4210,9 +4349,19 @@ def pruned_head_batched(
     rc = int(
         lib.ayaka_pruned_head_batched(
             ctypes.c_void_p(hidden.data_ptr()),
-            ctypes.c_void_p(head.data_ptr()),
-            ctypes.c_void_p(0 if head_scales is None else head_scales.data_ptr()),
-            ctypes.c_void_p(0 if head_zeros is None else head_zeros.data_ptr()),
+            ctypes.c_void_p(head.data_ptr() if head_dev_ptr is None else head_dev_ptr),
+            ctypes.c_void_p(
+                0
+                if head_scales is None
+                else (
+                    head_scales.data_ptr() if head_scales_dev_ptr is None else head_scales_dev_ptr
+                )
+            ),
+            ctypes.c_void_p(
+                0
+                if head_zeros is None
+                else (head_zeros.data_ptr() if head_zeros_dev_ptr is None else head_zeros_dev_ptr)
+            ),
             ctypes.c_void_p(plane0.data_ptr()),
             ctypes.c_void_p(plane1.data_ptr()),
             ctypes.c_void_p(plane2.data_ptr()),
@@ -4380,6 +4529,9 @@ def pruned_head(
     use_rht: bool = False,
     force_s8: bool = False,
     logit_softcap: float = 0.0,
+    head_dev_ptr: int | None = None,
+    head_scales_dev_ptr: int | None = None,
+    head_zeros_dev_ptr: int | None = None,
 ) -> None:
     """Run exact multi-precision :class:`PrunedHead` for ``B = 1..4``, ``top_k`` or ``min_p``."""
     lib = _require_lib()
@@ -4411,9 +4563,19 @@ def pruned_head(
     rc = int(
         lib.ayaka_pruned_head(
             ctypes.c_void_p(hidden.data_ptr()),
-            ctypes.c_void_p(head.data_ptr()),
-            ctypes.c_void_p(0 if head_scales is None else head_scales.data_ptr()),
-            ctypes.c_void_p(0 if head_zeros is None else head_zeros.data_ptr()),
+            ctypes.c_void_p(head.data_ptr() if head_dev_ptr is None else head_dev_ptr),
+            ctypes.c_void_p(
+                0
+                if head_scales is None
+                else (
+                    head_scales.data_ptr() if head_scales_dev_ptr is None else head_scales_dev_ptr
+                )
+            ),
+            ctypes.c_void_p(
+                0
+                if head_zeros is None
+                else (head_zeros.data_ptr() if head_zeros_dev_ptr is None else head_zeros_dev_ptr)
+            ),
             ctypes.c_void_p(plane0.data_ptr()),
             ctypes.c_void_p(plane1.data_ptr()),
             ctypes.c_void_p(plane2.data_ptr()),

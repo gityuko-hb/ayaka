@@ -84,3 +84,44 @@ class SymmetricAllReduce:
             out.copy_(reduced)
             return out
         return reduced
+
+    def reduce_max_peers_into(self, peer_tensors: Sequence[Tensor], out: Tensor) -> Tensor:
+        """Element-wise FP32 max across ``peer_tensors`` via 1-shot CUDA kernel when eligible."""
+        nbytes = int(out.numel() * out.element_size())
+        if (
+            out.device.type == "cuda"
+            and len(peer_tensors) in (2, 4, 8)
+            and nbytes <= self._threshold_bytes
+            and cuda_kernels.is_available()
+        ):
+            cuda_kernels.symm_allreduce_max_f32(peer_tensors, out)
+            return out
+        import torch
+
+        out.copy_(peer_tensors[0])
+        for peer in peer_tensors[1:]:
+            torch.maximum(out, peer, out=out)
+        return out
+
+    def all_reduce_max_f32(self, tensor: Tensor, *, out: Tensor | None = None) -> Tensor:
+        """All-reduce FP32 element-wise max (e.g. 4-byte/row PrunedHead threshold ``tau``)."""
+        nbytes = int(tensor.numel() * tensor.element_size())
+        if (
+            self.can_use_fast_path
+            and tensor.device.type == "cuda"
+            and nbytes <= self._threshold_bytes
+        ):
+            rank = self._fallback.rank
+            self._peers[rank][: tensor.numel()].copy_(tensor.reshape(-1))
+            self._fallback.barrier()
+            target = out if out is not None else tensor.clone()
+            views = [p[: tensor.numel()].view_as(tensor) for p in self._peers]
+            cuda_kernels.symm_allreduce_max_f32(views, target)
+            self._fallback.barrier()
+            return target
+        gathered = self._fallback.all_gather(tensor.unsqueeze(0), dim=0)
+        reduced = gathered.amax(dim=0)
+        if out is not None:
+            out.copy_(reduced)
+            return out
+        return reduced

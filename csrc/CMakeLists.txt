@@ -59,6 +59,7 @@ add_library(ayaka_cuda_kernels SHARED
     ops/host_mailbox.cu
     ops/pruned_head.cu
     ops/pruned_head_batched.cu
+    ops/pruned_head_build.cu
     ops/vocab_tiled_head.cu
     ops/paged_pool_host.cc
     ops/paged_replay.cc
@@ -151,7 +152,7 @@ set_source_files_properties(
 # SealKV Tiered index builder computes certified conservative upper bounds (round-up FP16/UINT4)
 # and requires IEEE-accurate sqrt/div/subnormals rather than --use_fast_math approximations.
 set_source_files_properties(
-    kvcache/sealkv_tiered_index_kernel.cu
+    kvcache/sealkv_tiered_index_kernel.cu ops/pruned_head_build.cu
     PROPERTIES COMPILE_OPTIONS "--ftz=false;--prec-sqrt=true;--prec-div=true"
 )
 
