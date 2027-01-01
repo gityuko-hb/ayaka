@@ -467,17 +467,33 @@ class GraphRunner:
                     and bucket <= 4
                     and (bucket == 1 or pruned_head.max_batch >= 1)
                 )
+                use_vt_bucket = False
                 if use_pruned_bucket and pruned_head is not None:
                     try:
                         pruned_head.ensure_batch(bucket, sampling=True)
                     except Exception:
                         use_pruned_bucket = False
+                elif pruned_head is not None and bucket > 4:
+                    from ayaka.ops.backends.cuda import kernels
+
+                    logit_bytes = (
+                        bucket
+                        * pruned_head.vocab_size
+                        * self._model.compute_dtype.torch_dtype.itemsize
+                    )
+                    if kernels.has_vocab_tiled_head() and logit_bytes >= 16 * 1024 * 1024:
+                        pruned_head.ensure_vocab_tiled(
+                            bucket,
+                            dtype=self._model.compute_dtype.torch_dtype,
+                            sampling=True,
+                        )
+                        use_vt_bucket = True
                 for greedy in (True, False):
                     for masked in (False, True):
                         self._graphs[bucket, greedy, masked] = self._capture_one(
                             bucket, greedy, masked, metas
                         )
-                if use_pruned_bucket and pruned_head is not None:
+                if (use_pruned_bucket or use_vt_bucket) and pruned_head is not None:
                     for masked in (False, True):
                         self._pruned_topk_graphs[bucket, masked] = self._capture_one(
                             bucket, False, masked, metas, use_pruned_topk=True
@@ -667,7 +683,16 @@ class GraphRunner:
 
             if not kernels.has_pruned_head():
                 use_pruned_greedy = False
+        use_vt_bucket = False
+        if pruned is not None and bucket > 4:
+            from ayaka.ops.backends.cuda import kernels
+
+            logit_bytes = (
+                bucket * pruned.vocab_size * self._model.compute_dtype.torch_dtype.itemsize
+            )
+            use_vt_bucket = kernels.has_vocab_tiled_head() and logit_bytes >= 16 * 1024 * 1024
         pruned_topk = pruned if (use_pruned_topk and pruned is not None and bucket <= 4) else None
+        vt_topk = pruned if (use_pruned_topk and pruned is not None and use_vt_bucket) else None
         sampling_ops = self._model.ops.sampling
 
         def body() -> None:
@@ -677,8 +702,22 @@ class GraphRunner:
             if use_pruned_greedy and pruned is not None:
                 pruned.argmax(hidden, sampled, bitmask=controls.bitmask if controls else None)
                 return
+            if use_vt_bucket and greedy and pruned is not None:
+                pruned.vocab_tiled_argmax(
+                    hidden, sampled, bitmask=controls.bitmask if controls else None
+                )
+                return
             if pruned_topk is not None:
                 pruned_topk.sample_topk(
+                    hidden,
+                    batch,
+                    sampled,
+                    sampling_ops=sampling_ops,
+                    bitmask=controls.bitmask if controls else None,
+                )
+                return
+            if vt_topk is not None:
+                vt_topk.vocab_tiled_sample_topk(
                     hidden,
                     batch,
                     sampled,

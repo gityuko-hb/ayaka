@@ -606,3 +606,53 @@ def test_pruned_head_graphs_match_eager_for_greedy_topk_and_masks(dtype: DType) 
         for token in pruned_graphed[name]:
             assert token in cycle.allowed()
             cycle.consume_token(token)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [DType.BF16, DType.FP32])
+def test_runner_eager_high_batch_pruned_head_matches_dense(dtype: DType) -> None:
+    """Eager ModelRunner._forward_logits routes B > 4 through PrunedHead bit-exact with dense."""
+    from tiny_model import tiny_gpt2_config
+
+    config = tiny_gpt2_config(hidden_size=256, num_attention_heads=4, num_kv_heads=4, head_dim=64)
+    modes = (
+        ("greedy", {"temperature": 0.0}),
+        ("topk", {"temperature": 0.85, "top_k": 16, "top_p": 0.9, "min_p": 0.05}),
+        ("minp", {"temperature": 0.75, "top_k": 0, "top_p": 1.0, "min_p": 0.1}),
+    )
+    for label, sp_kwargs in modes:
+        results: list[dict[str, list[TokenId]]] = []
+        for use_pruned in (False, True):
+            stack = build_tiny_stack(
+                num_blocks=64,
+                max_running=16,
+                max_tokens_per_step=256,
+                block_size=16,
+                device="cuda",
+                dtype=dtype,
+                backends=("cuda", "torch"),
+                cuda_graph=False,
+                config=config,
+            )
+            if use_pruned:
+                stack.model.build_pruned_head()
+                assert stack.model.pruned_head is not None
+            # 10 concurrent requests -> B = 10 decode steps exercise Regime 2 W4A8 in runner!
+            constrained_names = [f"{label}_{i}" for i in range(0, 10, 3)]
+            _constrain(stack, *constrained_names)
+            for i in range(10):
+                stack.scheduler.add_request(
+                    _request(
+                        f"{label}_{i}",
+                        _prompt(50 + i, 6 + (i % 3)),
+                        max_tokens=5,
+                        seed=100 + i,
+                        **sp_kwargs,
+                    )
+                )
+            emitted, _ = _run_constrained(stack)
+            stack.kv.check_integrity()
+            results.append(emitted)
+        assert results[1] == results[0], (
+            f"runner eager B=10 mismatch for mode={label} dtype={dtype}"
+        )

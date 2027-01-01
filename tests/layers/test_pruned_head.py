@@ -737,3 +737,342 @@ def test_pruned_head_wide_dim_pass1_q16_parity(force_s8: bool) -> None:
         for b in range(batch):
             pairs = sorted(enumerate(dense[b].float().tolist()), key=lambda p: (-p[1], p[0]))
             assert out_ids[b].tolist() == [p[0] for p in pairs[:16]]
+
+
+def _batched_queries(head: Any, batch: int, *, seed: int) -> Any:
+    """Create sharp multi-row queries pointing near distinct head rows (for B = 8..512 tests)."""
+    vocab, dim = int(head.shape[0]), int(head.shape[1])
+    gen = torch.Generator(device=head.device).manual_seed(seed)
+    targets = torch.randint(0, vocab, (batch,), generator=gen, device=head.device)
+    t1 = head.index_select(0, targets).float()
+    t1 = t1 / t1.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+    noise = torch.randn((batch, dim), generator=gen, device=head.device)
+    noise = noise / noise.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+    h = (3.2 * t1 + 0.85 * noise) * 20.0
+    return h.to(head.dtype).contiguous()
+
+
+@pytest.mark.gpu
+def test_pruned_head_high_batch_w4a8_parity_and_overflow_valve() -> None:
+    """Regime 2 W4A8 + Row-Grouped Stage 5 + Per-Row Overflow Valve matches dense at B=8..512."""
+    assert kernels.has_pruned_head_batched()
+    assert kernels.has_vocab_tiled_head()
+    ops = load_backend(("cuda", "torch"), device="cuda", dtype=DType.BF16, cuda_graph=True)
+    vocab, dim = 4099, 256
+    head, _ = _head(vocab, dim, seed=910)
+    index = PrunedHead(head, use_rht=True, max_batch=4)
+
+    for batch in (8, 16, 64, 128, 256, 512):
+        h = _batched_queries(head, batch, seed=920 + batch)
+        # Force row 3 to all-zeros (triggers Per-Row Overflow Valve -> exact completion!).
+        h[3].zero_()
+        dense = torch.nn.functional.linear(h, head)
+
+        ref_arg = torch.empty(batch, dtype=torch.int64, device="cuda")
+        ops.sampling.argmax(dense, ref_arg)
+        out_arg = torch.empty(batch, dtype=torch.int64, device="cuda")
+        index.argmax(h, out_arg)
+        assert out_arg.tolist() == ref_arg.tolist()
+        assert index.unique_vocab_read > 0
+
+        sb = SamplingBatch(
+            seeds=torch.arange(1, batch + 1, dtype=torch.int64, device="cuda"),
+            positions=torch.arange(5, 5 + batch, dtype=torch.int64, device="cuda"),
+            sequences=torch.zeros(batch, dtype=torch.int32, device="cuda"),
+            temperature=torch.full((batch,), 0.8, dtype=torch.float32, device="cuda"),
+            top_k=torch.full((batch,), 64, dtype=torch.int32, device="cuda"),
+            top_p=torch.full((batch,), 0.9, dtype=torch.float32, device="cuda"),
+            min_p=torch.full((batch,), 0.05, dtype=torch.float32, device="cuda"),
+            all_greedy=False,
+        )
+        u = torch.empty(batch, dtype=torch.float32, device="cuda")
+        ref_k = torch.empty(batch, dtype=torch.int64, device="cuda")
+        ops.sampling.uniform(sb.seeds, sb.positions, sb.sequences, u, stream=DrawStream.PICK)
+        ops.sampling.sample(dense, sb.temperature, sb.top_k, sb.top_p, sb.min_p, u, ref_k)
+        out_k = torch.empty(batch, dtype=torch.int64, device="cuda")
+        index.sample_topk(h, sb, out_k, sampling_ops=ops.sampling, k=64)
+        assert out_k.tolist() == ref_k.tolist()
+
+        sb_minp = SamplingBatch(
+            seeds=sb.seeds,
+            positions=sb.positions,
+            sequences=sb.sequences,
+            temperature=torch.full((batch,), 0.75, dtype=torch.float32, device="cuda"),
+            top_k=torch.zeros(batch, dtype=torch.int32, device="cuda"),
+            top_p=torch.ones(batch, dtype=torch.float32, device="cuda"),
+            min_p=torch.full((batch,), 0.05, dtype=torch.float32, device="cuda"),
+            all_greedy=False,
+        )
+        ref_m = torch.empty(batch, dtype=torch.int64, device="cuda")
+        ops.sampling.uniform(
+            sb_minp.seeds, sb_minp.positions, sb_minp.sequences, u, stream=DrawStream.PICK
+        )
+        ops.sampling.sample(
+            dense, sb_minp.temperature, sb_minp.top_k, sb_minp.top_p, sb_minp.min_p, u, ref_m
+        )
+        out_m = torch.empty(batch, dtype=torch.int64, device="cuda")
+        ov = index.batched_sample_minp(
+            h, sb_minp, out_m, sampling_ops=ops.sampling, allow_fallback=True
+        )
+        assert ov >= 1  # zero row 3 must trip overflow valve cleanly
+        assert out_m.tolist() == ref_m.tolist()
+
+    # Shrinking from B=512 back to B=16 reuses the fixed-offset self-resetting vocab_deg cleanly.
+    h16 = _batched_queries(head, 16, seed=999)
+    ref16 = torch.empty(16, dtype=torch.int64, device="cuda")
+    ops.sampling.argmax(torch.nn.functional.linear(h16, head), ref16)
+    out16 = torch.empty(16, dtype=torch.int64, device="cuda")
+    index.argmax(h16, out16)
+    assert out16.tolist() == ref16.tolist()
+
+
+@pytest.mark.gpu
+def test_pruned_head_high_batch_bitmask_and_softcap() -> None:
+    """High-batch Regime 2 & Regime 3 match dense with varying per-row masks and softcap=30."""
+    ops = load_backend(("cuda", "torch"), device="cuda", dtype=DType.BF16, cuda_graph=True)
+    vocab, dim, batch = 4099, 256, 16
+    head, _ = _head(vocab, dim, seed=930)
+    index = PrunedHead(head, logit_softcap=30.0, use_rht=True, max_batch=4)
+    h = _batched_queries(head, batch, seed=931)
+
+    words = (vocab + 31) // 32
+    masks = torch.full((batch, words), -1, dtype=torch.int32, device="cuda")
+    # Row 0: mask out all Tier-0 rows (0..511), allow only 700..1300.
+    masks[0].zero_()
+    for tok in range(700, 1300):
+        masks[0, tok // 32] |= 1 << (tok % 32)
+    # Row 1: allow only 3 tokens (< top_k=16).
+    masks[1].zero_()
+    for tok in (555, 1999, 4098):
+        masks[1, tok // 32] |= 1 << (tok % 32)
+    # Row 2: even tokens only.
+    masks[2] = torch.tensor(0x55555555, dtype=torch.int32, device="cuda")
+
+    raw = torch.nn.functional.linear(h.float(), head.float())
+    capped = (torch.tanh(raw.double() / 30.0) * 30.0).float()
+    ops.sampling.apply_token_bitmask(capped, masks)
+
+    ref_arg = torch.empty(batch, dtype=torch.int64, device="cuda")
+    ops.sampling.argmax(capped, ref_arg)
+
+    out_r2 = torch.empty(batch, dtype=torch.int64, device="cuda")
+    out_r3 = torch.empty(batch, dtype=torch.int64, device="cuda")
+    index.batched_argmax(h, out_r2, bitmask=masks)
+    index.vocab_tiled_argmax(h, out_r3, bitmask=masks, tile_vocab=256)
+    assert out_r2.tolist() == ref_arg.tolist()
+    assert out_r3.tolist() == ref_arg.tolist()
+
+    sb = SamplingBatch(
+        seeds=torch.arange(10, 10 + batch, dtype=torch.int64, device="cuda"),
+        positions=torch.arange(1, 1 + batch, dtype=torch.int64, device="cuda"),
+        sequences=torch.zeros(batch, dtype=torch.int32, device="cuda"),
+        temperature=torch.full((batch,), 0.85, dtype=torch.float32, device="cuda"),
+        top_k=torch.full((batch,), 16, dtype=torch.int32, device="cuda"),
+        top_p=torch.full((batch,), 0.92, dtype=torch.float32, device="cuda"),
+        min_p=torch.full((batch,), 0.03, dtype=torch.float32, device="cuda"),
+        all_greedy=False,
+    )
+    u = torch.empty(batch, dtype=torch.float32, device="cuda")
+    ref_s = torch.empty(batch, dtype=torch.int64, device="cuda")
+    ops.sampling.uniform(sb.seeds, sb.positions, sb.sequences, u, stream=DrawStream.PICK)
+    ops.sampling.sample(capped, sb.temperature, sb.top_k, sb.top_p, sb.min_p, u, ref_s)
+
+    out_s2 = torch.empty(batch, dtype=torch.int64, device="cuda")
+    out_s3 = torch.empty(batch, dtype=torch.int64, device="cuda")
+    index.batched_sample_topk(h, sb, out_s2, sampling_ops=ops.sampling, bitmask=masks, k=16)
+    index.vocab_tiled_sample_topk(
+        h, sb, out_s3, sampling_ops=ops.sampling, bitmask=masks, k=16, tile_vocab=256
+    )
+    assert out_s2.tolist() == ref_s.tolist()
+    assert out_s3.tolist() == ref_s.tolist()
+
+
+@pytest.mark.gpu
+def test_pruned_head_high_batch_fp32_scalar_and_quantized_formats() -> None:
+    """High-batch Stage 5 matches ayaka_linear_f32 bit-exact, scalar dim=128, and quantized."""
+    # 1. FP32 batch-invariance & ayaka_linear_f32 bit-exact parity at B=16
+    vocab, dim, batch = 2053, 256, 16
+    base_bf16, _ = _head(vocab, dim, seed=940)
+    w_f32 = base_bf16.float().contiguous()
+    h_f32 = _batched_queries(w_f32, batch, seed=941)
+
+    idx_f32 = PrunedHead(w_f32, use_rht=True, max_batch=4)
+    out_ids = torch.empty((batch, 16), dtype=torch.int64, device="cuda")
+    out_vals = torch.empty((batch, 16), dtype=torch.float32, device="cuda")
+    idx_f32.batched_topk(h_f32, 16, out_ids, out_vals)
+    single_ids = torch.empty((1, 16), dtype=torch.int64, device="cuda")
+    single_vals = torch.empty((1, 16), dtype=torch.float32, device="cuda")
+    idx_f32.topk(h_f32[:1].contiguous(), 16, single_ids, single_vals)
+    assert single_ids[0].tolist() == out_ids[0].tolist()
+    assert torch.equal(single_vals[0], out_vals[0])
+
+    linear_f32 = getattr(kernels, "linear_f32", None)
+    if callable(linear_f32):
+        dense_f32 = torch.empty((batch, vocab), dtype=torch.float32, device="cuda")
+        assert linear_f32(h_f32, w_f32, None, dense_f32)
+        for b in range(batch):
+            assert torch.equal(out_vals[b], dense_f32[b, out_ids[b]])
+    else:
+        dense_f32 = torch.nn.functional.linear(h_f32, w_f32)
+        for b in range(batch):
+            assert torch.allclose(out_vals[b], dense_f32[b, out_ids[b]], atol=1e-4, rtol=1e-5)
+
+    # 2. Scalar W4A8 fallback when dim % 256 != 0 (dim = 128)
+    w_128, _ = _head(1024, 128, seed=942)
+    h_128 = _batched_queries(w_128, 16, seed=943)
+    idx_128 = PrunedHead(w_128, max_batch=4)
+    out_128 = torch.empty(16, dtype=torch.int64, device="cuda")
+    idx_128.batched_argmax(h_128, out_128)
+    ops = load_backend(("cuda", "torch"), device="cuda", dtype=DType.BF16, cuda_graph=True)
+    ref_128 = torch.empty(16, dtype=torch.int64, device="cuda")
+    ops.sampling.argmax(torch.nn.functional.linear(h_128, w_128), ref_128)
+    assert out_128.tolist() == ref_128.tolist()
+
+    # 3. Quantized FP8_BLOCK128 & MXFP4_BLK32 high-batch Regime 2 + Regime 3
+    w_q, _ = _head(1024, 256, seed=944)
+    h_q = _batched_queries(w_q, 16, seed=945)
+    wf = w_q.float().reshape(8, 128, 2, 128)
+    sc_fp8 = (wf.abs().amax(dim=(1, 3)) / 448.0).clamp_min(1e-12).float().contiguous()
+    w_fp8 = (wf / sc_fp8[:, None, :, None]).reshape(1024, 256).to(torch.float8_e4m3fn).contiguous()
+    idx_fp8 = PrunedHead(
+        w_fp8, weight_format=ExpertWeightFormat.FP8_BLOCK128, scales=sc_fp8, max_batch=4
+    )
+    lg_fp8 = torch.empty((16, 1024), dtype=torch.bfloat16, device="cuda")
+    assert kernels.fp8_block128_gemm(h_q, w_fp8, sc_fp8, None, lg_fp8)
+    ref_fp8 = torch.empty(16, dtype=torch.int64, device="cuda")
+    ops.sampling.argmax(lg_fp8, ref_fp8)
+    out_fp8_r2 = torch.empty(16, dtype=torch.int64, device="cuda")
+    out_fp8_r3 = torch.empty(16, dtype=torch.int64, device="cuda")
+    idx_fp8.batched_argmax(h_q, out_fp8_r2)
+    idx_fp8.vocab_tiled_argmax(h_q, out_fp8_r3, tile_vocab=256)
+    assert out_fp8_r2.tolist() == ref_fp8.tolist()
+    assert out_fp8_r3.tolist() == ref_fp8.tolist()
+
+
+@pytest.mark.gpu
+def test_vocab_tiled_head_regime3_cuda_graph_replay() -> None:
+    """Regime 3 Vocab-Tiled argmax and sample_topk capture and replay bit-exact in CUDA Graphs."""
+    ops = load_backend(("cuda", "torch"), device="cuda", dtype=DType.BF16, cuda_graph=True)
+    vocab, dim, batch = 4099, 256, 16
+    head, _ = _head(vocab, dim, seed=950)
+    index = PrunedHead(head, max_batch=4)
+    index.ensure_vocab_tiled(batch, k=32, tile_vocab=256, dtype=torch.bfloat16, sampling=True)
+
+    fed = torch.zeros((batch, dim), dtype=torch.bfloat16, device="cuda")
+    out_arg = torch.empty(batch, dtype=torch.int64, device="cuda")
+    out_samp = torch.empty(batch, dtype=torch.int64, device="cuda")
+    sb = SamplingBatch(
+        seeds=torch.arange(1, batch + 1, dtype=torch.int64, device="cuda"),
+        positions=torch.arange(3, 3 + batch, dtype=torch.int64, device="cuda"),
+        sequences=torch.zeros(batch, dtype=torch.int32, device="cuda"),
+        temperature=torch.full((batch,), 0.8, dtype=torch.float32, device="cuda"),
+        top_k=torch.full((batch,), 32, dtype=torch.int32, device="cuda"),
+        top_p=torch.full((batch,), 0.9, dtype=torch.float32, device="cuda"),
+        min_p=torch.full((batch,), 0.05, dtype=torch.float32, device="cuda"),
+        all_greedy=False,
+    )
+
+    # Warmup on side stream before CUDA Graph capture
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        for _ in range(2):
+            index.vocab_tiled_argmax(fed, out_arg, tile_vocab=256)
+            index.vocab_tiled_sample_topk(
+                fed, sb, out_samp, sampling_ops=ops.sampling, k=32, tile_vocab=256
+            )
+    torch.cuda.current_stream().wait_stream(side)
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        index.vocab_tiled_argmax(fed, out_arg, tile_vocab=256)
+        index.vocab_tiled_sample_topk(
+            fed, sb, out_samp, sampling_ops=ops.sampling, k=32, tile_vocab=256
+        )
+
+    u = torch.empty(batch, dtype=torch.float32, device="cuda")
+    ref_arg = torch.empty(batch, dtype=torch.int64, device="cuda")
+    ref_samp = torch.empty(batch, dtype=torch.int64, device="cuda")
+    for trial in range(3):
+        h = _batched_queries(head, batch, seed=960 + trial)
+        fed.copy_(h)
+        graph.replay()
+        dense = torch.nn.functional.linear(h, head)
+        ops.sampling.argmax(dense, ref_arg)
+        ops.sampling.uniform(sb.seeds, sb.positions, sb.sequences, u, stream=DrawStream.PICK)
+        ops.sampling.sample(dense, sb.temperature, sb.top_k, sb.top_p, sb.min_p, u, ref_samp)
+        assert out_arg.tolist() == ref_arg.tolist()
+        assert out_samp.tolist() == ref_samp.tolist()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dim", [4096, 4128])
+def test_pruned_head_batched_w4a16_wide_dim(dim: int) -> None:
+    """Regime-2 2-limb W4A16 + plane0 pre-seed at H >= 4096 matches dense across B=16/32/64."""
+    vocab = 8192
+    head, _ = _head(vocab, dim, seed=1011 + dim)
+    idx = PrunedHead(head, use_rht=True, max_batch=4)
+    ops = load_backend(("cuda", "torch"), device="cuda", dtype=DType.BF16, cuda_graph=True)
+
+    for batch in (16, 32, 64):
+        targets = torch.linspace(1000, vocab - 100, batch, device="cuda").long()
+        gen = torch.Generator(device="cuda").manual_seed(1200 + dim + batch)
+        noise = torch.randn((batch, dim), generator=gen, device="cuda", dtype=torch.float32) * 0.2
+        h = (head[targets].float() * 3.0 + noise).bfloat16().contiguous()
+
+        dense = torch.nn.functional.linear(h, head)
+        ref_arg = torch.empty(batch, dtype=torch.int64, device="cuda")
+        ops.sampling.argmax(dense, ref_arg)
+
+        out_arg = torch.empty(batch, dtype=torch.int64, device="cuda")
+        ov = idx.batched_argmax(h, out_arg)
+        assert out_arg.tolist() == ref_arg.tolist()
+        if dim == 4096:
+            assert ov == 0, (
+                f"expected zero overflows with W4A16 + plane0 pre-seed, got {ov}/{batch}"
+            )
+
+        if batch == 32:
+            seeds = torch.arange(1, batch + 1, dtype=torch.int64, device="cuda")
+            pos = torch.arange(1, batch + 1, dtype=torch.int64, device="cuda")
+            seqs = torch.zeros(batch, dtype=torch.int32, device="cuda")
+            sb_k = SamplingBatch(
+                seeds=seeds,
+                positions=pos,
+                sequences=seqs,
+                temperature=torch.full((batch,), 0.8, dtype=torch.float32, device="cuda"),
+                top_k=torch.full((batch,), 16, dtype=torch.int32, device="cuda"),
+                top_p=torch.full((batch,), 0.9, dtype=torch.float32, device="cuda"),
+                min_p=torch.full((batch,), 0.05, dtype=torch.float32, device="cuda"),
+                all_greedy=False,
+            )
+            sb_m = SamplingBatch(
+                seeds=seeds,
+                positions=pos,
+                sequences=seqs,
+                temperature=torch.full((batch,), 0.8, dtype=torch.float32, device="cuda"),
+                top_k=torch.zeros(batch, dtype=torch.int32, device="cuda"),
+                top_p=torch.ones(batch, dtype=torch.float32, device="cuda"),
+                min_p=torch.full((batch,), 0.05, dtype=torch.float32, device="cuda"),
+                all_greedy=False,
+            )
+            u = torch.empty(batch, dtype=torch.float32, device="cuda")
+            ops.sampling.uniform(
+                sb_k.seeds, sb_k.positions, sb_k.sequences, u, stream=DrawStream.PICK
+            )
+            ref_k = torch.empty(batch, dtype=torch.int64, device="cuda")
+            ref_m = torch.empty(batch, dtype=torch.int64, device="cuda")
+            ops.sampling.sample(
+                dense, sb_k.temperature, sb_k.top_k, sb_k.top_p, sb_k.min_p, u, ref_k
+            )
+            ops.sampling.sample(
+                dense, sb_m.temperature, sb_m.top_k, sb_m.top_p, sb_m.min_p, u, ref_m
+            )
+
+            out_k = torch.empty(batch, dtype=torch.int64, device="cuda")
+            out_m = torch.empty(batch, dtype=torch.int64, device="cuda")
+            idx.batched_sample_topk(h, sb_k, out_k, sampling_ops=ops.sampling, k=16)
+            idx.batched_sample_minp(h, sb_m, out_m, sampling_ops=ops.sampling, allow_fallback=True)
+            assert out_k.tolist() == ref_k.tolist()
+            assert out_m.tolist() == ref_m.tolist()

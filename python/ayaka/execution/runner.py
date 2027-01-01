@@ -83,12 +83,14 @@ if TYPE_CHECKING:
     from ayaka.kvcache.state_verify import LinearVerifyScratch
     from ayaka.kvcache.storage.pool import RecurrentStatePool
     from ayaka.kvcache.table import BlockTable
+    from ayaka.layers.embedding.pruned import PrunedHead
     from ayaka.models.base import CausalLM
     from ayaka.ops.kvcache import KVBuffers, LatentKVBuffers, SealKVStepView
     from ayaka.ops.linear_attention import (
         LinearVerifyStepView,
         RecurrentStateBuffers,
     )
+    from ayaka.sampling.logits import LogitControls
     from ayaka.scheduler.step import StepInput
     from ayaka.speculative.policy import DraftController
     from ayaka.speculative.proposer import Proposer
@@ -1149,12 +1151,30 @@ class ModelRunner:
         count = int(inputs.logit_rows.shape[0])
         if count == 0:
             return 0, [], hidden
-        logits = self._model.compute_logits(hidden.index_select(0, inputs.logit_rows))
+        h_logits = hidden.index_select(0, inputs.logit_rows)
         draft_by_req = {
             step.request_ids[index]: inputs.draft_tokens[index]
             for index in range(step.num_requests)
             if inputs.draft_tokens[index]
         }
+        pruned = self._model.pruned_head
+        if pruned is not None:
+            controls = build_controls(
+                logit_rows(step, inputs.logit_counts),
+                vocab_size=pruned.vocab_size,
+                eos_token_ids=self._eos,
+                penalties=self._penalties,
+                device=self._device,
+                constraints=self._constraints,
+                reasoning_budgets=self._reasoning_budgets,
+                draft_tokens=draft_by_req,
+            )
+            if self._try_pruned_logits(pruned, h_logits, step, inputs, controls):
+                return count, ([] if controls is None else [None] * count), hidden
+            logits = self._model.compute_logits(h_logits)
+            logprobs = self._sampler.sample(logits, inputs.sampling, inputs.sampled, controls)
+            return count, logprobs, hidden
+        logits = self._model.compute_logits(h_logits)
         controls = build_controls(
             logit_rows(step, inputs.logit_counts),
             vocab_size=int(logits.shape[-1]),
@@ -1167,6 +1187,69 @@ class ModelRunner:
         )
         logprobs = self._sampler.sample(logits, inputs.sampling, inputs.sampled, controls)
         return count, logprobs, hidden
+
+    def _try_pruned_logits(
+        self,
+        pruned: PrunedHead,
+        h_logits: torch.Tensor,
+        step: StepInput,
+        inputs: ModelInputs,
+        controls: LogitControls | None,
+    ) -> bool:
+        """Route eligible eager steps through full-spectrum :class:`PrunedHead` (B = 1..512+)."""
+        if controls is not None and (
+            controls.bias is not None
+            or controls.penalties is not None
+            or controls.any_raw_logprobs
+            or controls.any_sampling_logprobs
+        ):
+            return False
+        bitmask = None if controls is None else controls.bitmask
+        sampling_ops = self._model.ops.sampling
+        if inputs.sampling.all_greedy:
+            pruned.argmax(h_logits, inputs.sampled, bitmask=bitmask)
+            return True
+        active_params = [
+            params
+            for params, n_rows in zip(step.sampling_params, inputs.logit_counts, strict=True)
+            if n_rows > 0
+        ]
+        if not active_params:
+            return False
+        if all(p.temperature == 0.0 or (1 <= p.top_k <= 64) for p in active_params):
+            max_k = max((p.top_k for p in active_params if p.temperature > 0.0), default=1)
+            pruned.sample_topk(
+                h_logits,
+                inputs.sampling,
+                inputs.sampled,
+                sampling_ops=sampling_ops,
+                bitmask=bitmask,
+                k=max_k,
+            )
+            return True
+        if all(
+            p.temperature > 0.0 and p.top_k == 0 and p.top_p >= 1.0 and p.min_p > 0.0
+            for p in active_params
+        ):
+            return pruned.sample_minp(
+                h_logits,
+                inputs.sampling,
+                inputs.sampled,
+                sampling_ops=sampling_ops,
+                bitmask=bitmask,
+                fallback=True,
+            )
+        count = int(h_logits.shape[0])
+        if count * pruned.vocab_size * h_logits.element_size() > 64 * 1024 * 1024:
+            pruned.dense_chunked_sample(
+                h_logits,
+                inputs.sampling,
+                inputs.sampled,
+                sampling_ops=sampling_ops,
+                bitmask=bitmask,
+            )
+            return True
+        return False
 
     def _notify_proposer(
         self,

@@ -2295,6 +2295,96 @@ AYAKA_API int32_t ayaka_pruned_head(
     void* stream
 );
 
+/* High-Batch PrunedHead (Regime 2: B = 5..512+): Single-Pass Fused W4A8 + Per-Row Overflow Valve
+ * + Inverted Row-Grouped Stage-5 Verifier across all 9 ExpertWeightFormat encodings.
+ * Shares the exact same 4-bit plane0..3 index as ayaka_pruned_head (0 byte weight duplication,
+ * 0 byte est[B, V] HBM buffer, self-resetting vocab_deg counters for CUDA Graph compatibility).
+ * Sets overflow_flags[b] = 1 for any row whose survivors exceed AYAKA_PRUNED_HEAD_BATCHED_SURV_CAP
+ * (or min_p > out_width) so the caller completes only those rows via Regime 3. */
+#define AYAKA_PRUNED_HEAD_BATCHED_SURV_CAP 4096
+#define AYAKA_PRUNED_HEAD_BATCHED_ROW_STATE_BYTES 1024
+AYAKA_API int64_t ayaka_pruned_head_batched_work_bytes(
+    int32_t vocab,
+    int32_t dim,
+    int32_t rank,
+    int32_t max_batch
+);
+AYAKA_API int32_t ayaka_pruned_head_batched(
+    const void* hidden,
+    const void* head,
+    const void* head_scales,
+    const uint8_t* head_zeros,
+    const uint32_t* plane0,
+    const uint32_t* plane1,
+    const uint32_t* plane2,
+    const uint32_t* plane3,
+    const int8_t* coords,
+    const float* meta1,
+    const float* meta234,
+    const float* basis,
+    const float* mean,
+    const int32_t* tier0_rows,
+    int32_t num_tier0,
+    const uint32_t* token_bitmask,
+    const float* temperature,
+    const float* min_p,
+    void* work,
+    void* state,
+    uint8_t* overflow_flags,
+    int64_t* out_ids,
+    float* out_vals,
+    int32_t batch,
+    int32_t vocab,
+    int32_t dim,
+    int32_t rank,
+    int32_t top_k,
+    int32_t out_width,
+    int32_t weight_format,
+    int32_t hidden_dtype,
+    int32_t scale_dtype,
+    int32_t group_size,
+    int32_t zp_offset,
+    float global_scale,
+    int32_t planes_tiled,
+    int32_t use_rht,
+    float logit_softcap,
+    void* stream
+);
+
+/* Vocab-Tiled Head Merge (Regime 3): 1-pass L2-hot merge over [batch, tile_vocab] logit tiles.
+ * Eliminates full [batch, vocab] HBM allocations while preserving exact dtype rounding, optional
+ * softcap, optional token_bitmask, and smallest-ID tie-breaking. */
+AYAKA_API int32_t ayaka_vocab_tiled_merge_argmax(
+    const void* tile_logits,
+    const uint32_t* token_bitmask,
+    uint64_t* running_keys,
+    int64_t* out_ids,
+    int32_t batch,
+    int32_t tile_vocab,
+    int32_t vocab_offset,
+    int32_t total_vocab,
+    int32_t dtype_code,
+    float logit_softcap,
+    int32_t is_last_tile,
+    void* stream
+);
+AYAKA_API int32_t ayaka_vocab_tiled_merge_topk(
+    const void* tile_logits,
+    const uint32_t* token_bitmask,
+    uint64_t* running_keys,
+    int64_t* out_ids,
+    float* out_vals,
+    int32_t batch,
+    int32_t tile_vocab,
+    int32_t vocab_offset,
+    int32_t total_vocab,
+    int32_t top_k,
+    int32_t dtype_code,
+    float logit_softcap,
+    int32_t is_last_tile,
+    void* stream
+);
+
 /* Single-kernel fused Gated DeltaNet (GDN) decode step:
  *   fuses gate (g, beta) + causal_conv1d + SiLU + q/k L2-norm + FP32 delta-rule state update +
  *   gated RMSNorm into 1 race-free CUDA-graph-safe kernel with zero intermediate HBM buffers.
