@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from ayaka.core.types import ForwardMode
     from ayaka.ops.kvcache import KVBuffers
 
-__all__ = ["AttentionMetadata", "AttentionOps"]
+__all__ = ["AttentionMetadata", "AttentionOps", "ShardedAttention"]
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -101,4 +101,32 @@ class AttentionOps(Protocol):
         block_rows: Tensor,
     ) -> None:
         """Write the next ``VERIFY`` step into ``meta`` made by :meth:`verify_graph_metadata`."""
+        ...
+
+
+class ShardedAttention(Protocol):
+    """Attention of layers whose keys and values several ranks hold parts of."""
+
+    def attend(
+        self,
+        layer_id: int,
+        positions: Tensor,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        *,
+        scale: float,
+        sinks: Tensor | None = None,
+    ) -> Tensor:
+        """Keep the new keys and values, and return the output of every row of ``q``.
+
+        Args:
+            layer_id: The layer.
+            positions: ``[N]`` positions of the rows in their sequence.
+            q: ``[N, num_heads, head_dim]`` queries.
+            k: ``[N, num_kv_heads, head_dim]`` keys of the same rows.
+            v: Their values.
+            scale: Attention logit scale factor.
+            sinks: Optional logits ``[num_heads]`` of a virtual key without a value.
+        """
         ...

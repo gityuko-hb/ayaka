@@ -12,7 +12,7 @@ import torch
 from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from torch import Tensor
 
@@ -199,6 +199,10 @@ class EmulatedProcessGroup:
     def recv(self, src: int, *, like: Tensor) -> Tensor:
         return self._fabric.recv(src, self._rank, like=like)
 
+    def exchange(self, tensor: Tensor, *, dst: int, src: int) -> Callable[[], Tensor]:
+        self._fabric.send(self._rank, dst, tensor)
+        return lambda: self._fabric.recv(src, self._rank, like=tensor)
+
     def barrier(self) -> None:
         self._fabric.barrier()
 
@@ -254,6 +258,23 @@ class TorchProcessGroup:
         buf = torch.empty_like(like)
         self._dist.recv(buf, group_src=src, group=self._group)
         return buf
+
+    def exchange(self, tensor: Tensor, *, dst: int, src: int) -> Callable[[], Tensor]:
+        dist = self._dist
+        buf = torch.empty_like(tensor, memory_format=torch.contiguous_format)
+        works = dist.batch_isend_irecv(
+            [
+                dist.P2POp(dist.isend, tensor.contiguous(), group=self._group, group_peer=dst),
+                dist.P2POp(dist.irecv, buf, group=self._group, group_peer=src),
+            ]
+        )
+
+        def arrived() -> Tensor:
+            for work in works:
+                work.wait()
+            return buf
+
+        return arrived
 
     def barrier(self) -> None:
         self._dist.barrier(group=self._group)

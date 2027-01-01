@@ -38,6 +38,7 @@ add_library(ayaka_cuda_kernels SHARED
     attention/paged_decode_splitkv.cu
     attention/paged_decode_segments.cu
     attention/paged_ragged_attention.cu
+    attention/paged_ragged_part.cu
     attention/sealkv_paged_decode.cu
     attention/sealkv_paged_ragged.cu
     attention/sealkv_tiered_decode.cu

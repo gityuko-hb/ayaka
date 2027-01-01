@@ -487,6 +487,50 @@ AYAKA_API int32_t ayaka_paged_ragged_attention_ex(
     void* stream
 );
 
+/* One softmax over several launches, for keys and values that arrive in parts: every launch has the same queries, rows and
+ * positions, and other tokens. kv_lengths and block_table describe the tokens of one part, and row_positions count from
+ * the first of them; a row before it has a negative position and sees nothing. BF16 and FP16 queries over blocks of a
+ * multiple of 16 tokens, -2 for anything else.
+ *
+ * state, of ayaka_paged_ragged_state_bytes bytes, holds the sums between the launches. resume: it has those of earlier
+ * parts. finish: this is the last part, write the output.
+ *
+ * States of the same queries over other tokens can be joined. A state is [head_dim / 8 + 1, n] vectors of four floats;
+ * n[i] of the last row is (m0, m1, l0, l1), the largest scores and the sums of weights of two query vectors, and n[i] of
+ * every other row has two output channels of the first and two of the second. */
+AYAKA_API int64_t ayaka_paged_ragged_state_bytes(
+    int32_t total_rows, int32_t num_heads, int32_t num_kv_heads, int32_t head_dim, int32_t block_size, int32_t dtype
+);
+AYAKA_API int32_t ayaka_paged_ragged_attention_part(
+    const void* q,
+    const void* k_cache,
+    const void* v_cache,
+    const int32_t* block_table,
+    const int32_t* kv_lengths,
+    const int32_t* request_of_row,
+    const int32_t* row_positions,
+    const float* sinks,
+    void* out,
+    int32_t total_rows,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t block_size,
+    int32_t max_blocks,
+    int32_t layout,
+    int32_t dtype,
+    int32_t is_fp8_cache,
+    float scale,
+    float k_scale,
+    float v_scale,
+    void* state,
+    int32_t resume,
+    int32_t finish,
+    void* workspace,
+    int64_t workspace_bytes,
+    void* stream
+);
+
 /* Zero-sync on-GPU decode metadata builder: fills positions and slot_mapping. */
 AYAKA_API int32_t ayaka_build_decode_metadata_gpu(
     const int32_t* kv_lengths,

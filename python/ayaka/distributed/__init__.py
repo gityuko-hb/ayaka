@@ -20,6 +20,7 @@ if TYPE_CHECKING:
         TorchProcessGroup,
     )
     from ayaka.distributed.pipeline import PipelineScheduleResult, PipelineStage, run_1f1b_pipeline
+    from ayaka.distributed.ring_attention import RingAttention, RingLayout
 
 __all__ = [
     "EmulatedFabric",
@@ -28,6 +29,8 @@ __all__ = [
     "PipelineScheduleResult",
     "PipelineStage",
     "RankCoords",
+    "RingAttention",
+    "RingLayout",
     "SymmetricAllReduce",
     "TorchProcessGroup",
     "run_1f1b_pipeline",
@@ -43,6 +46,7 @@ _EXPORTS = {
         "TorchProcessGroup",
     ),
     "pipeline": ("PipelineScheduleResult", "PipelineStage", "run_1f1b_pipeline"),
+    "ring_attention": ("RingAttention", "RingLayout"),
 }
 
 __getattr__, __dir__ = build_lazy_exports(__name__, _EXPORTS, globals())
