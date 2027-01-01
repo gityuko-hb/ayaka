@@ -56,9 +56,35 @@ inline int cached_sm_count() {
     return count;
 }
 
+// Verify that the loaded image for `kernel` was compiled for SM 9.0+ (both binary and PTX source).
+// A library containing only compute_8x PTX JIT-compiled on Hopper/Blackwell compiles out pdl_enter(),
+// so programmatic stream serialization must stay disabled for such kernels.
+inline bool kernel_has_pdl(const void* kernel, int device) {
+    constexpr size_t kSlots = 256;
+    static std::atomic<uintptr_t> keys[kSlots];
+    static std::atomic<int> vals[kSlots];
+    const uintptr_t tag =
+        reinterpret_cast<uintptr_t>(kernel) ^ (static_cast<uintptr_t>(device + 1) * 0x9e3779b9u);
+    const size_t idx = (tag ^ (tag >> 16)) & (kSlots - 1);
+    if (keys[idx].load(std::memory_order_acquire) == tag) {
+        const int cached = vals[idx].load(std::memory_order_relaxed);
+        if (cached != 0) {
+            return cached > 0;
+        }
+    }
+    cudaFuncAttributes attr = {};
+    const bool ok = cudaFuncGetAttributes(&attr, kernel) == cudaSuccess &&
+                    attr.binaryVersion >= 90 &&
+                    (attr.ptxVersion == 0 || attr.ptxVersion >= 90);
+    vals[idx].store(ok ? 1 : -1, std::memory_order_relaxed);
+    keys[idx].store(tag, std::memory_order_release);
+    return ok;
+}
+
 // Whether a launch may begin while the one before it on its stream still runs: programmatic dependent launch. Asked for
-// with AYAKA_CUDA_PDL=1 and only there from SM 9.0 on. Off by default until it has been measured on such a GPU.
-inline bool overlaps_launches() {
+// with AYAKA_CUDA_PDL=1 and only there from SM 9.0 on, and only when the loaded kernel actually holds SM 9.0+ code.
+// Off by default until it has been measured on such a GPU.
+inline bool overlaps_launches(const void* kernel = nullptr) {
     static const bool wanted = [] {
         const char* value = std::getenv("AYAKA_CUDA_PDL");
         return value != nullptr && value[0] == '1' && value[1] == '\0';
@@ -78,7 +104,10 @@ inline bool overlaps_launches() {
         }
         majors[device].store(major, std::memory_order_relaxed);
     }
-    return major >= 9;
+    if (major < 9) {
+        return false;
+    }
+    return kernel == nullptr || kernel_has_pdl(kernel, device);
 }
 
 // kernel<<<grid, threads, 0, stream>>>(args...), which may overlap with the launch before it. Only for kernels that
@@ -90,7 +119,7 @@ void launch(void (*kernel)(Params...), dim3 grid, dim3 threads, cudaStream_t str
     config.blockDim = threads;
     config.stream = stream;
     cudaLaunchAttribute overlap = {};
-    if (overlaps_launches()) {
+    if (overlaps_launches(reinterpret_cast<const void*>(kernel))) {
         overlap.id = cudaLaunchAttributeProgrammaticStreamSerialization;
         overlap.val.programmaticStreamSerializationAllowed = 1;
         config.attrs = &overlap;
