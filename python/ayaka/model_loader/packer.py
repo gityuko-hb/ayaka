@@ -16,6 +16,7 @@ from ayaka.configs.device import DeviceConfig
 from ayaka.configs.model_source import ModelSourceConfig
 from ayaka.core.errors import ModelLoadError
 from ayaka.model_loader.aypk_builder import PACKED_BUFFERS
+from ayaka.model_loader.aypk_parts import copy_in_parts
 from ayaka.model_loader.aypk_targets import bind_pack_targets, find_pack_targets
 from ayaka.model_loader.stream import for_each_with_buffer, read_bytes
 from ayaka.utils.dtypes import DType
@@ -318,6 +319,7 @@ def load_model_from_aypk(
     pack_verify: PackVerifyMode = "auto",
     weight_residency: WeightResidencyMode = "auto",
     direct_io: DirectIoMode = "auto",
+    share_entries: bool = False,
 ) -> MmapLease | None:
     """Fill a materialized ``CausalLM`` directly from an ``AYPK01`` file.
 
@@ -326,6 +328,7 @@ def load_model_from_aypk(
     views before returning the lease. ``weight_residency`` chooses random-access ``mmap``
     (``"mmap"``) or bounded sliding-window read-ahead (``"prefetch"``). ``direct_io`` selects
     4 KiB-aligned direct reads (``"auto"``, ``"on"``, or ``"off"``) for copied payloads.
+    ``share_entries`` lets several threads read parts of one tensor, instead of one thread each.
     The returned :class:`~ayaka.utils.mmap_utils.MmapLease` keeps the mapping alive until shutdown.
 
     Raises:
@@ -342,6 +345,7 @@ def load_model_from_aypk(
             pack_verify=pack_verify,
             weight_residency=weight_residency,
             direct_io=direct_io,
+            share_entries=share_entries,
             slab_regions_out=slab_regions,
         )
         if mapped:
@@ -403,6 +407,7 @@ def _fill_from_aypk(
     pack_verify: PackVerifyMode = "auto",
     weight_residency: WeightResidencyMode = "auto",
     direct_io: DirectIoMode = "auto",
+    share_entries: bool = False,
     slab_regions_out: list[tuple[int, int, int]] | None = None,
 ) -> int:
     """Copy or map every tensor of ``aypk`` that ``model`` has; the bytes that were mapped."""
@@ -419,14 +424,28 @@ def _fill_from_aypk(
         for entry in bound.mapped[:4]:
             advise_willneed(mapping, entry.offset, entry.nbytes)
         advise_normal(mapping)
-    _copy_entries(aypk, bound.copies, verify=pack_verify != "header", direct_io=direct_io)
+    _copy_entries(
+        aypk,
+        bound.copies,
+        verify=pack_verify != "header",
+        direct_io=direct_io,
+        share=share_entries,
+    )
     return sum(entry.nbytes for entry in bound.mapped)
 
 
 def _copy_entries(
-    aypk: AypkFile, copies: list[PackCopy], *, verify: bool, direct_io: DirectIoMode
+    aypk: AypkFile,
+    copies: list[PackCopy],
+    *,
+    verify: bool,
+    direct_io: DirectIoMode,
+    share: bool = False,
 ) -> None:
-    """Read every entry of ``copies``, each by one thread, a stripe at a time and in order."""
+    """Read every entry of ``copies``, each by one thread, a stripe at a time and in order.
+
+    With ``share``, the stripes of an entry go to whichever thread is free.
+    """
     from ayaka.model_loader.loader import resolve_direct_io
 
     largest = max((copy.entry.nbytes for copy in copies), default=0)
@@ -438,6 +457,10 @@ def _copy_entries(
         direct=use_direct,
         drop_cache=drop_cache,
     ) as file:
+        if share:
+            checks = verify and aypk.has_checksums
+            copy_in_parts(file, copies, verify=checks, direct=use_direct, path=aypk.path)
+            return
 
         def fill(copy: PackCopy, buffer: torch.Tensor) -> None:
             entry = copy.entry
