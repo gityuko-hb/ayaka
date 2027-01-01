@@ -31,8 +31,14 @@ Ada, Hopper (``mma.b1.xor.popc``), and Blackwell (``mma.s8``):
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
+import os
+import struct
+import weakref
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, cast
 
 import torch
@@ -43,7 +49,7 @@ from ayaka.memory.expert_format import ExpertWeightFormat
 from ayaka.ops.sampling import DrawStream
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sequence
 
     from ayaka.ops.sampling import SamplingOps
     from ayaka.sampling.batch import SamplingBatch
@@ -62,11 +68,31 @@ _SUM_SLACK: Final = 2.0**-12
 _NORM_SLACK: Final = 1.0 + 2.0**-10
 #: Maximum hot vocabulary rows pre-evaluated in Tier-0 before Pass 1.
 _MAX_TIER0: Final = 512
+#: Smaller Tier-0 count for Zero-VRAM Host-UVA heads to keep PCIe reads <= 640 KB/step.
+_MAX_TIER0_HOST: Final = 64
 #: Deterministic Rademacher sign seeds matching ``csrc/ops/pruned_head.cu`` bit-for-bit.
 _RHT_SEED1: Final = 0x13579BDF
 _RHT_SEED2: Final = 0x2468ACE1
 #: Default L2-hot vocabulary tile size for Regime 3 (multiple of 128 for FP8_BLOCK128).
 _DEFAULT_TILE_VOCAB: Final = 16384
+#: Streaming Randomized Subspace Sketch hyperparameters (O(H * 96) VRAM even at H=16,384).
+_SKETCH_OVERSAMPLE: Final = 32
+_SKETCH_ITERS: Final = 4
+#: Persistent disk cache format header (zero-pickle raw contiguous tensor payload).
+_CACHE_MAGIC: Final = b"AYKAPH04"
+_CACHE_VERSION: Final = 4
+_CACHE_BUFFERS: Final = (
+    "plane0",
+    "plane1",
+    "plane2",
+    "plane3",
+    "coords",
+    "meta1",
+    "meta234",
+    "basis",
+    "mean",
+    "tier0_rows",
+)
 
 _FLOAT_DTYPE_TO_FORMAT: Final[dict[torch.dtype, ExpertWeightFormat]] = {
     torch.float32: ExpertWeightFormat.FP32,
@@ -292,14 +318,34 @@ class PrunedHead(nn.Module):
         logit_softcap: float | None = None,
         use_rht: bool | None = None,
         max_batch: int = 1,
+        device: torch.device | str | None = None,
+        cache_dir: str | Path | None = None,
     ) -> None:
         super().__init__()
         if logit_softcap is not None and (not math.isfinite(logit_softcap) or logit_softcap <= 0.0):
             raise ValueError(f"logit_softcap must be finite and positive, got {logit_softcap}")
-        if not (weight.is_cuda and weight.is_contiguous()):
+        if weight.is_cuda:
+            if not weight.is_contiguous():
+                raise ValueError(
+                    "a pruned head needs a contiguous weight on a CUDA device, with a width of at "
+                    f"least {_RANK} that is a multiple of 32; "
+                    f"got {weight.dtype} {list(weight.shape)} on {weight.device}"
+                )
+            target_dev = weight.device
+        elif weight.device.type == "cpu" and device is not None:
+            resolved_dev = torch.device(device)
+            if resolved_dev.type != "cuda" or not weight.is_contiguous():
+                raise ValueError(
+                    "a Host-UVA pruned head requires a contiguous CPU weight and a CUDA target "
+                    f"device; got {weight.dtype} {list(weight.shape)} on {weight.device} -> "
+                    f"{resolved_dev}"
+                )
+            target_dev = resolved_dev
+        else:
             raise ValueError(
-                "a pruned head needs a contiguous weight on a CUDA device, with a width of at "
-                f"least {_RANK} that is a multiple of 32; "
+                "a pruned head needs a contiguous weight on a CUDA device (or a contiguous CPU "
+                "weight with device='cuda' for Host-UVA), with a width of at least "
+                f"{_RANK} that is a multiple of 32; "
                 f"got {weight.dtype} {list(weight.shape)} on {weight.device}"
             )
         wfmt, vocab, dim, resolved_g = _infer_head_shape_and_format(
@@ -311,10 +357,16 @@ class PrunedHead(nn.Module):
         )
         if dim < _RANK or dim % 32 != 0:
             raise ValueError(f"pruned head width must be >= {_RANK} and divisible by 32; got {dim}")
-        if scales is not None and (not scales.is_cuda or not scales.is_contiguous()):
-            scales = scales.to(weight.device).contiguous()
-        if zeros is not None and (not zeros.is_cuda or not zeros.is_contiguous()):
-            zeros = zeros.to(weight.device).contiguous()
+        if scales is not None:
+            if weight.is_cuda and (not scales.is_cuda or not scales.is_contiguous()):
+                scales = scales.to(target_dev).contiguous()
+            elif not scales.is_contiguous():
+                scales = scales.contiguous()
+        if zeros is not None:
+            if weight.is_cuda and (not zeros.is_cuda or not zeros.is_contiguous()):
+                zeros = zeros.to(target_dev).contiguous()
+            elif not zeros.is_contiguous():
+                zeros = zeros.contiguous()
 
         from ayaka.ops.backends.cuda import kernels
 
@@ -323,10 +375,16 @@ class PrunedHead(nn.Module):
         if max_batch < 1 or max_batch > kernels.PRUNED_HEAD_MAX_BATCH:
             raise ValueError(f"max_batch out of supported range: {max_batch}")
 
-        # Keep native head references outside nn.Module parameter tree so state_dict() stays empty.
-        self._head: tuple[torch.Tensor, ...] = (weight,)
-        self._scales: tuple[torch.Tensor, ...] = () if scales is None else (scales,)
-        self._zeros: tuple[torch.Tensor, ...] = () if zeros is None else (zeros,)
+        self._device: torch.device = target_dev
+        self._head: tuple[torch.Tensor, ...] = ()
+        self._scales: tuple[torch.Tensor, ...] = ()
+        self._zeros: tuple[torch.Tensor, ...] = ()
+        self._host_resident: bool = False
+        self._head_dev_ptr: int | None = None
+        self._scales_dev_ptr: int | None = None
+        self._zeros_dev_ptr: int | None = None
+        self._bind_head_tensors(weight, scales, zeros)
+
         self.weight_format = wfmt
         self.vocab_size = vocab
         self.hidden_size = dim
@@ -337,8 +395,9 @@ class PrunedHead(nn.Module):
         self._use_rht = (
             bool(use_rht if use_rht is not None else True) and dim >= 256 and dim % 256 == 0
         )
-        self._planes_tiled = _can_tile_planes(weight.device, dim, allow_blackwell=True)
+        self._planes_tiled = _can_tile_planes(target_dev, dim, allow_blackwell=True)
         self._max_batch = max_batch
+        self.loaded_from_cache: bool = False
         # Lazy sampling scratch (kept out of buffers() so index_bytes() matches buffer footprint).
         self._sample_cap: int = 0
         self._sample_ids: torch.Tensor | None = None
@@ -363,54 +422,133 @@ class PrunedHead(nn.Module):
         self._vt_tile_dtype: torch.dtype | None = None
         self._vt_tile_buf: torch.Tensor | None = None
 
+        dev = target_dev
+        work_bytes = kernels.pruned_head_work_bytes(vocab, dim, _RANK, max_batch)
+        state_ints = (max_batch * kernels.PRUNED_HEAD_ROW_STATE_BYTES) // 4
+        self.register_buffer(
+            "work", torch.zeros(work_bytes, dtype=torch.uint8, device=dev), persistent=False
+        )
+        self.register_buffer(
+            "state", torch.zeros(state_ints, dtype=torch.int32, device=dev), persistent=False
+        )
+
+        cache_path: Path | None = None
+        if cache_dir is not None:
+            cache_path = Path(cache_dir) / f"{self.cache_key()}.ayaka_ph"
+            if self._try_load_cache(cache_path):
+                self.loaded_from_cache = True
+                return
+
         words = dim // 32
-        dev = weight.device
-        rht_s1 = _rht_signs(dim, _RHT_SEED1, dev) if self._use_rht else None
-        rht_s2 = _rht_signs(dim, _RHT_SEED2, dev) if self._use_rht else None
+        use_cuda_builder = kernels.has_pruned_head_builder() and dim <= 16384
 
         with torch.inference_mode(False), torch.no_grad():
             mean = self._mean_row()
             basis = self._directions(mean, _RANK)
-            p0_raw = torch.empty((vocab, words), dtype=torch.uint32, device=dev)
-            p1_raw = torch.empty((vocab, words), dtype=torch.uint32, device=dev)
-            p2_raw = torch.empty((vocab, words), dtype=torch.uint32, device=dev)
-            p3_raw = torch.empty((vocab, words), dtype=torch.uint32, device=dev)
             row_norms = torch.empty(vocab, dtype=torch.float32, device=dev)
 
-            work_bytes = kernels.pruned_head_work_bytes(vocab, dim, _RANK, max_batch)
-            state_ints = (max_batch * kernels.PRUNED_HEAD_ROW_STATE_BYTES) // 4
-            tables: dict[str, torch.Tensor] = {
-                "coords": torch.empty((vocab, _RANK), dtype=torch.int8, device=dev),
-                "meta1": torch.zeros((vocab, 4), dtype=torch.float32, device=dev),
-                "meta234": torch.zeros((vocab, 8), dtype=torch.float32, device=dev),
-                "basis": basis,
-                "mean": mean,
-                "work": torch.zeros(work_bytes, dtype=torch.uint8, device=dev),
-                "state": torch.zeros(state_ints, dtype=torch.int32, device=dev),
-            }
-            for name, table in tables.items():
-                self.register_buffer(name, table, persistent=False)
+            self.register_buffer(
+                "coords",
+                torch.empty((vocab, _RANK), dtype=torch.int8, device=dev),
+                persistent=False,
+            )
+            self.register_buffer(
+                "meta1", torch.zeros((vocab, 4), dtype=torch.float32, device=dev), persistent=False
+            )
+            self.register_buffer(
+                "meta234",
+                torch.zeros((vocab, 8), dtype=torch.float32, device=dev),
+                persistent=False,
+            )
+            self.register_buffer("basis", basis, persistent=False)
+            self.register_buffer("mean", mean, persistent=False)
 
-            for start, chunk in self._chunks():
-                self._index(start, chunk, p0_raw, p1_raw, p2_raw, p3_raw, row_norms, rht_s1, rht_s2)
+            if use_cuda_builder:
+                if self._planes_tiled:
+                    tiles16 = (vocab + 15) // 16
+                    p_shape: tuple[int, ...] = (tiles16, dim // 256, 32, 4)
+                    # Zero-init guarantees padded tail rows [vocab, tiles16*16) stay 0 without a
+                    # duplicate 254-635 MB swizzle allocation.
+                    p0 = torch.zeros(p_shape, dtype=torch.uint32, device=dev)
+                    p1 = torch.zeros(p_shape, dtype=torch.uint32, device=dev)
+                    p2 = torch.zeros(p_shape, dtype=torch.uint32, device=dev)
+                    p3 = torch.zeros(p_shape, dtype=torch.uint32, device=dev)
+                else:
+                    p_shape = (vocab, words)
+                    p0 = torch.empty(p_shape, dtype=torch.uint32, device=dev)
+                    p1 = torch.empty(p_shape, dtype=torch.uint32, device=dev)
+                    p2 = torch.empty(p_shape, dtype=torch.uint32, device=dev)
+                    p3 = torch.empty(p_shape, dtype=torch.uint32, device=dev)
+                self.register_buffer("plane0", p0, persistent=False)
+                self.register_buffer("plane1", p1, persistent=False)
+                self.register_buffer("plane2", p2, persistent=False)
+                self.register_buffer("plane3", p3, persistent=False)
+                for start, chunk in self._chunks():
+                    self._index_cuda(start, chunk, row_norms)
+            else:
+                rht_s1 = _rht_signs(dim, _RHT_SEED1, dev) if self._use_rht else None
+                rht_s2 = _rht_signs(dim, _RHT_SEED2, dev) if self._use_rht else None
+                p0_raw = torch.empty((vocab, words), dtype=torch.uint32, device=dev)
+                p1_raw = torch.empty((vocab, words), dtype=torch.uint32, device=dev)
+                p2_raw = torch.empty((vocab, words), dtype=torch.uint32, device=dev)
+                p3_raw = torch.empty((vocab, words), dtype=torch.uint32, device=dev)
+                for start, chunk in self._chunks():
+                    self._index(
+                        start, chunk, p0_raw, p1_raw, p2_raw, p3_raw, row_norms, rht_s1, rht_s2
+                    )
+                if self._planes_tiled:
+                    p0_final = _swizzle_plane(p0_raw, vocab, dim)
+                    p1_final = _swizzle_plane(p1_raw, vocab, dim)
+                    p2_final = _swizzle_plane(p2_raw, vocab, dim)
+                    p3_final = _swizzle_plane(p3_raw, vocab, dim)
+                else:
+                    p0_final, p1_final, p2_final, p3_final = p0_raw, p1_raw, p2_raw, p3_raw
+                self.register_buffer("plane0", p0_final, persistent=False)
+                self.register_buffer("plane1", p1_final, persistent=False)
+                self.register_buffer("plane2", p2_final, persistent=False)
+                self.register_buffer("plane3", p3_final, persistent=False)
 
             tier0 = self._build_tier0_rows(row_norms)
             self.register_buffer("tier0_rows", tier0, persistent=False)
 
-            if self._planes_tiled:
-                p0_final = _swizzle_plane(p0_raw, vocab, dim)
-                p1_final = _swizzle_plane(p1_raw, vocab, dim)
-                p2_final = _swizzle_plane(p2_raw, vocab, dim)
-                p3_final = _swizzle_plane(p3_raw, vocab, dim)
-            else:
-                p0_final, p1_final, p2_final, p3_final = p0_raw, p1_raw, p2_raw, p3_raw
-            self.register_buffer("plane0", p0_final, persistent=False)
-            self.register_buffer("plane1", p1_final, persistent=False)
-            self.register_buffer("plane2", p2_final, persistent=False)
-            self.register_buffer("plane3", p3_final, persistent=False)
+        if cache_path is not None:
+            self.save_cache(cache_path)
+
+    def _bind_head_tensors(
+        self,
+        weight: torch.Tensor,
+        scales: torch.Tensor | None,
+        zeros: torch.Tensor | None,
+    ) -> None:
+        """Bind native head tensors, registering CPU tensors for zero-copy CUDA UVA reads."""
+        from ayaka.ops.backends.cuda import kernels
+
+        def _uva_ptr(tensor: torch.Tensor | None) -> int | None:
+            if tensor is None or tensor.is_cuda:
+                return None
+            dev_ptr, registered = kernels.host_register_uva(tensor)
+            if registered:
+                host_ptr = int(tensor.data_ptr())
+                weakref.finalize(tensor, kernels.host_unregister_uva, host_ptr).atexit = False
+            return dev_ptr
+
+        self._head = (weight,)
+        self._scales = () if scales is None else (scales,)
+        self._zeros = () if zeros is None else (zeros,)
+        self._host_resident = not weight.is_cuda
+        self._head_dev_ptr = _uva_ptr(weight)
+        self._scales_dev_ptr = _uva_ptr(scales)
+        self._zeros_dev_ptr = _uva_ptr(zeros)
 
     @classmethod
-    def from_descriptor(cls, descriptor: PrunedHeadDescriptor, *, max_batch: int = 1) -> PrunedHead:
+    def from_descriptor(
+        cls,
+        descriptor: PrunedHeadDescriptor,
+        *,
+        max_batch: int = 1,
+        device: torch.device | str | None = None,
+        cache_dir: str | Path | None = None,
+    ) -> PrunedHead:
         """Construct a :class:`PrunedHead` from a :class:`PrunedHeadDescriptor`."""
         return cls(
             descriptor.weight,
@@ -422,6 +560,8 @@ class PrunedHead(nn.Module):
             global_scale=descriptor.global_scale,
             logit_softcap=descriptor.logit_softcap,
             max_batch=max_batch,
+            device=device,
+            cache_dir=cache_dir,
         )
 
     @staticmethod
@@ -530,6 +670,189 @@ class PrunedHead(nn.Module):
         return self._use_rht
 
     @property
+    def host_resident(self) -> bool:
+        """Whether the raw Stage-5 head weight lives in pinned Host-UVA RAM (0 head VRAM)."""
+        return self._host_resident
+
+    @property
+    def head_weight(self) -> torch.Tensor:
+        """Native head weight tensor (on GPU or pinned Host-UVA RAM)."""
+        return self._head[0]
+
+    @property
+    def head_scales(self) -> torch.Tensor | None:
+        """Native quantization scales tensor, or ``None`` for unquantized float heads."""
+        return self._scales[0] if self._scales else None
+
+    @property
+    def head_zeros(self) -> torch.Tensor | None:
+        """Native quantization zero-point tensor, or ``None`` when unused."""
+        return self._zeros[0] if self._zeros else None
+
+    def offload_head_to_host(self) -> int:
+        """Move GPU-resident head weights into pinned Host-UVA RAM, freeing VRAM for KV/experts.
+
+        Returns the exact number of GPU weight bytes freed (0 if already host-resident).
+        """
+        if self._host_resident:
+            return 0
+        freed = 0
+
+        def _to_pinned(t: torch.Tensor) -> torch.Tensor:
+            nonlocal freed
+            freed += int(t.nbytes)
+            dst = torch.empty(t.shape, dtype=t.dtype, device="cpu", pin_memory=True)
+            dst.copy_(t, non_blocking=False)
+            return dst
+
+        host_w = _to_pinned(self._head[0])
+        host_s = _to_pinned(self._scales[0]) if self._scales else None
+        host_z = _to_pinned(self._zeros[0]) if self._zeros else None
+        self._bind_head_tensors(host_w, host_s, host_z)
+        if int(self.tier0_rows.numel()) > _MAX_TIER0_HOST:
+            self.register_buffer(
+                "tier0_rows",
+                self.tier0_rows[:_MAX_TIER0_HOST].contiguous(),
+                persistent=False,
+            )
+        return freed
+
+    def cache_key(self) -> str:
+        """Deterministic SHA-256 fingerprint of the head weights and index layout."""
+        h = hashlib.sha256()
+        meta = {
+            "v": _CACHE_VERSION,
+            "vocab": self.vocab_size,
+            "dim": self.hidden_size,
+            "fmt": self.weight_format.name,
+            "dtype": str(self._head[0].dtype),
+            "g": self.group_size,
+            "zp": self.zp_offset,
+            "gs": self.global_scale,
+            "rht": self._use_rht,
+            "tiled": self._planes_tiled,
+            "host": self._host_resident,
+        }
+        h.update(json.dumps(meta, sort_keys=True).encode("utf-8"))
+        w = self._head[0]
+        n = int(w.shape[0])
+        sample_rows = sorted({min(n - 1, (i * n) // 16) for i in range(16)} | {0, n - 1})
+        for r in sample_rows:
+            row_cpu = w[r].detach().cpu().contiguous().view(torch.uint8)
+            h.update(row_cpu.numpy().tobytes())
+        for extra in (*self._scales, *self._zeros):
+            en = int(extra.shape[0])
+            for r in sorted({0, en // 2, en - 1}):
+                ec = extra[r].detach().cpu().contiguous().view(torch.uint8)
+                h.update(ec.numpy().tobytes())
+        return h.hexdigest()[:32]
+
+    def save_cache(self, path: str | Path) -> None:
+        """Persist the 4-bit index buffers to ``path`` using a zero-pickle binary format."""
+        dst = Path(path)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        names = [n for n in _CACHE_BUFFERS if hasattr(self, n)]
+        entries: list[dict[str, Any]] = []
+        blobs: list[bytes] = []
+        for name in names:
+            buf = cast("torch.Tensor", getattr(self, name)).detach().cpu().contiguous()
+            raw = buf.view(torch.uint8).numpy().tobytes()
+            entries.append(
+                {
+                    "name": name,
+                    "dtype": str(buf.dtype).removeprefix("torch."),
+                    "shape": list(buf.shape),
+                    "nbytes": len(raw),
+                }
+            )
+            blobs.append(raw)
+        header = json.dumps({"version": _CACHE_VERSION, "tensors": entries}).encode("utf-8")
+        tmp = dst.with_suffix(f".tmp.{os.getpid()}")
+        try:
+            with tmp.open("wb") as fh:
+                fh.write(_CACHE_MAGIC)
+                fh.write(struct.pack("<I", len(header)))
+                fh.write(header)
+                for blob in blobs:
+                    fh.write(blob)
+            tmp.replace(dst)
+        except OSError:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+            raise
+
+    def _try_load_cache(self, path: Path) -> bool:
+        """Load cached 4-bit index buffers from ``path`` into ``self._device`` if valid."""
+        if not path.is_file():
+            return False
+        try:
+            with path.open("rb") as fh:
+                if fh.read(len(_CACHE_MAGIC)) != _CACHE_MAGIC:
+                    return False
+                hdr_len_bytes = fh.read(4)
+                if len(hdr_len_bytes) != 4:
+                    return False
+                (hdr_len,) = struct.unpack("<I", hdr_len_bytes)
+                meta = json.loads(fh.read(hdr_len).decode("utf-8"))
+                if meta.get("version") != _CACHE_VERSION:
+                    return False
+                entries = meta.get("tensors", [])
+                total_bytes = sum(int(e["nbytes"]) for e in entries)
+                pinned = torch.empty(total_bytes, dtype=torch.uint8, device="cpu", pin_memory=True)
+                mv = memoryview(pinned.numpy())
+                got = fh.readinto(mv)
+                if got != total_bytes:
+                    return False
+            off = 0
+            for entry in entries:
+                name = str(entry["name"])
+                dtype = cast("torch.dtype", getattr(torch, str(entry["dtype"])))
+                shape = tuple(int(s) for s in entry["shape"])
+                nb = int(entry["nbytes"])
+                cpu_view = pinned[off : off + nb].view(dtype).view(shape)
+                gpu_buf = torch.empty(shape, dtype=dtype, device=self._device)
+                gpu_buf.copy_(cpu_view, non_blocking=True)
+                self.register_buffer(name, gpu_buf, persistent=False)
+                off += nb
+            torch.cuda.current_stream(self._device).synchronize()
+            return hasattr(self, "plane0") and hasattr(self, "meta1") and hasattr(self, "basis")
+        except (OSError, ValueError, KeyError, RuntimeError):
+            return False
+
+    @staticmethod
+    def sync_tp_thresholds(peer_taus: Sequence[torch.Tensor], out_tau: torch.Tensor) -> None:
+        """Sync 4-byte/row FP32 pruning thresholds across TP shards via 1-shot max all-reduce."""
+        from ayaka.ops.backends.cuda import kernels
+
+        if len(peer_taus) in (2, 4, 8) and out_tau.is_cuda and kernels.is_available():
+            kernels.symm_allreduce_max_f32(peer_taus, out_tau)
+            return
+        out_tau.copy_(peer_taus[0])
+        for peer in peer_taus[1:]:
+            torch.maximum(out_tau, peer, out=out_tau)
+
+    @staticmethod
+    def tp_merge_sharded_argmax(
+        shard_ids: Sequence[torch.Tensor],
+        shard_vals: Sequence[torch.Tensor],
+        vocab_offsets: Sequence[int],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Merge per-rank exact argmax ``(local_id, val)`` across TP vocab shards.
+
+        Breaks equal-logit ties by smallest global token ID, matching an unsharded dense head.
+        """
+        global_ids = torch.stack(
+            [ids + int(off) for ids, off in zip(shard_ids, vocab_offsets, strict=True)], dim=0
+        )
+        vals = torch.stack(list(shard_vals), dim=0)
+        best_val = vals.amax(dim=0)
+        is_best = vals == best_val.unsqueeze(0)
+        sentinel = torch.iinfo(torch.int64).max
+        masked_ids = torch.where(is_best, global_ids, torch.full_like(global_ids, sentinel))
+        best_id = masked_ids.amin(dim=0)
+        return best_id, best_val
+
+    @property
     def rows_read(self) -> int:
         """Rows read in full during Pass 5 of row 0 in the last call."""
         return int(self.state[5].item())
@@ -570,7 +893,7 @@ class PrunedHead(nn.Module):
                 f"PrunedHead supports batch in [1, {kernels.PRUNED_HEAD_MAX_BATCH}], "
                 f"got {max_batch}"
             )
-        dev = self._head[0].device
+        dev = self._device
         if max_batch > self._max_batch:
             work_bytes = kernels.pruned_head_work_bytes(
                 self.vocab_size, self.hidden_size, _RANK, max_batch
@@ -598,7 +921,7 @@ class PrunedHead(nn.Module):
             or self._sample_pos is None
             or batch > self._sample_cap
         ):
-            dev = self._head[0].device
+            dev = self._device
             k_cap = min(kernels.PRUNED_HEAD_MAX_TOPK, self.vocab_size)
             self._sample_ids = torch.empty((batch, k_cap), dtype=torch.int64, device=dev)
             self._sample_vals = torch.empty((batch, k_cap), dtype=torch.float32, device=dev)
@@ -619,7 +942,7 @@ class PrunedHead(nn.Module):
             or self._minp_ones_p is None
             or int(self._minp_ids.shape[0]) < batch
         ):
-            dev = self._head[0].device
+            dev = self._device
             width = min(kernels.PRUNED_HEAD_MINP_MAX_CANDS, self.vocab_size)
             self._minp_ids = torch.empty((batch, width), dtype=torch.int64, device=dev)
             self._minp_vals = torch.empty((batch, width), dtype=torch.float32, device=dev)
@@ -638,7 +961,7 @@ class PrunedHead(nn.Module):
             or self._batched_overflow is None
             or batch > self._batched_cap
         ):
-            dev = self._head[0].device
+            dev = self._device
             work_bytes = kernels.pruned_head_batched_work_bytes(
                 self.vocab_size, self.hidden_size, _RANK, batch
             )
@@ -665,7 +988,7 @@ class PrunedHead(nn.Module):
         tile_vocab: int,
         dtype: torch.dtype,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        dev = self._head[0].device
+        dev = self._device
         if self._vt_keys is None or batch > self._vt_cap or k > self._vt_k:
             new_b = max(batch, self._vt_cap)
             new_k = max(k, self._vt_k)
@@ -722,7 +1045,10 @@ class PrunedHead(nn.Module):
         w = self._head[0]
         fmt = self.weight_format
         batch = int(hidden.shape[0])
+        dev = hidden.device
         w_slice = w[start:end]
+        if w_slice.device != dev:
+            w_slice = w_slice.to(dev, non_blocking=True)
 
         if fmt is ExpertWeightFormat.FP32:
             linear_f32: Any = getattr(kernels, "linear_f32", None)
@@ -749,12 +1075,17 @@ class PrunedHead(nn.Module):
             and self._scales
         ):
             s = self._scales[0]
+
+            def _dev_slice(t: torch.Tensor, lo: int, hi: int) -> torch.Tensor:
+                part = t[lo:hi]
+                return part if part.device == dev else part.to(dev, non_blocking=True)
+
             if (
                 fmt is ExpertWeightFormat.FP8_BLOCK128
                 and (start % 128) == 0
                 and (self.hidden_size % 128) == 0
             ):
-                sc_slice = s[start // 128 : (end + 127) // 128]
+                sc_slice = _dev_slice(s, start // 128, (end + 127) // 128)
                 ok = (
                     kernels.fp8_block128_gemv(hidden, w_slice, sc_slice, None, out_tile)
                     if batch <= 4
@@ -763,16 +1094,19 @@ class PrunedHead(nn.Module):
                 if ok:
                     return
             elif fmt is ExpertWeightFormat.FP8_CHANNEL and batch <= 4:
-                if kernels.fp8_channel_gemv(hidden, w_slice, s[start:end], None, out_tile):
+                if kernels.fp8_channel_gemv(
+                    hidden, w_slice, _dev_slice(s, start, end), None, out_tile
+                ):
                     return
             elif fmt in (ExpertWeightFormat.INT4_G128_SYM, ExpertWeightFormat.INT4_G128_ASYM):
-                z_slice = self._zeros[0][start:end] if self._zeros else None
+                z_slice = _dev_slice(self._zeros[0], start, end) if self._zeros else None
+                sc_slice = _dev_slice(s, start, end)
                 is_sym = fmt is ExpertWeightFormat.INT4_G128_SYM
                 ok = (
                     kernels.int4_gemv(
                         hidden,
                         w_slice,
-                        s[start:end],
+                        sc_slice,
                         z_slice,
                         None,
                         out_tile,
@@ -785,7 +1119,7 @@ class PrunedHead(nn.Module):
                     else kernels.int4_gemm(
                         hidden,
                         w_slice,
-                        s[start:end],
+                        sc_slice,
                         z_slice,
                         None,
                         out_tile,
@@ -798,10 +1132,10 @@ class PrunedHead(nn.Module):
                 if ok:
                     return
             elif fmt is ExpertWeightFormat.MXFP4_BLK32:
-                if kernels.mxfp4_gemm(hidden, w_slice, s[start:end], out_tile):
+                if kernels.mxfp4_gemm(hidden, w_slice, _dev_slice(s, start, end), out_tile):
                     return
             elif fmt is ExpertWeightFormat.NVFP4_BLK16 and kernels.nvfp4_gemm(
-                hidden, w_slice, s[start:end], self.global_scale, None, out_tile
+                hidden, w_slice, _dev_slice(s, start, end), self.global_scale, None, out_tile
             ):
                 return
 
@@ -809,41 +1143,56 @@ class PrunedHead(nn.Module):
         torch.mm(hidden.to(out_tile.dtype), w_dq.t(), out=out_tile)
 
     def _build_tier0_rows(self, row_norms: torch.Tensor) -> torch.Tensor:
-        """Select up to 512 hot vocabulary rows: first 256 low IDs + top-norm remaining rows."""
+        """Select hot vocabulary rows: first half low IDs + top-norm remaining rows."""
         dev = row_norms.device
         vocab = self.vocab_size
-        if vocab <= _MAX_TIER0:
+        limit = _MAX_TIER0_HOST if self._host_resident else _MAX_TIER0
+        if vocab <= limit:
             return torch.arange(vocab, dtype=torch.int32, device=dev)
-        low_count = _MAX_TIER0 // 2
+        low_count = limit // 2
         low_ids = torch.arange(low_count, dtype=torch.int32, device=dev)
         rem_norms = row_norms[low_count:]
-        top_rem = torch.topk(rem_norms, _MAX_TIER0 - low_count, largest=True, sorted=False).indices
+        top_rem = torch.topk(rem_norms, limit - low_count, largest=True, sorted=False).indices
         hi_ids = (top_rem + low_count).to(torch.int32)
         return torch.cat((low_ids, hi_ids), dim=0).contiguous()
 
     def _dequant_chunk(self, start: int, end: int) -> torch.Tensor:
-        """Unpack rows ``[start, end)`` of the native head into float32 ``[rows, hidden]``."""
+        """Unpack rows ``[start, end)`` of the native head into float32 on ``self._device``."""
         w = self._head[0]
+        dev = self._device
         fmt = self.weight_format
+        w_sub = w[start:end]
+        if w_sub.device != dev:
+            w_sub = w_sub.to(dev, non_blocking=True)
         if fmt.is_float:
-            return w[start:end].float()
+            return w_sub.float()
         s = self._scales[0]
+
+        def _sc_sub(lo: int, hi: int) -> torch.Tensor:
+            part = s[lo:hi]
+            return part if part.device == dev else part.to(dev, non_blocking=True)
+
         if fmt is ExpertWeightFormat.FP8_BLOCK128:
-            sub = w[start:end].float()
-            row_blks = torch.arange(start, end, device=w.device) // 128
-            sc = s[row_blks].float().repeat_interleave(128, dim=1)[:, : self.hidden_size]
+            sub = w_sub.float()
+            blk_lo = start // 128
+            blk_hi = (end + 127) // 128
+            s_gpu = _sc_sub(blk_lo, blk_hi).float()
+            row_blks = (torch.arange(start, end, device=dev) // 128) - blk_lo
+            sc = s_gpu[row_blks].repeat_interleave(128, dim=1)[:, : self.hidden_size]
             return sub * sc
         if fmt is ExpertWeightFormat.FP8_CHANNEL:
-            return w[start:end].float() * s[start:end].float().reshape(-1, 1)
+            return w_sub.float() * _sc_sub(start, end).float().reshape(-1, 1)
         if fmt in (ExpertWeightFormat.INT4_G128_SYM, ExpertWeightFormat.INT4_G128_ASYM):
-            qw = w[start:end]
-            shifts = torch.arange(0, 32, 4, dtype=torch.int32, device=w.device)
-            unpacked = ((qw.unsqueeze(-1) >> shifts) & 0xF).reshape(end - start, -1).float()
-            sc = s[start:end].float().repeat_interleave(self.group_size, dim=1)
+            shifts = torch.arange(0, 32, 4, dtype=torch.int32, device=dev)
+            unpacked = ((w_sub.unsqueeze(-1) >> shifts) & 0xF).reshape(end - start, -1).float()
+            sc = _sc_sub(start, end).float().repeat_interleave(self.group_size, dim=1)
             if fmt is ExpertWeightFormat.INT4_G128_SYM:
                 zp: float | torch.Tensor = 8.0
             else:
-                z = self._zeros[0][start:end].float() + float(self.zp_offset)
+                z_raw = self._zeros[0][start:end]
+                if z_raw.device != dev:
+                    z_raw = z_raw.to(dev, non_blocking=True)
+                z = z_raw.float() + float(self.zp_offset)
                 zp = z.repeat_interleave(self.group_size, dim=1)
             return (unpacked - zp) * sc
         e2m1 = torch.tensor(
@@ -866,17 +1215,16 @@ class PrunedHead(nn.Module):
                 -6.0,
             ),
             dtype=torch.float32,
-            device=w.device,
+            device=dev,
         )
-        raw = w[start:end]
-        lo = e2m1[(raw & 0x0F).to(torch.int64)]
-        hi = e2m1[(raw >> 4).to(torch.int64)]
+        lo = e2m1[(w_sub & 0x0F).to(torch.int64)]
+        hi = e2m1[(w_sub >> 4).to(torch.int64)]
         vals = torch.stack((lo, hi), dim=-1).reshape(end - start, -1)
         if fmt is ExpertWeightFormat.MXFP4_BLK32:
-            sc_u8 = s[start:end].to(torch.int32)
+            sc_u8 = _sc_sub(start, end).to(torch.int32)
             sc_f = torch.ldexp(torch.ones_like(sc_u8, dtype=torch.float32), sc_u8 - 127)
             return vals * sc_f.repeat_interleave(32, dim=1)
-        sc_raw = s[start:end]
+        sc_raw = _sc_sub(start, end)
         fp8_s = sc_raw.view(torch.float8_e4m3fn) if sc_raw.dtype == torch.uint8 else sc_raw
         sc_f = torch.nan_to_num(fp8_s.to(torch.float32), nan=0.0).repeat_interleave(16, dim=1)
         return vals * sc_f * self.global_scale
@@ -888,28 +1236,78 @@ class PrunedHead(nn.Module):
             yield start, self._dequant_chunk(start, end)
 
     def _mean_row(self) -> torch.Tensor:
-        dev = self._head[0].device
+        dev = self._device
         total = torch.zeros(self.hidden_size, dtype=torch.float64, device=dev)
         for _, chunk in self._chunks():
             total += chunk.sum(0, dtype=torch.float64)
         return (total / self.vocab_size).float()
 
     def _directions(self, mean: torch.Tensor, rank: int) -> torch.Tensor:
-        dev = self._head[0].device
+        """Streaming Randomized Subspace Sketch for top-``rank`` principal directions.
+
+        Replaces the O(H^2) Gram matrix (1 GiB at H=16,384) with O(H * (rank + 32)) memory
+        (< 6 MB at H=16,384) and O(V * H * 96) work via chunked subspace iteration.
+        """
+        dev = self._device
         dim = self.hidden_size
-        spread = torch.zeros((dim, dim), dtype=torch.float32, device=dev)
-        for _, chunk in self._chunks():
-            centred = chunk - mean
-            spread += centred.transpose(0, 1) @ centred
         linalg: Any = torch.linalg
         generator = torch.Generator(device=dev).manual_seed(0)
-        width = min(dim, rank + 32)
-        guess = torch.randn((dim, width), generator=generator, device=dev)
-        for _ in range(12):
-            guess = cast("torch.Tensor", linalg.qr(spread @ guess).Q)
-        small = guess.transpose(0, 1) @ spread @ guess
+        width = min(dim, rank + _SKETCH_OVERSAMPLE)
+        q = torch.randn((dim, width), generator=generator, device=dev, dtype=torch.float32)
+        q = cast("torch.Tensor", linalg.qr(q).Q)
+
+        for _ in range(_SKETCH_ITERS):
+            z = torch.zeros((dim, width), dtype=torch.float32, device=dev)
+            for _, chunk in self._chunks():
+                centred = chunk - mean
+                z.addmm_(centred.transpose(0, 1), centred @ q)
+            q = cast("torch.Tensor", linalg.qr(z).Q)
+
+        small = torch.zeros((width, width), dtype=torch.float32, device=dev)
+        for _, chunk in self._chunks():
+            proj = (chunk - mean) @ q
+            small.addmm_(proj.transpose(0, 1), proj)
         vectors = cast("torch.Tensor", linalg.eigh(small).eigenvectors)[:, -rank:]
-        return (guess @ vectors).transpose(0, 1).contiguous()
+        return (q @ vectors).transpose(0, 1).contiguous()
+
+    def _index_cuda(self, start: int, chunk: torch.Tensor, row_norms: torch.Tensor) -> None:
+        """Fused CUDA builder path for chunk ``[start, end)`` (zero duplicate swizzle VRAM)."""
+        from ayaka.ops.backends.cuda import kernels
+
+        end = start + int(chunk.shape[0])
+        chunk_norms = _norms(chunk)
+        row_norms[start:end] = chunk_norms[:, 0]
+        centred = chunk - self.mean
+        directions = self.basis.transpose(0, 1)
+
+        coords_f = centred @ directions
+        c_max = coords_f.abs().amax(dim=1, keepdim=True)
+        c_scale = torch.where(c_max > 0, c_max / 127.0, torch.ones_like(c_max))
+        coords_i8 = (coords_f / c_scale).round().clamp(-127.0, 127.0).to(torch.int8)
+        coords_q = coords_i8.float() * c_scale
+        residual_raw = (centred - coords_q @ self.basis).contiguous()
+        slack = _NORM_SLACK * _norms(residual_raw @ directions)[:, 0]
+        slack = (slack + _SUM_SLACK * (chunk_norms + _norms(self.mean))[:, 0]).contiguous()
+        c_scale_flat = c_scale[:, 0].contiguous()
+
+        self.coords[start:end] = coords_i8
+        kernels.pruned_head_build_chunk(
+            residual_raw,
+            c_scale_flat,
+            slack,
+            plane0=self.plane0,
+            plane1=self.plane1,
+            plane2=self.plane2,
+            plane3=self.plane3,
+            meta1=self.meta1,
+            meta234=self.meta234,
+            row_offset=start,
+            vocab=self.vocab_size,
+            dim=self.hidden_size,
+            use_rht=self._use_rht,
+            planes_tiled=self._planes_tiled,
+            norm_slack=_NORM_SLACK,
+        )
 
     def _index(
         self,
@@ -1116,6 +1514,9 @@ class PrunedHead(nn.Module):
             use_rht=self._use_rht,
             force_s8=force_s8,
             logit_softcap=self.logit_softcap or 0.0,
+            head_dev_ptr=self._head_dev_ptr,
+            head_scales_dev_ptr=self._scales_dev_ptr,
+            head_zeros_dev_ptr=self._zeros_dev_ptr,
         )
 
     def sample_topk(
@@ -1284,6 +1685,9 @@ class PrunedHead(nn.Module):
             use_rht=self._use_rht,
             force_s8=force_s8,
             logit_softcap=self.logit_softcap or 0.0,
+            head_dev_ptr=self._head_dev_ptr,
+            head_scales_dev_ptr=self._scales_dev_ptr,
+            head_zeros_dev_ptr=self._zeros_dev_ptr,
         )
         stride = kernels.PRUNED_HEAD_ROW_STATE_BYTES // 4
         if bool((self.state.view(-1, stride)[:rows, 13] != 0).any().item()):
@@ -1393,6 +1797,9 @@ class PrunedHead(nn.Module):
             planes_tiled=self._planes_tiled,
             use_rht=self._use_rht,
             logit_softcap=self.logit_softcap or 0.0,
+            head_dev_ptr=self._head_dev_ptr,
+            head_scales_dev_ptr=self._scales_dev_ptr,
+            head_zeros_dev_ptr=self._zeros_dev_ptr,
         )
         ov_flags = overflow[:batch]
         if not bool((ov_flags != 0).any().item()):
@@ -1402,7 +1809,9 @@ class PrunedHead(nn.Module):
         ov_h = h_in.index_select(0, ov_idx)
         ov_mask = None if mask_in is None else mask_in.index_select(0, ov_idx)
         v3_ov_limit = (
-            16 if self.logit_softcap is not None else (4 if self.hidden_size >= 4096 else 8)
+            32
+            if self._host_resident
+            else (16 if self.logit_softcap is not None else (4 if self.hidden_size >= 4096 else 8))
         )
         if k == 1 and out_vals is None and out_ids.ndim == 1:
             ov_out = torch.empty(ov_n, dtype=torch.int64, device=h_in.device)
@@ -1567,6 +1976,9 @@ class PrunedHead(nn.Module):
             planes_tiled=self._planes_tiled,
             use_rht=self._use_rht,
             logit_softcap=self.logit_softcap or 0.0,
+            head_dev_ptr=self._head_dev_ptr,
+            head_scales_dev_ptr=self._scales_dev_ptr,
+            head_zeros_dev_ptr=self._zeros_dev_ptr,
         )
 
         ov_mask = overflow[:rows] != 0
@@ -1624,7 +2036,9 @@ class PrunedHead(nn.Module):
         ov_mask_t = None if mask_in is None else mask_in.index_select(0, ov_idx)
         ov_h = h_in.index_select(0, ov_idx)
         v3_ov_limit = (
-            16 if self.logit_softcap is not None else (4 if self.hidden_size >= 4096 else 8)
+            32
+            if self._host_resident
+            else (16 if self.logit_softcap is not None else (4 if self.hidden_size >= 4096 else 8))
         )
         if ov_n <= v3_ov_limit:
             step = kernels.PRUNED_HEAD_MAX_BATCH

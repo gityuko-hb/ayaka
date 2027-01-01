@@ -277,8 +277,18 @@ class CausalLM(nn.Module, ABC):
 
         return PrunedHeadDescriptor(weight=weight, logit_softcap=self.plain_head_softcap())
 
-    def build_pruned_head(self) -> None:
+    def build_pruned_head(
+        self,
+        *,
+        cache_dir: str | Path | None = None,
+        host_head: bool = False,
+    ) -> None:
         """Index the output head for pruned decoding. Call after the weights are loaded.
+
+        Args:
+            cache_dir: Optional directory for persistent disk caching of the 4-bit index.
+            host_head: If ``True`` and the head is untied, offload the raw weight to pinned
+                host RAM after indexing and serve Stage 5 over Zero-VRAM Host-UVA.
 
         Raises:
             ValueError: If the model has no indexable output head.
@@ -289,7 +299,29 @@ class CausalLM(nn.Module, ABC):
         descriptor = self.pruned_head_descriptor()
         if descriptor is None:
             raise ValueError(f"{self.config.architecture} has no output head to index")
-        self.pruned_head = PrunedHead.from_descriptor(descriptor)
+        self.pruned_head = PrunedHead.from_descriptor(descriptor, cache_dir=cache_dir)
+        if host_head and not self.config.tie_word_embeddings:
+            self.pruned_head.offload_head_to_host()
+            host_w = self.pruned_head.head_weight
+            head_mod = getattr(self, "lm_head", None)
+            if isinstance(head_mod, nn.Parameter):
+                self.register_parameter("lm_head", nn.Parameter(host_w, requires_grad=False))
+            elif head_mod is not None and isinstance(
+                getattr(head_mod, "weight", None), nn.Parameter
+            ):
+                head_mod.weight = nn.Parameter(host_w, requires_grad=False)
+                if self.pruned_head.head_scales is not None and isinstance(
+                    getattr(head_mod, "weight_scale", None), nn.Parameter
+                ):
+                    head_mod.weight_scale = nn.Parameter(
+                        self.pruned_head.head_scales, requires_grad=False
+                    )
+                if self.pruned_head.head_zeros is not None and isinstance(
+                    getattr(head_mod, "weight_zero_point", None), nn.Parameter
+                ):
+                    head_mod.weight_zero_point = nn.Parameter(
+                        self.pruned_head.head_zeros, requires_grad=False
+                    )
 
     def tie_weights(self) -> None:
         """Make parameters that share a table the same object again.

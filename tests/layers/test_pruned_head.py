@@ -1076,3 +1076,160 @@ def test_pruned_head_batched_w4a16_wide_dim(dim: int) -> None:
             idx.batched_sample_minp(h, sb_m, out_m, sampling_ops=ops.sampling, allow_fallback=True)
             assert out_k.tolist() == ref_k.tolist()
             assert out_m.tolist() == ref_m.tolist()
+
+
+@pytest.mark.gpu
+def test_pruned_head_cuda_builder_matches_python_and_disk_cache(tmp_path: Any) -> None:
+    """Fused CUDA builder + Streaming Sketch + zero-pickle Disk Cache match dense bit-exact."""
+    assert kernels.has_pruned_head_builder()
+    ops = load_backend(("cuda", "torch"), device="cuda", dtype=DType.BF16, cuda_graph=True)
+
+    for vocab, dim in ((1027, 128), (4099, 512)):
+        head, _ = _head(vocab, dim, seed=970 + dim)
+        h = _batched_queries(head, 16, seed=980 + dim)
+        ref = torch.empty(16, dtype=torch.int64, device="cuda")
+        ops.sampling.argmax(torch.nn.functional.linear(h, head), ref)
+
+        # Cold build (writes disk cache via CUDA builder + Streaming Sketch)
+        idx_cold = PrunedHead(head, use_rht=True, max_batch=4, cache_dir=tmp_path)
+        assert idx_cold.loaded_from_cache is False
+
+        # Warm reload from disk cache (bit-identical buffers!)
+        idx_warm = PrunedHead(head, use_rht=True, max_batch=4, cache_dir=tmp_path)
+        assert idx_warm.loaded_from_cache is True
+        for name in ("plane0", "plane1", "plane2", "plane3", "coords", "meta1", "meta234"):
+            assert torch.equal(getattr(idx_cold, name), getattr(idx_warm, name))
+
+        # Exact parity in both Regime 1 (B=4) and Regime 2 (B=16)
+        out_r1 = torch.empty(4, dtype=torch.int64, device="cuda")
+        out_r2 = torch.empty(16, dtype=torch.int64, device="cuda")
+        idx_warm.argmax(h[:4].contiguous(), out_r1)
+        idx_warm.argmax(h, out_r2)
+        assert out_r1.tolist() == ref[:4].tolist()
+        assert out_r2.tolist() == ref.tolist()
+
+        # Mutating a weight row changes cache_key() -> cache miss + exact rebuild
+        mut = head.clone()
+        mut[0].add_(0.25)
+        idx_mut = PrunedHead(mut, use_rht=True, max_batch=4, cache_dir=tmp_path)
+        assert idx_mut.loaded_from_cache is False
+        assert idx_mut.cache_key() != idx_cold.cache_key()
+
+
+@pytest.mark.gpu
+def test_pruned_head_zero_vram_host_uva_stage5_and_offload() -> None:
+    """Zero-VRAM Host-UVA Stage 5 works on pinned/pageable CPU heads (BF16 & FP8) and offload."""
+    ops = load_backend(("cuda", "torch"), device="cuda", dtype=DType.BF16, cuda_graph=True)
+    vocab, dim = 4099, 512
+    head_gpu, _ = _head(vocab, dim, seed=990)
+    h = _batched_queries(head_gpu, 16, seed=991)
+    dense = torch.nn.functional.linear(h, head_gpu)
+    ref_arg = torch.empty(16, dtype=torch.int64, device="cuda")
+    ops.sampling.argmax(dense, ref_arg)
+
+    # 1. Construct directly from pageable CPU tensor (registers via cudaHostRegisterMapped!)
+    head_cpu = head_gpu.detach().cpu().contiguous()
+    idx_uva = PrunedHead(head_cpu, device="cuda", use_rht=True, max_batch=4)
+    assert idx_uva.host_resident is True
+    assert idx_uva.head_weight.device.type == "cpu"
+
+    out_b1 = torch.empty(1, dtype=torch.int64, device="cuda")
+    out_b4 = torch.empty(4, dtype=torch.int64, device="cuda")
+    out_b16 = torch.empty(16, dtype=torch.int64, device="cuda")
+    out_vt = torch.empty(16, dtype=torch.int64, device="cuda")
+    idx_uva.argmax(h[:1].contiguous(), out_b1)
+    idx_uva.argmax(h[:4].contiguous(), out_b4)
+    idx_uva.argmax(h, out_b16)
+    idx_uva.vocab_tiled_argmax(h, out_vt, tile_vocab=512)
+    assert out_b1.tolist() == ref_arg[:1].tolist()
+    assert out_b4.tolist() == ref_arg[:4].tolist()
+    assert out_b16.tolist() == ref_arg.tolist()
+    assert out_vt.tolist() == ref_arg.tolist()
+
+    # 2. Construct on GPU then offload_head_to_host() -> frees head VRAM & preserves parity
+    idx_off = PrunedHead(head_gpu.clone(), use_rht=True, max_batch=4)
+    assert idx_off.host_resident is False
+    freed = idx_off.offload_head_to_host()
+    assert freed == head_gpu.nbytes
+    assert idx_off.host_resident is True
+    out_off = torch.empty(16, dtype=torch.int64, device="cuda")
+    idx_off.argmax(h, out_off)
+    assert out_off.tolist() == ref_arg.tolist()
+
+    # 3. Host-UVA FP8_BLOCK128 head
+    w_q, _ = _head(1024, 256, seed=992)
+    h_q = _batched_queries(w_q, 8, seed=993)
+    wf = w_q.float().reshape(8, 128, 2, 128)
+    sc = (wf.abs().amax(dim=(1, 3)) / 448.0).clamp_min(1e-12).float().contiguous()
+    w_fp8 = (wf / sc[:, None, :, None]).reshape(1024, 256).to(torch.float8_e4m3fn).contiguous()
+    lg_ref = torch.empty((8, 1024), dtype=torch.bfloat16, device="cuda")
+    assert kernels.fp8_block128_gemm(h_q, w_fp8, sc, None, lg_ref)
+    ref8 = torch.empty(8, dtype=torch.int64, device="cuda")
+    ops.sampling.argmax(lg_ref, ref8)
+
+    idx_fp8_uva = PrunedHead(
+        w_fp8.cpu().pin_memory(),
+        weight_format=ExpertWeightFormat.FP8_BLOCK128,
+        scales=sc.cpu().pin_memory(),
+        device="cuda",
+        max_batch=4,
+    )
+    assert idx_fp8_uva.host_resident is True
+    out8 = torch.empty(8, dtype=torch.int64, device="cuda")
+    idx_fp8_uva.argmax(h_q, out8)
+    assert out8.tolist() == ref8.tolist()
+
+    # 4. LMHead.forward() streams tiles seamlessly when weight is host-resident
+    lm = LMHead(dim, vocab, ops=ops, dtype=torch.bfloat16, device="cpu")
+    lm.weight.data.copy_(head_cpu)
+    streamed_logits = lm(h[:2])
+    assert streamed_logits.device == h.device
+    assert torch.allclose(streamed_logits, dense[:2], atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.gpu
+def test_pruned_head_tp_4byte_max_sync_and_sharded_argmax() -> None:
+    """TP 4-byte max(tau) sync kernel & sharded-vocab argmax match unsharded dense head."""
+    # 1. Verify symm_allreduce_max_f32 for world_size in {2, 4, 8}
+    for ws in (2, 4, 8):
+        peers = [
+            torch.randn(16, dtype=torch.float32, device="cuda") * 10.0 - 5.0 for _ in range(ws)
+        ]
+        out = torch.empty(16, dtype=torch.float32, device="cuda")
+        PrunedHead.sync_tp_thresholds(peers, out)
+        expected = torch.stack(peers, dim=0).amax(dim=0)
+        assert torch.equal(out, expected)
+
+    # 2. Verify 4-way vocab-sharded PrunedHead reproduces unsharded dense argmax + tie-break!
+    vocab, dim, batch = 4096, 256, 8
+    head, _ = _head(vocab, dim, seed=995)
+    # Force an exact cross-shard tie between shard 1 (row 1029) and shard 3 (row 3077)
+    h = _batched_queries(head, batch, seed=996)
+    head[1029] = (h[0].float() * 4.0).bfloat16()
+    head[3077] = head[1029]  # row 0 must pick 1029 (smaller global ID across shards!)
+
+    ops = load_backend(("cuda", "torch"), device="cuda", dtype=DType.BF16, cuda_graph=True)
+    ref = torch.empty(batch, dtype=torch.int64, device="cuda")
+    ops.sampling.argmax(torch.nn.functional.linear(h, head), ref)
+
+    shard = vocab // 4
+    shard_ids: list[Any] = []
+    shard_vals: list[Any] = []
+    offsets: list[int] = []
+    for r in range(4):
+        off = r * shard
+        sub = PrunedHead(head[off : off + shard].contiguous(), use_rht=True, max_batch=4)
+        ids_r = torch.empty((batch, 1), dtype=torch.int64, device="cuda")
+        vals_r = torch.empty((batch, 1), dtype=torch.float32, device="cuda")
+        sub.topk(h, 1, ids_r, vals_r)
+        shard_ids.append(ids_r.squeeze(1))
+        shard_vals.append(vals_r.squeeze(1))
+        offsets.append(off)
+
+    # Sync 4-byte/row max thresholds across all 4 shards via CUDA 1-shot max kernel
+    tau_global = torch.empty(batch, dtype=torch.float32, device="cuda")
+    PrunedHead.sync_tp_thresholds(shard_vals, tau_global)
+    best_ids, best_vals = PrunedHead.tp_merge_sharded_argmax(shard_ids, shard_vals, offsets)
+    assert torch.equal(best_vals, tau_global)
+    assert best_ids.tolist() == ref.tolist()
+    assert int(best_ids[0].item()) == 1029

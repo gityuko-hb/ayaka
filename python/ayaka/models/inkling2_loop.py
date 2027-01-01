@@ -645,7 +645,12 @@ class Inkling2LoopForConditionalGeneration(CausalLM):
         """Softcapped float32 logits: the checkpoint asks for a float32 output of the bf16 head."""
         rows = hidden_rows.float()
         parts = [
-            functional.linear(rows, self.lm_head[first : first + _HEAD_ROWS].float())
+            functional.linear(
+                rows,
+                self.lm_head[first : first + _HEAD_ROWS].to(
+                    device=rows.device, dtype=torch.float32, non_blocking=True
+                ),
+            )
             for first in range(0, len(self.lm_head), _HEAD_ROWS)
         ]
         return torch.tanh(torch.cat(parts, dim=-1) / self._softcap) * self._softcap

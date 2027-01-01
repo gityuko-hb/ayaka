@@ -509,6 +509,16 @@ AYAKA_API int32_t ayaka_symm_allreduce_1shot(
     void* stream
 );
 
+/* CUDA-Graph-safe 1-shot symmetric IPC AllReduce (max FP32) across world_size in {2, 4, 8}.
+ * Syncs per-row pruning thresholds tau (4 bytes/row) across tensor-parallel vocabulary shards. */
+AYAKA_API int32_t ayaka_symm_allreduce_max_f32(
+    const void* const* peer_ptrs,
+    float* out,
+    int32_t world_size,
+    int64_t numel,
+    void* stream
+);
+
 /* Return 16-byte-aligned byte size of one SealKV sealed (block, kv_head) record
  * for block_size=16, head_dim in {64, 128, 192, 256}, bits in {2, 4}.
  * Returns <= 0 on invalid arguments.
@@ -2384,6 +2394,36 @@ AYAKA_API int32_t ayaka_vocab_tiled_merge_topk(
     int32_t is_last_tile,
     void* stream
 );
+
+/* Fused Streaming CUDA Index Builder + Host-UVA Registration Helpers (PR 4).
+ * Runs optional 2-Stage Block-RHT, 6-step optimal 4-bit uniform quant, warp-ballot packing
+ * directly into raw or lane-swizzled plane0..3, and exact OLS + radii in 1 SMEM pass. */
+AYAKA_API int32_t ayaka_pruned_head_build_chunk(
+    const float* residual_raw,
+    const float* c_scale,
+    const float* slack,
+    uint32_t* plane0,
+    uint32_t* plane1,
+    uint32_t* plane2,
+    uint32_t* plane3,
+    float* meta1,
+    float* meta234,
+    int32_t row_offset,
+    int32_t num_rows,
+    int32_t vocab,
+    int32_t dim,
+    int32_t use_rht,
+    int32_t planes_tiled,
+    float norm_slack,
+    void* stream
+);
+AYAKA_API int32_t ayaka_host_register_uva(
+    void* host_ptr,
+    int64_t nbytes,
+    uint64_t* dev_ptr_out,
+    int32_t* registered_out
+);
+AYAKA_API int32_t ayaka_host_unregister_uva(void* host_ptr);
 
 /* Single-kernel fused Gated DeltaNet (GDN) decode step:
  *   fuses gate (g, beta) + causal_conv1d + SiLU + q/k L2-norm + FP32 delta-rule state update +
