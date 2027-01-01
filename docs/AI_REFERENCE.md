@@ -51,6 +51,7 @@ usage, cumulatively, in `message_delta`, so the SDK's final message has the same
 | a prompt that needs more KV than one request can get | 400 | |
 | no key or a wrong key | 401 | |
 | too many requests waiting | 429 | `Retry-After` |
+| with `--slo-admission`: the first token is predicted to be late because of the requests ahead, or a request of negative priority meets a full KV cache | 429 | `Retry-After`, 1 to 30 seconds from the prediction |
 | a request that timed out | 408 | |
 | a preempted request waited past `preemption_timeout` | 408 | code `preempted_timeout`; retryable |
 | step-level device out-of-memory could not shrink further | 503 | code `out_of_memory`, `Retry-After`; retryable |
@@ -101,7 +102,7 @@ ignored with a debug log line. The tables below are generated from the table the
 | `include_stop_str_in_output` | read | sampling, read by every generation endpoint (send it in extra_body) |
 | `allowed_token_ids` | read | sampling, read by every generation endpoint (send it in extra_body) |
 | `priority` | read | higher first: orders the queue under --scheduling-policy priority, and the lowest priority is preempted first under any policy |
-| `ttft_slo_ms` | read | milliseconds to the first token the caller aims for: orders the queue under --scheduling-policy slo_slack; missing it ends nothing |
+| `ttft_slo_ms` | read | milliseconds to the first token the caller aims for: orders the queue under --scheduling-policy slo_slack, and with --slo-admission the request is answered 429 when the work ahead of it is predicted to make it late; missing it ends nothing |
 | `timeout_s` | read | seconds after which the request ends with a timeout, whether it was queued or running |
 | `prompt_logprobs` | read | alternatives per prompt token (0 to 20): adds prompt_logprobs to the answer and skips the prefix cache; refused with stream |
 | `max_tokens` | read | capped by the room the prompt leaves |
@@ -155,7 +156,7 @@ ignored with a debug log line. The tables below are generated from the table the
 | `include_stop_str_in_output` | read | sampling, read by every generation endpoint (send it in extra_body) |
 | `allowed_token_ids` | read | sampling, read by every generation endpoint (send it in extra_body) |
 | `priority` | read | higher first: orders the queue under --scheduling-policy priority, and the lowest priority is preempted first under any policy |
-| `ttft_slo_ms` | read | milliseconds to the first token the caller aims for: orders the queue under --scheduling-policy slo_slack; missing it ends nothing |
+| `ttft_slo_ms` | read | milliseconds to the first token the caller aims for: orders the queue under --scheduling-policy slo_slack, and with --slo-admission the request is answered 429 when the work ahead of it is predicted to make it late; missing it ends nothing |
 | `timeout_s` | read | seconds after which the request ends with a timeout, whether it was queued or running |
 | `prompt_logprobs` | read | alternatives per prompt token (0 to 20): adds prompt_logprobs to the answer and skips the prefix cache; refused with stream |
 | `max_tokens` | read | the output limit (default: 16), capped by the room the prompt leaves; 0 returns no generated text, to score a prompt with echo and logprobs |
@@ -199,7 +200,7 @@ ignored with a debug log line. The tables below are generated from the table the
 | `include_stop_str_in_output` | read | sampling, read by every generation endpoint (send it in extra_body) |
 | `allowed_token_ids` | read | sampling, read by every generation endpoint (send it in extra_body) |
 | `priority` | read | higher first: orders the queue under --scheduling-policy priority, and the lowest priority is preempted first under any policy |
-| `ttft_slo_ms` | read | milliseconds to the first token the caller aims for: orders the queue under --scheduling-policy slo_slack; missing it ends nothing |
+| `ttft_slo_ms` | read | milliseconds to the first token the caller aims for: orders the queue under --scheduling-policy slo_slack, and with --slo-admission the request is answered 429 when the work ahead of it is predicted to make it late; missing it ends nothing |
 | `timeout_s` | read | seconds after which the request ends with a timeout, whether it was queued or running |
 | `top_logprobs` | read | alternatives per token; adds token logprobs to every output_text part |
 | `include` | read | message.output_text.logprobs adds token logprobs; other values have no effect |
@@ -250,7 +251,7 @@ ignored with a debug log line. The tables below are generated from the table the
 | `include_stop_str_in_output` | read | sampling, read by every generation endpoint (send it in extra_body) |
 | `allowed_token_ids` | read | sampling, read by every generation endpoint (send it in extra_body) |
 | `priority` | read | higher first: orders the queue under --scheduling-policy priority, and the lowest priority is preempted first under any policy |
-| `ttft_slo_ms` | read | milliseconds to the first token the caller aims for: orders the queue under --scheduling-policy slo_slack; missing it ends nothing |
+| `ttft_slo_ms` | read | milliseconds to the first token the caller aims for: orders the queue under --scheduling-policy slo_slack, and with --slo-admission the request is answered 429 when the work ahead of it is predicted to make it late; missing it ends nothing |
 | `timeout_s` | read | seconds after which the request ends with a timeout, whether it was queued or running |
 | `stream` | read | answer with server-sent events |
 | `output_format` | read | json_schema output, enforced |
@@ -351,7 +352,7 @@ ignored with a debug log line. The tables below are generated from the table the
 | `include_stop_str_in_output` | read | sampling, read by every generation endpoint (send it in extra_body) |
 | `allowed_token_ids` | read | sampling, read by every generation endpoint (send it in extra_body) |
 | `priority` | read | higher first: orders the queue under --scheduling-policy priority, and the lowest priority is preempted first under any policy |
-| `ttft_slo_ms` | read | milliseconds to the first token the caller aims for: orders the queue under --scheduling-policy slo_slack; missing it ends nothing |
+| `ttft_slo_ms` | read | milliseconds to the first token the caller aims for: orders the queue under --scheduling-policy slo_slack, and with --slo-admission the request is answered 429 when the work ahead of it is predicted to make it late; missing it ends nothing |
 | `timeout_s` | read | seconds after which the request ends with a timeout, whether it was queued or running |
 
 <!-- wire-policy:end -->

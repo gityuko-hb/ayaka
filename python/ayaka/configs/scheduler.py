@@ -9,6 +9,7 @@ chose.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Literal, cast
 
@@ -69,6 +70,15 @@ class SchedulerConfig(ConfigMixin):
             constraint, and every step that is not a plain decode step, still waits for its
             answer; a request that meets a stop token runs one step more, whose token is
             dropped. Off by default. Verification steps run synchronously.
+        slo_admission: Refuse a request as overloaded when the work ahead of it is predicted to
+            make its first token late. Off by default. Nothing is refused before the engine
+            measured its speed, nor because a prompt is long in itself.
+        default_ttft_slo_ms: The first-token target of a request that brings none, or ``None``.
+        slo_reject_margin: Share of its target above which a predicted first token is refused.
+        slo_admit_margin: Share below which a lane that was refusing admits again.
+        slo_warmup_steps: Prefill measurements needed before a prediction refuses anything.
+        background_priority_threshold: Requests below this priority are background work. They
+            are refused earlier, and whenever the KV use is at ``pressure_high``.
 
     Raises:
         TypeError: If a field has the wrong type.
@@ -91,6 +101,12 @@ class SchedulerConfig(ConfigMixin):
     async_scheduling: bool = False
     max_in_flight: int = 1
     backend: SchedulerBackendName = "auto"
+    slo_admission: bool = False
+    default_ttft_slo_ms: float | None = None
+    slo_reject_margin: float = 1.10
+    slo_admit_margin: float = 0.90
+    slo_warmup_steps: int = 8
+    background_priority_threshold: int = 0
 
     def __post_init__(self) -> None:
         if self.max_running is not None:
@@ -151,3 +167,34 @@ class SchedulerConfig(ConfigMixin):
                     f"must be > 0, got {wait}",
                 )
             object.__setattr__(self, "prefix_wait_timeout", wait)
+        self._check_slo()
+
+    def _check_slo(self) -> None:
+        object.__setattr__(
+            self, "slo_admission", require_bool(self.slo_admission, "scheduler.slo_admission")
+        )
+        require_int(self.slo_warmup_steps, "scheduler.slo_warmup_steps", minimum=1)
+        require_int(
+            self.background_priority_threshold,
+            "scheduler.background_priority_threshold",
+            minimum=None,
+        )
+        admit = require_number(self.slo_admit_margin, "scheduler.slo_admit_margin")
+        reject = require_number(self.slo_reject_margin, "scheduler.slo_reject_margin")
+        if not 0.0 < admit < reject < math.inf:
+            raise ConfigError(
+                "scheduler.slo_margins",
+                "INVALID_RANGE",
+                f"must satisfy 0 < slo_admit_margin < slo_reject_margin, got {admit} and {reject}",
+            )
+        object.__setattr__(self, "slo_admit_margin", admit)
+        object.__setattr__(self, "slo_reject_margin", reject)
+        if self.default_ttft_slo_ms is not None:
+            target = require_number(self.default_ttft_slo_ms, "scheduler.default_ttft_slo_ms")
+            if not 0.0 < target < math.inf:
+                raise ConfigError(
+                    "scheduler.default_ttft_slo_ms",
+                    "INVALID_RANGE",
+                    f"must be > 0, got {target}",
+                )
+            object.__setattr__(self, "default_ttft_slo_ms", target)

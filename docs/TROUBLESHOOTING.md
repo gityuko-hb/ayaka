@@ -180,6 +180,21 @@ default.
 `408 preempted_timeout` responses after backoff, or opt in to oldest-turn truncation on the server with
 `--overlong-policy truncate` (or `truncation: "auto"` on `POST /v1/responses`).
 
+## Requests are answered 429 although the queue is short (`--slo-admission`)
+
+**Symptom.** With `--slo-admission` some requests get `429` and a `Retry-After` of up to 30 seconds. The message says
+when the first token is predicted and what the target was, or that the KV cache is under pressure.
+
+**Cause.** The server measures how fast it prefills and decodes, and refuses a request when the work ahead of it is
+predicted to push its first token past its target: its own `ttft_slo_ms`, or `--ttft-slo-ms`. Refusing starts above
+1.1 times the target and ends below 0.9 times. Requests with a negative `priority` are background work: they are
+refused from 0.85 times the target, and whenever requests hold 80% of the KV cache. A request with nothing ahead of it
+is always admitted, however long its prompt is, and nothing is predicted before eight prefills were measured.
+
+**Fix.** Wait for the `Retry-After` seconds and send the request again, raise the target, or send work that can wait
+without a target. Under `--scheduling-policy fcfs`, the default, everything in the queue is ahead of a new request;
+with `priority` or `slo_slack` only requests of the same or a higher priority are.
+
 ## Host-RAM KV cache tiering, pinned memory limits, and runtime pool resize
 
 **Symptom.** Enabling `--host-kv` fails with a pinned-allocation error, offloaded prefixes miss host promotion, or a

@@ -175,9 +175,12 @@ class TestPreparation:
                 threads["prepare"] = threading.current_thread().name
                 return prepare(request)
 
-            def spy_admit(request: TokenizedRequest, *, stream: bool = False) -> None:
+            def spy_admit(
+                request: TokenizedRequest, *, stream: bool = False, waited: float = 0.0
+            ) -> None:
                 threads["admit"] = threading.current_thread().name
-                admit(request, stream=stream)
+                assert waited > 0.0  # the preparation at least
+                admit(request, stream=stream, waited=waited)
 
             engine.prepare = spy_prepare  # type: ignore[method-assign]  # observe the call
             engine.admit = spy_admit  # type: ignore[method-assign]  # observe the call

@@ -80,8 +80,9 @@ class GenerateRequest:
         cache_salt: Isolation salt for the prefix-cache hash chain.
         prefix_cache: Whether this request may reuse cached prompt blocks.
         structured: The output constraint, or ``None``.
-        ttft_slo_ms: When the caller wants the first token, in milliseconds after the request is
-            queued. A target that orders the queue; missing it ends nothing.
+        ttft_slo_ms: When the caller wants the first token, in milliseconds after the engine got
+            the request. It orders the queue, and with ``slo_admission`` the request is refused
+            when the work ahead of it is predicted to make it late; missing it ends nothing.
         timeout_s: Seconds after which the request ends with a timeout, finished or not.
     """
 

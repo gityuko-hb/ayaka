@@ -126,7 +126,8 @@ _LATENCY: Final = (
     *_rules(
         Rule.READ,
         "milliseconds to the first token the caller aims for: orders the queue under "
-        "--scheduling-policy slo_slack; missing it ends nothing",
+        "--scheduling-policy slo_slack, and with --slo-admission the request is answered 429 "
+        "when the work ahead of it is predicted to make it late; missing it ends nothing",
         "ttft_slo_ms",
     ),
     *_rules(

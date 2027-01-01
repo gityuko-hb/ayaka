@@ -676,6 +676,20 @@ def _scheduling_flags(command: argparse.ArgumentParser) -> None:
         "always the Python scheduler) (fcfs)",
     )
     order.add_argument(
+        "--slo-admission",
+        action="store_true",
+        help="answer 429 with Retry-After when the work ahead of a request is predicted to make "
+        "its first token later than its ttft_slo_ms, and to requests of negative priority while "
+        "the KV cache is under pressure (off)",
+    )
+    order.add_argument(
+        "--ttft-slo-ms",
+        type=float,
+        default=None,
+        metavar="MS",
+        help="first-token target of requests that send no ttft_slo_ms (none)",
+    )
+    order.add_argument(
         "--preemption-policy",
         choices=("newest", "lowest_progress"),
         default="newest",

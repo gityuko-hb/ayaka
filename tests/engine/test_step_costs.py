@@ -12,6 +12,7 @@ from ayaka.core.params import SamplingParams  # noqa: E402
 from ayaka.core.request import GenerateRequest  # noqa: E402
 from ayaka.core.types import ForwardMode, RequestId  # noqa: E402
 from ayaka.engine.build import build_engine  # noqa: E402
+from ayaka.scheduler.slo_admission import PrefillWork  # noqa: E402
 from ayaka.scheduler.step import StepInput  # noqa: E402
 from tiny_model import tiny_engine_config, tiny_tokenizer, write_tiny_gpt2  # noqa: E402
 
@@ -102,4 +103,4 @@ def test_the_chunks_of_one_prompt_give_one_rate(engine: EngineCore) -> None:
 
     latency = engine.scheduler.latency
     assert latency.prefill_samples == 1
-    assert latency.prefill_seconds(200) == pytest.approx(2.0)
+    assert latency.prefill_seconds(PrefillWork.between(0, 200)) == pytest.approx(2.0)

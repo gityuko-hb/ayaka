@@ -189,13 +189,16 @@ class Request:
         arrival: float,
         deadline: float | None = None,
         blocked_on: RequestId | None = None,
+        waited: float = 0.0,
     ) -> Request:
         """Start tracking a request that passed admission.
 
-        ``deadline`` defaults to the request's own ``timeout_s``, counted from ``arrival``.
+        ``deadline`` defaults to the request's own ``timeout_s``, counted like its first-token
+        target from when the caller sent it, ``waited`` seconds before ``arrival``.
         """
+        sent = arrival - waited
         if deadline is None and request.timeout_s is not None:
-            deadline = arrival + request.timeout_s
+            deadline = sent + request.timeout_s
         target = request.ttft_slo_ms
         return cls(
             request_id=request.request_id,
@@ -204,7 +207,7 @@ class Request:
             priority=request.priority,
             arrival=arrival,
             deadline=deadline,
-            ttft_target=None if target is None else arrival + target / 1000.0,
+            ttft_target=None if target is None else sent + target / 1000.0,
             cache_salt=_with_image_salt(request.cache_salt, request.images),
             prefix_cache=request.prefix_cache,
             sequence_index=request.sequence_index,

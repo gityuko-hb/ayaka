@@ -65,6 +65,16 @@ def test_every_engine_command_takes_the_scheduling_flags(command: str) -> None:
     assert config.scheduler.preemption_policy == "lowest_progress"
 
 
+def test_the_admission_flags_reach_the_scheduler_config() -> None:
+    from ayaka.entrypoints.cli.command import _engine_config  # pyright: ignore[reportPrivateUsage]
+
+    args = build_parser().parse_args(["serve", "m", "--slo-admission", "--ttft-slo-ms", "2500"])
+    config = _engine_config(args)
+
+    assert config.scheduler.slo_admission is True
+    assert config.scheduler.default_ttft_slo_ms == 2500.0
+
+
 def test_the_scheduling_defaults_are_the_config_defaults() -> None:
     from ayaka.configs.scheduler import SchedulerConfig
     from ayaka.entrypoints.cli.command import _engine_config  # pyright: ignore[reportPrivateUsage]

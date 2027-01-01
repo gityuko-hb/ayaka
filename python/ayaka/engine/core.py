@@ -54,6 +54,7 @@ from ayaka.engine.output_thread import OutputThread
 from ayaka.engine.seam import EngineInfo
 from ayaka.metrics.stats import IterationStats
 from ayaka.sampling.rng import resolve_seed
+from ayaka.scheduler.slo_admission import PrefillWork
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -157,6 +158,7 @@ class EngineCore:
         self._ran_step = False
         # Rows and start of the prefill chunks whose GPU work no step has waited for yet.
         self._prefill_rows = 0
+        self._prefill_squares = 0
         self._prefill_since = 0.0
         # When the last answer came back: a step launched before then waited for the one ahead.
         self._answered_at = 0.0
@@ -319,8 +321,16 @@ class EngineCore:
         self._require_running()
         return self._input.process(request)
 
-    def admit(self, request: TokenizedRequest, *, stream: bool = False) -> None:
+    def admit(
+        self, request: TokenizedRequest, *, stream: bool = False, waited: float = 0.0
+    ) -> None:
         """Queue a request :meth:`prepare` made; on the engine's thread.
+
+        Args:
+            request: The prepared request.
+            stream: As in :meth:`add_request`.
+            waited: Seconds since the caller sent it. A step that runs meanwhile delays this
+                call, and the request's first-token target and time limit count that too.
 
         Raises:
             InvalidRequestError: If its id is in use or it does not fit the KV cache.
@@ -329,7 +339,7 @@ class EngineCore:
             EngineError: If the engine is shut down.
         """
         self._require_running()
-        self._admit(request, stream)
+        self._admit(request, stream, waited=waited)
 
     def add_chat(
         self,
@@ -362,16 +372,23 @@ class EngineCore:
         found = [self._scheduler.abort(sibling, FinishReason.CANCELLED) for sibling in siblings]
         return any(found)
 
-    def _admit(self, request: TokenizedRequest, stream: bool) -> None:
+    def _admit(
+        self,
+        request: TokenizedRequest,
+        stream: bool,
+        *,
+        may_refuse: bool = True,
+        waited: float = 0.0,
+    ) -> None:
         if request.sampling.n > 1:
-            self._admit_family(request, stream)
+            self._admit_family(request, stream, waited)
             return
         with self._families_lock:
             if request.request_id in self._families:
                 raise InvalidRequestError(f"request id {request.request_id!r} is already in use")
         # The scheduler checks the id first: registering a duplicate would replace the output
         # state of the request that already has it.
-        self._scheduler.add_request(request)
+        self._scheduler.add_request(request, may_refuse=may_refuse, waited=waited)
         try:
             self._register_output(request.request_id, (request,), stream)
             self.runner.penalties.admit(
@@ -429,7 +446,7 @@ class EngineCore:
             )
             self.runner.reasoning_budgets.admit(request.request_id, controller)
 
-    def _admit_family(self, request: TokenizedRequest, stream: bool) -> None:
+    def _admit_family(self, request: TokenizedRequest, stream: bool, waited: float) -> None:
         """Queue the ``n`` sequences of a request as siblings; all of them or none."""
         parent = request.request_id
         with self._families_lock:
@@ -457,7 +474,9 @@ class EngineCore:
         try:
             for child in children:
                 blocked_on = children[0].request_id if wait and added else None
-                self._scheduler.add_request(child, blocked_on=blocked_on)
+                self._scheduler.add_request(
+                    child, blocked_on=blocked_on, may_refuse=not added, waited=waited
+                )
                 added.append(child.request_id)
             self._register_output(parent, children, stream)
             for child in children:
@@ -523,7 +542,7 @@ class EngineCore:
             cache_salt=salt,
             prefix_cache=True,
         )
-        self._admit(request, stream=False)
+        self._admit(request, stream=False, may_refuse=False)
         while self._scheduler.get(req_id) is not None:
             self.step()
         if pin:
@@ -810,10 +829,15 @@ class EngineCore:
             return
         if not self._prefill_rows:
             self._prefill_since = began
+            self._prefill_squares = 0
         self._prefill_rows += step.num_rows
+        for start, rows in zip(step.start_positions, step.rows_per_request, strict=True):
+            self._prefill_squares += rows * (2 * start + rows)
         if any(step.need_logits):
             elapsed = now - self._prefill_since
-            self._scheduler.latency.observe_prefill(self._prefill_rows, elapsed)
+            self._scheduler.latency.observe_prefill(
+                PrefillWork(self._prefill_rows, self._prefill_squares), elapsed
+            )
             disk = self._kv.disk_prefix
             if disk is not None and self._prefill_rows >= 64:
                 disk.record_prefill_rate(self._prefill_rows, elapsed)

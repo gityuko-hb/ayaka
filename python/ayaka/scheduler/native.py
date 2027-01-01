@@ -20,7 +20,7 @@ from ayaka.core.errors import EngineError, ErrorInfo, InvalidRequestError, Overl
 from ayaka.core.types import FinishReason, ForwardMode, RequestId
 from ayaka.scheduler.planning import check_context, check_kv_capacity, prompt_targets
 from ayaka.scheduler.request import Request, RequestEvent
-from ayaka.scheduler.slo_admission import OnlineLatencyModel
+from ayaka.scheduler.slo_admission import AdmissionGate, OnlineLatencyModel, PrefillWork
 from ayaka.scheduler.stats import SchedulerStats
 from ayaka.scheduler.step import StepInput, StepOutput, placeholder_token
 
@@ -277,6 +277,18 @@ class NativeScheduler:
         self._queue_delay = 0.0
         self._deferred: set[RequestId] = set()
         self._latency = OnlineLatencyModel()
+        self._gate = (
+            AdmissionGate(
+                config,
+                self._latency,
+                token_budget=self._budget,
+                max_running=self._max_running,
+                block_size=kv.block_size,
+                clock=clock,
+            )
+            if config.slo_admission
+            else None
+        )
 
     # -- properties matching Scheduler -----------------------------------------------------
 
@@ -338,6 +350,8 @@ class NativeScheduler:
         *,
         deadline: float | None = None,
         blocked_on: RequestId | None = None,
+        may_refuse: bool = True,
+        waited: float = 0.0,
     ) -> None:
         rid = request.request_id
         if rid in self._meta or rid in self._deferred:
@@ -348,13 +362,57 @@ class NativeScheduler:
         check_kv_capacity(request, self._kv)
         if self.num_waiting >= self._config.max_waiting:
             raise OverloadedError("waiting queue is full")
-        live = Request.from_tokenized(request, arrival=self._clock(), deadline=deadline)
+        live = Request.from_tokenized(
+            request, arrival=self._clock(), deadline=deadline, waited=waited
+        )
         parent = self._meta.get(blocked_on) if blocked_on is not None else None
+        if self._gate is not None:
+            self._pass_gate(self._gate, request, live, may_refuse, blocked_on is not None, waited)
         if parent is not None and parent.is_prefilling:
             self._blocked.setdefault(parent.request_id, []).append(request)
             self._meta[rid] = live
             return
-        self._admit_native(request, live)
+        try:
+            self._admit_native(request, live)
+        except BaseException:
+            if self._gate is not None:
+                self._gate.ended(rid)
+            raise
+
+    def _pass_gate(
+        self,
+        gate: AdmissionGate,
+        request: TokenizedRequest,
+        live: Request,
+        may_refuse: bool,
+        sibling: bool,
+        waited: float,
+    ) -> None:
+        cached = 0
+        if live.prefix_cache:
+            cached = self._kv.cached_prefix_tokens(live.prompt, live.cache_salt)
+        snap = self._core.snapshot()
+        usable = self._kv.usable_counts
+        load = gate.load(
+            priority=live.priority,
+            own=PrefillWork.between(cached, live.prompt_length),
+            running=snap.num_running,
+            preempted=snap.num_preempted,
+            decoding=any(m.pending is not None for m in self._meta.values()),
+            kv_utilization=max(
+                (total - free) / total for total, free in zip(usable, snap.free_blocks, strict=True)
+            ),
+            pool_tokens=min(usable) * self._kv.block_size,
+            waited=waited,
+        )
+        gate.admit(
+            live.request_id,
+            load,
+            priority=live.priority,
+            ttft_slo_ms=request.ttft_slo_ms,
+            may_refuse=may_refuse,
+            sibling=sibling,
+        )
 
     def _unblock(self, rid: RequestId) -> None:
         for child in self._blocked.pop(rid, []):
@@ -400,6 +458,8 @@ class NativeScheduler:
                 else:
                     del self._blocked[parent]
                 self._meta.pop(request_id, None)
+                if self._gate is not None:
+                    self._gate.ended(request_id)
                 self._aborted += 1
                 self._unblock(request_id)
                 self._events.append(RequestEvent(request_id=request_id, finish_reason=reason))
@@ -448,6 +508,10 @@ class NativeScheduler:
                     self._queue_delay = max(self._queue_delay, self._clock() - meta.arrival)
                 meta.row = int(entry.row)
                 meta.computed = sp
+                if self._gate is not None:
+                    # A preempted request computes its output again too.
+                    total = meta.prompt_length + len(meta.output)
+                    self._gate.planned(rid, left=PrefillWork.between(sp + int(entry.rows), total))
                 tokens_list.append(meta.tokens_between(sp, sp + int(entry.rows)))
             elif ahead:
                 tokens_list.append((placeholder_token(index_in_first[rid]),))
@@ -617,6 +681,8 @@ class NativeScheduler:
             )
             if reason is not None:
                 self._meta.pop(rid)
+                if self._gate is not None:
+                    self._gate.ended(rid)
                 if reason in (FinishReason.ERROR, FinishReason.TIMEOUT):
                     self._failed += 1
                 elif reason is FinishReason.CANCELLED:

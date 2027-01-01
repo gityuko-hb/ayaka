@@ -10,7 +10,7 @@ with no row is answered as ``internal_error``, so nothing outside the table reac
     context_length_exceeded                 400   prompt tokens, requested output, the limit
     capacity_exceeded                       400   the prompt needs more KV than one request gets
     authentication 401, not_found 404, too_large 413
-    overloaded                              429   with Retry-After
+    overloaded                              429   with Retry-After, longer when the engine knows
     request_timeout                         408
     not_ready, cancelled, engine_error,     503   with Retry-After; no internal detail
     engine_dead, request_aborted
@@ -33,6 +33,7 @@ from ayaka.core.errors import (
     CapacityError,
     EngineError,
     InvalidRequestError,
+    OverloadedError,
     RequestTimeout,
 )
 
@@ -56,7 +57,7 @@ __all__ = [
 
 
 #: Seconds a client is told to wait before retrying a 429 or a 503.
-_RETRY_AFTER: Final = "1"
+_RETRY_AFTER: Final = 1
 
 
 class NotReadyError(EngineError):
@@ -140,6 +141,7 @@ class ApiFailure:
         message: What the client may read.
         request_id: The id of the request, for the client to quote.
         param: The request field at fault, when one is.
+        retry_after: Seconds the client is told to wait before it retries a 429 or a 503.
 
     Raises:
         ValueError: If ``code`` has no row in the table.
@@ -149,6 +151,7 @@ class ApiFailure:
     message: str
     request_id: str
     param: str | None = None
+    retry_after: int = _RETRY_AFTER
 
     def __post_init__(self) -> None:
         if self.code not in ERROR_CODES:
@@ -167,7 +170,7 @@ class ApiFailure:
     @property
     def headers(self) -> dict[str, str]:
         """Headers the answer carries."""
-        return {"Retry-After": _RETRY_AFTER} if self.status in (429, 503) else {}
+        return {"Retry-After": str(self.retry_after)} if self.status in (429, 503) else {}
 
 
 #: The codes of aiohttp's own HTTP errors, by status.
@@ -190,6 +193,8 @@ def failure_for(exc: BaseException, request_id: str) -> ApiFailure:
         return ApiFailure(exc.code, exc.message, request_id)
     if isinstance(exc, InvalidRequestError):
         return ApiFailure(exc.code, exc.message, request_id, _param(exc))
+    if isinstance(exc, OverloadedError):
+        return ApiFailure(exc.code, exc.message, request_id, retry_after=_retry_after(exc.context))
     if isinstance(exc, (CapacityError, RequestTimeout)):
         return ApiFailure(exc.code, exc.message, request_id)
     if isinstance(exc, EngineError):
@@ -217,6 +222,11 @@ def failure_for_event(event: ErrorEvent, request_id: str) -> ApiFailure:
 def responses_code(code: str) -> str:
     """The code a Responses ``response.failed`` event carries for an error code."""
     return ERROR_CODES.get(code, _INTERNAL).responses_code
+
+
+def _retry_after(context: Mapping[str, object]) -> int:
+    seconds = context.get("retry_after_s")
+    return seconds if type(seconds) is int and seconds > 0 else _RETRY_AFTER
 
 
 def _param(exc: AyakaError) -> str | None:

@@ -1069,6 +1069,7 @@ class KVCacheManager:
             return 0 if match is None else match.num_tokens
         host = self._host_store if self._storage_pools is not None else None
         disk = self._disk if self._storage_pools is not None else None
+        lookups = [pool.lookup for pool in self._pools]
         parent = prefix.root(salt)
         found = 0
         window = 8
@@ -1080,12 +1081,13 @@ class KVCacheManager:
             if not digests:
                 break
             for digest in digests:
-                if not (
-                    all(pool.lookup(digest) is not None for pool in self._pools)
-                    or (host is not None and host.has(digest))
-                    or (disk is not None and disk.has(digest))
-                ):
-                    return found * size
+                for lookup in lookups:
+                    if lookup(digest) is None:
+                        if (host is not None and host.has(digest)) or (
+                            disk is not None and disk.has(digest)
+                        ):
+                            break
+                        return found * size
                 found += 1
             parent = digests[-1]
             window = min(window * 2, 512)
