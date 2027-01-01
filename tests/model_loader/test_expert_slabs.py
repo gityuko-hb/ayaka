@@ -18,7 +18,7 @@ from ayaka.configs.model_source import ModelSourceConfig  # noqa: E402
 from ayaka.core.errors import ModelLoadError  # noqa: E402
 from ayaka.layers.ffn.moe import MoEBlock  # noqa: E402
 from ayaka.memory.expert_pool import PagedExpertPool  # noqa: E402
-from ayaka.model_loader import loader  # noqa: E402
+from ayaka.model_loader import loader, packer  # noqa: E402
 from ayaka.model_loader.loader import describe_model, load_model  # noqa: E402
 from ayaka.model_loader.packer import load_model_from_aypk, pack_checkpoint  # noqa: E402
 from ayaka.model_loader.placed import ExpertSlabs  # noqa: E402
@@ -626,6 +626,98 @@ def test_expert_slab_roundtrip_and_spec_mismatch(
     _materialize_others(model, store)
     with pytest.raises(ModelLoadError, match="expert_slab_spec"):
         load_model_from_aypk(model, bad_path)
+
+
+def _assert_computes_as(loaded: Any, expected: Any) -> None:
+    """The experts are the same matrices in the same place, and a block gives the same output."""
+    for ours, reference in zip(_blocks(loaded), _blocks(expected), strict=True):
+        like = reference.experts.stacked()[0]
+        for left, right in zip(ours.experts.stacked(), reference.experts.stacked(), strict=True):
+            assert (left.dtype, left.device) == (right.dtype, right.device)
+            assert torch.equal(left, right)
+        rows = torch.randn(5, ours.experts.hidden_size, dtype=like.dtype, device=like.device)
+        assert torch.equal(ours(rows), reference(rows))
+
+
+def _check_resident_experts(tmp_path: Path, device: DeviceConfig, kind: str, tee: bool) -> None:
+    """Experts that are not offloaded belong to the device, also when they come out of a pack."""
+    if kind == "fp8":
+        directory = _write_fp8(tmp_path / "ckpt").model
+    else:
+        directory = str(write_random_checkpoint(tmp_path / "ckpt", kind, dtype=torch.bfloat16))
+    expected = load_model(ModelSourceConfig(directory, offline=True), device)
+    if tee:
+        source = ModelSourceConfig(directory, offline=True, pack_cache="auto")
+        cast("Any", load_model(source, device))._aypk_build_handle.wait()
+    else:
+        pack_checkpoint(directory, compute_dtype=device.dtype, fsync=False, offload_experts=False)
+    source = ModelSourceConfig(directory, offline=True, pack_cache="require")
+    for residency in ("auto", "mmap"):
+        loaded = load_model(source, device, weight_residency=cast("Any", residency))
+        _assert_computes_as(loaded, expected)
+
+
+_RESIDENT = pytest.mark.parametrize(
+    ("kind", "tee"), [("hybrid_moe", False), ("hybrid_moe", True), ("fp8", False)]
+)
+
+
+@pytest.mark.unit
+@_RESIDENT
+def test_resident_experts_come_out_of_a_pack_as_out_of_the_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, tee: bool
+) -> None:
+    monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
+    _check_resident_experts(tmp_path, DeviceConfig(), kind, tee)
+
+
+@pytest.mark.gpu
+@_RESIDENT
+def test_resident_experts_come_out_of_a_pack_onto_the_gpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, tee: bool
+) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setattr(packer, "STRIPE_BYTES", 300_000)  # a few experts at a time
+    device = DeviceConfig(device="cuda", dtype=DType.BF16, backends=("torch",))
+    _check_resident_experts(tmp_path, device, kind, tee)
+
+
+@pytest.mark.unit
+def test_expanded_experts_are_not_packed_and_a_pack_of_them_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Once multiplied by their scales, 8-bit experts cannot be written back to a pack.
+
+    Such packs were written with scales of zero and valid checksums; they still lie in caches.
+    """
+    monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
+    directory = _write_fp8(tmp_path / "ckpt").model
+    auto = ModelSourceConfig(directory, offline=True, pack_cache="auto")
+    expected = load_model(auto, DeviceConfig())
+    assert not hasattr(expected, "_aypk_build_handle")
+    assert not list((tmp_path / "cache").rglob("*.ayaka"))
+
+    path = pack_checkpoint(
+        directory, compute_dtype=DType.FP32, fsync=False, offload_experts=False
+    ).output_path
+    with AypkFile(path) as packed:
+        spec = packed.metadata["expert_slab_spec"]
+        scales = ((spec["gate_up_scale_at"], 8), (spec["down_scale_at"], 4))
+        entries: list[Any] = []
+        for entry in packed.tensors.values():
+            payload = bytearray(packed.read(entry.name))
+            if entry.name == "layers.1.mlp.experts.__slab__":
+                for row in range(0, entry.nbytes, spec["slab_bytes"]):
+                    for first, size in scales:
+                        payload[row + first : row + first + size] = bytes(size)
+            entries.append((entry.name, entry.dtype, entry.shape, entry.layout, bytes(payload)))
+        metadata, key = dict(packed.metadata), packed.source_sha256
+    write_aypk(path, entries, source_sha256=key, metadata=metadata, fsync=False)
+    with pytest.raises(ModelLoadError, match=r"every scale of layers\.1\.mlp"):
+        load_model(ModelSourceConfig(directory, offline=True, pack_cache="require"), DeviceConfig())
+    _assert_computes_as(load_model(auto, DeviceConfig()), expected)
 
 
 @pytest.mark.unit
