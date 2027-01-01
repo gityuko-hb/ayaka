@@ -32,6 +32,7 @@ def load() -> BackendFamilies:
         attention,
         kernels,
         kvcache,
+        mla,
         norm,
         relative_attention,
     )
@@ -46,6 +47,7 @@ def load() -> BackendFamilies:
         "activation": activation,
         "attention": attention,
         "kvcache": kvcache,
+        "mla": mla,
         "norm": norm,
         "relative_attention": relative_attention,
     }

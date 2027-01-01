@@ -42,6 +42,7 @@ add_library(ayaka_cuda_kernels SHARED
     attention/sealkv_paged_ragged.cu
     attention/sealkv_tiered_decode.cu
     attention/relative_attention.cu
+    attention/mla_paged.cu
     attention/build_metadata.cu
     gemm/lut3_gemm.cu
     gemm/lut2_4d_gemm.cu

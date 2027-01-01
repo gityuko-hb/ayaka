@@ -102,7 +102,7 @@ def _mla_hf_config_dict() -> dict[str, Any]:
     }
 
 
-def _build_and_eval(ckpt_dir: Path) -> dict[str, Any]:
+def _build_and_eval(ckpt_dir: Path, backends: tuple[str, ...]) -> dict[str, Any]:
     transformers = importlib.import_module("transformers")
     raw_cfg = _mla_hf_config_dict()
     hf_cfg = transformers.DeepseekV2Config(**raw_cfg, attn_implementation="eager")
@@ -138,7 +138,7 @@ def _build_and_eval(ckpt_dir: Path) -> dict[str, Any]:
         device=DeviceConfig(
             device="cuda",
             dtype=DType.BF16,
-            backends=("flashinfer", "torch"),
+            backends=backends,
             cuda_graph=True,
             graph_buckets=(1, 2, 4),
         ),
@@ -212,10 +212,11 @@ def main() -> None:
         "--out",
         default="benchmarks/results/mla-gpu-parity-and-capacity.json",
     )
+    parser.add_argument("--backends", default="flashinfer,torch")
     args = parser.parse_args()
 
     with tempfile.TemporaryDirectory() as tmp:
-        result = _build_and_eval(Path(tmp))
+        result = _build_and_eval(Path(tmp), tuple(args.backends.split(",")))
     payload = {
         "benchmark": "mla_gpu_parity_and_capacity",
         "note": (

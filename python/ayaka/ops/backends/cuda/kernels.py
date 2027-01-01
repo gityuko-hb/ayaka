@@ -11,7 +11,7 @@ import ctypes
 import os
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from ayaka.core.errors import BackendError
 from ayaka.core.types import KVLayoutKind
@@ -79,6 +79,9 @@ __all__ = [
     "is_available",
     "lut2_gemm",
     "lut3_linear",
+    "mla_attention",
+    "mla_splits",
+    "mla_store",
     "mxfp4_gemm",
     "mxfp4_indexed_moe",
     "mxfp4_routed_linear",
@@ -136,6 +139,13 @@ _DTYPE_FP32: Final[int] = 2
 _UNSUPPORTED: Final[int] = -2
 #: ``AYAKA_DECODE_SEGMENTS``: the most segments the tokens of a request are cut into.
 _DECODE_SEGMENTS: Final[int] = 32
+
+#: Channels of a latent vector and of its rotated key, in every released MLA model.
+_MLA_CHANNELS: Final = (512, 64)
+#: Up to this many query vectors (rows times heads) several blocks share the tokens of a tile.
+_MLA_SPLIT_VECTORS: Final[int] = 1024
+#: ``AYAKA_MLA_MAX_SPLITS``.
+_MLA_MAX_SPLITS: Final[int] = 32
 
 _LAYOUT_NHD: Final[int] = 0
 _LAYOUT_HND: Final[int] = 1
@@ -1082,6 +1092,12 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
             c_vp,
         ]
         lib.ayaka_gdn_delta_prefill.restype = c_i32
+
+    if hasattr(lib, "ayaka_mla_attention"):
+        lib.ayaka_mla_attention.argtypes = [*([c_vp] * 10), *([c_i32] * 8), *([c_f32] * 3), c_vp]
+        lib.ayaka_mla_attention.restype = c_i32
+        lib.ayaka_mla_store.argtypes = [*([c_vp] * 5), *([c_i32] * 3), *([c_f32] * 2), c_vp]
+        lib.ayaka_mla_store.restype = c_i32
 
     if hasattr(lib, "ayaka_sealkv_tiered_available"):
         lib.ayaka_sealkv_tiered_available.argtypes = []
@@ -3242,6 +3258,154 @@ def has_gdn_verify() -> bool:
             "ayaka_gdn_conv_commit",
         )
     )
+
+
+def mla_store(
+    ckv: Tensor,
+    kpe: Tensor,
+    ckv_cache: Tensor,
+    kpe_cache: Tensor,
+    slot_mapping: Tensor,
+    *,
+    is_fp8: bool,
+    ckv_scale: float,
+    kpe_scale: float,
+) -> bool:
+    """Write latent rows of 512 channels and their rotated keys of 64 to the slots of a step.
+
+    Returns:
+        ``False``, with nothing done, if the library or the kernel does not cover these inputs.
+    """
+    torch = require_torch(capability="ops.cuda")
+    lib = _require_lib()
+    tensors = (ckv, kpe, ckv_cache, kpe_cache, slot_mapping)
+    if (
+        not hasattr(lib, "ayaka_mla_store")
+        or (ckv.shape[1], kpe.shape[1]) != _MLA_CHANNELS
+        or slot_mapping.dtype != torch.int64
+        or any(not t.is_contiguous() for t in tensors)
+    ):
+        return False
+    rc = int(
+        lib.ayaka_mla_store(
+            ckv.data_ptr(),
+            kpe.data_ptr(),
+            ckv_cache.data_ptr(),
+            kpe_cache.data_ptr(),
+            slot_mapping.data_ptr(),
+            int(ckv.shape[0]),
+            _dtype_code(ckv),
+            int(is_fp8),
+            float(ckv_scale),
+            float(kpe_scale),
+            _current_stream_ptr(ckv),
+        )
+    )
+    if rc == _UNSUPPORTED:
+        return False
+    if rc != 0:
+        raise BackendError(f"ayaka_mla_store failed with status {rc}")
+    return True
+
+
+_sm_counts: dict[int, int] = {}
+
+
+def _sm_count(device: int) -> int:
+    """Streaming multiprocessors of a CUDA device."""
+    count = _sm_counts.get(device)
+    if count is None:
+        torch = require_torch(capability="ops.cuda")
+        properties: Any = torch.cuda.get_device_properties(device)
+        count = _sm_counts[device] = int(properties.multi_processor_count)
+    return count
+
+
+def mla_splits(q_nope: Tensor) -> int:
+    """How many blocks share the tokens of a few query heads in :func:`mla_attention`.
+
+    The number decides how a result is rounded, and a CUDA graph may hold more rows than a step has.
+    So it changes with the rows only between 8 and 9, and past ``_MLA_SPLIT_VECTORS`` query vectors.
+    """
+    rows, heads = int(q_nope.shape[0]), int(q_nope.shape[1])
+    if rows * heads > _MLA_SPLIT_VECTORS:
+        return 1  # tiles enough to keep every SM busy
+    # Four tiles, as 128 heads make, then just fit: a few blocks more would run after all others.
+    splits = min(max(_sm_count(int(q_nope.device.index or 0)) // 4, 4), _MLA_MAX_SPLITS)
+    return splits if rows <= 8 else splits // 2
+
+
+def mla_attention(
+    q_nope: Tensor,
+    q_pe: Tensor,
+    ckv_cache: Tensor,
+    kpe_cache: Tensor,
+    block_table: Tensor,
+    kv_lengths: Tensor,
+    request_of_row: Tensor,
+    row_positions: Tensor,
+    out: Tensor,
+    *,
+    is_fp8: bool,
+    scale: float,
+    ckv_scale: float = 1.0,
+    kpe_scale: float = 1.0,
+    splits: int | None = None,
+    tile_vectors: int | None = None,
+) -> bool:
+    """Attend absorbed queries over the paged latent cache, for steps of any kind.
+
+    ``splits`` and ``tile_vectors`` share the work out differently; the defaults follow what was
+    fastest on an L4.
+
+    Returns:
+        ``False``, with nothing done, if the library or the kernel does not cover these inputs.
+    """
+    lib = _require_lib()
+    rows, heads = int(q_nope.shape[0]), int(q_nope.shape[1])
+    tensors = (q_nope, q_pe, ckv_cache, kpe_cache, out)
+    indices = (block_table, kv_lengths, request_of_row, row_positions)
+    if (
+        not hasattr(lib, "ayaka_mla_attention")
+        or (q_nope.shape[2], q_pe.shape[2]) != _MLA_CHANNELS
+        or any(not t.is_contiguous() for t in tensors)
+        or not _int32_contiguous(*indices)
+    ):
+        return False
+    vectors = rows * heads
+    if splits is None:
+        splits = mla_splits(q_nope)
+    if tile_vectors is None:
+        tile_vectors = 16 if heads <= 16 else 32
+    sums = None
+    if splits > 1:
+        size = vectors * splits * (_MLA_CHANNELS[0] + 2)
+        sums = q_nope.new_empty((size,), dtype=require_torch(capability="ops.cuda").float32)
+    rc = int(
+        lib.ayaka_mla_attention(
+            *(t.data_ptr() for t in tensors[:4]),
+            *(t.data_ptr() for t in indices),
+            out.data_ptr(),
+            None if sums is None else sums.data_ptr(),
+            rows,
+            heads,
+            int(block_table.shape[1]),
+            int(ckv_cache.shape[1]),
+            splits,
+            tile_vectors,
+            _dtype_code(q_nope),
+            int(is_fp8),
+            float(scale),
+            float(ckv_scale),
+            float(kpe_scale),
+            _current_stream_ptr(q_nope),
+        )
+    )
+    if rc == _UNSUPPORTED:
+        return False
+    if rc != 0:
+        raise BackendError(f"ayaka_mla_attention failed with status {rc}")
+    return True
 
 
 def gdn_conv_prefill(

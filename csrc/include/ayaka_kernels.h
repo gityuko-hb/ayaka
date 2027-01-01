@@ -354,6 +354,55 @@ AYAKA_API int32_t ayaka_paged_decode_segments(
     void* stream
 );
 
+/* Latent attention (MLA) for any step: rows [rows, heads, 512] of absorbed queries and [rows, heads, 64] of rotated
+ * ones against the paged caches ckv [blocks, block_size, 512] and kpe [blocks, block_size, 64]. A row sees the tokens
+ * of its request up to its own position; rows of a request without tokens give zeros. dtype is BF16 or FP16 for the
+ * queries, the output and raw caches; block_size is a multiple of 16. Returns -2 for anything else.
+ *
+ * A block takes tile_vectors (16 or 32) query vectors. With splits > 1 that many blocks share the tokens of a tile, and
+ * sums needs room for rows * heads * splits * 514 floats. */
+#define AYAKA_MLA_MAX_SPLITS 32
+
+AYAKA_API int32_t ayaka_mla_attention(
+    const void* q_nope,
+    const void* q_pe,
+    const void* ckv_cache,
+    const void* kpe_cache,
+    const int32_t* block_table,
+    const int32_t* kv_lengths,
+    const int32_t* request_of_row,
+    const int32_t* row_positions,
+    void* out,
+    float* sums,
+    int32_t rows,
+    int32_t heads,
+    int32_t max_blocks,
+    int32_t block_size,
+    int32_t splits,
+    int32_t tile_vectors,
+    int32_t dtype,
+    int32_t is_fp8_cache,
+    float scale,
+    float ckv_scale,
+    float kpe_scale,
+    void* stream
+);
+
+/* Writes rows of ckv [rows, 512] and kpe [rows, 64] to their slots in the caches, raw or as FP8 E4M3. */
+AYAKA_API int32_t ayaka_mla_store(
+    const void* ckv,
+    const void* kpe,
+    void* ckv_cache,
+    void* kpe_cache,
+    const int64_t* slot_mapping,
+    int32_t rows,
+    int32_t dtype,
+    int32_t is_fp8_cache,
+    float ckv_scale,
+    float kpe_scale,
+    void* stream
+);
+
 /* Unified ragged PagedAttention for PREFILL, VERIFY, and MIXED steps.
  * q:              [total_rows, num_heads, head_dim] in dtype
  * k_cache, v_cache: paged KV buffers
