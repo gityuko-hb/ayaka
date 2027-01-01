@@ -356,13 +356,65 @@ def test_only_long_fresh_prompts_gather_their_keys(
     torch.testing.assert_close(out.float(), tiled.float(), rtol=1.2e-2, atol=1.2e-2)
 
 
+@pytest.mark.parametrize("dim", [64, 128, 192, 256])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_warpgroup_wide_tile_dimensions_and_partial_tails(dim: int, dtype: Any) -> None:
+    """Wide 4-warp tiles (300/299/mixed rows, 8 Q / 2 KV heads) agree across all head dims."""
+    kernels = _kernels()
+    for requests in (((300, 300),), ((299, 299),), ((260, 420), (39, 90), (1, 300))):
+        step = _step(requests, dtype=dtype, dim=dim, heads=8, kv_heads=2)
+        _check(kernels, step)
+
+
+def test_warpgroup_wide_tile_window_sinks_graph_streams_and_fp8() -> None:
+    """Wide 4-warp tiles cover sliding window, sinks, CUDA graph replay, two streams, and FP8."""
+    kernels = _kernels()
+    step = _step(
+        ((260, 380), (40, 120)),
+        dtype=torch.bfloat16,
+        dim=128,
+        heads=8,
+        kv_heads=2,
+        window=64,
+        sinks=True,
+    )
+    eager = _check(kernels, step)
+
+    # CUDA graph replay + concurrent second stream
+    stream_a = torch.cuda.Stream()
+    stream_b = torch.cuda.Stream()
+    out_a = torch.empty_like(step.q)
+    out_b = torch.empty_like(step.q)
+    with torch.cuda.stream(stream_a):
+        step.run(kernels, out_a)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream_a):
+        step.run(kernels, out_a)
+    out_a.zero_()
+    with torch.cuda.stream(stream_a):
+        graph.replay()
+    with torch.cuda.stream(stream_b):
+        step.run(kernels, out_b)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out_a.float(), eager.float(), rtol=0.0, atol=0.0)
+    torch.testing.assert_close(out_b.float(), eager.float(), rtol=0.0, atol=0.0)
+
+    # FP8 cache stays on the non-warpgroup path and remains accurate.
+    fp8_step = _step(((300, 300),), dtype=torch.bfloat16, dim=128, heads=8, kv_heads=2, fp8=True)
+    _check(kernels, fp8_step)
+
+
 def test_the_layout_for_warpgroups_gives_the_same() -> None:
     """SM 9.0 reads keys from shared memory in another order. Every GPU can take that path."""
     _kernels()
     result = subprocess.run(  # noqa: S603 - this file, with the setting that is read once
         [
             *(sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-m", "gpu"),
-            *(__file__, "-k", "own_tokens or share_keys or windows_and_sinks"),
+            *(
+                __file__,
+                "-k",
+                "own_tokens or share_keys or windows_and_sinks or warpgroup_wide_tile",
+            ),
         ],
         env={**os.environ, "AYAKA_CUDA_WGMMA": "always"},
         capture_output=True,

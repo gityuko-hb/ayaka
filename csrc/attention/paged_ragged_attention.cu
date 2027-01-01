@@ -259,9 +259,10 @@ int32_t dispatch_ragged(
 using ayaka::ragged::TileArgs;
 using ayaka::ragged::TilePlan;
 
-// Whether wide tiles multiply with wgmma: AYAKA_CUDA_WGMMA=1, on SM 9.0. Off by default until it has been measured on
-// such a GPU. With AYAKA_CUDA_WGMMA=always every GPU takes the kernel for it, for tests; the others use mma in it.
-bool uses_warpgroups() {
+// Whether wide tiles multiply with wgmma: AYAKA_CUDA_WGMMA=1, on SM 9.0 when the loaded kernel
+// actually holds SM 9.0a binary/PTX code. Off by default until measured on such a GPU.
+// With AYAKA_CUDA_WGMMA=always every GPU takes the warpgroup layout, for tests; older GPUs run mma in it.
+bool uses_warpgroups(const void* kernel = nullptr) {
     static const int wanted = [] {
         const char* value = std::getenv("AYAKA_CUDA_WGMMA");
         return value == nullptr ? 0 : std::strcmp(value, "always") == 0 ? 2 : std::strcmp(value, "1") == 0 ? 1 : 0;
@@ -272,10 +273,20 @@ bool uses_warpgroups() {
     int device = 0;
     int major = 0;
     int minor = 0;
-    return cudaGetDevice(&device) == cudaSuccess &&
-           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
-           cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess && major == 9 &&
-           minor == 0;
+    if (cudaGetDevice(&device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess ||
+        major != 9 || minor != 0) {
+        return false;
+    }
+    if (kernel != nullptr) {
+        cudaFuncAttributes attr = {};
+        if (cudaFuncGetAttributes(&attr, kernel) != cudaSuccess || attr.binaryVersion != 90 ||
+            (attr.ptxVersion != 0 && attr.ptxVersion < 90)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 template <typename T, bool IS_FP8, int HEAD_DIM>
@@ -290,8 +301,9 @@ void launch_tiles(const TileArgs& args, const TilePlan& plan, cudaStream_t strea
         ayaka::ragged::paged_ragged_tile_kernel<T, Cache, HEAD_DIM, 2><<<grid, 64, 0, stream>>>(args);
     } else {
         if constexpr (!IS_FP8) {
-            if (uses_warpgroups()) {
-                ayaka::ragged::paged_ragged_tile_kernel<T, Cache, HEAD_DIM, 4, true><<<grid, 128, 0, stream>>>(args);
+            auto* wg_kernel = &ayaka::ragged::paged_ragged_tile_kernel<T, Cache, HEAD_DIM, 4, true>;
+            if (uses_warpgroups(reinterpret_cast<const void*>(wg_kernel))) {
+                wg_kernel<<<grid, 128, 0, stream>>>(args);
                 return;
             }
         }
