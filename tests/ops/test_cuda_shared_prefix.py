@@ -282,6 +282,31 @@ def test_a_graph_follows_the_groups_of_each_step() -> None:
 
 @pytest.mark.gpu
 @pytest.mark.usefixtures("_gpu")
+def test_the_decoding_requests_of_a_mixed_step() -> None:
+    """A chunk of one prompt comes first, then one row of every decoding request."""
+    chunk, prompt = 48, 200
+    requests = _requests((1, 0, (prompt,)), (12, 300, (1, 40)), (2, 0, (70,)), shuffled=False)
+    layer = _layer(requests)
+    rows = np.array([chunk, *[1] * 14], dtype=np.int32)
+    host = tuple(torch.from_numpy(t) for t in (rows, requests.lengths, requests.table))
+    meta = attention.plan(
+        ForwardMode.MIXED,
+        *(t.cuda() for t in host),
+        BLOCK,
+        host_inputs=host,
+        share_prefixes=True,
+    )
+    assert int((meta.plan.shared.places[0] >= 0).sum()) == 12
+    q = torch.cat([torch.randn_like(layer.q[:1]).expand(chunk - 1, -1, -1), layer.q])
+    out = torch.empty_like(q)
+    attention.attend(q, layer.buffers, meta, out, scale=layer.scale)
+    # The last row of the chunk and the decoding requests see all that is cached for them.
+    expected = _expected(requests, layer)
+    torch.testing.assert_close(out[chunk - 1 :].double(), expected, atol=8e-3, rtol=0)
+
+
+@pytest.mark.gpu
+@pytest.mark.usefixtures("_gpu")
 def test_common_tokens_are_added_in_the_order_of_a_row_of_its_own() -> None:
     """Without scratch memory nothing is split, and a shared walk then changes no bit."""
     requests = _requests((16, 210, (1, 20, 90)))
