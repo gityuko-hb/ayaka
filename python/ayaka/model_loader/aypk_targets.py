@@ -140,7 +140,8 @@ class _ExpertCopy(PackCopy):
             self._matrices, (gate_up, down), (gate_up_scale, down_scale), strict=True
         ):
             if scale is not None:
-                self._has_scales = self._has_scales or bool(scale.any())
+                if scale.any():  # only ever set: other threads write other rows meanwhile
+                    self._has_scales = True
                 blocks = scale.repeat_interleave(128, 1).repeat_interleave(128, 2)
                 part = part.to(torch.float32) * blocks
             matrix[first : first + count].copy_(part)
