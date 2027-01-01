@@ -16,9 +16,15 @@ import torch
 from ayaka.core.errors import BackendError
 from ayaka.core.types import ForwardMode
 from ayaka.ops.attention import AttentionMetadata
-from ayaka.ops.backends.cuda._prefill import decodes_at_the_end, fits_sdpa, prefill_sdpa
+from ayaka.ops.backends.cuda._prefill import (
+    decodes_at_the_end,
+    fits_sdpa,
+    prefill_sdpa,
+    sdpa_beats_tiles,
+)
 from ayaka.ops.backends.cuda.kernels import (
     build_decode_metadata_gpu,
+    has_ragged_tiles,
     paged_decode_splitkv,
     paged_ragged_attention,
 )
@@ -315,6 +321,10 @@ def attend(
             buffers.num_kv_heads,
             q_c.shape[2],
             buffers.block_size,
+        )
+        and (
+            not has_ragged_tiles(buffers.block_size)
+            or sdpa_beats_tiles(meta.plan.host_rows, meta.plan.host_lengths, q_c.shape[2])
         )
     ):
         prefill_sdpa(
