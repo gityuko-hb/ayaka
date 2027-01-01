@@ -1099,6 +1099,16 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         lib.ayaka_mla_store.argtypes = [*([c_vp] * 5), *([c_i32] * 3), *([c_f32] * 2), c_vp]
         lib.ayaka_mla_store.restype = c_i32
 
+    if hasattr(lib, "ayaka_mla_attention_ex"):
+        lib.ayaka_mla_attention_ex.argtypes = [
+            *([c_vp] * 10),
+            *([c_i32] * 8),
+            *([c_f32] * 3),
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_mla_attention_ex.restype = c_i32
+
     if hasattr(lib, "ayaka_sealkv_tiered_available"):
         lib.ayaka_sealkv_tiered_available.argtypes = []
         lib.ayaka_sealkv_tiered_available.restype = c_i32
@@ -3381,8 +3391,11 @@ def mla_attention(
     if splits > 1:
         size = vectors * splits * (_MLA_CHANNELS[0] + 2)
         sums = q_nope.new_empty((size,), dtype=require_torch(capability="ops.cuda").float32)
+    # The library may have another kernel for SM 9.0, which has to know where the cache ends.
+    known = hasattr(lib, "ayaka_mla_attention_ex")
+    attend = lib.ayaka_mla_attention_ex if known else lib.ayaka_mla_attention
     rc = int(
-        lib.ayaka_mla_attention(
+        attend(
             *(t.data_ptr() for t in tensors[:4]),
             *(t.data_ptr() for t in indices),
             out.data_ptr(),
@@ -3398,6 +3411,7 @@ def mla_attention(
             float(scale),
             float(ckv_scale),
             float(kpe_scale),
+            *((int(ckv_cache.shape[0]),) if known else ()),
             _current_stream_ptr(q_nope),
         )
     )

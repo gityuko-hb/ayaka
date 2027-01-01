@@ -10,6 +10,10 @@
  * Four warps share every 16 vectors. For the scores each takes a quarter of the 576 channels, so the queries fit into
  * registers; for the outputs each takes a quarter of the 512 channels.
  *
+ * SM 9.0 multiplies with four warps at once (wgmma). For it there is a tile of 64 query vectors that two such groups share,
+ * with the tokens in the order wgmma reads them in and copied by the tensor copy engine. Other generations can run the
+ * same tile with the instructions they have, so that its layout can be tested there.
+ *
  * Few query vectors make few tiles. Then the tokens are split as well: every block leaves its part in scratch memory
  * and a second launch joins the parts, in parallel over all vectors.
  */
@@ -20,11 +24,14 @@
 #include <float.h>
 #include <stdint.h>
 
+#include <cstdlib>
+#include <cstring>
 #include <type_traits>
 
 #include "ayaka_arch.cuh"
 #include "ayaka_dtype.cuh"
 #include "ayaka_kernels.h"
+#include "ayaka_tma.cuh"
 
 namespace {
 
@@ -428,6 +435,300 @@ __global__ void mla_tile_kernel(Args a) {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// The tile for warpgroups.
+// ---------------------------------------------------------------------------------------------------------------
+
+constexpr int kGroupVectors = 64;
+constexpr int kGroupThreads = 256;  // two warpgroups
+constexpr int kPartChannels = 64;   // that lie next to each other in shared memory: 128 bytes, a swizzled line
+constexpr int kParts = kChannels / kPartChannels;
+constexpr int kGroupSteps = kChannels / 16 / 2;              // of 16 channels, for the scores of one warpgroup
+constexpr int kGroupParts = kLatent / kPartChannels / 2;     // for its outputs
+[[maybe_unused]] constexpr int kStageBytes = kParts * kStage * kPartChannels * 2;
+
+struct GroupArgs {
+    CUtensorMap ckv_map;  // both only for SM 9.0
+    CUtensorMap kpe_map;
+    Args a;
+};
+
+struct GroupShared {
+    // [buffer, part, token]: matrices for wgmma start at a multiple of 1024 bytes.
+    uint8_t tokens[2][kParts][kStage][kPartChannels * 2];
+    float4 scores[2][kGroupThreads / 2][2];
+    uint64_t arrived[2];
+    int limit[kGroupVectors];  // tokens a query vector sees: [0, limit)
+    int request[kGroupVectors];
+};
+static_assert(sizeof(GroupShared::tokens[0][0]) % 1024 == 0);
+
+// Grid: (tiles of heads, tiles of rows, splits), like mla_tile_kernel, and the same sums for split tiles. Raw caches only.
+template <typename T>
+__global__ void mla_warpgroup_kernel(const __grid_constant__ GroupArgs given) {
+    const Args& a = given.a;
+    extern __shared__ __align__(1024) char s_group_memory[];
+    auto& shared = *reinterpret_cast<GroupShared*>(s_group_memory);
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int half = tid / (kGroupThreads / 2);  // the warpgroup
+    const int first = (tid >> 5) % 4 * 16;       // of the 16 query vectors of this warp
+
+    const int first_row = blockIdx.y * a.tile_rows;
+    const int first_head = blockIdx.x * a.tile_heads;
+    const auto row_of = [&](int vector) {
+        const int row = first_row + vector / a.tile_heads;
+        return vector < a.tile_rows * a.tile_heads && row < a.rows && first_head + vector % a.tile_heads < a.heads ? row : -1;
+    };
+    const auto index_of = [&](int vector, int row) {
+        return static_cast<int64_t>(row) * a.heads + first_head + vector % a.tile_heads;
+    };
+    if (tid < kGroupVectors) {
+        const int row = row_of(tid);
+        const int request = row < 0 ? -1 : a.request_of_row[row];
+        shared.request[tid] = request;
+        shared.limit[tid] = request < 0 || a.kv_lengths[request] <= 0 ? 0 : a.row_positions[row] + 1;
+    }
+#if AYAKA_HAS_SM90A
+    uint32_t phase[2] = {0u, 0u};
+    if (tid == 0) {
+        ayaka::tma::init_arrival(&shared.arrived[0]);
+        ayaka::tma::init_arrival(&shared.arrived[1]);
+        ayaka::tma::fence_async();
+    }
+#endif
+    __syncthreads();
+
+    // The queries stay in registers, as fragments of 16 vectors x 16 channels. Each warpgroup scores half the channels.
+    const int vector[2] = {first + lane / 4, first + lane / 4 + 8};
+    const int pair = lane % 4 * 2;
+    const int rows[2] = {row_of(vector[0]), row_of(vector[1])};
+    uint32_t query[kGroupSteps][4];
+    #pragma unroll
+    for (int step = 0; step < kGroupSteps; ++step) {
+        const int channel = (half * kGroupSteps + step) * 16;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int at = channel + (i >> 1) * 8 + pair;
+            uint32_t bits = 0u;
+            if (rows[i & 1] >= 0) {
+                const int64_t index = index_of(vector[i & 1], rows[i & 1]);
+                bits = channel < kLatent
+                    ? *reinterpret_cast<const uint32_t*>(static_cast<const T*>(a.q_nope) + index * kLatent + at)
+                    : *reinterpret_cast<const uint32_t*>(static_cast<const T*>(a.q_pe) + index * kRotary + at - kLatent);
+            }
+            query[step][i] = bits;
+        }
+    }
+
+    float top[2] = {kNoScore, kNoScore};
+    float total[2] = {0.0f, 0.0f};
+    float o[kGroupParts][8][4];
+    #pragma unroll
+    for (int n = 0; n < kGroupParts * 8 * 4; ++n) {
+        o[n / 32][n / 4 % 8][n % 4] = 0.0f;
+    }
+
+    for (int owner = 0; owner < kGroupVectors; owner += a.tile_heads) {
+        const int request = shared.request[owner];
+        bool seen = request < 0;
+        int end = 0;
+        for (int v = 0; v < kGroupVectors; ++v) {
+            seen = seen || (v < owner && shared.request[v] == request);
+            end = shared.request[v] == request ? max(end, shared.limit[v]) : end;
+        }
+        if (seen || end == 0) {
+            continue;
+        }
+        const int stages = (end + kStage - 1) / kStage;
+        const int per_split = (stages + a.splits - 1) / a.splits;
+        const int first_stage = blockIdx.z * per_split;
+        const int end_stage = min(first_stage + per_split, stages);
+        const int32_t* blocks = a.block_table + static_cast<int64_t>(request) * a.max_blocks;
+        // What a vector sees of this request. The queries and outputs leave no register to keep it in.
+        const auto limit_of = [&](int v) { return shared.request[v] == request ? shared.limit[v] : 0; };
+
+        // A stage lies in one cache block, so its slots follow each other.
+        const auto fetch = [&](int stage) {
+            const int position = stage * kStage;
+            const int slot = blocks[position / a.block_size] * a.block_size + position % a.block_size;
+            auto& into = shared.tokens[stage % 2];
+#if AYAKA_HAS_SM90A
+            if (tid == 0) {
+                uint64_t* arrived = &shared.arrived[stage % 2];
+                ayaka::tma::expect(arrived, kStageBytes);
+                #pragma unroll
+                for (int part = 0; part < kLatent / kPartChannels; ++part) {
+                    ayaka::tma::copy(into[part], &given.ckv_map, part * kPartChannels, slot, arrived);
+                }
+                ayaka::tma::copy(into[kParts - 1], &given.kpe_map, 0, slot, arrived);
+            }
+#else
+            constexpr int kWords = kChannels / 8;  // of 16 bytes, in a token
+            #pragma unroll 1
+            for (int at = tid; at < kStage * kWords; at += kGroupThreads) {
+                const int token = at / kWords;
+                const int word = at % kWords;
+                const bool latent = word < kLatent / 8;
+                const int64_t from = static_cast<int64_t>(slot + token) * (latent ? kLatent : kRotary) +
+                                     (latent ? word : word - kLatent / 8) * 8;
+                cp_async_cg_16(
+                    &into[word / 8][token][(word % 8 ^ token % 8) * 16], static_cast<const T*>(latent ? a.ckv : a.kpe) + from,
+                    true);
+            }
+            cp_async_commit();
+#endif
+        };
+
+        if (first_stage < end_stage) {
+            fetch(first_stage);
+        }
+        #pragma unroll 1
+        for (int stage = first_stage; stage < end_stage; ++stage) {
+            if (stage + 1 < end_stage) {
+                __syncthreads();  // the buffer it fills was read last in the stage before the current one
+                fetch(stage + 1);
+            }
+#if AYAKA_HAS_SM90A
+            ayaka::tma::wait(&shared.arrived[stage % 2], phase[stage % 2]);
+            phase[stage % 2] ^= 1u;
+#else
+            if (stage + 1 < end_stage) {
+                cp_async_wait<1>();
+            } else {
+                cp_async_wait<0>();
+            }
+            __syncthreads();
+#endif
+            auto& tokens = shared.tokens[stage % 2];
+
+            // Scores: half of the channels here, then the sum of both halves.
+            float part[2][4];
+            #pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                part[n][0] = part[n][1] = part[n][2] = part[n][3] = 0.0f;
+            }
+#if AYAKA_HAS_SM90A
+            wgmma_begin();
+            #pragma unroll
+            for (int step = 0; step < kGroupSteps; ++step) {
+                const int at = half * kGroupSteps + step;
+                wgmma_m64n16k16<T>(part, query[step], wgmma_matrix(&tokens[at / 4][0][at % 4 * 32]));
+            }
+            wgmma_end();
+#else
+            #pragma unroll
+            for (int step = 0; step < kGroupSteps; ++step) {
+                const int at = half * kGroupSteps + step;
+                const int token = (lane & 16) / 2 + lane % 8;
+                const int word = at % 4 * 2 + (lane >> 3 & 1);
+                uint32_t key[4];
+                ldmatrix_x4(key, &tokens[at / 4][token][(word ^ token % 8) * 16]);
+                #pragma unroll
+                for (int n = 0; n < 2; ++n) {
+                    mma_m16n8k16<T>(
+                        part[n][0], part[n][1], part[n][2], part[n][3], query[step][0], query[step][1], query[step][2],
+                        query[step][3], key[2 * n], key[2 * n + 1]);
+                }
+            }
+#endif
+            const int member = tid % (kGroupThreads / 2);
+            #pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                shared.scores[half][member][n] = make_float4(part[n][0], part[n][1], part[n][2], part[n][3]);
+            }
+            __syncthreads();
+
+            const int position = stage * kStage + pair;
+            const int limit[2] = {limit_of(vector[0]), limit_of(vector[1])};
+            float highest[2] = {top[0], top[1]};
+            #pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                const float4 x = shared.scores[0][member][n];
+                const float4 y = shared.scores[1][member][n];
+                part[n][0] = position + 8 * n < limit[0] ? (x.x + y.x) * a.nope_factor : -FLT_MAX;
+                part[n][1] = position + 8 * n + 1 < limit[0] ? (x.y + y.y) * a.nope_factor : -FLT_MAX;
+                part[n][2] = position + 8 * n < limit[1] ? (x.z + y.z) * a.nope_factor : -FLT_MAX;
+                part[n][3] = position + 8 * n + 1 < limit[1] ? (x.w + y.w) * a.nope_factor : -FLT_MAX;
+                highest[0] = fmaxf(highest[0], fmaxf(part[n][0], part[n][1]));
+                highest[1] = fmaxf(highest[1], fmaxf(part[n][2], part[n][3]));
+            }
+            uint32_t weights[4];
+            float keep[2];
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                highest[r] = quad_max(highest[r]);
+                keep[r] = __expf(top[r] - highest[r]);
+                top[r] = highest[r];
+                float sum = 0.0f;
+                #pragma unroll
+                for (int n = 0; n < 2; ++n) {
+                    const uint32_t two = pack_pair<T>(__expf(part[n][2 * r] - top[r]), __expf(part[n][2 * r + 1] - top[r]));
+                    const float2 rounded = unpack_pair<T>(two);  // what the values are multiplied with
+                    sum += rounded.x + rounded.y;
+                    weights[2 * n + r] = two;
+                }
+                total[r] = total[r] * keep[r] + quad_sum(sum);
+            }
+            if (__any_sync(0xFFFFFFFFu, keep[0] != 1.0f || keep[1] != 1.0f)) {
+                #pragma unroll
+                for (int n = 0; n < kGroupParts * 8 * 4; ++n) {
+                    o[n / 32][n / 4 % 8][n % 4] *= keep[n >> 1 & 1];
+                }
+            }
+#if AYAKA_HAS_SM90A
+            wgmma_begin();
+            #pragma unroll
+            for (int p = 0; p < kGroupParts; ++p) {
+                wgmma_m64n64k16<T>(o[p], weights, wgmma_matrix(tokens[half * kGroupParts + p]));
+            }
+            wgmma_end();
+#else
+            #pragma unroll
+            for (int step = 0; step < kGroupParts * 4; ++step) {
+                const int token = lane % 16;
+                const int word = step % 4 * 2 + (lane >> 4);
+                uint32_t value[4];
+                ldmatrix_x4_trans(value, &tokens[half * kGroupParts + step / 4][token][(word ^ token % 8) * 16]);
+                #pragma unroll
+                for (int n = 0; n < 2; ++n) {
+                    float(&d)[4] = o[step / 4][step % 4 * 2 + n];
+                    mma_m16n8k16<T>(
+                        d[0], d[1], d[2], d[3], weights[0], weights[1], weights[2], weights[3], value[2 * n],
+                        value[2 * n + 1]);
+                }
+            }
+#endif
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        if (rows[r] < 0) {
+            continue;
+        }
+        const int64_t index = index_of(vector[r], rows[r]);
+        const float scale = total[r] > 0.0f ? 1.0f / total[r] : 0.0f;
+        float* sums = a.splits > 1 ? a.sums + (index * a.splits + blockIdx.z) * (kLatent + 2) : nullptr;
+        T* to = static_cast<T*>(a.out) + index * kLatent;
+        #pragma unroll
+        for (int n = 0; n < kGroupParts * 8; ++n) {
+            const int channel = half * (kLatent / 2) + 8 * n + pair;
+            const float(&d)[4] = o[n / 8][n % 8];
+            if (sums != nullptr) {
+                *reinterpret_cast<float2*>(sums + channel) = make_float2(d[2 * r], d[2 * r + 1]);
+            } else {
+                *reinterpret_cast<uint32_t*>(to + channel) = pack_pair<T>(d[2 * r] * scale, d[2 * r + 1] * scale);
+            }
+        }
+        if (sums != nullptr && half == 0 && lane % 4 == 0) {
+            *reinterpret_cast<float2*>(sums + kLatent) = make_float2(top[r], total[r]);
+        }
+    }
+}
+
 // Grid: query vectors. Joins the parts of each, a thread four channels of them.
 template <typename T>
 __global__ void mla_join_kernel(const float* __restrict__ sums, T* __restrict__ out, int32_t splits, float out_factor) {
@@ -550,6 +851,54 @@ int32_t launch(const Args& args, cudaStream_t stream) {
     return cudaGetLastError() == cudaSuccess ? 0 : -3;
 }
 
+// Whether steps with 64 query vectors or more use the tile for warpgroups: AYAKA_CUDA_WGMMA=1, on SM 9.0. Off by default
+// until it has been measured on such a GPU. With AYAKA_CUDA_WGMMA=always every GPU takes it, for tests.
+enum class Warpgroups { kNever, kPlain, kTensorCopies };
+Warpgroups warpgroups() {
+    static const int wanted = [] {
+        const char* value = std::getenv("AYAKA_CUDA_WGMMA");
+        return value == nullptr ? 0 : std::strcmp(value, "always") == 0 ? 2 : std::strcmp(value, "1") == 0 ? 1 : 0;
+    }();
+    int device = 0;
+    int major = 0;
+    int minor = 0;
+    if (wanted == 0 || cudaGetDevice(&device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
+        return Warpgroups::kNever;
+    }
+    if (major == 9 && minor == 0) {
+        return Warpgroups::kTensorCopies;
+    }
+    return wanted == 2 ? Warpgroups::kPlain : Warpgroups::kNever;
+}
+
+template <typename T>
+int32_t launch_warpgroups(const Args& args, int64_t cache_tokens, Warpgroups how, cudaStream_t stream) {
+    GroupArgs given{};
+    given.a = args;
+    Args& a = given.a;
+    a.tile_heads = a.heads < kGroupVectors ? a.heads : kGroupVectors;
+    a.tile_rows = kGroupVectors / a.tile_heads;
+    constexpr bool kBf16 = std::is_same_v<T, __nv_bfloat16>;
+    if (how == Warpgroups::kTensorCopies &&
+        (!ayaka::tma::describe(given.ckv_map, a.ckv, kBf16, kLatent, cache_tokens, kPartChannels, kStage) ||
+         !ayaka::tma::describe(given.kpe_map, a.kpe, kBf16, kRotary, cache_tokens, kPartChannels, kStage))) {
+        return -2;
+    }
+    const auto kernel = mla_warpgroup_kernel<T>;
+    if (sizeof(GroupShared) > 48 * 1024 &&
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(GroupShared)) != cudaSuccess) {
+        return -3;
+    }
+    const dim3 grid((a.heads + a.tile_heads - 1) / a.tile_heads, (a.rows + a.tile_rows - 1) / a.tile_rows, a.splits);
+    kernel<<<grid, kGroupThreads, sizeof(GroupShared), stream>>>(given);
+    if (a.splits > 1) {
+        mla_join_kernel<T><<<a.rows * a.heads, 128, 0, stream>>>(a.sums, static_cast<T*>(a.out), a.splits, a.out_factor);
+    }
+    return cudaGetLastError() == cudaSuccess ? 0 : -3;
+}
+
 bool aligned(const void* pointer, uintptr_t bytes) {
     return (reinterpret_cast<uintptr_t>(pointer) & (bytes - 1)) == 0;
 }
@@ -558,7 +907,7 @@ bool aligned(const void* pointer, uintptr_t bytes) {
 
 extern "C" {
 
-AYAKA_API int32_t ayaka_mla_attention(
+AYAKA_API int32_t ayaka_mla_attention_ex(
     const void* q_nope,
     const void* q_pe,
     const void* ckv_cache,
@@ -580,6 +929,7 @@ AYAKA_API int32_t ayaka_mla_attention(
     float scale,
     float ckv_scale,
     float kpe_scale,
+    int32_t cache_blocks,
     void* stream
 ) {
     if (rows <= 0 || heads <= 0) {
@@ -619,6 +969,19 @@ AYAKA_API int32_t ayaka_mla_attention(
     args.pe_factor = scale * (fp8 ? kpe_scale * factor : 1.0f);
     args.out_factor = fp8 ? ckv_scale * factor : 1.0f;
     const auto on = reinterpret_cast<cudaStream_t>(stream);
+    // The tile decides how a result is rounded, and a CUDA graph may hold more rows than a step has. So, like the splits,
+    // it changes with the rows only between 8 and 9: there are 64 query vectors with any number of rows, or with 9.
+    const bool fills = heads >= kGroupVectors || (rows > 8 && heads * 9 >= kGroupVectors);
+    const Warpgroups how = warpgroups();
+    if (how != Warpgroups::kNever && fills && !fp8 && cache_blocks > 0 &&
+        (dtype == AYAKA_DTYPE_BF16 || dtype == AYAKA_DTYPE_FP16)) {
+        const int64_t tokens = static_cast<int64_t>(cache_blocks) * block_size;
+        const int32_t status = dtype == AYAKA_DTYPE_BF16 ? launch_warpgroups<__nv_bfloat16>(args, tokens, how, on)
+                                                         : launch_warpgroups<__half>(args, tokens, how, on);
+        if (status != -2) {
+            return status;
+        }
+    }
     switch (dtype) {
         case AYAKA_DTYPE_BF16:
             return fp8 ? launch<__nv_bfloat16, true>(args, on) : launch<__nv_bfloat16, false>(args, on);
@@ -627,6 +990,35 @@ AYAKA_API int32_t ayaka_mla_attention(
         default:
             return -2;
     }
+}
+
+AYAKA_API int32_t ayaka_mla_attention(
+    const void* q_nope,
+    const void* q_pe,
+    const void* ckv_cache,
+    const void* kpe_cache,
+    const int32_t* block_table,
+    const int32_t* kv_lengths,
+    const int32_t* request_of_row,
+    const int32_t* row_positions,
+    void* out,
+    float* sums,
+    int32_t rows,
+    int32_t heads,
+    int32_t max_blocks,
+    int32_t block_size,
+    int32_t splits,
+    int32_t tile_vectors,
+    int32_t dtype,
+    int32_t is_fp8_cache,
+    float scale,
+    float ckv_scale,
+    float kpe_scale,
+    void* stream
+) {
+    return ayaka_mla_attention_ex(
+        q_nope, q_pe, ckv_cache, kpe_cache, block_table, kv_lengths, request_of_row, row_positions, out, sums, rows, heads,
+        max_blocks, block_size, splits, tile_vectors, dtype, is_fp8_cache, scale, ckv_scale, kpe_scale, 0, stream);
 }
 
 AYAKA_API int32_t ayaka_mla_store(
