@@ -55,8 +55,10 @@ __all__ = [
     "gather_host_rows",
     "gdn_commit_factors",
     "gdn_conv_commit",
+    "gdn_conv_prefill",
     "gdn_conv_verify",
     "gdn_decode_fused",
+    "gdn_delta_prefill",
     "gdn_verify_factor",
     "has_gdn_decode_fused",
     "has_gdn_verify",
@@ -122,6 +124,9 @@ __all__ = [
 _DTYPE_BF16: Final[int] = 0
 _DTYPE_FP16: Final[int] = 1
 _DTYPE_FP32: Final[int] = 2
+
+#: What the GDN prefill kernels return for shapes and types they have no code for.
+_UNSUPPORTED: Final[int] = -2
 
 _LAYOUT_NHD: Final[int] = 0
 _LAYOUT_HND: Final[int] = 1
@@ -1048,6 +1053,18 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         lib.ayaka_gdn_conv_verify.restype = c_i32
         lib.ayaka_gdn_conv_commit.argtypes = [*([c_vp] * 5), *([c_i32] * 5), c_vp]
         lib.ayaka_gdn_conv_commit.restype = c_i32
+    if hasattr(lib, "ayaka_gdn_conv_prefill"):
+        lib.ayaka_gdn_conv_prefill.argtypes = [*([c_vp] * 7), *([c_i32] * 5), c_vp]
+        lib.ayaka_gdn_conv_prefill.restype = c_i32
+        lib.ayaka_gdn_delta_prefill.argtypes = [
+            *([c_vp] * 9),
+            *([c_i32] * 5),
+            c_f32,
+            c_i32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_gdn_delta_prefill.restype = c_i32
 
     if hasattr(lib, "ayaka_sealkv_tiered_available"):
         lib.ayaka_sealkv_tiered_available.argtypes = []
@@ -3089,6 +3106,111 @@ def has_gdn_verify() -> bool:
             "ayaka_gdn_conv_commit",
         )
     )
+
+
+def gdn_conv_prefill(
+    x: Tensor,
+    weight: Tensor,
+    bias: Tensor | None,
+    conv_state: Tensor,
+    state_slots: Tensor,
+    cu_seqlens: Tensor,
+    out: Tensor,
+) -> bool:
+    """Convolve the rows of a prefill step and keep the last inputs of each request.
+
+    Returns:
+        ``False``, with nothing done, if the library or the kernel does not cover these inputs.
+    """
+    lib = _require_lib()
+    tensors = (x, weight, conv_state, out) if bias is None else (x, weight, conv_state, out, bias)
+    if (
+        not hasattr(lib, "ayaka_gdn_conv_prefill")
+        or any(t.dtype != x.dtype or not t.is_contiguous() for t in tensors)
+        or not _int32_contiguous(state_slots, cu_seqlens)
+    ):
+        return False
+    rc = int(
+        lib.ayaka_gdn_conv_prefill(
+            x.data_ptr(),
+            weight.data_ptr(),
+            None if bias is None else bias.data_ptr(),
+            conv_state.data_ptr(),
+            state_slots.data_ptr(),
+            cu_seqlens.data_ptr(),
+            out.data_ptr(),
+            int(x.shape[0]),
+            int(state_slots.shape[0]),
+            int(x.shape[1]),
+            int(weight.shape[1]),
+            _dtype_code(x),
+            _current_stream_ptr(x),
+        )
+    )
+    if rc == _UNSUPPORTED:
+        return False
+    if rc != 0:
+        raise BackendError(f"ayaka_gdn_conv_prefill failed with status {rc}")
+    return True
+
+
+def gdn_delta_prefill(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    g: Tensor,
+    beta: Tensor,
+    ssm_state: Tensor,
+    state_slots: Tensor,
+    cu_seqlens: Tensor,
+    out: Tensor,
+    *,
+    scale: float,
+    use_qk_l2norm: bool,
+) -> bool:
+    """Run the delta rule over the rows of a prefill step and advance each request's state.
+
+    Returns:
+        ``False``, with nothing done, if the library or the kernel does not cover these inputs.
+    """
+    torch = require_torch(capability="ops.cuda")
+    lib = _require_lib()
+    if (
+        not hasattr(lib, "ayaka_gdn_delta_prefill")
+        or any(t.dtype != q.dtype or not t.is_contiguous() for t in (q, k, v, out))
+        or ssm_state.dtype != torch.float32
+        or not ssm_state.is_contiguous()
+        or not _int32_contiguous(state_slots, cu_seqlens)
+    ):
+        return False
+    decay, rate = g.float().contiguous(), beta.float().contiguous()
+    rc = int(
+        lib.ayaka_gdn_delta_prefill(
+            q.data_ptr(),
+            k.data_ptr(),
+            v.data_ptr(),
+            decay.data_ptr(),
+            rate.data_ptr(),
+            ssm_state.data_ptr(),
+            state_slots.data_ptr(),
+            cu_seqlens.data_ptr(),
+            out.data_ptr(),
+            int(state_slots.shape[0]),
+            int(q.shape[1]),
+            int(v.shape[1]),
+            int(q.shape[2]),
+            int(v.shape[2]),
+            float(scale),
+            int(use_qk_l2norm),
+            _dtype_code(q),
+            _current_stream_ptr(q),
+        )
+    )
+    if rc == _UNSUPPORTED:
+        return False
+    if rc != 0:
+        raise BackendError(f"ayaka_gdn_delta_prefill failed with status {rc}")
+    return True
 
 
 def gdn_conv_verify(
