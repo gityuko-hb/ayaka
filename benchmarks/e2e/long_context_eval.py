@@ -47,7 +47,7 @@ from ayaka.configs.host_memory import HostMemoryConfig
 from ayaka.configs.model import ModelConfig
 from ayaka.configs.model_source import ModelSourceConfig
 from ayaka.configs.scheduler import SchedulerConfig
-from ayaka.core.errors import InvalidRequestError
+from ayaka.core.errors import ContextLengthError, InvalidRequestError
 from ayaka.core.params import SamplingParams
 from ayaka.core.request import GenerateRequest
 from ayaka.core.types import RequestId
@@ -1565,8 +1565,14 @@ class _Prompts:
         builder = ConversationBuilder()
         builder.user(text)
         request = RenderRequest(builder.build(), thinking=ThinkingRequest(effort=effort))
-        # Sizing tries prompts that do not fit, so the length is checked by the caller.
         return tuple(self._renderer.render(request, vouch=False).token_ids)
+
+    def count(self, text: str) -> int:
+        """The length of the prompt for ``text``, also of one that the model cannot take."""
+        try:
+            return len(self.ids(text))
+        except ContextLengthError as exc:
+            return exc.prompt_tokens
 
 
 def _seeds(args: argparse.Namespace) -> tuple[int, ...]:
@@ -1645,7 +1651,7 @@ def run_quality_eval(args: argparse.Namespace, *, tokenizer: Any = None) -> dict
         budget = int(args.answer_tokens)
         cases = fit_quality_suite(
             target_len - max(128, budget),
-            lambda text: len(prompts.ids(text)),
+            prompts.count,
             seeds=_seeds(args),
             suite=suite,
         )
@@ -1731,7 +1737,7 @@ def run_logits_dump(args: argparse.Namespace, *, tokenizer: Any = None) -> dict[
         prompts = _Prompts(engine, args)
         cases = fit_quality_suite(
             int(args.context_len) - 128,
-            lambda text: len(prompts.ids(text)),
+            prompts.count,
             seeds=_seeds(args),
             suite=args.suite,
         )

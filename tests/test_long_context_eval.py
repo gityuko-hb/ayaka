@@ -478,3 +478,24 @@ def test_quality_mode_asks_a_chat_turn(monkeypatch: pytest.MonkeyPatch, tmp_path
     )
     with pytest.raises(ValueError, match="needs --chat-template"):
         mod.run_quality_eval(args, tokenizer=tokenizer)
+
+
+def test_a_prompt_the_model_cannot_take_still_has_a_length(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sizing the prompts starts with some that are too long, which the renderer refuses."""
+    from ayaka.core.errors import ContextLengthError
+
+    mod = _load_harness()
+
+    def ids(self: Any, text: str) -> tuple[int, ...]:
+        if len(text) > 4000:
+            raise ContextLengthError(
+                prompt_tokens=len(text), output_tokens=1, max_context_tokens=4000
+            )
+        return (0,) * len(text)
+
+    monkeypatch.setattr(mod._Prompts, "ids", ids)
+    prompts = object.__new__(mod._Prompts)
+    cases = mod.fit_quality_suite(3900, prompts.count, seeds=(11,))
+    assert cases
+    assert all(len(case.prompt) <= 3900 for case in cases)
+    assert prompts.count("x" * 5000) == 5000
