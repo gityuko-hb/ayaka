@@ -17,6 +17,8 @@ import torch
 from ayaka.configs.device import DeviceConfig
 from ayaka.configs.model_source import ModelSourceConfig
 from ayaka.core.errors import ModelLoadError
+from ayaka.memory.expert_pool import expert_slab_views
+from ayaka.model_loader.aypk_builder import expands_experts
 from ayaka.model_loader.stream import for_each_with_buffer, read_bytes, stored_view
 from ayaka.utils.dtypes import DType
 from ayaka.utils.mmap_utils import MmapLease, advise_normal, advise_willneed
@@ -39,6 +41,8 @@ if TYPE_CHECKING:
 
     from ayaka.configs.host_memory import WeightResidencyMode
     from ayaka.configs.model_source import DirectIoMode, PackVerifyMode
+    from ayaka.layers.ffn.moe import StackedExperts
+    from ayaka.memory.expert_format import ExpertSlabLayout
     from ayaka.memory.weight_store import WeightStore
     from ayaka.models.base import CausalLM
     from ayaka.weights.aypk import AypkPayload, AypkTensorEntry
@@ -408,6 +412,45 @@ def _verify_mapped_entries(aypk: AypkFile, entries: list[AypkTensorEntry]) -> No
         )
 
 
+def _own_expert_matrices(experts: StackedExperts, layout: ExpertSlabLayout) -> bool:
+    """Whether the experts compute from matrices of their own, and give those memory if so.
+
+    A slab is host RAM in the format of the pack. Experts that are not offloaded live on the device
+    in the compute dtype, and those of a CPU model can use a slab only if it has that dtype.
+    """
+    if experts.gate_up_proj.device.type in ("cpu", "meta") and not expands_experts(experts, layout):
+        return False
+    for name, matrix in list(experts.named_parameters(recurse=False)):
+        if matrix.untyped_storage().nbytes() < matrix.nbytes:  # a placeholder for mapped weights
+            memory = torch.empty(matrix.shape, dtype=matrix.dtype, device=matrix.device)
+            experts.register_parameter(name, torch.nn.Parameter(memory, requires_grad=False))
+    return True
+
+
+def _write_expert_matrices(
+    experts: StackedExperts, layout: ExpertSlabLayout, first: int, memory: torch.Tensor
+) -> bool:
+    """Copy the slab rows in ``memory``, the experts from ``first``, into their matrices.
+
+    Returns whether the rows can be right: scales that are all zero leave nothing of the weights.
+    """
+    count = memory.numel() // layout.slab_bytes
+    matrices = experts.stacked()
+    # The views below count from the start of a storage, so the rows need one of their own.
+    rows = memory.to(matrices[0].device, copy=True)
+    gate_up, down, gate_up_scale, down_scale, _, _ = expert_slab_views(rows, count, layout)
+    plausible = gate_up_scale is None
+    for matrix, part, scale in zip(
+        matrices, (gate_up, down), (gate_up_scale, down_scale), strict=True
+    ):
+        if scale is not None:
+            plausible = plausible or bool(scale.any())
+            blocks = scale.repeat_interleave(128, 1).repeat_interleave(128, 2)
+            part = part.to(torch.float32) * blocks
+        matrix[first : first + count].copy_(part)
+    return plausible
+
+
 def _fill_from_aypk(
     model: CausalLM,
     aypk: AypkFile,
@@ -420,7 +463,7 @@ def _fill_from_aypk(
 ) -> int:
     """Copy or map every tensor of ``aypk`` that ``model`` has; the bytes that were mapped."""
     from ayaka.layers.ffn.moe import MoEBlock
-    from ayaka.memory.expert_pool import alloc_pinned_slab, expert_slab_views
+    from ayaka.memory.expert_pool import alloc_pinned_slab
     from ayaka.memory.placement import WeightAccess
     from ayaka.model_loader.aypk_builder import (
         _MoeSlabInfo,  # pyright: ignore[reportPrivateUsage]
@@ -474,6 +517,7 @@ def _fill_from_aypk(
             context={"missing": missing},
         )
     copies: list[tuple[AypkTensorEntry, torch.Tensor | None]] = []
+    matrices: dict[str, tuple[StackedExperts, ExpertSlabLayout]] = {}
     mapped_entries: list[AypkTensorEntry] = []
     mapped = 0
     verify_crc = pack_verify != "header"
@@ -483,6 +527,10 @@ def _fill_from_aypk(
             if entry.name in slab_by_name:
                 info = slab_by_name[entry.name]
                 block: MoEBlock = moe_blocks[info.layer_idx]
+                if store is None and _own_expert_matrices(block.experts, info.layout):
+                    matrices[entry.name] = (block.experts, info.layout)
+                    copies.append((entry, block.experts.gate_up_proj))
+                    continue
                 use_mmap = weight_residency in ("mmap", "prefetch") or (
                     weight_residency == "auto"
                     and bool(info.owned_names & zero_copy_set)
@@ -575,6 +623,7 @@ def _fill_from_aypk(
             rows = entry.shape[0] if entry.shape else 1
             row_bytes = entry.nbytes // rows
             step = max(1, buffer.numel() // row_bytes)
+            plausible = entry.name not in matrices
             checksum = 0
             for first in range(0, rows, step):
                 count = min(step, rows - first)
@@ -582,7 +631,10 @@ def _fill_from_aypk(
                 memory = read_bytes(file, offset, count * row_bytes, buffer)
                 if verify_crc:
                     checksum = zlib.crc32(memoryview(memory.numpy()), checksum)
-                if target is None:
+                if entry.name in matrices:
+                    right = _write_expert_matrices(*matrices[entry.name], first, memory)
+                    plausible = plausible or right
+                elif target is None:
                     cast("WeightStore", store).write_raw_rows(
                         entry.name, first, memory, 0, memory.numel(), stored
                     )
@@ -615,6 +667,11 @@ def _fill_from_aypk(
             if verify_crc and aypk.has_checksums and (checksum & 0xFFFFFFFF) != entry.crc32:
                 raise ModelLoadError(
                     f"{aypk.path}: the bytes of {entry.name} do not match their checksum",
+                    context={"path": str(aypk.path), "parameter": entry.name},
+                )
+            if not plausible:  # earlier versions wrote this for FP8 experts on the device
+                raise ModelLoadError(
+                    f"{aypk.path}: every scale of {entry.name} is zero; the file was written wrong",
                     context={"path": str(aypk.path), "parameter": entry.name},
                 )
 

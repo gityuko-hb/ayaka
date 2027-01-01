@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast
 import numpy as np
 import torch
 
-from ayaka.core.errors import CancelledError, ModelLoadError
+from ayaka.core.errors import CancelledError, ModelLoadError, UnsupportedFeatureError
 from ayaka.memory.expert_format import (
     ExpertSlabLayout,
     ExpertWeightFormat,
@@ -60,6 +60,7 @@ from ayaka.weights.aypk import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
 
+    from ayaka.layers.ffn.moe import StackedExperts
     from ayaka.model_loader.packer import PackReport
     from ayaka.models.base import CausalLM
     from ayaka.weights.tensor import TensorRef
@@ -70,6 +71,7 @@ __all__ = [
     "TeePackWriter",
     "build_expert_slab_spec",
     "build_packed_int4_spec",
+    "expands_experts",
     "model_moe_slab_specs",
     "start_aypk_build",
     "validate_expert_slab_spec",
@@ -358,6 +360,15 @@ def model_moe_slab_specs(model: CausalLM) -> tuple[_MoeSlabInfo, ...]:
     if len(resolved_formats) != 1:
         return ()
     return tuple(infos)
+
+
+def expands_experts(experts: StackedExperts, layout: ExpertSlabLayout) -> bool:
+    """Whether the model multiplied 8-bit experts by their scales, to hold them in 16 bit or more.
+
+    Nothing in memory then has the bytes that ``layout`` stores.
+    """
+    is_fp8 = layout.format is ExpertWeightFormat.FP8_BLOCK128
+    return is_fp8 and experts.gate_up_proj.dtype.itemsize > 1
 
 
 def _zero_slab_padding(slab: torch.Tensor, layout: ExpertSlabLayout) -> None:
@@ -1341,6 +1352,10 @@ class TeePackWriter:
 
     Never performs extra disk reads or GPU D2H copies. Uses a bounded queue so temporary memory
     stays capped while the model finishes initializing and serving requests.
+
+    Raises:
+        UnsupportedFeatureError: If the model expands its experts (:func:`expands_experts`): what
+            is left in memory cannot be written back as the 8 bits and scales it was.
     """
 
     def __init__(
@@ -1354,6 +1369,15 @@ class TeePackWriter:
         fsync: bool = False,
         expert_slab: bool = True,
     ) -> None:
+        from ayaka.layers.ffn.moe import MoEBlock
+
+        blocks = [module for module in model.modules() if isinstance(module, MoEBlock)]
+        for block, info in zip(blocks, model_moe_slab_specs(model), strict=False):
+            if expands_experts(block.experts, info.layout):
+                raise UnsupportedFeatureError(
+                    "8-bit experts that are held in the compute dtype cannot be packed from memory",
+                    context={"features": ("pack_cache",)},
+                )
         self._model = model
         self._bound = bound
         self._output_path = output_path
