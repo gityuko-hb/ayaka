@@ -725,4 +725,45 @@ AYAKA_API int32_t ayaka_flashcore_promote_uva_slots(
     return (cudaGetLastError() == cudaSuccess) ? 0 : -3;
 }
 
+__global__ void flashcore_guard_io_error_kernel(
+    uint64_t doorbell_error_dev_ptr,
+    int32_t* __restrict__ cold_counts,
+    int32_t* __restrict__ promo_counts,
+    int32_t batch
+) {
+    const volatile uint32_t* err_ptr =
+        reinterpret_cast<const volatile uint32_t*>(static_cast<uintptr_t>(doorbell_error_dev_ptr));
+    if (*err_ptr == 0u) {
+        return;
+    }
+    const int32_t b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b < batch) {
+        if (cold_counts != nullptr) {
+            cold_counts[b] = 0;
+        }
+        if (promo_counts != nullptr) {
+            promo_counts[b] = 0;
+        }
+    }
+}
+
+AYAKA_API int32_t ayaka_flashcore_guard_io_error(
+    uint64_t doorbell_error_dev_ptr,
+    int32_t* cold_counts,
+    int32_t* promo_counts,
+    int32_t batch,
+    void* stream
+) {
+    if (batch <= 0) return 0;
+    if (doorbell_error_dev_ptr == 0ull || (!cold_counts && !promo_counts)) {
+        return -1;
+    }
+    const int32_t threads = 32;
+    const int32_t blocks = (batch + threads - 1) / threads;
+    flashcore_guard_io_error_kernel<<<blocks, threads, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+        doorbell_error_dev_ptr, cold_counts, promo_counts, batch
+    );
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -3;
+}
+
 }  // extern "C"

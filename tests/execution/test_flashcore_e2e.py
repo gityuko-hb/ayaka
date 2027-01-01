@@ -658,11 +658,8 @@ def test_flashcore_engine_wiring_dense_over_vram_eviction(tmp_path: Path) -> Non
 @pytest.mark.gpu
 def test_flashcore_pager_verify_crc_live_read_and_calibrate(tmp_path: Path) -> None:
     """FlashCorePager(verify_crc=True) calibrates cleanly and flags corrupted live NVMe reads."""
-    import ctypes
-
     import torch
 
-    from ayaka.kvcache.io_link import NativeIoDaemon
     from ayaka.ops.backends.cuda import kernels as cuda_kernels
 
     if not torch.cuda.is_available() or not cuda_kernels.is_available():
@@ -757,7 +754,14 @@ def test_flashcore_pager_verify_crc_live_read_and_calibrate(tmp_path: Path) -> N
         pager.emit_lookahead(0, q, idx_bt, hbm_bt, kv_lens, top_k=num_sealed)
         pager.attend_layer(0, q, hbm_bt, kv_lens, out, scale=scale, top_k=num_sealed)
         torch.cuda.synchronize(device)
+        out_clean_1 = out.clone()
         assert pager.stats().daemon_stats.total_errors == 0
+        assert pager.daemon.doorbell_error_code(0) == 0
+
+        pager.emit_lookahead(0, q, idx_bt, hbm_bt, kv_lens, top_k=num_sealed)
+        pager.attend_layer(0, q, hbm_bt, kv_lens, out, scale=scale, top_k=num_sealed)
+        torch.cuda.synchronize(device)
+        assert torch.equal(out, out_clean_1)
 
         # Flip 1 bit in spilled block 1 on disk -> live decode read must detect CRC mismatch.
         with arena_path.open("r+b") as fh:
@@ -767,16 +771,42 @@ def test_flashcore_pager_verify_crc_live_read_and_calibrate(tmp_path: Path) -> N
             fh.write(bytes([orig[0] ^ 0x01]))
         assert pager.verify_spilled_block(0, spilled[0]) is False
 
+        # Eager attend_layer with verify_crc=True must fail fast and leave out untouched.
+        sentinel = torch.full_like(out, 123.0)
+        out.copy_(sentinel)
+        pager.emit_lookahead(0, q, idx_bt, hbm_bt, kv_lens, top_k=num_sealed)
+        with pytest.raises(RuntimeError, match="error_code=-74"):
+            pager.attend_layer(0, q, hbm_bt, kv_lens, out, scale=scale, top_k=num_sealed)
+        assert torch.equal(out, sentinel)
+        assert pager.daemon.doorbell_error_code(0) == -74
+        assert pager.stats().daemon_stats.total_errors >= 1
+
+        # CUDA graph replay: device guard zeroes cold_counts/promo_counts without hanging, and
+        # check_io_errors() surfaces -74 after graph synchronization.
+        capture_stream = torch.cuda.Stream(device=device)
+        graph = torch.cuda.CUDAGraph()
+        out_graph = torch.empty_like(q)
+        with torch.cuda.graph(graph, stream=capture_stream):
+            pager.emit_lookahead(0, q, idx_bt, hbm_bt, kv_lens, top_k=num_sealed)
+            pager.attend_layer(0, q, hbm_bt, kv_lens, out_graph, scale=scale, top_k=num_sealed)
+        graph.replay()
+        torch.cuda.synchronize(device)
+        assert int(pager._d_cold_counts[0, 0]) == 0
+        assert int(pager._d_promo_counts[0, 0]) == 0
+        with pytest.raises(RuntimeError, match="error_code=-74"):
+            pager.check_io_errors()
+
+        # Restore the flipped bit -> recovery read succeeds and matches clean output bit-for-bit.
+        with arena_path.open("r+b") as fh:
+            fh.seek(offs[0] + 128)
+            fh.write(orig)
+        assert pager.verify_spilled_block(0, spilled[0]) is True
+
         pager.emit_lookahead(0, q, idx_bt, hbm_bt, kv_lens, top_k=num_sealed)
         pager.attend_layer(0, q, hbm_bt, kv_lens, out, scale=scale, top_k=num_sealed)
         torch.cuda.synchronize(device)
-
-        db0_err = ctypes.c_int32(
-            ctypes.c_uint32.from_address(
-                pager.daemon.doorbells_host_ptr + 0 * NativeIoDaemon.DOORBELL_STRIDE_BYTES + 8
-            ).value
-        ).value
-        assert db0_err == -74
-        assert pager.stats().daemon_stats.total_errors >= 1
+        assert pager.daemon.doorbell_error_code(0) == 0
+        pager.check_io_errors()
+        assert torch.equal(out, out_clean_1)
     finally:
         pager.close()

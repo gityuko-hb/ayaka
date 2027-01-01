@@ -35,6 +35,7 @@ __all__ = [
     "abi_version",
     "build_decode_metadata_gpu",
     "flashcore_emit_read_cmd",
+    "flashcore_guard_io_error",
     "flashcore_promote_uva_slots",
     "flashcore_query_blend_rht",
     "flashcore_update_controllers",
@@ -574,6 +575,15 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         if hasattr(lib, "ayaka_flashcore_promote_uva_slots"):
             lib.ayaka_flashcore_promote_uva_slots.argtypes = [c_vp] * 6 + [c_i32] * 8 + [c_vp]
             lib.ayaka_flashcore_promote_uva_slots.restype = c_i32
+        if hasattr(lib, "ayaka_flashcore_guard_io_error"):
+            lib.ayaka_flashcore_guard_io_error.argtypes = [
+                ctypes.c_uint64,
+                c_vp,
+                c_vp,
+                c_i32,
+                c_vp,
+            ]
+            lib.ayaka_flashcore_guard_io_error.restype = c_i32
 
         if hasattr(lib, "ayaka_sealkv_paged_ragged_attention"):
             lib.ayaka_sealkv_paged_ragged_attention.argtypes = [
@@ -2992,6 +3002,29 @@ def flashcore_promote_uva_slots(
     )
     if rc != 0:
         raise BackendError(f"ayaka_flashcore_promote_uva_slots failed with status {rc}")
+
+
+def flashcore_guard_io_error(
+    doorbell_error_dev_ptr: int,
+    cold_counts: Tensor,
+    promo_counts: Tensor | None,
+) -> None:
+    """Zero ``cold_counts`` and ``promo_counts`` on GPU when the layer doorbell reports an error."""
+    lib = _require_lib()
+    if not hasattr(lib, "ayaka_flashcore_guard_io_error"):
+        raise BackendError("ayaka_cuda_kernels was built without ayaka_flashcore_guard_io_error")
+    batch = int(cold_counts.shape[0])
+    rc = int(
+        lib.ayaka_flashcore_guard_io_error(
+            ctypes.c_uint64(doorbell_error_dev_ptr),
+            ctypes.c_void_p(cold_counts.data_ptr()),
+            ctypes.c_void_p(promo_counts.data_ptr()) if promo_counts is not None else None,
+            batch,
+            ctypes.c_void_p(_current_stream_ptr(cold_counts)),
+        )
+    )
+    if rc != 0:
+        raise BackendError(f"ayaka_flashcore_guard_io_error failed with status {rc}")
 
 
 def has_ragged_tiles(block_size: int = 16) -> bool:

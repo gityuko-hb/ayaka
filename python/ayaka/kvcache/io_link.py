@@ -979,6 +979,8 @@ class NativeIoDaemon:
     REQ_FLAG_OFFSET: Final[int] = 0
     #: Byte offset of ``done_flag`` inside ``AyakaLayerDoorbell``.
     DONE_FLAG_OFFSET: Final[int] = 4
+    #: Byte offset of ``error_code`` inside ``AyakaLayerDoorbell``.
+    ERROR_CODE_OFFSET: Final[int] = 8
 
     def __init__(
         self,
@@ -1078,6 +1080,20 @@ class NativeIoDaemon:
         return (
             self.doorbells_dev_ptr + layer_id * self.DOORBELL_STRIDE_BYTES + self.DONE_FLAG_OFFSET
         )
+
+    def error_code_dev_ptr(self, layer_id: int) -> int:
+        return (
+            self.doorbells_dev_ptr + layer_id * self.DOORBELL_STRIDE_BYTES + self.ERROR_CODE_OFFSET
+        )
+
+    def doorbell_error_code(self, layer_id: int) -> int:
+        """Read the signed ``error_code`` from pinned UVA ``AyakaLayerDoorbell[layer_id]``."""
+        if self._handle is None or self.doorbells_host_ptr == 0:
+            return 0
+        raw = ctypes.c_uint32.from_address(
+            self.doorbells_host_ptr + layer_id * self.DOORBELL_STRIDE_BYTES + self.ERROR_CODE_OFFSET
+        ).value
+        return int(ctypes.c_int32(raw).value)
 
     def cmd_dev_ptr(self, layer_id: int) -> int:
         return self.cmds_dev_ptr + layer_id * self.CMD_STRIDE_BYTES
