@@ -198,11 +198,10 @@ __global__ void select_signed(
 // FlashCore v2: Fast 2-Stage Coalesced Radix-Select SphereIndex Top-K (1M-4M+ tok)
 // -----------------------------------------------------------------------------
 constexpr int32_t kSphereTileBlocks = 256;
-constexpr int32_t kSphereMaxTileK = 256;
 constexpr int32_t kSphereStage2MaxCands = 8192;
 constexpr int32_t kSphereTileThreads = 256;
 constexpr int32_t kSphereTileWarps = kSphereTileThreads / 32;
-constexpr int32_t kSphereMaxWinners = 512;
+constexpr int32_t kSphereMaxWinners = 1024;
 
 __device__ __forceinline__ uint32_t float_to_sortable_u32(float f) {
     if (isnan(f)) return 0u;
@@ -359,7 +358,40 @@ __device__ void block_radix_select_topk(
     tie_budget_out = static_cast<int32_t>(s_shared_out[1]);
 }
 
-// Parallel Bitonic Sort of power-of-two arrays (k DESC, idx ASC) for up to 512 elements.
+// Replaces two counts of every thread by what the threads before it counted, and returns the sums of both.
+// The block must have 256 threads; s_a and s_b hold one value per warp.
+__device__ int2 block_exclusive_scan(int32_t& a, int32_t& b, int32_t* s_a, int32_t* s_b) {
+    const int32_t lane = threadIdx.x & 31;
+    const int32_t warp = threadIdx.x >> 5;
+    int32_t a_inc = a;
+    int32_t b_inc = b;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int32_t va = __shfl_up_sync(0xFFFFFFFFu, a_inc, off);
+        const int32_t vb = __shfl_up_sync(0xFFFFFFFFu, b_inc, off);
+        if (lane >= off) { a_inc += va; b_inc += vb; }
+    }
+    if (lane == 31) {
+        s_a[warp] = a_inc;
+        s_b[warp] = b_inc;
+    }
+    __syncthreads();
+    int2 before = make_int2(0, 0);
+    int2 total = make_int2(0, 0);
+    #pragma unroll
+    for (int w = 0; w < kSphereTileWarps; ++w) {
+        const int32_t wa = s_a[w];
+        const int32_t wb = s_b[w];
+        if (w < warp) { before.x += wa; before.y += wb; }
+        total.x += wa;
+        total.y += wb;
+    }
+    a = before.x + a_inc - a;
+    b = before.y + b_inc - b;
+    return total;
+}
+
+// Parallel Bitonic Sort of power-of-two arrays (k DESC, idx ASC) for up to 1024 elements.
 __device__ void block_bitonic_sort_desc(
     uint32_t* __restrict__ s_k,
     int32_t* __restrict__ s_i,
@@ -453,25 +485,22 @@ __global__ void sphere_tiled_stage1_kernel(
     const half* __restrict__ index_meta_fp16,
     const int32_t* __restrict__ block_table,
     const int32_t* __restrict__ kv_num_blocks,
-    const uint8_t* __restrict__ is_resident,
     float* __restrict__ scratch_scores,
     int32_t* __restrict__ scratch_indices,
+    float* __restrict__ tile_sums,
+    int32_t* __restrict__ tile_counts,
     int32_t width,
     int32_t pool_blocks,
     int32_t idx_heads,
     int32_t head_dim,
-    int32_t tile_k,
     int32_t sink_blocks,
     int32_t local_blocks,
     int32_t dtype,
-    float beta,
-    bool passthrough_all
+    float beta
 ) {
-    // Compact SMEM (~12.5 KiB): allows 4-6 concurrent CTAs per SM!
+    // Compact SMEM (~10.5 KiB): allows 4-6 concurrent CTAs per SM!
     __shared__ float s_scores[kSphereTileBlocks];
     __shared__ uint32_t s_keys[kSphereTileBlocks];
-    __shared__ uint32_t s_hist[256];
-    __shared__ uint32_t s_rctl[4];
     __shared__ float s_q[2048];
     __shared__ float s_q_rope[16];
     __shared__ float s_q_nope[16];
@@ -489,13 +518,17 @@ __global__ void sphere_tiled_stage1_kernel(
     const int32_t tile_len = max(0, tile_end - tile_start);
 
     const int32_t num_tiles = gridDim.x;
-    float* out_s = scratch_scores + (static_cast<int64_t>(b) * num_tiles + tile_id) * tile_k;
-    int32_t* out_i = scratch_indices + (static_cast<int64_t>(b) * num_tiles + tile_id) * tile_k;
+    float* out_s = scratch_scores + (static_cast<int64_t>(b) * num_tiles + tile_id) * kSphereTileBlocks;
+    int32_t* out_i = scratch_indices + (static_cast<int64_t>(b) * num_tiles + tile_id) * kSphereTileBlocks;
 
     if (tile_start >= end_cand || tile_end <= sink_blocks || tile_len == 0) {
-        for (int32_t k = tid; k < tile_k; k += kSphereTileThreads) {
-            out_s[k] = -CUDART_INF_F;
-            out_i[k] = -1;
+        out_s[tid] = -CUDART_INF_F;
+        out_i[tid] = -1;
+        if (tid == 0 && tile_sums != nullptr) {
+            const int64_t at = static_cast<int64_t>(b) * num_tiles + tile_id;
+            tile_sums[2 * at] = 0.0f;
+            tile_sums[2 * at + 1] = 0.0f;
+            tile_counts[at] = 0;
         }
         return;
     }
@@ -539,49 +572,167 @@ __global__ void sphere_tiled_stage1_kernel(
     }
     __syncthreads();
 
-    // Fast path for width <= 8192 (up to 131K tokens): emit all raw scores directly, 0 pruning!
-    if (passthrough_all) {
-        for (int32_t local_i = tid; local_i < tile_k; local_i += kSphereTileThreads) {
-            if (local_i < tile_len && s_keys[local_i] != 0u) {
-                out_s[local_i] = s_scores[local_i];
-                out_i[local_i] = tile_start + local_i;
-            } else {
-                out_s[local_i] = -CUDART_INF_F;
-                out_i[local_i] = -1;
-            }
-        }
-        return;
-    }
+    // Every score goes on to the selection: dropping any of them here would lose winners that sit close together.
+    const bool scored = tid < tile_len && s_keys[tid] != 0u;
+    out_s[tid] = scored ? s_scores[tid] : -CUDART_INF_F;
+    out_i[tid] = scored ? tile_start + tid : -1;
 
-    // Long context (> 131K tokens): 4-pass Radix Top-tile_k within this 256-block tile.
-    // Preserves ascending logical index order inside out_i[0..tile_k).
+    if (tile_sums != nullptr) {
+        // One thread per block of the tile. s_scores is free now and takes the sums of the warps.
+        const bool counted = scored && !isinf(out_s[tid]);
+        float sum = counted ? s_scores[tid] : 0.0f;
+        float squares = sum * sum;
+        int32_t count = counted ? 1 : 0;
+        __syncthreads();
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            sum += __shfl_down_sync(0xFFFFFFFFu, sum, off);
+            squares += __shfl_down_sync(0xFFFFFFFFu, squares, off);
+            count += __shfl_down_sync(0xFFFFFFFFu, count, off);
+        }
+        const int32_t warp = tid >> 5;
+        if ((tid & 31) == 0) {
+            s_scores[warp] = sum;
+            s_scores[kSphereTileWarps + warp] = squares;
+            s_keys[warp] = static_cast<uint32_t>(count);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            const int64_t at = static_cast<int64_t>(b) * num_tiles + tile_id;
+            #pragma unroll
+            for (int w = 1; w < kSphereTileWarps; ++w) {
+                sum += s_scores[w];
+                squares += s_scores[kSphereTileWarps + w];
+                count += static_cast<int32_t>(s_keys[w]);
+            }
+            tile_sums[2 * at] = sum;
+            tile_sums[2 * at + 1] = squares;
+            tile_counts[at] = count;
+        }
+    }
+}
+
+// What a resident block gains: alpha standard deviations of all scores of its request.
+__device__ __forceinline__ float resident_bonus(float alpha, float tau_max, float sum, float squares, int32_t count) {
+    if (!(alpha > 0.0f) || count <= 1) return 0.0f;
+    const float mean = sum / static_cast<float>(count);
+    const float var = fmaxf(squares / static_cast<float>(count) - mean * mean, 1e-8f);
+    return fminf(alpha, tau_max) * sqrtf(var);
+}
+
+// More scores than the last selection can hold: every block keeps the best keep_k of one segment of them, in
+// ascending order of their position, so that ties still go to the lowest one. The bonus of resident blocks is added
+// before anything is dropped; the rounds after the first one get it with the scores.
+__global__ void sphere_segment_topk_kernel(
+    const float* __restrict__ scores,
+    const int32_t* __restrict__ indices,
+    const float* __restrict__ tile_sums,
+    const int32_t* __restrict__ tile_counts,
+    const uint8_t* __restrict__ is_resident,
+    const float* __restrict__ d_alpha,
+    float* __restrict__ kept_scores,
+    int32_t* __restrict__ kept_indices,
+    int32_t per_request,
+    int32_t num_tiles,
+    int32_t width,
+    int32_t keep_k,
+    float tau_max
+) {
+    __shared__ uint32_t s_keys[kSphereStage2MaxCands];
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_rctl[4];
+    __shared__ float s_sum[2 * kSphereTileWarps];
+    __shared__ int32_t s_a[kSphereTileWarps];
+    __shared__ int32_t s_b[kSphereTileWarps];
+
+    const int32_t segment = blockIdx.x;
+    const int32_t b = blockIdx.y;
+    const int32_t tid = threadIdx.x;
+    const int32_t lane = tid & 31;
+    const int32_t warp = tid >> 5;
+    const int32_t first = segment * kSphereStage2MaxCands;
+    const int32_t len = min(kSphereStage2MaxCands, per_request - first);
+    const float* sc = scores + static_cast<int64_t>(b) * per_request + first;
+    const int32_t* idx = indices + static_cast<int64_t>(b) * per_request + first;
+    const uint8_t* res_row = is_resident ? is_resident + static_cast<int64_t>(b) * width : nullptr;
+
+    float bonus = 0.0f;
+    if (res_row != nullptr && d_alpha != nullptr) {
+        float sum = 0.0f;
+        float squares = 0.0f;
+        int32_t count = 0;
+        for (int32_t t = tid; t < num_tiles; t += kSphereTileThreads) {
+            const int64_t at = static_cast<int64_t>(b) * num_tiles + t;
+            sum += tile_sums[2 * at];
+            squares += tile_sums[2 * at + 1];
+            count += tile_counts[at];
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            sum += __shfl_down_sync(0xFFFFFFFFu, sum, off);
+            squares += __shfl_down_sync(0xFFFFFFFFu, squares, off);
+            count += __shfl_down_sync(0xFFFFFFFFu, count, off);
+        }
+        if (lane == 0) {
+            s_sum[warp] = sum;
+            s_sum[kSphereTileWarps + warp] = squares;
+            s_a[warp] = count;
+        }
+        __syncthreads();
+        sum = 0.0f;
+        squares = 0.0f;
+        count = 0;
+        #pragma unroll
+        for (int w = 0; w < kSphereTileWarps; ++w) {
+            sum += s_sum[w];
+            squares += s_sum[kSphereTileWarps + w];
+            count += s_a[w];
+        }
+        bonus = resident_bonus(*d_alpha, tau_max, sum, squares, count);
+        __syncthreads();
+    }
+    const auto with_bonus = [&](int32_t i) {
+        const float v = sc[i];
+        return bonus > 0.0f && res_row[idx[i]] != 0u ? v + bonus : v;
+    };
+
+    for (int32_t i = tid; i < len; i += kSphereTileThreads) {
+        s_keys[i] = idx[i] >= 0 ? float_to_sortable_u32(with_bonus(i)) : 0u;
+    }
+    __syncthreads();
     uint32_t thresh = 1u;
-    int32_t tie_budget = tile_k;
-    block_radix_select_topk(s_keys, tile_len, tile_k, s_hist, s_rctl, thresh, tie_budget);
+    int32_t ties = keep_k;
+    block_radix_select_topk(s_keys, len, keep_k, s_hist, s_rctl, thresh, ties);
 
-    // Compact winners in ascending local_i order.
-    if (tid == 0) {
-        int32_t written = 0;
-        int32_t ties_left = tie_budget;
-        for (int32_t i = 0; i < tile_len && written < tile_k; ++i) {
-            uint32_t k = s_keys[i];
-            if (k > thresh) {
-                out_s[written] = s_scores[i];
-                out_i[written] = tile_start + i;
-                ++written;
-            } else if (k == thresh && k != 0u && ties_left > 0) {
-                out_s[written] = s_scores[i];
-                out_i[written] = tile_start + i;
-                ++written;
-                --ties_left;
-            }
-        }
-        for (int32_t i = written; i < tile_k; ++i) {
-            out_s[i] = -CUDART_INF_F;
-            out_i[i] = -1;
-        }
+    const int32_t chunk = (len + kSphereTileThreads - 1) / kSphereTileThreads;
+    const int32_t start = min(tid * chunk, len);
+    const int32_t stop = min(start + chunk, len);
+    int32_t above = 0;
+    int32_t equal = 0;
+    for (int32_t i = start; i < stop; ++i) {
+        above += s_keys[i] > thresh;
+        equal += s_keys[i] == thresh;
     }
-    (void)is_resident;
+    const int2 total = block_exclusive_scan(above, equal, s_a, s_b);
+    ties = min(ties, keep_k - total.x);
+    const int32_t kept = total.x + min(total.y, ties);
+
+    const int64_t out = (static_cast<int64_t>(b) * gridDim.x + segment) * keep_k;
+    for (int32_t i = start; i < stop; ++i) {
+        const uint32_t key = s_keys[i];
+        const bool is_tie = key == thresh;
+        if (key > thresh || (is_tie && equal < ties)) {
+            const int32_t at = above + min(equal, ties);
+            kept_scores[out + at] = with_bonus(i);
+            kept_indices[out + at] = idx[i];
+        }
+        above += key > thresh;
+        equal += is_tie;
+    }
+    for (int32_t i = kept + tid; i < keep_k; i += kSphereTileThreads) {
+        kept_scores[out + i] = -CUDART_INF_F;
+        kept_indices[out + i] = -1;
+    }
 }
 
 __global__ void sphere_tiled_stage2_kernel(
@@ -625,7 +776,7 @@ __global__ void sphere_tiled_stage2_kernel(
     const uint8_t* res_row = is_resident ? (is_resident + static_cast<int64_t>(b) * width) : nullptr;
     const int32_t end_cand = max(sink_blocks, n - local_blocks);
 
-    // Total static SMEM: 32K + 1K + 2K + 2K + 4K + 1.2K = ~42.2 KiB (< 48 KiB on all SMs)
+    // Total static SMEM: 32K + 1K + 4K + 4K + 4K = ~45.3 KiB (< 48 KiB on all SMs)
     __shared__ uint32_t s_keys[kSphereStage2MaxCands];
     __shared__ uint32_t s_hist[256];
     __shared__ uint32_t s_rctl[4];
@@ -635,8 +786,8 @@ __global__ void sphere_tiled_stage2_kernel(
     __shared__ float s_w_sum[kSphereTileWarps];
     __shared__ float s_w_sq[kSphereTileWarps];
     __shared__ int32_t s_w_cnt[kSphereTileWarps];
-    __shared__ int32_t s_t_gt[kSphereTileThreads];
-    __shared__ int32_t s_t_eq[kSphereTileThreads];
+    __shared__ int32_t s_w_gt[kSphereTileWarps];
+    __shared__ int32_t s_w_eq[kSphereTileWarps];
     __shared__ float s_bonus;
     __shared__ int32_t s_written;
     __shared__ int32_t s_left;
@@ -718,12 +869,7 @@ __global__ void sphere_tiled_stage2_kernel(
                     tot_sq += s_w_sq[w];
                     tot_cnt += s_w_cnt[w];
                 }
-                float alpha = *d_alpha;
-                if (alpha > 0.0f && tot_cnt > 1) {
-                    float mean = tot_sum / static_cast<float>(tot_cnt);
-                    float var = fmaxf(tot_sq / static_cast<float>(tot_cnt) - mean * mean, 1e-8f);
-                    s_bonus = fminf(alpha, tau_max) * sqrtf(var);
-                }
+                s_bonus = resident_bonus(*d_alpha, tau_max, tot_sum, tot_sq, tot_cnt);
             }
             __syncthreads();
         }
@@ -765,44 +911,15 @@ __global__ void sphere_tiled_stage2_kernel(
                 ++my_eq;
             }
         }
-        // Parallel 256-thread exclusive scan of my_gt and my_eq
-        int32_t gt_inc = my_gt;
-        int32_t eq_inc = my_eq;
-        #pragma unroll
-        for (int off = 1; off < 32; off <<= 1) {
-            int32_t vg = __shfl_up_sync(0xFFFFFFFFu, gt_inc, off);
-            int32_t ve = __shfl_up_sync(0xFFFFFFFFu, eq_inc, off);
-            if (lane >= off) { gt_inc += vg; eq_inc += ve; }
-        }
-        if (lane == 31) {
-            s_t_gt[warp] = gt_inc;
-            s_t_eq[warp] = eq_inc;
-        }
-        __syncthreads();
-        if (warp == 0) {
-            int32_t wg = (lane < 8) ? s_t_gt[lane] : 0;
-            int32_t we = (lane < 8) ? s_t_eq[lane] : 0;
-            #pragma unroll
-            for (int off = 1; off < 8; off <<= 1) {
-                int32_t vg = __shfl_up_sync(0xFFFFFFFFu, wg, off);
-                int32_t ve = __shfl_up_sync(0xFFFFFFFFu, we, off);
-                if (lane >= off) { wg += vg; we += ve; }
-            }
-            if (lane < 8) {
-                s_t_gt[lane] = wg;
-                s_t_eq[lane] = we;
-            }
-            if (lane == 7) {
-                s_win_cnt = min(wg + min(we, tie_budget), k_need);
-                s_rctl[3] = static_cast<uint32_t>(wg);
-            }
-        }
-        __syncthreads();
-
-        const int32_t total_gt = static_cast<int32_t>(s_rctl[3]);
-        int32_t gt_pos = ((warp > 0) ? s_t_gt[warp - 1] : 0) + (gt_inc - my_gt);
-        int32_t eq_pos = ((warp > 0) ? s_t_eq[warp - 1] : 0) + (eq_inc - my_eq);
+        int32_t gt_pos = my_gt;
+        int32_t eq_pos = my_eq;
+        const int2 total = block_exclusive_scan(gt_pos, eq_pos, s_w_gt, s_w_eq);
+        const int32_t total_gt = total.x;
         const int32_t eq_limit = min(tie_budget, k_need - total_gt);
+        __syncthreads();
+        if (tid == 0) {
+            s_win_cnt = min(total_gt + min(total.y, tie_budget), k_need);
+        }
         for (int32_t i = c_start; i < c_end; ++i) {
             uint32_t k = s_keys[i];
             if (k > thresh) {
@@ -1135,28 +1252,51 @@ AYAKA_API int32_t ayaka_sphere_select_tiled(
         (capacity > 0 && !out_indices)) {
         return -1;
     }
+    // The last selection holds this many: refuse more instead of returning fewer blocks than asked for.
+    if (top_k > kSphereMaxWinners || capacity > kSphereMaxWinners) return -2;
     const int32_t num_tiles = (width > 0) ? ((width + kSphereTileBlocks - 1) / kSphereTileBlocks) : 1;
-    const bool passthrough_all = (width > 0 && num_tiles * kSphereTileBlocks <= kSphereStage2MaxCands);
-    const int32_t max_per_tile = max(1, kSphereStage2MaxCands / num_tiles);
-    const int32_t tile_k = passthrough_all
-        ? kSphereTileBlocks
-        : ((top_k > 0) ? min(top_k, min(kSphereMaxTileK, max_per_tile)) : 1);
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
 
+    // Candidates of a request that the last selection reads, as groups of equal size.
+    const float* scores = scratch_scores;
+    const int32_t* indices = scratch_indices;
+    int32_t groups = num_tiles;
+    int32_t group_size = kSphereTileBlocks;
     if (width > 0 && top_k > 0) {
+        const bool segments = static_cast<int64_t>(num_tiles) * kSphereTileBlocks > kSphereStage2MaxCands;
+        const int64_t raw = static_cast<int64_t>(batch) * num_tiles * kSphereTileBlocks;
+        float* tile_sums = segments ? scratch_scores + raw : nullptr;
+        int32_t* tile_counts = segments ? scratch_indices + raw : nullptr;
         dim3 grid1(num_tiles, batch, 1);
         sphere_tiled_stage1_kernel<<<grid1, kSphereTileThreads, 0, cu_stream>>>(
             q_rot, q_rope_norm, q_nope_norm,
             index_centroids_q4, static_cast<const half*>(index_meta_fp16),
-            block_table, kv_num_blocks, is_resident,
-            scratch_scores, scratch_indices,
-            width, pool_blocks, idx_heads, head_dim, tile_k,
-            sink_blocks, local_blocks, dtype, beta, passthrough_all
+            block_table, kv_num_blocks,
+            scratch_scores, scratch_indices, tile_sums, tile_counts,
+            width, pool_blocks, idx_heads, head_dim,
+            sink_blocks, local_blocks, dtype, beta
         );
+        int64_t used = raw + 2 * static_cast<int64_t>(batch) * num_tiles;
+        while (static_cast<int64_t>(groups) * group_size > kSphereStage2MaxCands) {
+            const int32_t per_request = groups * group_size;
+            const int32_t next = (per_request + kSphereStage2MaxCands - 1) / kSphereStage2MaxCands;
+            dim3 grid(next, batch, 1);
+            sphere_segment_topk_kernel<<<grid, kSphereTileThreads, 0, cu_stream>>>(
+                scores, indices, tile_sums, tile_counts, is_resident, d_alpha,
+                scratch_scores + used, scratch_indices + used,
+                per_request, num_tiles, width, top_k, tau_max
+            );
+            scores = scratch_scores + used;
+            indices = scratch_indices + used;
+            used += static_cast<int64_t>(batch) * next * top_k;
+            groups = next;
+            group_size = top_k;
+            is_resident = nullptr;  // its bonus is in the scores now
+        }
     }
     sphere_tiled_stage2_kernel<<<batch, kSphereTileThreads, 0, cu_stream>>>(
-        scratch_scores, scratch_indices, block_table, kv_num_blocks, is_resident, d_alpha,
-        out_indices, out_counts, width, num_tiles, tile_k,
+        scores, indices, block_table, kv_num_blocks, is_resident, d_alpha,
+        out_indices, out_counts, width, groups, group_size,
         top_k, sink_blocks, local_blocks, capacity, tau_max, cofetch != 0
     );
     return (cudaGetLastError() == cudaSuccess) ? 0 : -3;

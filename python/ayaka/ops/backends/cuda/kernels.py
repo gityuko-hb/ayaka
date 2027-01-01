@@ -28,6 +28,7 @@ __all__ = [
     "PRUNED_HEAD_MAX_TOPK",
     "PRUNED_HEAD_STATE_BYTES",
     "PRUNED_HEAD_V2_STATE_BYTES",
+    "SPHERE_MAX_SELECTED",
     "abi_version",
     "build_decode_metadata_gpu",
     "flashcore_emit_read_cmd",
@@ -118,6 +119,10 @@ __all__ = [
     "wht_int4_decode",
     "wht_int4_encode",
 ]
+
+#: Scores the last selection of ``sphere_select_tiled`` reads, and the most blocks it returns.
+_SPHERE_CANDIDATES: Final[int] = 8192
+SPHERE_MAX_SELECTED: Final[int] = 1024
 
 _DTYPE_BF16: Final[int] = 0
 _DTYPE_FP16: Final[int] = 1
@@ -2020,14 +2025,20 @@ def sealkv_superpage_unpack(
 
 
 def sphere_tiled_scratch_elems(batch: int, width: int, top_k: int) -> int:
-    """Minimum scratch element count (scores & indices) required by ``sphere_select_tiled``."""
-    num_tiles = max(1, (width + 255) // 256)
-    if width > 0 and num_tiles * 256 <= 8192:
-        tile_k = 256
-    else:
-        max_per_tile = max(1, 8192 // num_tiles)
-        tile_k = min(top_k, min(256, max_per_tile)) if top_k > 0 else 1
-    return max(1, batch * num_tiles * tile_k)
+    """Minimum scratch element count (scores & indices) required by ``sphere_select_tiled``.
+
+    The score of every block comes first. Past 8192 blocks the sums of each tile of 256 blocks and
+    the best ``top_k`` of each segment of 8192 scores follow, until one segment is left.
+    """
+    tiles = max(1, (width + 255) // 256)
+    left = tiles * 256
+    total = left
+    if left > _SPHERE_CANDIDATES:
+        total += 2 * tiles
+    while left > _SPHERE_CANDIDATES and 0 < top_k <= SPHERE_MAX_SELECTED:
+        left = -(-left // _SPHERE_CANDIDATES) * top_k
+        total += left
+    return max(1, batch * total)
 
 
 def sphere_select_tiled(
@@ -2053,7 +2064,12 @@ def sphere_select_tiled(
     q_rope_norm: Tensor | None = None,
     q_nope_norm: Tensor | None = None,
 ) -> None:
-    """2-stage coalesced Radix-Select SphereIndex Top-K scaling to 1M-4M+ tokens."""
+    """Select the ``top_k`` best blocks of each request, the lowest positions among equal ones.
+
+    Raises:
+        BackendError: If more than ``SPHERE_MAX_SELECTED`` blocks are asked for, or the scratch
+            tensors are smaller than ``sphere_tiled_scratch_elems``.
+    """
     lib = _require_lib()
     batch = int(q_rot.shape[0])
     idx_heads = int(q_rot.shape[1])
@@ -2061,6 +2077,14 @@ def sphere_select_tiled(
     width = int(block_table.shape[1])
     pool_blocks = int(index_centroids_q4.shape[0])
     capacity = int(out_indices.shape[1])
+    if max(top_k, capacity) > SPHERE_MAX_SELECTED:
+        raise BackendError(
+            f"sphere_select_tiled: top_k {top_k} and room for {capacity} blocks, at most "
+            f"{SPHERE_MAX_SELECTED} are supported"
+        )
+    needed = sphere_tiled_scratch_elems(batch, width, top_k)
+    if min(int(scratch_scores.numel()), int(scratch_indices.numel())) < needed:
+        raise BackendError(f"sphere_select_tiled: scratch tensors need {needed} elements")
     q_rn_ptr = (
         ctypes.c_void_p(q_rope_norm.data_ptr()) if q_rope_norm is not None else ctypes.c_void_p(0)
     )

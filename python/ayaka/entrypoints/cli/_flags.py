@@ -301,7 +301,7 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         "--sphere-blocks",
         type=int,
         default=0,
-        help="optional sparse sealed-block budget per query (0 disables)",
+        help="optional sparse sealed-block budget per query (0 disables; above 1024 all are read)",
     )
     where.add_argument(
         "--pruned-head",
