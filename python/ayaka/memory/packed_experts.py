@@ -23,6 +23,7 @@ compute all of them. There is one batch unless the layer needs more experts than
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
@@ -31,7 +32,7 @@ import torch
 from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 
     from torch import nn
 
@@ -150,6 +151,7 @@ class PackedExpertCache:
         self._order = tuple(layer_order)
         self._cursor = len(self._order) - 1  # the run being served; the first one is next
         self._hits = self._misses = self._evictions = self._uploaded = 0
+        self._unfilled: set[int] = set()
         self._store: WeightStore | None = None
         self._unit_names: dict[tuple[int, int], str] = {}
         self._owned: dict[tuple[int, int], tuple[int, int]] = {}
@@ -281,7 +283,30 @@ class PackedExpertCache:
             addresses[expert] = base + slot * size
             uploads.append((expert, storage[slot]))
         batches.append(ExpertBatch(addresses, tuple(uploads)))
+        for batch in batches:
+            if batch.uploads:
+                self._unfilled.add(id(batch))
         return tuple(batches)
+
+    @contextmanager
+    def staged(
+        self, layer: int, experts: Sequence[int], nbytes: int
+    ) -> Generator[tuple[ExpertBatch, ...]]:
+        """Stage ``experts`` in a transaction that rolls back resident state on failure.
+
+        Any exception between staging and the last :meth:`fill` — including OOM, launch errors, or
+        leaving a batch with pending uploads unfilled — forgets all staged resident mappings while
+        preserving permanently owned slots.
+        """
+        batches = self.stage(layer, experts, nbytes)
+        try:
+            yield batches
+        except BaseException:
+            self._forget()
+            raise
+        else:
+            if any(id(batch) in self._unfilled for batch in batches):
+                self._forget()
 
     def fill(
         self,
@@ -309,6 +334,7 @@ class PackedExpertCache:
             # The slots of this batch and of later ones are booked but hold something else.
             self._forget()
             raise
+        self._unfilled.discard(id(batch))
 
     @property
     def stats(self) -> PackedCacheStats:
@@ -320,8 +346,10 @@ class PackedExpertCache:
         self._forget()
         self._cursor = len(self._order) - 1
         self._hits = self._misses = self._evictions = self._uploaded = 0
+        self._unfilled: set[int] = set()
 
     def _forget(self) -> None:
+        self._unfilled.clear()
         for size, resident in self._resident.items():
             resident.clear()
             self._free[size] = list(range(len(self._storage[size])))

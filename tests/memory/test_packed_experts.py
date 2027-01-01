@@ -219,3 +219,100 @@ def test_slots_are_shared_by_the_number_of_layers() -> None:
     assert split_slots(1, {100: 20, 200: 4}) == {100: 1, 200: 1}
     with pytest.raises(ValueError, match="slots"):
         split_slots(0, {100: 1})
+
+
+def test_staged_rolls_back_on_failure_before_or_between_fills() -> None:
+    """An exception after staging but outside fill() must not leave stale resident hits."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from ayaka.models._inkling_moe import InklingExperts
+    from ayaka.ops.backends.cuda import kernels
+
+    def pieces(expert: int) -> tuple[Any, ...]:
+        return (torch.full((16,), 10 + expert, dtype=torch.uint8),)
+
+    stub = SimpleNamespace(
+        layer_id=0,
+        _slot_bytes=16,
+        _piece_offsets=[0],
+        gate_up=SimpleNamespace(format="mxfp8"),
+        down=None,
+        gate_cap=1,
+        up_cap=1,
+        _pieces=pieces,
+    )
+
+    # 1. Failure AFTER fill(0) and BEFORE fill(1): expert 1 must not hit expert 0's bytes.
+    cache = PackedExpertCache({16: 1}, "cpu", layer_order=[0])
+
+    def fail_between(*_args: Any, fill: Any, **_kwargs: Any) -> Any:
+        fill(0)
+        raise RuntimeError("launch 0 failed")
+
+    with (
+        patch.object(kernels, "inkling_moe_slots", fail_between),
+        pytest.raises(RuntimeError, match="launch 0 failed"),
+    ):
+        InklingExperts._from_slots(
+            stub,  # type: ignore[arg-type]
+            cache,
+            torch.ones(1, 128),
+            torch.tensor([[0, 1]]),
+            torch.ones(1, 2),
+            128,
+        )
+    loaded = cache.fetch((0, 1), pieces(1))
+    assert int(loaded[0][0].item()) == 11
+    assert cache.stats.hits == 0
+
+    # 2. Failure BEFORE fill(0) (e.g. OOM allocating workspace): expert 0 must not hit garbage.
+    cache2 = PackedExpertCache({16: 1}, "cpu", layer_order=[0])
+
+    def fail_before(*_args: Any, fill: Any, **_kwargs: Any) -> Any:
+        del fill
+        raise RuntimeError("workspace OOM")
+
+    with (
+        patch.object(kernels, "inkling_moe_slots", fail_before),
+        pytest.raises(RuntimeError, match="workspace OOM"),
+    ):
+        InklingExperts._from_slots(
+            stub,  # type: ignore[arg-type]
+            cache2,
+            torch.ones(1, 128),
+            torch.tensor([[0, 1]]),
+            torch.ones(1, 2),
+            128,
+        )
+    loaded0 = cache2.fetch((0, 0), pieces(0))
+    assert int(loaded0[0][0].item()) == 10
+    assert cache2.stats.hits == 0
+
+    # 3. Happy multi-batch path keeps the final batch resident, and an early exit without
+    # filling every batch rolls back staged resident entries while keeping owned slots intact.
+    cache3 = PackedExpertCache({16: 1}, "cpu", layer_order=[0])
+    owned_slab = torch.full((1, 16), 19, dtype=torch.uint8)
+    cache3._owned[(0, 9)] = (16, 0)
+    cache3._owned_storage[16] = owned_slab
+    with cache3.staged(0, [0, 1], 16) as batches:
+        assert len(batches) == 2
+        for batch in batches:
+            cache3.fill(0, batch, pieces)
+    assert cache3.stats.hits == 0
+    # Expert 1 (from the last filled batch) is now a resident hit.
+    hit1 = cache3.fetch((0, 1), pieces(1))
+    assert int(hit1[0][0].item()) == 11
+    assert cache3.stats.hits == 1
+    # Leaving staged() without filling rolls back staged entries but preserves owned slots.
+    with cache3.staged(0, [2], 16):
+        pass
+    assert (0, 9) in cache3._owned
+    with cache3.staged(0, [9], 16) as owned_batches:
+        assert len(owned_batches) == 1
+        assert owned_batches[0].addresses[9] == owned_slab.data_ptr()
+    # Expert 2 was never filled, so fetch must miss and load 12.
+    hits_before = cache3.stats.hits
+    loaded2 = cache3.fetch((0, 2), pieces(2))
+    assert int(loaded2[0][0].item()) == 12
+    assert cache3.stats.hits == hits_before

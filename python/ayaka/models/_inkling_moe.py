@@ -308,27 +308,27 @@ class InklingExperts(nn.Module):
         """
         routes = ids.reshape(-1).cpu().long()
         needed = cast("list[int]", routes.unique().tolist())  # pyright: ignore[reportUnknownMemberType]
-        batches = cache.stage(self.layer_id, needed, self._slot_bytes)
         gate_up, down = self.gate_up, self.down
-        return cuda_kernels.inkling_moe_slots(
-            x,
-            routes,
-            weights,
-            [
-                {
-                    expert: [address + offset for offset in self._piece_offsets]
-                    for expert, address in batch.addresses.items()
-                }
-                for batch in batches
-            ],
-            (gate_up.amax, gate_up.denominator, down.amax, down.denominator)
-            if gate_up.format == NVFP4
-            else (),
-            inner=inner,
-            gate_cap=self.gate_cap,
-            up_cap=self.up_cap,
-            fill=lambda index: cache.fill(self.layer_id, batches[index], self._pieces),
-        )
+        with cache.staged(self.layer_id, needed, self._slot_bytes) as batches:
+            return cuda_kernels.inkling_moe_slots(
+                x,
+                routes,
+                weights,
+                [
+                    {
+                        expert: [address + offset for offset in self._piece_offsets]
+                        for expert, address in batch.addresses.items()
+                    }
+                    for batch in batches
+                ],
+                (gate_up.amax, gate_up.denominator, down.amax, down.denominator)
+                if gate_up.format == NVFP4
+                else (),
+                inner=inner,
+                gate_cap=self.gate_cap,
+                up_cap=self.up_cap,
+                fill=lambda index: cache.fill(self.layer_id, batches[index], self._pieces),
+            )
 
     def _pieces(self, expert: int) -> tuple[torch.Tensor, ...]:
         return (*self.gate_up.pieces(expert), *self.down.pieces(expert))
