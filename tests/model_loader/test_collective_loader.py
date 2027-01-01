@@ -10,6 +10,7 @@ import pytest
 torch: Any = pytest.importorskip("torch")
 from torch.nn import functional  # noqa: E402
 
+from ayaka.core.errors import ModelLoadError  # noqa: E402
 from ayaka.distributed.groups import EmulatedFabric, ParallelTopology, TorchProcessGroup  # noqa: E402
 from ayaka.layers.parallel import ColumnParallelLinear, RowParallelLinear  # noqa: E402
 from ayaka.model_loader.collective import (  # noqa: E402
@@ -366,6 +367,133 @@ def test_grouped_query_bias_and_column_storage(tmp_path: Path) -> None:
         for r, loaded in enumerate(pool.map(load, range(4))):
             assert torch.equal(loaded[key], torch.cat([bias[2 * r : 2 * r + 2], bias[8:]]))
             assert loaded[proj].untyped_storage().nbytes() == weight.nbytes // 4
+
+
+def _load_on_tp_ranks(directory: Path, specs: dict[str, Any], tp_size: int) -> list[dict[str, Any]]:
+    topo = ParallelTopology(tp_size=tp_size)
+    fabric = EmulatedFabric(tp_size)
+
+    def load(r: int) -> dict[str, Any]:
+        ctx = ParallelLoadContext(topo, topo.coords_of(r), tp_group=fabric.group(r))
+        return collective_load_safetensors(directory, specs, ctx, direct_io="off")[0]
+
+    with ThreadPoolExecutor(tp_size) as pool:
+        return list(pool.map(load, range(tp_size)))
+
+
+def _write(directory: Path, tensors: dict[str, Any]) -> None:
+    write_safetensors(
+        directory / "model.safetensors",
+        {key: ("F32", tuple(w.shape), w.numpy().tobytes()) for key, w in tensors.items()},
+    )
+
+
+@pytest.mark.parametrize(("tp_size", "kv_heads"), [(2, 2), (4, 2), (4, 1), (2, 4)])
+@pytest.mark.parametrize("gated", [False, True])
+def test_every_rank_gets_the_heads_its_attention_computes(
+    tmp_path: Path, tp_size: int, kv_heads: int, gated: bool
+) -> None:
+    """Separate and fused projections, weight and bias, against slices taken head by head."""
+    q_heads, head_dim, hidden = 4, 32, 8
+    attn = "layers.0.attn."
+    torch.manual_seed(3)
+    # [heads, rows of a head, hidden]; a gated query stores its gate inside each head.
+    parts = {
+        "q_proj": torch.randn(q_heads, head_dim * (2 if gated else 1), hidden),
+        "k_proj": torch.randn(kv_heads, head_dim, hidden),
+        "v_proj": torch.randn(kv_heads, head_dim, hidden),
+    }
+    stored = {f"{attn}{key}.weight": w.reshape(-1, hidden) for key, w in parts.items()}
+    stored |= {f"{attn}{key}.bias": w[..., 0].reshape(-1) for key, w in parts.items()}
+    for kind in ("weight", "bias"):
+        rows = [stored[f"{attn}{key}.{kind}"] for key in parts]
+        stored[f"{attn}qkv_proj.{kind}"] = torch.cat(rows)
+    _write(tmp_path, stored)
+    specs = {
+        key: infer_shard_spec(key, num_q_heads=q_heads, num_kv_heads=kv_heads, head_dim=head_dim)
+        for key in stored
+    }
+
+    for rank, loaded in enumerate(_load_on_tp_ranks(tmp_path, specs, tp_size)):
+        per_rank = q_heads // tp_size
+        own_queries = range(rank * per_rank, (rank + 1) * per_rank)
+        # The KV heads that those query heads attend with.
+        own_keys = sorted({head * kv_heads // q_heads for head in own_queries})
+        heads = {"q_proj": list(own_queries), "k_proj": own_keys, "v_proj": own_keys}
+        for kind in ("weight", "bias"):
+            expected = {
+                key: torch.cat([w[h] if kind == "weight" else w[h, :, 0] for h in heads[key]])
+                for key, w in parts.items()
+            }
+            for key, rows in expected.items():
+                got = loaded[f"{attn}{key}.{kind}"]
+                assert torch.equal(got, rows), (rank, key, kind)
+                assert got.untyped_storage().nbytes() == got.nbytes
+            fused = loaded[f"{attn}qkv_proj.{kind}"]
+            assert torch.equal(fused, torch.cat(list(expected.values())))
+
+
+def test_two_ranks_share_a_key_head_when_there_are_fewer_heads_than_ranks(tmp_path: Path) -> None:
+    keys = torch.arange(64 * 2, dtype=torch.float32).reshape(64, 2)
+    name = "layers.0.attn.k_proj.weight"
+    _write(tmp_path, {name: keys})
+    ranks = _load_on_tp_ranks(tmp_path, {name: infer_shard_spec(name, head_dim=32)}, 4)
+    for rank, loaded in enumerate(ranks):
+        assert torch.equal(loaded[name], keys[:32] if rank < 2 else keys[32:])
+
+
+@pytest.mark.parametrize(
+    ("key", "rows", "heads", "message"),
+    [
+        ("k_proj", 64, {}, "needs num_kv_heads or head_dim"),
+        ("v_proj", 64, {"num_q_heads": 4}, "needs num_kv_heads or head_dim"),
+        ("qkv_proj", 256, {"qkv_widths": (128, 64, 64)}, "needs num_kv_heads or head_dim"),
+        # 4 gated query heads and 2 KV heads of 32 rows, or 48 rows for each of 8 plain heads?
+        ("qkv_proj", 384, {"num_q_heads": 4, "num_kv_heads": 2}, "need qkv_widths, or head_dim"),
+        ("k_proj", 64, {"head_dim": 48}, "whole heads"),
+        ("k_proj", 64, {"num_kv_heads": 2, "head_dim": 16}, "whole heads"),
+        ("k_proj", 96, {"num_kv_heads": 3}, "must be divisible"),
+        ("q_proj", 96, {"num_q_heads": 6}, "cannot be sharded"),
+    ],
+)
+def test_heads_that_cannot_be_divided_are_refused(
+    tmp_path: Path, key: str, rows: int, heads: dict[str, Any], message: str
+) -> None:
+    name = f"layers.0.attn.{key}.weight"
+    _write(tmp_path, {name: torch.zeros(rows, 4)})
+    topo = ParallelTopology(tp_size=4)
+    group = EmulatedFabric(4).group(0)
+    with pytest.raises(ModelLoadError, match=message):
+        collective_load_safetensors(
+            tmp_path,
+            {name: infer_shard_spec(name, **heads)},
+            ParallelLoadContext(topo, topo.coords_of(0), tp_group=group),
+            direct_io="off",
+        )
+
+
+def test_a_missing_or_foreign_group_is_refused_before_reading(tmp_path: Path) -> None:
+    """Without its TP group a rank would hold the whole tensor and call it a slice."""
+    name = "layers.0.mlp.up_proj.weight"
+    norm = "layers.0.input_layernorm.weight"
+    _write(tmp_path, {name: torch.zeros(8, 4), norm: torch.ones(4)})
+    topo = ParallelTopology(tp_size=2)
+    coords = topo.coords_of(1)
+    specs = {name: infer_shard_spec(name)}
+    with pytest.raises(ModelLoadError, match="no TP group"):
+        collective_load_safetensors(
+            tmp_path, specs, ParallelLoadContext(topo, coords), direct_io="off"
+        )
+    for group in (EmulatedFabric(4).group(1), EmulatedFabric(2).group(0)):
+        with pytest.raises(ModelLoadError, match="the TP group has rank"):
+            collective_load_safetensors(
+                tmp_path, specs, ParallelLoadContext(topo, coords, tp_group=group), direct_io="off"
+            )
+    # What no rank divides needs no group: every rank reads it.
+    loaded, _ = collective_load_safetensors(
+        tmp_path, {norm: infer_shard_spec(norm)}, ParallelLoadContext(topo, coords), direct_io="off"
+    )
+    assert torch.equal(loaded[norm], torch.ones(4))
 
 
 def test_subgroup_uses_group_relative_peers(monkeypatch: pytest.MonkeyPatch) -> None:

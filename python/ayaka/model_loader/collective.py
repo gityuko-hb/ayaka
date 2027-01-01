@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Literal, cast
 import torch
 
 from ayaka.core.errors import ModelLoadError
+from ayaka.layers.parallel import partition_gqa_heads
 from ayaka.model_loader.loader import resolve_direct_io
 from ayaka.utils.shard_file import ShardFile
 from ayaka.weights.aypk import AYPK_LAYOUT_EXPERT_SLAB, AypkFile
@@ -101,16 +102,34 @@ _ROW_SUFFIXES = (
 
 @dataclass(frozen=True, slots=True)
 class TensorShardSpec:
-    """How one checkpoint tensor is partitioned across TP / EP / PP ranks."""
+    """How one checkpoint tensor is partitioned across TP / EP / PP ranks.
+
+    A query, key or value projection is divided between heads, never inside one. Keys and values
+    need ``num_kv_heads`` or ``head_dim`` for that: with fewer KV heads than TP ranks, several
+    ranks hold the same head. ``num_q_heads`` is also what tells a query projection that stores a
+    gate after the rows of each head, which makes its heads ``2 * head_dim`` rows.
+
+    Attributes:
+        name: The checkpoint tensor.
+        mode: The axis that is divided.
+        layer_id: The layer of the whole model that it belongs to.
+        num_experts: Experts of the whole layer, for an expert tensor.
+        qkv_widths: Rows of Q, K and V in a fused projection. ``None`` takes them from
+            ``num_kv_heads`` and ``head_dim``, and without ``num_kv_heads`` as three equal parts,
+            which only fits equal head counts.
+        head_dim: Rows of one KV head, and of one Q head without a gate.
+        num_q_heads: Query heads of the whole layer.
+        num_kv_heads: Key and value heads of the whole layer.
+    """
 
     name: str
     mode: ShardMode = "replicated"
     layer_id: int | None = None
     num_experts: int | None = None
-    # Fused projections default to equal Q,K,V widths. GQA checkpoints supply
-    # their three row counts and, for replicated KV heads, the head dimension.
     qkv_widths: tuple[int, int, int] | None = None
     head_dim: int | None = None
+    num_q_heads: int | None = None
+    num_kv_heads: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,8 +200,14 @@ def infer_shard_spec(
     num_experts: int | None = None,
     qkv_widths: tuple[int, int, int] | None = None,
     head_dim: int | None = None,
+    num_q_heads: int | None = None,
+    num_kv_heads: int | None = None,
 ) -> TensorShardSpec:
-    """Infer a standard Megatron/TP/EP/PP :class:`TensorShardSpec` from a tensor name."""
+    """Infer a standard Megatron/TP/EP/PP :class:`TensorShardSpec` from a tensor name.
+
+    A name does not say how many heads a projection has. Pass the counts of the model's config, or
+    loading separate keys and values over several TP ranks is refused.
+    """
     match = _LAYER_RE.search(name)
     layer_id = int(match.group(1)) if match is not None else None
     if ".experts." in name or name.startswith("experts."):
@@ -196,38 +221,136 @@ def infer_shard_spec(
             layer_id=layer_id,
             qkv_widths=qkv_widths,
             head_dim=head_dim,
+            num_q_heads=num_q_heads,
+            num_kv_heads=num_kv_heads,
         )
     if name.endswith(_ROW_SUFFIXES):
         return TensorShardSpec(name=name, mode="row_parallel", layer_id=layer_id)
     return TensorShardSpec(name=name, mode=default_mode, layer_id=layer_id)
 
 
+def _rows_per_head(spec: TensorShardSpec, width: int, *, query: bool) -> int | None:
+    """Rows of one head in a component of ``width`` rows; ``None`` if ``spec`` does not say."""
+    heads = spec.num_q_heads if query else spec.num_kv_heads
+    if heads is None:
+        if spec.head_dim is None:
+            return None
+        rows = spec.head_dim
+    else:
+        rows = width // heads if heads > 0 else 0
+    gated = query and heads is not None and spec.head_dim is not None and rows == 2 * spec.head_dim
+    if (
+        rows <= 0
+        or width % rows
+        or (heads is not None and rows * heads != width)
+        or (spec.head_dim is not None and rows != spec.head_dim and not gated)
+    ):
+        raise ModelLoadError(
+            f"{spec.name}: {width} rows do not hold whole heads (head dimension {spec.head_dim}, "
+            f"{heads} {'query' if query else 'key/value'} heads)",
+            context={"parameter": spec.name},
+        )
+    return rows
+
+
+def _even_slice(
+    width: int, unit: int, spec: TensorShardSpec, tp: int, rank: int
+) -> tuple[int, int]:
+    count = width // unit
+    if count % tp:
+        raise ModelLoadError(
+            f"{spec.name}: component width {width} cannot be sharded over TP={tp}",
+            context={"parameter": spec.name},
+        )
+    return rank * (count // tp) * unit, (count // tp) * unit
+
+
+def _key_value_slice(width: int, spec: TensorShardSpec, tp: int, rank: int) -> tuple[int, int]:
+    """The KV heads of ``rank``, as :func:`partition_gqa_heads` gives them to the attention."""
+    unit = _rows_per_head(spec, width, query=False)
+    if unit is None:
+        raise ModelLoadError(
+            f"{spec.name}: dividing keys or values over TP={tp} needs num_kv_heads or head_dim",
+            context={"parameter": spec.name},
+        )
+    try:
+        part = partition_gqa_heads(
+            tp if spec.num_q_heads is None else spec.num_q_heads,
+            width // unit,
+            tp_size=tp,
+            tp_rank=rank,
+        )
+    except ValueError as exc:
+        raise ModelLoadError(f"{spec.name}: {exc}", context={"parameter": spec.name}) from exc
+    return part.kv_head_start * unit, part.local_kv_heads * unit
+
+
+def _qkv_widths(rows: int, spec: TensorShardSpec) -> tuple[int, int, int]:
+    if spec.qkv_widths is not None:
+        return spec.qkv_widths
+    if spec.num_kv_heads is None:
+        return (rows // 3, rows // 3, rows // 3)
+    if spec.head_dim is None:  # the rows left for Q may hold a gate, so they do not tell it
+        raise ModelLoadError(
+            f"{spec.name}: the widths of Q, K and V need qkv_widths, or head_dim with num_kv_heads",
+            context={"parameter": spec.name},
+        )
+    keys = spec.num_kv_heads * spec.head_dim
+    return (rows - 2 * keys, keys, keys)
+
+
 def _column_slices(rows: int, spec: TensorShardSpec, tp: int, rank: int) -> list[tuple[int, int]]:
     """Return (start, length) for each component, preserving the local fusion order."""
+    projection = spec.name.rpartition(".")[0].rpartition(".")[2]
     widths: tuple[int, ...] = (rows,)
-    if spec.name.endswith((".gate_up_proj.weight", ".gate_up_proj.bias")):
+    if projection == "gate_up_proj":
         widths = (rows // 2,) * 2
-    elif spec.name.endswith((".qkv_proj.weight", ".qkv_proj.bias")):
-        widths = spec.qkv_widths or (rows // 3,) * 3
+    elif projection == "qkv_proj":
+        widths = _qkv_widths(rows, spec)
     if sum(widths) != rows or min(widths) <= 0:
         raise ModelLoadError(f"{spec.name}: invalid component widths {widths} for {rows} rows")
+    # Equal parts need no head count: every rank then holds as much of Q as of K and V.
+    uncounted = len(set(widths)) == 1 and spec.num_kv_heads is None and spec.head_dim is None
     result: list[tuple[int, int]] = []
     offset = 0
     for i, width in enumerate(widths):
-        unit = spec.head_dim if len(widths) == 3 and spec.head_dim is not None else 1
-        if unit <= 0 or width % unit:
-            raise ModelLoadError(f"{spec.name}: invalid head dimension {unit} for width {width}")
-        heads = width // unit
-        if len(widths) == 3 and i > 0 and spec.head_dim and heads < tp and tp % heads == 0:
-            result.append((offset + (rank // (tp // heads)) * unit, unit))
-        elif heads % tp == 0:
-            result.append((offset + rank * (width // tp), width // tp))
+        fused = projection == "qkv_proj"
+        if projection == "q_proj" or (fused and i == 0):
+            unit = _rows_per_head(spec, width, query=True) or 1
+            start, size = _even_slice(width, unit, spec, tp, rank)
+        elif projection in ("k_proj", "v_proj") or (fused and not uncounted):
+            start, size = _key_value_slice(width, spec, tp, rank)
         else:
-            raise ModelLoadError(
-                f"{spec.name}: component width {width} cannot be sharded over TP={tp}"
-            )
+            start, size = _even_slice(width, 1, spec, tp, rank)
+        result.append((offset + start, size))
         offset += width
     return result
+
+
+def _tp_size(spec: TensorShardSpec, ctx: ParallelLoadContext) -> int:
+    """The ranks that divide the tensor: one unless its mode is a TP one."""
+    if spec.mode not in ("col_parallel", "row_parallel") or ctx.topology.tp_size == 1:
+        return 1
+    if ctx.tp_group is None:
+        raise ModelLoadError(
+            f"{spec.name}: is divided over TP={ctx.topology.tp_size}, but there is no TP group",
+            context={"parameter": spec.name},
+        )
+    return ctx.topology.tp_size
+
+
+def _check_groups(ctx: ParallelLoadContext) -> None:
+    """Refuse groups whose size or order is not the one of the topology, before anything is sent."""
+    for axis, group, size, rank in (
+        ("TP", ctx.tp_group, ctx.topology.tp_size, ctx.coords.tp_rank),
+        ("DP", ctx.dp_group, ctx.topology.dp_size, ctx.coords.dp_rank),
+    ):
+        if group is not None and (group.world_size, group.rank) != (size, rank):
+            raise ModelLoadError(
+                f"the {axis} group has rank {group.rank} of {group.world_size}, but the topology "
+                f"puts this process at rank {rank} of {size}",
+                context={"axis": axis},
+            )
 
 
 def _local_shape(
@@ -235,7 +358,7 @@ def _local_shape(
     spec: TensorShardSpec,
     ctx: ParallelLoadContext,
 ) -> tuple[int, ...]:
-    tp = ctx.topology.tp_size if ctx.tp_group is not None else 1
+    tp = _tp_size(spec, ctx)
     if spec.mode == "col_parallel" and tp > 1:
         if not full_shape:
             raise ModelLoadError(f"{spec.name}: expected a column axis")
@@ -314,6 +437,7 @@ def collective_load_safetensors(
     TP weight slices, and EP expert slices, while reading each file stripe at most once
     across the participating ranks.
     """
+    _check_groups(ctx)
     manifest = WeightManifest.from_directory(source_dir)
     target_device = torch.device(device)
     target_torch_dtype = cast(
