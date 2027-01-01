@@ -892,6 +892,50 @@ AYAKA_API int32_t ayaka_gdn_conv_commit(
     void* stream
 );
 
+/* The causal convolution of a prefill step, with SiLU, and the last inputs of every request to conv_state.
+ * x, weight [conv_dim, taps], bias [conv_dim] (may be NULL), conv_state [slots, conv_dim, taps] and out share dtype
+ * BF16 or FP16; taps is 2 to 4. Returns -2 for anything else. */
+AYAKA_API int32_t ayaka_gdn_conv_prefill(
+    const void* x,
+    const void* weight,
+    const void* bias,
+    void* conv_state,
+    const int32_t* state_slots,
+    const int32_t* cu_seqlens,
+    void* out,
+    int32_t rows,
+    int32_t batch,
+    int32_t conv_dim,
+    int32_t taps,
+    int32_t dtype,
+    void* stream
+);
+
+/* The delta rule over the rows of a prefill step, in order, with the FP32 state in registers.
+ * q and k [rows, num_k_heads, k_dim], v and out [rows, num_v_heads, v_dim] in BF16 or FP16, g (log decay) and beta
+ * [rows, num_v_heads] in FP32, ssm_state [slots, num_v_heads, k_dim, v_dim]. k_dim is 32, 64, 128 or 256 and v_dim a
+ * multiple of 8. Returns -2 for anything else. */
+AYAKA_API int32_t ayaka_gdn_delta_prefill(
+    const void* q,
+    const void* k,
+    const void* v,
+    const float* g,
+    const float* beta,
+    float* ssm_state,
+    const int32_t* state_slots,
+    const int32_t* cu_seqlens,
+    void* out,
+    int32_t batch,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t k_dim,
+    int32_t v_dim,
+    float scale,
+    int32_t use_qk_l2norm,
+    int32_t dtype,
+    void* stream
+);
+
 /* L3 NVMe Direct I/O (Windows 11 IoRing / Win10 Overlapped / Linux io_uring & O_DIRECT)
  * and consumer OS Large-Page capability probe.
  */
