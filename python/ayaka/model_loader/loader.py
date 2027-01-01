@@ -40,7 +40,7 @@ import torch
 
 from ayaka.configs.model import ModelConfig
 from ayaka.configs.model_source import RequestFormat
-from ayaka.core.errors import ModelLoadError
+from ayaka.core.errors import ModelLoadError, UnsupportedFeatureError
 from ayaka.layers.rope import RotaryEmbedding
 from ayaka.model_loader.aypk_builder import TeePackWriter
 from ayaka.model_loader.packer import (
@@ -554,7 +554,7 @@ def load_model(
                     fsync=False,
                     expert_slab=True,
                 )
-            except OSError as exc:
+            except (OSError, UnsupportedFeatureError) as exc:
                 logger.warning("could not start AYPK01 Tee-Pack %s: %s", pack_path, exc)
         try:
             _stream(

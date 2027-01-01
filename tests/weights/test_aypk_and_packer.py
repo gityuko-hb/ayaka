@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import hashlib
 import json
+import os
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -662,3 +663,31 @@ def test_corrupt_pack_fallback_rebuilds_via_on_meta(
     assert calls == 2
     del model
     gc.collect()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("residency", ["resident", "mmap"])
+def test_a_pack_replaced_after_its_header_was_read_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, residency: Any
+) -> None:
+    """The bytes have to come from the file whose table was checked, whatever ``pack_verify`` is."""
+    monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
+    ckpt = write_tiny_gpt2(tmp_path / "tiny_gpt2").directory
+    dev = DeviceConfig(device="cpu", dtype=DType.FP32, backends=("torch",))
+    path = pack_checkpoint(ckpt, compute_dtype=DType.FP32, fsync=False).output_path
+    other = tmp_path / "other.ayaka"
+    other.write_bytes(path.read_bytes())
+    before = path.stat().st_mtime_ns
+    os.utime(other, ns=(before, before + 10**9))
+    read_header = AypkFile.__init__
+
+    def replaced_after(self: AypkFile, *args: Any, **kwargs: Any) -> None:
+        read_header(self, *args, **kwargs)
+        if other.exists():
+            other.replace(path)
+
+    monkeypatch.setattr(AypkFile, "__init__", replaced_after)
+    source = ModelSourceConfig(str(ckpt), offline=True, pack_cache="require", pack_verify="header")
+    with pytest.raises(ModelLoadError, match="changed"):
+        load_model(source, dev, weight_residency=residency)
+    assert load_model(source, dev, weight_residency=residency) is not None

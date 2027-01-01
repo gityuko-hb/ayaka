@@ -22,6 +22,7 @@ from __future__ import annotations
 import contextlib
 import math
 import re
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
@@ -30,17 +31,19 @@ import torch
 
 from ayaka.core.errors import ModelLoadError
 from ayaka.model_loader.loader import resolve_direct_io
+from ayaka.utils.dtypes import DType
 from ayaka.utils.shard_file import ShardFile
 from ayaka.weights.aypk import AYPK_LAYOUT_EXPERT_SLAB, AypkFile
 from ayaka.weights.manifest import WeightManifest
+from ayaka.weights.stripes import STRIPE_BYTES
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from typing import Protocol
 
-    from ayaka.configs.model_source import DirectIoMode
+    from ayaka.configs.model_source import DirectIoMode, PackVerifyMode
     from ayaka.ops.collectives import CollectiveOps
-    from ayaka.utils.dtypes import DType
+    from ayaka.weights.aypk import AypkTensorEntry
 
     class _Topology(Protocol):
         @property
@@ -115,12 +118,17 @@ class TensorShardSpec:
 
 @dataclass(frozen=True, slots=True)
 class CollectiveLoadStats:
-    """Accounting of bytes read from disk and tensors loaded/received by this rank."""
+    """Accounting of bytes read from disk and tensors loaded/received by this rank.
+
+    ``bytes_read`` counts what the rank keeps or sends on. ``bytes_read_to_verify`` counts what it
+    read besides, only because a checksum covers it.
+    """
 
     bytes_read: int
     tensors_loaded: int
     tensors_received: int
     tensors_skipped_pp: int
+    bytes_read_to_verify: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -450,16 +458,63 @@ def collective_load_safetensors(
     )
 
 
+def _read_slab_slice(
+    file: ShardFile, entry: AypkTensorEntry, start: int, stop: int, *, verify: bool
+) -> tuple[torch.Tensor, int]:
+    """Bytes ``[start, stop)`` of ``entry``, and how many others were read for its checksum.
+
+    The checksum covers the whole entry, so ``verify`` reads the whole entry: the slice into its
+    own memory, the rest through one small buffer. What is checked is what is returned.
+    """
+    kept = torch.empty(stop - start, dtype=torch.uint8)
+    spans = [(start, stop)]
+    if verify:
+        spans = [(0, start), (start, stop), (stop, entry.nbytes)]
+    others = entry.nbytes - kept.numel() if verify else 0
+    scratch = torch.empty(min(STRIPE_BYTES, others), dtype=torch.uint8)
+    checksum = 0
+    for first, last in spans:
+        for at in range(first, last, STRIPE_BYTES):
+            count = min(STRIPE_BYTES, last - at)
+            own = first == start and last == stop
+            piece = kept[at - start : at - start + count] if own else scratch[:count]
+            view = memoryview(piece.numpy())
+            try:
+                file.read_into(view, entry.offset + at)
+            except OSError as exc:
+                raise ModelLoadError(
+                    f"{file.path}: cannot read {count} bytes of {entry.name}: {exc}",
+                    context={"path": str(file.path), "parameter": entry.name},
+                ) from exc
+            if verify:
+                checksum = zlib.crc32(view, checksum)
+    if verify and checksum != entry.crc32:
+        raise ModelLoadError(
+            f"{file.path}: the bytes of {entry.name} do not match their checksum",
+            context={"path": str(file.path), "parameter": entry.name},
+        )
+    return kept, others
+
+
 def collective_load_aypk_expert_slabs(
     aypk_path: str | Path,
     ctx: ParallelLoadContext,
     *,
+    pack_verify: PackVerifyMode = "auto",
     direct_io: DirectIoMode = "auto",
 ) -> tuple[dict[str, torch.Tensor], CollectiveLoadStats]:
-    """Read each rank's ``[e_start, e_end)`` expert slice from ``AYPK_LAYOUT_EXPERT_SLAB``.
+    """Keep each rank's ``[e_start, e_end)`` expert slice of every ``AYPK_LAYOUT_EXPERT_SLAB``.
 
-    Combines PP layer filtering with EP byte-range slicing so each rank reads strictly
-    ``1 / (pp_size * ep_size)`` of the MoE slabs with zero communication and zero wasted bytes.
+    Combines PP layer filtering with EP byte-range slicing, without communication. A pack stores
+    one checksum per slab, so a rank reads the other experts of its layers too, to check it, and
+    refuses a slab that is broken anywhere. ``pack_verify="header"`` skips that, and the rank then
+    reads only ``1 / (pp_size * ep_size)`` of the slabs. A pack without checksums is not checked.
+
+    This compares no slab layout with a model (``expert_slab_spec``): the caller has to.
+
+    Raises:
+        ModelLoadError: If an entry is no ``uint8`` matrix of experts, its experts do not divide
+            over the ranks, its bytes do not match their checksum, or the file changed.
     """
     path = Path(aypk_path)
     with AypkFile(path) as aypk:
@@ -467,9 +522,9 @@ def collective_load_aypk_expert_slabs(
             (e for e in aypk.tensors.values() if e.layout == AYPK_LAYOUT_EXPERT_SLAB),
             key=lambda e: e.offset,
         )
-        file_size = aypk.size
+    verify = pack_verify != "header" and aypk.has_checksums
 
-    owned: list[tuple[int | None, str, int, int, int, int]] = []
+    owned: list[tuple[AypkTensorEntry, int, int]] = []
     skipped_pp = 0
     for entry in slab_entries:
         match = _LAYER_RE.search(entry.name)
@@ -477,31 +532,40 @@ def collective_load_aypk_expert_slabs(
         if not ctx.owns_layer(layer_id, entry.name):
             skipped_pp += 1
             continue
-        if len(entry.shape) != 2:
+        if len(entry.shape) != 2 or entry.dtype is not DType.UINT8:
             raise ModelLoadError(
-                f"{path}: AYPK_LAYOUT_EXPERT_SLAB entry {entry.name!r} expected 2D shape, "
-                f"got {list(entry.shape)}"
+                f"{path}: expert slab {entry.name!r} must be a uint8 matrix, got "
+                f"{entry.dtype.label} {list(entry.shape)}",
+                context={"path": str(path), "parameter": entry.name},
             )
-        num_e, slab_bytes = int(entry.shape[0]), int(entry.shape[1])
-        e_start, e_end = ctx.ep_expert_range(num_e)
-        owned.append((layer_id, entry.name, entry.offset, slab_bytes, e_start, e_end))
+        owned.append((entry, *ctx.ep_expert_range(entry.shape[0])))
 
-    total_bytes = sum((e_end - e_start) * sb for _, _, _, sb, e_start, e_end in owned)
+    total_bytes = sum(
+        entry.nbytes if verify else (stop - start) * entry.shape[1] for entry, start, stop in owned
+    )
     use_direct, drop_cache = resolve_direct_io(direct_io, total_bytes)
     result: dict[str, torch.Tensor] = {}
-    bytes_read = 0
-    with ShardFile(path, size=file_size, direct=use_direct, drop_cache=drop_cache) as sf:
-        for _layer_id, name, base_off, slab_bytes, e_start, e_end in owned:
-            local_e = e_end - e_start
-            nbytes = local_e * slab_bytes
-            slab = torch.empty((local_e, slab_bytes), dtype=torch.uint8)
-            sf.read_into(memoryview(slab.reshape(-1).numpy()), base_off + e_start * slab_bytes)
-            result[name] = slab
-            bytes_read += nbytes
+    bytes_read = to_verify = 0
+    with ShardFile(
+        path,
+        size=aypk.size,
+        mtime_ns=aypk.mtime_ns,
+        direct=use_direct,
+        drop_cache=drop_cache,
+    ) as file:
+        for entry, start, stop in owned:
+            slab_bytes = entry.shape[1]
+            kept, others = _read_slab_slice(
+                file, entry, start * slab_bytes, stop * slab_bytes, verify=verify
+            )
+            result[entry.name] = kept.view(stop - start, slab_bytes)
+            bytes_read += kept.numel()
+            to_verify += others
 
     return result, CollectiveLoadStats(
         bytes_read=bytes_read,
         tensors_loaded=len(result),
         tensors_received=0,
         tensors_skipped_pp=skipped_pp,
+        bytes_read_to_verify=to_verify,
     )
