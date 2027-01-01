@@ -33,7 +33,12 @@ from ayaka.entrypoints.render.reasoning import ThinkingRequest, parse_reasoning_
 from ayaka.entrypoints.server.openai.prediction import parse_prediction
 from ayaka.entrypoints.wire.policy import apply_policy
 from ayaka.entrypoints.wire.reader import JsonObject, SamplingFields
-from ayaka.entrypoints.wire.sampling import read_priority, read_sampling
+from ayaka.entrypoints.wire.sampling import (
+    LatencyFields,
+    read_latency,
+    read_priority,
+    read_sampling,
+)
 from ayaka.multimodal.png import decode_data_url_image
 
 if TYPE_CHECKING:
@@ -138,6 +143,7 @@ class ChatRequest:
     named_tool_choice: bool = False
     prediction: str | None = None
     priority: int = 0
+    latency: LatencyFields = dataclasses.field(default_factory=LatencyFields)
 
 
 def parse_chat_request(body: JsonObject) -> ChatRequest:
@@ -267,6 +273,7 @@ def parse_chat_request(body: JsonObject) -> ChatRequest:
         named_tool_choice=choice not in ("auto", "required"),
         prediction=parse_prediction(body.child("prediction")),
         priority=read_priority(body),
+        latency=read_latency(body),
     )
 
 
@@ -533,6 +540,7 @@ class CompletionRequest:
         stream: Whether to answer with server-sent events.
         include_usage: Whether a stream ends with a usage chunk.
         priority: The queue priority.
+        latency: The first-token target and the time limit.
     """
 
     model: str | None
@@ -545,6 +553,7 @@ class CompletionRequest:
     stream: bool
     include_usage: bool
     priority: int = 0
+    latency: LatencyFields = dataclasses.field(default_factory=LatencyFields)
 
 
 def parse_completion_request(body: JsonObject) -> CompletionRequest:
@@ -582,6 +591,7 @@ def parse_completion_request(body: JsonObject) -> CompletionRequest:
         stream=stream,
         include_usage=_stream_options(body),
         priority=read_priority(body),
+        latency=read_latency(body),
     )
 
 

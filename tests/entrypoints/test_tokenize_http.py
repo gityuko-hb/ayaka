@@ -189,15 +189,18 @@ class TestPriority:
             ("/v1/completions", {"prompt": "hello"}),
             ("/v1/responses", {"input": "hello"}),
             ("/v1/messages", {"messages": _USER, "max_tokens": 4}),
+            ("/generate", {"prompt": "hello"}),
         ],
     )
-    def test_the_priority_reaches_the_engine(
+    def test_the_priority_and_the_time_limits_reach_the_engine(
         self, checkpoint: TinyCheckpoint, path: str, payload: dict[str, object]
     ) -> None:
         async def body(client: Client, _: Serving, llm: Any) -> None:
-            response = await client.post(path, json={**payload, "priority": 7})
+            extra = {"priority": 7, "ttft_slo_ms": 1500, "timeout_s": 60.5}
+            response = await client.post(path, json={**payload, **extra})
             assert response.status == 200, await response.text()
-            assert [request.priority for request in llm.requests] == [7]
+            [request] = llm.requests
+            assert (request.priority, request.ttft_slo_ms, request.timeout_s) == (7, 1500.0, 60.5)
 
         _run(checkpoint, body, scripts=[script("ok")])
 

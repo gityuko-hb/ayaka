@@ -1049,6 +1049,48 @@ class KVCacheManager:
             return self._external.cached_prefix_blocks(token_ids, salt)
         return len(self._prefix_block_ids(token_ids, salt))
 
+    def cached_prefix_tokens(self, token_ids: Sequence[TokenId], salt: str | None = None) -> int:
+        """Tokens a request with this prompt would not have to compute if it ran now.
+
+        Blocks in VRAM, host RAM and on disk all count, and at least one token is always left to
+        compute. Hashing stops soon after the first block no tier holds, so a prompt nothing
+        shares costs a few hashes whatever its length. With SealKV or recurrent state, whose
+        restores depend on more than the blocks, only what is in VRAM counts.
+        """
+        prefix = self._prefix
+        size = self._block_size
+        limit = max(len(token_ids) - 1, 0) // size
+        if prefix is None or limit == 0:
+            return 0
+        if self._external is not None:
+            return min(self._external.cached_prefix_blocks(token_ids, salt), limit) * size
+        if self._sealkv is not None or self._state_slots is not None:
+            match = self.match_prefix(token_ids, salt)
+            return 0 if match is None else match.num_tokens
+        host = self._host_store if self._storage_pools is not None else None
+        disk = self._disk if self._storage_pools is not None else None
+        parent = prefix.root(salt)
+        found = 0
+        window = 8
+        while found < limit:
+            stop = min(found + window, limit)
+            digests = prefix.digests(
+                parent, token_ids[found * size : stop * size + prefix.lookahead]
+            )
+            if not digests:
+                break
+            for digest in digests:
+                if not (
+                    all(pool.lookup(digest) is not None for pool in self._pools)
+                    or (host is not None and host.has(digest))
+                    or (disk is not None and disk.has(digest))
+                ):
+                    return found * size
+                found += 1
+            parent = digests[-1]
+            window = min(window * 2, 512)
+        return found * size
+
     def pin_prefix(self, token_ids: Sequence[TokenId], salt: str | None = None) -> int:
         """Pin every currently cached prefix block of ``token_ids`` in VRAM."""
         self.require_local_ledger("pin_prefix")

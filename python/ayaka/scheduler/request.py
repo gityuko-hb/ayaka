@@ -122,6 +122,10 @@ class Request:
         priority: Higher runs first under the ``priority`` policy.
         arrival: Clock reading when the scheduler accepted the request.
         deadline: Absolute clock reading after which the request times out, or ``None``.
+        ttft_target: Absolute clock reading by which the caller wants the first token, or
+            ``None``. It orders the queue under ``slo_slack`` and ends nothing when it passes.
+        prefill_seconds: Estimated prefill time of what the prefix cache did not hold when the
+            request was queued; ``None`` when the engine had measured nothing yet.
         output: Tokens emitted so far, the pending one included.
         row: The request's row in the block table and in the batch; ``-1`` until it runs. It is
             kept until the request finishes, so a request keeps its row between steps.
@@ -149,6 +153,8 @@ class Request:
     priority: int = 0
     arrival: float = 0.0
     deadline: float | None = None
+    ttft_target: float | None = None
+    prefill_seconds: float | None = None
     output: list[TokenId] = field(default_factory=list[int])
     row: int = -1
     computed: int = 0
@@ -184,7 +190,13 @@ class Request:
         deadline: float | None = None,
         blocked_on: RequestId | None = None,
     ) -> Request:
-        """Start tracking a request that passed admission."""
+        """Start tracking a request that passed admission.
+
+        ``deadline`` defaults to the request's own ``timeout_s``, counted from ``arrival``.
+        """
+        if deadline is None and request.timeout_s is not None:
+            deadline = arrival + request.timeout_s
+        target = request.ttft_slo_ms
         return cls(
             request_id=request.request_id,
             prompt=request.prompt_token_ids,
@@ -192,6 +204,7 @@ class Request:
             priority=request.priority,
             arrival=arrival,
             deadline=deadline,
+            ttft_target=None if target is None else arrival + target / 1000.0,
             cache_salt=_with_image_salt(request.cache_salt, request.images),
             prefix_cache=request.prefix_cache,
             sequence_index=request.sequence_index,

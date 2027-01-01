@@ -72,6 +72,7 @@ from ayaka.scheduler.preemption import select_victim
 from ayaka.scheduler.queue import RequestQueue, resolve_policy
 from ayaka.scheduler.request import Request, RequestEvent, RequestStatus
 from ayaka.scheduler.roster import InFlight, Roster, timeout_error
+from ayaka.scheduler.slo_admission import OnlineLatencyModel
 from ayaka.scheduler.stats import SchedulerStats
 from ayaka.scheduler.step import placeholder_token
 from ayaka.utils.validation import require_int
@@ -187,6 +188,7 @@ class Scheduler:
         # The minimal step that ran out of memory once and is retried before it fails.
         self._oom_retried: tuple[RequestId, ...] | None = None
         self._stats: SchedulerStats | None = None
+        self._latency = OnlineLatencyModel()
 
     # -- reading ---------------------------------------------------------------------------
 
@@ -194,6 +196,11 @@ class Scheduler:
     def max_running(self) -> int:
         """Most requests that run at once: the config limit, capped by the block table rows."""
         return self._max_running
+
+    @property
+    def latency(self) -> OnlineLatencyModel:
+        """The measured step costs; the engine feeds it, and ``slo_slack`` reads it."""
+        return self._latency
 
     @property
     def token_budget(self) -> int:
@@ -271,7 +278,8 @@ class Scheduler:
 
         Args:
             request: A validated, tokenized request.
-            deadline: Absolute clock reading after which the request times out, or ``None``.
+            deadline: Absolute clock reading after which the request times out; ``None`` for the
+                request's own ``timeout_s``, if it has one.
             blocked_on: A sibling queued before this request (a sequence of the same ``n > 1``
                 parent); this request is not admitted while that one is waiting or prefilling,
                 so it can attach the shared prompt from the prefix cache.
@@ -293,6 +301,13 @@ class Scheduler:
         live = Request.from_tokenized(
             request, arrival=self._clock(), deadline=deadline, blocked_on=blocked_on
         )
+        if self._config.policy == "slo_slack" and self._latency.prefill_samples:
+            cached = (
+                self._kv.cached_prefix_tokens(live.prompt, live.cache_salt)
+                if live.prefix_cache
+                else 0
+            )
+            live.prefill_seconds = self._latency.prefill_seconds(live.prompt_length - cached)
         self._roster.add(live)
         self._queue.push(live)
 

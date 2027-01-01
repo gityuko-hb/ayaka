@@ -24,6 +24,8 @@ if TYPE_CHECKING:
     from ayaka.entrypoints.wire.sampling import (
         ENDPOINT_SAMPLING,
         EXTENSION_FIELDS,
+        LatencyFields,
+        read_latency,
         read_priority,
         read_sampling,
     )
@@ -35,8 +37,10 @@ __all__ = [
     "EndpointPolicy",
     "FieldRule",
     "JsonObject",
+    "LatencyFields",
     "Rule",
     "apply_policy",
+    "read_latency",
     "read_priority",
     "read_sampling",
     "sampling_params",
@@ -53,7 +57,14 @@ _EXPORTS = {
         "wire_reference",
     ),
     "reader": ("JsonObject", "sampling_params"),
-    "sampling": ("ENDPOINT_SAMPLING", "EXTENSION_FIELDS", "read_priority", "read_sampling"),
+    "sampling": (
+        "ENDPOINT_SAMPLING",
+        "EXTENSION_FIELDS",
+        "LatencyFields",
+        "read_latency",
+        "read_priority",
+        "read_sampling",
+    ),
 }
 
 __getattr__, __dir__ = build_lazy_exports(__name__, _EXPORTS, globals())

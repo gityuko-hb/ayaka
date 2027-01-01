@@ -11,6 +11,10 @@
 
 ### Added
 
+- `ttft_slo_ms` and `timeout_s` on every generation endpoint, on `GenerateRequest` and over gRPC. The first is a target:
+  with `--scheduling-policy slo_slack` it orders the queue, using the prefill speed the engine measured and what the
+  prefix cache already holds. The second ends the request with a timeout. That policy had no effect beyond `priority`
+  before, because nothing could give a request a deadline; it now always runs on the Python scheduler.
 - `--pruned-head` (`DeviceConfig.pruned_head`, off by default): the CUDA graph that decodes one greedy request reads a
   4-bit index of a BF16 output head, and in full only the rows that could still win. The token is the one the dense
   head gives. The index takes a little more than a quarter of the head, and the memory plan counts it.

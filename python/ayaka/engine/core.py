@@ -158,6 +158,8 @@ class EngineCore:
         # Rows and start of the prefill chunks whose GPU work no step has waited for yet.
         self._prefill_rows = 0
         self._prefill_since = 0.0
+        # When the last answer came back: a step launched before then waited for the one ahead.
+        self._answered_at = 0.0
         self._async_scheduling = async_scheduling
         # The decode step launched ahead and not read yet, and when it was launched.
         self._launched: LaunchedStep | None = None
@@ -638,7 +640,7 @@ class EngineCore:
             return self._overlap(runner.launch(step), started, schedule_seconds, outputs)
         answer = runner.execute(step)
         seconds = self._clock() - started
-        self._note_prefill(step, seconds, failed=answer.error is not None)
+        self._note_step(step, seconds, failed=answer.error is not None)
         if answer.error is not None and answer.error.code == "out_of_memory":
             scheduler.recover_from_oom(answer.error)
             self._record_iteration(scheduler.take_stats(), seconds)
@@ -688,6 +690,7 @@ class EngineCore:
                 ahead = runner.launch(following)
         answer = runner.collect(launched)
         seconds = self._clock() - started
+        self._note_step(launched.step, seconds, failed=answer.error is not None)
         if answer.error is not None:
             if ahead is not None:
                 runner.collect(ahead)
@@ -789,25 +792,31 @@ class EngineCore:
         answer = self.runner.resolve(pending)
         return self._apply_answer(answer, self._clock() - started, step=pending.step)
 
-    def _note_prefill(self, step: StepInput, seconds: float, *, failed: bool) -> None:
-        """Tell the disk cache how fast a prefill is; it restores only what is slower to compute.
+    def _note_step(self, step: StepInput, seconds: float, *, failed: bool) -> None:
+        """Tell the scheduler, and the disk cache if there is one, what a step cost.
 
         A chunk that ends no prompt samples nothing, so its step returns before the GPU is done.
-        The time of a run of chunks is only known at the one that does.
+        The time of a run of chunks is only known at the one that does, and a decode step that
+        follows an unfinished run is not measured: it waited for those chunks too. A step
+        launched behind another one is counted from the answer of that one.
         """
-        disk = self._kv.disk_prefix
-        if disk is None:
-            return
+        now = self._clock()
+        began = max(now - seconds, self._answered_at)
+        self._answered_at = now
         if failed or step.mode is not ForwardMode.PREFILL:
+            if not (failed or self._prefill_rows) and step.mode is not ForwardMode.MIXED:
+                self._scheduler.latency.observe_decode(now - began)
             self._prefill_rows = 0
             return
-        now = self._clock()
         if not self._prefill_rows:
-            self._prefill_since = now - seconds
+            self._prefill_since = began
         self._prefill_rows += step.num_rows
         if any(step.need_logits):
-            if self._prefill_rows >= 64:
-                disk.record_prefill_rate(self._prefill_rows, now - self._prefill_since)
+            elapsed = now - self._prefill_since
+            self._scheduler.latency.observe_prefill(self._prefill_rows, elapsed)
+            disk = self._kv.disk_prefix
+            if disk is not None and self._prefill_rows >= 64:
+                disk.record_prefill_rate(self._prefill_rows, elapsed)
             self._prefill_rows = 0
 
     def _apply_answer(
@@ -815,7 +824,7 @@ class EngineCore:
     ) -> list[RequestOutput]:
         scheduler = self._scheduler
         if step is not None:
-            self._note_prefill(step, seconds, failed=answer.error is not None)
+            self._note_step(step, seconds, failed=answer.error is not None)
         if answer.error is not None and answer.error.code == "out_of_memory":
             while self._pending:
                 later, _ = self._pending.popleft()
