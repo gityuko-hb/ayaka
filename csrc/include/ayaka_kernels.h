@@ -313,6 +313,47 @@ AYAKA_API int32_t ayaka_paged_decode_splitkv_ex(
     void* stream
 );
 
+/* Decode attention whose result does not depend on the batch. The tokens of a request are cut into at most
+ * AYAKA_DECODE_SEGMENTS segments by its own length, and `pieces` blocks for each group of query heads share them.
+ * ayaka_paged_decode_pieces chooses `pieces` for the current GPU and contexts of up to max_tokens.
+ *
+ * More than one piece needs `counters`, batch * num_heads zeros that are zero again afterwards, and `partials`, room
+ * for batch * num_heads * AYAKA_DECODE_SEGMENTS * (head_dim + 2) floats. q is BF16 or FP16 with heads of 64, 128 or 256
+ * channels; both functions return -2 for anything else. */
+#define AYAKA_DECODE_SEGMENTS 32
+
+AYAKA_API int32_t ayaka_paged_decode_pieces(
+    int32_t batch, int32_t num_heads, int32_t num_kv_heads, int32_t head_dim, int32_t dtype, int32_t is_fp8_cache,
+    int64_t max_tokens
+);
+
+AYAKA_API int32_t ayaka_paged_decode_segments(
+    const void* q,
+    const void* k_cache,
+    const void* v_cache,
+    const int32_t* block_table,
+    const int32_t* kv_lengths,
+    const float* sinks,
+    float* partials,
+    int32_t* counters,
+    void* out,
+    int32_t batch,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t block_size,
+    int32_t max_blocks,
+    int32_t pieces,
+    int32_t layout,
+    int32_t dtype,
+    int32_t is_fp8_cache,
+    float scale,
+    float k_scale,
+    float v_scale,
+    int32_t window_size,
+    void* stream
+);
+
 /* Unified ragged PagedAttention for PREFILL, VERIFY, and MIXED steps.
  * q:              [total_rows, num_heads, head_dim] in dtype
  * k_cache, v_cache: paged KV buffers

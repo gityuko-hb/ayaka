@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import torch
 
-__all__ = ["clear_split_workspaces", "counter_workspace", "split_workspace"]
+__all__ = ["clear_split_workspaces", "counter_workspace", "scratch_workspace", "split_workspace"]
 
 #: Per device index, stream handle and use. The counters come first and the sums after them, so two
 #: uses with a different number of counters cannot share the memory.
@@ -18,6 +18,8 @@ _split_workspaces: dict[tuple[int, int, str], torch.Tensor] = {}
 #: Every entry holds ONLY self-resetting atomic counters (never overwritten with partial sums),
 #: so a pre-allocated buffer can be reused inside CUDA Graph capture with zero cudaMemsetAsync.
 _counter_workspaces: dict[tuple[int, int], torch.Tensor] = {}
+#: Float buffers per (device index, stream handle) for sums that one launch leaves for itself.
+_scratch_workspaces: dict[tuple[int, int], torch.Tensor] = {}
 #: Replaced buffers kept alive so previously captured CUDA Graphs never hit use-after-free.
 _retired_workspaces: list[torch.Tensor] = []
 
@@ -26,6 +28,7 @@ def clear_split_workspaces() -> None:
     """Release the scratch memory. Work that is still queued on its stream keeps it valid."""
     _split_workspaces.clear()
     _counter_workspaces.clear()
+    _scratch_workspaces.clear()
     _retired_workspaces.clear()
 
 
@@ -48,6 +51,24 @@ def counter_workspace(device: torch.device, stream: int, count: int) -> torch.Te
     alloc = max(count, 256)
     fresh = torch.zeros((alloc,), dtype=torch.int32, device=device)
     _counter_workspaces[key] = fresh
+    return fresh
+
+
+def scratch_workspace(device: torch.device, stream: int, count: int) -> torch.Tensor:
+    """At least ``count`` ``float32`` values for ``stream``; what is in them is left over.
+
+    Kept like :func:`counter_workspace`, so a graph uses the memory of the eager steps before it.
+    """
+    key = (device.index, stream)
+    found = _scratch_workspaces.get(key)
+    if found is not None and found.numel() >= count:
+        return found
+    fresh = torch.empty((count,), dtype=torch.float32, device=device)
+    if torch.cuda.is_current_stream_capturing():
+        return fresh
+    if found is not None:
+        _retired_workspaces.append(found)
+    _scratch_workspaces[key] = fresh
     return fresh
 
 

@@ -61,6 +61,7 @@ __all__ = [
     "gdn_decode_fused",
     "gdn_delta_prefill",
     "gdn_verify_factor",
+    "has_decode_segments",
     "has_gdn_decode_fused",
     "has_gdn_verify",
     "has_inkling_moe",
@@ -85,6 +86,7 @@ __all__ = [
     "nvfp4_gemm",
     "nvfp4_indexed_moe",
     "nvfp4_inkling_moe",
+    "paged_decode_segments",
     "paged_decode_splitkv",
     "paged_ragged_attention",
     "post_combine_rmsnorm",
@@ -130,8 +132,10 @@ _DTYPE_BF16: Final[int] = 0
 _DTYPE_FP16: Final[int] = 1
 _DTYPE_FP32: Final[int] = 2
 
-#: What the GDN prefill kernels return for shapes and types they have no code for.
+#: What a kernel returns for shapes and types it has no code for.
 _UNSUPPORTED: Final[int] = -2
+#: ``AYAKA_DECODE_SEGMENTS``: the most segments the tokens of a request are cut into.
+_DECODE_SEGMENTS: Final[int] = 32
 
 _LAYOUT_NHD: Final[int] = 0
 _LAYOUT_HND: Final[int] = 1
@@ -313,6 +317,14 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
             [c_vp] * 11 + [c_i32] * 10 + [c_f32] * 3 + [c_i32, c_vp]
         )
         lib.ayaka_paged_decode_splitkv_ex.restype = c_i32
+
+    if hasattr(lib, "ayaka_paged_decode_segments"):
+        lib.ayaka_paged_decode_pieces.argtypes = [*([c_i32] * 6), ctypes.c_int64]
+        lib.ayaka_paged_decode_pieces.restype = c_i32
+        lib.ayaka_paged_decode_segments.argtypes = (
+            [c_vp] * 9 + [c_i32] * 10 + [c_f32] * 3 + [c_i32, c_vp]
+        )
+        lib.ayaka_paged_decode_segments.restype = c_i32
 
     lib.ayaka_paged_ragged_attention.argtypes = [
         c_vp,
@@ -1501,6 +1513,106 @@ def _decode_split_counters(q: Tensor, stream: int, count: int) -> Tensor:
     from ayaka.ops.backends.cuda._workspaces import counter_workspace
 
     return counter_workspace(q.device, stream, count)
+
+
+def has_decode_segments() -> bool:
+    """Whether decode attention gives a request the same bits in a batch of any size."""
+    lib = _load_library()
+    return lib is not None and hasattr(lib, "ayaka_paged_decode_segments")
+
+
+#: How many blocks share the segments of a request, by everything that decides it. Asking costs more
+#: than the launch of a small kernel.
+_decode_pieces: dict[tuple[int, ...], int] = {}
+
+
+def paged_decode_segments(
+    q: Tensor,
+    k_cache: Tensor,
+    v_cache: Tensor,
+    block_table: Tensor,
+    kv_lengths: Tensor,
+    out: Tensor,
+    *,
+    block_size: int,
+    layout: KVLayoutKind,
+    is_fp8: bool,
+    scale: float,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    window: int | None = None,
+    sinks: Tensor | None = None,
+    pieces: int | None = None,
+) -> bool:
+    """Attend one row per request; the result of a request depends on nothing else in the batch.
+
+    ``pieces`` is the number of blocks that share the tokens of a request and a group of its heads.
+    It changes the speed and no bit of the result; by default the library chooses it.
+
+    Returns:
+        ``False``, with nothing done, if the library or the kernel does not cover these inputs.
+    """
+    from ayaka.ops.backends.cuda._workspaces import counter_workspace, scratch_workspace
+
+    lib = _require_lib()
+    if not hasattr(lib, "ayaka_paged_decode_segments"):
+        return False
+    batch, num_heads, head_dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
+    num_kv_heads = int(k_cache.shape[2] if layout is KVLayoutKind.NHD else k_cache.shape[1])
+    dtype = _dtype_code(q)
+    room = int(block_table.shape[1]) * block_size
+    shape = (batch, num_heads, num_kv_heads, head_dim, dtype, int(is_fp8), room)
+    if pieces is None:
+        key = (id(lib), int(q.device.index or 0), *shape)
+        known = _decode_pieces.get(key)
+        if known is None:
+            known = _decode_pieces[key] = int(lib.ayaka_paged_decode_pieces(*shape))
+        pieces = known
+    if pieces < 1:
+        return False
+    stream = _current_stream_ptr(q)
+    # Held until the launch: during a capture nothing else keeps them, and the second would get the
+    # memory of the first.
+    partials: Tensor | None = None
+    counters: Tensor | None = None
+    if pieces > 1:
+        count = batch * num_heads
+        counters = counter_workspace(q.device, stream, count)
+        size = count * _DECODE_SEGMENTS * (head_dim + 2)
+        partials = scratch_workspace(q.device, stream, size)
+    rc = int(
+        lib.ayaka_paged_decode_segments(
+            q.data_ptr(),
+            k_cache.data_ptr(),
+            v_cache.data_ptr(),
+            block_table.data_ptr(),
+            kv_lengths.data_ptr(),
+            None if sinks is None else sinks.data_ptr(),
+            None if partials is None else partials.data_ptr(),
+            None if counters is None else counters.data_ptr(),
+            out.data_ptr(),
+            batch,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            int(block_size),
+            int(block_table.shape[1]),
+            pieces,
+            _LAYOUT_NHD if layout is KVLayoutKind.NHD else _LAYOUT_HND,
+            dtype,
+            int(is_fp8),
+            float(scale),
+            float(k_scale),
+            float(v_scale),
+            0 if window is None else int(window),
+            stream,
+        )
+    )
+    if rc == _UNSUPPORTED:
+        return False
+    if rc != 0:
+        raise BackendError(f"ayaka_paged_decode_segments failed with status {rc}")
+    return True
 
 
 def paged_decode_splitkv(

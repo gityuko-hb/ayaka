@@ -9,11 +9,11 @@
 #include "ayaka_arch.cuh"
 #include "ayaka_dtype.cuh"
 #include "ayaka_kernels.h"
+#include "paged_decode_group.cuh"
 
 namespace {
 
-constexpr int kWarpsPerBlock = 4;
-constexpr int kThreadsPerBlock = kWarpsPerBlock * 32;
+using namespace ayaka::decode;
 
 __device__ __forceinline__ float warp_reduce_sum(float v) {
     #pragma unroll
@@ -336,71 +336,7 @@ __global__ void paged_decode_splitkv_stage1_kernel(
 // The same stage for BF16 and FP16 queries, one block for all query heads that share keys and values.
 // ---------------------------------------------------------------------------------------------------------------
 
-constexpr int kLaneValues = 8;  // of a vector of HEAD_DIM values, so that one 16-byte read fills a lane
-
-template <typename T>
-__device__ __forceinline__ float2 pair_to_f32(uint32_t bits);
-
-template <>
-__device__ __forceinline__ float2 pair_to_f32<__nv_bfloat16>(uint32_t bits) {
-    return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bits));
-}
-
-template <>
-__device__ __forceinline__ float2 pair_to_f32<__half>(uint32_t bits) {
-    return __half22float2(*reinterpret_cast<const __half2*>(&bits));
-}
-
-// Eight values of the cache. FP8 (E4M3) comes out 256 times too small: its bits at the same place of an FP16 number
-// are that number with another exponent bias. kFp8Factor belongs into the scale.
-constexpr float kFp8Factor = 256.0f;
-
-template <typename T, bool IS_FP8>
-struct CacheRead {
-    uint4 raw;
-    __device__ __forceinline__ void load(const void* cache, int64_t at) {
-        raw = *reinterpret_cast<const uint4*>(static_cast<const T*>(cache) + at);
-    }
-    __device__ __forceinline__ void unpack(float (&v)[kLaneValues]) const {
-        const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float2 p = pair_to_f32<T>(words[i]);
-            v[2 * i] = p.x;
-            v[2 * i + 1] = p.y;
-        }
-    }
-};
-
-template <typename T>
-struct CacheRead<T, true> {
-    uint2 raw;
-    __device__ __forceinline__ void load(const void* cache, int64_t at) {
-        raw = *reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(cache) + at);
-    }
-    __device__ __forceinline__ void unpack(float (&v)[kLaneValues]) const {
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const uint32_t bytes = (i < 2 ? raw.x : raw.y) >> (16 * (i & 1));
-            const uint32_t two = (bytes & 0xFFu) | ((bytes & 0xFF00u) << 8);
-            const float2 p = pair_to_f32<__half>(((two & 0x007F007Fu) << 7) | ((two & 0x00800080u) << 8));
-            v[2 * i] = p.x;
-            v[2 * i + 1] = p.y;
-        }
-    }
-};
-
-// A softmax over part of the tokens: the largest score, the sum of the weights relative to it, and the weighted sum of
-// the values. HEADS of them, one per query head.
-template <int HEADS>
-struct Partial {
-    float m[HEADS];
-    float l[HEADS];
-    float o[HEADS][kLaneValues];
-};
-
-// One block: one request, one split of its tokens, and up to HEADS query heads of one key/value head. A group of
-// HEAD_DIM / 8 lanes takes kChunkTokens tokens at a time and reads their keys and values together.
+// One block: one request, one split of its tokens, and up to HEADS query heads of one key/value head.
 template <typename T, bool IS_FP8, int HEAD_DIM, int HEADS>
 __global__ void paged_decode_group_kernel(
     const T* __restrict__ q,
@@ -426,12 +362,7 @@ __global__ void paged_decode_group_kernel(
     float v_scale,
     int32_t window_size
 ) {
-    // Tokens a group takes at a time. More of them update the maximum less often, which pays once heads share the reads;
-    // a single head is bound by memory.
-    constexpr int kChunkTokens = HEADS == 1 ? 1 : 4;
     constexpr int kLanes = HEAD_DIM / kLaneValues;
-    constexpr int kGroups = 32 / kLanes;  // of a warp
-    constexpr int kBlockGroups = kGroups * kWarpsPerBlock;
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -451,15 +382,7 @@ __global__ void paged_decode_group_kernel(
     __shared__ float s_o[kWarpsPerBlock][HEADS][HEAD_DIM];
 
     Partial<HEADS> p;
-    #pragma unroll
-    for (int h = 0; h < HEADS; ++h) {
-        p.m[h] = -FLT_MAX;
-        p.l[h] = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < kLaneValues; ++i) {
-            p.o[h][i] = 0.0f;
-        }
-    }
+    clear(p);
 
     if (kv_len > 0) {
         const int start = (window_size > 0 && kv_len > window_size) ? kv_len - window_size : 0;
@@ -486,98 +409,8 @@ __global__ void paged_decode_group_kernel(
         const int token_stride = (layout == AYAKA_LAYOUT_NHD ? num_kv_heads : 1) * HEAD_DIM;
         const int head_at = kv_h * (layout == AYAKA_LAYOUT_NHD ? 1 : block_size) * HEAD_DIM + value;
 
-        // All lanes of a warp stay in the loop until its first group is done: the others may run out of tokens in the
-        // last turn. Tokens past the end read the last one again and get no weight.
-        for (int turn = tok_start + warp * kGroups * kChunkTokens; turn < tok_end; turn += kBlockGroups * kChunkTokens) {
-            const int first = turn + lane / kLanes * kChunkTokens;
-            CacheRead<T, IS_FP8> keys[kChunkTokens];
-            CacheRead<T, IS_FP8> values[kChunkTokens];
-            #pragma unroll
-            for (int t = 0; t < kChunkTokens; ++t) {
-                const int pos = min(first + t, tok_end - 1);
-                const int block = block_shift >= 0 ? pos >> block_shift : pos / block_size;
-                const int64_t at = req_blocks[block] * block_stride +
-                                   static_cast<int64_t>(pos - block * block_size) * token_stride + head_at;
-                keys[t].load(k_cache, at);
-                values[t].load(v_cache, at);
-            }
-
-            float score[HEADS][kChunkTokens];
-            #pragma unroll
-            for (int t = 0; t < kChunkTokens; ++t) {
-                float k[kLaneValues];
-                keys[t].unpack(k);
-                #pragma unroll
-                for (int h = 0; h < HEADS; ++h) {
-                    float dot = qv[h][0] * k[0];
-                    #pragma unroll
-                    for (int i = 1; i < kLaneValues; ++i) {
-                        dot = fmaf(qv[h][i], k[i], dot);
-                    }
-                    score[h][t] = dot;
-                }
-            }
-            #pragma unroll
-            for (int off = kLanes / 2; off > 0; off >>= 1) {
-                #pragma unroll
-                for (int h = 0; h < HEADS; ++h) {
-                    #pragma unroll
-                    for (int t = 0; t < kChunkTokens; ++t) {
-                        score[h][t] += __shfl_xor_sync(0xFFFFFFFFu, score[h][t], off);
-                    }
-                }
-            }
-
-            float keep[HEADS];
-            #pragma unroll
-            for (int h = 0; h < HEADS; ++h) {
-                float m = p.m[h];
-                #pragma unroll
-                for (int t = 0; t < kChunkTokens; ++t) {
-                    m = first + t < tok_end ? fmaxf(m, score[h][t]) : m;
-                }
-                keep[h] = p.l[h] > 0.0f ? __expf(p.m[h] - m) : 0.0f;
-                p.l[h] *= keep[h];
-                p.m[h] = m;
-                #pragma unroll
-                for (int t = 0; t < kChunkTokens; ++t) {
-                    score[h][t] = first + t < tok_end ? __expf(score[h][t] - m) : 0.0f;
-                    p.l[h] += score[h][t];
-                }
-            }
-            #pragma unroll
-            for (int t = 0; t < kChunkTokens; ++t) {
-                float v[kLaneValues];
-                values[t].unpack(v);
-                #pragma unroll
-                for (int h = 0; h < HEADS; ++h) {
-                    #pragma unroll
-                    for (int i = 0; i < kLaneValues; ++i) {
-                        p.o[h][i] = fmaf(score[h][t], v[i], t == 0 ? p.o[h][i] * keep[h] : p.o[h][i]);
-                    }
-                }
-            }
-        }
-
-        // Join the groups of the warp, then hand its result to the block.
-        #pragma unroll
-        for (int off = kLanes; off < 32; off <<= 1) {
-            #pragma unroll
-            for (int h = 0; h < HEADS; ++h) {
-                const float other_m = __shfl_xor_sync(0xFFFFFFFFu, p.m[h], off);
-                const float other_l = __shfl_xor_sync(0xFFFFFFFFu, p.l[h], off);
-                const float m = fmaxf(p.m[h], other_m);
-                const float mine = p.l[h] > 0.0f ? __expf(p.m[h] - m) : 0.0f;
-                const float theirs = other_l > 0.0f ? __expf(other_m - m) : 0.0f;
-                #pragma unroll
-                for (int i = 0; i < kLaneValues; ++i) {
-                    const float other = __shfl_xor_sync(0xFFFFFFFFu, p.o[h][i], off);
-                    p.o[h][i] = p.o[h][i] * mine + other * theirs;
-                }
-                p.l[h] = p.l[h] * mine + other_l * theirs;
-                p.m[h] = m;
-            }
-        }
+        const PagedTokens from{k_cache, v_cache, req_blocks, block_stride, token_stride, head_at, block_size, block_shift};
+        attend_tokens<T, IS_FP8, HEAD_DIM>(p, qv, from, tok_start, tok_end);
         if (lane < kLanes) {
             #pragma unroll
             for (int h = 0; h < HEADS; ++h) {

@@ -286,13 +286,14 @@ def test_a_mixed_step_sends_its_decode_rows_to_the_decode_kernel(
         v_scale=options["v_scale"] if fp8 else 1.0,
     )
     decoded: list[int] = []
-    decode = kernels.paged_decode_splitkv
+    name = "paged_decode_segments" if kernels.has_decode_segments() else "paged_decode_splitkv"
+    decode = getattr(kernels, name)
 
-    def counted(q: Any, *args: Any, **kwargs: Any) -> None:
+    def counted(q: Any, *args: Any, **kwargs: Any) -> Any:
         decoded.append(q.shape[0])
-        decode(q, *args, **kwargs)
+        return decode(q, *args, **kwargs)
 
-    monkeypatch.setattr(attention, "paged_decode_splitkv", counted)
+    monkeypatch.setattr(attention, name, counted)
     out = torch.full_like(step.q, float("nan"))
     attention.attend(
         step.q, buffers, meta, out, scale=options["scale"], window=window, sinks=options["sinks"]
