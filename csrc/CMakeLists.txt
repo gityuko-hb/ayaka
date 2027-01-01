@@ -147,7 +147,7 @@ target_compile_options(ayaka_cuda_kernels PRIVATE
 )
 # MXFP4/MXFP8 with UE8M0=0 and FP32 Stage-5 reductions preserve subnormal weights and results.
 set_source_files_properties(
-    gemm/mxfp4_gemm.cu gemm/mxfp8_gemm.cu ops/pruned_head.cu ops/pruned_head_batched.cu ops/vocab_tiled_head.cu
+    gemm/mxfp4_gemm.cu gemm/mxfp4_w4a4.cu gemm/mxfp8_gemm.cu ops/pruned_head.cu ops/pruned_head_batched.cu ops/vocab_tiled_head.cu
     PROPERTIES COMPILE_OPTIONS "--ftz=false"
 )
 # SealKV Tiered index builder computes certified conservative upper bounds (round-up FP16/UINT4)

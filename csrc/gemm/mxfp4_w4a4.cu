@@ -74,14 +74,15 @@ __global__ void to_mxfp4_kernel(const T* __restrict__ x, uint8_t* __restrict__ o
 }
 
 #if !AYAKA_HAS_SM120A
-// Two codes of a register as BF16 numbers, times 2^exponent. Both steps are exact.
-__device__ __forceinline__ uint32_t e2m1_pair(uint32_t codes, int first, int exponent) {
+// Two unscaled E2M1 codes of a register as exact BF16 numbers in [-6, 6]. Applying the combined
+// block exponent in FP32 after the 32-element MMA avoids BF16 overflow (UE8M0=254) and underflow (UE8M0=0).
+__device__ __forceinline__ uint32_t e2m1_pair(uint32_t codes, int first) {
     float v[2];
     #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const uint32_t code = codes >> (4 * (first + i)) & 15u;
         const float a = (code & 6u) == 0u ? 0.5f * (code & 1u) : ldexpf(1.0f + 0.5f * (code & 1u), (code >> 1 & 3u) - 1);
-        v[i] = ldexpf(code & 8u ? -a : a, exponent);
+        v[i] = (code & 8u) ? -a : a;
     }
     const __nv_bfloat162 p = __floats2bfloat162_rn(v[0], v[1]);
     return *reinterpret_cast<const uint32_t*>(&p);
@@ -104,23 +105,33 @@ __device__ __forceinline__ void multiply_mxfp4(
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(scale_a), "r"(scale_b), "n"(PART * 2)
     );
 #elif AYAKA_HAS_SM80
-    // The same numbers: every lane multiplies its values by the scales the instruction would give them.
-    const uint32_t rows[2] = {__shfl_sync(0xFFFFFFFFu, scale_a, lane & ~3), __shfl_sync(0xFFFFFFFFu, scale_a, lane & ~3 | 1)};
-    const uint32_t column = __shfl_sync(0xFFFFFFFFu, scale_b, lane & ~3);
+    // Exact block-scaled semantics: multiply unscaled E2M1 tiles with BF16 MMA and apply 2^(ea + eb)
+    // per 32-element group in FP32. Fragment mapping of m16n8k16:
+    //   d[0], d[1] -> row g = lane/4;     d[2], d[3] -> row g + 8
+    //   d[0], d[2] -> col 2*(lane%4);     d[1], d[3] -> col 2*(lane%4) + 1
+    const uint32_t rows[2] = {__shfl_sync(0xFFFFFFFFu, scale_a, lane & ~3), __shfl_sync(0xFFFFFFFFu, scale_a, (lane & ~3) | 1)};
+    const uint32_t col0 = __shfl_sync(0xFFFFFFFFu, scale_b, (lane & 3) * 8);
+    const uint32_t col1 = __shfl_sync(0xFFFFFFFFu, scale_b, (lane & 3) * 8 + 4);
     #pragma unroll
     for (int half = 0; half < 2; ++half) {
         const int shift = 8 * (2 * PART + half);
         const int ea[2] = {static_cast<int>(rows[0] >> shift & 255u) - 127, static_cast<int>(rows[1] >> shift & 255u) - 127};
-        const int eb = static_cast<int>(column >> shift & 255u) - 127;
+        const int eb0 = static_cast<int>(col0 >> shift & 255u) - 127;
+        const int eb1 = static_cast<int>(col1 >> shift & 255u) - 127;
+        float p[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         #pragma unroll
         for (int at = 0; at < 8; at += 4) {
             mma_m16n8k16<__nv_bfloat16>(
-                d[0], d[1], d[2], d[3],
-                e2m1_pair(a[2 * half], at, ea[0]), e2m1_pair(a[2 * half + 1], at, ea[1]),
-                e2m1_pair(a[2 * half], at + 2, ea[0]), e2m1_pair(a[2 * half + 1], at + 2, ea[1]),
-                e2m1_pair(b[half], at, eb), e2m1_pair(b[half], at + 2, eb)
+                p[0], p[1], p[2], p[3],
+                e2m1_pair(a[2 * half], at), e2m1_pair(a[2 * half + 1], at),
+                e2m1_pair(a[2 * half], at + 2), e2m1_pair(a[2 * half + 1], at + 2),
+                e2m1_pair(b[half], at), e2m1_pair(b[half], at + 2)
             );
         }
+        d[0] += ldexpf(p[0], ea[0] + eb0);
+        d[1] += ldexpf(p[1], ea[0] + eb1);
+        d[2] += ldexpf(p[2], ea[1] + eb0);
+        d[3] += ldexpf(p[3], ea[1] + eb1);
     }
 #endif
 }

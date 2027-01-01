@@ -105,7 +105,140 @@ def test_long_products_use_it_only_when_asked(monkeypatch: pytest.MonkeyPatch) -
     assert multiply(x, blocks, scales, rounded)
     assert not torch.equal(rounded, exact)
     monkeypatch.setattr(mxfp4, "rounds_activations", lambda _: True)
-    assert torch.equal(mxfp4_linear(x, blocks, scales, native=True), rounded)
-    few = mxfp4_linear(x[:64], blocks, scales, native=True)
+    # Without allow_w4a4=True, long products stay on W4A16 even when rounds_activations is True.
+    assert torch.equal(mxfp4_linear(x, blocks, scales, native=True), exact)
+    assert torch.equal(mxfp4_linear(x, blocks, scales, native=True, allow_w4a4=True), rounded)
+    few = mxfp4_linear(x[:64], blocks, scales, native=True, allow_w4a4=True)
     monkeypatch.undo()
     assert torch.equal(few, mxfp4_linear(x[:64], blocks, scales, native=True))
+
+
+@pytest.mark.gpu
+def test_w4a4_preserves_subnormal_and_extreme_ue8m0_scales() -> None:
+    """UE8M0=0 subnormals must not flush to zero and UE8M0=254 * 2^-126 must not overflow to inf."""
+    multiply = _kernel()
+    m, n, k = 64, 64, 128
+
+    # UE8M0 = 0 (2^-127): 128 * 1.0 * 2^-127 = 2^-120 (normal BF16 value ~7.523e-37).
+    x_one = torch.ones((m, k), device="cuda", dtype=torch.bfloat16)
+    blocks_one = torch.full((n, k // 32, 16), 0x22, device="cuda", dtype=torch.uint8)
+    scales_zero = torch.zeros((n, k // 32), device="cuda", dtype=torch.uint8)
+    out_sub = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+    assert multiply(x_one, blocks_one, scales_zero, out_sub)
+    want_sub = torch.nn.functional.linear(
+        x_one.float(), dequantize_mxfp4(blocks_one, scales_zero, dtype=torch.float32)
+    ).to(torch.bfloat16)
+    torch.testing.assert_close(out_sub, want_sub, rtol=1e-2, atol=0.0)
+    assert bool((out_sub > 0).all())
+
+    # UE8M0 = 254 (2^+127) with code 7 (6.0) times x = 2^-126 -> 128 * 6.0 * 2.0 = 1536.0.
+    x_small = torch.full((m, k), 2.0**-126, device="cuda", dtype=torch.bfloat16)
+    blocks_max = torch.full((n, k // 32, 16), 0x77, device="cuda", dtype=torch.uint8)
+    scales_max = torch.full((n, k // 32), 254, device="cuda", dtype=torch.uint8)
+    out_ext = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+    assert multiply(x_small, blocks_max, scales_max, out_ext)
+    assert bool(torch.isfinite(out_ext).all())
+    torch.testing.assert_close(out_ext, torch.full_like(out_ext, 1536.0), rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.gpu
+def test_gpt_oss_wires_native_mxfp4_and_gates_w4a4_to_prefill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CUDA-backed GptOssForCausalLM enables native MXFP4 and restricts W4A4 to PREFILL > 64."""
+    from types import SimpleNamespace
+
+    from ayaka.configs.model import ModelConfig
+    from ayaka.core.types import ForwardMode
+    from ayaka.models.gpt_oss import GptOssForCausalLM, _GptOssExperts
+    from ayaka.ops.backend import load_backend
+    from ayaka.ops.backends.cuda import kernels as cuda_kernels
+    from ayaka.utils.dtypes import DType
+    from ayaka.weights.quant import QuantFormat
+
+    _kernel()
+    cfg = ModelConfig(
+        architecture="GptOssForCausalLM",
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=32,
+        moe_intermediate_size=32,
+        num_layers=1,
+        num_attention_heads=2,
+        num_kv_heads=2,
+        head_dim=16,
+        hidden_act="silu",
+        norm_eps=1e-5,
+        tie_word_embeddings=False,
+        max_position_embeddings=128,
+        rope_theta=10000.0,
+        num_experts=2,
+        experts_per_token=1,
+        sliding_window=32,
+    )
+    quant = QuantFormat(
+        producer="mxfp4",
+        weight_dtype=DType.FP4_E2M1,
+        scale_layout="block",
+        block=(1, 32),
+        scale_name="scales",
+    )
+    cuda_ops = load_backend(("cuda", "torch"), device="cuda", dtype=DType.BF16)
+    model_cuda = GptOssForCausalLM(cfg, ops=cuda_ops, dtype=DType.BF16, device="cuda", quant=quant)
+    experts = [m for m in model_cuda.modules() if isinstance(m, _GptOssExperts)]
+    assert experts
+    assert all(e.native_mxfp4 for e in experts)
+
+    torch_ops = load_backend(("torch",), device="cpu", dtype=DType.BF16)
+    model_cpu = GptOssForCausalLM(cfg, ops=torch_ops, dtype=DType.BF16, device="cpu", quant=quant)
+    cpu_experts = [m for m in model_cpu.modules() if isinstance(m, _GptOssExperts)]
+    assert cpu_experts
+    assert all(not e.native_mxfp4 for e in cpu_experts)
+
+    # Spy W4A4 calls through _GptOssBlock.forward across PREFILL / DECODE / VERIFY / MIXED.
+    block = model_cuda.layers[0]
+    monkeypatch.setattr(block.attn, "forward", lambda h, _ctx: h)
+    block.mlp.router.weight.zero_()  # type: ignore[union-attr]
+    block.mlp.router.bias.zero_()  # type: ignore[union-attr]
+    block.mlp.router.bias[0] = 10.0  # type: ignore[union-attr,index]
+    for param in block.mlp.experts.parameters():  # type: ignore[union-attr]
+        if param.dtype == torch.uint8:
+            param.fill_(127)
+        else:
+            param.zero_()
+
+    w4a4_calls = 0
+    orig_w4a4 = cuda_kernels.mxfp4_w4a4_gemm
+
+    def spy_w4a4(*args: Any, **kwargs: Any) -> bool:
+        nonlocal w4a4_calls
+        w4a4_calls += 1
+        return orig_w4a4(*args, **kwargs)
+
+    monkeypatch.setattr(mxfp4, "rounds_activations", lambda _: True)
+    monkeypatch.setattr(cuda_kernels, "mxfp4_w4a4_gemm", spy_w4a4)
+
+    for mode, rows, want_calls in (
+        (ForwardMode.PREFILL, 64, 0),
+        (ForwardMode.PREFILL, 65, 2),
+        (ForwardMode.DECODE, 65, 0),
+        (ForwardMode.VERIFY, 65, 0),
+        (ForwardMode.MIXED, 65, 0),
+    ):
+        w4a4_calls = 0
+        x = torch.randn(rows, 32, device="cuda", dtype=torch.bfloat16)
+        ctx = SimpleNamespace(attention=SimpleNamespace(mode=mode))
+        block(x, None, ctx)
+        assert w4a4_calls == want_calls, (
+            f"mode={mode} rows={rows}: got {w4a4_calls} != {want_calls}"
+        )
+
+    # Disabling native_mxfp4 disables W4A4 even in PREFILL with 65 rows.
+    model_cuda.enable_native_mxfp4(False)
+    w4a4_calls = 0
+    block(
+        torch.randn(65, 32, device="cuda", dtype=torch.bfloat16),
+        None,
+        SimpleNamespace(attention=SimpleNamespace(mode=ForwardMode.PREFILL)),
+    )
+    assert w4a4_calls == 0

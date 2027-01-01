@@ -136,9 +136,14 @@ def nvfp4_supported(device: torch.device) -> bool:
 
 
 def mxfp4_linear(
-    x: torch.Tensor, blocks: torch.Tensor, scales: torch.Tensor, *, native: bool = False
+    x: torch.Tensor,
+    blocks: torch.Tensor,
+    scales: torch.Tensor,
+    *,
+    native: bool = False,
+    allow_w4a4: bool = False,
 ) -> torch.Tensor:
-    """Fused W4A16 for a projection or fixed-shape routed projections."""
+    """Fused W4A16 (or opt-in W4A4 when ``allow_w4a4=True`` on long prefill steps)."""
     if (
         blocks.ndim < 3
         or blocks.shape[-1] != 16
@@ -181,7 +186,8 @@ def mxfp4_linear(
         flat = x.reshape(-1, x.size(-1)).contiguous()
         out = x.new_empty((flat.size(0), blocks.size(0)))
         if (
-            flat.size(0) > _W4A4_ROWS
+            allow_w4a4
+            and flat.size(0) > _W4A4_ROWS
             and rounds_activations(x.device)
             and mxfp4_w4a4_gemm(flat, blocks.contiguous(), scales.contiguous(), out)
         ):
