@@ -499,3 +499,28 @@ def test_a_prompt_the_model_cannot_take_still_has_a_length(monkeypatch: pytest.M
     assert cases
     assert all(len(case.prompt) <= 3900 for case in cases)
     assert prompts.count("x" * 5000) == 5000
+
+
+@pytest.mark.parametrize(
+    ("output", "answer"),
+    [
+        ("686963<|im_end|>", "686963"),
+        ("43\n<|im_end|>\n<|endoftext|>", "43"),
+        ("cut off", "cut off"),
+        ("<|im_end|>", ""),
+        ("<|message_model|><|content_text|>7<|end_message|>", "7"),
+    ],
+)
+def test_the_token_that_ends_a_turn_is_no_part_of_the_answer(output: str, answer: str) -> None:
+    """Chat output is decoded with its special tokens, and strict scoring compares all of it."""
+    from types import SimpleNamespace
+
+    mod = _load_harness()
+    prompts = object.__new__(mod._Prompts)
+    prompts._service = SimpleNamespace(
+        tokenizer=SimpleNamespace(all_special_tokens=["<|endoftext|>", "<|im_end|>"])
+    )
+    prompts._renderer = object()
+    assert prompts.answer(output) == answer
+    prompts._renderer = None  # bare text is scored as it is
+    assert prompts.answer(output) == output

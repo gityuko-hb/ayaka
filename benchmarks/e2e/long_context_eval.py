@@ -1567,6 +1567,16 @@ class _Prompts:
         request = RenderRequest(builder.build(), thinking=ThinkingRequest(effort=effort))
         return tuple(self._renderer.render(request, vouch=False).token_ids)
 
+    def answer(self, output: str) -> str:
+        """What the model answered, without the tokens that end its turn or mark its messages."""
+        if self._renderer is None:
+            return output
+        text = answer_of_messages(output).rstrip()
+        ends = tuple(self._service.tokenizer.all_special_tokens)
+        while text.endswith(ends):
+            text = text.removesuffix(next(end for end in ends if text.endswith(end))).rstrip()
+        return text
+
     def count(self, text: str) -> int:
         """The length of the prompt for ``text``, also of one that the model cannot take."""
         try:
@@ -1667,7 +1677,7 @@ def run_quality_eval(args: argparse.Namespace, *, tokenizer: Any = None) -> dict
                 prefix_cache=False,
                 skip_special_tokens=not prompts.chat,
             )
-            answer = answer_of_messages(res["text"]) if prompts.chat else res["text"]
+            answer = prompts.answer(res["text"])
             hit, json_valid = _score_quality_case(case, answer)
             relaxed_hit = score_quality_case_relaxed(case, answer)
             row: dict[str, Any] = {
