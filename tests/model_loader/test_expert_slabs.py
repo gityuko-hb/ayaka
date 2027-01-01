@@ -721,6 +721,48 @@ def test_expanded_experts_are_not_packed_and_a_pack_of_them_is_refused(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("defect", ["shape", "missing", "slab"])
+def test_a_refused_pack_leaves_the_model_as_it_was(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defect: str
+) -> None:
+    """Everything in the table is checked first, so the last entry can still refuse the file."""
+    monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
+    directory = write_random_checkpoint(tmp_path / "ckpt", "hybrid_moe", dtype=torch.bfloat16)
+    source = ModelSourceConfig(str(directory), offline=True)
+    path = pack_checkpoint(directory, compute_dtype=DType.FP32, fsync=False).output_path
+    with AypkFile(path) as packed:
+        entries: list[Any] = [
+            (e.name, e.dtype, e.shape, e.layout, bytes(packed.read(e.name)))
+            for e in sorted(packed.tensors.values(), key=lambda e: e.offset)
+        ]
+        metadata, key = dict(packed.metadata), packed.source_sha256
+    # The slabs come first in the file, and the tensors after them are what a defect is put in.
+    last = next(i for i in reversed(range(len(entries))) if len(entries[i][2]) == 2)
+    name, dtype, shape, layout, payload = entries[last]
+    if defect == "missing":
+        del entries[last]
+    elif defect == "shape":
+        entries[last] = (name, dtype, shape[::-1], layout, payload)
+        assert shape[0] != shape[1]
+    else:
+        last = max(i for i, entry in enumerate(entries) if entry[0].endswith("__slab__"))
+        slab, dtype, shape, layout, payload = entries[last]
+        entries[last] = (slab, dtype, (shape[0] // 2, shape[1] * 2), layout, payload)
+    write_aypk(path, entries, source_sha256=key, metadata=metadata, fsync=False)
+
+    model = load_model(source, DeviceConfig())
+    before = {name: (id(p), p.clone()) for name, p in model.named_parameters()}
+    with pytest.raises(ModelLoadError):
+        load_model_from_aypk(model, path, zero_copy_host_params=before.keys())
+    after = dict(model.named_parameters())
+    assert after.keys() == before.keys()
+    for name, (identity, value) in before.items():
+        assert id(after[name]) == identity
+        assert torch.equal(after[name], value)
+    assert all(block.experts.host_slab is None for block in _blocks(model))
+
+
+@pytest.mark.unit
 def test_aypk_build_handle_progress_and_cancel(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

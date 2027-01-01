@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import contextlib
-import ctypes
 import logging
 import time
-import warnings
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,15 +15,13 @@ import torch
 from ayaka.configs.device import DeviceConfig
 from ayaka.configs.model_source import ModelSourceConfig
 from ayaka.core.errors import ModelLoadError
-from ayaka.memory.expert_pool import expert_slab_views
-from ayaka.model_loader.aypk_builder import expands_experts
-from ayaka.model_loader.stream import for_each_with_buffer, read_bytes, stored_view
+from ayaka.model_loader.aypk_builder import PACKED_BUFFERS
+from ayaka.model_loader.aypk_targets import bind_pack_targets, find_pack_targets
+from ayaka.model_loader.stream import for_each_with_buffer, read_bytes
 from ayaka.utils.dtypes import DType
 from ayaka.utils.mmap_utils import MmapLease, advise_normal, advise_willneed
 from ayaka.utils.shard_file import ShardFile
 from ayaka.weights.aypk import (
-    AYPK_LAYOUT_EXPERT_SLAB,
-    AYPK_LAYOUT_PACKED_INT4,
     AYPK_LAYOUT_RHT_LUT3,
     AYPK_LAYOUT_ROW_MAJOR,
     AYPK_LAYOUT_STACKED_3D,
@@ -41,9 +37,7 @@ if TYPE_CHECKING:
 
     from ayaka.configs.host_memory import WeightResidencyMode
     from ayaka.configs.model_source import DirectIoMode, PackVerifyMode
-    from ayaka.layers.ffn.moe import StackedExperts
-    from ayaka.memory.expert_format import ExpertSlabLayout
-    from ayaka.memory.weight_store import WeightStore
+    from ayaka.model_loader.aypk_targets import PackCopy
     from ayaka.models.base import CausalLM
     from ayaka.weights.aypk import AypkPayload, AypkTensorEntry
     from ayaka.weights.quant import QuantFormat
@@ -61,11 +55,8 @@ __all__ = [
 
 type PackQuantMode = Literal["none", "rht-lut3"]
 PACK_QUANT_MODES: Final[tuple[PackQuantMode, ...]] = ("none", "rht-lut3")
-#: Name endings of the buffers that hold checkpoint data; every other buffer is computed.
-_PACKED_BUFFERS: Final = ("_scale", "lut3_codebook")
 
 logger = logging.getLogger(__name__)
-_UNWRITABLE: Final = "The given buffer is not writable"
 
 _TORCH_TO_DTYPE: Final[dict[torch.dtype, DType]] = {
     torch.float64: DType.FP64,
@@ -200,7 +191,7 @@ def pack_loaded_model(
 
     # Also persist non-ephemeral scale / codebook buffers (e.g. FP8 or LUT3 expert scales).
     for name, buf in model.named_buffers():
-        if not name.endswith(_PACKED_BUFFERS) or name in in_slabs or id(buf) in seen_storage:
+        if not name.endswith(PACKED_BUFFERS) or name in in_slabs or id(buf) in seen_storage:
             continue
         seen_storage.add(id(buf))
         entries.append(_tensor_entry(name, buf, AYPK_LAYOUT_ROW_MAJOR))
@@ -318,14 +309,6 @@ def pack_checkpoint(
     )
 
 
-def _set_parameter_by_name(model: torch.nn.Module, qualname: str, tensor: torch.Tensor) -> None:
-    parts = qualname.split(".")
-    owner: torch.nn.Module = model
-    for attr in parts[:-1]:
-        owner = getattr(owner, attr)
-    owner.register_parameter(parts[-1], torch.nn.Parameter(tensor, requires_grad=False))
-
-
 def load_model_from_aypk(
     model: CausalLM,
     aypk_path: Path,
@@ -412,45 +395,6 @@ def _verify_mapped_entries(aypk: AypkFile, entries: list[AypkTensorEntry]) -> No
         )
 
 
-def _own_expert_matrices(experts: StackedExperts, layout: ExpertSlabLayout) -> bool:
-    """Whether the experts compute from matrices of their own, and give those memory if so.
-
-    A slab is host RAM in the format of the pack. Experts that are not offloaded live on the device
-    in the compute dtype, and those of a CPU model can use a slab only if it has that dtype.
-    """
-    if experts.gate_up_proj.device.type in ("cpu", "meta") and not expands_experts(experts, layout):
-        return False
-    for name, matrix in list(experts.named_parameters(recurse=False)):
-        if matrix.untyped_storage().nbytes() < matrix.nbytes:  # a placeholder for mapped weights
-            memory = torch.empty(matrix.shape, dtype=matrix.dtype, device=matrix.device)
-            experts.register_parameter(name, torch.nn.Parameter(memory, requires_grad=False))
-    return True
-
-
-def _write_expert_matrices(
-    experts: StackedExperts, layout: ExpertSlabLayout, first: int, memory: torch.Tensor
-) -> bool:
-    """Copy the slab rows in ``memory``, the experts from ``first``, into their matrices.
-
-    Returns whether the rows can be right: scales that are all zero leave nothing of the weights.
-    """
-    count = memory.numel() // layout.slab_bytes
-    matrices = experts.stacked()
-    # The views below count from the start of a storage, so the rows need one of their own.
-    rows = memory.to(matrices[0].device, copy=True)
-    gate_up, down, gate_up_scale, down_scale, _, _ = expert_slab_views(rows, count, layout)
-    plausible = gate_up_scale is None
-    for matrix, part, scale in zip(
-        matrices, (gate_up, down), (gate_up_scale, down_scale), strict=True
-    ):
-        if scale is not None:
-            plausible = plausible or bool(scale.any())
-            blocks = scale.repeat_interleave(128, 1).repeat_interleave(128, 2)
-            part = part.to(torch.float32) * blocks
-        matrix[first : first + count].copy_(part)
-    return plausible
-
-
 def _fill_from_aypk(
     model: CausalLM,
     aypk: AypkFile,
@@ -462,159 +406,31 @@ def _fill_from_aypk(
     slab_regions_out: list[tuple[int, int, int]] | None = None,
 ) -> int:
     """Copy or map every tensor of ``aypk`` that ``model`` has; the bytes that were mapped."""
-    from ayaka.layers.ffn.moe import MoEBlock
-    from ayaka.memory.expert_pool import alloc_pinned_slab
-    from ayaka.memory.placement import WeightAccess
-    from ayaka.model_loader.aypk_builder import (
-        _MoeSlabInfo,  # pyright: ignore[reportPrivateUsage]
-        model_moe_slab_specs,
-        validate_expert_slab_spec,
-        validate_packed_int4_spec,
+    targets = find_pack_targets(
+        model, aypk, zero_copy=zero_copy_set, weight_residency=weight_residency
     )
-
-    if any(e.layout == AYPK_LAYOUT_PACKED_INT4 for e in aypk.tensors.values()):
-        validate_packed_int4_spec(aypk.path, aypk.metadata, model)
-
-    targets: dict[str, torch.Tensor] = dict(model.named_parameters())
-    # The scales of 8-bit experts are buffers. Without them the weights would load and be wrong.
-    targets |= {n: b for n, b in model.named_buffers() if n.endswith(_PACKED_BUFFERS)}
-    store = model.weight_store
-    in_store = frozenset[str]() if store is None else store.parameters
-
-    slab_infos = model_moe_slab_specs(model)
-    has_slab_entries = bool(slab_infos) and any(
-        (e := aypk.tensors.get(info.slab_name)) is not None and e.layout == AYPK_LAYOUT_EXPERT_SLAB
-        for info in slab_infos
-    )
-    slab_by_name: dict[str, _MoeSlabInfo] = {}
-    slab_owned: set[str] = set()
-    moe_blocks: list[MoEBlock] = []
-    if has_slab_entries:
-        validate_expert_slab_spec(aypk.path, aypk.metadata, slab_infos[0].layout)
-        moe_blocks = [m for m in model.modules() if isinstance(m, MoEBlock)]
-        for info in slab_infos:
-            entry = aypk.tensors.get(info.slab_name)
-            if entry is None or entry.layout != AYPK_LAYOUT_EXPERT_SLAB:
-                raise ModelLoadError(
-                    f"{aypk.path}: missing AYPK_LAYOUT_EXPERT_SLAB entry {info.slab_name!r}",
-                    context={"path": str(aypk.path), "parameter": info.slab_name},
-                )
-            want_shape = (info.num_experts, info.layout.slab_bytes)
-            if tuple(entry.shape) != want_shape or entry.dtype is not DType.UINT8:
-                raise ModelLoadError(
-                    f"{aypk.path}: {info.slab_name} has shape {list(entry.shape)} "
-                    f"{entry.dtype.label}, expected {list(want_shape)} uint8",
-                    context={"path": str(aypk.path), "parameter": info.slab_name},
-                )
-            slab_by_name[info.slab_name] = info
-            slab_owned.update(info.owned_names)
-
-    required = (targets.keys() | in_store).difference(slab_owned)
-    missing = sorted(required.difference(aypk.tensors))
-    if missing:
-        raise ModelLoadError(
-            f"{aypk.path}: missing {len(missing)} parameter(s): {missing[:8]}",
-            context={"missing": missing},
-        )
-    copies: list[tuple[AypkTensorEntry, torch.Tensor | None]] = []
-    matrices: dict[str, tuple[StackedExperts, ExpertSlabLayout]] = {}
-    mapped_entries: list[AypkTensorEntry] = []
-    mapped = 0
-    verify_crc = pack_verify != "header"
-    with torch.no_grad(), warnings.catch_warnings():
-        warnings.filterwarnings("ignore", message=_UNWRITABLE, category=UserWarning)
-        for entry in sorted(aypk.tensors.values(), key=lambda e: e.offset):
-            if entry.name in slab_by_name:
-                info = slab_by_name[entry.name]
-                block: MoEBlock = moe_blocks[info.layer_idx]
-                if store is None and _own_expert_matrices(block.experts, info.layout):
-                    matrices[entry.name] = (block.experts, info.layout)
-                    copies.append((entry, block.experts.gate_up_proj))
-                    continue
-                use_mmap = weight_residency in ("mmap", "prefetch") or (
-                    weight_residency == "auto"
-                    and bool(info.owned_names & zero_copy_set)
-                    and not block.experts.page_lock
-                )
-                if use_mmap:
-                    aypk.map(random=(weight_residency != "prefetch"))
-                    slab_view = torch.frombuffer(aypk.read(entry.name), dtype=torch.uint8).reshape(
-                        info.num_experts, info.layout.slab_bytes
-                    )
-                    gu_v, dn_v, gus_v, dns_v, _, _ = expert_slab_views(
-                        slab_view, info.num_experts, info.layout
-                    )
-                    scales = None if gus_v is None or dns_v is None else (gus_v, dns_v)
-                    block.experts.apply_packed_slab(slab_view, (gu_v, dn_v), scales)
-                    mapped += entry.nbytes
-                    mapped_entries.append(entry)
-                    if slab_regions_out is not None:
-                        slab_regions_out.append(
-                            (info.layer_idx, entry.offset, info.layout.slab_bytes)
-                        )
-                    continue
-                if store is not None:
-                    dest_slab = store.layer_slab(WeightAccess.ROUTED, info.layer_idx)
-                    if dest_slab is None:
-                        raise ModelLoadError(
-                            f"{aypk.path}: WeightStore has no slab for MoE layer {info.layer_idx}"
-                        )
-                else:
-                    dest_slab = alloc_pinned_slab(info.num_experts, info.layout.slab_bytes)
-                    gu_v, dn_v, gus_v, dns_v, _, _ = expert_slab_views(
-                        dest_slab, info.num_experts, info.layout
-                    )
-                    scales = None if gus_v is None or dns_v is None else (gus_v, dns_v)
-                    block.experts.apply_packed_slab(dest_slab, (gu_v, dn_v), scales)
-                copies.append((entry, dest_slab))
-                continue
-            if entry.name in slab_owned:
-                continue
-            target = targets.get(entry.name)
-            if entry.name in in_store:
-                target = None  # the store knows where its rows go
-            elif target is None:
-                continue
-            elif tuple(target.shape) != entry.shape:
-                raise ModelLoadError(
-                    f"{aypk.path}: {entry.name} shape {list(entry.shape)} disagrees with "
-                    f"expected {list(target.shape)}",
-                    context={"parameter": entry.name},
-                )
-            if entry.nbytes == 0:
-                continue
-            stored = cast("torch.dtype", entry.dtype.torch_dtype)
-            if (
-                target is not None
-                and isinstance(target, torch.nn.Parameter)
-                and entry.name in zero_copy_set
-                and target.device.type == "cpu"
-                and not target.is_pinned()
-            ):
-                if target.dtype == stored:
-                    aypk.map(random=(weight_residency != "prefetch"))
-                    view = torch.frombuffer(aypk.read(entry.name), dtype=stored)
-                    _set_parameter_by_name(model, entry.name, view.reshape(entry.shape))
-                    mapped += entry.nbytes
-                    mapped_entries.append(entry)
-                    continue
-                # Converted, so it needs memory: the parameter may be a placeholder without any.
-                target = torch.empty(entry.shape, dtype=target.dtype)
-                _set_parameter_by_name(model, entry.name, target)
-            copies.append((entry, target))
-
-    if mapped_entries and pack_verify == "full":
-        _verify_mapped_entries(aypk, mapped_entries)
-    if mapped_entries and weight_residency == "prefetch":
+    bound = bind_pack_targets(model, aypk, targets, weight_residency=weight_residency)
+    if slab_regions_out is not None:
+        slab_regions_out.extend(bound.slab_regions)
+    if bound.mapped and pack_verify == "full":
+        _verify_mapped_entries(aypk, bound.mapped)
+    if bound.mapped and weight_residency == "prefetch":
         mapping = aypk.mapping()
-        for entry in mapped_entries[:4]:
+        for entry in bound.mapped[:4]:
             advise_willneed(mapping, entry.offset, entry.nbytes)
         advise_normal(mapping)
+    _copy_entries(aypk, bound.copies, verify=pack_verify != "header", direct_io=direct_io)
+    return sum(entry.nbytes for entry in bound.mapped)
 
+
+def _copy_entries(
+    aypk: AypkFile, copies: list[PackCopy], *, verify: bool, direct_io: DirectIoMode
+) -> None:
+    """Read every entry of ``copies``, each by one thread, a stripe at a time and in order."""
     from ayaka.model_loader.loader import resolve_direct_io
 
-    copy_bytes = sum(entry.nbytes for entry, _ in copies)
-    use_direct, drop_cache = resolve_direct_io(direct_io, copy_bytes)
+    largest = max((copy.entry.nbytes for copy in copies), default=0)
+    use_direct, drop_cache = resolve_direct_io(direct_io, sum(copy.entry.nbytes for copy in copies))
     with ShardFile(
         aypk.path,
         size=aypk.size,
@@ -623,69 +439,30 @@ def _fill_from_aypk(
         drop_cache=drop_cache,
     ) as file:
 
-        def copy(item: tuple[AypkTensorEntry, torch.Tensor | None], buffer: torch.Tensor) -> None:
-            entry, target = item
-            stored = cast("torch.dtype", entry.dtype.torch_dtype)
+        def fill(copy: PackCopy, buffer: torch.Tensor) -> None:
+            entry = copy.entry
             rows = entry.shape[0] if entry.shape else 1
             row_bytes = entry.nbytes // rows
             step = max(1, buffer.numel() // row_bytes)
-            plausible = entry.name not in matrices
             checksum = 0
             for first in range(0, rows, step):
                 count = min(step, rows - first)
                 offset = entry.offset + first * row_bytes
                 memory = read_bytes(file, offset, count * row_bytes, buffer)
-                if verify_crc:
+                if verify:
                     checksum = zlib.crc32(memoryview(memory.numpy()), checksum)
-                if entry.name in matrices:
-                    right = _write_expert_matrices(*matrices[entry.name], first, memory)
-                    plausible = plausible or right
-                elif target is None:
-                    cast("WeightStore", store).write_raw_rows(
-                        entry.name, first, memory, 0, memory.numel(), stored
-                    )
-                elif entry.shape:
-                    piece = stored_view(memory, stored, (count, *entry.shape[1:]))
-                    if (
-                        target.device.type == "cpu"
-                        and target.dtype == stored
-                        and target.is_contiguous()
-                        and piece.is_contiguous()
-                    ):
-                        ctypes.memmove(
-                            target.data_ptr() + first * row_bytes,
-                            piece.data_ptr(),
-                            count * row_bytes,
-                        )
-                    else:
-                        target[first : first + count].copy_(piece)
-                else:
-                    piece = stored_view(memory, stored, ())
-                    if (
-                        target.device.type == "cpu"
-                        and target.dtype == stored
-                        and target.is_contiguous()
-                        and piece.is_contiguous()
-                    ):
-                        ctypes.memmove(target.data_ptr(), piece.data_ptr(), entry.nbytes)
-                    else:
-                        target.copy_(piece)
-            if verify_crc and aypk.has_checksums and (checksum & 0xFFFFFFFF) != entry.crc32:
+                copy.write(first, memory)
+            if verify and aypk.has_checksums and (checksum & 0xFFFFFFFF) != entry.crc32:
                 raise ModelLoadError(
                     f"{aypk.path}: the bytes of {entry.name} do not match their checksum",
                     context={"path": str(aypk.path), "parameter": entry.name},
                 )
-            if not plausible:  # earlier versions wrote this for FP8 experts on the device
-                raise ModelLoadError(
-                    f"{aypk.path}: every scale of {entry.name} is zero; the file was written wrong",
-                    context={"path": str(aypk.path), "parameter": entry.name},
-                )
+            copy.finish()
 
         for_each_with_buffer(
             copies,
-            copy,
-            buffer_bytes=min(STRIPE_BYTES, max((entry.nbytes for entry, _ in copies), default=0)),
-            page_locked=any(target is not None and target.is_cuda for _, target in copies),
+            fill,
+            buffer_bytes=min(STRIPE_BYTES, largest),
+            page_locked=any(copy.on_device for copy in copies),
             direct=use_direct,
         )
-    return mapped

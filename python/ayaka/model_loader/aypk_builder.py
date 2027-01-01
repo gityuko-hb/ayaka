@@ -66,8 +66,10 @@ if TYPE_CHECKING:
     from ayaka.weights.tensor import TensorRef
 
 __all__ = [
+    "PACKED_BUFFERS",
     "AypkBuildHandle",
     "AypkBuildProgress",
+    "MoeSlabInfo",
     "TeePackWriter",
     "build_expert_slab_spec",
     "build_packed_int4_spec",
@@ -84,7 +86,8 @@ _HEADER_STRUCT: Final = struct.Struct("<8sIIIIQQQ32s")  # exact 80 bytes
 _ENTRY_STRUCT: Final = struct.Struct("<QIHBBB7x4IQQI4x")  # exact 64 bytes
 _METADATA_LIMIT: Final = 16 * 2**20
 _MAX_NDIM: Final = 4
-_PACKED_BUFFERS: Final = ("_scale", "lut3_codebook")
+#: Name endings of the buffers that hold checkpoint data; every other buffer is computed.
+PACKED_BUFFERS: Final = ("_scale", "lut3_codebook")
 _TEE_QUEUE_DEPTH: Final = 4
 _SLAB_SPEC_SCHEMA: Final = 1
 
@@ -144,7 +147,9 @@ class _PlannedEntry:
 
 
 @dataclass(frozen=True, slots=True)
-class _MoeSlabInfo:
+class MoeSlabInfo:
+    """The slab of one MoE layer: ``layer_idx`` counts MoE layers, not all layers."""
+
     prefix: str
     layer_idx: int
     num_experts: int
@@ -294,7 +299,7 @@ def _block_expert_quant(model: CausalLM, prefix: str) -> Any:
     return model.quant_format
 
 
-def model_moe_slab_specs(model: CausalLM) -> tuple[_MoeSlabInfo, ...]:
+def model_moe_slab_specs(model: CausalLM) -> tuple[MoeSlabInfo, ...]:
     """Resolve uniform ``ExpertSlabLayout`` descriptors for all MoE blocks, if supported."""
     from ayaka.layers.ffn.moe import MoEBlock
 
@@ -308,7 +313,7 @@ def model_moe_slab_specs(model: CausalLM) -> tuple[_MoeSlabInfo, ...]:
 
     params = dict(model.named_parameters())
     resolved_formats: set[tuple[ExpertWeightFormat, int, int]] = set()
-    infos: list[_MoeSlabInfo] = []
+    infos: list[MoeSlabInfo] = []
     for layer_idx, (prefix, block) in enumerate(blocks):
         q = _block_expert_quant(model, prefix)
         if q is None:
@@ -348,7 +353,7 @@ def model_moe_slab_specs(model: CausalLM) -> tuple[_MoeSlabInfo, ...]:
             owned.add(f"{prefix}.experts.gate_up_scale")
             owned.add(f"{prefix}.experts.down_scale")
         infos.append(
-            _MoeSlabInfo(
+            MoeSlabInfo(
                 prefix=prefix,
                 layer_idx=layer_idx,
                 num_experts=block.experts.num_experts,
@@ -759,7 +764,7 @@ def _build_entries_for_model(
     expert_slab: bool,
 ) -> tuple[
     list[tuple[str, DType, tuple[int, ...], int]],
-    tuple[_MoeSlabInfo, ...],
+    tuple[MoeSlabInfo, ...],
     dict[str, Any],
     dict[str, list[tuple[str, int, int]]],
     dict[str, int],
@@ -817,7 +822,7 @@ def _build_entries_for_model(
             part_map[name] = [(name, 0, int(shape[pdim]) if len(shape) > pdim else 1)]
 
     for name, buf in model.named_buffers():
-        if not name.endswith(_PACKED_BUFFERS) or name in slab_owned or id(buf) in seen_storage:
+        if not name.endswith(PACKED_BUFFERS) or name in slab_owned or id(buf) in seen_storage:
             continue
         seen_storage.add(id(buf))
         dtype = _TORCH_TO_DTYPE.get(buf.dtype)
@@ -888,7 +893,7 @@ def _build_entries_for_model(
 
 def _slab_parts_for_info(
     model: CausalLM,
-    info: _MoeSlabInfo,
+    info: MoeSlabInfo,
     bound: Mapping[str, TensorRef],
 ) -> list[tuple[str, int, int, int, int, DType]]:
     """Return ``(bound_name, expert_start, dst_offset_in_e, src_rows, row_bytes, dst_dtype)``."""
@@ -1165,7 +1170,7 @@ def start_aypk_build(
                         def load_part(
                             part: tuple[str, int, int, int, int, DType],
                             *,
-                            _info: _MoeSlabInfo = info,
+                            _info: MoeSlabInfo = info,
                             _layer_np: Any = layer_np,
                         ) -> None:
                             if cancel_event.is_set():
@@ -1430,7 +1435,7 @@ class TeePackWriter:
         self._submitted_parts: set[str] = set()
         self._written_bytes: dict[str, int] = {}
         self._submitted_lock = threading.Lock()
-        self._deferred_slabs: list[tuple[_MoeSlabInfo, torch.Tensor]] = []
+        self._deferred_slabs: list[tuple[MoeSlabInfo, torch.Tensor]] = []
         self._deferred_tensors: list[tuple[str, bytes]] = []
         self._queue: queue.Queue[tuple[str, int, bytes | memoryview] | None] = queue.Queue(
             maxsize=_TEE_QUEUE_DEPTH
