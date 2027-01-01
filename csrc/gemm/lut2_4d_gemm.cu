@@ -203,7 +203,8 @@ int32_t launch_lut2(
     int32_t n,
     int32_t k,
     int32_t group,
-    void* stream
+    void* stream,
+    const SplitWorkspace& workspace
 ) {
     auto s = reinterpret_cast<cudaStream_t>(stream);
     const bool gemv = m <= 4 && (reinterpret_cast<uintptr_t>(codes) & 7) == 0;
@@ -222,15 +223,45 @@ int32_t launch_lut2(
         const T* no_bias = nullptr;
         const GroupScales<T> groups(sp, k, group);
         if ((k & 63) == 0 && (reinterpret_cast<uintptr_t>(codes) & 15) == 0) {
-            launch_tiles(xp, Lut2Weights<T, true>{codes, book, groups, k}, no_bias, yp, m, n, k, s);
+            launch_tiles(xp, Lut2Weights<T, true>{codes, book, groups, k}, no_bias, yp, m, n, k, s, workspace);
         } else {
-            launch_tiles(xp, Lut2Weights<T, false>{codes, book, groups, k}, no_bias, yp, m, n, k, s);
+            launch_tiles(xp, Lut2Weights<T, false>{codes, book, groups, k}, no_bias, yp, m, n, k, s, workspace);
         }
     }
     return cudaGetLastError() == cudaSuccess ? 0 : -3;
 }
 
 }  // namespace
+
+extern "C" AYAKA_API int32_t ayaka_lut2_4d_gemm_ex(
+    const void* x,
+    const uint8_t* codes,
+    const void* scales,
+    const void* table,
+    void* y,
+    int32_t m,
+    int32_t n,
+    int32_t k,
+    int32_t group,
+    int32_t dtype,
+    void* workspace,
+    int64_t workspace_bytes,
+    void* stream
+) {
+    if (!m) return 0;
+    if (!x || !codes || !scales || !table || !y || m < 0 || n <= 0 || k <= 0 ||
+        group <= 0 || group % 32 || k % group || (reinterpret_cast<uintptr_t>(x) & 15)) {
+        return -1;
+    }
+    auto* book = static_cast<const __nv_bfloat16*>(table);
+    if (dtype == AYAKA_DTYPE_BF16) {
+        return launch_lut2<__nv_bfloat16>(x, codes, scales, book, y, m, n, k, group, stream, {workspace, workspace_bytes});
+    }
+    if (dtype == AYAKA_DTYPE_FP16) {
+        return launch_lut2<__half>(x, codes, scales, book, y, m, n, k, group, stream, {workspace, workspace_bytes});
+    }
+    return -2;
+}
 
 extern "C" AYAKA_API int32_t ayaka_lut2_4d_gemm(
     const void* x,
@@ -245,17 +276,5 @@ extern "C" AYAKA_API int32_t ayaka_lut2_4d_gemm(
     int32_t dtype,
     void* stream
 ) {
-    if (!m) return 0;
-    if (!x || !codes || !scales || !table || !y || m < 0 || n <= 0 || k <= 0 ||
-        group <= 0 || group % 32 || k % group || (reinterpret_cast<uintptr_t>(x) & 15)) {
-        return -1;
-    }
-    auto* book = static_cast<const __nv_bfloat16*>(table);
-    if (dtype == AYAKA_DTYPE_BF16) {
-        return launch_lut2<__nv_bfloat16>(x, codes, scales, book, y, m, n, k, group, stream);
-    }
-    if (dtype == AYAKA_DTYPE_FP16) {
-        return launch_lut2<__half>(x, codes, scales, book, y, m, n, k, group, stream);
-    }
-    return -2;
+    return ayaka_lut2_4d_gemm_ex(x, codes, scales, table, y, m, n, k, group, dtype, nullptr, 0, stream);
 }

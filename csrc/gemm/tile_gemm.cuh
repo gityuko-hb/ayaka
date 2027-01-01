@@ -38,7 +38,9 @@ enum WeightLayout { kRows, kColumns };
 
 // The tile of one block. M_WARPS x N_WARPS warps share it; a warp owns N_SUB pieces of 8 columns. STAGES buffers of
 // STAGE_K columns of K are filled in turn.
-template <int BM_, int M_WARPS_, int N_WARPS_, int N_SUB_, int STAGE_K_, int STAGES_>
+//
+// With SPLIT several blocks share a tile and each takes a part of K, see TileSplits.
+template <int BM_, int M_WARPS_, int N_WARPS_, int N_SUB_, int STAGE_K_, int STAGES_, bool SPLIT_ = false>
 struct TileShape {
     static constexpr int BM = BM_;
     static constexpr int M_WARPS = M_WARPS_;
@@ -48,6 +50,17 @@ struct TileShape {
     static constexpr int STAGE_K = STAGE_K_;
     static constexpr int STAGES = STAGES_;
     static constexpr int kThreads = M_WARPS_ * N_WARPS_ * 32;
+    static constexpr bool SPLIT = SPLIT_;
+    static constexpr int kThreadSums = BM_ / M_WARPS_ / 16 * N_SUB_ * 4;  // sums a thread holds at the end
+};
+
+// How the blocks of a split tile meet. Each writes its sums, then adds one to the counter of the tile. The one that
+// finds all others there adds the sums up, always in the order of K, writes y and sets the counter back to zero. No
+// block waits for another, and the counters are ready for the next launch, also in a CUDA graph.
+struct TileSplits {
+    int count = 1;
+    float* sums = nullptr;        // [tiles, count, threads of a block, sums of a thread], aligned to 128 bytes
+    int32_t* counters = nullptr;  // [tiles], zero before the first launch
 };
 
 template <typename Weights, typename T, typename Shape>
@@ -58,7 +71,8 @@ __global__ void tile_gemm_kernel(
     T* __restrict__ y,
     int m,
     int n,
-    int k
+    int k,
+    const TileSplits splits
 ) {
 #if AYAKA_HAS_SM80
     constexpr int BM = Shape::BM;
@@ -93,7 +107,10 @@ __global__ void tile_gemm_kernel(
     const int col_base = blockIdx.y * BN;
     const int warp_col = warp % Shape::N_WARPS * 8 * N_SUB;
     const int warp_row = warp / Shape::N_WARPS * kWarpRows;
-    const int stages = (k + kStageK - 1) / kStageK;
+    const int all_stages = (k + kStageK - 1) / kStageK;
+    const int per_split = Shape::SPLIT ? (all_stages + splits.count - 1) / splits.count : all_stages;
+    const int first_stage = Shape::SPLIT ? static_cast<int>(blockIdx.z) * per_split : 0;
+    const int stages = Shape::SPLIT ? min(first_stage + per_split, all_stages) : all_stages;  // the end of this block's
 
     // What this thread copies in every stage. The sources advance by one stage with each copy, so the loop does no
     // address arithmetic of its own.
@@ -108,7 +125,7 @@ __global__ void tile_gemm_kernel(
         const int v = tid + i * kThreads;
         const int row = row_base + v / kRowVecs;
         a_valid[i] = row < m;
-        a_src[i] = x + static_cast<int64_t>(min(row, m - 1)) * k + v % kRowVecs * 8;
+        a_src[i] = x + static_cast<int64_t>(min(row, m - 1)) * k + first_stage * kStageK + v % kRowVecs * 8;
     }
     const uint8_t* b_src[kBCopies];
     int b_end[kBCopies];  // weights of the stage that have to exist for this copy, none of them in an empty line
@@ -138,6 +155,12 @@ __global__ void tile_gemm_kernel(
         }
     }
     const int64_t b_stride = weights.template stride<kStageK>();
+    if constexpr (Shape::SPLIT) {
+        #pragma unroll
+        for (int i = 0; i < kBCopies; ++i) {
+            b_src[i] += first_stage * b_stride;
+        }
+    }
 
     auto copy_stage = [&](int stage, int buf) {
         const int count = min(kStageK, k - stage * kStageK);
@@ -188,11 +211,11 @@ __global__ void tile_gemm_kernel(
         shifts[ns] = Weights::kAligned ? 0 : reinterpret_cast<uintptr_t>(weights.row(row, 0)) & 15;
     }
     typename Weights::Scales next_scales[N_SUB];
-    read_scales(0, next_scales);
+    read_scales(Shape::SPLIT ? min(first_stage, all_stages - 1) : 0, next_scales);
     #pragma unroll
     for (int stage = 0; stage < STAGES - 1; ++stage) {
-        if (stage < stages) {
-            copy_stage(stage, stage);
+        if (first_stage + stage < stages) {
+            copy_stage(first_stage + stage, stage);
         } else {
             cp_async_commit();
         }
@@ -200,7 +223,7 @@ __global__ void tile_gemm_kernel(
     int buf = 0;
     int next_buf = STAGES - 1;
     float sum[M_SUB][N_SUB][4];  // of the current stage, if it has a scale of its own
-    for (int stage = 0; stage < stages; ++stage) {
+    for (int stage = first_stage; stage < stages; ++stage) {
         // Stages later than this one stay under way.
         cp_async_wait<STAGES - 2>();
         // One barrier for two things: this stage is visible, and nobody still reads the buffer that is filled next.
@@ -264,6 +287,51 @@ __global__ void tile_gemm_kernel(
         }
         next_buf = buf;  // the one that is free after the next barrier
         buf = buf + 1 == STAGES ? 0 : buf + 1;
+    }
+
+    if constexpr (Shape::SPLIT) {
+        __shared__ int s_arrived;
+        const int64_t tile = static_cast<int64_t>(blockIdx.y) * gridDim.x + blockIdx.x;
+        constexpr int kVecs = Shape::kThreadSums / 4;
+        const auto place = [&](int split) {
+            const int64_t block = tile * splits.count + split;
+            return reinterpret_cast<float4*>(splits.sums) + (block * kThreads + tid) * kVecs;
+        };
+        float4* mine = place(blockIdx.z);
+        #pragma unroll
+        for (int i = 0; i < kVecs; ++i) {
+            const float(&v)[4] = d[i / N_SUB][i % N_SUB];
+            mine[i] = make_float4(v[0], v[1], v[2], v[3]);
+        }
+        __threadfence();  // the sums of this block are visible before it counts itself
+        __syncthreads();
+        if (tid == 0) {
+            s_arrived = atomicAdd(&splits.counters[tile], 1) + 1;
+        }
+        __syncthreads();
+        if (s_arrived != splits.count) {
+            return;
+        }
+        __threadfence();
+        if (tid == 0) {
+            splits.counters[tile] = 0;
+        }
+        #pragma unroll
+        for (int i = 0; i < kVecs; ++i) {
+            float(&v)[4] = d[i / N_SUB][i % N_SUB];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                v[j] = 0.0f;
+            }
+            #pragma unroll 1
+            for (int split = 0; split < splits.count; ++split) {
+                const float4 part = ld_global_cg(place(split) + i);
+                v[0] += part.x;
+                v[1] += part.y;
+                v[2] += part.z;
+                v[3] += part.w;
+            }
+        }
     }
 
     #pragma unroll
@@ -335,11 +403,19 @@ struct GroupScales {
 
 template <typename Shape, typename Weights, typename T>
 void launch_tile_gemm(
-    const T* x, const Weights& weights, const T* bias, T* y, int m, int n, int k, cudaStream_t stream
+    const T* x,
+    const Weights& weights,
+    const T* bias,
+    T* y,
+    int m,
+    int n,
+    int k,
+    cudaStream_t stream,
+    const TileSplits& splits = {}
 ) {
-    const dim3 grid((m + Shape::BM - 1) / Shape::BM, (n + Shape::BN - 1) / Shape::BN);
+    const dim3 grid((m + Shape::BM - 1) / Shape::BM, (n + Shape::BN - 1) / Shape::BN, splits.count);
     tile_gemm_kernel<Weights, T, Shape><<<grid, Shape::kThreads, 0, stream>>>(
-        x, weights, bias, y, m, n, k
+        x, weights, bias, y, m, n, k, splits
     );
 }
 
@@ -372,14 +448,99 @@ inline GpuShape gpu_shape() {
     return gpu;
 }
 
+// Scratch memory for split tiles: first a counter for each block, then their sums. The counters have to be zero before
+// the first launch that uses them; every launch leaves them that way. Launches that share it run one after the other.
+struct SplitWorkspace {
+    void* data = nullptr;
+    int64_t bytes = 0;
+};
+
+constexpr int kSplitRows = 32;   // more rows make enough tiles without splitting them
+constexpr int kSplitThreads = 128;
+constexpr int kMaxSplits = 8;
+
+// Blocks of split tiles that a GPU is given at a time, measured on an L4: 4.5 on an SM.
+inline int split_blocks(const GpuShape& gpu) {
+    return 9 * gpu.sms / 2;
+}
+
+inline int64_t split_counter_bytes(const GpuShape& gpu) {
+    return (static_cast<int64_t>(split_blocks(gpu)) * 4 + 127) / 128 * 128;
+}
+
+// Whether a product may be split at all. A short row gains less than the start of more blocks, their meeting, and
+// clearing the counters in a graph cost.
+inline bool may_split(const GpuShape& gpu, int m, int n, int k) {
+    return m > 4 && m <= kSplitRows && k > 15 * 128 && 2 * ((n + 31) / 32) <= split_blocks(gpu);
+}
+
+inline int64_t split_workspace_bytes(const GpuShape& gpu) {
+    constexpr int kSums = TileShape<kSplitRows, 1, 4, 1, 128, 2, true>::kThreadSums;
+    return split_counter_bytes(gpu) + static_cast<int64_t>(split_blocks(gpu)) * kSplitThreads * kSums * 4;
+}
+
+// How often to split the tiles of a product with few rows, so that its blocks fill the GPU once. The answer depends on
+// the shape and the GPU only: a CUDA graph and an eager step add in the same order.
+template <typename Weights>
+TileSplits plan_splits(const SplitWorkspace& workspace, int m, int n, int k) {
+    const GpuShape gpu = gpu_shape();
+    if (workspace.data == nullptr || workspace.bytes < split_workspace_bytes(gpu) || !may_split(gpu, m, n, k)) {
+        return {};
+    }
+    // Shared memory of the tile for 17 to 32 rows. More blocks than fit at a time would wait for a second round.
+    constexpr int kLineBytes = Weights::kLayout == kRows ? Weights::bytes(128) + 16 : 64;
+    constexpr int kTallBytes = 2 * (32 * 136 * 2 + 32 * kLineBytes) + Weights::kTableWords * 4;
+    const int room = m <= 16 ? split_blocks(gpu) : gpu.sms * min(max(gpu.shared_bytes / kTallBytes, 1), 4);
+    const int tiles = (n + 31) / 32;
+    const int stages = (k + 127) / 128;
+    const int count = min(min(room / tiles, stages / 4), kMaxSplits);
+    if (count < 2) {
+        return {};
+    }
+    auto* bytes = static_cast<uint8_t*>(workspace.data);
+    return {count, reinterpret_cast<float*>(bytes + split_counter_bytes(gpu)), reinterpret_cast<int32_t*>(bytes)};
+}
+
+template <typename Weights, typename T>
+void launch_split_tiles(
+    const T* x,
+    const Weights& weights,
+    const T* bias,
+    T* y,
+    int m,
+    int n,
+    int k,
+    cudaStream_t stream,
+    const TileSplits& splits
+) {
+    if (m <= 16) {
+        launch_tile_gemm<TileShape<16, 1, 4, 1, 128, 2, true>>(x, weights, bias, y, m, n, k, stream, splits);
+    } else {
+        launch_tile_gemm<TileShape<32, 1, 4, 1, 128, 2, true>>(x, weights, bias, y, m, n, k, stream, splits);
+    }
+}
+
 // Launch a tile shape for this product; the thresholds were measured on an L4. `bias` may be null.
 //
 // Wide tiles read the activations less often, and few warps per tile decode less at a time. Both only pay while
 // there are enough tiles to keep every SM busy; a small product wants many warps on few columns.
 template <typename Weights, typename T>
 void launch_tiles(
-    const T* x, const Weights& weights, const T* bias, T* y, int m, int n, int k, cudaStream_t stream
+    const T* x,
+    const Weights& weights,
+    const T* bias,
+    T* y,
+    int m,
+    int n,
+    int k,
+    cudaStream_t stream,
+    const SplitWorkspace& workspace = {}
 ) {
+    const TileSplits splits = plan_splits<Weights>(workspace, m, n, k);
+    if (splits.count > 1) {
+        launch_split_tiles(x, weights, bias, y, m, n, k, stream, splits);
+        return;
+    }
     constexpr bool kShortStages = Weights::bytes(64) % 16 == 0;
     const auto tiles = [&](int rows, int columns) { return ((m + rows - 1) / rows) * ((n + columns - 1) / columns); };
     const int sms = gpu_shape().sms;

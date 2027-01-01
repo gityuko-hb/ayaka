@@ -155,6 +155,53 @@ def _candidate_library_paths() -> tuple[Path, ...]:
     return tuple(paths)
 
 
+#: Products with an ``_ex`` form that takes scratch memory for split tiles.
+_SPLIT_PRODUCTS: Final = (
+    "ayaka_int4_gemm",
+    "ayaka_mxfp4_gemm",
+    "ayaka_lut2_4d_gemm",
+    "ayaka_lut3_linear",
+)
+#: Rows for which those products can split their tiles. Fewer have kernels of their own.
+_SPLIT_ROWS: Final = range(5, 33)
+
+
+def _bind_split_signatures(lib: ctypes.CDLL) -> None:
+    if not hasattr(lib, "ayaka_split_workspace_bytes"):
+        return
+    lib.ayaka_split_workspace_bytes.argtypes = [
+        *[ctypes.c_int32] * 3,
+        ctypes.POINTER(ctypes.c_int64),
+    ]
+    lib.ayaka_split_workspace_bytes.restype = ctypes.c_int64
+    for name in _SPLIT_PRODUCTS:
+        plain, extended = getattr(lib, name), getattr(lib, f"{name}_ex")
+        workspace = [ctypes.c_void_p, ctypes.c_int64]
+        extended.argtypes = [*plain.argtypes[:-1], *workspace, plain.argtypes[-1]]
+        extended.restype = plain.restype
+
+
+def _launch_product(
+    lib: ctypes.CDLL, symbol: str, x: Tensor, out_features: int, *args: object
+) -> int:
+    """Launch a product for the rows of ``x``, with scratch memory where it may split its tiles."""
+    stream = _current_stream_ptr(x)
+    rows, width = int(x.shape[0]), int(x.shape[1])
+    counters = ctypes.c_int64()
+    size = 0
+    if rows in _SPLIT_ROWS and hasattr(lib, f"{symbol}_ex"):
+        size = int(
+            lib.ayaka_split_workspace_bytes(rows, out_features, width, ctypes.byref(counters))
+        )
+    if not size:
+        return int(getattr(lib, symbol)(*args, ctypes.c_void_p(stream)))
+    from ayaka.ops.backends.cuda._workspaces import split_workspace
+
+    memory = split_workspace(x.device, stream, size, counters.value)
+    extended = getattr(lib, f"{symbol}_ex")
+    return int(extended(*args, ctypes.c_void_p(memory.data_ptr()), size, ctypes.c_void_p(stream)))
+
+
 def _bind_signatures(lib: ctypes.CDLL) -> None:
     c_vp = ctypes.c_void_p
     c_i32 = ctypes.c_int32
@@ -1060,6 +1107,7 @@ def _load_library() -> ctypes.CDLL | None:
         try:
             lib = ctypes.CDLL(str(candidate))
             _bind_signatures(lib)
+            _bind_split_signatures(lib)
         except (OSError, AttributeError):
             continue
         _lib_cache = lib
@@ -2597,8 +2645,8 @@ def mxfp4_gemm(x: Tensor, blocks: Tensor, scales: Tensor, out: Tensor) -> bool:
     ):
         raise ValueError("invalid MXFP4 tensors")
     with torch.cuda.device(x.device):
-        rc = lib.ayaka_mxfp4_gemm(
-            *(a.data_ptr() for a in args), m, n, k, _dtype_code(x), _current_stream_ptr(x)
+        rc = _launch_product(
+            lib, "ayaka_mxfp4_gemm", x, n, *(a.data_ptr() for a in args), m, n, k, _dtype_code(x)
         )
     if rc:
         raise BackendError(f"MXFP4 GEMM failed with status {rc}")
@@ -2638,8 +2686,9 @@ def lut2_gemm(
     ):
         raise ValueError("invalid LUT2 tensors")
     with torch.cuda.device(x.device):
-        rc = lib.ayaka_lut2_4d_gemm(
-            *(a.data_ptr() for a in args), m, n, k, group, _dtype_code(x), _current_stream_ptr(x)
+        pointers = (a.data_ptr() for a in args)
+        rc = _launch_product(
+            lib, "ayaka_lut2_4d_gemm", x, n, *pointers, m, n, k, group, _dtype_code(x)
         )
     if rc:
         raise BackendError(f"LUT2-4D GEMM failed with status {rc}")
@@ -2671,21 +2720,22 @@ def lut3_linear(
     lut_c = lut.float().contiguous()
     bias_c = bias.contiguous() if bias is not None else None
     bias_ptr = ctypes.c_void_p(bias_c.data_ptr()) if bias_c is not None else ctypes.c_void_p(0)
-    rc = int(
-        lib.ayaka_lut3_linear(
-            ctypes.c_void_p(flat_x.data_ptr()),
-            ctypes.c_void_p(qw_c.data_ptr()),
-            ctypes.c_void_p(sc_c.data_ptr()),
-            ctypes.c_void_p(lut_c.data_ptr()),
-            bias_ptr,
-            ctypes.c_void_p(flat_out.data_ptr()),
-            m_dim,
-            n_dim,
-            k_dim,
-            int(group_size),
-            _dtype_code(flat_x),
-            ctypes.c_void_p(_current_stream_ptr(flat_x)),
-        )
+    rc = _launch_product(
+        lib,
+        "ayaka_lut3_linear",
+        flat_x,
+        n_dim,
+        ctypes.c_void_p(flat_x.data_ptr()),
+        ctypes.c_void_p(qw_c.data_ptr()),
+        ctypes.c_void_p(sc_c.data_ptr()),
+        ctypes.c_void_p(lut_c.data_ptr()),
+        bias_ptr,
+        ctypes.c_void_p(flat_out.data_ptr()),
+        m_dim,
+        n_dim,
+        k_dim,
+        int(group_size),
+        _dtype_code(flat_x),
     )
     if rc != 0:
         raise BackendError(f"ayaka_lut3_linear failed with status {rc}")
@@ -3656,22 +3706,23 @@ def _fp8_block128_product(
         # CUDA graph that is being captured keeps it.
         size = int(lib.ayaka_fp8_block128_scratch_bytes(m_dim, k_dim))
         held.append(x.new_empty((size,), dtype=require_torch(capability="cuda_kernels").uint8))
-    rc = int(
-        getattr(lib, symbol)(
-            ctypes.c_void_p(x.data_ptr()),
-            ctypes.c_void_p(weight.data_ptr()),
-            ctypes.c_void_p(scale.data_ptr()),
-            ctypes.c_void_p(0 if bias is None else bias.data_ptr()),
-            ctypes.c_void_p(out.data_ptr()),
-            *(ctypes.c_void_p(tensor.data_ptr()) for tensor in held),
-            m_dim,
-            n_dim,
-            k_dim,
-            int(scale.stride(0)),
-            int(scale.stride(1)),
-            dtype_code,
-            ctypes.c_void_p(_current_stream_ptr(x)),
-        )
+    rc = _launch_product(
+        lib,
+        symbol,
+        x,
+        n_dim,
+        ctypes.c_void_p(x.data_ptr()),
+        ctypes.c_void_p(weight.data_ptr()),
+        ctypes.c_void_p(scale.data_ptr()),
+        ctypes.c_void_p(0 if bias is None else bias.data_ptr()),
+        ctypes.c_void_p(out.data_ptr()),
+        *(ctypes.c_void_p(tensor.data_ptr()) for tensor in held),
+        m_dim,
+        n_dim,
+        k_dim,
+        int(scale.stride(0)),
+        int(scale.stride(1)),
+        dtype_code,
     )
     return rc == 0
 
@@ -4107,24 +4158,25 @@ def _int4_product(
             return False
     else:
         return False
-    rc = int(
-        getattr(lib, symbol)(
-            ctypes.c_void_p(x.data_ptr()),
-            ctypes.c_void_p(qweight.data_ptr()),
-            ctypes.c_void_p(scales.data_ptr()),
-            ctypes.c_void_p(0 if is_sym or qzeros is None else qzeros.data_ptr()),
-            ctypes.c_void_p(0 if bias is None else bias.data_ptr()),
-            ctypes.c_void_p(out.data_ptr()),
-            m_dim,
-            n_dim,
-            k_dim,
-            int(group_size),
-            pack_code,
-            1 if is_sym else 0,
-            int(zp_offset),
-            dtype_code,
-            ctypes.c_void_p(_current_stream_ptr(x)),
-        )
+    rc = _launch_product(
+        lib,
+        symbol,
+        x,
+        n_dim,
+        ctypes.c_void_p(x.data_ptr()),
+        ctypes.c_void_p(qweight.data_ptr()),
+        ctypes.c_void_p(scales.data_ptr()),
+        ctypes.c_void_p(0 if is_sym or qzeros is None else qzeros.data_ptr()),
+        ctypes.c_void_p(0 if bias is None else bias.data_ptr()),
+        ctypes.c_void_p(out.data_ptr()),
+        m_dim,
+        n_dim,
+        k_dim,
+        int(group_size),
+        pack_code,
+        1 if is_sym else 0,
+        int(zp_offset),
+        dtype_code,
     )
     return rc == 0
 

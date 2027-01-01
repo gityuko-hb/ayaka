@@ -102,6 +102,13 @@ __device__ __forceinline__ void cp_async_commit() {
     asm volatile("cp.async.commit_group;\n" ::: "memory");
 }
 
+// Reads past L1, which does not see what other SMs wrote during this launch.
+__device__ __forceinline__ float4 ld_global_cg(const float4* src) {
+    float4 v;
+    asm volatile("ld.global.cg.v4.f32 {%0, %1, %2, %3}, [%4];" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(src));
+    return v;
+}
+
 // Four 8 x 8 matrices of 16-bit values. Every lane names one row of 16 bytes: lanes 0-7 those of the first
 // matrix, 8-15 of the second, and so on. r[i] gets two neighbours of matrix i, in the layout of an MMA fragment.
 __device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* smem_row) {
@@ -144,6 +151,7 @@ __device__ __forceinline__ void cp_async_ca_16(void*, const void*, bool) {}
 __device__ __forceinline__ void cp_async_ca_4(void*, const void*, bool) {}
 __device__ __forceinline__ void cp_async_commit() {}
 __device__ __forceinline__ void ldmatrix_x4(uint32_t (&)[4], const void*) {}
+__device__ __forceinline__ float4 ld_global_cg(const float4* src) { return *src; }
 template <int N_WAIT>
 __device__ __forceinline__ void cp_async_wait() {}
 #endif

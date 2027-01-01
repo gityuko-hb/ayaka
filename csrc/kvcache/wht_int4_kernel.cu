@@ -175,7 +175,7 @@ __global__ void wht_int4_decode_kernel(
 extern "C" {
 
 AYAKA_API int32_t ayaka_kernels_abi_version(void) {
-    return 1;
+    return 2;
 }
 
 AYAKA_API int32_t ayaka_wht_int4_encode(

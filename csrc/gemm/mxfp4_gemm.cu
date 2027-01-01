@@ -421,7 +421,8 @@ int32_t launch_mxfp4(
     int32_t m,
     int32_t n,
     int32_t k,
-    void* stream
+    void* stream,
+    const SplitWorkspace& workspace
 ) {
     auto s = reinterpret_cast<cudaStream_t>(stream);
     const auto* xp = static_cast<const T*>(x);
@@ -429,7 +430,7 @@ int32_t launch_mxfp4(
     if (m > 4 && (reinterpret_cast<uintptr_t>(blocks) & 15) == 0) {
         const Mxfp4Weights<T> weights{blocks, scales, k};
         const T* no_bias = nullptr;
-        launch_tiles(xp, weights, no_bias, yp, m, n, k, s);
+        launch_tiles(xp, weights, no_bias, yp, m, n, k, s, workspace);
         return cudaGetLastError() == cudaSuccess ? 0 : -3;
     }
     // One launch, unless the weights are not aligned for the asynchronous copies.
@@ -498,6 +499,33 @@ int32_t launch_mxfp4_indexed_moe(
 
 extern "C" {
 
+AYAKA_API int32_t ayaka_mxfp4_gemm_ex(
+    const void* x,
+    const uint8_t* blocks,
+    const uint8_t* scales,
+    void* y,
+    int32_t m,
+    int32_t n,
+    int32_t k,
+    int32_t dtype,
+    void* workspace,
+    int64_t workspace_bytes,
+    void* stream
+) {
+    if (!m) return 0;
+    if (!x || !blocks || !scales || !y || m < 0 || n <= 0 || k <= 0 || (k % 32) != 0 ||
+        (reinterpret_cast<uintptr_t>(x) & 15)) {
+        return -1;
+    }
+    if (dtype == AYAKA_DTYPE_BF16) {
+        return launch_mxfp4<__nv_bfloat16>(x, blocks, scales, y, m, n, k, stream, {workspace, workspace_bytes});
+    }
+    if (dtype == AYAKA_DTYPE_FP16) {
+        return launch_mxfp4<__half>(x, blocks, scales, y, m, n, k, stream, {workspace, workspace_bytes});
+    }
+    return -2;
+}
+
 AYAKA_API int32_t ayaka_mxfp4_gemm(
     const void* x,
     const uint8_t* blocks,
@@ -509,18 +537,7 @@ AYAKA_API int32_t ayaka_mxfp4_gemm(
     int32_t dtype,
     void* stream
 ) {
-    if (!m) return 0;
-    if (!x || !blocks || !scales || !y || m < 0 || n <= 0 || k <= 0 || (k % 32) != 0 ||
-        (reinterpret_cast<uintptr_t>(x) & 15)) {
-        return -1;
-    }
-    if (dtype == AYAKA_DTYPE_BF16) {
-        return launch_mxfp4<__nv_bfloat16>(x, blocks, scales, y, m, n, k, stream);
-    }
-    if (dtype == AYAKA_DTYPE_FP16) {
-        return launch_mxfp4<__half>(x, blocks, scales, y, m, n, k, stream);
-    }
-    return -2;
+    return ayaka_mxfp4_gemm_ex(x, blocks, scales, y, m, n, k, dtype, nullptr, 0, stream);
 }
 
 AYAKA_API int32_t ayaka_mxfp4_routed_linear(
