@@ -276,6 +276,40 @@ AYAKA_API int32_t ayaka_paged_decode_splitkv(
     void* stream
 );
 
+/* Single-launch Split-KV FlashDecoding: when counters != NULL and num_splits > 1, the last
+ * split CTA of each tile reduces splits 0..num_splits-1 in fixed order and resets its counter
+ * to 0 (caller zeroes counters once at allocation; >= batch * num_heads int32 elements).
+ * When counters == NULL, behaves identically to ayaka_paged_decode_splitkv (2 launches).
+ */
+AYAKA_API int32_t ayaka_paged_decode_splitkv_ex(
+    const void* q,
+    const void* k_cache,
+    const void* v_cache,
+    const int32_t* block_table,
+    const int32_t* kv_lengths,
+    const float* sinks,
+    float* partial_o,
+    float* partial_m,
+    float* partial_l,
+    int32_t* counters,
+    void* out,
+    int32_t batch,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t block_size,
+    int32_t max_blocks,
+    int32_t num_splits,
+    int32_t layout,
+    int32_t dtype,
+    int32_t is_fp8_cache,
+    float scale,
+    float k_scale,
+    float v_scale,
+    int32_t window_size,
+    void* stream
+);
+
 /* Unified ragged PagedAttention for PREFILL, VERIFY, and MIXED steps.
  * q:              [total_rows, num_heads, head_dim] in dtype
  * k_cache, v_cache: paged KV buffers
@@ -572,6 +606,43 @@ AYAKA_API int32_t ayaka_sealkv_paged_decode_splitkv_ml(
     float* partial_o,
     float* partial_m,
     float* partial_l,
+    void* out,
+    float* out_m,
+    float* out_l,
+    int32_t batch,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t max_blocks,
+    int32_t num_splits,
+    int32_t raw_layout,
+    int32_t dtype,
+    int32_t k_bits,
+    int32_t v_bits,
+    float scale,
+    int32_t window_size,
+    void* stream
+);
+
+/* Single-launch SealKV Split-KV decode: when counters != NULL and num_splits > 1, the last
+ * split CTA of each head-group tile reduces splits 0..num_splits-1 in fixed order and resets
+ * its counter to 0 (caller zeroes counters once at allocation; >= batch * num_heads int32).
+ * When counters == NULL, behaves identically to ayaka_sealkv_paged_decode_splitkv_ml.
+ */
+AYAKA_API int32_t ayaka_sealkv_paged_decode_splitkv_ml_ex(
+    const void* q,
+    const void* raw_k,
+    const void* raw_v,
+    const uint8_t* sealed_k,
+    const uint8_t* sealed_v,
+    const float* signs,
+    const int32_t* block_table,
+    const int32_t* kv_lengths,
+    const float* sinks,
+    float* partial_o,
+    float* partial_m,
+    float* partial_l,
+    int32_t* counters,
     void* out,
     float* out_m,
     float* out_l,

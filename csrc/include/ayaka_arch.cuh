@@ -109,6 +109,18 @@ __device__ __forceinline__ float4 ld_global_cg(const float4* src) {
     return v;
 }
 
+__device__ __forceinline__ float ld_global_cg_f32(const float* src) {
+    float v;
+    asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(v) : "l"(src));
+    return v;
+}
+
+__device__ __forceinline__ int32_t atomic_add_acquire(int32_t* addr, int32_t val) {
+    int32_t old;
+    asm volatile("atom.global.acquire.gpu.add.s32 %0, [%1], %2;" : "=r"(old) : "l"(addr), "r"(val) : "memory");
+    return old;
+}
+
 // Four 8 x 8 matrices of 16-bit values. Every lane names one row of 16 bytes: lanes 0-7 those of the first
 // matrix, 8-15 of the second, and so on. r[i] gets two neighbours of matrix i, in the layout of an MMA fragment.
 __device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* smem_row) {
@@ -152,6 +164,12 @@ __device__ __forceinline__ void cp_async_ca_4(void*, const void*, bool) {}
 __device__ __forceinline__ void cp_async_commit() {}
 __device__ __forceinline__ void ldmatrix_x4(uint32_t (&)[4], const void*) {}
 __device__ __forceinline__ float4 ld_global_cg(const float4* src) { return *src; }
+__device__ __forceinline__ float ld_global_cg_f32(const float* src) { return *src; }
+__device__ __forceinline__ int32_t atomic_add_acquire(int32_t* addr, int32_t val) {
+    int32_t old = *addr;
+    *addr = old + val;
+    return old;
+}
 template <int N_WAIT>
 __device__ __forceinline__ void cp_async_wait() {}
 #endif

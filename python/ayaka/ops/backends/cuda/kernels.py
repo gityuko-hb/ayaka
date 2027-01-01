@@ -298,6 +298,11 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         c_vp,
     ]
     lib.ayaka_paged_decode_splitkv.restype = c_i32
+    if hasattr(lib, "ayaka_paged_decode_splitkv_ex"):
+        lib.ayaka_paged_decode_splitkv_ex.argtypes = (
+            [c_vp] * 11 + [c_i32] * 10 + [c_f32] * 3 + [c_i32, c_vp]
+        )
+        lib.ayaka_paged_decode_splitkv_ex.restype = c_i32
 
     lib.ayaka_paged_ragged_attention.argtypes = [
         c_vp,
@@ -475,6 +480,11 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
                 [c_vp] * 15 + [c_i32] * 10 + [c_f32, c_i32, c_vp]
             )
             lib.ayaka_sealkv_paged_decode_splitkv_ml.restype = c_i32
+        if hasattr(lib, "ayaka_sealkv_paged_decode_splitkv_ml_ex"):
+            lib.ayaka_sealkv_paged_decode_splitkv_ml_ex.argtypes = (
+                [c_vp] * 16 + [c_i32] * 10 + [c_f32, c_i32, c_vp]
+            )
+            lib.ayaka_sealkv_paged_decode_splitkv_ml_ex.restype = c_i32
 
         if hasattr(lib, "ayaka_sealkv_cold_smem_attention_v2"):
             lib.ayaka_sealkv_cold_smem_attention_v2.argtypes = (
@@ -1420,6 +1430,15 @@ def sphere_topk_cofetch(
         raise BackendError(f"ayaka_sphere_select_signed failed with status {rc}")
 
 
+_SINGLE_LAUNCH_DECODE: bool = True
+
+
+def _decode_split_counters(q: Tensor, stream: int, count: int) -> Tensor:
+    from ayaka.ops.backends.cuda._workspaces import counter_workspace
+
+    return counter_workspace(q.device, stream, count)
+
+
 def paged_decode_splitkv(
     q: Tensor,
     k_cache: Tensor,
@@ -1440,6 +1459,7 @@ def paged_decode_splitkv(
     partial_o: Tensor | None = None,
     partial_m: Tensor | None = None,
     partial_l: Tensor | None = None,
+    counters: Tensor | None = None,
 ) -> None:
     """Fused Split-KV FlashDecoding over paged KV buffers (CUDA-Graph safe)."""
     lib = _require_lib()
@@ -1447,10 +1467,49 @@ def paged_decode_splitkv(
     num_kv_heads = int(k_cache.shape[2] if layout is KVLayoutKind.NHD else k_cache.shape[1])
     max_blocks = int(block_table.shape[1])
     layout_code = _LAYOUT_NHD if layout is KVLayoutKind.NHD else _LAYOUT_HND
+    stream = _current_stream_ptr(q)
     sinks_ptr = ctypes.c_void_p(sinks.data_ptr()) if sinks is not None else ctypes.c_void_p(0)
     po_ptr = ctypes.c_void_p(partial_o.data_ptr()) if partial_o is not None else ctypes.c_void_p(0)
     pm_ptr = ctypes.c_void_p(partial_m.data_ptr()) if partial_m is not None else ctypes.c_void_p(0)
     pl_ptr = ctypes.c_void_p(partial_l.data_ptr()) if partial_l is not None else ctypes.c_void_p(0)
+    if num_splits > 1 and _SINGLE_LAUNCH_DECODE and hasattr(lib, "ayaka_paged_decode_splitkv_ex"):
+        cnt = counters
+        if cnt is None and batch > 0 and num_heads > 0:
+            cnt = _decode_split_counters(q, stream, batch * num_heads)
+        cnt_ptr = ctypes.c_void_p(cnt.data_ptr()) if cnt is not None else ctypes.c_void_p(0)
+        rc = int(
+            lib.ayaka_paged_decode_splitkv_ex(
+                ctypes.c_void_p(q.data_ptr()),
+                ctypes.c_void_p(k_cache.data_ptr()),
+                ctypes.c_void_p(v_cache.data_ptr()),
+                ctypes.c_void_p(block_table.data_ptr()),
+                ctypes.c_void_p(kv_lengths.data_ptr()),
+                sinks_ptr,
+                po_ptr,
+                pm_ptr,
+                pl_ptr,
+                cnt_ptr,
+                ctypes.c_void_p(out.data_ptr()),
+                batch,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                int(block_size),
+                max_blocks,
+                int(num_splits),
+                layout_code,
+                _dtype_code(q),
+                1 if is_fp8 else 0,
+                float(scale),
+                float(k_scale),
+                float(v_scale),
+                int(window) if window is not None else 0,
+                ctypes.c_void_p(stream),
+            )
+        )
+        if rc != 0:
+            raise BackendError(f"ayaka_paged_decode_splitkv_ex failed with status {rc}")
+        return
     rc = int(
         lib.ayaka_paged_decode_splitkv(
             ctypes.c_void_p(q.data_ptr()),
@@ -1477,7 +1536,7 @@ def paged_decode_splitkv(
             float(k_scale),
             float(v_scale),
             int(window) if window is not None else 0,
-            ctypes.c_void_p(_current_stream_ptr(q)),
+            ctypes.c_void_p(stream),
         )
     )
     if rc != 0:
@@ -2180,6 +2239,7 @@ def sealkv_paged_decode_splitkv(
     partial_l: Tensor | None = None,
     out_m: Tensor | None = None,
     out_l: Tensor | None = None,
+    counters: Tensor | None = None,
 ) -> None:
     """Fused Split-KV FlashDecoding over mixed Raw (Sink/Window) + Sealed (BMS+RHT) VRAM blocks."""
     lib = _require_lib()
@@ -2187,10 +2247,58 @@ def sealkv_paged_decode_splitkv(
     num_kv_heads = int(raw_k.shape[2] if raw_layout is KVLayoutKind.NHD else raw_k.shape[1])
     max_blocks = int(block_table.shape[1])
     layout_code = _LAYOUT_NHD if raw_layout is KVLayoutKind.NHD else _LAYOUT_HND
+    stream = _current_stream_ptr(q)
     sinks_ptr = ctypes.c_void_p(sinks.data_ptr()) if sinks is not None else ctypes.c_void_p(0)
     po_ptr = ctypes.c_void_p(partial_o.data_ptr()) if partial_o is not None else ctypes.c_void_p(0)
     pm_ptr = ctypes.c_void_p(partial_m.data_ptr()) if partial_m is not None else ctypes.c_void_p(0)
     pl_ptr = ctypes.c_void_p(partial_l.data_ptr()) if partial_l is not None else ctypes.c_void_p(0)
+    if (
+        num_splits > 1
+        and _SINGLE_LAUNCH_DECODE
+        and hasattr(lib, "ayaka_sealkv_paged_decode_splitkv_ml_ex")
+    ):
+        om_ptr = ctypes.c_void_p(out_m.data_ptr()) if out_m is not None else ctypes.c_void_p(0)
+        ol_ptr = ctypes.c_void_p(out_l.data_ptr()) if out_l is not None else ctypes.c_void_p(0)
+        cnt = counters
+        if cnt is None and batch > 0 and num_heads > 0:
+            cnt = _decode_split_counters(q, stream, batch * num_heads)
+        cnt_ptr = ctypes.c_void_p(cnt.data_ptr()) if cnt is not None else ctypes.c_void_p(0)
+        rc = int(
+            lib.ayaka_sealkv_paged_decode_splitkv_ml_ex(
+                ctypes.c_void_p(q.data_ptr()),
+                ctypes.c_void_p(raw_k.data_ptr()),
+                ctypes.c_void_p(raw_v.data_ptr()),
+                ctypes.c_void_p(sealed_k.data_ptr()),
+                ctypes.c_void_p(sealed_v.data_ptr()),
+                ctypes.c_void_p(signs.data_ptr()),
+                ctypes.c_void_p(block_table.data_ptr()),
+                ctypes.c_void_p(kv_lengths.data_ptr()),
+                sinks_ptr,
+                po_ptr,
+                pm_ptr,
+                pl_ptr,
+                cnt_ptr,
+                ctypes.c_void_p(out.data_ptr()),
+                om_ptr,
+                ol_ptr,
+                batch,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                max_blocks,
+                int(num_splits),
+                layout_code,
+                _dtype_code(q),
+                int(k_bits),
+                int(v_bits),
+                float(scale),
+                int(window) if window is not None else 0,
+                ctypes.c_void_p(stream),
+            )
+        )
+        if rc != 0:
+            raise BackendError(f"ayaka_sealkv_paged_decode_splitkv_ml_ex failed with status {rc}")
+        return
     if (out_m is not None or out_l is not None) and hasattr(
         lib, "ayaka_sealkv_paged_decode_splitkv_ml"
     ):
@@ -2225,7 +2333,7 @@ def sealkv_paged_decode_splitkv(
                 int(v_bits),
                 float(scale),
                 int(window) if window is not None else 0,
-                ctypes.c_void_p(_current_stream_ptr(q)),
+                ctypes.c_void_p(stream),
             )
         )
         if rc != 0:
@@ -2258,7 +2366,7 @@ def sealkv_paged_decode_splitkv(
             int(v_bits),
             float(scale),
             int(window) if window is not None else 0,
-            ctypes.c_void_p(_current_stream_ptr(q)),
+            ctypes.c_void_p(stream),
         )
     )
     if rc != 0:

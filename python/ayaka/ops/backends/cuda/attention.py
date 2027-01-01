@@ -86,7 +86,8 @@ class CudaRaggedGraphPlan:
 # Reusable Split-KV partial scratchpads keyed by (device_idx, batch, heads, dim, splits)
 # so CUDA-Graph captures bind stable addresses with zero per-step allocation.
 _splitkv_cache: dict[
-    tuple[int, int, int, int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    tuple[int, int, int, int, int],
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None],
 ] = {}
 
 
@@ -110,9 +111,9 @@ def choose_num_splits(batch: int, num_heads: int, *, device: torch.device) -> in
 
 def _splitkv_workspace(
     device: torch.device, batch: int, num_heads: int, head_dim: int, num_splits: int
-) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     if num_splits <= 1:
-        return None, None, None
+        return None, None, None, None
     key = (int(device.index or 0), batch, num_heads, head_dim, num_splits)
     cached = _splitkv_cache.get(key)
     if cached is None:
@@ -121,8 +122,15 @@ def _splitkv_workspace(
         )
         pm = torch.empty((batch, num_heads, num_splits), dtype=torch.float32, device=device)
         pl = torch.empty((batch, num_heads, num_splits), dtype=torch.float32, device=device)
-        cached = (po, pm, pl)
-        _splitkv_cache[key] = cached
+        capturing = device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+        cnt = (
+            None
+            if capturing
+            else torch.zeros((batch * num_heads,), dtype=torch.int32, device=device)
+        )
+        cached = (po, pm, pl, cnt)
+        if not capturing:
+            _splitkv_cache[key] = cached
     return cached
 
 
@@ -278,7 +286,7 @@ def attend(
             splits = meta.plan.num_splits
         else:
             splits = choose_num_splits(batch, heads, device=q_c.device)
-        po, pm, pl = _splitkv_workspace(q_c.device, batch, heads, buffers.head_dim, splits)
+        po, pm, pl, cnt = _splitkv_workspace(q_c.device, batch, heads, buffers.head_dim, splits)
         paged_decode_splitkv(
             q_c,
             buffers.k,
@@ -298,6 +306,7 @@ def attend(
             partial_o=po,
             partial_m=pm,
             partial_l=pl,
+            counters=cnt,
         )
         return
 

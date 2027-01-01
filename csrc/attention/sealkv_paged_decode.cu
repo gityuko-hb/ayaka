@@ -4,6 +4,7 @@
 #include <math.h>
 #include <stdint.h>
 
+#include "ayaka_arch.cuh"
 #include "ayaka_dtype.cuh"
 #include "ayaka_kernels.h"
 #include "ayaka_sealkv.cuh"
@@ -107,6 +108,184 @@ __device__ __forceinline__ void load_mean_chunk(
     }
 }
 
+// Single-launch atomic arrive + Last-CTA-Reduces for SealKV Split-KV.
+// Called by every split CTA of (blockIdx.x, blockIdx.y) after its partial_o/m/l are written,
+// including kv_len <= 0 and idle splits (blk_start >= blk_end), so the counter always reaches
+// num_splits and is reset to 0 before the launch ends.
+template <int HEAD_DIM, int G_TILE>
+__device__ __forceinline__ void sealkv_arrive_and_reduce(
+    const float* __restrict__ partial_o,
+    const float* __restrict__ partial_m,
+    const float* __restrict__ partial_l,
+    int32_t* __restrict__ counters,
+    const float* __restrict__ sinks,
+    void* __restrict__ out,
+    float* __restrict__ out_m,
+    float* __restrict__ out_l,
+    int b,
+    int h_base,
+    int kv_len,
+    int32_t num_heads,
+    int32_t num_splits,
+    int32_t dtype,
+    int tid
+) {
+    __shared__ int s_arrived;
+    const int tile_id = b * static_cast<int>(gridDim.x) + static_cast<int>(blockIdx.x);
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        s_arrived = ayaka::ptx::atomic_add_acquire(&counters[tile_id], 1) + 1;
+    }
+    __syncthreads();
+    if (s_arrived != num_splits) {
+        return;
+    }
+    if (tid == 0) {
+        counters[tile_id] = 0;
+    }
+    if (kv_len <= 0) {
+        #pragma unroll
+        for (int g = 0; g < G_TILE; ++g) {
+            int64_t bh_idx = static_cast<int64_t>(b) * num_heads + (h_base + g);
+            if (tid == 0) {
+                if (out_m) out_m[bh_idx] = -FLT_MAX;
+                if (out_l) out_l[bh_idx] = 0.0f;
+            }
+            int64_t out_base = bh_idx * HEAD_DIM;
+            for (int d = tid; d < HEAD_DIM; d += kDecodeThreads) {
+                ayaka::store_from_f32(out, out_base + d, 0.0f, dtype);
+            }
+        }
+        return;
+    }
+
+    constexpr int kDimVec4 = HEAD_DIM / 4;
+    constexpr int kMaxFastSplits = 16;
+    __shared__ float s_pm[G_TILE][kMaxFastSplits];
+    __shared__ float s_pl[G_TILE][kMaxFastSplits];
+    __shared__ float s_sc[G_TILE][kMaxFastSplits];
+    __shared__ float s_inv_l[G_TILE];
+    if (num_splits <= kMaxFastSplits) {
+        for (int idx = tid; idx < G_TILE * num_splits; idx += kDecodeThreads) {
+            const int g = idx / num_splits;
+            const int s = idx % num_splits;
+            const int64_t p = (static_cast<int64_t>(b) * num_heads + (h_base + g)) * num_splits + s;
+            s_pm[g][s] = ayaka::ptx::ld_global_cg_f32(partial_m + p);
+            s_pl[g][s] = ayaka::ptx::ld_global_cg_f32(partial_l + p);
+        }
+        __syncthreads();
+        if (tid < G_TILE) {
+            const int g = tid;
+            const int h = h_base + g;
+            const int64_t bh_idx = static_cast<int64_t>(b) * num_heads + h;
+            float mg = -FLT_MAX;
+            for (int s = 0; s < num_splits; ++s) {
+                if (s_pl[g][s] > 0.0f) {
+                    mg = fmaxf(mg, s_pm[g][s]);
+                }
+            }
+            if (sinks != nullptr) {
+                mg = fmaxf(mg, sinks[h]);
+            }
+            float lg = 0.0f;
+            for (int s = 0; s < num_splits; ++s) {
+                const float ls = s_pl[g][s];
+                float sc = 0.0f;
+                if (ls > 0.0f && mg > -FLT_MAX) {
+                    sc = __expf(s_pm[g][s] - mg);
+                    lg += ls * sc;
+                }
+                s_sc[g][s] = sc;
+            }
+            if (sinks != nullptr && mg > -FLT_MAX) {
+                lg += __expf(sinks[h] - mg);
+            }
+            s_inv_l[g] = (lg > 0.0f) ? (1.0f / lg) : 0.0f;
+            if (out_m) out_m[bh_idx] = (lg > 0.0f) ? mg : -FLT_MAX;
+            if (out_l) out_l[bh_idx] = lg;
+        }
+        __syncthreads();
+        const float4* po4 = reinterpret_cast<const float4*>(partial_o);
+        for (int at = tid; at < G_TILE * kDimVec4; at += kDecodeThreads) {
+            const int g = at / kDimVec4;
+            const int d4 = at % kDimVec4;
+            const int64_t bh_idx = static_cast<int64_t>(b) * num_heads + (h_base + g);
+            const int64_t base_split = bh_idx * num_splits;
+            const float inv_l = s_inv_l[g];
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            for (int s = 0; s < num_splits; ++s) {
+                const float sc = s_sc[g][s];
+                if (sc != 0.0f) {
+                    const float4 v = ayaka::ptx::ld_global_cg(po4 + (base_split + s) * kDimVec4 + d4);
+                    a0 += v.x * sc;
+                    a1 += v.y * sc;
+                    a2 += v.z * sc;
+                    a3 += v.w * sc;
+                }
+            }
+            const int64_t out_base = bh_idx * HEAD_DIM + d4 * 4;
+            ayaka::store_from_f32(out, out_base + 0, a0 * inv_l, dtype);
+            ayaka::store_from_f32(out, out_base + 1, a1 * inv_l, dtype);
+            ayaka::store_from_f32(out, out_base + 2, a2 * inv_l, dtype);
+            ayaka::store_from_f32(out, out_base + 3, a3 * inv_l, dtype);
+        }
+        return;
+    }
+
+    __shared__ float s_mg_fb;
+    __shared__ float s_inv_l_fb;
+    #pragma unroll
+    for (int g = 0; g < G_TILE; ++g) {
+        int h = h_base + g;
+        int64_t bh_idx = static_cast<int64_t>(b) * num_heads + h;
+        int64_t base_split = bh_idx * num_splits;
+        if (tid == 0) {
+            float mg = -FLT_MAX;
+            for (int s = 0; s < num_splits; ++s) {
+                if (ayaka::ptx::ld_global_cg_f32(partial_l + base_split + s) > 0.0f) {
+                    mg = fmaxf(mg, ayaka::ptx::ld_global_cg_f32(partial_m + base_split + s));
+                }
+            }
+            if (sinks != nullptr) {
+                mg = fmaxf(mg, sinks[h]);
+            }
+            float lg = 0.0f;
+            for (int s = 0; s < num_splits; ++s) {
+                float ls = ayaka::ptx::ld_global_cg_f32(partial_l + base_split + s);
+                if (ls > 0.0f && mg > -FLT_MAX) {
+                    lg += ls * __expf(ayaka::ptx::ld_global_cg_f32(partial_m + base_split + s) - mg);
+                }
+            }
+            if (sinks != nullptr && mg > -FLT_MAX) {
+                lg += __expf(sinks[h] - mg);
+            }
+            s_mg_fb = mg;
+            s_inv_l_fb = (lg > 0.0f) ? (1.0f / lg) : 0.0f;
+            if (out_m) out_m[bh_idx] = (lg > 0.0f) ? mg : -FLT_MAX;
+            if (out_l) out_l[bh_idx] = lg;
+        }
+        __syncthreads();
+        float mg = s_mg_fb;
+        float inv_l = s_inv_l_fb;
+        int64_t out_base = bh_idx * HEAD_DIM;
+        for (int d = tid; d < HEAD_DIM; d += kDecodeThreads) {
+            float acc = 0.0f;
+            for (int s = 0; s < num_splits; ++s) {
+                float ls = ayaka::ptx::ld_global_cg_f32(partial_l + base_split + s);
+                if (ls > 0.0f && mg > -FLT_MAX) {
+                    float sc = __expf(ayaka::ptx::ld_global_cg_f32(partial_m + base_split + s) - mg);
+                    acc += ayaka::ptx::ld_global_cg_f32(partial_o + (base_split + s) * HEAD_DIM + d) * sc;
+                }
+            }
+            ayaka::store_from_f32(out, out_base + d, acc * inv_l, dtype);
+        }
+        if constexpr (G_TILE > 1) {
+            __syncthreads();
+        }
+    }
+}
+
 template <int HEAD_DIM, int BLOCK_W, int CHUNKS, int KFormat, int VFormat, int G_TILE, bool WRITE_FINAL>
 __global__ void sealkv_paged_decode_stage1_kernel(
     const void* __restrict__ q,
@@ -121,6 +300,7 @@ __global__ void sealkv_paged_decode_stage1_kernel(
     float* __restrict__ partial_o,
     float* __restrict__ partial_m,
     float* __restrict__ partial_l,
+    int32_t* __restrict__ counters,
     void* __restrict__ out,
     float* __restrict__ out_m,
     float* __restrict__ out_l,
@@ -186,6 +366,12 @@ __global__ void sealkv_paged_decode_stage1_kernel(
                     po[d] = 0.0f;
                 }
             }
+            if (counters != nullptr) {
+                sealkv_arrive_and_reduce<HEAD_DIM, G_TILE>(
+                    partial_o, partial_m, partial_l, counters, sinks, out, out_m, out_l,
+                    b, h_base, kv_len, num_heads, num_splits, dtype, tid
+                );
+            }
         }
         return;
     }
@@ -222,6 +408,12 @@ __global__ void sealkv_paged_decode_stage1_kernel(
                 for (int d = tid; d < HEAD_DIM; d += kDecodeThreads) {
                     po[d] = 0.0f;
                 }
+            }
+            if (counters != nullptr) {
+                sealkv_arrive_and_reduce<HEAD_DIM, G_TILE>(
+                    partial_o, partial_m, partial_l, counters, sinks, out, out_m, out_l,
+                    b, h_base, kv_len, num_heads, num_splits, dtype, tid
+                );
             }
         }
         return;
@@ -638,6 +830,14 @@ __global__ void sealkv_paged_decode_stage1_kernel(
             __syncthreads();
         }
     }
+    if constexpr (!WRITE_FINAL) {
+        if (counters != nullptr) {
+            sealkv_arrive_and_reduce<HEAD_DIM, G_TILE>(
+                partial_o, partial_m, partial_l, counters, sinks, out, out_m, out_l,
+                b, h_base, kv_len, num_heads, num_splits, dtype, tid
+            );
+        }
+    }
 }
 
 __global__ void sealkv_decode_splitkv_reduce_kernel(
@@ -732,6 +932,7 @@ void launch_sealkv_splitkv(
     float* partial_o,
     float* partial_m,
     float* partial_l,
+    int32_t* counters,
     void* out,
     float* out_m,
     float* out_l,
@@ -751,14 +952,21 @@ void launch_sealkv_splitkv(
         sealkv_paged_decode_stage1_kernel<HEAD_DIM, BLOCK_W, CHUNKS, K_BITS, V_BITS, G_TILE, true>
             <<<grid, kDecodeThreads, 0, cu_stream>>>(
                 q, raw_k, raw_v, sealed_k, sealed_v, signs, block_table, kv_lengths, sinks,
-                partial_o, partial_m, partial_l, out, out_m, out_l,
+                partial_o, partial_m, partial_l, nullptr, out, out_m, out_l,
                 num_heads, num_kv_heads, max_blocks, 1, raw_layout, dtype, scale, window_size
+            );
+    } else if (counters != nullptr) {
+        sealkv_paged_decode_stage1_kernel<HEAD_DIM, BLOCK_W, CHUNKS, K_BITS, V_BITS, G_TILE, false>
+            <<<grid, kDecodeThreads, 0, cu_stream>>>(
+                q, raw_k, raw_v, sealed_k, sealed_v, signs, block_table, kv_lengths, sinks,
+                partial_o, partial_m, partial_l, counters, out, out_m, out_l,
+                num_heads, num_kv_heads, max_blocks, num_splits, raw_layout, dtype, scale, window_size
             );
     } else {
         sealkv_paged_decode_stage1_kernel<HEAD_DIM, BLOCK_W, CHUNKS, K_BITS, V_BITS, G_TILE, false>
             <<<grid, kDecodeThreads, 0, cu_stream>>>(
                 q, raw_k, raw_v, sealed_k, sealed_v, signs, block_table, kv_lengths, sinks,
-                partial_o, partial_m, partial_l, out, nullptr, nullptr,
+                partial_o, partial_m, partial_l, nullptr, out, nullptr, nullptr,
                 num_heads, num_kv_heads, max_blocks, num_splits, raw_layout, dtype, scale, window_size
             );
         dim3 rgrid(num_heads, batch, 1);
@@ -784,6 +992,7 @@ void dispatch_gtile(
     float* partial_o,
     float* partial_m,
     float* partial_l,
+    int32_t* counters,
     void* out,
     float* out_m,
     float* out_l,
@@ -803,7 +1012,7 @@ void dispatch_gtile(
         if ((group_size % 4) == 0) {
             launch_sealkv_splitkv<HEAD_DIM, BLOCK_W, CHUNKS, K_BITS, V_BITS, 4>(
                 q, raw_k, raw_v, sealed_k, sealed_v, signs, block_table, kv_lengths, sinks,
-                partial_o, partial_m, partial_l, out, out_m, out_l, batch, num_heads, num_kv_heads,
+                partial_o, partial_m, partial_l, counters, out, out_m, out_l, batch, num_heads, num_kv_heads,
                 max_blocks, num_splits, raw_layout, dtype, scale, window_size, cu_stream
             );
             return;
@@ -811,7 +1020,7 @@ void dispatch_gtile(
         if ((group_size % 3) == 0) {
             launch_sealkv_splitkv<HEAD_DIM, BLOCK_W, CHUNKS, K_BITS, V_BITS, 3>(
                 q, raw_k, raw_v, sealed_k, sealed_v, signs, block_table, kv_lengths, sinks,
-                partial_o, partial_m, partial_l, out, out_m, out_l, batch, num_heads, num_kv_heads,
+                partial_o, partial_m, partial_l, counters, out, out_m, out_l, batch, num_heads, num_kv_heads,
                 max_blocks, num_splits, raw_layout, dtype, scale, window_size, cu_stream
             );
             return;
@@ -820,14 +1029,14 @@ void dispatch_gtile(
     if ((group_size % 2) == 0) {
         launch_sealkv_splitkv<HEAD_DIM, BLOCK_W, CHUNKS, K_BITS, V_BITS, 2>(
             q, raw_k, raw_v, sealed_k, sealed_v, signs, block_table, kv_lengths, sinks,
-            partial_o, partial_m, partial_l, out, out_m, out_l, batch, num_heads, num_kv_heads,
+            partial_o, partial_m, partial_l, counters, out, out_m, out_l, batch, num_heads, num_kv_heads,
             max_blocks, num_splits, raw_layout, dtype, scale, window_size, cu_stream
         );
         return;
     }
     launch_sealkv_splitkv<HEAD_DIM, BLOCK_W, CHUNKS, K_BITS, V_BITS, 1>(
         q, raw_k, raw_v, sealed_k, sealed_v, signs, block_table, kv_lengths, sinks,
-        partial_o, partial_m, partial_l, out, out_m, out_l, batch, num_heads, num_kv_heads,
+        partial_o, partial_m, partial_l, counters, out, out_m, out_l, batch, num_heads, num_kv_heads,
         max_blocks, num_splits, raw_layout, dtype, scale, window_size, cu_stream
     );
 }
@@ -846,6 +1055,7 @@ int32_t dispatch_bits(
     float* partial_o,
     float* partial_m,
     float* partial_l,
+    int32_t* counters,
     void* out,
     float* out_m,
     float* out_l,
@@ -865,7 +1075,7 @@ int32_t dispatch_bits(
     if (k_bits == 4 && v_bits == 4) {
         dispatch_gtile<HEAD_DIM, BLOCK_W, CHUNKS, 4, 4>(
             q, raw_k, raw_v, sealed_k, sealed_v, signs, block_table, kv_lengths, sinks,
-            partial_o, partial_m, partial_l, out, out_m, out_l, batch, num_heads, num_kv_heads,
+            partial_o, partial_m, partial_l, counters, out, out_m, out_l, batch, num_heads, num_kv_heads,
             max_blocks, num_splits, raw_layout, dtype, scale, window_size, cu_stream
         );
         return 0;
@@ -873,7 +1083,7 @@ int32_t dispatch_bits(
     if (k_bits == 4 && v_bits == 2) {
         dispatch_gtile<HEAD_DIM, BLOCK_W, CHUNKS, 4, 2>(
             q, raw_k, raw_v, sealed_k, sealed_v, signs, block_table, kv_lengths, sinks,
-            partial_o, partial_m, partial_l, out, out_m, out_l, batch, num_heads, num_kv_heads,
+            partial_o, partial_m, partial_l, counters, out, out_m, out_l, batch, num_heads, num_kv_heads,
             max_blocks, num_splits, raw_layout, dtype, scale, window_size, cu_stream
         );
         return 0;
@@ -881,7 +1091,7 @@ int32_t dispatch_bits(
     if (k_bits == 104 && v_bits == 102) {
         dispatch_gtile<HEAD_DIM, BLOCK_W, CHUNKS, 104, 102>(
             q, raw_k, raw_v, sealed_k, sealed_v, signs, block_table, kv_lengths, sinks,
-            partial_o, partial_m, partial_l, out, out_m, out_l, batch, num_heads, num_kv_heads,
+            partial_o, partial_m, partial_l, counters, out, out_m, out_l, batch, num_heads, num_kv_heads,
             max_blocks, num_splits, raw_layout, dtype, scale, window_size, cu_stream
         );
         return 0;
@@ -889,7 +1099,7 @@ int32_t dispatch_bits(
     if (k_bits == 2 && v_bits == 2) {
         dispatch_gtile<HEAD_DIM, BLOCK_W, CHUNKS, 2, 2>(
             q, raw_k, raw_v, sealed_k, sealed_v, signs, block_table, kv_lengths, sinks,
-            partial_o, partial_m, partial_l, out, out_m, out_l, batch, num_heads, num_kv_heads,
+            partial_o, partial_m, partial_l, counters, out, out_m, out_l, batch, num_heads, num_kv_heads,
             max_blocks, num_splits, raw_layout, dtype, scale, window_size, cu_stream
         );
         return 0;
@@ -901,7 +1111,7 @@ int32_t dispatch_bits(
 
 extern "C" {
 
-AYAKA_API int32_t ayaka_sealkv_paged_decode_splitkv_ml(
+AYAKA_API int32_t ayaka_sealkv_paged_decode_splitkv_ml_ex(
     const void* q,
     const void* raw_k,
     const void* raw_v,
@@ -914,6 +1124,7 @@ AYAKA_API int32_t ayaka_sealkv_paged_decode_splitkv_ml(
     float* partial_o,
     float* partial_m,
     float* partial_l,
+    int32_t* counters,
     void* out,
     float* out_m,
     float* out_l,
@@ -953,28 +1164,28 @@ AYAKA_API int32_t ayaka_sealkv_paged_decode_splitkv_ml(
         case 64:
             rc = dispatch_bits<64, 64, 1>(
                 q, raw_k, raw_v, sealed_k, sealed_v, signs, block_table, kv_lengths, sinks,
-                partial_o, partial_m, partial_l, out, out_m, out_l, batch, num_heads, num_kv_heads,
+                partial_o, partial_m, partial_l, counters, out, out_m, out_l, batch, num_heads, num_kv_heads,
                 max_blocks, num_splits, raw_layout, dtype, k_bits, v_bits, scale, window_size, cu_stream
             );
             break;
         case 128:
             rc = dispatch_bits<128, 128, 1>(
                 q, raw_k, raw_v, sealed_k, sealed_v, signs, block_table, kv_lengths, sinks,
-                partial_o, partial_m, partial_l, out, out_m, out_l, batch, num_heads, num_kv_heads,
+                partial_o, partial_m, partial_l, counters, out, out_m, out_l, batch, num_heads, num_kv_heads,
                 max_blocks, num_splits, raw_layout, dtype, k_bits, v_bits, scale, window_size, cu_stream
             );
             break;
         case 192:
             rc = dispatch_bits<192, 64, 3>(
                 q, raw_k, raw_v, sealed_k, sealed_v, signs, block_table, kv_lengths, sinks,
-                partial_o, partial_m, partial_l, out, out_m, out_l, batch, num_heads, num_kv_heads,
+                partial_o, partial_m, partial_l, counters, out, out_m, out_l, batch, num_heads, num_kv_heads,
                 max_blocks, num_splits, raw_layout, dtype, k_bits, v_bits, scale, window_size, cu_stream
             );
             break;
         case 256:
             rc = dispatch_bits<256, 256, 1>(
                 q, raw_k, raw_v, sealed_k, sealed_v, signs, block_table, kv_lengths, sinks,
-                partial_o, partial_m, partial_l, out, out_m, out_l, batch, num_heads, num_kv_heads,
+                partial_o, partial_m, partial_l, counters, out, out_m, out_l, batch, num_heads, num_kv_heads,
                 max_blocks, num_splits, raw_layout, dtype, k_bits, v_bits, scale, window_size, cu_stream
             );
             break;
@@ -985,6 +1196,44 @@ AYAKA_API int32_t ayaka_sealkv_paged_decode_splitkv_ml(
         return rc;
     }
     return (cudaGetLastError() == cudaSuccess) ? 0 : -3;
+}
+
+AYAKA_API int32_t ayaka_sealkv_paged_decode_splitkv_ml(
+    const void* q,
+    const void* raw_k,
+    const void* raw_v,
+    const uint8_t* sealed_k,
+    const uint8_t* sealed_v,
+    const float* signs,
+    const int32_t* block_table,
+    const int32_t* kv_lengths,
+    const float* sinks,
+    float* partial_o,
+    float* partial_m,
+    float* partial_l,
+    void* out,
+    float* out_m,
+    float* out_l,
+    int32_t batch,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t max_blocks,
+    int32_t num_splits,
+    int32_t raw_layout,
+    int32_t dtype,
+    int32_t k_bits,
+    int32_t v_bits,
+    float scale,
+    int32_t window_size,
+    void* stream
+) {
+    return ayaka_sealkv_paged_decode_splitkv_ml_ex(
+        q, raw_k, raw_v, sealed_k, sealed_v, signs, block_table, kv_lengths, sinks,
+        partial_o, partial_m, partial_l, nullptr, out, out_m, out_l, batch, num_heads, num_kv_heads,
+        head_dim, max_blocks, num_splits, raw_layout, dtype, k_bits, v_bits, scale, window_size,
+        stream
+    );
 }
 
 AYAKA_API int32_t ayaka_sealkv_paged_decode_splitkv(
