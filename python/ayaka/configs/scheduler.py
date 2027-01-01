@@ -27,7 +27,7 @@ SchedulingPolicyName = Literal[
     "fcfs",  # first come, first served
     "priority",  # higher ``priority`` of the request first; ties go first come, first served
     "cache_aware",  # the longest prompt prefix already in the prefix cache first, near the head
-    "slo_slack",  # priority lane then tightest deadline slack, with anti-starvation aging
+    "slo_slack",  # priority, then least time to spare before the target, with aging
 ]
 """Order of the waiting queue. The comparison itself lives in ``ayaka.scheduler``."""
 

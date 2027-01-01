@@ -79,6 +79,7 @@ if TYPE_CHECKING:
     from ayaka.entrypoints.render.reasoning import ThinkingRequest
     from ayaka.entrypoints.render.selection import RenderedChat
     from ayaka.entrypoints.server.stream import StreamEncoder
+    from ayaka.entrypoints.wire.sampling import LatencyFields
     from ayaka.tokenizers.service import TokenizerService
 
 
@@ -459,6 +460,7 @@ class Serving(PromptPreparation):
         tool_schemas: ToolSchemas | None = None,
         prediction: str | None = None,
         priority: int = 0,
+        latency: LatencyFields | None = None,
         raw_tokens: bool = False,
     ) -> Generation:
         """Admit a tokenized request; ``sampling.n`` choices get one output parser each.
@@ -466,7 +468,8 @@ class Serving(PromptPreparation):
         ``tools_in_prompt`` without ``tools`` is ``tool_choice: none``: the prompt shows the tools
         but the model may not call them, so the answer ends where it opens a call (see
         :meth:`_stop_at_tool_call`). ``priority`` orders the engine's queue when it runs with the
-        ``priority`` scheduling policy. ``raw_tokens`` answers with the plain text and the token
+        ``priority`` scheduling policy. ``latency`` is the caller's first-token target and time
+        limit. ``raw_tokens`` answers with the plain text and the token
         ids of every sequence, without reasoning or tool-call parsing (the native ``/generate``).
 
         Raises:
@@ -496,6 +499,8 @@ class Serving(PromptPreparation):
             image_spans=image_spans,
             prediction=prediction,
             priority=priority,
+            ttft_slo_ms=None if latency is None else latency.ttft_slo_ms,
+            timeout_s=None if latency is None else latency.timeout_s,
         )
         try:
             try:
@@ -565,6 +570,7 @@ class Serving(PromptPreparation):
         *,
         public_id: str,
         priority: int = 0,
+        latency: LatencyFields | None = None,
     ) -> Generation:
         """Admit several tokenized prompts of one client request, answered together as raw text.
 
@@ -585,6 +591,7 @@ class Serving(PromptPreparation):
                         public_id=f"{public_id}-{index}",
                         tools=False,
                         priority=priority,
+                        latency=latency,
                         raw_tokens=True,
                     )
                 )

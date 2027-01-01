@@ -1,0 +1,130 @@
+"""The measured prefill and decode costs, and how ``slo_slack`` orders the queue by them."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+
+from ayaka.configs.scheduler import SchedulerConfig
+from ayaka.core.types import FinishReason
+from ayaka.scheduler.queue import RequestQueue, by_slo_slack
+from ayaka.scheduler.request import Request
+from ayaka.scheduler.scheduler import Scheduler
+from ayaka.scheduler.slo_admission import OnlineLatencyModel
+from fake_runner import BLOCK_SIZE, FakeRunner, StepLoop, make_kv, make_request, rid
+
+pytestmark = pytest.mark.unit
+
+
+def test_nothing_is_estimated_before_a_measurement() -> None:
+    model = OnlineLatencyModel()
+
+    assert model.prefill_seconds(1000) is None
+    assert model.decode_step_seconds is None
+
+
+def test_a_long_prefill_outweighs_the_remainder_of_a_cached_prompt() -> None:
+    model = OnlineLatencyModel()
+    model.observe_prefill(8000, 2.0)
+    for _ in range(3):
+        model.observe_prefill(64, 0.064)  # four times slower per token: mostly fixed cost
+
+    rate = model.prefill_seconds_per_token
+
+    assert rate == pytest.approx(2.0 / 8000, rel=0.1)
+
+
+def test_the_estimates_follow_a_change_of_speed() -> None:
+    model = OnlineLatencyModel()
+    model.observe_prefill(1000, 1.0)
+    model.observe_decode(0.010)
+    for _ in range(40):
+        model.observe_prefill(1000, 3.0)
+        model.observe_decode(0.030)
+
+    assert model.prefill_seconds(1000) == pytest.approx(3.0, rel=0.01)
+    assert model.decode_step_seconds == pytest.approx(0.030, rel=0.01)
+
+
+def test_samples_that_say_nothing_about_speed_are_ignored() -> None:
+    model = OnlineLatencyModel()
+    model.observe_prefill(63, 1.0)
+    model.observe_prefill(1000, 0.0)
+    model.observe_decode(0.0)
+
+    assert model.prefill_samples == 0
+    assert model.decode_step_seconds is None
+
+
+@pytest.mark.parametrize("alpha", [0.0, 1.5])
+def test_the_weight_is_checked(alpha: float) -> None:
+    with pytest.raises(ValueError, match="alpha"):
+        OnlineLatencyModel(alpha=alpha)
+
+
+def _queued(name: str, length: int, *, target: float | None, seconds: float | None) -> Request:
+    request = replace(make_request(name, length), ttft_slo_ms=target)
+    live = Request.from_tokenized(request, arrival=0.0)
+    live.prefill_seconds = seconds
+    return live
+
+
+def test_slo_slack_subtracts_the_measured_prefill_from_the_target() -> None:
+    queue = RequestQueue(by_slo_slack, max_bypasses=8)
+    queue.push(_queued("untimed", 10, target=None, seconds=None))
+    queue.push(_queued("short", 10, target=2000.0, seconds=0.1))
+    queue.push(_queued("long", 10, target=3000.0, seconds=2.5))
+
+    assert [str(r.request_id) for r in queue] == ["long", "short", "untimed"]
+
+
+def test_the_earlier_of_target_and_deadline_orders_the_queue() -> None:
+    queue = RequestQueue(by_slo_slack, max_bypasses=8)
+    both = replace(make_request("both", 4), ttft_slo_ms=9000.0, timeout_s=1.0)
+    queue.push(_queued("target", 4, target=5000.0, seconds=None))
+    queue.push(Request.from_tokenized(both, arrival=0.0))
+
+    assert [str(r.request_id) for r in queue] == ["both", "target"]
+
+
+def test_the_scheduler_discounts_what_the_prefix_cache_holds() -> None:
+    kv = make_kv(prefix=True)
+    scheduler = Scheduler(SchedulerConfig(policy="slo_slack"), kv)
+    loop = StepLoop(scheduler, FakeRunner(), kv)
+    first = make_request("aa", 5 * BLOCK_SIZE, max_tokens=1)
+    scheduler.add_request(first)
+    loop.run()
+    scheduler.latency.observe_prefill(100, 1.0)  # 10 ms per token
+
+    again = replace(make_request("bb", 5 * BLOCK_SIZE), prompt_token_ids=first.prompt_token_ids)
+    scheduler.add_request(again)
+    scheduler.add_request(make_request("c", 5 * BLOCK_SIZE))
+
+    warm, cold = scheduler.get(again.request_id), scheduler.get(rid("c"))
+    assert warm is not None
+    assert cold is not None
+    # The last block is computed again: its logits give the first token.
+    assert warm.prefill_seconds == pytest.approx(0.01 * BLOCK_SIZE)
+    assert cold.prefill_seconds == pytest.approx(0.01 * 5 * BLOCK_SIZE)
+
+
+def test_a_time_limit_ends_the_request_and_a_missed_target_does_not() -> None:
+    now = [0.0]
+    kv = make_kv()
+    scheduler = Scheduler(SchedulerConfig(max_running=1), kv, clock=lambda: now[0])
+    loop = StepLoop(scheduler, FakeRunner(), kv)
+    scheduler.add_request(make_request("first", 4, max_tokens=3))
+    scheduler.add_request(replace(make_request("limited", 4, max_tokens=1), timeout_s=2.0))
+    scheduler.add_request(replace(make_request("aimed", 4, max_tokens=1), ttft_slo_ms=2000.0))
+    loop.step()
+
+    now[0] = 3.0
+    loop.run()
+
+    ends = {str(e.request_id): e.finish_reason for e in loop.events if e.finished}
+    assert ends == {
+        "first": FinishReason.LENGTH,
+        "limited": FinishReason.TIMEOUT,
+        "aimed": FinishReason.LENGTH,
+    }

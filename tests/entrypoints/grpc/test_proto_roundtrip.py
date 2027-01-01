@@ -131,6 +131,8 @@ def test_protobuf_roundtrip_for_requests_outputs_and_all_seven_constraints() -> 
             images=(sample_img,),
             image_spans=(sample_span,),
             prediction="predicted text" if idx % 2 else (7, 8, 9),
+            ttft_slo_ms=250.5 if idx % 2 else None,
+            timeout_s=30.0 if idx % 2 else None,
         )
         wire = serialize_proto(encode_generate_request(req))
         decoded = decode_generate_request(deserialize_proto(wire))

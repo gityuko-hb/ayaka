@@ -8,7 +8,8 @@ no reasoning block, no tool calls.
 
 The request takes the sampling fields every generation endpoint reads (``n``, ``temperature``,
 ``top_p``, ``stop`` and the extensions), ``max_tokens`` (default: what the context leaves),
-``logprobs`` (alternatives per token), ``prompt_logprobs``, ``priority`` and ``stream``.
+``logprobs`` (alternatives per token), ``prompt_logprobs``, ``priority``, ``ttft_slo_ms``,
+``timeout_s`` and ``stream``.
 
 A whole answer::
 
@@ -47,7 +48,7 @@ from ayaka.entrypoints.server.openai.protocol import openai_usage
 from ayaka.entrypoints.server.serving import REQUEST_ID, SERVING
 from ayaka.entrypoints.server.stream import KEEPALIVE_COMMENT, sse_json
 from ayaka.entrypoints.wire.policy import apply_policy
-from ayaka.entrypoints.wire.sampling import read_priority, read_sampling
+from ayaka.entrypoints.wire.sampling import read_latency, read_priority, read_sampling
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -206,6 +207,7 @@ async def create_generate(request: web.Request) -> web.StreamResponse:
     serving.check_model(body.string("model"))
     stream = body.flag("stream")
     priority = read_priority(body)
+    latency = read_latency(body)
     max_tokens = body.integer("max_tokens")
     fields = read_sampling(
         body,
@@ -223,6 +225,7 @@ async def create_generate(request: web.Request) -> web.StreamResponse:
         public_id=public_id,
         tools=False,
         priority=priority,
+        latency=latency,
         raw_tokens=True,
     )
     request_id = f"gen-{public_id}"

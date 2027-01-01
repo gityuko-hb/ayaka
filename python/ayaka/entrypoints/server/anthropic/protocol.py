@@ -42,7 +42,12 @@ from ayaka.entrypoints.conversation import (
 from ayaka.entrypoints.render.reasoning import ThinkingRequest
 from ayaka.entrypoints.wire.policy import apply_policy
 from ayaka.entrypoints.wire.reader import JsonObject, SamplingFields
-from ayaka.entrypoints.wire.sampling import read_priority, read_sampling
+from ayaka.entrypoints.wire.sampling import (
+    LatencyFields,
+    read_latency,
+    read_priority,
+    read_sampling,
+)
 from ayaka.multimodal.png import decode_base64_image, decode_data_url_image
 
 if TYPE_CHECKING:
@@ -112,6 +117,7 @@ class MessagesRequest:
     continue_final_message: bool = False
     named_tool_choice: bool = False
     priority: int = 0
+    latency: LatencyFields = dataclasses.field(default_factory=LatencyFields)
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,6 +202,7 @@ def parse_messages_request(body: JsonObject) -> MessagesRequest:
         continue_final_message=continue_final,
         named_tool_choice=choice not in ("auto", "required"),
         priority=read_priority(body),
+        latency=read_latency(body),
     )
 
 

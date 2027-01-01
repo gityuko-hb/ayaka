@@ -43,6 +43,7 @@ if TYPE_CHECKING:
         crossover_batch_size,
     )
     from ayaka.scheduler.scheduler import Scheduler
+    from ayaka.scheduler.slo_admission import OnlineLatencyModel
     from ayaka.scheduler.step import StepInput, StepOutput
 
 __all__ = [
@@ -53,6 +54,7 @@ __all__ = [
     "MixedBudgetComposer",
     "NativeScheduler",
     "NativeSchedulerAdapter",
+    "OnlineLatencyModel",
     "OnlineRooflineSwitcher",
     "PreemptState",
     "PreemptionPolicy",
@@ -111,6 +113,7 @@ _EXPORTS = {
         "crossover_batch_size",
     ),
     "scheduler": ("Scheduler",),
+    "slo_admission": ("OnlineLatencyModel",),
     "step": ("StepInput", "StepOutput"),
 }
 

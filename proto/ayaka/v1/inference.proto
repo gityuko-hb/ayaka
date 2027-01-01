@@ -149,6 +149,10 @@ message GenerateRequest {
   // A predicted output (OpenAI's `prediction`), read only as a speculative draft source.
   optional string prediction_text = 12;
   repeated int32 prediction_token_ids = 13;
+  // When the caller wants the first token, in milliseconds; missing it ends nothing.
+  optional double ttft_slo_ms = 14;
+  // Seconds after which the request ends with a timeout.
+  optional double timeout_s = 15;
 }
 
 message TokenLogprob {

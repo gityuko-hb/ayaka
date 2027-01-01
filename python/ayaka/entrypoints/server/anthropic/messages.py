@@ -292,6 +292,7 @@ async def create_message(request: web.Request) -> web.StreamResponse:
         rendered=rendered,
         tool_schemas=ToolSchemas.from_tools(conversation.tools) if conversation.tools else None,
         priority=message.priority,
+        latency=message.latency,
     )
     message_id = f"msg_{public_id}"
     try:

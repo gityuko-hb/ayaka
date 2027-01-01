@@ -8,10 +8,17 @@ one may still contain text, the other may only contain validated token ids.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final
 
-from ayaka.utils.validation import require_bool, require_int, require_text, require_token_tuple
+from ayaka.utils.validation import (
+    require_bool,
+    require_int,
+    require_number,
+    require_text,
+    require_token_tuple,
+)
 
 from .errors import InvalidRequestError
 from .multimodal import ImageInput, ImageSpan
@@ -46,6 +53,14 @@ def _validate_envelope(
             raise InvalidRequestError(f"cache_salt must be at most {MAX_CACHE_SALT_LEN} characters")
 
 
+def _validate_time(value: object, name: str) -> None:
+    if value is None:
+        return
+    seconds = require_number(value, name)
+    if not 0.0 < seconds < math.inf:
+        raise InvalidRequestError(f"{name} must be a positive number", context={"param": name})
+
+
 def _validate_token_ids(value: object, field_name: str) -> None:
     token_ids = require_token_tuple(value, field_name)
     if not token_ids:
@@ -65,6 +80,9 @@ class GenerateRequest:
         cache_salt: Isolation salt for the prefix-cache hash chain.
         prefix_cache: Whether this request may reuse cached prompt blocks.
         structured: The output constraint, or ``None``.
+        ttft_slo_ms: When the caller wants the first token, in milliseconds after the request is
+            queued. A target that orders the queue; missing it ends nothing.
+        timeout_s: Seconds after which the request ends with a timeout, finished or not.
     """
 
     request_id: RequestId
@@ -79,6 +97,8 @@ class GenerateRequest:
     images: tuple[ImageInput, ...] = ()
     image_spans: tuple[ImageSpan, ...] = ()
     prediction: str | tuple[int, ...] | None = None
+    ttft_slo_ms: float | None = None
+    timeout_s: float | None = None
 
     def __post_init__(self) -> None:
         _validate_envelope(
@@ -88,6 +108,8 @@ class GenerateRequest:
             self.cache_salt,
             self.prefix_cache,
         )
+        _validate_time(self.ttft_slo_ms, "ttft_slo_ms")
+        _validate_time(self.timeout_s, "timeout_s")
         if type(self.images) is not tuple or any(
             not isinstance(img, ImageInput)  # pyright: ignore[reportUnnecessaryIsInstance]
             for img in self.images
@@ -140,6 +162,8 @@ class TokenizedRequest:
         structured: The output constraint, or ``None``.
         constraint_id: The key under which the engine compiled ``structured``; the compiled
             grammar lives in the engine, never in the request.
+        ttft_slo_ms: As in :class:`GenerateRequest`.
+        timeout_s: As in :class:`GenerateRequest`.
     """
 
     request_id: RequestId
@@ -156,6 +180,8 @@ class TokenizedRequest:
     images: tuple[ImageInput, ...] = ()
     image_spans: tuple[ImageSpan, ...] = ()
     prediction_token_ids: tuple[TokenId, ...] = ()
+    ttft_slo_ms: float | None = None
+    timeout_s: float | None = None
 
     def __post_init__(self) -> None:
         _validate_envelope(
@@ -165,6 +191,8 @@ class TokenizedRequest:
             self.cache_salt,
             self.prefix_cache,
         )
+        _validate_time(self.ttft_slo_ms, "ttft_slo_ms")
+        _validate_time(self.timeout_s, "timeout_s")
         _validate_token_ids(self.prompt_token_ids, "prompt_token_id")
         require_int(self.sequence_index, "sequence_index")
         if type(self.images) is not tuple or any(

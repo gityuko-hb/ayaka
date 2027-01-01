@@ -671,8 +671,9 @@ def _scheduling_flags(command: argparse.ArgumentParser) -> None:
         default="fcfs",
         help="queue order: fcfs; priority (a request's priority field, higher first); "
         "cache_aware (of the first waiting requests, the one with the longest prompt prefix "
-        "already in the prefix cache); or slo_slack (priority lane then tightest deadline slack, "
-        "with anti-starvation aging) (fcfs)",
+        "already in the prefix cache); or slo_slack (priority, then the request whose ttft_slo_ms "
+        "or timeout_s leaves the least time after its prefill, with anti-starvation aging; "
+        "always the Python scheduler) (fcfs)",
     )
     order.add_argument(
         "--preemption-policy",

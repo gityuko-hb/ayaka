@@ -20,6 +20,7 @@ from ayaka.core.errors import EngineError, ErrorInfo, InvalidRequestError, Overl
 from ayaka.core.types import FinishReason, ForwardMode, RequestId
 from ayaka.scheduler.planning import check_context, check_kv_capacity, prompt_targets
 from ayaka.scheduler.request import Request, RequestEvent
+from ayaka.scheduler.slo_admission import OnlineLatencyModel
 from ayaka.scheduler.stats import SchedulerStats
 from ayaka.scheduler.step import StepInput, StepOutput, placeholder_token
 
@@ -275,6 +276,7 @@ class NativeScheduler:
         self._finished = self._aborted = self._failed = self._settled = 0
         self._queue_delay = 0.0
         self._deferred: set[RequestId] = set()
+        self._latency = OnlineLatencyModel()
 
     # -- properties matching Scheduler -----------------------------------------------------
 
@@ -285,6 +287,10 @@ class NativeScheduler:
     @property
     def max_in_flight(self) -> int:
         return 1
+
+    @property
+    def latency(self) -> OnlineLatencyModel:
+        return self._latency
 
     @property
     def token_budget(self) -> int:

@@ -48,6 +48,8 @@ def _request(prompt: str | tuple[int, ...], **sampling: object) -> GenerateReque
         sampling=SamplingParams(**{"max_tokens": 4, **sampling}),  # type: ignore[arg-type]
         priority=3,
         client_request_id="client-1",
+        ttft_slo_ms=800.0,
+        timeout_s=12.0,
     )
 
 
@@ -58,6 +60,7 @@ class TestTokenizing:
         assert tokenized.prompt_token_ids == (BOS, 104, 105)
         assert tokenized.request_id == "r"
         assert tokenized.priority == 3
+        assert (tokenized.ttft_slo_ms, tokenized.timeout_s) == (800.0, 12.0)
         assert tokenized.client_request_id == "client-1"
         assert tokenized.sampling.max_tokens == 4
 

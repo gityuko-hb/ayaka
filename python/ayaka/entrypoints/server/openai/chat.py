@@ -431,6 +431,7 @@ async def create_chat_completion(request: web.Request) -> web.StreamResponse:
         tool_schemas=ToolSchemas.from_tools(conversation.tools) if conversation.tools else None,
         prediction=chat.prediction,
         priority=chat.priority,
+        latency=chat.latency,
     )
     meta = _Meta(f"chatcmpl-{public_id}", int(time.time()), serving.model_name)
     try:
@@ -467,11 +468,16 @@ async def create_completion(request: web.Request) -> web.StreamResponse:
             public_id=public_id,
             tools=False,
             priority=completion.priority,
+            latency=completion.latency,
             raw_tokens=True,
         )
     else:
         generation = await serving.start_prompts(
-            prompts, samplings, public_id=public_id, priority=completion.priority
+            prompts,
+            samplings,
+            public_id=public_id,
+            priority=completion.priority,
+            latency=completion.latency,
         )
     meta = _Meta(f"cmpl-{public_id}", int(time.time()), serving.model_name)
     drawn = samplings[0].n

@@ -121,6 +121,21 @@ _PRIORITY: Final = _rules(
     "priority",
 )
 
+#: The time limits every generation endpoint reads.
+_LATENCY: Final = (
+    *_rules(
+        Rule.READ,
+        "milliseconds to the first token the caller aims for: orders the queue under "
+        "--scheduling-policy slo_slack; missing it ends nothing",
+        "ttft_slo_ms",
+    ),
+    *_rules(
+        Rule.READ,
+        "seconds after which the request ends with a timeout, whether it was queued or running",
+        "timeout_s",
+    ),
+)
+
 #: The OpenAI sampling fields Chat Completions and Completions share.
 _OPENAI_SAMPLING: Final = (
     *_rules(Rule.READ, "the model the request is for; another name is 404", "model"),
@@ -129,6 +144,7 @@ _OPENAI_SAMPLING: Final = (
     *_rules(Rule.READ, "sampling", "n", "temperature", "top_p", "stop", "logprobs"),
     *_EXTENSIONS,
     *_PRIORITY,
+    *_LATENCY,
     *_rules(
         Rule.READ,
         "alternatives per prompt token (0 to 20): adds prompt_logprobs to the answer and skips "
@@ -262,6 +278,7 @@ _RESPONSES: Final = EndpointPolicy(
         *_rules(Rule.READ, "sampling", "temperature", "top_p", "stop"),
         *_EXTENSIONS,
         *_PRIORITY,
+        *_LATENCY,
         *_rules(
             Rule.READ,
             "alternatives per token; adds token logprobs to every output_text part",
@@ -340,6 +357,8 @@ _MESSAGES_ANSWER: Final = (
     "top_p",
     *EXTENSION_FIELDS,
     "priority",
+    "ttft_slo_ms",
+    "timeout_s",
     "stream",
     "output_format",
     "output_config",
@@ -369,6 +388,7 @@ _MESSAGES: Final = EndpointPolicy(
         *_rules(Rule.READ, "sampling", "stop_sequences", "temperature", "top_p"),
         *_EXTENSIONS,
         *_PRIORITY,
+        *_LATENCY,
         *_rules(Rule.READ, "answer with server-sent events", "stream"),
         *_rules(
             Rule.READ,
@@ -437,6 +457,7 @@ _GENERATE: Final = EndpointPolicy(
         ),
         *_EXTENSIONS,
         *_PRIORITY,
+        *_LATENCY,
     ),
 )
 

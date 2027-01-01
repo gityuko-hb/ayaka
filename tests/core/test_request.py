@@ -121,6 +121,13 @@ class TestGenerateRequest:
         with pytest.raises(TypeError, match="priority must be an integer"):
             _request(priority=value)
 
+    @pytest.mark.parametrize("name", ["ttft_slo_ms", "timeout_s"])
+    @pytest.mark.parametrize("value", [0, -1.5, float("inf")])
+    def test_rejects_a_time_that_is_not_positive(self, name: str, value: float) -> None:
+        for build in (_request, _tokenized):
+            with pytest.raises(InvalidRequestError, match=f"{name} must be a positive number"):
+                build(**{name: value})
+
     @pytest.mark.parametrize("value", [1, 0, None, "true", []])
     def test_rejects_non_boolean_prefix_cache(self, value: object) -> None:
         with pytest.raises(TypeError, match="prefix_cache must be bool"):
