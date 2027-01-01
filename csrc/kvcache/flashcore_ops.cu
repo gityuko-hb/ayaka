@@ -124,15 +124,44 @@ __global__ void flashcore_query_blend_rht_kernel(
     }
 }
 
+constexpr int32_t kEmitThreads = 128;
+constexpr int32_t kEmitWarps = kEmitThreads / 32;
+constexpr int32_t kEmitMaxSelected = 1024;  // of a request; twice as many slots keep the probes short
+constexpr uint32_t kEmitSetSlots = 2048;
+constexpr uint32_t kEmitOffsetSlots = 1024;
+constexpr int32_t kEmitLoads = 8;           // blocks a thread reads at a time
+constexpr int32_t kEmitBatch = 512;         // selected blocks resolved at a time
+
+// Adds a logical block to an open-addressed set in shared memory, empty slots are -1. Only one thread may add.
+__device__ __forceinline__ bool block_set_add(int32_t* set, int32_t block) {
+    uint32_t slot = (static_cast<uint32_t>(block) * 2654435761u) >> 21;
+    while (set[slot] >= 0) {
+        if (set[slot] == block) return false;
+        slot = (slot + 1u) & (kEmitSetSlots - 1u);
+    }
+    set[slot] = block;
+    return true;
+}
+
+__device__ __forceinline__ bool block_set_has(const int32_t* set, int32_t block) {
+    uint32_t slot = (static_cast<uint32_t>(block) * 2654435761u) >> 21;
+    while (set[slot] >= 0) {
+        if (set[slot] == block) return true;
+        slot = (slot + 1u) & (kEmitSetSlots - 1u);
+    }
+    return false;
+}
+
 /*
  * Emit fixed-address UVA AyakaLayerReadCmd[L] and build the full candidate set
  * U_L = R_HBM U P_UVA (up to max_cands per request) for genuine In-Cache Reselection!
  *
  * Also deduplicates identical arena_off across requests in the same batch so shared prefixes
  * issue only 1 NVMe read and reuse the same ring slot.
+ *
+ * Every step costs the same at any context length. Candidates come in a fixed order: the selected blocks as they were
+ * selected, then the other resident blocks from the first one on.
  */
-constexpr int kEmitSeenWords = 256;  // 8192 blocks = 131K tokens O(1) bitset
-
 __global__ void flashcore_emit_read_cmd_kernel(
     const int32_t* __restrict__ selected_logical,
     const int32_t* __restrict__ selected_counts,
@@ -157,28 +186,38 @@ __global__ void flashcore_emit_read_cmd_kernel(
     uint32_t superpage_bytes
 ) {
     const int32_t tid = threadIdx.x;
-    __shared__ uint32_t s_seen[kEmitSeenWords];
-    __shared__ uint64_t s_issued_offs[AYAKA_IO_MAX_MISSES_PER_CMD];
-    __shared__ uint32_t s_issued_slots[AYAKA_IO_MAX_MISSES_PER_CMD];
-    __shared__ uint32_t s_misses;
-    __shared__ int32_t s_c_cnt;
+    const int32_t lane = tid & 31;
+    const int32_t warp = tid >> 5;
+    __shared__ uint64_t s_issued[AYAKA_IO_MAX_MISSES_PER_CMD];  // arena offsets, in the order of their ring slots
+    __shared__ int16_t s_issued_at[kEmitOffsetSlots];           // hash of an arena offset to its place in s_issued
+    __shared__ int32_t s_set[kEmitSetSlots];                    // the selected blocks of one request
+    // What the selected blocks point to. A block that is no candidate has index 0.
+    __shared__ uint64_t s_off[kEmitBatch];
+    __shared__ int32_t s_log[kEmitBatch];
+    __shared__ int32_t s_idx[kEmitBatch];
+    __shared__ int32_t s_pos[kEmitBatch];
+    __shared__ uint8_t s_hbm[kEmitBatch];
+    __shared__ int32_t s_found[kEmitWarps];
+    __shared__ int32_t s_misses;
+    __shared__ int32_t s_kept;
+    __shared__ int32_t s_cands;
 
+    for (int32_t i = tid; i < static_cast<int32_t>(kEmitOffsetSlots); i += kEmitThreads) {
+        s_issued_at[i] = -1;
+    }
     if (tid == 0) {
-        s_misses = 0u;
+        s_misses = 0;
     }
     __syncthreads();
 
-    const uint32_t max_misses = min(
-        static_cast<uint32_t>(bank_slot_cap), AYAKA_IO_MAX_MISSES_PER_CMD
-    );
+    const int32_t max_misses = min(bank_slot_cap, static_cast<int32_t>(AYAKA_IO_MAX_MISSES_PER_CMD));
 
     for (int32_t b = 0; b < batch; ++b) {
-        // Clear O(1) logical-block bitset in parallel
-        for (int i = tid; i < kEmitSeenWords; i += blockDim.x) {
-            s_seen[i] = 0u;
+        for (int32_t i = tid; i < static_cast<int32_t>(kEmitSetSlots); i += kEmitThreads) {
+            s_set[i] = -1;
         }
         if (tid == 0) {
-            s_c_cnt = 0;
+            s_cands = 0;
         }
         __syncthreads();
 
@@ -193,144 +232,149 @@ __global__ void flashcore_emit_read_cmd_kernel(
         int32_t* c_pos = cand_phys_or_slot_out + static_cast<int64_t>(b) * max_cands;
         uint8_t* c_uva = cand_is_uva_out + static_cast<int64_t>(b) * max_cands;
 
-        // Pass 1 (tid == 0): emit deterministic misses + selected HBM hits, deduplicating
-        // identical arena_off across requests in the same batch (shared prefix optimization).
-        if (tid == 0) {
-            int32_t c_cnt = 0;
-            uint32_t misses = s_misses;
-            for (int32_t i = 0; i < n_sel; ++i) {
-                int32_t log_id = sel_row[i];
-                if (log_id < 0 || log_id >= width) {
-                    continue;
-                }
-                if (log_id < kEmitSeenWords * 32) {
-                    uint32_t w = static_cast<uint32_t>(log_id) >> 5;
-                    uint32_t bit = 1u << (log_id & 31);
-                    if (s_seen[w] & bit) {
+        // Pass 1: the selected blocks. All threads read what they point to, then one thread gives out ring slots in
+        // the order of the selection, from shared memory alone.
+        for (int32_t first = 0; first < n_sel; first += kEmitBatch) {
+            const int32_t count = min(kEmitBatch, n_sel - first);
+            for (int32_t i = tid; i < count; i += kEmitThreads) {
+                const int32_t log_id = sel_row[first + i];
+                const bool known = log_id >= 0 && log_id < width;
+                const int32_t entry = known ? idx_row[log_id] : 0;  // not negative: raw Sink/Window or padding
+                const int32_t index_id = entry < 0 && -entry < pool_blocks ? -entry : 0;
+                const int32_t phys = index_id > 0 ? hbm_row[log_id] : 0;
+                const bool in_hbm = phys < 0 && (res_row == nullptr || res_row[log_id] != 0u);
+                const bool on_disk = index_id > 0 && !in_hbm && d_index_to_arena_off != nullptr;
+                s_log[i] = known ? log_id : -1;
+                s_idx[i] = index_id;
+                s_pos[i] = phys;
+                s_hbm[i] = in_hbm;
+                s_off[i] = on_disk ? d_index_to_arena_off[index_id] : UINT64_MAX;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                int32_t kept = 0;
+                int32_t misses = s_misses;
+                for (int32_t i = 0; i < count; ++i) {
+                    const int32_t log_id = s_log[i];
+                    if (log_id < 0 || !block_set_add(s_set, log_id) || s_idx[i] == 0) {
                         continue;
                     }
-                    s_seen[w] |= bit;
-                }
-                int32_t idx_entry = idx_row[log_id];
-                if (idx_entry >= 0) {
-                    continue;  // raw Sink/Window or padding; stays in HBM
-                }
-                int32_t index_id = -idx_entry;
-                if (index_id <= 0 || index_id >= pool_blocks) {
-                    continue;
-                }
-                int32_t hbm_entry = hbm_row[log_id];
-                bool in_hbm = (hbm_entry < 0) && (res_row == nullptr || res_row[log_id] != 0u);
-                if (in_hbm) {
-                    if (c_cnt < max_cands) {
-                        c_log[c_cnt] = log_id;
-                        c_idx[c_cnt] = index_id;
-                        c_pos[c_cnt] = hbm_entry;
-                        c_uva[c_cnt] = 0u;
-                        ++c_cnt;
-                    }
-                } else if (d_index_to_arena_off != nullptr) {
-                    uint64_t arena_off = d_index_to_arena_off[index_id];
-                    if (arena_off != UINT64_MAX) {
-                        // Check if an earlier request in this batch already queued this arena_off
-                        int32_t existing_slot = -1;
-                        for (uint32_t m = 0; m < misses; ++m) {
-                            if (s_issued_offs[m] == arena_off) {
-                                existing_slot = static_cast<int32_t>(s_issued_slots[m]);
-                                break;
-                            }
+                    int32_t pos = s_pos[i];
+                    if (!s_hbm[i]) {
+                        const uint64_t off = s_off[i];
+                        if (off == UINT64_MAX) {
+                            continue;
                         }
-                        if (existing_slot >= 0) {
-                            if (c_cnt < max_cands) {
-                                c_log[c_cnt] = log_id;
-                                c_idx[c_cnt] = index_id;
-                                c_pos[c_cnt] = existing_slot;
-                                c_uva[c_cnt] = 1u;
-                                ++c_cnt;
-                            }
-                        } else if (misses < max_misses) {
-                            uint32_t ring_slot = static_cast<uint32_t>(bank_slot_base) + misses;
-                            cmd_dev->arena_offsets[misses] = arena_off;
-                            cmd_dev->ring_slot_ids[misses] = ring_slot;
-                            s_issued_offs[misses] = arena_off;
-                            s_issued_slots[misses] = ring_slot;
-                            ++misses;
-                            if (c_cnt < max_cands) {
-                                c_log[c_cnt] = log_id;
-                                c_idx[c_cnt] = index_id;
-                                c_pos[c_cnt] = static_cast<int32_t>(ring_slot);
-                                c_uva[c_cnt] = 1u;
-                                ++c_cnt;
-                            }
+                        // An earlier request of the batch may have asked for the same superpage.
+                        uint32_t slot = static_cast<uint32_t>((off >> 12) * 2654435761u) >> 22;
+                        while (s_issued_at[slot] >= 0 && s_issued[s_issued_at[slot]] != off) {
+                            slot = (slot + 1u) & (kEmitOffsetSlots - 1u);
                         }
+                        if (s_issued_at[slot] < 0) {
+                            if (misses >= max_misses) {
+                                continue;
+                            }
+                            s_issued_at[slot] = static_cast<int16_t>(misses);
+                            s_issued[misses++] = off;
+                        }
+                        pos = bank_slot_base + s_issued_at[slot];
                     }
+                    s_log[kept] = log_id;
+                    s_idx[kept] = s_idx[i];
+                    s_pos[kept] = pos;
+                    s_hbm[kept] = s_hbm[i];
+                    ++kept;
+                }
+                s_misses = misses;
+                s_kept = min(kept, max_cands - s_cands);
+            }
+            __syncthreads();
+            const int32_t kept = s_kept;
+            const int32_t at = s_cands;
+            for (int32_t i = tid; i < kept; i += kEmitThreads) {
+                c_log[at + i] = s_log[i];
+                c_idx[at + i] = s_idx[i];
+                c_pos[at + i] = s_pos[i];
+                c_uva[at + i] = !s_hbm[i];
+            }
+            __syncthreads();
+            if (tid == 0) {
+                s_cands = at + kept;
+            }
+            __syncthreads();
+        }
+
+        // Pass 2: the other sealed blocks in HBM (R_HBM \ TopK_{L-d}), from the first one on, up to max_cands, so
+        // In-Cache Reselection at Layer L genuinely evaluates U_L = R_HBM U P_UVA with real q_L and alpha=0!
+        int32_t cands = s_cands;
+        for (int32_t base = 0; base < width && cands < max_cands; base += kEmitThreads * kEmitLoads) {
+            const int32_t start = base + tid * kEmitLoads;
+            int32_t entry[kEmitLoads];
+            int32_t phys[kEmitLoads];
+            uint32_t found = 0u;
+            #pragma unroll
+            for (int j = 0; j < kEmitLoads; ++j) {
+                entry[j] = start + j < width ? idx_row[start + j] : 0;
+                phys[j] = start + j < width ? hbm_row[start + j] : 0;
+            }
+            #pragma unroll
+            for (int j = 0; j < kEmitLoads; ++j) {
+                if (entry[j] < 0 && -entry[j] < pool_blocks && phys[j] < 0 &&
+                    (res_row == nullptr || res_row[start + j] != 0u) && !block_set_has(s_set, start + j)) {
+                    found |= 1u << j;
                 }
             }
-            s_c_cnt = c_cnt;
-            s_misses = misses;
-        }
-        __syncthreads();
-
-        // Pass 2 (parallel across 128 threads): append additional HBM-resident sealed blocks
-        // (R_HBM \ TopK_{L-d}) up to max_cands so In-Cache Reselection at Layer L genuinely
-        // evaluates U_L = R_HBM U P_UVA with real q_L and alpha=0!
-        if (s_c_cnt < max_cands) {
-            for (int32_t log_id = tid; log_id < width; log_id += blockDim.x) {
-                if (s_c_cnt >= max_cands) {
-                    break;
-                }
-                int32_t idx_entry = idx_row[log_id];
-                if (idx_entry >= 0) {
-                    continue;
-                }
-                int32_t hbm_entry = hbm_row[log_id];
-                if (hbm_entry >= 0 || (res_row != nullptr && res_row[log_id] == 0u)) {
-                    continue;
-                }
-                int32_t index_id = -idx_entry;
-                if (index_id <= 0 || index_id >= pool_blocks) {
-                    continue;
-                }
-                bool already_seen = false;
-                if (log_id < kEmitSeenWords * 32) {
-                    already_seen = ((s_seen[log_id >> 5] >> (log_id & 31)) & 1u) != 0u;
-                } else {
-                    for (int32_t k = 0; k < n_sel; ++k) {
-                        if (sel_row[k] == log_id) {
-                            already_seen = true;
-                            break;
-                        }
+            const int32_t mine = __popc(found);
+            int32_t upto = mine;
+            #pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const int32_t v = __shfl_up_sync(0xFFFFFFFFu, upto, off);
+                if (lane >= off) upto += v;
+            }
+            if (lane == 31) {
+                s_found[warp] = upto;
+            }
+            __syncthreads();
+            int32_t dst = cands + upto - mine;
+            #pragma unroll
+            for (int w = 0; w < kEmitWarps; ++w) {
+                dst += w < warp ? s_found[w] : 0;
+                cands += s_found[w];
+            }
+            #pragma unroll
+            for (int j = 0; j < kEmitLoads; ++j) {
+                if ((found >> j & 1u) != 0u) {
+                    if (dst < max_cands) {
+                        c_log[dst] = start + j;
+                        c_idx[dst] = -entry[j];
+                        c_pos[dst] = phys[j];
+                        c_uva[dst] = 0u;
                     }
-                }
-                if (already_seen) {
-                    continue;
-                }
-                int32_t dst = atomicAdd(&s_c_cnt, 1);
-                if (dst < max_cands) {
-                    c_log[dst] = log_id;
-                    c_idx[dst] = index_id;
-                    c_pos[dst] = hbm_entry;
-                    c_uva[dst] = 0u;
+                    ++dst;
                 }
             }
+            __syncthreads();
         }
-        __syncthreads();
-
         if (tid == 0) {
-            cand_counts_out[b] = min(s_c_cnt, max_cands);
+            cand_counts_out[b] = min(cands, max_cands);
         }
         __syncthreads();
     }
 
+    const int32_t misses = s_misses;
+    for (int32_t m = tid; m < misses; m += kEmitThreads) {
+        cmd_dev->arena_offsets[m] = s_issued[m];
+        cmd_dev->ring_slot_ids[m] = static_cast<uint32_t>(bank_slot_base + m);
+    }
     if (tid == 0) {
-        cmd_dev->miss_count = s_misses;
+        cmd_dev->miss_count = static_cast<uint32_t>(misses);
         cmd_dev->superpage_bytes = superpage_bytes;
         if (d_issued_misses_out != nullptr) {
-            *d_issued_misses_out = static_cast<int32_t>(s_misses);
+            *d_issued_misses_out = misses;
         }
-        // Ensure all cmd fields are globally visible to host NativeIoDaemon before doorbell write!
-        __threadfence_system();
     }
+    // Ensure all cmd fields are globally visible to host NativeIoDaemon before doorbell write!
+    __threadfence_system();
 }
 
 __global__ void flashcore_update_controllers_kernel(
@@ -609,7 +653,8 @@ AYAKA_API int32_t ayaka_flashcore_emit_read_cmd(
         !cand_phys_or_slot_out || !cand_is_uva_out || !cand_counts_out) {
         return -1;
     }
-    flashcore_emit_read_cmd_kernel<<<1, 128, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+    if (capacity > kEmitMaxSelected) return -2;
+    flashcore_emit_read_cmd_kernel<<<1, kEmitThreads, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
         selected_logical, selected_counts, index_block_table, hbm_block_table,
         is_resident, d_index_to_arena_off,
         reinterpret_cast<AyakaLayerReadCmd*>(static_cast<uintptr_t>(cmd_dev_addr)),
