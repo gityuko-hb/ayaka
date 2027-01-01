@@ -8,6 +8,7 @@
 #include "ayaka_kernels.h"
 #include "ayaka_sealkv.cuh"
 #include "ayaka_pairs.cuh"
+#include "paged_ragged_tile.cuh"
 
 namespace {
 
@@ -663,6 +664,36 @@ int32_t dispatch_ragged_bits(
     return -2;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// The same attention on Tensor Cores, see paged_ragged_tile.cuh.
+// ---------------------------------------------------------------------------------------------------------------
+
+template <typename Cache, int HEAD_DIM>
+void launch_tiles(const ayaka::ragged::TileArgs& args, const ayaka::ragged::TilePlan& plan, cudaStream_t stream) {
+    using ayaka::ragged::paged_ragged_tile_kernel;
+    const dim3 grid(plan.row_tiles, plan.kv_tiles, plan.splits);
+    if (plan.warps == 2) {
+        paged_ragged_tile_kernel<__half, Cache, HEAD_DIM, 2><<<grid, 64, 0, stream>>>(args);
+    } else {
+        paged_ragged_tile_kernel<__half, Cache, HEAD_DIM, 4><<<grid, 128, 0, stream>>>(args);
+    }
+}
+
+template <int K_FORMAT, int V_FORMAT>
+void launch_tiles(const ayaka::ragged::TileArgs& args, const ayaka::ragged::TilePlan& plan, int head_dim, cudaStream_t stream) {
+    using Cache = ayaka::ragged::SealedCache<K_FORMAT, V_FORMAT>;
+    switch (head_dim) {
+        case 64:
+            return launch_tiles<Cache, 64>(args, plan, stream);
+        case 128:
+            return launch_tiles<Cache, 128>(args, plan, stream);
+        case 192:
+            return launch_tiles<Cache, 192>(args, plan, stream);
+        default:
+            return launch_tiles<Cache, 256>(args, plan, stream);
+    }
+}
+
 }  // namespace
 
 extern "C" {
@@ -743,6 +774,110 @@ AYAKA_API int32_t ayaka_sealkv_paged_ragged_attention(
     }
     if (rc != 0) {
         return rc;
+    }
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -3;
+}
+
+AYAKA_API int64_t ayaka_sealkv_paged_ragged_workspace_bytes(
+    int32_t total_rows,
+    int32_t num_requests,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t dtype,
+    int64_t* counter_bytes
+) {
+    if (total_rows <= 0 || !ayaka::ragged::has_tiles(num_heads, num_kv_heads, head_dim, kBlockSize, dtype)) {
+        return 0;
+    }
+    if (counter_bytes != nullptr) {
+        *counter_bytes = ayaka::ragged::split_counter_bytes();
+    }
+    return ayaka::ragged::workspace_bytes(
+        ayaka::ragged::plan_tiles(total_rows, num_requests, num_heads, num_kv_heads, head_dim, true), head_dim);
+}
+
+AYAKA_API int32_t ayaka_sealkv_paged_ragged_attention_ex(
+    const void* q,
+    const void* raw_k,
+    const void* raw_v,
+    const uint8_t* sealed_k,
+    const uint8_t* sealed_v,
+    const float* signs,
+    const int32_t* block_table,
+    const int32_t* kv_lengths,
+    const int32_t* request_of_row,
+    const int32_t* row_positions,
+    const float* sinks,
+    void* out,
+    int32_t total_rows,
+    int32_t num_requests,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t max_blocks,
+    int32_t raw_layout,
+    int32_t dtype,
+    int32_t k_bits,
+    int32_t v_bits,
+    float scale,
+    int32_t window_size,
+    void* workspace,
+    int64_t workspace_bytes,
+    void* stream
+) {
+    const uintptr_t addresses = reinterpret_cast<uintptr_t>(raw_k) | reinterpret_cast<uintptr_t>(raw_v) |
+                                reinterpret_cast<uintptr_t>(sealed_k) | reinterpret_cast<uintptr_t>(sealed_v);
+    if (total_rows <= 0 || (addresses & 15) != 0 ||
+        !ayaka::ragged::has_tiles(num_heads, num_kv_heads, head_dim, kBlockSize, dtype) ||
+        (raw_layout != AYAKA_LAYOUT_NHD && raw_layout != AYAKA_LAYOUT_HND)) {
+        return ayaka_sealkv_paged_ragged_attention(
+            q, raw_k, raw_v, sealed_k, sealed_v, signs, block_table, kv_lengths, request_of_row, row_positions, sinks,
+            out, total_rows, num_heads, num_kv_heads, head_dim, max_blocks, raw_layout, dtype, k_bits, v_bits, scale,
+            window_size, stream);
+    }
+    if (!q || !raw_k || !raw_v || !sealed_k || !sealed_v || !signs || !block_table || !kv_lengths ||
+        !request_of_row || !row_positions || !out) {
+        return -1;
+    }
+    ayaka::ragged::TilePlan plan =
+        ayaka::ragged::plan_tiles(total_rows, num_requests, num_heads, num_kv_heads, head_dim, true);
+    ayaka::ragged::TileArgs args = {};
+    args.q = q;
+    args.k_cache = raw_k;
+    args.v_cache = raw_v;
+    args.sealed_k = sealed_k;
+    args.sealed_v = sealed_v;
+    args.signs = signs;
+    args.block_table = block_table;
+    args.kv_lengths = kv_lengths;
+    args.request_of_row = request_of_row;
+    args.row_positions = row_positions;
+    args.sinks = sinks;
+    args.out = out;
+    args.total_rows = total_rows;
+    args.num_heads = num_heads;
+    args.num_kv_heads = num_kv_heads;
+    args.max_blocks = max_blocks;
+    args.layout = raw_layout;
+    args.dtype = dtype;
+    args.block_size = kBlockSize;
+    args.block_shift = 4;
+    args.window_size = window_size;
+    args.k_factor = scale;
+    args.v_factor = 1.0f;
+    ayaka::ragged::apply_plan(args, plan, head_dim, workspace, workspace_bytes);
+    cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
+    if (k_bits == 4 && v_bits == 4) {
+        launch_tiles<4, 4>(args, plan, head_dim, cu_stream);
+    } else if (k_bits == 4 && v_bits == 2) {
+        launch_tiles<4, 2>(args, plan, head_dim, cu_stream);
+    } else if (k_bits == 104 && v_bits == 102) {
+        launch_tiles<104, 102>(args, plan, head_dim, cu_stream);
+    } else if (k_bits == 2 && v_bits == 2) {
+        launch_tiles<2, 2>(args, plan, head_dim, cu_stream);
+    } else {
+        return -2;
     }
     return (cudaGetLastError() == cudaSuccess) ? 0 : -3;
 }

@@ -18,7 +18,7 @@ from ayaka.core.types import KVLayoutKind
 from ayaka.utils.torch_utils import require_torch
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from torch import Tensor
 
@@ -551,6 +551,22 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
                 c_vp,
             ]
             lib.ayaka_sealkv_paged_ragged_attention.restype = c_i32
+        if hasattr(lib, "ayaka_sealkv_paged_ragged_attention_ex"):
+            lib.ayaka_sealkv_paged_ragged_attention_ex.argtypes = [
+                *[c_vp] * 12,
+                *[c_i32] * 10,
+                c_f32,
+                c_i32,
+                c_vp,
+                ctypes.c_int64,
+                c_vp,
+            ]
+            lib.ayaka_sealkv_paged_ragged_attention_ex.restype = c_i32
+            lib.ayaka_sealkv_paged_ragged_workspace_bytes.argtypes = [
+                *[c_i32] * 6,
+                ctypes.POINTER(ctypes.c_int64),
+            ]
+            lib.ayaka_sealkv_paged_ragged_workspace_bytes.restype = ctypes.c_int64
 
     if hasattr(lib, "ayaka_fused_qkv_qknorm_rope_store"):
         lib.ayaka_fused_qkv_qknorm_rope_store.argtypes = [
@@ -1560,27 +1576,11 @@ def paged_decode_splitkv(
 
 
 def _ragged_scratch(
-    lib: ctypes.CDLL,
-    stream: int,
-    q: Tensor,
-    num_requests: int,
-    num_kv_heads: int,
-    block_size: int,
+    size_of: Callable[..., int], stream: int, q: Tensor, *shape: int
 ) -> tuple[ctypes.c_void_p, int]:
     """Where the blocks of a step with few rows meet, or nothing for one that is not split."""
     counters = ctypes.c_int64()
-    size = int(
-        lib.ayaka_paged_ragged_workspace_bytes(
-            int(q.shape[0]),
-            num_requests,
-            int(q.shape[1]),
-            num_kv_heads,
-            int(q.shape[2]),
-            block_size,
-            _dtype_code(q),
-            ctypes.byref(counters),
-        )
-    )
+    size = int(size_of(int(q.shape[0]), *shape, _dtype_code(q), ctypes.byref(counters)))
     if not size:
         return ctypes.c_void_p(0), 0
     from ayaka.ops.backends.cuda._workspaces import split_workspace
@@ -1625,7 +1625,8 @@ def paged_ragged_attention(
     if hasattr(lib, f"{name}_ex"):
         name = f"{name}_ex"
         requests = (int(kv_lengths.shape[0]),)
-        scratch = _ragged_scratch(lib, stream, q, *requests, num_kv_heads, int(block_size))
+        shape = (*requests, num_heads, num_kv_heads, head_dim, int(block_size))
+        scratch = _ragged_scratch(lib.ayaka_paged_ragged_workspace_bytes, stream, q, *shape)
     rc = int(
         getattr(lib, name)(
             ctypes.c_void_p(q.data_ptr()),
@@ -2724,6 +2725,12 @@ def flashcore_promote_uva_slots(
         raise BackendError(f"ayaka_flashcore_promote_uva_slots failed with status {rc}")
 
 
+def has_ragged_tiles() -> bool:
+    """Whether steps with several rows run on Tensor Cores, over raw and over sealed blocks."""
+    lib = _load_library()
+    return lib is not None and hasattr(lib, "ayaka_sealkv_paged_ragged_attention_ex")
+
+
 def sealkv_paged_ragged_attention(
     q: Tensor,
     raw_k: Tensor,
@@ -2743,16 +2750,30 @@ def sealkv_paged_ragged_attention(
     scale: float,
     window: int | None = None,
     sinks: Tensor | None = None,
+    shared_blocks: bool = True,
 ) -> None:
-    """Fused ragged attention (PREFILL/VERIFY/MIXED) over mixed Raw + Sealed VRAM blocks."""
+    """Fused ragged attention (PREFILL/VERIFY/MIXED) over mixed Raw + Sealed VRAM blocks.
+
+    Rows of one request decode a sealed block once together. ``shared_blocks=False`` says that
+    every row has a block table of its own, so that there is nothing to share.
+    """
     lib = _require_lib()
     total_rows, num_heads, head_dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
     num_kv_heads = int(raw_k.shape[2] if raw_layout is KVLayoutKind.NHD else raw_k.shape[1])
     max_blocks = int(block_table.shape[1])
     layout_code = _LAYOUT_NHD if raw_layout is KVLayoutKind.NHD else _LAYOUT_HND
     sinks_ptr = ctypes.c_void_p(sinks.data_ptr()) if sinks is not None else ctypes.c_void_p(0)
+    stream = _current_stream_ptr(q)
+    name = "ayaka_sealkv_paged_ragged_attention"
+    requests: tuple[int, ...] = ()
+    scratch: tuple[object, ...] = ()
+    if shared_blocks and hasattr(lib, f"{name}_ex"):
+        name = f"{name}_ex"
+        requests = (int(kv_lengths.shape[0]),)
+        shape = (*requests, num_heads, num_kv_heads, head_dim)
+        scratch = _ragged_scratch(lib.ayaka_sealkv_paged_ragged_workspace_bytes, stream, q, *shape)
     rc = int(
-        lib.ayaka_sealkv_paged_ragged_attention(
+        getattr(lib, name)(
             ctypes.c_void_p(q.data_ptr()),
             ctypes.c_void_p(raw_k.data_ptr()),
             ctypes.c_void_p(raw_v.data_ptr()),
@@ -2766,6 +2787,7 @@ def sealkv_paged_ragged_attention(
             sinks_ptr,
             ctypes.c_void_p(out.data_ptr()),
             total_rows,
+            *requests,
             num_heads,
             num_kv_heads,
             head_dim,
@@ -2776,11 +2798,12 @@ def sealkv_paged_ragged_attention(
             int(v_bits),
             float(scale),
             int(window) if window is not None else 0,
-            ctypes.c_void_p(_current_stream_ptr(q)),
+            *scratch,
+            ctypes.c_void_p(stream),
         )
     )
     if rc != 0:
-        raise BackendError(f"ayaka_sealkv_paged_ragged_attention failed with status {rc}")
+        raise BackendError(f"{name} failed with status {rc}")
 
 
 def mxfp4_gemm(x: Tensor, blocks: Tensor, scales: Tensor, out: Tensor) -> bool:

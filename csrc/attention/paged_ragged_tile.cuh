@@ -13,6 +13,10 @@
  * Tokens are taken in stages of 16, counted from the first token of the request. One stage is copied by cp.async while
  * the block works on the one before. A row gives no weight to tokens it must not see, and that changes no bit of its
  * sums, so its result does not depend on the rows next to it unless the tile is split.
+ *
+ * Sealed SealKV blocks hold rotated keys and values with 2 or 4 bits a channel. The kernel for them rotates the queries
+ * once, works on rotated numbers, and rotates the outputs back at the end. A stage is one cache block then: its record
+ * is decoded, or its raw keys and values are rotated, once for all slots of the tile.
  */
 
 #include <float.h>
@@ -23,6 +27,8 @@
 #include "ayaka_arch.cuh"
 #include "ayaka_dtype.cuh"
 #include "ayaka_kernels.h"
+#include "ayaka_pairs.cuh"
+#include "ayaka_sealkv.cuh"
 
 namespace ayaka::ragged {
 
@@ -32,6 +38,9 @@ struct TileArgs {
     const void* q;
     const void* k_cache;
     const void* v_cache;
+    const uint8_t* sealed_k;  // these three only for a cache with sealed blocks
+    const uint8_t* sealed_v;
+    const float* signs;
     const int32_t* block_table;
     const int32_t* kv_lengths;
     const int32_t* request_of_row;
@@ -45,6 +54,7 @@ struct TileArgs {
     int32_t num_kv_heads;
     int32_t max_blocks;
     int32_t layout;
+    int32_t dtype;  // of the queries, the raw keys and values, and the output
     int32_t block_size;
     int32_t block_shift;  // log2(block_size), or -1
     int32_t window_size;  // 0 for none
@@ -59,7 +69,6 @@ struct TileArgs {
 constexpr int kStageTokens = 16;
 constexpr int kBuffers = 2;
 
-constexpr int kMaxSplits = 8;
 constexpr int kSplitStages = 4;  // the least a block of a split tile does
 
 // Below every score, and far enough above -FLT_MAX that exp(-FLT_MAX - kNoScore) is zero.
@@ -78,6 +87,19 @@ __device__ __forceinline__ uint32_t pack_pair<__half>(float a, float b) {
     return *reinterpret_cast<const uint32_t*>(&p);
 }
 
+// The same for a type that is only known when the kernel runs. A selection, because a branch for every value costs more
+// than the rotations around it.
+__device__ __forceinline__ float2 unpack_pair(uint32_t bits, bool bf16) {
+    const float2 h = __half22float2(*reinterpret_cast<const __half2*>(&bits));
+    return make_float2(
+        bf16 ? __uint_as_float(bits << 16) : h.x, bf16 ? __uint_as_float(bits & 0xFFFF0000u) : h.y
+    );
+}
+__device__ __forceinline__ uint32_t pack_pair(float a, float b, bool bf16) {
+    const uint32_t h = pack_pair<__half>(a, b);
+    return bf16 ? pack_pair<__nv_bfloat16>(a, b) : h;
+}
+
 // Two E4M3 values, in the low byte of each half, as FP16 numbers 256 times too small: the same bits at the place FP16
 // has them, with another exponent bias. kFp8Factor belongs into the scale.
 constexpr float kFp8Factor = 256.0f;
@@ -86,6 +108,112 @@ __device__ __forceinline__ uint32_t fp8_low(uint32_t r) {
 }
 __device__ __forceinline__ uint32_t fp8_high(uint32_t r) {
     return ((r & 0x7F007F00u) >> 1) | (r & 0x80008000u);
+}
+
+// What the cache holds. MmaType is what the Tensor Cores multiply.
+//
+// Raw keys are bound by memory, so a tile over them gains nothing from more than 8 splits. Sealed ones are 4 times
+// smaller and bound by the work on them.
+template <typename T>
+struct RawCache {
+    static constexpr int kMaxSplits = 8;
+    using MmaType = T;
+    static constexpr bool kFp8 = false;
+    static constexpr bool kSealed = false;
+};
+struct Fp8Cache {
+    static constexpr int kMaxSplits = 8;
+    using MmaType = __half;
+    static constexpr bool kFp8 = true;
+    static constexpr bool kSealed = false;
+};
+// Raw and sealed blocks. A format is the number of bits of a channel, plus 100 if two channels share a code.
+template <int K_FORMAT, int V_FORMAT>
+struct SealedCache {
+    static constexpr int kMaxSplits = 16;
+    using MmaType = __half;
+    static constexpr bool kFp8 = false;
+    static constexpr bool kSealed = true;
+    static constexpr int kKeys = K_FORMAT;
+    static constexpr int kValues = V_FORMAT;
+};
+enum StageKind { kNothing, kRawStage, kSealedStage };
+
+// The channels a lane holds of a vector while it is rotated: in chunk n, R neighbours from lane * R on. Rotations of 64
+// or a power of two of channels are done on their own, 192 channels are three of 64.
+template <int HEAD_DIM>
+struct LaneShare {
+    static constexpr int kChunks = HEAD_DIM == 192 ? 3 : 1;
+    static constexpr int R = HEAD_DIM / kChunks / 32;
+    static constexpr int kCount = kChunks * R;
+    __device__ __forceinline__ static int channel(int i, int lane) { return i / R * 32 * R + lane * R + i % R; }
+};
+
+// The orthonormal rotation of SealKV on N vectors at a time, so that they wait for their shuffles together.
+template <int HEAD_DIM, int N>
+__device__ __forceinline__ void rotate(float (&v)[N][LaneShare<HEAD_DIM>::kCount], int lane) {
+    using Share = LaneShare<HEAD_DIM>;
+    #pragma unroll
+    for (int stride = 1; stride < Share::R; stride <<= 1) {
+        #pragma unroll
+        for (int i = 0; i < N * Share::kCount; ++i) {
+            const int j = i % Share::kCount;
+            if ((j & stride) == 0) {
+                const float a = v[i / Share::kCount][j];
+                const float b = v[i / Share::kCount][j + stride];
+                v[i / Share::kCount][j] = a + b;
+                v[i / Share::kCount][j + stride] = a - b;
+            }
+        }
+    }
+    #pragma unroll
+    for (int mask = 1; mask < 32; mask <<= 1) {
+        const float sign = (lane & mask) != 0 ? -1.0f : 1.0f;
+        #pragma unroll
+        for (int i = 0; i < N * Share::kCount; ++i) {
+            float& x = v[i / Share::kCount][i % Share::kCount];
+            x = fmaf(x, sign, __shfl_xor_sync(0xFFFFFFFFu, x, mask));
+        }
+    }
+    const float norm = rsqrtf(static_cast<float>(32 * Share::R));
+    #pragma unroll
+    for (int i = 0; i < N * Share::kCount; ++i) {
+        v[i / Share::kCount][i % Share::kCount] *= norm;
+    }
+}
+
+// 8 channels of a row of codes. All lanes of a warp call it together, each with a table entry of its own in `lut`.
+template <int FORMAT>
+__device__ __forceinline__ void decode_codes(const uint8_t* row, uint32_t lut, int group, float (&z)[8]) {
+    if constexpr (FORMAT >= 100) {
+        sealkv::load_pairs<FORMAT % 100>(row, lut, group * 8, z);
+    } else {
+        const uint32_t codes = FORMAT == 4 ? reinterpret_cast<const uint32_t*>(row)[group]
+                                           : reinterpret_cast<const uint16_t*>(row)[group];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            z[j] = __uint_as_float(__shfl_sync(0xFFFFFFFFu, lut, codes >> (j * FORMAT) & ((1 << FORMAT) - 1)));
+        }
+    }
+}
+template <int FORMAT>
+__device__ __forceinline__ uint32_t table_entry(int lane) {
+    if constexpr (FORMAT >= 100) {
+        return FORMAT == 104 ? sealkv::octant32[lane] : sealkv::free16[lane & 15];
+    } else {
+        return __float_as_uint(FORMAT == 4 ? sealkv::kLloydMax4[lane & 15] : sealkv::kLloydMax2[lane & 3]);
+    }
+}
+
+template <typename Cache, int HEAD_DIM>
+__host__ __device__ constexpr int record_bytes(int which) {
+    if constexpr (Cache::kSealed) {
+        // Codes and scales of 16 tokens, and the mean of the block: see block_total_bytes.
+        const int bits = (which == 0 ? Cache::kKeys : Cache::kValues) % 100;
+        return (16 * (HEAD_DIM * bits / 8) + 32 + HEAD_DIM / 2 + 2 + 15) / 16 * 16;
+    } else {
+        return 0;
+    }
 }
 
 // Sum and maximum over the 4 lanes that hold the scores of a slot.
@@ -98,13 +226,59 @@ __device__ __forceinline__ float quad_sum(float v) {
     return v + __shfl_xor_sync(0xFFFFFFFFu, v, 2);
 }
 
-// T is the type of the queries and the output. Keys and values have it too, or they are E4M3 and are multiplied as
-// FP16. Inside a fragment the channels of E4M3 are ordered by the byte that a register keeps them in; the output undoes
-// that.
-template <typename T, bool IS_FP8, int HEAD_DIM, int WARPS>
+// A sealed block as FP16: scale of the token * code + mean of the channel.
+template <int FORMAT, int HEAD_DIM, int THREADS, int UNROLL, int PITCH>
+__device__ __forceinline__ void decode_record(const uint8_t* record, uint8_t (&lines)[kStageTokens][PITCH], int tid) {
+    constexpr int kBits = FORMAT % 100;
+    constexpr int kRowBytes = HEAD_DIM * kBits / 8;
+    constexpr int kScales = kStageTokens * kRowBytes;
+    constexpr int kMeans = kScales + kStageTokens * 2;
+    constexpr int kMeanScale = kMeans + HEAD_DIM / 2;
+    constexpr int kGroups = HEAD_DIM / 8;  // of 8 channels
+    static_assert(kStageTokens * kGroups % THREADS == 0);
+    // A thread keeps to the same channels if it can, and reads their mean once, if there are registers for it.
+    constexpr bool kKeeps = THREADS % kGroups == 0 && HEAD_DIM <= 128;
+    const uint32_t lut = table_entry<FORMAT>(tid & 31);
+    const float mean_scale = __half2float(*reinterpret_cast<const __half*>(record + kMeanScale));
+    const auto mean_of = [&](uint32_t means, int j) {
+        return mean_scale * static_cast<float>(static_cast<int>(means >> (4 * j) & 15u) - 8);
+    };
+    float mean[8];
+    if (kKeeps) {
+        const uint32_t means = reinterpret_cast<const uint32_t*>(record + kMeans)[tid % kGroups];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            mean[j] = mean_of(means, j);
+        }
+    }
+    #pragma unroll UNROLL
+    for (int at = tid; at < kStageTokens * kGroups; at += THREADS) {
+        const int token = at / kGroups;
+        const int group = at % kGroups;
+        const uint32_t means = kKeeps ? 0u : reinterpret_cast<const uint32_t*>(record + kMeans)[group];
+        float z[8];
+        decode_codes<FORMAT>(record + token * kRowBytes, lut, group, z);
+        const float scale = __half2float(reinterpret_cast<const __half*>(record + kScales)[token]);
+        uint32_t pairs[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            pairs[j] = pack_pair<__half>(
+                fmaf(z[2 * j], scale, kKeeps ? mean[2 * j] : mean_of(means, 2 * j)),
+                fmaf(z[2 * j + 1], scale, kKeeps ? mean[2 * j + 1] : mean_of(means, 2 * j + 1))
+            );
+        }
+        reinterpret_cast<uint4*>(lines[token])[group] = make_uint4(pairs[0], pairs[1], pairs[2], pairs[3]);
+    }
+}
+
+// T is the type of the queries and the output, except for a cache with sealed blocks, which reads it from the arguments.
+// Inside a fragment the channels of E4M3 are ordered by the byte that a register keeps them in; the output undoes that.
+template <typename T, typename Cache, int HEAD_DIM, int WARPS>
 __global__ void paged_ragged_tile_kernel(const TileArgs a) {
 #if AYAKA_HAS_SM80
-    using M = std::conditional_t<IS_FP8, __half, T>;
+    using M = typename Cache::MmaType;
+    constexpr bool IS_FP8 = Cache::kFp8;
+    constexpr bool kSealed = Cache::kSealed;
     constexpr int kThreads = WARPS * 32;
     constexpr int kSlots = WARPS * 16;
     constexpr int kGroups = HEAD_DIM / 8;  // of 8 channels
@@ -115,6 +289,12 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
     constexpr int kPitch = HEAD_DIM * kValueBytes + 16;
 
     __shared__ __align__(16) uint8_t s_kv[2][kBuffers][kStageTokens][kPitch];
+    // Records of sealed blocks, before they are decoded into s_kv. `if constexpr` cannot declare shared memory.
+    constexpr int kKeyBytes = record_bytes<Cache, HEAD_DIM>(0);
+    constexpr int kRecordBytes = kKeyBytes + record_bytes<Cache, HEAD_DIM>(1);
+    __shared__ __align__(16) uint8_t s_record[kBuffers][kSealed ? kRecordBytes : 16];
+    using Share = LaneShare<HEAD_DIM>;
+    const bool bf16 = a.dtype == AYAKA_DTYPE_BF16;
     __shared__ int s_request[kSlots];
     __shared__ int s_cached[kSlots];
     __shared__ int s_first[kSlots];
@@ -169,6 +349,55 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
         }
     }
     uint32_t q[HEAD_DIM / 16][4];
+    float signs[Share::kCount];
+    const auto read_signs = [&](float (&into)[Share::kCount]) {
+        #pragma unroll
+        for (int i = 0; i < Share::kCount; ++i) {
+            into[i] = a.signs[Share::channel(i, lane)];
+        }
+    };
+    if constexpr (kSealed) {
+        read_signs(signs);
+        // The buffers of the keys have room for the rotated queries.
+        __half* s_q = reinterpret_cast<__half*>(s_kv) + warp * 16 * HEAD_DIM;
+        constexpr int kBatch = 8;
+        #pragma unroll 1
+        for (int first = 0; first < 16; first += kBatch) {
+            float v[kBatch][Share::kCount];
+            #pragma unroll
+            for (int n = 0; n < kBatch; ++n) {
+                const int slot = warp * 16 + first + n;
+                const int head = slot % a.tile_heads;
+                const int row = slot / a.tile_heads;
+                const bool mine = row < rows && head < heads;
+                const int64_t from =
+                    mine ? ((static_cast<int64_t>(first_row) + row) * a.num_heads + first_head + head) * HEAD_DIM : 0;
+                #pragma unroll
+                for (int i = 0; i < Share::kCount; i += 2) {
+                    const uint16_t* pair = static_cast<const uint16_t*>(a.q) + from + Share::channel(i, lane);
+                    const float2 x = unpack_pair(mine ? *reinterpret_cast<const uint32_t*>(pair) : 0u, bf16);
+                    v[n][i] = x.x * signs[i];
+                    v[n][i + 1] = x.y * signs[i + 1];
+                }
+            }
+            rotate<HEAD_DIM>(v, lane);
+            #pragma unroll
+            for (int i = 0; i < kBatch * Share::kCount; i += 2) {
+                const float* x = &v[i / Share::kCount][i % Share::kCount];
+                __half* pair = s_q + (first + i / Share::kCount) * HEAD_DIM + Share::channel(i % Share::kCount, lane);
+                *reinterpret_cast<uint32_t*>(pair) = pack_pair<__half>(x[0], x[1]);
+            }
+        }
+        __syncwarp();
+        #pragma unroll
+        for (int s = 0; s < HEAD_DIM / 16; ++s) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const __half* v = s_q + ((i & 1) * 8 + g) * HEAD_DIM + s * 16 + (i >> 1) * 8 + c * 2;
+                q[s][i] = *reinterpret_cast<const uint32_t*>(v);
+            }
+        }
+    } else
     #pragma unroll
     for (int s = 0; s < HEAD_DIM / 16; ++s) {
         #pragma unroll
@@ -224,7 +453,7 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
         int cached;   // tokens of the request
         int blocks;   // where its row of the block table starts
     };
-    // 256 channels leave no registers for the last two, which are read again for every stage.
+    // 256 channels leave no registers for the last two and the signs, which are read again when they are needed.
     constexpr bool kReadAgain = HEAD_DIM > 192;
     Walk next = {0, s_lowest[0], stages, s_highest[0], s_cached[0], s_request[0] * a.max_blocks};
     const auto skip = [&](int by) {
@@ -251,13 +480,21 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
 
     const int token_stride = (a.layout == AYAKA_LAYOUT_NHD ? a.num_kv_heads : 1) * HEAD_DIM;
 
-    int64_t place = 0;  // of the first token of that stage in the cache
+    int64_t place = 0;  // of the first token of that stage in the cache, or of its record
+    StageKind kind = kNothing;
     const auto look_up = [&]() {
         if (next.left > 0) {
             const int token = next.stage * kStageTokens;
             const int block = a.block_shift >= 0 ? token >> a.block_shift : token / a.block_size;
             const int blocks = kReadAgain ? s_request[next.from] * a.max_blocks : next.blocks;
             const int64_t cache_block = a.block_table[blocks + block];
+            if constexpr (kSealed) {
+                kind = cache_block > 0 ? kRawStage : cache_block < 0 ? kSealedStage : kNothing;
+                if (kind == kSealedStage) {
+                    place = -cache_block * a.num_kv_heads + kv_h;
+                    return;
+                }
+            }
             const int head_at = kv_h * (a.layout == AYAKA_LAYOUT_NHD ? 1 : a.block_size) * HEAD_DIM;
             place = cache_block * (a.block_size * a.num_kv_heads * HEAD_DIM) +
                     ((token - block * a.block_size) * token_stride + head_at);
@@ -265,6 +502,22 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
     };
     const auto copy_next = [&](int buf) {
         // Tokens that are not cached yet become zero: old memory may hold anything, also NaN.
+        if constexpr (kSealed) {
+            if (kind == kSealedStage) {
+                const uint8_t* keys = a.sealed_k + place * kKeyBytes;
+                const uint8_t* values = a.sealed_v + place * (kRecordBytes - kKeyBytes);
+                #pragma unroll 1
+                for (int byte = tid * 16; byte < kRecordBytes; byte += kThreads * 16) {
+                    cp_async_cg_16(
+                        &s_record[buf][byte], byte < kKeyBytes ? keys + byte : values + byte - kKeyBytes, true
+                    );
+                }
+                cp_async_commit();
+                skip(1);
+                look_up();
+                return;
+            }
+        }
         const int cached = (kReadAgain ? s_cached[next.from] : next.cached) - next.stage * kStageTokens;
         #pragma unroll
         for (int i = 0; i < kCopies; ++i) {
@@ -298,6 +551,7 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
     bool more = next.left > 0;
     int from = next.from;
     int stage = next.stage;
+    StageKind now = kind;
     if (more) {
         copy_next(0);
     }
@@ -309,8 +563,44 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
         more = next.left > 0;
         const int then_from = next.from;
         const int then_stage = next.stage;
+        const StageKind then = kind;
         if (more) {
             copy_next(buf ^ 1);
+        }
+        if constexpr (kSealed) {
+            if (now == kSealedStage) {
+                constexpr int kUnroll = HEAD_DIM <= 128 ? 4 : 1;
+                decode_record<Cache::kKeys, HEAD_DIM, kThreads, kUnroll>(s_record[buf], s_kv[0][buf], tid);
+                decode_record<Cache::kValues, HEAD_DIM, kThreads, kUnroll>(s_record[buf] + kKeyBytes, s_kv[1][buf], tid);
+            } else if (now == kRawStage) {
+                // Keys, then values. The more of them wait for their shuffles together the better, if registers allow.
+                constexpr int kBatch = HEAD_DIM <= 128 ? 4 : 1;
+                if (kReadAgain) {
+                    read_signs(signs);
+                }
+                #pragma unroll 1
+                for (int first = warp * kBatch; first < 2 * kStageTokens; first += WARPS * kBatch) {
+                    float v[kBatch][Share::kCount];
+                    const auto pair_of = [&](int i) {
+                        const int line = first + i / Share::kCount;
+                        uint8_t* channels = s_kv[line / kStageTokens][buf][line % kStageTokens];
+                        return reinterpret_cast<uint32_t*>(channels + 2 * Share::channel(i % Share::kCount, lane));
+                    };
+                    #pragma unroll
+                    for (int i = 0; i < kBatch * Share::kCount; i += 2) {
+                        const float2 x = unpack_pair(*pair_of(i), bf16);
+                        v[i / Share::kCount][i % Share::kCount] = x.x * signs[i % Share::kCount];
+                        v[i / Share::kCount][i % Share::kCount + 1] = x.y * signs[i % Share::kCount + 1];
+                    }
+                    rotate<HEAD_DIM>(v, lane);
+                    #pragma unroll
+                    for (int i = 0; i < kBatch * Share::kCount; i += 2) {
+                        const float* x = &v[i / Share::kCount][i % Share::kCount];
+                        *pair_of(i) = pack_pair<__half>(x[0], x[1]);
+                    }
+                }
+            }
+            __syncthreads();
         }
         if (from != seen_from) {
             seen_from = from;
@@ -323,7 +613,7 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
                 see_last[i] = mine ? s_last[row_of[i]] : -1;
             }
         }
-        if (busy) {
+        if (busy && (!kSealed || now != kNothing)) {
             // Scores of 8 tokens each, as an MMA leaves them: slot g with tokens 2c and 2c + 1, then slot g + 8.
             float score[2][4];
             #pragma unroll
@@ -425,6 +715,7 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
         }
         from = then_from;
         stage = then_stage;
+        now = then;
         buf ^= 1;
     }
 
@@ -456,7 +747,7 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
         }
         // Always in the order of the tokens. The buffers of the keys are free by now.
         float4* s_ends = reinterpret_cast<float4*>(s_kv);
-        static_assert(sizeof(s_kv) >= sizeof(float4) * WARPS * 8 * kMaxSplits);
+        static_assert(sizeof(s_kv) >= sizeof(float4) * WARPS * 8 * Cache::kMaxSplits);
         const int ends = warp * 8 + g;
         if (c == 0) {
             #pragma unroll 1
@@ -494,15 +785,21 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
         }
     }
 
+    if constexpr (kSealed) {
+        if (kReadAgain) {
+            read_signs(signs);
+        }
+        __syncthreads();  // another warp may still read keys where this one puts its outputs
+    }
     #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const int slot = warp * 16 + i * 8 + g;
-        if (s_at[slot] < 0) {
+        if (!kSealed && s_at[slot] < 0) {
             continue;
         }
         float weights = l[i];
         float keep = 1.0f;
-        if (a.sinks != nullptr) {
+        if (a.sinks != nullptr && s_at[slot] >= 0) {
             const float sink = a.sinks[s_at[slot] / HEAD_DIM % a.num_heads];
             const float top = fmaxf(m[i], sink);
             keep = __expf(m[i] - top);
@@ -510,7 +807,37 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
         }
         const float factor = l[i] > 0.0f ? a.v_factor * keep / weights : 0.0f;
         T* out = static_cast<T*>(a.out) + s_at[slot];
-        if constexpr (IS_FP8) {
+        if constexpr (kSealed) {
+            // 8 slots of a warp at a time go back through shared memory, where the keys were.
+            float* s_o = reinterpret_cast<float*>(s_kv) + warp * 8 * HEAD_DIM;
+            #pragma unroll
+            for (int s = 0; s < kGroups; ++s) {
+                s_o[g * HEAD_DIM + s * 8 + c * 2] = o[s][i * 2] * factor;
+                s_o[g * HEAD_DIM + s * 8 + c * 2 + 1] = o[s][i * 2 + 1] * factor;
+            }
+            __syncwarp();
+            constexpr int kBatch = 8;
+            float v[kBatch][Share::kCount];
+            #pragma unroll
+            for (int j = 0; j < kBatch * Share::kCount; ++j) {
+                v[j / Share::kCount][j % Share::kCount] =
+                    s_o[j / Share::kCount * HEAD_DIM + Share::channel(j % Share::kCount, lane)];
+            }
+            rotate<HEAD_DIM>(v, lane);
+            #pragma unroll
+            for (int n = 0; n < kBatch; ++n) {
+                const int64_t to = s_at[warp * 16 + i * 8 + n];
+                #pragma unroll
+                for (int j = 0; j < Share::kCount; j += 2) {
+                    if (to >= 0) {
+                        uint16_t* pair = static_cast<uint16_t*>(a.out) + to + Share::channel(j, lane);
+                        *reinterpret_cast<uint32_t*>(pair) =
+                            pack_pair(v[n][j] * signs[j], v[n][j + 1] * signs[j + 1], bf16);
+                    }
+                }
+            }
+            __syncwarp();
+        } else if constexpr (IS_FP8) {
             #pragma unroll
             for (int s = 0; s < kGroups; s += 2) {
                 const float(&even)[4] = o[s];
@@ -551,14 +878,17 @@ inline int64_t split_counter_bytes() {
     return (static_cast<int64_t>(split_blocks()) * 4 + 127) / 128 * 128;
 }
 
-inline TilePlan plan_tiles(int total_rows, int num_requests, int num_heads, int num_kv_heads, int head_dim) {
+inline TilePlan plan_tiles(
+    int total_rows, int num_requests, int num_heads, int num_kv_heads, int head_dim, bool sealed = false
+) {
     TilePlan plan;
     const int per_kv = num_heads / num_kv_heads;
     plan.tile_heads = min(per_kv, 16);
     const int slots = total_rows * plan.tile_heads;
     // Measured on an L4. Wide tiles read the keys less often, which pays for a long chunk. Few rows, or the rows of many
-    // requests, leave most of a wide tile idle. A single warp needs too many registers for 256 channels.
-    if (slots <= 16 && head_dim <= 192) {
+    // requests, leave most of a wide tile idle. A single warp needs too many registers for 256 channels, and too long to
+    // decode a sealed block.
+    if (slots <= 16 && head_dim <= 192 && !sealed) {
         plan.warps = 1;
     } else if (slots < 256 || total_rows < 16 * num_requests) {
         plan.warps = 2;
@@ -569,10 +899,35 @@ inline TilePlan plan_tiles(int total_rows, int num_requests, int num_heads, int 
     plan.row_tiles = (total_rows + plan.tile_rows - 1) / plan.tile_rows;
     plan.kv_tiles = num_kv_heads * ((per_kv + plan.tile_heads - 1) / plan.tile_heads);
     const int64_t tiles = static_cast<int64_t>(plan.row_tiles) * plan.kv_tiles;
-    while (plan.splits < kMaxSplits && tiles * plan.splits * 2 <= split_blocks()) {
+    const int most = sealed ? SealedCache<4, 4>::kMaxSplits : Fp8Cache::kMaxSplits;
+    while (plan.splits < most && tiles * plan.splits * 2 <= split_blocks()) {
         plan.splits *= 2;
     }
     return plan;
+}
+
+// Scratch memory in which the blocks of split tiles meet: first the counters, then the sums. 0 for a step that is not
+// split.
+inline int64_t workspace_bytes(const TilePlan& plan, int head_dim) {
+    if (plan.splits == 1) {
+        return 0;
+    }
+    const int64_t blocks = static_cast<int64_t>(plan.row_tiles) * plan.kv_tiles * plan.splits;
+    return split_counter_bytes() + blocks * plan.warps * 32 * (head_dim / 8 + 1) * sizeof(float4);
+}
+
+// Puts the plan into the arguments. Without enough scratch memory nothing is split.
+inline void apply_plan(TileArgs& args, TilePlan& plan, int head_dim, void* workspace, int64_t bytes) {
+    if (workspace == nullptr || bytes < workspace_bytes(plan, head_dim)) {
+        plan.splits = 1;
+    }
+    if (plan.splits > 1) {
+        args.counters = static_cast<int32_t*>(workspace);
+        args.sums = reinterpret_cast<float4*>(static_cast<uint8_t*>(workspace) + split_counter_bytes());
+    }
+    args.tile_heads = plan.tile_heads;
+    args.tile_rows = plan.tile_rows;
+    args.splits = plan.splits;
 }
 
 inline bool has_tiles(int num_heads, int num_kv_heads, int head_dim, int block_size, int dtype) {
