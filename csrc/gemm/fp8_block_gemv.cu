@@ -20,6 +20,7 @@
 #include <math.h>
 #include <stdint.h>
 
+#include "ayaka_arch.cuh"
 #include "ayaka_kernels.h"
 
 namespace {
@@ -115,6 +116,7 @@ __global__ void fp8_block128_gemv_1row_kernel(
     int64_t stride_sn,
     int64_t stride_sk
 ) {
+    ayaka::ptx::pdl_enter();
     const int32_t warp = threadIdx.x >> 5;
     const int32_t lane = threadIdx.x & 31;
     const int32_t row = blockIdx.x * WARPS_PER_BLOCK + warp;
@@ -157,6 +159,7 @@ __global__ void fp8_block128_gemv_2row_kernel(
     int64_t stride_sn,
     int64_t stride_sk
 ) {
+    ayaka::ptx::pdl_enter();
     const int32_t warp = threadIdx.x >> 5;
     const int32_t lane = threadIdx.x & 31;
     const int32_t row0 = (blockIdx.x * WARPS_PER_BLOCK + warp) * 2;
@@ -215,6 +218,7 @@ __global__ void fp8_block128_gemv_mrow_kernel(
     int64_t stride_sn,
     int64_t stride_sk
 ) {
+    ayaka::ptx::pdl_enter();
     const int32_t warp = threadIdx.x >> 5;
     const int32_t lane = threadIdx.x & 31;
     const int32_t row = blockIdx.x * WARPS_PER_BLOCK + warp;
@@ -292,6 +296,7 @@ __global__ void fp8_indexed_moe_gu_silu_kernel(
     int32_t hidden,
     int32_t inner
 ) {
+    ayaka::ptx::pdl_enter();
     const int32_t route = blockIdx.y;
     const int32_t warp = threadIdx.x >> 5;
     const int32_t lane = threadIdx.x & 31;
@@ -348,6 +353,7 @@ __global__ void fp8_indexed_moe_down_2row_kernel(
     int32_t hidden,
     int32_t inner
 ) {
+    ayaka::ptx::pdl_enter();
     const int32_t route = blockIdx.y;
     const int32_t warp = threadIdx.x >> 5;
     const int32_t lane = threadIdx.x & 31;
@@ -413,27 +419,27 @@ int32_t launch_fp8_block128_gemv(
         if (n_dim <= 2048) {
             constexpr int kSmallWarps = 2;
             const int32_t blocks = (n_dim + kSmallWarps - 1) / kSmallWarps;
-            fp8_block128_gemv_1row_kernel<ActT, kSmallWarps><<<blocks, kSmallWarps * 32, 0, st>>>(
+            ayaka::launch(fp8_block128_gemv_1row_kernel<ActT, kSmallWarps>, blocks, kSmallWarps * 32, st,
                 xp, wp, scale, bp, op, n_dim, k_dim, stride_sn, stride_sk
             );
         } else {
             const int32_t blocks = (n_dim + kWarps * 2 - 1) / (kWarps * 2);
-            fp8_block128_gemv_2row_kernel<ActT, kWarps><<<blocks, kWarps * 32, 0, st>>>(
+            ayaka::launch(fp8_block128_gemv_2row_kernel<ActT, kWarps>, blocks, kWarps * 32, st,
                 xp, wp, scale, bp, op, n_dim, k_dim, stride_sn, stride_sk
             );
         }
     } else {
         const int32_t blocks = (n_dim + kWarps - 1) / kWarps;
         if (m_dim == 2) {
-            fp8_block128_gemv_mrow_kernel<ActT, kWarps, 2><<<blocks, kWarps * 32, 0, st>>>(
+            ayaka::launch(fp8_block128_gemv_mrow_kernel<ActT, kWarps, 2>, blocks, kWarps * 32, st,
                 xp, wp, scale, bp, op, n_dim, k_dim, stride_sn, stride_sk
             );
         } else if (m_dim == 3) {
-            fp8_block128_gemv_mrow_kernel<ActT, kWarps, 3><<<blocks, kWarps * 32, 0, st>>>(
+            ayaka::launch(fp8_block128_gemv_mrow_kernel<ActT, kWarps, 3>, blocks, kWarps * 32, st,
                 xp, wp, scale, bp, op, n_dim, k_dim, stride_sn, stride_sk
             );
         } else if (m_dim == 4) {
-            fp8_block128_gemv_mrow_kernel<ActT, kWarps, 4><<<blocks, kWarps * 32, 0, st>>>(
+            ayaka::launch(fp8_block128_gemv_mrow_kernel<ActT, kWarps, 4>, blocks, kWarps * 32, st,
                 xp, wp, scale, bp, op, n_dim, k_dim, stride_sn, stride_sk
             );
         } else {
@@ -457,6 +463,7 @@ __global__ void fp8_channel_gemv_1row_kernel(
     int32_t n_dim,
     int32_t k_dim
 ) {
+    ayaka::ptx::pdl_enter();
     const int32_t warp = threadIdx.x >> 5;
     const int32_t lane = threadIdx.x & 31;
     const int32_t row = blockIdx.x * WARPS_PER_BLOCK + warp;
@@ -494,6 +501,7 @@ __global__ void fp8_channel_gemv_2row_kernel(
     int32_t n_dim,
     int32_t k_dim
 ) {
+    ayaka::ptx::pdl_enter();
     const int32_t warp = threadIdx.x >> 5;
     const int32_t lane = threadIdx.x & 31;
     const int32_t row0 = (blockIdx.x * WARPS_PER_BLOCK + warp) * 2;
@@ -546,6 +554,7 @@ __global__ void fp8_channel_gemv_mrow_kernel(
     int32_t n_dim,
     int32_t k_dim
 ) {
+    ayaka::ptx::pdl_enter();
     const int32_t warp = threadIdx.x >> 5;
     const int32_t lane = threadIdx.x & 31;
     const int32_t row = blockIdx.x * WARPS_PER_BLOCK + warp;
@@ -620,6 +629,7 @@ __global__ void fp8_channel_indexed_moe_gu_silu_kernel(
     int32_t hidden,
     int32_t inner
 ) {
+    ayaka::ptx::pdl_enter();
     const int32_t route = blockIdx.y;
     const int32_t warp = threadIdx.x >> 5;
     const int32_t lane = threadIdx.x & 31;
@@ -675,6 +685,7 @@ __global__ void fp8_channel_indexed_moe_down_2row_kernel(
     int32_t hidden,
     int32_t inner
 ) {
+    ayaka::ptx::pdl_enter();
     const int32_t route = blockIdx.y;
     const int32_t warp = threadIdx.x >> 5;
     const int32_t lane = threadIdx.x & 31;
@@ -745,27 +756,27 @@ int32_t launch_fp8_channel_gemv(
         if (n_dim <= 2048) {
             constexpr int kSmallWarps = 2;
             const int32_t blocks = (n_dim + kSmallWarps - 1) / kSmallWarps;
-            fp8_channel_gemv_1row_kernel<ActT, kSmallWarps><<<blocks, kSmallWarps * 32, 0, st>>>(
+            ayaka::launch(fp8_channel_gemv_1row_kernel<ActT, kSmallWarps>, blocks, kSmallWarps * 32, st,
                 xp, wp, scale, bp, op, n_dim, k_dim
             );
         } else {
             const int32_t blocks = (n_dim + kWarps * 2 - 1) / (kWarps * 2);
-            fp8_channel_gemv_2row_kernel<ActT, kWarps><<<blocks, kWarps * 32, 0, st>>>(
+            ayaka::launch(fp8_channel_gemv_2row_kernel<ActT, kWarps>, blocks, kWarps * 32, st,
                 xp, wp, scale, bp, op, n_dim, k_dim
             );
         }
     } else {
         const int32_t blocks = (n_dim + kWarps - 1) / kWarps;
         if (m_dim == 2) {
-            fp8_channel_gemv_mrow_kernel<ActT, kWarps, 2><<<blocks, kWarps * 32, 0, st>>>(
+            ayaka::launch(fp8_channel_gemv_mrow_kernel<ActT, kWarps, 2>, blocks, kWarps * 32, st,
                 xp, wp, scale, bp, op, n_dim, k_dim
             );
         } else if (m_dim == 3) {
-            fp8_channel_gemv_mrow_kernel<ActT, kWarps, 3><<<blocks, kWarps * 32, 0, st>>>(
+            ayaka::launch(fp8_channel_gemv_mrow_kernel<ActT, kWarps, 3>, blocks, kWarps * 32, st,
                 xp, wp, scale, bp, op, n_dim, k_dim
             );
         } else if (m_dim == 4) {
-            fp8_channel_gemv_mrow_kernel<ActT, kWarps, 4><<<blocks, kWarps * 32, 0, st>>>(
+            ayaka::launch(fp8_channel_gemv_mrow_kernel<ActT, kWarps, 4>, blocks, kWarps * 32, st,
                 xp, wp, scale, bp, op, n_dim, k_dim
             );
         } else {
@@ -836,7 +847,7 @@ AYAKA_API int32_t ayaka_fp8_channel_indexed_moe(
     const dim3 dn_grid((hidden + kWarps * 2 - 1) / (kWarps * 2), num_routes);
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
     if (dtype_code == AYAKA_DTYPE_BF16) {
-        fp8_channel_indexed_moe_gu_silu_kernel<__nv_bfloat16, kWarps><<<gu_grid, kWarps * 32, 0, st>>>(
+        ayaka::launch(fp8_channel_indexed_moe_gu_silu_kernel<__nv_bfloat16, kWarps>, gu_grid, kWarps * 32, st,
             reinterpret_cast<const __nv_bfloat16*>(x),
             reinterpret_cast<const uint8_t*>(gate_up),
             gate_up_scale,
@@ -849,7 +860,7 @@ AYAKA_API int32_t ayaka_fp8_channel_indexed_moe(
             hidden,
             inner
         );
-        fp8_channel_indexed_moe_down_2row_kernel<__nv_bfloat16, kWarps><<<dn_grid, kWarps * 32, 0, st>>>(
+        ayaka::launch(fp8_channel_indexed_moe_down_2row_kernel<__nv_bfloat16, kWarps>, dn_grid, kWarps * 32, st,
             reinterpret_cast<const __nv_bfloat16*>(act_buf),
             reinterpret_cast<const uint8_t*>(down),
             down_scale,
@@ -861,7 +872,7 @@ AYAKA_API int32_t ayaka_fp8_channel_indexed_moe(
             inner
         );
     } else if (dtype_code == AYAKA_DTYPE_FP16) {
-        fp8_channel_indexed_moe_gu_silu_kernel<__half, kWarps><<<gu_grid, kWarps * 32, 0, st>>>(
+        ayaka::launch(fp8_channel_indexed_moe_gu_silu_kernel<__half, kWarps>, gu_grid, kWarps * 32, st,
             reinterpret_cast<const __half*>(x),
             reinterpret_cast<const uint8_t*>(gate_up),
             gate_up_scale,
@@ -874,7 +885,7 @@ AYAKA_API int32_t ayaka_fp8_channel_indexed_moe(
             hidden,
             inner
         );
-        fp8_channel_indexed_moe_down_2row_kernel<__half, kWarps><<<dn_grid, kWarps * 32, 0, st>>>(
+        ayaka::launch(fp8_channel_indexed_moe_down_2row_kernel<__half, kWarps>, dn_grid, kWarps * 32, st,
             reinterpret_cast<const __half*>(act_buf),
             reinterpret_cast<const uint8_t*>(down),
             down_scale,
@@ -956,7 +967,7 @@ AYAKA_API int32_t ayaka_fp8_indexed_moe(
     const dim3 dn_grid((hidden + kWarps * 2 - 1) / (kWarps * 2), num_routes);
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
     if (dtype_code == AYAKA_DTYPE_BF16) {
-        fp8_indexed_moe_gu_silu_kernel<__nv_bfloat16, kWarps><<<gu_grid, kWarps * 32, 0, st>>>(
+        ayaka::launch(fp8_indexed_moe_gu_silu_kernel<__nv_bfloat16, kWarps>, gu_grid, kWarps * 32, st,
             reinterpret_cast<const __nv_bfloat16*>(x),
             reinterpret_cast<const uint8_t*>(gate_up),
             gate_up_scale,
@@ -970,7 +981,7 @@ AYAKA_API int32_t ayaka_fp8_indexed_moe(
             hidden,
             inner
         );
-        fp8_indexed_moe_down_2row_kernel<__nv_bfloat16, kWarps><<<dn_grid, kWarps * 32, 0, st>>>(
+        ayaka::launch(fp8_indexed_moe_down_2row_kernel<__nv_bfloat16, kWarps>, dn_grid, kWarps * 32, st,
             reinterpret_cast<const __nv_bfloat16*>(act_buf),
             reinterpret_cast<const uint8_t*>(down),
             down_scale,
@@ -983,7 +994,7 @@ AYAKA_API int32_t ayaka_fp8_indexed_moe(
             inner
         );
     } else if (dtype_code == AYAKA_DTYPE_FP16) {
-        fp8_indexed_moe_gu_silu_kernel<__half, kWarps><<<gu_grid, kWarps * 32, 0, st>>>(
+        ayaka::launch(fp8_indexed_moe_gu_silu_kernel<__half, kWarps>, gu_grid, kWarps * 32, st,
             reinterpret_cast<const __half*>(x),
             reinterpret_cast<const uint8_t*>(gate_up),
             gate_up_scale,
@@ -997,7 +1008,7 @@ AYAKA_API int32_t ayaka_fp8_indexed_moe(
             hidden,
             inner
         );
-        fp8_indexed_moe_down_2row_kernel<__half, kWarps><<<dn_grid, kWarps * 32, 0, st>>>(
+        ayaka::launch(fp8_indexed_moe_down_2row_kernel<__half, kWarps>, dn_grid, kWarps * 32, st,
             reinterpret_cast<const __half*>(act_buf),
             reinterpret_cast<const uint8_t*>(down),
             down_scale,

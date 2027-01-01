@@ -19,6 +19,7 @@
 #include <math.h>
 #include <stdint.h>
 
+#include "ayaka_arch.cuh"
 #include "ayaka_kernels.h"
 
 namespace {
@@ -235,6 +236,7 @@ __global__ void int4_packed_k_gemv_kernel(
     int32_t group_size,
     int32_t zp_offset
 ) {
+    ayaka::ptx::pdl_enter();
     const int32_t lane = threadIdx.x & 31;
     const int32_t row0 = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * kRowsPerWarp;
     if (row0 >= n_dim) {
@@ -300,6 +302,7 @@ __global__ void int4_marlin_gemv_kernel(
     int32_t group_size,
     int32_t zp_offset
 ) {
+    ayaka::ptx::pdl_enter();
     constexpr int BN = kMarlinColumnThreads * COLS;
     __shared__ float smem[kMarlinWorkers][M][BN];
 
@@ -418,6 +421,7 @@ __global__ void int4_indexed_moe_gu_silu_kernel(
     int32_t group_size,
     int32_t zp_offset
 ) {
+    ayaka::ptx::pdl_enter();
     constexpr int FEATURES = kRowsPerWarp / 2;
     const int32_t route = blockIdx.y;
     const int32_t lane = threadIdx.x & 31;
@@ -470,6 +474,7 @@ __global__ void int4_indexed_moe_down_kernel(
     int32_t group_size,
     int32_t zp_offset
 ) {
+    ayaka::ptx::pdl_enter();
     const int32_t route = blockIdx.y;
     const int32_t lane = threadIdx.x & 31;
     const int32_t row0 = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * kRowsPerWarp;
@@ -525,11 +530,11 @@ void launch_int4_marlin(
     const dim3 grid((n_dim + BN - 1) / BN);
     const dim3 block(kMarlinColumnThreads, kMarlinWorkers);
     if (symmetric || qzeros == nullptr) {
-        int4_marlin_gemv_kernel<ActT, COLS, M, true><<<grid, block, 0, st>>>(
+        ayaka::launch(int4_marlin_gemv_kernel<ActT, COLS, M, true>, grid, block, st,
             x, qweight, scales, nullptr, bias, out, n_dim, k_dim, group_size, zp_offset
         );
     } else {
-        int4_marlin_gemv_kernel<ActT, COLS, M, false><<<grid, block, 0, st>>>(
+        ayaka::launch(int4_marlin_gemv_kernel<ActT, COLS, M, false>, grid, block, st,
             x, qweight, scales, reinterpret_cast<const int32_t*>(qzeros), bias, out,
             n_dim, k_dim, group_size, zp_offset
         );
@@ -569,18 +574,18 @@ int32_t launch_int4_gemv_m(
         constexpr int kBlockRows = kWarps * kRowsPerWarp;
         const int32_t blocks = (n_dim + kBlockRows - 1) / kBlockRows;
         if (symmetric || qzeros == nullptr) {
-            int4_packed_k_gemv_kernel<ActT, M, kSymmetric><<<blocks, kWarps * 32, 0, st>>>(
+            ayaka::launch(int4_packed_k_gemv_kernel<ActT, M, kSymmetric>, blocks, kWarps * 32, st,
                 x, qweight, scales, nullptr, bias, out, n_dim, k_dim, group_size, zp_offset
             );
         } else if (packing == AYAKA_INT4_PACKED_K_U8ZP) {
-            int4_packed_k_gemv_kernel<ActT, M, kBytes><<<blocks, kWarps * 32, 0, st>>>(
+            ayaka::launch(int4_packed_k_gemv_kernel<ActT, M, kBytes>, blocks, kWarps * 32, st,
                 x, qweight, scales, qzeros, bias, out, n_dim, k_dim, group_size, zp_offset
             );
         } else if (packing == AYAKA_INT4_PACKED_K_I32ZP) {
             if (((k_dim / group_size) & 7) != 0) {
                 return -1;
             }
-            int4_packed_k_gemv_kernel<ActT, M, kNibbles><<<blocks, kWarps * 32, 0, st>>>(
+            ayaka::launch(int4_packed_k_gemv_kernel<ActT, M, kNibbles>, blocks, kWarps * 32, st,
                 x, qweight, scales, qzeros, bias, out, n_dim, k_dim, group_size, zp_offset
             );
         } else {
@@ -667,23 +672,23 @@ int32_t launch_int4_indexed_moe(
     const dim3 gu_grid((inner + kInnerPerBlock - 1) / kInnerPerBlock, num_routes);
     const dim3 dn_grid((hidden + kHiddenPerBlock - 1) / kHiddenPerBlock, num_routes);
     if (symmetric) {
-        int4_indexed_moe_gu_silu_kernel<ActT, true><<<gu_grid, kWarps * 32, 0, st>>>(
+        ayaka::launch(int4_indexed_moe_gu_silu_kernel<ActT, true>, gu_grid, kWarps * 32, st,
             reinterpret_cast<const ActT*>(x), gate_up, reinterpret_cast<const ActT*>(gate_up_scale),
             nullptr, token_ids, slot_ids, reinterpret_cast<ActT*>(act_buf),
             xs0, gu_ws0, gu_ss0, 0, hidden, inner, group_size, zp_offset
         );
-        int4_indexed_moe_down_kernel<ActT, true><<<dn_grid, kWarps * 32, 0, st>>>(
+        ayaka::launch(int4_indexed_moe_down_kernel<ActT, true>, dn_grid, kWarps * 32, st,
             reinterpret_cast<const ActT*>(act_buf), down, reinterpret_cast<const ActT*>(down_scale),
             nullptr, slot_ids, reinterpret_cast<ActT*>(out),
             dn_ws0, dn_ss0, 0, hidden, inner, group_size, zp_offset
         );
     } else {
-        int4_indexed_moe_gu_silu_kernel<ActT, false><<<gu_grid, kWarps * 32, 0, st>>>(
+        ayaka::launch(int4_indexed_moe_gu_silu_kernel<ActT, false>, gu_grid, kWarps * 32, st,
             reinterpret_cast<const ActT*>(x), gate_up, reinterpret_cast<const ActT*>(gate_up_scale),
             gate_up_zp, token_ids, slot_ids, reinterpret_cast<ActT*>(act_buf),
             xs0, gu_ws0, gu_ss0, gu_zs0, hidden, inner, group_size, zp_offset
         );
-        int4_indexed_moe_down_kernel<ActT, false><<<dn_grid, kWarps * 32, 0, st>>>(
+        ayaka::launch(int4_indexed_moe_down_kernel<ActT, false>, dn_grid, kWarps * 32, st,
             reinterpret_cast<const ActT*>(act_buf), down, reinterpret_cast<const ActT*>(down_scale),
             down_zp, slot_ids, reinterpret_cast<ActT*>(out),
             dn_ws0, dn_ss0, dn_zs0, hidden, inner, group_size, zp_offset

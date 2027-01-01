@@ -74,6 +74,7 @@ __global__ void tile_gemm_kernel(
     int k,
     const TileSplits splits
 ) {
+    ayaka::ptx::pdl_enter();
 #if AYAKA_HAS_SM80
     constexpr int BM = Shape::BM;
     constexpr int BN = Shape::BN;
@@ -414,7 +415,7 @@ void launch_tile_gemm(
     const TileSplits& splits = {}
 ) {
     const dim3 grid((m + Shape::BM - 1) / Shape::BM, (n + Shape::BN - 1) / Shape::BN, splits.count);
-    tile_gemm_kernel<Weights, T, Shape><<<grid, Shape::kThreads, 0, stream>>>(
+    ayaka::launch(tile_gemm_kernel<Weights, T, Shape>, grid, Shape::kThreads, stream,
         x, weights, bias, y, m, n, k, splits
     );
 }
