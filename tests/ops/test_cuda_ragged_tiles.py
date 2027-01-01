@@ -1,0 +1,301 @@
+"""Attention of steps with several rows per request on Tensor Cores, against a plain softmax."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+import pytest
+
+torch: Any = pytest.importorskip("torch")
+
+from ayaka.core.types import KVLayoutKind  # noqa: E402
+
+pytestmark = pytest.mark.gpu
+
+#: Rows and cached tokens of each request.
+STEPS = {
+    "one-row": (((1, 5),)),
+    "verify": ((5, 300), (4, 64), (1, 33)),
+    "one-tile-many-requests": ((1, 40), (2, 17), (1, 1), (3, 200), (1, 16)),
+    "odd-tile": ((17, 100),),
+    "mixed": ((300, 411), (1, 70), (1, 1000)),
+    "nothing-cached": ((4, 64), (3, 0), (2, 40)),
+}
+
+
+def _kernels() -> Any:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
+    from ayaka.ops.backends.cuda import kernels
+
+    if not kernels.is_available() or not hasattr(
+        kernels._require_lib(),  # pyright: ignore[reportPrivateUsage]
+        "ayaka_paged_ragged_attention_ex",
+    ):
+        pytest.skip("ayaka_cuda_kernels without the tiled ragged attention")
+    return kernels
+
+
+@dataclass
+class Step:
+    q: Any
+    keys: Any
+    values: Any
+    table: Any
+    lengths: Any
+    request_of_row: Any
+    positions: Any
+    options: dict[str, Any]
+
+    def run(self, kernels: Any, out: Any) -> None:
+        kernels.paged_ragged_attention(
+            self.q,
+            self.keys,
+            self.values,
+            self.table,
+            self.lengths,
+            self.request_of_row,
+            self.positions,
+            out,
+            **self.options,
+        )
+
+    def expected(self) -> Any:
+        """The same attention, one row at a time, in FP32."""
+        options = self.options
+        bs = options["block_size"]
+        nhd = options["layout"] is KVLayoutKind.NHD
+        scales = (options["k_scale"], options["v_scale"]) if options["is_fp8"] else (1.0, 1.0)
+        keys, values = (
+            (cache if nhd else cache.transpose(1, 2)).float() * scale
+            for cache, scale in zip((self.keys, self.values), scales, strict=True)
+        )
+        heads, group = self.q.shape[1], self.q.shape[1] // keys.shape[2]
+        out = torch.zeros(self.q.shape, device="cuda")
+        for row in range(self.q.shape[0]):
+            request = int(self.request_of_row[row])
+            last = min(int(self.positions[row]), int(self.lengths[request]) - 1)
+            if last < 0:
+                continue
+            window = options["window"]
+            first = 0 if window is None else max(0, last - window + 1)
+            tokens = torch.arange(first, last + 1, device="cuda")
+            blocks = self.table[request].long()[tokens // bs]
+            k, v = (
+                cache[blocks, tokens % bs].repeat_interleave(group, dim=1)
+                for cache in (keys, values)
+            )
+            scores = torch.einsum("hd,thd->ht", self.q[row].float(), k) * options["scale"]
+            if options["sinks"] is not None:
+                scores = torch.cat((scores, options["sinks"][:, None]), dim=1)
+            weights = scores.softmax(dim=1)[:, : len(tokens)]
+            out[row] = torch.einsum("ht,thd->hd", weights, v)
+        assert out.shape[1] == heads
+        return out
+
+
+def _step(
+    requests: tuple[tuple[int, int], ...],
+    *,
+    heads: int = 8,
+    kv_heads: int = 2,
+    dim: int = 128,
+    dtype: Any = None,
+    fp8: bool = False,
+    layout: KVLayoutKind = KVLayoutKind.NHD,
+    window: int | None = None,
+    sinks: bool = False,
+    block_size: int = 16,
+    padding: int = 0,
+    poison: bool = False,
+) -> Step:
+    dtype = dtype or torch.bfloat16
+    generator = torch.Generator("cuda").manual_seed(5)
+
+    def normal(*shape: int, to: Any = dtype) -> Any:
+        return torch.randn(shape, device="cuda", generator=generator).to(to)
+
+    per_request = max(-(-length // block_size) for _, length in requests) or 1
+    blocks = len(requests) * per_request + 1
+    inner = (block_size, kv_heads) if layout is KVLayoutKind.NHD else (kv_heads, block_size)
+    store = torch.float8_e4m3fn if fp8 else dtype
+    keys, values = (normal(blocks, *inner, dim, to=store) for _ in range(2))
+    order = 1 + torch.randperm(blocks - 1, device="cuda", generator=generator).to(torch.int32)
+    table = order.view(len(requests), per_request).contiguous()
+    if poison:  # what lies behind the last cached token must not reach the output
+        for request, (_, length) in enumerate(requests):
+            for token in range(length, per_request * block_size):
+                block, offset = int(table[request, token // block_size]), token % block_size
+                at = (block, offset) if layout is KVLayoutKind.NHD else (block, slice(None), offset)
+                keys[at] = values[at] = float("nan")
+    rows = [
+        (request, max(length - count + i, 0))
+        for request, (count, length) in enumerate(requests)
+        for i in range(count)
+    ] + [(0, 0)] * padding
+    return Step(
+        q=normal(len(rows), heads, dim),
+        keys=keys,
+        values=values,
+        table=table,
+        lengths=torch.tensor([length for _, length in requests], dtype=torch.int32, device="cuda"),
+        request_of_row=torch.tensor([r for r, _ in rows], dtype=torch.int32, device="cuda"),
+        positions=torch.tensor([p for _, p in rows], dtype=torch.int32, device="cuda"),
+        options={
+            "block_size": block_size,
+            "layout": layout,
+            "is_fp8": fp8,
+            "scale": dim**-0.5,
+            "k_scale": 1.5,
+            "v_scale": 0.7,
+            "window": window,
+            "sinks": normal(heads, to=torch.float32) if sinks else None,
+        },
+    )
+
+
+def _check(kernels: Any, step: Step) -> Any:
+    out = torch.full_like(step.q, float("nan"))
+    step.run(kernels, out)
+    torch.testing.assert_close(out.float(), step.expected(), rtol=1.2e-2, atol=1.2e-2)
+    return out
+
+
+@pytest.mark.parametrize("name", STEPS)
+@pytest.mark.parametrize("dim", [64, 128, 192, 256])
+@pytest.mark.parametrize("fp8", [False, True], ids=["raw", "fp8"])
+def test_every_row_attends_to_its_own_tokens(name: str, dim: int, fp8: bool) -> None:
+    _check(_kernels(), _step(STEPS[name], dim=dim, fp8=fp8, poison=not fp8))
+
+
+@pytest.mark.parametrize(
+    ("heads", "kv_heads"), [(4, 4), (8, 4), (32, 8), (28, 4), (32, 4), (32, 1), (6, 2)]
+)
+@pytest.mark.parametrize("name", ["verify", "mixed"])
+def test_heads_that_share_keys(heads: int, kv_heads: int, name: str) -> None:
+    _check(_kernels(), _step(STEPS[name], heads=heads, kv_heads=kv_heads, dim=64))
+
+
+@pytest.mark.parametrize("name", ["verify", "mixed"])
+@pytest.mark.parametrize("fp8", [False, True], ids=["raw", "fp8"])
+@pytest.mark.parametrize("layout", [KVLayoutKind.NHD, KVLayoutKind.HND])
+@pytest.mark.parametrize("block_size", [16, 48, 64])
+@pytest.mark.parametrize("dtype", ["bfloat16", "float16"])
+def test_caches_windows_and_sinks(
+    name: str, fp8: bool, layout: KVLayoutKind, block_size: int, dtype: str
+) -> None:
+    step = _step(
+        STEPS[name],
+        fp8=fp8,
+        layout=layout,
+        block_size=block_size,
+        dtype=getattr(torch, dtype),
+        window=37,
+        sinks=True,
+    )
+    _check(_kernels(), step)
+
+
+@pytest.mark.parametrize("block_size", [8, 24])
+def test_other_block_sizes_keep_the_first_kernel(block_size: int) -> None:
+    _check(_kernels(), _step(STEPS["verify"], block_size=block_size))
+
+
+def test_a_row_does_not_depend_on_the_rows_next_to_it() -> None:
+    """A long enough step is not split: every row adds the same numbers in the same order."""
+    kernels = _kernels()
+    step = _step(((900, 1200),), heads=32, kv_heads=8)
+    whole = torch.empty_like(step.q)
+    step.run(kernels, whole)
+    step.q, step.request_of_row, step.positions = (
+        tensor[5:].contiguous() for tensor in (step.q, step.request_of_row, step.positions)
+    )
+    part = torch.empty_like(step.q)
+    step.run(kernels, part)
+    assert torch.equal(part, whole[5:])
+
+
+@pytest.mark.parametrize("requests", [((5, 700),), ((5, 300), (4, 64), (3, 0)), ((40, 2000),)])
+def test_a_graph_replays_the_eager_step(requests: tuple[tuple[int, int], ...]) -> None:
+    from ayaka.ops.backends.cuda import _workspaces
+
+    kernels = _kernels()
+    step = _step(requests, padding=3)
+    eager, out = torch.empty_like(step.q), torch.empty_like(step.q)
+    step.run(kernels, eager)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        step.run(kernels, out)
+    for _ in range(12):
+        out.fill_(float("nan"))
+        graph.replay()
+        assert torch.equal(out, eager)
+        step.run(kernels, out)  # eager launches between replays use memory of their own
+        assert torch.equal(out, eager)
+    spaces = _workspaces._split_workspaces  # pyright: ignore[reportPrivateUsage]
+    used = [space for (_, _, use), space in spaces.items() if use == "attention"]
+    assert used
+    counters = 4 * torch.cuda.get_device_properties(0).multi_processor_count
+    assert all(not space[: counters * 4].any() for space in used)
+
+
+def test_two_streams_do_not_share_memory() -> None:
+    kernels = _kernels()
+    steps = [_step(((5, 4000),), heads=32, kv_heads=8), _step(((9, 3000),), heads=32, kv_heads=8)]
+    alone = [torch.empty_like(step.q) for step in steps]
+    for step, out in zip(steps, alone, strict=True):
+        step.run(kernels, out)
+    torch.cuda.synchronize()
+    streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+    outs = [torch.empty_like(step.q) for step in steps]
+    for _ in range(20):
+        for step, stream, out in zip(steps, streams, outs, strict=True):
+            with torch.cuda.stream(stream):
+                step.run(kernels, out)
+    for stream in streams:
+        stream.synchronize()
+    for out, expected in zip(outs, alone, strict=True):
+        assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize("fp8", [False, True], ids=["raw", "fp8"])
+@pytest.mark.parametrize("window", [None, 24])
+def test_a_mixed_step_sends_its_decode_rows_to_the_decode_kernel(
+    fp8: bool, window: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ayaka.core.types import ForwardMode
+    from ayaka.ops.backends.cuda import attention
+    from ayaka.ops.kvcache import FP8_E4M3_CODEC, RAW_CODEC, KVBuffers
+
+    kernels = _kernels()
+    step = _step(((40, 90), (1, 70), (1, 300)), fp8=fp8, window=window, sinks=True)
+    host = [torch.tensor(values, dtype=torch.int32) for values in ([40, 1, 1], [90, 70, 300])]
+    rows, lengths = (tensor.cuda() for tensor in host)
+    meta = attention.plan_with_mirrors(
+        ForwardMode.MIXED, rows, lengths, step.table, 16, host_inputs=(*host, step.table.cpu())
+    )
+    assert torch.equal(meta.positions, step.positions)
+    options = step.options
+    buffers = KVBuffers(
+        k=step.keys,
+        v=step.values,
+        layout=options["layout"],
+        codec=FP8_E4M3_CODEC if fp8 else RAW_CODEC,
+        k_scale=options["k_scale"] if fp8 else 1.0,
+        v_scale=options["v_scale"] if fp8 else 1.0,
+    )
+    decoded: list[int] = []
+    decode = kernels.paged_decode_splitkv
+
+    def counted(q: Any, *args: Any, **kwargs: Any) -> None:
+        decoded.append(q.shape[0])
+        decode(q, *args, **kwargs)
+
+    monkeypatch.setattr(attention, "paged_decode_splitkv", counted)
+    out = torch.full_like(step.q, float("nan"))
+    attention.attend(
+        step.q, buffers, meta, out, scale=options["scale"], window=window, sinks=options["sinks"]
+    )
+    assert decoded == [2]
+    torch.testing.assert_close(out.float(), step.expected(), rtol=1.2e-2, atol=1.2e-2)

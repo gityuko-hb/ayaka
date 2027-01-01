@@ -330,6 +330,22 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         c_vp,
     ]
     lib.ayaka_paged_ragged_attention.restype = c_i32
+    if hasattr(lib, "ayaka_paged_ragged_attention_ex"):
+        lib.ayaka_paged_ragged_workspace_bytes.argtypes = [
+            *[c_i32] * 7,
+            ctypes.POINTER(ctypes.c_int64),
+        ]
+        lib.ayaka_paged_ragged_workspace_bytes.restype = ctypes.c_int64
+        lib.ayaka_paged_ragged_attention_ex.argtypes = [
+            *[c_vp] * 9,
+            *[c_i32] * 10,
+            *[c_f32] * 3,
+            c_i32,
+            c_vp,
+            ctypes.c_int64,
+            c_vp,
+        ]
+        lib.ayaka_paged_ragged_attention_ex.restype = c_i32
 
     lib.ayaka_build_decode_metadata_gpu.argtypes = [
         c_vp,
@@ -1543,6 +1559,36 @@ def paged_decode_splitkv(
         raise BackendError(f"ayaka_paged_decode_splitkv failed with status {rc}")
 
 
+def _ragged_scratch(
+    lib: ctypes.CDLL,
+    stream: int,
+    q: Tensor,
+    num_requests: int,
+    num_kv_heads: int,
+    block_size: int,
+) -> tuple[ctypes.c_void_p, int]:
+    """Where the blocks of a step with few rows meet, or nothing for one that is not split."""
+    counters = ctypes.c_int64()
+    size = int(
+        lib.ayaka_paged_ragged_workspace_bytes(
+            int(q.shape[0]),
+            num_requests,
+            int(q.shape[1]),
+            num_kv_heads,
+            int(q.shape[2]),
+            block_size,
+            _dtype_code(q),
+            ctypes.byref(counters),
+        )
+    )
+    if not size:
+        return ctypes.c_void_p(0), 0
+    from ayaka.ops.backends.cuda._workspaces import split_workspace
+
+    memory = split_workspace(q.device, stream, size, counters.value, "attention")
+    return ctypes.c_void_p(memory.data_ptr()), size
+
+
 def paged_ragged_attention(
     q: Tensor,
     k_cache: Tensor,
@@ -1562,15 +1608,26 @@ def paged_ragged_attention(
     window: int | None = None,
     sinks: Tensor | None = None,
 ) -> None:
-    """Unified ragged PagedAttention for PREFILL, VERIFY, and MIXED steps (CUDA-Graph safe)."""
+    """Unified ragged PagedAttention for PREFILL, VERIFY, and MIXED steps (CUDA-Graph safe).
+
+    Runs on Tensor Cores for BF16 and FP16 queries over blocks of a multiple of 16 tokens.
+    """
     lib = _require_lib()
     total_rows, num_heads, head_dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
     num_kv_heads = int(k_cache.shape[2] if layout is KVLayoutKind.NHD else k_cache.shape[1])
     max_blocks = int(block_table.shape[1])
     layout_code = _LAYOUT_NHD if layout is KVLayoutKind.NHD else _LAYOUT_HND
     sinks_ptr = ctypes.c_void_p(sinks.data_ptr()) if sinks is not None else ctypes.c_void_p(0)
+    stream = _current_stream_ptr(q)
+    name = "ayaka_paged_ragged_attention"
+    requests: tuple[int, ...] = ()
+    scratch: tuple[object, ...] = ()
+    if hasattr(lib, f"{name}_ex"):
+        name = f"{name}_ex"
+        requests = (int(kv_lengths.shape[0]),)
+        scratch = _ragged_scratch(lib, stream, q, *requests, num_kv_heads, int(block_size))
     rc = int(
-        lib.ayaka_paged_ragged_attention(
+        getattr(lib, name)(
             ctypes.c_void_p(q.data_ptr()),
             ctypes.c_void_p(k_cache.data_ptr()),
             ctypes.c_void_p(v_cache.data_ptr()),
@@ -1581,6 +1638,7 @@ def paged_ragged_attention(
             sinks_ptr,
             ctypes.c_void_p(out.data_ptr()),
             total_rows,
+            *requests,
             num_heads,
             num_kv_heads,
             head_dim,
@@ -1593,11 +1651,12 @@ def paged_ragged_attention(
             float(k_scale),
             float(v_scale),
             int(window) if window is not None else 0,
-            ctypes.c_void_p(_current_stream_ptr(q)),
+            *scratch,
+            ctypes.c_void_p(stream),
         )
     )
     if rc != 0:
-        raise BackendError(f"ayaka_paged_ragged_attention failed with status {rc}")
+        raise BackendError(f"{name} failed with status {rc}")
 
 
 def build_decode_metadata_gpu(

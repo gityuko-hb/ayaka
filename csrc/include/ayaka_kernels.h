@@ -346,6 +346,54 @@ AYAKA_API int32_t ayaka_paged_ragged_attention(
     void* stream
 );
 
+/* The same attention on Tensor Cores: neighbouring rows, and the query heads that share a key/value head, read the
+ * keys and values together. It takes BF16 and FP16 queries and a block_size that is a multiple of 16, and does the
+ * same as ayaka_paged_ragged_attention for anything else.
+ *
+ * A step with few rows splits the cached tokens between several blocks, which meet in scratch memory. How much of it a
+ * step takes on the current device, and how many bytes at its start are counters, is what
+ * ayaka_paged_ragged_workspace_bytes returns; 0 if it does not split. The caller sets the counters to zero once, every
+ * launch leaves them at zero, and launches that share the memory run one after the other. Without it (NULL, 0) nothing
+ * is split. The memory is aligned to 128 bytes. num_requests, the length of kv_lengths, only helps to choose the tiles. */
+AYAKA_API int64_t ayaka_paged_ragged_workspace_bytes(
+    int32_t total_rows,
+    int32_t num_requests,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t block_size,
+    int32_t dtype,
+    int64_t* counter_bytes
+);
+AYAKA_API int32_t ayaka_paged_ragged_attention_ex(
+    const void* q,
+    const void* k_cache,
+    const void* v_cache,
+    const int32_t* block_table,
+    const int32_t* kv_lengths,
+    const int32_t* request_of_row,
+    const int32_t* row_positions,
+    const float* sinks,
+    void* out,
+    int32_t total_rows,
+    int32_t num_requests,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t block_size,
+    int32_t max_blocks,
+    int32_t layout,
+    int32_t dtype,
+    int32_t is_fp8_cache,
+    float scale,
+    float k_scale,
+    float v_scale,
+    int32_t window_size,
+    void* workspace,
+    int64_t workspace_bytes,
+    void* stream
+);
+
 /* Zero-sync on-GPU decode metadata builder: fills positions and slot_mapping. */
 AYAKA_API int32_t ayaka_build_decode_metadata_gpu(
     const int32_t* kv_lengths,

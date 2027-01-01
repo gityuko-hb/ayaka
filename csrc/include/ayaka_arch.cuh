@@ -158,6 +158,16 @@ __device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* smem_r
     );
 }
 
+// The same matrices, transposed: r[i] gets two neighbours of a column of matrix i.
+__device__ __forceinline__ void ldmatrix_x4_trans(uint32_t (&r)[4], const void* smem_row) {
+    const uint32_t src = static_cast<uint32_t>(__cvta_generic_to_shared(smem_row));
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+        : "r"(src)
+    );
+}
+
 // d += a @ b for one 16 x 8 tile and 32 columns of K, both E4M3: four neighbours of K fill a register.
 __device__ __forceinline__ void mma_m16n8k32_e4m3(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
 #if AYAKA_HAS_SM89
@@ -189,6 +199,7 @@ __device__ __forceinline__ void cp_async_ca_16(void*, const void*, bool) {}
 __device__ __forceinline__ void cp_async_ca_4(void*, const void*, bool) {}
 __device__ __forceinline__ void cp_async_commit() {}
 __device__ __forceinline__ void ldmatrix_x4(uint32_t (&)[4], const void*) {}
+__device__ __forceinline__ void ldmatrix_x4_trans(uint32_t (&)[4], const void*) {}
 __device__ __forceinline__ float4 ld_global_cg(const float4* src) { return *src; }
 __device__ __forceinline__ float ld_global_cg_f32(const float* src) { return *src; }
 __device__ __forceinline__ int32_t atomic_add_acquire(int32_t* addr, int32_t val) {
