@@ -814,7 +814,7 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
             }
             #pragma unroll
             for (int i = 0; i < kGroups; ++i) {
-                const float4 sum = mine[i * stride];
+                const float4 sum = ld_global_cg(mine + i * stride);  // one after the other: registers are short
                 o[i][0] = sum.x * old[0] + o[i][0] * own[0];
                 o[i][1] = sum.y * old[0] + o[i][1] * own[0];
                 o[i][2] = sum.z * old[1] + o[i][2] * own[1];
