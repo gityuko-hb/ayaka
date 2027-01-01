@@ -76,7 +76,15 @@ class Sampler:
             raise ValueError(
                 f"logits must be [{batch.size}, vocab] to match the batch, got {list(logits.shape)}"
             )
-        if logits.numel() > _MAX_DRAW_ELEMENTS and batch.size > 1 and out.shape == (batch.size,):
+        needs_chunk = controls is not None or not bool(
+            getattr(self._ops, "streams_without_sort", False)
+        )
+        if (
+            needs_chunk
+            and logits.numel() > _MAX_DRAW_ELEMENTS
+            and batch.size > 1
+            and out.shape == (batch.size,)
+        ):
             return self._sample_chunks(logits, batch, out, controls)
         if controls is None:
             self._draw(logits, batch, out)

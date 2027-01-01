@@ -74,10 +74,13 @@ other operations. To use SealKV, choose `--kv-dtype sealkv_k4v4`, `sealkv_k4v2` 
 `--host-kv-codec raw`. MTP speculation is unsupported with SealKV.
 
 With `cuda,torch`, the native sampler uses the same Philox counters for plain decoding and
-speculative verification. It sorts logits on the GPU, then filters and draws using the
-caller’s uniform. Rebuild older libraries to enable it. Older libraries and draws wider
-than 262,144 tokens use Torch sampling. Keep the same backend when comparing seeded
-outputs because floating-point rounding can change a token near a CDF boundary.
+speculative verification. It builds a per-bin associative histogram directly over the
+unsorted logits and sorts only the boundary bins in shared memory, avoiding a full-vocabulary
+GPU sort across all batch sizes and vocabulary widths. Rebuild older libraries to enable it
+(older libraries without `ayaka_hist_sample` fall back to the sorted scan up to 262,144
+tokens, and libraries without native sampling use Torch). Keep the same backend when
+comparing seeded outputs because floating-point rounding can change a token near a CDF
+boundary.
 
 For dense FP32 models on `cuda,torch`, rebuild the native library to use
 batch-independent dot products. Each warp reduces the input features in the

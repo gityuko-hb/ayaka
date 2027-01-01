@@ -434,3 +434,160 @@ def test_speculative_runner_keeps_plain_tokens(filtered: bool) -> None:
     window, verified = generate(3)
     assert verified
     assert window == plain
+
+
+@pytest.mark.gpu
+def test_hist_sampler_never_calls_torch_sort_and_handles_wide_vocab(
+    ops: SamplingOps, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def forbid_sort(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("zero-sort histogram sampler must not call torch.sort")
+
+    monkeypatch.setattr(torch, "sort", forbid_sort)
+    vocab = 262145
+    for rows in (1, 64):
+        for dtype in (torch.bfloat16, torch.float16, torch.float32):
+            x = torch.randn((rows, vocab), device="cuda", dtype=dtype)
+            x[:, 0] = 20.0
+            t = torch.full((rows,), 0.8, device="cuda")
+            k = torch.full((rows,), 50, dtype=torch.int32, device="cuda")
+            p = torch.full((rows,), 0.9, device="cuda")
+            m = torch.full((rows,), 0.05, device="cuda")
+            u = torch.full((rows,), 0.5, device="cuda")
+            out = torch.empty(rows, dtype=torch.int64, device="cuda")
+            ops.sample(x, t, k, p, m, u, out)
+            assert torch.all((out >= 0) & (out < vocab))
+
+
+@pytest.mark.gpu
+def test_hist_sampler_matches_sorted_across_filters_and_adversarial_bins(
+    ops: SamplingOps,
+) -> None:
+    from ayaka.ops.backends.cuda.sampling import CudaSamplingOps
+    from ayaka.ops.backends.torch import sampling as reference
+
+    assert isinstance(ops, CudaSamplingOps)
+    vocab = 65536
+    rows = 16
+    gen = torch.Generator(device="cuda").manual_seed(2027)
+    x = torch.randn((rows, vocab), generator=gen, device="cuda") * 3.0
+    # Adversarial cases: all distinct floats packed in bin 0, all-zero giant bin,
+    # extreme exp(-79.5) tail, partial giant bin + min_p boundary, and masked prefix.
+    x[0] = torch.linspace(0.0, 0.0005, vocab, device="cuda")
+    x[1] = 0.0
+    x[2, 1:] = -79.5
+    x[2, 0] = 0.0
+    x[3, :4096] = torch.linspace(0.0, -0.02, 4096, device="cuda")
+    x[4, :3000] = 0.0
+    x[4, 3000:] = -1.0
+    x[5, :128] = -torch.inf
+
+    configs = (
+        (1.0, 0, 1.0, 0.0),
+        (1.0, 0, 0.9, 0.0),
+        (0.8, 0, 0.95, 0.05),
+        (0.9, 50, 0.9, 0.0),
+        (1.0, 2000, 1.0, 0.01),
+        (1.5, 0, 0.95, 0.0),
+        (0.8, 0, 1.0, 0.05),
+    )
+    for step, (temp, tk, tp, mp) in enumerate(configs):
+        t = torch.full((rows,), temp, device="cuda")
+        k = torch.full((rows,), tk, dtype=torch.int32, device="cuda")
+        p = torch.full((rows,), tp, device="cuda")
+        m = torch.full((rows,), mp, device="cuda")
+        u = torch.empty(rows, device="cuda")
+        ops.uniform(
+            torch.arange(rows, device="cuda") + 100 + step,
+            torch.full((rows,), 17 + step, dtype=torch.int64, device="cuda"),
+            torch.zeros(rows, dtype=torch.int32, device="cuda"),
+            u,
+            stream=DrawStream.PICK,
+        )
+        out_hist = torch.empty(rows, dtype=torch.int64, device="cuda")
+        logs_hist = torch.empty((rows, vocab), device="cuda")
+        ops.sample(x, t, k, p, m, u, out_hist, kept_logprobs=logs_hist)
+
+        out_sorted = torch.empty(rows, dtype=torch.int64, device="cuda")
+        logs_sorted = torch.empty((rows, vocab), device="cuda")
+        vals, ids = reference.ordered_logits(
+            x, t, k, p, m, u, out_sorted, kept_logprobs=logs_sorted
+        )
+        work = torch.empty((rows, (vocab + 1023) // 1024 + 2), dtype=torch.float64, device="cuda")
+        rc = ops._lib.ayaka_fused_sample(
+            vals.contiguous().data_ptr(),
+            ids.contiguous().data_ptr(),
+            t.data_ptr(),
+            k.data_ptr(),
+            p.data_ptr(),
+            m.data_ptr(),
+            u.data_ptr(),
+            out_sorted.data_ptr(),
+            logs_sorted.data_ptr(),
+            work.data_ptr(),
+            rows,
+            vocab,
+            torch.cuda.current_stream().cuda_stream,
+        )
+        assert rc == 0
+        assert torch.equal(out_hist, out_sorted)
+        torch.testing.assert_close(logs_hist, logs_sorted, atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.gpu
+def test_hist_sampler_batch_invariance_and_graph_counter_reset(ops: SamplingOps) -> None:
+    vocab = 32768
+    gen = torch.Generator(device="cuda").manual_seed(909)
+    base_x = (torch.randn((8, vocab), generator=gen, device="cuda") * 2.5).bfloat16()
+    base_x[0, :64] += 8.0
+    base_x[1] = 0.0
+    t = torch.tensor([1.0, 0.8, 0.7, 1.2, 0.0, 0.9, 1.0, 0.6], device="cuda")
+    k = torch.tensor([0, 50, 0, 2000, 0, 10, 0, 0], dtype=torch.int32, device="cuda")
+    p = torch.tensor([1.0, 0.9, 0.95, 1.0, 1.0, 0.8, 0.9, 1.0], device="cuda")
+    m = torch.tensor([0.0, 0.0, 0.05, 0.01, 0.0, 0.0, 0.0, 0.05], device="cuda")
+    u = torch.empty(8, device="cuda")
+    ops.uniform(
+        torch.arange(8, device="cuda") + 55,
+        torch.full((8,), 99, dtype=torch.int64, device="cuda"),
+        torch.zeros(8, dtype=torch.int32, device="cuda"),
+        u,
+        stream=DrawStream.PICK,
+    )
+
+    # Single-row draws (Split-V path, splits > 1) must match batched Single-CTA draws (B = 128).
+    single_out = torch.empty(8, dtype=torch.int64, device="cuda")
+    for r in range(8):
+        ops.sample(
+            base_x[r : r + 1],
+            t[r : r + 1],
+            k[r : r + 1],
+            p[r : r + 1],
+            m[r : r + 1],
+            u[r : r + 1],
+            single_out[r : r + 1],
+        )
+
+    # Replay both Split-V (B=8) and Single-CTA (B=128) inside CUDA Graphs multiple times
+    # to verify self-resetting atomic counters never leak state across replays.
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for mult in (1, 16):
+            bx = base_x.repeat(mult, 1).contiguous()
+            bt, bk, bp, bm, bu = (
+                t.repeat(mult),
+                k.repeat(mult),
+                p.repeat(mult),
+                m.repeat(mult),
+                u.repeat(mult),
+            )
+            bout = torch.empty(8 * mult, dtype=torch.int64, device="cuda")
+            ops.sample(bx, bt, bk, bp, bm, bu, bout)
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, stream=stream):
+                ops.sample(bx, bt, bk, bp, bm, bu, bout)
+            for _ in range(4):
+                bout.fill_(-1)
+                g.replay()
+                assert torch.equal(bout[:8], single_out)
+                assert torch.equal(bout[-8:], single_out)
