@@ -2781,6 +2781,54 @@ AYAKA_API int32_t ayaka_mxfp8_inkling_moe_grouped(
     void* stream
 );
 
+/* The grouped MoE over experts in the slots of a cache. `item_weights` is a device array [num_items, 4] of device
+ * addresses: the gate_up weights and scales and the down weights and scales of the expert of each item, aligned to
+ * 16 bytes. A step whose experts do not fit the slots calls this once per batch of experts, with `item_starts` and
+ * `item_weights` moved on to the items of the batch, and gives `out` only to the last call. */
+AYAKA_API int32_t ayaka_nvfp4_inkling_moe_slots(
+    const void* x,
+    const void* const* item_weights,
+    const float* gu_amax,
+    const float* gu_denom,
+    const float* dn_amax,
+    const float* dn_denom,
+    const int32_t* sorted_experts,
+    const int32_t* order,
+    const int32_t* item_starts,
+    const float* route_weights,
+    void* act_buf,
+    float* part_buf,
+    void* out,
+    int32_t num_tokens,
+    int32_t top_k,
+    int32_t hidden,
+    int32_t inner,
+    int32_t num_items,
+    float gate_cap,
+    float up_cap,
+    void* stream
+);
+
+AYAKA_API int32_t ayaka_mxfp8_inkling_moe_slots(
+    const void* x,
+    const void* const* item_weights,
+    const int32_t* sorted_experts,
+    const int32_t* order,
+    const int32_t* item_starts,
+    const float* route_weights,
+    void* act_buf,
+    float* part_buf,
+    void* out,
+    int32_t num_tokens,
+    int32_t top_k,
+    int32_t hidden,
+    int32_t inner,
+    int32_t num_items,
+    float gate_cap,
+    float up_cap,
+    void* stream
+);
+
 /* Native CUDA RelativeAttentionOps decode kernels (learned relative bias + per-query sinks). */
 AYAKA_API int32_t ayaka_rel_attn_window_decode(
     const void* q,

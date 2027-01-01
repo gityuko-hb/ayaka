@@ -20,6 +20,10 @@
  * A Weights policy describes how 32 consecutive columns are stored (kWeightBytes, kScaleBytes), how many columns
  * a stage has (kStageCols, a multiple of 128) and decodes them:
  * `pair(weights, scales, half, at)` returns the BF16 pair `at` (0..7) of 16-element half `half` (0 or 1).
+ *
+ * The experts of a layer are stacked in one tensor, or, behind `Slotted`, wherever a table says: experts that are
+ * paged or placed lie in the slots of a cache. Such a step may need more experts than there are slots. It then
+ * launches gate_up and down once for the items of every batch of experts, and reduce after the last batch.
  */
 
 #include <math.h>
@@ -56,6 +60,18 @@ __device__ __forceinline__ float grouped_swiglu(float g, float u, float gate_cap
     const float sig = (g >= 0.0f) ? (1.0f / (1.0f + expf(-g))) : (expf(g) / (1.0f + expf(g)));
     return cg * sig * cu;
 }
+
+// Weights that lie where the row of an item in `table` says.
+template <typename Weights>
+struct Slotted : Weights {
+    const uint8_t* const* table;  // [items, 4]: weights and scales of gate_up, weights and scales of down
+    int32_t column;               // 0 for gate_up, 2 for down
+
+    __device__ __forceinline__ void select(int32_t e, int32_t, int32_t item) {
+        const uint8_t* const* row = table + static_cast<int64_t>(item) * 4 + column;
+        Weights::place(e, row[0], row[1]);
+    }
+};
 
 template <typename Weights, typename Src>
 __device__ __forceinline__ void fetch(
@@ -178,7 +194,7 @@ __global__ void gate_up_kernel(
     }
     const int32_t count = item_starts[blockIdx.y + 1] - first;
     __shared__ __align__(16) Stage<Weights> smem[2];
-    weights.select(sorted_experts[first], 2 * inner);
+    weights.select(sorted_experts[first], 2 * inner, blockIdx.y);
 
     const auto src = [&](int r) -> const __nv_bfloat16* {
         return r < count ? x + static_cast<int64_t>(order[first + r] / top_k) * hidden : nullptr;
@@ -227,7 +243,7 @@ __global__ void down_kernel(
     }
     const int32_t count = item_starts[blockIdx.y + 1] - first;
     __shared__ __align__(16) Stage<Weights> smem[2];
-    weights.select(sorted_experts[first], hidden);
+    weights.select(sorted_experts[first], hidden, blockIdx.y);
 
     const auto src = [&](int r) -> const __nv_bfloat16* {
         return r < count ? act + static_cast<int64_t>(first + r) * inner : nullptr;
@@ -297,11 +313,11 @@ struct Launch {
 };
 
 // 0 when the arguments fit the kernels; -1 otherwise. Rows of 128 columns keep the scales on cp.async boundaries;
-// the other bounds keep every index and grid in range.
-inline int32_t check(const Launch& a) {
+// the other bounds keep every index and grid in range. Without `out`, a launch leaves out the reduction.
+inline int32_t check(const Launch& a, bool needs_out = true) {
     const auto aligned = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; };
     if (!a.x || !a.sorted_experts || !a.order || !a.item_starts || !a.route_weights || !a.act || !a.parts ||
-        !a.out || a.num_tokens <= 0 || a.top_k <= 0 || a.hidden <= 0 || a.inner <= 0 || a.num_items <= 0) {
+        (needs_out && !a.out) || a.num_tokens <= 0 || a.top_k <= 0 || a.hidden <= 0 || a.inner <= 0 || a.num_items <= 0) {
         return -1;
     }
     if (a.hidden % 128 != 0 || a.inner % 128 != 0 || !aligned(a.x) || !aligned(a.act)) {
@@ -325,9 +341,11 @@ int32_t launch(const Launch& a, GateUp gate_up, Down down, cudaStream_t st) {
     down_kernel<Down><<<dn_grid, kBlockThreads, 0, st>>>(
         act, down, a.sorted_experts, a.order, a.item_starts, a.parts, routes, a.hidden, a.inner
     );
-    reduce_kernel<<<dim3(a.num_tokens, (a.hidden + 255) / 256), 256, 0, st>>>(
-        a.parts, a.route_weights, static_cast<__nv_bfloat16*>(a.out), a.num_tokens, a.top_k, a.hidden
-    );
+    if (a.out != nullptr) {
+        reduce_kernel<<<dim3(a.num_tokens, (a.hidden + 255) / 256), 256, 0, st>>>(
+            a.parts, a.route_weights, static_cast<__nv_bfloat16*>(a.out), a.num_tokens, a.top_k, a.hidden
+        );
+    }
     return cudaGetLastError() == cudaSuccess ? 0 : -3;
 }
 

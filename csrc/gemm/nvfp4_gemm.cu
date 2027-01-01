@@ -822,10 +822,14 @@ struct GroupedNvfp4 {
     static constexpr int kScaleBytes = 2;
     static constexpr int kStageCols = 128;
 
-    __device__ __forceinline__ void select(int32_t e, int32_t rows) {
+    __device__ __forceinline__ void place(int32_t e, const uint8_t* expert_blocks, const uint8_t* expert_scales) {
         expert = e;
-        blocks += static_cast<int64_t>(e) * rows * (cols >> 1);
-        scales += static_cast<int64_t>(e) * rows * (cols >> 4);
+        blocks = expert_blocks;
+        scales = expert_scales;
+    }
+    __device__ __forceinline__ void select(int32_t e, int32_t rows, int32_t) {
+        const int64_t row = static_cast<int64_t>(e) * rows;
+        place(e, blocks + row * (cols >> 1), scales + row * (cols >> 4));
     }
     __device__ __forceinline__ float outer() const { return amax[expert] / denom[0]; }
     __device__ __forceinline__ const uint8_t* weight_row(int32_t row) const {
@@ -884,6 +888,48 @@ AYAKA_API int32_t ayaka_nvfp4_inkling_moe_grouped(
         args,
         GroupedNvfp4{gu_blocks, gu_scales, gu_amax, gu_denom, hidden},
         GroupedNvfp4{dn_blocks, dn_scales, dn_amax, dn_denom, inner},
+        reinterpret_cast<cudaStream_t>(stream)
+    );
+}
+
+AYAKA_API int32_t ayaka_nvfp4_inkling_moe_slots(
+    const void* x,
+    const void* const* item_weights,
+    const float* gu_amax,
+    const float* gu_denom,
+    const float* dn_amax,
+    const float* dn_denom,
+    const int32_t* sorted_experts,
+    const int32_t* order,
+    const int32_t* item_starts,
+    const float* route_weights,
+    void* act_buf,
+    float* part_buf,
+    void* out,
+    int32_t num_tokens,
+    int32_t top_k,
+    int32_t hidden,
+    int32_t inner,
+    int32_t num_items,
+    float gate_cap,
+    float up_cap,
+    void* stream
+) {
+    if (num_tokens == 0) return 0;
+    const ayaka::inkling_grouped::Launch args{
+        x, sorted_experts, order, item_starts, route_weights, act_buf, part_buf, out,
+        num_tokens, top_k, hidden, inner, num_items, gate_cap, up_cap
+    };
+    if (!item_weights || !gu_amax || !gu_denom || !dn_amax || !dn_denom ||
+        ayaka::inkling_grouped::check(args, false) != 0) {
+        return -1;
+    }
+    using Slotted = ayaka::inkling_grouped::Slotted<GroupedNvfp4>;
+    const auto* table = reinterpret_cast<const uint8_t* const*>(item_weights);
+    return ayaka::inkling_grouped::launch(
+        args,
+        Slotted{{nullptr, nullptr, gu_amax, gu_denom, hidden}, table, 0},
+        Slotted{{nullptr, nullptr, dn_amax, dn_denom, inner}, table, 2},
         reinterpret_cast<cudaStream_t>(stream)
     );
 }

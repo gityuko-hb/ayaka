@@ -11,14 +11,14 @@ import ctypes
 import os
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, cast
 
 from ayaka.core.errors import BackendError
 from ayaka.core.types import KVLayoutKind
 from ayaka.utils.torch_utils import require_torch
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     import torch
     from torch import Tensor
@@ -89,10 +89,12 @@ __all__ = [
     "host_unregister_uva",
     "inkling_gate_merge",
     "inkling_head_vectors",
+    "inkling_moe_slots",
     "inkling_residual_attention",
     "inkling_rms_norm",
     "inkling_short_conv",
     "inkling_sigmoid_product",
+    "inkling_slots_fit",
     "int4_gemm",
     "int4_gemv",
     "int4_indexed_moe",
@@ -1315,6 +1317,16 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
             [c_vp] * 12 + [c_i32] * 5 + [ctypes.c_float] * 2 + [c_vp]
         )
         lib.ayaka_mxfp8_inkling_moe_grouped.restype = c_i32
+
+    if hasattr(lib, "ayaka_nvfp4_inkling_moe_slots"):
+        lib.ayaka_nvfp4_inkling_moe_slots.argtypes = (
+            [c_vp] * 13 + [c_i32] * 5 + [ctypes.c_float] * 2 + [c_vp]
+        )
+        lib.ayaka_nvfp4_inkling_moe_slots.restype = c_i32
+        lib.ayaka_mxfp8_inkling_moe_slots.argtypes = (
+            [c_vp] * 9 + [c_i32] * 5 + [ctypes.c_float] * 2 + [c_vp]
+        )
+        lib.ayaka_mxfp8_inkling_moe_slots.restype = c_i32
 
     if hasattr(lib, "ayaka_mxfp8_inkling_moe"):
         lib.ayaka_mxfp8_inkling_moe.argtypes = (
@@ -6397,6 +6409,132 @@ def _inkling_moe_grouped(
         )
         if rc != 0:
             raise BackendError(f"{entry} failed with status {rc}")
+
+
+def inkling_slots_fit(x: Tensor, inner: int) -> bool:
+    """Whether :func:`inkling_moe_slots` takes rows like ``x``: BF16, SM80+ and widths of 128."""
+    torch = require_torch(capability="ops.cuda")
+    return (
+        x.is_cuda
+        and x.dtype == torch.bfloat16
+        and hasattr(_require_lib(), "ayaka_nvfp4_inkling_moe_slots")
+        and int(x.shape[1]) % 128 == 0
+        and inner % 128 == 0
+        and torch.cuda.get_device_capability(x.device) >= (8, 0)
+    )
+
+
+def _inkling_slot_items(
+    routes: Tensor, batches: Sequence[Mapping[int, Sequence[int]]], device: torch.device
+) -> tuple[Tensor, Tensor, Tensor, Tensor, list[tuple[int, int]]]:
+    """``(weight addresses, sorted experts, order, item starts)`` on ``device``, and the
+    ``(first item, items)`` of every batch.
+
+    The routes are sorted by the place of their expert in ``batches``, so the items of a batch are
+    neighbours. One copy moves all four lists.
+    """
+    torch = require_torch(capability="ops.cuda")
+    ranked = torch.tensor([expert for batch in batches for expert in batch])
+    place = torch.zeros(int(ranked.max()) + 1, dtype=torch.int64)
+    place[ranked] = torch.arange(len(ranked))
+    keys = place[routes]
+    order = torch.argsort(keys, stable=True)
+    counts = cast("list[int]", torch.bincount(keys, minlength=len(ranked)).tolist())  # pyright: ignore[reportUnknownMemberType]
+    starts: list[int] = []
+    table: list[Sequence[int]] = []
+    spans: list[tuple[int, int]] = []
+    at, sizes = 0, iter(counts)
+    for batch in batches:
+        first = len(starts)
+        for addresses in batch.values():
+            size = next(sizes)
+            items = range(at, at + size, _INKLING_ITEM_ROUTES)
+            starts += items
+            table += [addresses] * len(items)
+            at += size
+        spans.append((first, len(starts) - first))
+    count, items_end = len(starts), 32 * len(starts)
+    host = torch.empty(items_end + 4 * (2 * at + count + 1), dtype=torch.uint8, pin_memory=True)
+
+    def split(memory: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        lists = memory[items_end:].view(torch.int32)
+        return (
+            memory[:items_end].view(torch.int64).view(count, 4),
+            lists[:at],
+            lists[at : 2 * at],
+            lists[2 * at :],
+        )
+
+    values = (torch.tensor(table), ranked[keys[order]], order, torch.tensor([*starts, at]))
+    for target, value in zip(split(host), values, strict=True):
+        target.copy_(value)
+    return *split(host.to(device, non_blocking=True)), spans
+
+
+def inkling_moe_slots(
+    x: Tensor,
+    routes: Tensor,
+    route_weights: Tensor,
+    batches: Sequence[Mapping[int, Sequence[int]]],
+    outer: Sequence[Tensor],
+    *,
+    inner: int,
+    gate_cap: float,
+    up_cap: float,
+    fill: Callable[[int], None],
+) -> Tensor:
+    """The Inkling 2 MoE over experts that lie in the slots of a cache.
+
+    One launch computes every expert of a batch; a last kernel adds the results in route order, so
+    they do not depend on how the experts were divided.
+
+    Args:
+        x: ``[tokens, hidden]`` BF16; see :func:`inkling_slots_fit`.
+        routes: ``[tokens * top_k]`` int64 expert ids in host memory.
+        route_weights: ``[tokens, top_k]``.
+        batches: For each batch ``{expert: device addresses of its gate_up weights and scales and
+            its down weights and scales}``, aligned to 16 bytes. Every expert of ``routes`` is in
+            one of them.
+        outer: The FP32 ``gate_up`` amax and denominator and ``down`` amax and denominator of
+            NVFP4 experts; empty for MXFP8.
+        inner: Width of an expert.
+        gate_cap: Soft cap of the gate.
+        up_cap: Soft cap of the up projection.
+        fill: Called with the index of a batch before its launch, to copy what is missing.
+    """
+    torch = require_torch(capability="ops.cuda")
+    entry = "ayaka_nvfp4_inkling_moe_slots" if outer else "ayaka_mxfp8_inkling_moe_slots"
+    launch = getattr(_require_lib(), entry)
+    (tokens, hidden), top_k = (int(d) for d in x.shape), int(route_weights.shape[1])
+    if len(routes) != tokens * top_k or len(outer) not in (0, 4):
+        raise BackendError(f"{entry}: the arguments do not fit together")
+    x, factors = x.contiguous(), route_weights.float().contiguous()
+    outer = [t.float().contiguous() for t in outer]
+    table, experts, order, starts, spans = _inkling_slot_items(routes, batches, x.device)
+    act = torch.empty((tokens * top_k, inner), dtype=x.dtype, device=x.device)
+    parts = torch.empty((tokens * top_k, hidden), dtype=torch.float32, device=x.device)
+    out = torch.empty_like(x)
+    for index, (first, count) in enumerate(spans):
+        fill(index)
+        last = index == len(spans) - 1
+        tensors = (x, table[first:], *outer, experts, order, starts[first:], factors, act, parts)
+        rc = int(
+            launch(
+                *(ctypes.c_void_p(t.data_ptr()) for t in tensors),
+                ctypes.c_void_p(out.data_ptr()) if last else None,
+                tokens,
+                top_k,
+                hidden,
+                inner,
+                count,
+                float(gate_cap),
+                float(up_cap),
+                ctypes.c_void_p(_current_stream_ptr(x)),
+            )
+        )
+        if rc != 0:
+            raise BackendError(f"{entry} failed with status {rc}")
+    return out
 
 
 def _validate_inkling_moe_common(

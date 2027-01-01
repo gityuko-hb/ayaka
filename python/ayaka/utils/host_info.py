@@ -18,7 +18,9 @@ safe to call before the fork boundary.
 
 from __future__ import annotations
 
+import ctypes
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -93,9 +95,45 @@ def _meminfo() -> dict[str, int]:
     return values
 
 
+def _windows_memory_status() -> tuple[int, int] | None:
+    """Return ``(total_phys_bytes, avail_phys_bytes)`` on Windows via ``GlobalMemoryStatusEx``."""
+    if sys.platform != "win32":
+        return None
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return None
+
+    class _MemoryStatusEx(ctypes.Structure):
+        _fields_ = (
+            ("dwLength", ctypes.c_uint32),
+            ("dwMemoryLoad", ctypes.c_uint32),
+            ("ullTotalPhys", ctypes.c_uint64),
+            ("ullAvailPhys", ctypes.c_uint64),
+            ("ullTotalPageFile", ctypes.c_uint64),
+            ("ullAvailPageFile", ctypes.c_uint64),
+            ("ullTotalVirtual", ctypes.c_uint64),
+            ("ullAvailVirtual", ctypes.c_uint64),
+            ("ullAvailExtendedVirtual", ctypes.c_uint64),
+        )
+
+    status = _MemoryStatusEx()
+    status.dwLength = ctypes.sizeof(_MemoryStatusEx)
+    try:
+        ok = windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status))
+    except OSError:
+        return None
+    if not ok:
+        return None
+    return int(status.ullTotalPhys), int(status.ullAvailPhys)
+
+
 def host_ram_bytes() -> int | None:
     """``MemTotal``: the machine's RAM, which inside a container is the host's."""
-    return _meminfo().get("MemTotal")
+    total = _meminfo().get("MemTotal")
+    if total is not None:
+        return total
+    win = _windows_memory_status()
+    return None if win is None else win[0]
 
 
 def host_available_bytes() -> int | None:
@@ -104,7 +142,11 @@ def host_available_bytes() -> int | None:
     A host can have 512 GiB installed and none of it available; a rule based on
     ``MemTotal`` cannot see that.
     """
-    return _meminfo().get("MemAvailable")
+    avail = _meminfo().get("MemAvailable")
+    if avail is not None:
+        return avail
+    win = _windows_memory_status()
+    return None if win is None else win[1]
 
 
 def cgroup_memory() -> CgroupMemory:
