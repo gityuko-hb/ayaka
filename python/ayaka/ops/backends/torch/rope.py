@@ -15,7 +15,7 @@ from ayaka.ops.backends.torch._checks import (
     require_like,
 )
 
-__all__ = ["apply", "build_cache"]
+__all__ = ["apply", "build_cache", "build_rows"]
 
 
 def build_cache(inv_freq: torch.Tensor, out: torch.Tensor, *, attention_factor: float) -> None:
@@ -29,19 +29,32 @@ def build_cache(inv_freq: torch.Tensor, out: torch.Tensor, *, attention_factor: 
     positions = out.shape[0] if out.ndim == 2 else 0
     require_like(op, "out", out, (positions, 2 * half), torch.float32)
     chunk = 65536
-    if positions <= chunk:
-        angles = torch.outer(
-            torch.arange(positions, dtype=torch.float32, device=inv_freq.device), inv_freq
-        )
-        out[:, :half] = torch.cos(angles) * attention_factor
-        out[:, half:] = torch.sin(angles) * attention_factor
-        return
     for start in range(0, positions, chunk):
         stop = min(start + chunk, positions)
         pos = torch.arange(start, stop, dtype=torch.float32, device=inv_freq.device)
-        angles = torch.outer(pos, inv_freq)
-        out[start:stop, :half] = torch.cos(angles) * attention_factor
-        out[start:stop, half:] = torch.sin(angles) * attention_factor
+        _write_rows(pos, inv_freq, out[start:stop], attention_factor)
+
+
+def _write_rows(
+    positions: torch.Tensor, inv_freq: torch.Tensor, out: torch.Tensor, attention_factor: float
+) -> None:
+    half = inv_freq.shape[0]
+    angles = torch.outer(positions, inv_freq)
+    out[:, :half] = torch.cos(angles) * attention_factor
+    out[:, half:] = torch.sin(angles) * attention_factor
+
+
+def build_rows(
+    positions: torch.Tensor,
+    inv_freq: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    attention_factor: float,
+) -> None:
+    op = "rope.build_rows"
+    require_index_tensor(op, "positions", positions, ndim=1)
+    require_like(op, "out", out, (positions.shape[0], 2 * inv_freq.shape[0]), torch.float32)
+    _write_rows(positions.float(), inv_freq, out, attention_factor)
 
 
 def apply(

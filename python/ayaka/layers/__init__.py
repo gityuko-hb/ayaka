@@ -21,7 +21,12 @@ if TYPE_CHECKING:
     from ayaka.layers.attention.dense import Attention
     from ayaka.layers.attention.linear import GatedDeltaNetAttention, KimiDeltaAttention
     from ayaka.layers.attention.mla import MultiHeadLatentAttention
-    from ayaka.layers.context import FeatureSink, ForwardContext, StateCheckpointCapture
+    from ayaka.layers.context import (
+        FeatureSink,
+        ForwardContext,
+        RotaryRows,
+        StateCheckpointCapture,
+    )
     from ayaka.layers.dca import (
         DcaDomainKind,
         DcaDomainSlice,
@@ -68,6 +73,7 @@ __all__ = [
     "RMSNorm",
     "RMSNormGated",
     "RotaryEmbedding",
+    "RotaryRows",
     "RowParallelLinear",
     "ScalelessRMSNorm",
     "ShardedGQAHeadPartition",
@@ -91,7 +97,7 @@ _EXPORTS = {
     "attention.dense": ("Attention",),
     "attention.linear": ("GatedDeltaNetAttention", "KimiDeltaAttention"),
     "attention.mla": ("MultiHeadLatentAttention",),
-    "context": ("FeatureSink", "ForwardContext", "StateCheckpointCapture"),
+    "context": ("FeatureSink", "ForwardContext", "RotaryRows", "StateCheckpointCapture"),
     "dca": (
         "DcaDomainKind",
         "DcaDomainSlice",

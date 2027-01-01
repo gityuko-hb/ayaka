@@ -301,7 +301,7 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         "--sphere-blocks",
         type=int,
         default=0,
-        help="optional sparse sealed-block budget per query (0 disables)",
+        help="optional sparse sealed-block budget per query (0 disables; above 1024 all are read)",
     )
     where.add_argument(
         "--pruned-head",
@@ -309,6 +309,12 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         help="find the token of a greedy decode step of one request with a 4-bit index of the "
         "output head instead of reading all of it; same tokens, needs --dtype bf16 and memory "
         "for a quarter of the head",
+    )
+    where.add_argument(
+        "--no-rope-table",
+        action="store_true",
+        help="compute the rotary embedding of each step instead of keeping a table of all "
+        "positions; same tokens, saves 512 MiB for 1M positions of 128 channels",
     )
     where.add_argument(
         "--graph-buckets",

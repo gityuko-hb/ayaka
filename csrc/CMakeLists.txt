@@ -61,6 +61,7 @@ add_library(ayaka_cuda_kernels SHARED
     ops/paged_replay.cc
     linear_attn/gdn_conv_verify.cu
     linear_attn/gdn_decode_fused.cu
+    linear_attn/gdn_prefill.cu
     linear_attn/gdn_verify_factor.cu
     distributed/custom_allreduce.cu
     cache/pure_cache.cu

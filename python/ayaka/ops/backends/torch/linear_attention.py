@@ -147,6 +147,19 @@ def causal_conv1d(
 
     # Variable-length ragged prefill: continues seamlessly from prior conv_state (if chunk > 1).
     require_index_tensor(op, "cu_seqlens", cu_seqlens, ndim=1)
+    if x.is_cuda and cu_seqlens.shape[0] == state_slots.shape[0] + 1:
+        from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+        if cuda_kernels.is_available() and cuda_kernels.gdn_conv_prefill(
+            x,
+            w2,
+            bias,
+            conv_state,
+            state_slots.to(torch.int32).contiguous(),
+            cu_seqlens.to(torch.int32).contiguous(),
+            out,
+        ):
+            return
     offsets = _host_ints(cu_seqlens)
     slots_list = _host_ints(state_slots)
     if len(offsets) != len(slots_list) + 1:
@@ -376,6 +389,24 @@ def _delta_recurrence_impl(
                 use_qk_l2norm=use_qk_l2norm,
                 per_channel_g=per_channel_g,
             )
+            return
+
+    elif q.is_cuda and not per_channel_g and cu_seqlens.shape[0] == state_slots.shape[0] + 1:
+        from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+        if cuda_kernels.is_available() and cuda_kernels.gdn_delta_prefill(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            ssm_state,
+            state_slots.to(torch.int32).contiguous(),
+            cu_seqlens.to(torch.int32).contiguous(),
+            out,
+            scale=float(q_scale),
+            use_qk_l2norm=use_qk_l2norm,
+        ):
             return
 
     qf = q.float()

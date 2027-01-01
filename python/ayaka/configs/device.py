@@ -62,6 +62,9 @@ class DeviceConfig(ConfigMixin):
             takes a little more than a quarter of a BF16 head on the device. It needs CUDA graphs
             with a bucket of 1, a BF16 head and logits that are the plain product with it. Batches,
             sampled steps and verify windows of drafts still read the whole head.
+        rope_table: Keep the cosines and sines of every position the model serves on the device:
+            four bytes for each rotated channel, 512 MiB for 1M positions of 128 channels. When
+            off, each step computes those of its own positions, with the same bits.
 
     Raises:
         TypeError: If a field has the wrong type (a raw string for ``dtype``, a
@@ -83,6 +86,7 @@ class DeviceConfig(ConfigMixin):
     piecewise_graph: bool = False
     sphere_blocks: int = 0
     pruned_head: bool = False
+    rope_table: bool = True
 
     def __post_init__(self) -> None:
         require_text(self.device, "device.device")
@@ -134,6 +138,7 @@ class DeviceConfig(ConfigMixin):
             )
         require_bool(self.reprofile, "device.reprofile")
         require_bool(self.pruned_head, "device.pruned_head")
+        require_bool(self.rope_table, "device.rope_table")
         if self.pruned_head and not (self.uses_cuda_graph and 1 in self.graph_buckets):
             raise ConfigError(
                 "device.pruned_head",

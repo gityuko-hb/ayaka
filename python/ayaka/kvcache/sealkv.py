@@ -1841,6 +1841,10 @@ class SealKVPool:
             and (self._index_populated or graph_mode)
             and kernels.has_tiled_sphere()
         ):
+            if (
+                cap > kernels.SPHERE_MAX_SELECTED
+            ):  # read every block instead of fewer than asked for
+                return table if owners is None else table.index_select(0, owners)
             idx_heads = int(self._index_centroids_q4.shape[2])
             q_f = q.float()
             if idx_heads == 1:

@@ -28,6 +28,7 @@ __all__ = [
     "PRUNED_HEAD_MAX_TOPK",
     "PRUNED_HEAD_STATE_BYTES",
     "PRUNED_HEAD_V2_STATE_BYTES",
+    "SPHERE_MAX_SELECTED",
     "abi_version",
     "build_decode_metadata_gpu",
     "flashcore_emit_read_cmd",
@@ -55,8 +56,10 @@ __all__ = [
     "gather_host_rows",
     "gdn_commit_factors",
     "gdn_conv_commit",
+    "gdn_conv_prefill",
     "gdn_conv_verify",
     "gdn_decode_fused",
+    "gdn_delta_prefill",
     "gdn_verify_factor",
     "has_decode_segments",
     "has_gdn_decode_fused",
@@ -120,6 +123,10 @@ __all__ = [
     "wht_int4_decode",
     "wht_int4_encode",
 ]
+
+#: Scores the last selection of ``sphere_select_tiled`` reads, and the most blocks it returns.
+_SPHERE_CANDIDATES: Final[int] = 8192
+SPHERE_MAX_SELECTED: Final[int] = 1024
 
 _DTYPE_BF16: Final[int] = 0
 _DTYPE_FP16: Final[int] = 1
@@ -1063,6 +1070,18 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         lib.ayaka_gdn_conv_verify.restype = c_i32
         lib.ayaka_gdn_conv_commit.argtypes = [*([c_vp] * 5), *([c_i32] * 5), c_vp]
         lib.ayaka_gdn_conv_commit.restype = c_i32
+    if hasattr(lib, "ayaka_gdn_conv_prefill"):
+        lib.ayaka_gdn_conv_prefill.argtypes = [*([c_vp] * 7), *([c_i32] * 5), c_vp]
+        lib.ayaka_gdn_conv_prefill.restype = c_i32
+        lib.ayaka_gdn_delta_prefill.argtypes = [
+            *([c_vp] * 9),
+            *([c_i32] * 5),
+            c_f32,
+            c_i32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_gdn_delta_prefill.restype = c_i32
 
     if hasattr(lib, "ayaka_sealkv_tiered_available"):
         lib.ayaka_sealkv_tiered_available.argtypes = []
@@ -2135,14 +2154,20 @@ def sealkv_superpage_unpack(
 
 
 def sphere_tiled_scratch_elems(batch: int, width: int, top_k: int) -> int:
-    """Minimum scratch element count (scores & indices) required by ``sphere_select_tiled``."""
-    num_tiles = max(1, (width + 255) // 256)
-    if width > 0 and num_tiles * 256 <= 8192:
-        tile_k = 256
-    else:
-        max_per_tile = max(1, 8192 // num_tiles)
-        tile_k = min(top_k, min(256, max_per_tile)) if top_k > 0 else 1
-    return max(1, batch * num_tiles * tile_k)
+    """Minimum scratch element count (scores & indices) required by ``sphere_select_tiled``.
+
+    The score of every block comes first. Past 8192 blocks the sums of each tile of 256 blocks and
+    the best ``top_k`` of each segment of 8192 scores follow, until one segment is left.
+    """
+    tiles = max(1, (width + 255) // 256)
+    left = tiles * 256
+    total = left
+    if left > _SPHERE_CANDIDATES:
+        total += 2 * tiles
+    while left > _SPHERE_CANDIDATES and 0 < top_k <= SPHERE_MAX_SELECTED:
+        left = -(-left // _SPHERE_CANDIDATES) * top_k
+        total += left
+    return max(1, batch * total)
 
 
 def sphere_select_tiled(
@@ -2168,7 +2193,12 @@ def sphere_select_tiled(
     q_rope_norm: Tensor | None = None,
     q_nope_norm: Tensor | None = None,
 ) -> None:
-    """2-stage coalesced Radix-Select SphereIndex Top-K scaling to 1M-4M+ tokens."""
+    """Select the ``top_k`` best blocks of each request, the lowest positions among equal ones.
+
+    Raises:
+        BackendError: If more than ``SPHERE_MAX_SELECTED`` blocks are asked for, or the scratch
+            tensors are smaller than ``sphere_tiled_scratch_elems``.
+    """
     lib = _require_lib()
     batch = int(q_rot.shape[0])
     idx_heads = int(q_rot.shape[1])
@@ -2176,6 +2206,14 @@ def sphere_select_tiled(
     width = int(block_table.shape[1])
     pool_blocks = int(index_centroids_q4.shape[0])
     capacity = int(out_indices.shape[1])
+    if max(top_k, capacity) > SPHERE_MAX_SELECTED:
+        raise BackendError(
+            f"sphere_select_tiled: top_k {top_k} and room for {capacity} blocks, at most "
+            f"{SPHERE_MAX_SELECTED} are supported"
+        )
+    needed = sphere_tiled_scratch_elems(batch, width, top_k)
+    if min(int(scratch_scores.numel()), int(scratch_indices.numel())) < needed:
+        raise BackendError(f"sphere_select_tiled: scratch tensors need {needed} elements")
     q_rn_ptr = (
         ctypes.c_void_p(q_rope_norm.data_ptr()) if q_rope_norm is not None else ctypes.c_void_p(0)
     )
@@ -3204,6 +3242,111 @@ def has_gdn_verify() -> bool:
             "ayaka_gdn_conv_commit",
         )
     )
+
+
+def gdn_conv_prefill(
+    x: Tensor,
+    weight: Tensor,
+    bias: Tensor | None,
+    conv_state: Tensor,
+    state_slots: Tensor,
+    cu_seqlens: Tensor,
+    out: Tensor,
+) -> bool:
+    """Convolve the rows of a prefill step and keep the last inputs of each request.
+
+    Returns:
+        ``False``, with nothing done, if the library or the kernel does not cover these inputs.
+    """
+    lib = _require_lib()
+    tensors = (x, weight, conv_state, out) if bias is None else (x, weight, conv_state, out, bias)
+    if (
+        not hasattr(lib, "ayaka_gdn_conv_prefill")
+        or any(t.dtype != x.dtype or not t.is_contiguous() for t in tensors)
+        or not _int32_contiguous(state_slots, cu_seqlens)
+    ):
+        return False
+    rc = int(
+        lib.ayaka_gdn_conv_prefill(
+            x.data_ptr(),
+            weight.data_ptr(),
+            None if bias is None else bias.data_ptr(),
+            conv_state.data_ptr(),
+            state_slots.data_ptr(),
+            cu_seqlens.data_ptr(),
+            out.data_ptr(),
+            int(x.shape[0]),
+            int(state_slots.shape[0]),
+            int(x.shape[1]),
+            int(weight.shape[1]),
+            _dtype_code(x),
+            _current_stream_ptr(x),
+        )
+    )
+    if rc == _UNSUPPORTED:
+        return False
+    if rc != 0:
+        raise BackendError(f"ayaka_gdn_conv_prefill failed with status {rc}")
+    return True
+
+
+def gdn_delta_prefill(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    g: Tensor,
+    beta: Tensor,
+    ssm_state: Tensor,
+    state_slots: Tensor,
+    cu_seqlens: Tensor,
+    out: Tensor,
+    *,
+    scale: float,
+    use_qk_l2norm: bool,
+) -> bool:
+    """Run the delta rule over the rows of a prefill step and advance each request's state.
+
+    Returns:
+        ``False``, with nothing done, if the library or the kernel does not cover these inputs.
+    """
+    torch = require_torch(capability="ops.cuda")
+    lib = _require_lib()
+    if (
+        not hasattr(lib, "ayaka_gdn_delta_prefill")
+        or any(t.dtype != q.dtype or not t.is_contiguous() for t in (q, k, v, out))
+        or ssm_state.dtype != torch.float32
+        or not ssm_state.is_contiguous()
+        or not _int32_contiguous(state_slots, cu_seqlens)
+    ):
+        return False
+    decay, rate = g.float().contiguous(), beta.float().contiguous()
+    rc = int(
+        lib.ayaka_gdn_delta_prefill(
+            q.data_ptr(),
+            k.data_ptr(),
+            v.data_ptr(),
+            decay.data_ptr(),
+            rate.data_ptr(),
+            ssm_state.data_ptr(),
+            state_slots.data_ptr(),
+            cu_seqlens.data_ptr(),
+            out.data_ptr(),
+            int(state_slots.shape[0]),
+            int(q.shape[1]),
+            int(v.shape[1]),
+            int(q.shape[2]),
+            int(v.shape[2]),
+            float(scale),
+            int(use_qk_l2norm),
+            _dtype_code(q),
+            _current_stream_ptr(q),
+        )
+    )
+    if rc == _UNSUPPORTED:
+        return False
+    if rc != 0:
+        raise BackendError(f"ayaka_gdn_delta_prefill failed with status {rc}")
+    return True
 
 
 def gdn_conv_verify(
