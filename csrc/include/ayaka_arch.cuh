@@ -18,6 +18,11 @@
 #else
 #define AYAKA_HAS_SM80 0
 #endif
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+#define AYAKA_HAS_SM89 1  // mma.m16n8k32 on FP8, and conversions to and from FP8
+#else
+#define AYAKA_HAS_SM89 0
+#endif
 
 namespace ayaka::ptx {
 
@@ -106,6 +111,18 @@ __device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* smem_r
         : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
         : "r"(src)
     );
+}
+
+// d += a @ b for one 16 x 8 tile and 32 columns of K, both E4M3: four neighbours of K fill a register.
+__device__ __forceinline__ void mma_m16n8k32_e4m3(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if AYAKA_HAS_SM89
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1)
+    );
+#endif
 }
 
 // Waits until at most N_WAIT of the groups this thread committed last are still under way.

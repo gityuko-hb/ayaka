@@ -140,6 +140,7 @@ struct Lut2Weights {
     static constexpr int kTableWords = 512;
     static constexpr WeightLayout kLayout = kRows;
     static constexpr bool kSlowDecode = false;
+    static constexpr bool kStageScale = false;
     static constexpr bool kAligned = ALIGNED;
 
     const uint8_t* codes;
