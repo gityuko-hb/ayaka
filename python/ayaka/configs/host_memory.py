@@ -89,6 +89,12 @@ class HostMemoryConfig(ConfigMixin):
         expert_ranking: With ``"auto"``, a JSON file that maps the names of expert units to
             numbers. The device owns the experts with the highest ones. ``None`` spreads the
             device's share evenly over the layers.
+        offload_head_to_host: Whether an untied output head indexed by ``device.pruned_head``
+            should move to pinned Host-UVA RAM so Stage 5 fetches only surviving rows over PCIe.
+            ``None`` (default) enables it automatically when VRAM is under weight pressure (paged
+            experts, ``mlp_vram_fraction < 1.0``, or ``weight_placement="auto"`` when weights spill
+            to host), and keeps the head on GPU when all weights fit in VRAM. ``True`` and
+            ``False`` force it explicitly.
     """
 
     enabled: bool = False
@@ -113,6 +119,7 @@ class HostMemoryConfig(ConfigMixin):
     mlp_vram_fraction: float = 1.0
     mlp_stream_chunks: int = 2
     offload_embed_to_host: bool | None = None
+    offload_head_to_host: bool | None = None
     weight_placement: WeightPlacementMode = "off"
     weight_file_tier: bool = False
     weight_ram_keep_mb: int = 4096
@@ -242,6 +249,10 @@ class HostMemoryConfig(ConfigMixin):
             cast("object", self.offload_embed_to_host), bool
         ):
             raise TypeError("host_memory.offload_embed_to_host must be a bool or None")
+        if self.offload_head_to_host is not None and not isinstance(
+            cast("object", self.offload_head_to_host), bool
+        ):
+            raise TypeError("host_memory.offload_head_to_host must be a bool or None")
         if not isinstance(cast("object", self.flashcore_arena), bool):
             raise TypeError("host_memory.flashcore_arena must be a bool")
         require_int(self.flashcore_lookahead, "host_memory.flashcore_lookahead", minimum=0)

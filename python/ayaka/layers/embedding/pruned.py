@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import struct
@@ -55,6 +56,8 @@ if TYPE_CHECKING:
     from ayaka.sampling.batch import SamplingBatch
 
 __all__ = ["PrunedHead", "PrunedHeadDescriptor"]
+
+logger = logging.getLogger(__name__)
 
 #: Directions kept in INT8 per-row scaled coordinates beside the 4 bit-planes.
 _RANK: Final = 64
@@ -512,7 +515,10 @@ class PrunedHead(nn.Module):
             self.register_buffer("tier0_rows", tier0, persistent=False)
 
         if cache_path is not None:
-            self.save_cache(cache_path)
+            try:
+                self.save_cache(cache_path)
+            except OSError as exc:
+                logger.warning("cannot save pruned_head cache to %s: %s", cache_path, exc)
 
     def _bind_head_tensors(
         self,

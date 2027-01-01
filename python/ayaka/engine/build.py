@@ -44,18 +44,20 @@ from ayaka.engine._plan_helpers import (
     library_versions,
     max_running,
     pruned_head_bytes,
+    pruned_head_raw_bytes,
     reject_shared_prefix_reads,
     release_cached_device_memory,
     resolve_kv_codec,
     resolve_serving_model_config,
     rotary_buffer_bytes,
     should_offload_embed_to_host,
+    should_offload_pruned_head_to_host,
     tokenizer_service,
 )
 from ayaka.engine.core import EngineCore
 from ayaka.engine.input import InputProcessor
 from ayaka.engine.output import OutputProcessor
-from ayaka.engine.profile import ProfileKey, load_profile
+from ayaka.engine.profile import ProfileKey, load_profile, pruned_head_cache_directory
 from ayaka.engine.startup import startup_run
 from ayaka.engine.weight_placement import (
     UNMEASURED_RUNTIME_BYTES,
@@ -193,6 +195,7 @@ class EnginePlan:
     sealkv_tiered_scratch_blocks: int = 0
     host_cold_kv_bytes: int = 0
     embed_offloaded: bool = False
+    head_offloaded: bool = False
     rotary_bytes: int = 0
     placement: WeightPlacement | None = field(default=None, repr=False)
     host_room_bytes: int = 0
@@ -648,8 +651,23 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
         base_weights = device_weights_bytes(model, config)
     else:
         base_weights = stored[0]
-    weights = base_weights + (vision_weights if device.vision_load == "eager" else 0)
-    weights += pruned_head_bytes(model, config)
+    ph_bytes = pruned_head_bytes(model, config)
+    head_offloaded = should_offload_pruned_head_to_host(model, config)
+    head_saved = pruned_head_raw_bytes(model, config) if head_offloaded else 0
+    spill_head_bytes = (
+        pruned_head_raw_bytes(model, config, weights_spill=True)
+        if (
+            not head_offloaded
+            and config.host_memory.offload_head_to_host is None
+            and placing
+            and movable_bytes > 0
+        )
+        else 0
+    )
+    weights = max(base_weights - head_saved, 0) + (
+        vision_weights if device.vision_load == "eager" else 0
+    )
+    weights += ph_bytes
     reject_shared_prefix_reads(model, config, groups)
     rotary_bytes = rotary_buffer_bytes(model)
     is_sealkv = isinstance(group, KVGroup) and group.spec.is_sealkv
@@ -692,7 +710,9 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
     placement: WeightPlacement | None = None
     host_room = 0
 
-    try:
+    def size_active_budget() -> BudgetPlan:
+        nonlocal sealkv_fixed, sealkv_tiered_index_bytes, sealkv_tiered_total_groups
+        nonlocal tiered_scratch, host_cold_kv_bytes
         if is_sealkv_tiered and isinstance(group, KVGroup):
             from ayaka.kvcache.sealkv import SealKVSpec, sealkv_fixed_device_bytes
             from ayaka.kvcache.sealkv_index import sealkv_tiered_index_entry_bytes
@@ -781,7 +801,7 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
                     else:
                         sized = trial
                         est_running = mid
-            tiered_plan, sealkv_fixed, tiered_scratch, budget = sized
+            tiered_plan, sealkv_fixed, tiered_scratch, sized_budget = sized
             if tiered_plan.prefer_dense_gpu:
                 logger.info(
                     "sealkv_tiered: dense SealKV fits GPU (%d MiB); "
@@ -791,7 +811,8 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
             sealkv_tiered_index_bytes = tiered_plan.index_gpu_bytes
             sealkv_tiered_total_groups = tiered_plan.num_groups_per_req * est_running
             host_cold_kv_bytes = tiered_plan.total_host_bytes
-        elif is_sealkv and isinstance(group, KVGroup):
+            return sized_budget
+        if is_sealkv and isinstance(group, KVGroup):
             from ayaka.kvcache.sealkv import SealKVSpec, sealkv_fixed_device_bytes
 
             skv_spec = SealKVSpec.from_kv_spec(group.spec)
@@ -805,25 +826,54 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
             sealkv_fixed = sealkv_fixed_device_bytes(
                 skv_spec, max_running=est_running, chunk_tokens=est_chunk
             )
-            budget = budget_for(groups, previous, draft_costs, extra_sealkv_fixed=sealkv_fixed)
+            sized_budget = budget_for(
+                groups, previous, draft_costs, extra_sealkv_fixed=sealkv_fixed
+            )
             if config.scheduler.max_running is None:
-                settled_running = max_running(config, budget.max_running)
-                settled_chunk = min(config.scheduler.max_tokens_per_step, budget.max_chunk_tokens)
+                settled_running = max_running(config, sized_budget.max_running)
+                settled_chunk = min(
+                    config.scheduler.max_tokens_per_step, sized_budget.max_chunk_tokens
+                )
                 if settled_running != est_running or settled_chunk != est_chunk:
                     sealkv_fixed = sealkv_fixed_device_bytes(
                         skv_spec, max_running=settled_running, chunk_tokens=settled_chunk
                     )
-                    budget = budget_for(
+                    sized_budget = budget_for(
                         groups, previous, draft_costs, extra_sealkv_fixed=sealkv_fixed
                     )
+            return sized_budget
+        return budget_for(groups, previous, draft_costs)
+
+    try:
+        try:
+            budget = size_active_budget()
+        except CapacityError:
+            if spill_head_bytes <= 0:
+                raise
+            head_offloaded = True
+            head_saved = spill_head_bytes
+            weights = max(weights - head_saved, 0)
+            budget = size_active_budget()
         else:
-            budget = budget_for(groups, previous, draft_costs)
+            if spill_head_bytes > 0 and budget.expert_bytes < movable_bytes:
+                head_offloaded = True
+                head_saved = spill_head_bytes
+                weights = max(weights - head_saved, 0)
+                budget = size_active_budget()
         if placing:
             host_room = host_room_bytes(config)
+            device_cap = base_weights + budget.expert_bytes
+            if head_offloaded:
+                # During load_model + build_pruned_head, the raw head briefly coexists with
+                # GPU-placed layers before offload_head_to_host() frees it (and before KV/graphs
+                # allocate). Cap only against physical free VRAM minus index + allocator margin.
+                load_margin = min(1024 * 1024 * 1024, baseline // 16)
+                load_ceiling = max(baseline - ph_bytes - load_margin, base_weights)
+                device_cap = min(device_cap, load_ceiling)
             placement = place_weights(
                 config,
                 units,
-                device_bytes=base_weights + budget.expert_bytes,
+                device_bytes=device_cap,
                 host_bytes=host_room,
             )
             weights += placement.device_total_bytes - base_weights
@@ -915,6 +965,7 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
         sealkv_tiered_scratch_blocks=tiered_scratch,
         host_cold_kv_bytes=host_cold_kv_bytes,
         embed_offloaded=embed_offloaded,
+        head_offloaded=head_offloaded,
         rotary_bytes=rotary_bytes,
         placement=placement,
         host_room_bytes=host_room,
@@ -1159,7 +1210,12 @@ def build_engine(
         tee_handle.pause()
     try:
         if device.pruned_head:
-            model.build_pruned_head()
+            model.build_pruned_head(
+                cache_dir=pruned_head_cache_directory(),
+                host_head=engine_plan.head_offloaded,
+            )
+            if engine_plan.head_offloaded:
+                release_cached_device_memory(device)
         offload = configure_weight_offload(
             model,
             config,
