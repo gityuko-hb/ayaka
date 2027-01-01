@@ -161,12 +161,15 @@ AYAKA_API int32_t ayaka_sphere_topk_cofetch(
     void* stream
 );
 
-/* FlashCore v2: 2-Stage Tiled Streaming SphereIndex Top-K (scales to 1M-4M+ tokens, fixed ~10 KiB SMEM).
+/* FlashCore v2: SphereIndex Top-K over INT4 centroids, exact at every length.
  * Reads compact INT4 rotated centroids [pool_blocks, idx_heads, head_dim/2] and FP16 meta
  * [pool_blocks, idx_heads, 4] = [m_hat, r_rope, r_nope, pad].
  * Optionally applies scale-normalized resident bonus from device scalar *d_alpha (CUDA-Graph-safe).
- * scratch_scores/scratch_indices hold [batch, num_tiles * tile_k] where tile_k = min(top_k, 64)
- * and num_tiles = (width + 2047) / 2048.
+ * With tiles = ceil(width / 256), scratch_scores and scratch_indices each hold batch * n elements:
+ *   n = 256 * tiles                                       up to 8192 blocks
+ *   n = 258 * tiles + the results of each round           for more; a round keeps top_k of every 8192
+ *                                                         candidates, until at most 8192 are left
+ * Returns -2 if top_k or capacity is larger than 1024.
  */
 AYAKA_API int32_t ayaka_sphere_select_tiled(
     const void* q_rot,
