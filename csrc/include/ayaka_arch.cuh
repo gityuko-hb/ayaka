@@ -24,6 +24,11 @@
 #else
 #define AYAKA_HAS_SM89 0
 #endif
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+#define AYAKA_HAS_SM90A 1  // wgmma. Only code for 90a has it, not code for 90 or for a newer generation
+#else
+#define AYAKA_HAS_SM90A 0
+#endif
 
 namespace ayaka {
 
@@ -209,6 +214,108 @@ __device__ __forceinline__ int32_t atomic_add_acquire(int32_t* addr, int32_t val
 }
 template <int N_WAIT>
 __device__ __forceinline__ void cp_async_wait() {}
+#endif
+
+#if AYAKA_HAS_SM90A
+// Products of a warpgroup, 4 warps that own 64 rows together. a and d are laid out as for mma_m16n8k16, 8 columns of d
+// after each other. b describes a matrix in shared memory, see wgmma_matrix. They run on their own: wgmma_begin comes
+// before them, and nothing may touch d or the matrix until wgmma_end has returned.
+//
+// d += a @ b with 16 columns. b holds a column in a line: 16 of its neighbours along K, from its address on.
+template <typename T>
+__device__ void wgmma_m64n16k16(float (&d)[2][4], const uint32_t (&a)[4], uint64_t b);
+template <>
+__device__ __forceinline__ void wgmma_m64n16k16<__nv_bfloat16>(float (&d)[2][4], const uint32_t (&a)[4], uint64_t b) {
+    asm volatile(
+        "{\n"
+        ".reg .pred add;\n"
+        "setp.eq.b32 add, 0, 0;\n"
+        "wgmma.mma_async.sync.aligned.m64n16k16.f32.bf16.bf16 {"
+            "%0, %1, %2, %3, %4, %5, %6, %7"
+        "}, {%8, %9, %10, %11}, %12, add, 1, 1, 0;\n"
+        "}\n"
+        : "+f"(d[0][0]), "+f"(d[0][1]), "+f"(d[0][2]), "+f"(d[0][3]),
+          "+f"(d[1][0]), "+f"(d[1][1]), "+f"(d[1][2]), "+f"(d[1][3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b)
+    );
+}
+template <>
+__device__ __forceinline__ void wgmma_m64n16k16<__half>(float (&d)[2][4], const uint32_t (&a)[4], uint64_t b) {
+    asm volatile(
+        "{\n"
+        ".reg .pred add;\n"
+        "setp.eq.b32 add, 0, 0;\n"
+        "wgmma.mma_async.sync.aligned.m64n16k16.f32.f16.f16 {"
+            "%0, %1, %2, %3, %4, %5, %6, %7"
+        "}, {%8, %9, %10, %11}, %12, add, 1, 1, 0;\n"
+        "}\n"
+        : "+f"(d[0][0]), "+f"(d[0][1]), "+f"(d[0][2]), "+f"(d[0][3]),
+          "+f"(d[1][0]), "+f"(d[1][1]), "+f"(d[1][2]), "+f"(d[1][3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b)
+    );
+}
+// d += a @ b with 64 columns. b holds the 64 values of a line of K next to each other.
+template <typename T>
+__device__ void wgmma_m64n64k16(float (&d)[8][4], const uint32_t (&a)[4], uint64_t b);
+template <>
+__device__ __forceinline__ void wgmma_m64n64k16<__nv_bfloat16>(float (&d)[8][4], const uint32_t (&a)[4], uint64_t b) {
+    asm volatile(
+        "{\n"
+        ".reg .pred add;\n"
+        "setp.eq.b32 add, 0, 0;\n"
+        "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {"
+            "%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, "
+            "%16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31"
+        "}, {%32, %33, %34, %35}, %36, add, 1, 1, 1;\n"
+        "}\n"
+        : "+f"(d[0][0]), "+f"(d[0][1]), "+f"(d[0][2]), "+f"(d[0][3]),
+          "+f"(d[1][0]), "+f"(d[1][1]), "+f"(d[1][2]), "+f"(d[1][3]),
+          "+f"(d[2][0]), "+f"(d[2][1]), "+f"(d[2][2]), "+f"(d[2][3]),
+          "+f"(d[3][0]), "+f"(d[3][1]), "+f"(d[3][2]), "+f"(d[3][3]),
+          "+f"(d[4][0]), "+f"(d[4][1]), "+f"(d[4][2]), "+f"(d[4][3]),
+          "+f"(d[5][0]), "+f"(d[5][1]), "+f"(d[5][2]), "+f"(d[5][3]),
+          "+f"(d[6][0]), "+f"(d[6][1]), "+f"(d[6][2]), "+f"(d[6][3]),
+          "+f"(d[7][0]), "+f"(d[7][1]), "+f"(d[7][2]), "+f"(d[7][3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b)
+    );
+}
+template <>
+__device__ __forceinline__ void wgmma_m64n64k16<__half>(float (&d)[8][4], const uint32_t (&a)[4], uint64_t b) {
+    asm volatile(
+        "{\n"
+        ".reg .pred add;\n"
+        "setp.eq.b32 add, 0, 0;\n"
+        "wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 {"
+            "%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, "
+            "%16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31"
+        "}, {%32, %33, %34, %35}, %36, add, 1, 1, 1;\n"
+        "}\n"
+        : "+f"(d[0][0]), "+f"(d[0][1]), "+f"(d[0][2]), "+f"(d[0][3]),
+          "+f"(d[1][0]), "+f"(d[1][1]), "+f"(d[1][2]), "+f"(d[1][3]),
+          "+f"(d[2][0]), "+f"(d[2][1]), "+f"(d[2][2]), "+f"(d[2][3]),
+          "+f"(d[3][0]), "+f"(d[3][1]), "+f"(d[3][2]), "+f"(d[3][3]),
+          "+f"(d[4][0]), "+f"(d[4][1]), "+f"(d[4][2]), "+f"(d[4][3]),
+          "+f"(d[5][0]), "+f"(d[5][1]), "+f"(d[5][2]), "+f"(d[5][3]),
+          "+f"(d[6][0]), "+f"(d[6][1]), "+f"(d[6][2]), "+f"(d[6][3]),
+          "+f"(d[7][0]), "+f"(d[7][1]), "+f"(d[7][2]), "+f"(d[7][3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b)
+    );
+}
+__device__ __forceinline__ void wgmma_begin() {
+    asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+}
+__device__ __forceinline__ void wgmma_end() {
+    asm volatile("wgmma.commit_group.sync.aligned;\nwgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+}
+
+// A matrix in lines of 128 bytes, with the 16-byte words of line n at places word ^ (n % 8): 128-byte swizzling. The
+// lines start at a multiple of 1024 bytes and follow each other.
+__device__ __forceinline__ uint64_t wgmma_matrix(const void* smem_ptr) {
+    const uint64_t address = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr)) & 0x3FFFFu;
+    constexpr uint64_t kEightLines = 1024 >> 4;
+    constexpr uint64_t kSwizzle128 = 1;
+    return address >> 4 | uint64_t{1} << 16 | kEightLines << 32 | kSwizzle128 << 62;
+}
 #endif
 
 }  // namespace ayaka::ptx

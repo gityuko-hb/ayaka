@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from typing import Any, NamedTuple
 
 import pytest
@@ -257,3 +260,23 @@ def test_a_batch_keeps_its_splits_in_a_larger_graph() -> None:
         kernels.mla_splits(torch.empty(rows, 16, 512, device="cuda")) for rows in (1, 8, 9, 64, 65)
     ]
     assert splits[0] == splits[1] > splits[2] == splits[3] > splits[4] == 1
+
+
+def test_the_tile_for_warpgroups_gives_the_same() -> None:
+    """SM 9.0 reads the tokens in another order, in tiles of its own. Every GPU can run them."""
+    from ayaka.ops.backends.cuda import kernels
+
+    if not hasattr(kernels._require_lib(), "ayaka_mla_attention_ex"):
+        pytest.skip("native library has no tile for warpgroups")
+    result = subprocess.run(  # noqa: S603 - this file, with the setting that is read once
+        [
+            *(sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-m", "gpu"),
+            *(__file__, "-k", "not warpgroups"),
+        ],
+        env={**os.environ, "AYAKA_CUDA_WGMMA": "always"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout[-2000:]
+    assert " passed" in result.stdout

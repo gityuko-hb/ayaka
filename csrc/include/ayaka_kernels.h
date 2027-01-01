@@ -388,6 +388,34 @@ AYAKA_API int32_t ayaka_mla_attention(
     void* stream
 );
 
+/* The same. cache_blocks, the number of blocks in the caches, lets steps with 64 query vectors or more over raw caches use
+ * wgmma and tensor copies on SM 9.0, if the environment has AYAKA_CUDA_WGMMA=1. */
+AYAKA_API int32_t ayaka_mla_attention_ex(
+    const void* q_nope,
+    const void* q_pe,
+    const void* ckv_cache,
+    const void* kpe_cache,
+    const int32_t* block_table,
+    const int32_t* kv_lengths,
+    const int32_t* request_of_row,
+    const int32_t* row_positions,
+    void* out,
+    float* sums,
+    int32_t rows,
+    int32_t heads,
+    int32_t max_blocks,
+    int32_t block_size,
+    int32_t splits,
+    int32_t tile_vectors,
+    int32_t dtype,
+    int32_t is_fp8_cache,
+    float scale,
+    float ckv_scale,
+    float kpe_scale,
+    int32_t cache_blocks,
+    void* stream
+);
+
 /* Writes rows of ckv [rows, 512] and kpe [rows, 64] to their slots in the caches, raw or as FP8 E4M3. */
 AYAKA_API int32_t ayaka_mla_store(
     const void* ckv,
