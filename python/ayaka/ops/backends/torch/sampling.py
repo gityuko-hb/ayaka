@@ -25,6 +25,7 @@ __all__ = [
     "apply_penalties",
     "apply_token_bitmask",
     "argmax",
+    "check_sample",
     "check_uniform",
     "log_softmax",
     "ordered_logits",
@@ -147,6 +148,35 @@ def argmax(logits: torch.Tensor, out: torch.Tensor) -> None:
     out.copy_(torch.where(wide == best, ids, wide.shape[-1]).amin(dim=-1))
 
 
+def check_sample(
+    logits: torch.Tensor,
+    temperature: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    min_p: torch.Tensor,
+    u: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    kept_logprobs: torch.Tensor | None = None,
+) -> tuple[int, int]:
+    """Validate sampling inputs shared by the reference and native backends."""
+    op = "sampling.sample"
+    _check_logits(op, logits)
+    rows, vocab = int(logits.shape[0]), int(logits.shape[1])
+    for name, tensor in (
+        ("temperature", temperature),
+        ("top_p", top_p),
+        ("min_p", min_p),
+        ("u", u),
+    ):
+        require_like(op, name, tensor, (rows,), torch.float32)
+    require_like(op, "top_k", top_k, (rows,), torch.int32)
+    require_like(op, "out", out, (rows,), torch.int64)
+    if kept_logprobs is not None:
+        require_like(op, "kept_logprobs", kept_logprobs, (rows, vocab), torch.float32)
+    return rows, vocab
+
+
 def ordered_logits(
     logits: torch.Tensor,
     temperature: torch.Tensor,
@@ -159,20 +189,7 @@ def ordered_logits(
     kept_logprobs: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Validate a draw and return its sorted, temperature-scaled logits and token ids."""
-    op = "sampling.sample"
-    _check_logits(op, logits)
-    rows, vocab = logits.shape
-    for name, tensor in (
-        ("temperature", temperature),
-        ("top_p", top_p),
-        ("min_p", min_p),
-        ("u", u),
-    ):
-        require_like(op, name, tensor, (rows,), torch.float32)
-    require_like(op, "top_k", top_k, (rows,), torch.int32)
-    require_like(op, "out", out, (rows,), torch.int64)
-    if kept_logprobs is not None:
-        require_like(op, "kept_logprobs", kept_logprobs, (rows, vocab), torch.float32)
+    check_sample(logits, temperature, top_k, top_p, min_p, u, out, kept_logprobs=kept_logprobs)
 
     greedy = temperature <= 0
     scale = torch.where(greedy, 1.0, temperature)[:, None]
@@ -311,9 +328,9 @@ def _check_logits(op: str, logits: torch.Tensor) -> None:
         )
     if capturing(logits):
         return
-    wide = logits.float()
-    unusable = torch.isnan(wide) | (wide == torch.inf) | ~torch.isfinite(wide).any(dim=-1)[:, None]
-    if bool(unusable.any()):
+    # amax propagates NaN and +inf, and returns -inf iff a row has no finite value;
+    # reducing to [rows] avoids allocating [rows, vocab] boolean temporaries at large B.
+    if bool((~torch.isfinite(logits.amax(dim=-1))).any()):
         raise BackendError(
             f"{op}: every row of logits needs a finite value, and none may be NaN or +inf",
             context={"op": op, "argument": "logits"},

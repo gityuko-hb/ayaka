@@ -886,6 +886,27 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         lib.ayaka_sampling_uniform.restype = c_i32
         lib.ayaka_fused_sample.argtypes = [c_vp] * 10 + [c_i32, c_i32, c_vp]
         lib.ayaka_fused_sample.restype = c_i32
+    if hasattr(lib, "ayaka_hist_sample") and hasattr(lib, "ayaka_hist_sample_workspace_bytes"):
+        lib.ayaka_hist_sample_workspace_bytes.argtypes = [c_i32, c_i32, ctypes.POINTER(c_i32)]
+        lib.ayaka_hist_sample_workspace_bytes.restype = c_i64
+        lib.ayaka_hist_sample.argtypes = [
+            c_vp,
+            c_i64,
+            c_i32,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_vp,
+        ]
+        lib.ayaka_hist_sample.restype = c_i32
 
     if hasattr(lib, "ayaka_fused_argmax"):
         lib.ayaka_fused_argmax.argtypes = [

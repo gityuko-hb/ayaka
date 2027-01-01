@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import ctypes
+from typing import Final
 
 import torch
 
 from ayaka.core.errors import BackendError
 from ayaka.ops.backends.torch import sampling as reference
 
-if TYPE_CHECKING:
-    import ctypes
-
 __all__ = ["CudaSamplingOps"]
+
+_DTYPE_CODES: Final[dict[torch.dtype, int]] = {
+    torch.bfloat16: 0,
+    torch.float16: 1,
+    torch.float32: 2,
+}
 
 
 def _check_device(first: torch.Tensor, *others: torch.Tensor) -> None:
@@ -21,7 +25,7 @@ def _check_device(first: torch.Tensor, *others: torch.Tensor) -> None:
 
 
 class CudaSamplingOps:
-    """Use the existing transforms and stable sort, then fuse filtering and the CDF draw."""
+    """Native CUDA Philox uniforms and zero-sort canonical histogram sampler."""
 
     apply_token_bitmask = staticmethod(reference.apply_token_bitmask)
     apply_logit_bias = staticmethod(reference.apply_logit_bias)
@@ -30,6 +34,29 @@ class CudaSamplingOps:
 
     def __init__(self, lib: ctypes.CDLL) -> None:
         self._lib = lib
+        self._has_hist = hasattr(lib, "ayaka_hist_sample") and hasattr(
+            lib, "ayaka_hist_sample_workspace_bytes"
+        )
+        #: Zero-sort native histogram path needs no [B, V] sort workspace when controls are absent.
+        self.streams_without_sort: bool = self._has_hist
+        self._scratch: dict[tuple[int, int], torch.Tensor] = {}
+        self._counters: dict[tuple[int, int], torch.Tensor] = {}
+
+    def _scratch_workspace(self, device: torch.device, stream: int, floats: int) -> torch.Tensor:
+        key = (int(device.index), stream)
+        buf = self._scratch.get(key)
+        if buf is None or buf.numel() < floats:
+            buf = torch.empty(floats, dtype=torch.float32, device=device)
+            self._scratch[key] = buf
+        return buf
+
+    def _counter_workspace(self, device: torch.device, stream: int, count: int) -> torch.Tensor:
+        key = (int(device.index), stream)
+        buf = self._counters.get(key)
+        if buf is None or buf.numel() < count:
+            buf = torch.zeros(count, dtype=torch.int32, device=device)
+            self._counters[key] = buf
+        return buf
 
     @staticmethod
     def argmax(logits: torch.Tensor, out: torch.Tensor) -> None:
@@ -87,21 +114,37 @@ class CudaSamplingOps:
         _check_device(logits, *params, out)
         if kept_logprobs is not None:
             _check_device(logits, kept_logprobs)
-        # Grid.y and the per-row prefix scan are bounded. Select by shape only,
-        # never by the filter values staged at graph capture.
-        if (
-            not logits.is_cuda
-            or logits.ndim != 2
-            or not 0 < logits.shape[0] <= 65535
-            or not 0 < logits.shape[1] <= 262144
-        ):
+        dtype_code = _DTYPE_CODES.get(logits.dtype)
+        if not logits.is_cuda or logits.ndim != 2 or dtype_code is None:
+            reference.sample(logits, *params, out, kept_logprobs=kept_logprobs)
+            return
+        rows, vocab = int(logits.shape[0]), int(logits.shape[1])
+        if rows <= 0 or vocab <= 0:
+            reference.sample(logits, *params, out, kept_logprobs=kept_logprobs)
+            return
+
+        if self._has_hist:
+            self._sample_hist(
+                logits,
+                dtype_code,
+                temperature,
+                top_k,
+                top_p,
+                min_p,
+                u,
+                out,
+                kept_logprobs=kept_logprobs,
+            )
+            return
+
+        # Legacy sorted-array path (older compiled library without ayaka_hist_sample).
+        if rows > 65535 or vocab > 262144:
             reference.sample(logits, *params, out, kept_logprobs=kept_logprobs)
             return
         with torch.cuda.device(logits.device):
             values, ids = reference.ordered_logits(
                 logits, *params, out, kept_logprobs=kept_logprobs
             )
-            rows, vocab = logits.shape
             tiles = (vocab + 1023) // 1024
             work = torch.empty((rows, tiles + 2), dtype=torch.float64, device=logits.device)
             inputs = [t.contiguous() for t in (values, ids, *params)]
@@ -124,6 +167,98 @@ class CudaSamplingOps:
             )
             if rc:
                 raise BackendError(f"ayaka_fused_sample failed with status {rc}")
+            if target is not out:
+                out.copy_(target)
+            if kept_logprobs is not None and logs is not None and logs is not kept_logprobs:
+                kept_logprobs.copy_(logs)
+
+    def _sample_hist(
+        self,
+        logits: torch.Tensor,
+        dtype_code: int,
+        temperature: torch.Tensor,
+        top_k: torch.Tensor,
+        top_p: torch.Tensor,
+        min_p: torch.Tensor,
+        u: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        kept_logprobs: torch.Tensor | None,
+    ) -> None:
+        with torch.cuda.device(logits.device):
+            rows, vocab = reference.check_sample(
+                logits,
+                temperature,
+                top_k,
+                top_p,
+                min_p,
+                u,
+                out,
+                kept_logprobs=kept_logprobs,
+            )
+            # Zero-copy when inner stride is 1 and row_stride >= vocab (e.g. sliced views).
+            if logits.stride(-1) == 1 and logits.stride(0) >= vocab:
+                src = logits
+                row_stride = int(logits.stride(0))
+            else:
+                src = logits.contiguous()
+                row_stride = vocab
+
+            t_c = temperature if temperature.is_contiguous() else temperature.contiguous()
+            k_c = top_k if top_k.is_contiguous() else top_k.contiguous()
+            p_c = top_p if top_p.is_contiguous() else top_p.contiguous()
+            m_c = min_p if min_p.is_contiguous() else min_p.contiguous()
+            u_c = u if u.is_contiguous() else u.contiguous()
+            target = (
+                out
+                if out.is_contiguous()
+                else torch.empty(rows, device=out.device, dtype=out.dtype)
+            )
+            logs = kept_logprobs
+            if logs is not None and not logs.is_contiguous():
+                logs = torch.empty_like(logs, memory_format=torch.contiguous_format)
+
+            stream = torch.cuda.current_stream().cuda_stream
+            counter_count = ctypes.c_int32(0)
+            work_bytes = int(
+                self._lib.ayaka_hist_sample_workspace_bytes(
+                    rows, vocab, ctypes.byref(counter_count)
+                )
+            )
+            if work_bytes < 0:
+                raise BackendError(
+                    f"ayaka_hist_sample_workspace_bytes failed for rows={rows}, vocab={vocab}"
+                )
+            work_ptr: int | None = None
+            if work_bytes > 0:
+                # Reused per-(device, stream) float32 scratch: zero allocation inside CUDA graphs.
+                work = self._scratch_workspace(logits.device, stream, (work_bytes + 3) // 4)
+                work_ptr = work.data_ptr()
+            counters_ptr: int | None = None
+            if counter_count.value > 0:
+                # Self-resetting zeroed int32 counters: zero cudaMemsetAsync inside CUDA graphs.
+                counters = self._counter_workspace(logits.device, stream, counter_count.value)
+                counters_ptr = counters.data_ptr()
+
+            rc = self._lib.ayaka_hist_sample(
+                src.data_ptr(),
+                row_stride,
+                dtype_code,
+                t_c.data_ptr(),
+                k_c.data_ptr(),
+                p_c.data_ptr(),
+                m_c.data_ptr(),
+                u_c.data_ptr(),
+                target.data_ptr(),
+                logs.data_ptr() if logs is not None else None,
+                work_ptr,
+                counters_ptr,
+                rows,
+                vocab,
+                stream,
+            )
+            if rc:
+                raise BackendError(f"ayaka_hist_sample failed with status {rc}")
             if target is not out:
                 out.copy_(target)
             if kept_logprobs is not None and logs is not None and logs is not kept_logprobs:
