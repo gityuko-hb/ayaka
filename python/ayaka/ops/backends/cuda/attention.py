@@ -22,11 +22,14 @@ from ayaka.ops.backends.cuda._prefill import (
     prefill_sdpa,
     sdpa_beats_tiles,
 )
+from ayaka.ops.backends.cuda._shared_prefix import MIN_REQUESTS, shared_places
 from ayaka.ops.backends.cuda.kernels import (
     build_decode_metadata_gpu,
     has_decode_segments,
     has_ragged_tiles,
+    has_shared_decode,
     paged_decode_segments,
+    paged_decode_shared,
     paged_decode_splitkv,
     paged_ragged_attention,
 )
@@ -45,12 +48,14 @@ __all__ = [
     "CudaAttentionPlan",
     "CudaDecodeGraphPlan",
     "CudaRaggedGraphPlan",
+    "SharedTokens",
     "attend",
     "choose_num_splits",
     "decode_bucket_compatible",
     "graph_metadata",
     "mixed_graph_metadata",
     "plan",
+    "shares_prefixes",
     "update_graph_metadata",
     "update_mixed_graph_metadata",
     "update_verify_graph_metadata",
@@ -61,13 +66,55 @@ _SUPPORTED_HEAD_DIMS: Final[frozenset[int]] = frozenset({64, 128, 192, 256})
 _MAX_SPLITS: Final[int] = 8
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class SharedTokens:
+    """Which decoding requests read their common tokens together, on the device.
+
+    Attributes:
+        places: ``[3, requests]``, the ``groups`` of ``ayaka_paged_decode_shared``.
+        alone: Cached tokens of the other requests, and 0 for those in a group.
+        host: Both of them after each other, ``[4, requests]`` in pinned memory.
+    """
+
+    places: torch.Tensor
+    alone: torch.Tensor
+    host: torch.Tensor
+
+    @classmethod
+    def allocate(cls, requests: int, device: torch.device) -> SharedTokens:
+        """For a step of ``requests``, none of them in a group yet."""
+        both = torch.zeros((4, requests), dtype=torch.int32, device=device)
+        pinned = device.type == "cuda"
+        return cls(both[:3], both[3], torch.zeros_like(both, device="cpu", pin_memory=pinned))
+
+    def update(self, kv_lengths: torch.Tensor, block_rows: torch.Tensor, block_size: int) -> bool:
+        """Find the groups of a step from its host tensors. Returns whether there are any."""
+        lengths = kv_lengths.numpy()
+        found = shared_places(block_rows.numpy(), lengths, block_size)
+        host = self.host.numpy()
+        host[3] = lengths
+        if found is None:
+            host[0] = -1
+            host[1:3] = 0
+        else:
+            host[:3] = found
+            host[3, found[0][found[0] >= 0]] = 0
+        self.places.copy_(self.host[:3], non_blocking=True)
+        self.alone.copy_(self.host[3], non_blocking=True)
+        return found is not None
+
+
 @dataclass(frozen=True, slots=True)
 class CudaAttentionPlan:
-    """Lightweight marker for eager CUDA attention steps."""
+    """Lightweight marker for eager CUDA attention steps.
+
+    ``shared`` is about the requests of a decode step, or those at the end of a mixed one.
+    """
 
     num_splits: int
     host_rows: tuple[int, ...] | None = None
     host_lengths: tuple[int, ...] | None = None
+    shared: SharedTokens | None = None
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -77,6 +124,7 @@ class CudaDecodeGraphPlan:
     kv_lengths_host: torch.Tensor
     block_table_host: torch.Tensor
     num_splits: int
+    shared: SharedTokens | None = None
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -153,6 +201,22 @@ def _default_decode_splits(batch: int) -> int:
     return 1
 
 
+def shares_prefixes() -> bool:
+    """Whether ``plan`` and ``graph_metadata`` can be asked to ``share_prefixes``."""
+    return has_shared_decode() and has_decode_segments()
+
+
+def _shared_tokens(
+    kv_lengths: torch.Tensor, block_rows: torch.Tensor, block_size: int, device: torch.device
+) -> SharedTokens | None:
+    """The groups among decoding requests, from the host tensors of an eager step."""
+    requests = int(kv_lengths.shape[0])
+    if requests < MIN_REQUESTS:
+        return None
+    shared = SharedTokens.allocate(requests, device)
+    return shared if shared.update(kv_lengths, block_rows, block_size) else None
+
+
 def plan(
     mode: ForwardMode,
     rows_per_request: torch.Tensor,
@@ -161,8 +225,13 @@ def plan(
     block_size: int,
     *,
     host_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    share_prefixes: bool = False,
 ) -> AttentionMetadata:
-    """Build step attention metadata on GPU without Python row loops."""
+    """Build step attention metadata on GPU without Python row loops.
+
+    With ``share_prefixes`` and ``host_inputs``, decoding requests whose tables begin with the same
+    blocks read them together. That is faster for many of them, and rounds differently.
+    """
     op = "cuda.attention.plan"
     require_index_tensor(op, "rows_per_request", rows_per_request, ndim=1)
     require_index_tensor(op, "kv_lengths", kv_lengths, ndim=1)
@@ -192,16 +261,26 @@ def plan(
             slot_mapping=slots,
             kv_lengths=kv_len32,
             block_table=table32,
-            plan=CudaAttentionPlan(num_splits=_default_decode_splits(batch)),
+            plan=CudaAttentionPlan(
+                num_splits=_default_decode_splits(batch),
+                shared=_shared_tokens(*host_inputs[1:], block_size, device)
+                if share_prefixes and host_inputs is not None
+                else None,
+            ),
         )
 
     host_rows: tuple[int, ...] | None = None
     host_lengths: tuple[int, ...] | None = None
+    shared: SharedTokens | None = None
     if host_inputs is not None:
-        h_rows, h_lens, _ = host_inputs
+        h_rows, h_lens, h_table = host_inputs
         host_rows = tuple(int(h_rows[i].item()) for i in range(int(h_rows.numel())))
         host_lengths = tuple(int(h_lens[i].item()) for i in range(int(h_lens.numel())))
         total_rows = sum(host_rows)
+        if share_prefixes and mode is ForwardMode.MIXED:
+            decodes = decodes_at_the_end(host_rows)
+            first = batch - decodes
+            shared = _shared_tokens(h_lens[first:], h_table[first:], block_size, device)
     else:
         total_rows = int(rows64.sum().item())
     if mode is ForwardMode.IDLE and total_rows > 0:
@@ -231,6 +310,7 @@ def plan(
             num_splits=1,
             host_rows=host_rows,
             host_lengths=host_lengths,
+            shared=shared,
         ),
     )
 
@@ -308,6 +388,9 @@ def attend(
             window=window,
             sinks=sinks_f32,
             num_splits=splits,
+            shared=meta.plan.shared
+            if isinstance(meta.plan, CudaAttentionPlan | CudaDecodeGraphPlan)
+            else None,
         )
         return
 
@@ -364,6 +447,7 @@ def attend(
             window=window,
             sinks=sinks_f32,
             num_splits=_default_decode_splits(decodes),
+            shared=cast("CudaAttentionPlan", meta.plan).shared,
         )
     paged_ragged_attention(
         q_c[:rows],
@@ -405,24 +489,53 @@ def _attend_decode(
     window: int | None,
     sinks: torch.Tensor | None,
     num_splits: int,
+    shared: SharedTokens | None = None,
 ) -> None:
     """One row per request, which sees everything its request has cached."""
-    if paged_decode_segments(
-        q,
-        buffers.k,
-        buffers.v,
-        block_table,
-        kv_lengths,
-        out,
-        block_size=buffers.block_size,
-        layout=buffers.layout,
-        is_fp8=buffers.codec == FP8_E4M3_CODEC,
-        scale=scale,
-        k_scale=buffers.k_scale,
-        v_scale=buffers.v_scale,
-        window=window,
-        sinks=sinks,
+
+    def segments(lengths: torch.Tensor) -> bool:
+        return paged_decode_segments(
+            q,
+            buffers.k,
+            buffers.v,
+            block_table,
+            lengths,
+            out,
+            block_size=buffers.block_size,
+            layout=buffers.layout,
+            is_fp8=buffers.codec == FP8_E4M3_CODEC,
+            scale=scale,
+            k_scale=buffers.k_scale,
+            v_scale=buffers.v_scale,
+            window=window,
+            sinks=sinks,
+        )
+
+    # The first launch writes zeros for the requests it is told have no tokens; the second one
+    # replaces them. A window would hide some of the common tokens from some of the requests.
+    if (
+        shared is not None
+        and window is None
+        and segments(shared.alone)
+        and paged_decode_shared(
+            q,
+            buffers.k,
+            buffers.v,
+            block_table,
+            kv_lengths,
+            shared.places,
+            out,
+            block_size=buffers.block_size,
+            layout=buffers.layout,
+            is_fp8=buffers.codec == FP8_E4M3_CODEC,
+            scale=scale,
+            k_scale=buffers.k_scale,
+            v_scale=buffers.v_scale,
+            sinks=sinks,
+        )
     ):
+        return
+    if segments(kv_lengths):
         return
     batch, heads = int(q.shape[0]), int(q.shape[1])
     po, pm, pl, cnt = _splitkv_workspace(q.device, batch, heads, buffers.head_dim, num_splits)
@@ -461,8 +574,13 @@ def graph_metadata(
     device: torch.device,
     *,
     num_splits: int | None = None,
+    share_prefixes: bool = False,
 ) -> AttentionMetadata:
-    """Allocate fixed decode graph metadata; slot_mapping & positions are built on GPU."""
+    """Allocate fixed decode graph metadata; slot_mapping & positions are built on GPU.
+
+    With ``share_prefixes``, a graph for enough requests can read the tokens they have in common
+    once; which of them do is part of what :func:`update_graph_metadata` writes.
+    """
     if num_requests < 1 or max_blocks < 1 or block_size < 1:
         raise BackendError("cuda.attention.graph_metadata: dimensions must be positive")
     target = torch.device(device)
@@ -474,7 +592,12 @@ def graph_metadata(
             (num_requests, max_blocks), dtype=torch.int32, pin_memory=pinned
         ),
         num_splits=max(1, min(resolved_splits, _MAX_SPLITS)),
+        shared=SharedTokens.allocate(num_requests, target)
+        if share_prefixes and num_requests >= MIN_REQUESTS
+        else None,
     )
+    if staging.shared is not None:
+        staging.shared.places[0] = -1
     return AttentionMetadata(
         mode=ForwardMode.DECODE,
         block_size=block_size,
@@ -502,6 +625,8 @@ def update_graph_metadata(
     staging.block_table_host.copy_(block_rows)
     meta.kv_lengths.copy_(staging.kv_lengths_host, non_blocking=True)
     meta.block_table.copy_(staging.block_table_host, non_blocking=True)
+    if staging.shared is not None:
+        staging.shared.update(staging.kv_lengths_host, staging.block_table_host, meta.block_size)
     build_decode_metadata_gpu(
         meta.kv_lengths,
         meta.block_table,

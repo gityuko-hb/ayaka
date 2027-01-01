@@ -22,6 +22,7 @@ This module imports torch. Import it through ``ayaka.execution``, which loads it
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -81,6 +82,8 @@ class InputBuilder:
         max_rows: Most rows (tokens) one step can have.
         device: The device the model runs on.
         has_linear_attention: Whether the model uses recurrent state slots.
+        share_prefixes: Ask the attention backend to read the tokens that decoding requests have in
+            common once (``DeviceConfig.share_prefix_reads``).
     """
 
     def __init__(
@@ -92,11 +95,15 @@ class InputBuilder:
         max_rows: int,
         device: torch.device | str,
         has_linear_attention: bool = False,
+        share_prefixes: bool = False,
     ) -> None:
         target = torch.device(device)
         self._target = target
         self._attention = attention
         self._plan_with_mirrors = getattr(attention, "plan_with_mirrors", None)
+        self.share_prefixes = share_prefixes
+        if share_prefixes and self._plan_with_mirrors is not None:
+            self._plan_with_mirrors = partial(self._plan_with_mirrors, share_prefixes=True)
         self._table = table
         self._num_groups = table.num_groups
         self._block_size = block_size

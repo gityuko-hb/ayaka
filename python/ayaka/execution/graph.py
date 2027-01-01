@@ -46,6 +46,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -446,6 +447,9 @@ class GraphRunner:
         """
         attention = self._model.ops.attention
         builder = self._builder
+        decode_metadata: Callable[..., AttentionMetadata] = attention.graph_metadata
+        if builder.share_prefixes:
+            decode_metadata = partial(decode_metadata, share_prefixes=True)
         results: list[CapturedBucket] = []
         self._pool = torch.cuda.graph_pool_handle()
         kept_buckets: list[int] = []
@@ -455,9 +459,7 @@ class GraphRunner:
             before = torch.cuda.memory_reserved(self._device)
             try:
                 metas = tuple(
-                    attention.graph_metadata(
-                        bucket, builder.max_blocks, builder.block_size, self._device
-                    )
+                    decode_metadata(bucket, builder.max_blocks, builder.block_size, self._device)
                     for _ in range(builder.num_groups)
                 )
                 self._meta[bucket] = metas

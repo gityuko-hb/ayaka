@@ -412,6 +412,22 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         ]
         lib.ayaka_paged_ragged_attention_ex.restype = c_i32
 
+    if hasattr(lib, "ayaka_paged_decode_shared"):
+        lib.ayaka_paged_decode_shared_workspace_bytes.argtypes = [
+            *[c_i32] * 6,
+            ctypes.POINTER(ctypes.c_int64),
+        ]
+        lib.ayaka_paged_decode_shared_workspace_bytes.restype = ctypes.c_int64
+        lib.ayaka_paged_decode_shared.argtypes = [
+            *[c_vp] * 8,
+            *[c_i32] * 9,
+            *[c_f32] * 3,
+            c_vp,
+            ctypes.c_int64,
+            c_vp,
+        ]
+        lib.ayaka_paged_decode_shared.restype = c_i32
+
     lib.ayaka_build_decode_metadata_gpu.argtypes = [
         c_vp,
         c_vp,
@@ -1773,6 +1789,74 @@ def paged_decode_segments(
         return False
     if rc != 0:
         raise BackendError(f"ayaka_paged_decode_segments failed with status {rc}")
+    return True
+
+
+def has_shared_decode() -> bool:
+    """Whether decode attention can read the common tokens of several requests once."""
+    lib = _load_library()
+    return lib is not None and hasattr(lib, "ayaka_paged_decode_shared")
+
+
+def paged_decode_shared(
+    q: Tensor,
+    k_cache: Tensor,
+    v_cache: Tensor,
+    block_table: Tensor,
+    kv_lengths: Tensor,
+    groups: Tensor,
+    out: Tensor,
+    *,
+    block_size: int,
+    layout: KVLayoutKind,
+    is_fp8: bool,
+    scale: float,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    sinks: Tensor | None = None,
+) -> bool:
+    """Attend the rows that ``groups`` names, one per request, and leave the others alone.
+
+    ``groups`` is what :func:`~ayaka.ops.backends.cuda._shared_prefix.shared_places` returns.
+
+    Returns:
+        ``False``, with nothing done, if the library or the kernel does not cover these inputs.
+    """
+    lib = _require_lib()
+    if not hasattr(lib, "ayaka_paged_decode_shared"):
+        return False
+    batch, num_heads, head_dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
+    num_kv_heads = int(k_cache.shape[2] if layout is KVLayoutKind.NHD else k_cache.shape[1])
+    stream = _current_stream_ptr(q)
+    shape = (num_heads, num_kv_heads, head_dim, int(block_size))
+    scratch = _ragged_scratch(lib.ayaka_paged_decode_shared_workspace_bytes, stream, q, *shape)
+    rc = int(
+        lib.ayaka_paged_decode_shared(
+            q.data_ptr(),
+            k_cache.data_ptr(),
+            v_cache.data_ptr(),
+            block_table.data_ptr(),
+            kv_lengths.data_ptr(),
+            groups.data_ptr(),
+            None if sinks is None else sinks.data_ptr(),
+            out.data_ptr(),
+            batch,
+            *shape,
+            int(block_table.shape[1]),
+            _LAYOUT_NHD if layout is KVLayoutKind.NHD else _LAYOUT_HND,
+            _dtype_code(q),
+            int(is_fp8),
+            float(scale),
+            float(k_scale),
+            float(v_scale),
+            *scratch,
+            stream,
+        )
+    )
+    if rc == _UNSUPPORTED:
+        return False
+    if rc != 0:
+        raise BackendError(f"ayaka_paged_decode_shared failed with status {rc}")
     return True
 
 
