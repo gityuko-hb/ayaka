@@ -41,12 +41,14 @@ __all__ = [
     "library_versions",
     "max_running",
     "pruned_head_bytes",
+    "pruned_head_raw_bytes",
     "reject_shared_prefix_reads",
     "release_cached_device_memory",
     "resolve_kv_codec",
     "resolve_serving_model_config",
     "rotary_buffer_bytes",
     "should_offload_embed_to_host",
+    "should_offload_pruned_head_to_host",
     "tokenizer_service",
     "weights_bytes",
 ]
@@ -372,6 +374,51 @@ def should_offload_embed_to_host(model: CausalLM, config: EngineConfig) -> bool:
 def weights_bytes(model: CausalLM) -> int:
     """Bytes of the model's parameters, a shared (tied) tensor counted once."""
     return sum(parameter.numel() * parameter.element_size() for parameter in model.parameters())
+
+
+def should_offload_pruned_head_to_host(
+    model: CausalLM,
+    config: EngineConfig,
+    *,
+    weights_spill: bool = False,
+) -> bool:
+    """Whether an untied output head should offload to pinned Host-UVA RAM for ``pruned_head``.
+
+    When ``host_memory.offload_head_to_host`` is ``None`` (auto), offload only when VRAM is under
+    weight pressure: explicit paged/fractionated experts, or ``weight_placement="auto"`` when
+    movable weights would otherwise spill to host memory (``weights_spill=True``).
+    """
+    if not config.device.pruned_head or config.device.device_type != "cuda":
+        return False
+    if model.config.tie_word_embeddings:
+        return False
+    pref = config.host_memory.offload_head_to_host
+    if pref is not None:
+        return pref
+    host_cfg = config.host_memory
+    if host_cfg.paged_expert_slots > 0 or host_cfg.mlp_vram_fraction < 1.0:
+        return True
+    return host_cfg.places_weights and weights_spill
+
+
+def pruned_head_raw_bytes(
+    model: CausalLM,
+    config: EngineConfig,
+    *,
+    weights_spill: bool = False,
+) -> int:
+    """Raw output-head tensor bytes freed on the device when Host-UVA head offload runs."""
+    if not should_offload_pruned_head_to_host(model, config, weights_spill=weights_spill):
+        return 0
+    desc = model.pruned_head_descriptor()
+    if desc is None:
+        return 0
+    total = int(desc.weight.numel() * desc.weight.element_size())
+    if desc.scales is not None:
+        total += int(desc.scales.numel() * desc.scales.element_size())
+    if desc.zeros is not None:
+        total += int(desc.zeros.numel() * desc.zeros.element_size())
+    return total
 
 
 def pruned_head_bytes(model: CausalLM, config: EngineConfig) -> int:

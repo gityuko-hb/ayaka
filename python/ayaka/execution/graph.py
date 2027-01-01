@@ -190,6 +190,8 @@ logger = logging.getLogger(__name__)
 
 #: Eager runs before a capture: the first may set kernels up or allocate, the second must not.
 _WARMUP_RUNS = 2
+#: Minimum ``[bucket, vocab]`` logit bytes before CUDA graph buckets switch to Vocab-Tiled merge.
+_VOCAB_TILED_MIN_LOGIT_BYTES = 4 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,7 +311,7 @@ class GraphRunner:
         self._verify_meta: dict[int, AttentionMetadata] = {}
         # (bucket, greedy, masked)
         self._graphs: dict[tuple[int, bool, bool], torch.cuda.CUDAGraph | SplitGraph] = {}
-        # (bucket, masked) for exact top_k <= 64 via PrunedHead v3 (bucket <= 4 only)
+        # (bucket, masked) for exact top_k <= 64 via PrunedHead / Vocab-Tiled merge
         self._pruned_topk_graphs: dict[tuple[int, bool], torch.cuda.CUDAGraph | SplitGraph] = {}
         # Paged experts: the host stages the routed ones between the graphs of a step.
         self._paged = paged_experts(model)
@@ -483,7 +485,10 @@ class GraphRunner:
                         * pruned_head.vocab_size
                         * self._model.compute_dtype.torch_dtype.itemsize
                     )
-                    if kernels.has_vocab_tiled_head() and logit_bytes >= 16 * 1024 * 1024:
+                    if (
+                        kernels.has_vocab_tiled_head()
+                        and logit_bytes >= _VOCAB_TILED_MIN_LOGIT_BYTES
+                    ):
                         pruned_head.ensure_vocab_tiled(
                             bucket,
                             dtype=self._model.compute_dtype.torch_dtype,
@@ -537,6 +542,32 @@ class GraphRunner:
                     self._device,
                 )
                 self._verify_meta[vbucket] = vmeta
+                pruned_head = self._model.pruned_head
+                if pruned_head is not None:
+                    if vbucket <= 4:
+                        try:
+                            pruned_head.ensure_batch(vbucket, sampling=True)
+                        except Exception:
+                            logger.debug(
+                                "skipping PrunedHead batch setup for verify bucket %d", vbucket
+                            )
+                    else:
+                        from ayaka.ops.backends.cuda import kernels
+
+                        v_logit_bytes = (
+                            vbucket
+                            * pruned_head.vocab_size
+                            * self._model.compute_dtype.torch_dtype.itemsize
+                        )
+                        if (
+                            kernels.has_vocab_tiled_head()
+                            and v_logit_bytes >= _VOCAB_TILED_MIN_LOGIT_BYTES
+                        ):
+                            pruned_head.ensure_vocab_tiled(
+                                vbucket,
+                                dtype=self._model.compute_dtype.torch_dtype,
+                                sampling=True,
+                            )
                 for greedy in (True, False):
                     self._verify_graphs[vbucket, greedy] = self._capture_verify(
                         vbucket, greedy, vmeta
@@ -594,10 +625,31 @@ class GraphRunner:
             input_embeds=self._graph_embeds[:bucket] if self._graph_embeds is not None else None,
         )
 
+        pruned = self._model.pruned_head
+        use_pruned_verify_greedy = (
+            pruned is not None and greedy and bucket <= 4 and pruned.max_batch >= bucket
+        )
+        use_vt_verify_greedy = False
+        if pruned is not None and greedy and bucket > 4:
+            from ayaka.ops.backends.cuda import kernels
+
+            v_logit_bytes = (
+                bucket * pruned.vocab_size * self._model.compute_dtype.torch_dtype.itemsize
+            )
+            use_vt_verify_greedy = (
+                kernels.has_vocab_tiled_head() and v_logit_bytes >= _VOCAB_TILED_MIN_LOGIT_BYTES
+            )
+
         def body() -> None:
             hidden = self._model(tokens, context)
             if self._hidden_buf is not None:
                 self._hidden_buf[:bucket].copy_(hidden)
+            if use_pruned_verify_greedy and pruned is not None:
+                pruned.argmax(hidden, sampled)
+                return
+            if use_vt_verify_greedy and pruned is not None:
+                pruned.vocab_tiled_argmax(hidden, sampled)
+                return
             logits = self._model.compute_logits(hidden)
             self._sampler.sample(logits, batch, sampled, None)
 
@@ -679,7 +731,6 @@ class GraphRunner:
             and (bucket == 1 or (bucket <= 4 and pruned.max_batch >= bucket))
             and (not masked or pruned.max_batch >= bucket)
         )
-        # Fallback for legacy v2 builds where masked / B > 1 are unavailable.
         if use_pruned_greedy and pruned is not None and (masked or bucket > 1):
             from ayaka.ops.backends.cuda import kernels
 
@@ -692,7 +743,9 @@ class GraphRunner:
             logit_bytes = (
                 bucket * pruned.vocab_size * self._model.compute_dtype.torch_dtype.itemsize
             )
-            use_vt_bucket = kernels.has_vocab_tiled_head() and logit_bytes >= 16 * 1024 * 1024
+            use_vt_bucket = (
+                kernels.has_vocab_tiled_head() and logit_bytes >= _VOCAB_TILED_MIN_LOGIT_BYTES
+            )
         pruned_topk = pruned if (use_pruned_topk and pruned is not None and bucket <= 4) else None
         vt_topk = pruned if (use_pruned_topk and pruned is not None and use_vt_bucket) else None
         sampling_ops = self._model.ops.sampling

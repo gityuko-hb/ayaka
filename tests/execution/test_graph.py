@@ -656,3 +656,78 @@ def test_runner_eager_high_batch_pruned_head_matches_dense(dtype: DType) -> None
         assert results[1] == results[0], (
             f"runner eager B=10 mismatch for mode={label} dtype={dtype}"
         )
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [DType.BF16, DType.FP32])
+def test_pruned_head_verify_graph_and_cuda_sampling_parity(dtype: DType) -> None:
+    """Speculative VERIFY graphs with PrunedHead + CudaSamplingOps match eager verify bit-exact."""
+    from adversarial_proposers import RandomProposer
+    from ayaka.configs.speculative import SpeculativeConfig
+    from ayaka.execution.runner import ModelRunner
+    from ayaka.ops.backends.cuda.sampling import CudaSamplingOps
+    from ayaka.speculative.policy import FixedController
+
+    def run_verify_workload(
+        *, use_pruned_graph: bool, greedy_only: bool
+    ) -> tuple[dict[str, list[TokenId]], int]:
+        stack = _gpu_stack(("cuda", "torch"), dtype, cuda_graph=use_pruned_graph)
+        assert isinstance(stack.model.ops.sampling, CudaSamplingOps)
+        if use_pruned_graph:
+            stack.model.build_pruned_head()
+            assert stack.model.pruned_head is not None
+        runner = ModelRunner(
+            stack.model,
+            [stack.pool],
+            stack.kv.table,
+            max_rows=32,
+            device="cuda",
+            speculative=SpeculativeConfig(
+                enabled=True, max_draft_tokens=3, controller="fixed", fixed_k=3
+            ),
+            proposer=RandomProposer(stack.config.vocab_size, seed=7),
+            controller=FixedController(3),
+        )
+        if use_pruned_graph:
+            runner.capture_graphs((1, 2, 4), verify_buckets=(4, 8))
+            assert runner.graph is not None
+            assert runner.graph.verify_buckets == (4, 8)
+        req_g = _request("g1", _prompt(1, 6), max_tokens=8)
+        stack.scheduler.add_request(req_g)
+        runner.admit_speculative(req_g.request_id, req_g.prompt_token_ids, sampling=req_g.sampling)
+        emitted: dict[str, list[TokenId]] = {"g1": []}
+        if not greedy_only:
+            req_s = _request(
+                "s1",
+                _prompt(2, 6),
+                max_tokens=8,
+                temperature=0.85,
+                top_k=0,
+                top_p=0.9,
+                seed=42,
+            )
+            stack.scheduler.add_request(req_s)
+            runner.admit_speculative(
+                req_s.request_id, req_s.prompt_token_ids, sampling=req_s.sampling
+            )
+            emitted["s1"] = []
+        while (step := stack.scheduler.schedule(runner.plan_lookahead())) is not None:
+            output = runner.execute(step)
+            stack.scheduler.update(output)
+            for ev in stack.scheduler.take_events():
+                emitted[ev.request_id].extend(ev.token_ids)
+                if ev.finished:
+                    runner.release_speculative(ev.request_id)
+                elif ev.token_ids:
+                    runner.commit_speculative(ev.request_id, ev.token_ids)
+        stack.kv.check_integrity()
+        replays = 0 if runner.graph is None else runner.graph.verify_replays
+        return emitted, replays
+
+    for greedy_only in (True, False):
+        eager_out, _ = run_verify_workload(use_pruned_graph=False, greedy_only=greedy_only)
+        graph_out, verify_replays = run_verify_workload(
+            use_pruned_graph=True, greedy_only=greedy_only
+        )
+        assert verify_replays > 0
+        assert graph_out == eager_out

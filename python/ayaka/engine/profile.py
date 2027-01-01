@@ -77,6 +77,7 @@ __all__ = [
     "measure_startup",
     "profile_directory",
     "profile_save_issues",
+    "pruned_head_cache_directory",
     "reconcile",
     "save_profile",
     "should_save_profile",
@@ -262,6 +263,14 @@ def profile_directory() -> Path:
         return Path(root).expanduser() / "profiles"
     base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
     return Path(base) / "ayaka" / "profiles"
+
+
+def pruned_head_cache_directory() -> Path:
+    """Where 4-bit pruned-head indexes are cached: ``$AYAKA_CACHE_DIR/pruned_head``.
+
+    ``XDG_CACHE_HOME`` replaces ``~/.cache`` when it is set.
+    """
+    return profile_directory().parent / "pruned_head"
 
 
 def load_profile(key: ProfileKey, directory: Path | None = None) -> StartupProfile | None:

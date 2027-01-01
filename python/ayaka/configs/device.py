@@ -56,12 +56,14 @@ class DeviceConfig(ConfigMixin):
             :class:`~ayaka.engine.profile.StartupProfile` exists on disk.
         piecewise_graph: Capture dense Llama and Qwen2 prefill/mixed MLP segments on CUDA.
         sphere_blocks: Optional sparse sealed-block budget per query on CUDA (0 disables).
-        pruned_head: Find the token of a greedy decode step of one request with a 4-bit index of
-            the output head, and read in full only the rows that could win
-            (:class:`~ayaka.layers.embedding.PrunedHead`). The tokens stay the same. The index
-            takes a little more than a quarter of a BF16 head on the device. It needs CUDA graphs
-            with a bucket of 1, a BF16 head and logits that are the plain product with it. Batches,
-            sampled steps and verify windows of drafts still read the whole head.
+        pruned_head: Index the output head in 4 bits and verify in full only the vocabulary rows
+            that can win (:class:`~ayaka.layers.embedding.PrunedHead`). The tokens stay exact across
+            eager steps, CUDA graphs, and speculative verify windows for greedy, ``top_k <= 64``,
+            exact ``min_p``, structured token bitmasks, and softcapped or quantized heads. The index
+            takes a little more than a quarter of a BF16 head on the device and caches on disk
+            under ``$AYAKA_CACHE_DIR/pruned_head``; when weight offloading is active on an untied
+            head, the raw head automatically offloads to pinned Host-UVA RAM. Needs a CUDA device
+            and the native CUDA kernels.
         rope_table: Keep the cosines and sines of every position the model serves on the device:
             four bytes for each rotated channel, 512 MiB for 1M positions of 128 channels. When
             off, each step computes those of its own positions, with the same bits.
@@ -77,8 +79,8 @@ class DeviceConfig(ConfigMixin):
         ValueError: If ``backends`` or ``graph_buckets`` is malformed.
         ConfigError: ``INVALID_DEVICE`` for an unknown device string,
             ``INVALID_CHOICE`` for a dtype outside the compute dtypes or an unknown
-            ``vision_load`` mode, ``GRAPH_NEEDS_CUDA`` when ``cuda_graph`` is set on the CPU or
-            ``pruned_head`` has no decode graph of one request to run in.
+            ``vision_load`` mode, ``GRAPH_NEEDS_CUDA`` when ``cuda_graph`` or ``pruned_head`` is
+            set on the CPU.
     """
 
     device: str = "cpu"
@@ -146,12 +148,11 @@ class DeviceConfig(ConfigMixin):
         require_bool(self.pruned_head, "device.pruned_head")
         require_bool(self.share_prefix_reads, "device.share_prefix_reads")
         require_bool(self.rope_table, "device.rope_table")
-        if self.pruned_head and not (self.uses_cuda_graph and 1 in self.graph_buckets):
+        if self.pruned_head and self.device_type != "cuda":
             raise ConfigError(
                 "device.pruned_head",
                 "GRAPH_NEEDS_CUDA",
-                "the pruned head runs in the decode graph of one request: it needs a CUDA device, "
-                "CUDA graphs and a graph bucket of 1",
+                f"pruned_head needs a CUDA device, got {self.device!r}",
             )
         if self.cuda_graph and self.device_type != "cuda":
             raise ConfigError(

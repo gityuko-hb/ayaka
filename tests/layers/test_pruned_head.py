@@ -10,9 +10,15 @@ torch: Any = pytest.importorskip("torch")
 
 from ayaka.configs.device import DeviceConfig  # noqa: E402
 from ayaka.configs.engine import EngineConfig  # noqa: E402
+from ayaka.configs.host_memory import HostMemoryConfig  # noqa: E402
 from ayaka.configs.model_source import ModelSourceConfig  # noqa: E402
 from ayaka.core.errors import ConfigError, UnsupportedFeatureError  # noqa: E402
-from ayaka.engine._plan_helpers import pruned_head_bytes  # noqa: E402
+from ayaka.engine._plan_helpers import (  # noqa: E402
+    pruned_head_bytes,
+    pruned_head_raw_bytes,
+    should_offload_pruned_head_to_host,
+)
+from ayaka.engine.profile import pruned_head_cache_directory  # noqa: E402
 from ayaka.entrypoints.cli._flags import build_parser  # noqa: E402
 from ayaka.layers.embedding.pruned import PrunedHead, PrunedHeadDescriptor  # noqa: E402
 from ayaka.layers.embedding.token import LMHead  # noqa: E402
@@ -22,6 +28,7 @@ from ayaka.models.gpt2 import GPT2LMHeadModel  # noqa: E402
 from ayaka.models.llama import LlamaForCausalLM  # noqa: E402
 from ayaka.ops.backend import load_backend  # noqa: E402
 from ayaka.ops.backends.cuda import kernels  # noqa: E402
+from ayaka.ops.backends.cuda.sampling import CudaSamplingOps  # noqa: E402
 from ayaka.ops.sampling import DrawStream  # noqa: E402
 from ayaka.sampling.batch import SamplingBatch  # noqa: E402
 from ayaka.utils.dtypes import DType  # noqa: E402
@@ -187,19 +194,76 @@ def test_what_can_be_indexed() -> None:
 
 
 @pytest.mark.unit
-def test_the_flag_needs_cuda_graphs_with_a_bucket_of_one() -> None:
+def test_pruned_head_flag_accepts_eager_and_multi_bucket_cuda() -> None:
     assert build_parser().parse_args(["run", "m"]).pruned_head is False
     assert build_parser().parse_args(["run", "m", "--pruned-head"]).pruned_head is True
     assert DeviceConfig(device="cuda", pruned_head=True).pruned_head
-    refused: tuple[dict[str, Any], ...] = (
-        {"device": "cpu"},
-        {"device": "cuda", "cuda_graph": False},
-        {"device": "cuda", "graph_buckets": (2, 4)},
+    assert DeviceConfig(device="cuda", cuda_graph=False, pruned_head=True).pruned_head
+    assert DeviceConfig(device="cuda", graph_buckets=(2, 4), pruned_head=True).pruned_head
+    with pytest.raises(ConfigError) as caught:
+        DeviceConfig(device="cpu", pruned_head=True)
+    assert caught.value.path == "device.pruned_head"
+
+
+@pytest.mark.unit
+def test_pruned_head_auto_host_offload_and_cache_dir_helpers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    """Auto Host-UVA offload triggers on untied heads when memory offload/placement is active."""
+    monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path))
+    assert pruned_head_cache_directory() == tmp_path / "pruned_head"
+
+    ops = load_backend(("torch",), device="cpu", dtype=DType.FP32)
+    untied = LlamaForCausalLM(
+        llama_config(hidden_size=64, tie_word_embeddings=False),
+        ops=ops,
+        dtype=DType.BF16,
+        device="meta",
     )
-    for options in refused:
-        with pytest.raises(ConfigError) as caught:
-            DeviceConfig(pruned_head=True, **options)
-        assert caught.value.path == "device.pruned_head"
+    tied = LlamaForCausalLM(
+        llama_config(hidden_size=64, tie_word_embeddings=True),
+        ops=ops,
+        dtype=DType.BF16,
+        device="meta",
+    )
+    dev = DeviceConfig(device="cuda", dtype=DType.BF16, pruned_head=True)
+    plain = EngineConfig(source=ModelSourceConfig("m"), device=dev)
+    assert not should_offload_pruned_head_to_host(untied, plain)
+    assert pruned_head_raw_bytes(untied, plain) == 0
+
+    auto_place = EngineConfig(
+        source=ModelSourceConfig("m"),
+        device=dev,
+        host_memory=HostMemoryConfig(weight_placement="auto"),
+    )
+    assert not should_offload_pruned_head_to_host(untied, auto_place, weights_spill=False)
+    assert pruned_head_raw_bytes(untied, auto_place, weights_spill=False) == 0
+    assert should_offload_pruned_head_to_host(untied, auto_place, weights_spill=True)
+    assert (
+        pruned_head_raw_bytes(untied, auto_place, weights_spill=True)
+        == untied.lm_head.weight.nbytes
+    )
+    assert not should_offload_pruned_head_to_host(tied, auto_place, weights_spill=True)
+
+    for hm in (
+        HostMemoryConfig(paged_expert_slots=8),
+        HostMemoryConfig(mlp_vram_fraction=0.5),
+        HostMemoryConfig(offload_head_to_host=True),
+    ):
+        cfg = EngineConfig(source=ModelSourceConfig("m"), device=dev, host_memory=hm)
+        assert should_offload_pruned_head_to_host(untied, cfg)
+        assert pruned_head_raw_bytes(untied, cfg) == untied.lm_head.weight.nbytes
+        assert not should_offload_pruned_head_to_host(tied, cfg)
+        assert pruned_head_raw_bytes(tied, cfg) == 0
+
+    opt_out = EngineConfig(
+        source=ModelSourceConfig("m"),
+        device=dev,
+        host_memory=HostMemoryConfig(weight_placement="auto", offload_head_to_host=False),
+    )
+    assert not should_offload_pruned_head_to_host(untied, opt_out)
+    assert not should_offload_pruned_head_to_host(untied, opt_out, weights_spill=True)
+    assert pruned_head_raw_bytes(untied, opt_out, weights_spill=True) == 0
 
 
 @pytest.mark.unit
@@ -1233,3 +1297,87 @@ def test_pruned_head_tp_4byte_max_sync_and_sharded_argmax() -> None:
     assert torch.equal(best_vals, tau_global)
     assert best_ids.tolist() == ref.tolist()
     assert int(best_ids[0].item()) == 1029
+
+
+@pytest.mark.gpu
+def test_pruned_head_with_cuda_sampling_ops_and_linear_f32() -> None:
+    """PrunedHead full-spectrum sampling composes bit-exact with CudaSamplingOps and linear_f32."""
+    ops = load_backend(("cuda", "torch"), device="cuda", dtype=DType.BF16, cuda_graph=True)
+    assert isinstance(ops.sampling, CudaSamplingOps)
+    assert ops.sampling.streams_without_sort
+    assert callable(kernels.linear_f32)
+
+    vocab, dim = 4099, 256
+    head_bf16, _ = _head(vocab, dim, seed=1300)
+    idx_bf16 = PrunedHead(head_bf16, use_rht=True, max_batch=4)
+
+    for batch in (1, 4, 16):
+        h = _batched_queries(head_bf16, batch, seed=1310 + batch)
+        dense = torch.nn.functional.linear(h, head_bf16)
+        u = torch.empty(batch, dtype=torch.float32, device="cuda")
+
+        # 1. top_k <= 64 via CudaSamplingOps zero-sort histogram
+        sb_k = SamplingBatch(
+            seeds=torch.arange(1, batch + 1, dtype=torch.int64, device="cuda"),
+            positions=torch.arange(7, 7 + batch, dtype=torch.int64, device="cuda"),
+            sequences=torch.zeros(batch, dtype=torch.int32, device="cuda"),
+            temperature=torch.full((batch,), 0.8, dtype=torch.float32, device="cuda"),
+            top_k=torch.full((batch,), 32, dtype=torch.int32, device="cuda"),
+            top_p=torch.full((batch,), 0.9, dtype=torch.float32, device="cuda"),
+            min_p=torch.full((batch,), 0.05, dtype=torch.float32, device="cuda"),
+            all_greedy=False,
+        )
+        ops.sampling.uniform(sb_k.seeds, sb_k.positions, sb_k.sequences, u, stream=DrawStream.PICK)
+        ref_k = torch.empty(batch, dtype=torch.int64, device="cuda")
+        ops.sampling.sample(dense, sb_k.temperature, sb_k.top_k, sb_k.top_p, sb_k.min_p, u, ref_k)
+        out_k = torch.empty(batch, dtype=torch.int64, device="cuda")
+        idx_bf16.sample_topk(h, sb_k, out_k, sampling_ops=ops.sampling, k=32)
+        assert out_k.tolist() == ref_k.tolist()
+
+        # 2. exact min_p via CudaSamplingOps zero-sort histogram
+        sb_m = SamplingBatch(
+            seeds=sb_k.seeds,
+            positions=sb_k.positions,
+            sequences=sb_k.sequences,
+            temperature=torch.full((batch,), 0.8, dtype=torch.float32, device="cuda"),
+            top_k=torch.zeros(batch, dtype=torch.int32, device="cuda"),
+            top_p=torch.ones(batch, dtype=torch.float32, device="cuda"),
+            min_p=torch.full((batch,), 0.05, dtype=torch.float32, device="cuda"),
+            all_greedy=False,
+        )
+        ops.sampling.uniform(sb_m.seeds, sb_m.positions, sb_m.sequences, u, stream=DrawStream.PICK)
+        ref_m = torch.empty(batch, dtype=torch.int64, device="cuda")
+        ops.sampling.sample(dense, sb_m.temperature, sb_m.top_k, sb_m.top_p, sb_m.min_p, u, ref_m)
+        out_m = torch.empty(batch, dtype=torch.int64, device="cuda")
+        assert idx_bf16.sample_minp(h, sb_m, out_m, sampling_ops=ops.sampling, fallback=True)
+        assert out_m.tolist() == ref_m.tolist()
+
+        # 3. unconstrained top_p-only via dense_chunked_sample + CudaSamplingOps zero-sort histogram
+        sb_p = SamplingBatch(
+            seeds=sb_k.seeds,
+            positions=sb_k.positions,
+            sequences=sb_k.sequences,
+            temperature=torch.full((batch,), 0.9, dtype=torch.float32, device="cuda"),
+            top_k=torch.zeros(batch, dtype=torch.int32, device="cuda"),
+            top_p=torch.full((batch,), 0.92, dtype=torch.float32, device="cuda"),
+            min_p=torch.zeros(batch, dtype=torch.float32, device="cuda"),
+            all_greedy=False,
+        )
+        ops.sampling.uniform(sb_p.seeds, sb_p.positions, sb_p.sequences, u, stream=DrawStream.PICK)
+        ref_p = torch.empty(batch, dtype=torch.int64, device="cuda")
+        ops.sampling.sample(dense, sb_p.temperature, sb_p.top_k, sb_p.top_p, sb_p.min_p, u, ref_p)
+        out_p = torch.empty(batch, dtype=torch.int64, device="cuda")
+        idx_bf16.dense_chunked_sample(h, sb_p, out_p, sampling_ops=ops.sampling)
+        assert out_p.tolist() == ref_p.tolist()
+
+    # 4. FP32 Vocab-Tiled & Stage 5 match ayaka_linear_f32 bit-for-bit
+    head_f32 = head_bf16.float().contiguous()
+    h_f32 = _batched_queries(head_f32, 8, seed=1350)
+    idx_f32 = PrunedHead(head_f32, use_rht=True, max_batch=4)
+    dense_f32 = torch.empty((8, vocab), dtype=torch.float32, device="cuda")
+    assert kernels.linear_f32(h_f32, head_f32, None, dense_f32)
+    vt_ids = torch.empty((8, 16), dtype=torch.int64, device="cuda")
+    vt_vals = torch.empty((8, 16), dtype=torch.float32, device="cuda")
+    idx_f32.vocab_tiled_topk(h_f32, 16, vt_ids, vt_vals, tile_vocab=512)
+    for b in range(8):
+        assert torch.equal(vt_vals[b], dense_f32[b, vt_ids[b]])
