@@ -288,15 +288,18 @@ def test_the_decoding_requests_of_a_mixed_step() -> None:
     requests = _requests((1, 0, (prompt,)), (12, 300, (1, 40)), (2, 0, (70,)), shuffled=False)
     layer = _layer(requests)
     rows = np.array([chunk, *[1] * 14], dtype=np.int32)
-    host = tuple(torch.from_numpy(t) for t in (rows, requests.lengths, requests.table))
+    counts, lengths, table = map(torch.from_numpy, (rows, requests.lengths, requests.table))
     meta = attention.plan(
         ForwardMode.MIXED,
-        *(t.cuda() for t in host),
+        counts.cuda(),
+        lengths.cuda(),
+        table.cuda(),
         BLOCK,
-        host_inputs=host,
+        host_inputs=(counts, lengths, table),
         share_prefixes=True,
     )
-    assert int((meta.plan.shared.places[0] >= 0).sum()) == 12
+    plan: Any = meta.plan
+    assert int((plan.shared.places[0] >= 0).sum()) == 12
     q = torch.cat([torch.randn_like(layer.q[:1]).expand(chunk - 1, -1, -1), layer.q])
     out = torch.empty_like(q)
     attention.attend(q, layer.buffers, meta, out, scale=layer.scale)
