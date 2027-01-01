@@ -439,17 +439,23 @@ def test_logits_match_the_model_run_alone(monkeypatch: pytest.MonkeyPatch, tmp_p
         mod, monkeypatch, tmp_path, "--mode", "logits", "--logits-dir", str(out)
     )
     encoded: list[tuple[int, ...]] = []  # the prompt, then its answer
+    flags: list[bool] = []
     encode = mod._text_ids
 
-    def recording(service: Any, text: str) -> tuple[int, ...]:
-        encoded.append(encode(service, text))
+    def recording(service: Any, text: str, *, add_special_tokens: bool = True) -> tuple[int, ...]:
+        flags.append(add_special_tokens)
+        encoded.append(encode(service, text, add_special_tokens=add_special_tokens))
         return encoded[-1]
 
     monkeypatch.setattr(mod, "_text_ids", recording)
     [case] = mod.run_logits_dump(args, tokenizer=tokenizer)["cases"]
     model = load_model(ModelSourceConfig(args.model), DeviceConfig(device="cpu", dtype=DType.FP32))
     question, answer = encoded
+    # Answer continuation must not inject BOS/EOS special tokens.
+    assert flags == [True, False]
+    assert answer == (ord("4"), ord("2"))
     assert case["critical"] == list(range(len(question) - 1, len(question) + len(answer) - 1))
+    assert len(case["critical"]) == 2
     ids = [*question, *answer]
     run = PagedRun(model)
     run.admit(0, 1)
@@ -518,9 +524,94 @@ def test_the_token_that_ends_a_turn_is_no_part_of_the_answer(output: str, answer
     mod = _load_harness()
     prompts = object.__new__(mod._Prompts)
     prompts._service = SimpleNamespace(
-        tokenizer=SimpleNamespace(all_special_tokens=["<|endoftext|>", "<|im_end|>"])
+        tokenizer=SimpleNamespace(all_special_tokens=["", "<|endoftext|>", "<|im_end|>"])
     )
     prompts._renderer = object()
     assert prompts.answer(output) == answer
     prompts._renderer = None  # bare text is scored as it is
     assert prompts.answer(output) == output
+
+
+def test_compare_logit_dumps_rejects_bad_shapes_counts_and_non_finite(tmp_path: Path) -> None:
+    import json
+
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("torch")
+    mod = _load_harness()
+
+    def write_pair(
+        base_arr: Any,
+        cand_arr: Any,
+        *,
+        rows: list[int] | None = None,
+        critical: list[int] | None = None,
+    ) -> tuple[Path, Path]:
+        roots = (tmp_path / "base", tmp_path / "cand")
+        manifest = {
+            "kv_dtype": "float16",
+            "sealkv_tiered": False,
+            "context_len": 4,
+            "cases": [
+                {
+                    "case_id": "demo",
+                    "task_kind": "demo",
+                    "rows": rows if rows is not None else [0, 1],
+                    "critical": critical if critical is not None else [0],
+                }
+            ],
+        }
+        for root, arr in zip(roots, (base_arr, cand_arr), strict=True):
+            root.mkdir(exist_ok=True)
+            (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            np.save(root / "demo.npy", arr)
+        return roots
+
+    # Shape mismatch that NumPy/Torch broadcasting would otherwise accept silently.
+    b_dir, c_dir = write_pair(
+        np.array([[1.0, 0.0], [1.0, 0.0]], dtype=np.float32),
+        np.array([[1.0, 0.0]], dtype=np.float32),
+    )
+    with pytest.raises(ValueError, match="shape mismatch"):
+        mod.compare_logit_dumps(b_dir, c_dir)
+
+    # Wrong dimensionality.
+    b_dir, c_dir = write_pair(
+        np.array([1.0, 0.0], dtype=np.float32),
+        np.array([1.0, 0.0], dtype=np.float32),
+    )
+    with pytest.raises(ValueError, match="2D"):
+        mod.compare_logit_dumps(b_dir, c_dir)
+
+    # Array row count disagrees with manifest.
+    b_dir, c_dir = write_pair(
+        np.array([[1.0, 0.0], [0.5, 0.5], [0.2, 0.8]], dtype=np.float32),
+        np.array([[1.0, 0.0], [0.5, 0.5], [0.2, 0.8]], dtype=np.float32),
+        rows=[0, 1],
+    )
+    with pytest.raises(ValueError, match="manifest lists"):
+        mod.compare_logit_dumps(b_dir, c_dir)
+
+    # Non-finite values must not produce silent NaN metrics.
+    b_dir, c_dir = write_pair(
+        np.array([[1.0, 0.0], [0.5, 0.5]], dtype=np.float32),
+        np.array([[float("nan"), 0.0], [0.5, 0.5]], dtype=np.float32),
+    )
+    with pytest.raises(ValueError, match="non-finite"):
+        mod.compare_logit_dumps(b_dir, c_dir)
+
+
+def test_chunked_kl_matches_full_array_and_rejects_bad_stride() -> None:
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("torch")
+    mod = _load_harness()
+
+    rng = np.random.default_rng(7)
+    a = rng.standard_normal((11, 17)).astype(np.float32)
+    b = rng.standard_normal((11, 17)).astype(np.float32)
+    kl_full, agree_full = mod._kl_rows(a, b, chunk_bytes=1024 * 1024)
+    kl_chunked, agree_chunked = mod._kl_rows(a, b, chunk_bytes=256)
+    np.testing.assert_allclose(kl_chunked, kl_full, atol=1e-12, rtol=1e-12)
+    np.testing.assert_array_equal(agree_chunked, agree_full)
+
+    with pytest.raises(SystemExit):
+        mod._parse_args(["--mode", "logits", "--logits-stride", "0"])

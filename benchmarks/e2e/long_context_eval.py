@@ -1529,11 +1529,11 @@ def answer_of_messages(raw_text: str) -> str:
     return "".join(_TEXT_MESSAGE_RE.findall(raw_text))
 
 
-def _text_ids(service: Any, text: str) -> tuple[int, ...]:
+def _text_ids(service: Any, text: str, *, add_special_tokens: bool = True) -> tuple[int, ...]:
     """Token ids of plain text, which the tokenizer service takes as a :class:`TextInput`."""
     from ayaka.tokenizers.contracts import TextInput
 
-    return tuple(service.encode(TextInput(text)).token_ids)
+    return tuple(service.encode(TextInput(text, add_special_tokens=add_special_tokens)).token_ids)
 
 
 class _Prompts:
@@ -1572,8 +1572,8 @@ class _Prompts:
         if self._renderer is None:
             return output
         text = answer_of_messages(output).rstrip()
-        ends = tuple(self._service.tokenizer.all_special_tokens)
-        while text.endswith(ends):
+        ends = tuple(tok for tok in self._service.tokenizer.all_special_tokens if tok)
+        while ends and text.endswith(ends):
             text = text.removesuffix(next(end for end in ends if text.endswith(end))).rstrip()
         return text
 
@@ -1736,10 +1736,16 @@ def run_logits_dump(args: argparse.Namespace, *, tokenizer: Any = None) -> dict[
     ``--logits-stride``-th is kept. One engine fills the card, so two configurations are compared
     from files (``compare-logits``).
     """
+    import tempfile
+
     import numpy as np
+    from numpy.lib.format import open_memmap
 
     from ayaka.execution import prompt_logprobs
 
+    stride = int(args.logits_stride)
+    if stride < 1:
+        raise ValueError(f"--logits-stride must be at least 1, got {stride}")
     out_dir: Path = args.logits_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     engine = _quality_engine(args, tokenizer=tokenizer)
@@ -1753,82 +1759,152 @@ def run_logits_dump(args: argparse.Namespace, *, tokenizer: Any = None) -> dict[
         )
         prompt_rows = prompt_logprobs._request_logprobs
         manifest: list[dict[str, Any]] = []
-        for case in cases:
-            question = prompts.ids(case.prompt)
-            answer = _text_ids(engine.tokenizer, case.expected_answer)
-            ids = question + answer
-            # Row r predicts token r + 1.
-            critical = set(range(len(question) - 1, len(ids) - 1))
-            keep = sorted(critical | set(range(0, len(ids) - 1, int(args.logits_stride))))
-            rows: list[Any] = []
-            seen = 0
+        with tempfile.TemporaryDirectory(prefix=".logits-stage-", dir=out_dir) as stage_str:
+            stage_dir = Path(stage_str)
+            staged_files: list[str] = []
+            for case in cases:
+                question = prompts.ids(case.prompt)
+                answer = _text_ids(engine.tokenizer, case.expected_answer, add_special_tokens=False)
+                if not question:
+                    raise ValueError(f"{case.case_id}: encoded prompt is empty")
+                if not answer:
+                    raise ValueError(f"{case.case_id}: encoded expected answer is empty")
+                ids = question + answer
+                # Row r predicts token r + 1.
+                critical = set(range(len(question) - 1, len(ids) - 1))
+                keep = sorted(critical | set(range(0, len(ids) - 1, stride)))
+                stage_path = stage_dir / f"{case.case_id}.npy"
+                sink: Any = None
+                written = 0
+                seen = 0
 
-            def recording(
-                model: Any, hidden: Any, keep: list[int] = keep, rows: list[Any] = rows, **kw: Any
-            ) -> Any:
-                """Rows ``seen`` onwards of the prompt; the row a token is drawn from is no part."""
-                nonlocal seen
-                offset, count = kw["offset"], len(kw["targets"])
-                here = [offset + r - seen for r in keep if seen <= r < seen + count]
-                if here:
-                    logits = model.compute_logits(hidden[here])
-                    rows.append(logits[:, : kw["vocab_size"]].float().cpu().numpy())
-                seen += count
-                return prompt_rows(model, hidden, **kw)
+                def recording(
+                    model: Any,
+                    hidden: Any,
+                    keep: list[int] = keep,
+                    stage_path: Path = stage_path,
+                    case_id: str = case.case_id,
+                    **kw: Any,
+                ) -> Any:
+                    """Rows ``seen`` onwards of the prompt; drawn tokens are excluded."""
+                    nonlocal seen, sink, written
+                    offset, count = kw["offset"], len(kw["targets"])
+                    here = [offset + r - seen for r in keep if seen <= r < seen + count]
+                    if here:
+                        vocab_size = int(kw["vocab_size"])
+                        if sink is None:
+                            sink = open_memmap(
+                                stage_path,
+                                mode="w+",
+                                dtype=np.float32,
+                                shape=(len(keep), vocab_size),
+                            )
+                        elif sink.shape[1] != vocab_size:
+                            raise RuntimeError(
+                                f"{case_id}: vocab size changed from {sink.shape[1]} "
+                                f"to {vocab_size}"
+                            )
+                        chunk = (
+                            model.compute_logits(hidden[here])[:, :vocab_size].float().cpu().numpy()
+                        )
+                        end = written + len(chunk)
+                        if end > len(keep):
+                            raise RuntimeError(
+                                f"{case_id}: recorded {end} logit rows, wanted {len(keep)}"
+                            )
+                        sink[written:end] = chunk
+                        written = end
+                    seen += count
+                    return prompt_rows(model, hidden, **kw)
 
-            prompt_logprobs._request_logprobs = recording
-            try:
-                engine.add_request(
-                    GenerateRequest(
-                        request_id=RequestId(case.case_id),
-                        prompt=ids,
-                        prefix_cache=False,
-                        sampling=SamplingParams(temperature=0.0, max_tokens=1, prompt_logprobs=0),
+                prompt_logprobs._request_logprobs = recording
+                try:
+                    engine.add_request(
+                        GenerateRequest(
+                            request_id=RequestId(case.case_id),
+                            prompt=ids,
+                            prefix_cache=False,
+                            sampling=SamplingParams(
+                                temperature=0.0, max_tokens=1, prompt_logprobs=0
+                            ),
+                        )
                     )
+                    while engine.has_unfinished:
+                        for output in engine.step():
+                            if output.error is not None:
+                                raise RuntimeError(f"generation error: {output.error}")
+                finally:
+                    prompt_logprobs._request_logprobs = prompt_rows
+                    if sink is not None:
+                        sink.flush()
+                        del sink
+                if written != len(keep):
+                    raise RuntimeError(f"{case.case_id}: {written} logit rows, wanted {len(keep)}")
+                staged_files.append(f"{case.case_id}.npy")
+                manifest.append(
+                    {
+                        "case_id": case.case_id,
+                        "task_kind": case.task_kind,
+                        "prompt_sha256": hashlib.sha256(np.asarray(ids).tobytes()).hexdigest(),
+                        "rows": keep,
+                        "critical": sorted(critical),
+                    }
                 )
-                while engine.has_unfinished:
-                    for output in engine.step():
-                        if output.error is not None:
-                            raise RuntimeError(f"generation error: {output.error}")
-            finally:
-                prompt_logprobs._request_logprobs = prompt_rows
-            logits = np.concatenate(rows)
-            if len(logits) != len(keep):
-                raise RuntimeError(f"{case.case_id}: {len(logits)} logit rows, wanted {len(keep)}")
-            np.save(out_dir / f"{case.case_id}.npy", logits)
-            manifest.append(
-                {
-                    "case_id": case.case_id,
-                    "task_kind": case.task_kind,
-                    "prompt_sha256": hashlib.sha256(np.asarray(ids).tobytes()).hexdigest(),
-                    "rows": keep,
-                    "critical": sorted(critical),
-                }
-            )
-        report = {
-            "mode": "logits",
-            "environment": _host_env_manifest(),
-            "model": args.model,
-            "context_len": int(args.context_len),
-            "kv_dtype": args.kv_dtype,
-            "sealkv_tiered": args.sealkv_read_mode if args.sealkv_tiered else None,
-            "chat_template": prompts.chat,
-            "cases": manifest,
-        }
-        (out_dir / "manifest.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+            report = {
+                "mode": "logits",
+                "environment": _host_env_manifest(),
+                "model": args.model,
+                "context_len": int(args.context_len),
+                "kv_dtype": args.kv_dtype,
+                "sealkv_tiered": args.sealkv_read_mode if args.sealkv_tiered else None,
+                "chat_template": prompts.chat,
+                "cases": manifest,
+            }
+            stage_manifest = stage_dir / "manifest.json"
+            stage_manifest.write_text(json.dumps(report, indent=2), encoding="utf-8")
+            for name in staged_files:
+                (stage_dir / name).replace(out_dir / name)
+            stage_manifest.replace(out_dir / "manifest.json")
         return report
     finally:
         engine.shutdown()
 
 
-def _kl_rows(baseline: Any, candidate: Any) -> tuple[Any, Any]:
+def _kl_rows(
+    baseline: Any, candidate: Any, *, chunk_bytes: int = 64 * 1024 * 1024
+) -> tuple[Any, Any]:
     """Per row, ``KL(baseline || candidate)`` in nats and whether the top token agrees."""
+    import numpy as np
     import torch
 
-    base = torch.from_numpy(baseline).double().log_softmax(-1)
-    cand = torch.from_numpy(candidate).double().log_softmax(-1)
-    kl = (base.exp() * (base - cand)).sum(-1).clamp_min(0.0)
-    return kl.numpy(), (base.argmax(-1) == cand.argmax(-1)).numpy()
+    if baseline.ndim != 2 or candidate.ndim != 2:
+        raise ValueError(
+            f"expected 2D logit arrays, got baseline {baseline.shape} "
+            f"and candidate {candidate.shape}"
+        )
+    if baseline.shape != candidate.shape:
+        raise ValueError(
+            f"logit shape mismatch: baseline {baseline.shape} vs candidate {candidate.shape}"
+        )
+    rows, vocab = baseline.shape
+    if rows == 0 or vocab == 0:
+        raise ValueError(f"logit arrays must be non-empty, got shape {baseline.shape}")
+
+    chunk_rows = max(1, min(rows, chunk_bytes // max(vocab * 8, 1)))
+    kl_out = np.empty(rows, dtype=np.float64)
+    agree_out = np.empty(rows, dtype=np.bool_)
+    for start in range(0, rows, chunk_rows):
+        stop = min(start + chunk_rows, rows)
+        base_raw = torch.from_numpy(np.array(baseline[start:stop], dtype=np.float64, copy=True))
+        cand_raw = torch.from_numpy(np.array(candidate[start:stop], dtype=np.float64, copy=True))
+        if not bool(torch.isfinite(base_raw).all()) or not bool(torch.isfinite(cand_raw).all()):
+            raise ValueError(f"non-finite logits encountered in rows [{start}, {stop})")
+        base = base_raw.log_softmax(-1)
+        cand = cand_raw.log_softmax(-1)
+        kl = (base.exp() * (base - cand)).sum(-1).clamp_min(0.0)
+        kl_out[start:stop] = kl.numpy()
+        agree_out[start:stop] = (base.argmax(-1) == cand.argmax(-1)).numpy()
+    return kl_out, agree_out
 
 
 def compare_logit_dumps(baseline_dir: Path, candidate_dir: Path) -> dict[str, Any]:
@@ -1841,19 +1917,62 @@ def compare_logit_dumps(baseline_dir: Path, candidate_dir: Path) -> dict[str, An
     )
     if base["cases"] != cand["cases"]:
         raise ValueError("the two directories hold different prompts or rows")
+    if not base["cases"]:
+        raise ValueError("manifest contains no cases")
     parts: dict[str, list[tuple[Any, Any]]] = {"critical": [], "other": []}
     by_task: dict[str, list[Any]] = {}
+    expected_vocab: int | None = None
     for case in base["cases"]:
         name = f"{case['case_id']}.npy"
-        kl, agree = _kl_rows(np.load(baseline_dir / name), np.load(candidate_dir / name))
-        critical = np.isin(np.asarray(case["rows"]), np.asarray(case["critical"]))
+        base_arr = np.load(baseline_dir / name, mmap_mode="r")
+        cand_arr = np.load(candidate_dir / name, mmap_mode="r")
+        try:
+            if base_arr.ndim != 2 or cand_arr.ndim != 2:
+                raise ValueError(
+                    f"{name}: expected 2D logit arrays, got {base_arr.shape} and {cand_arr.shape}"
+                )
+            if base_arr.shape != cand_arr.shape:
+                raise ValueError(
+                    f"{name}: shape mismatch baseline {base_arr.shape} "
+                    f"vs candidate {cand_arr.shape}"
+                )
+            if base_arr.shape[0] != len(case["rows"]):
+                raise ValueError(
+                    f"{name}: array has {base_arr.shape[0]} rows, "
+                    f"manifest lists {len(case['rows'])}"
+                )
+            if base_arr.shape[1] == 0:
+                raise ValueError(f"{name}: vocabulary dimension is empty")
+            if expected_vocab is None:
+                expected_vocab = int(base_arr.shape[1])
+            elif int(base_arr.shape[1]) != expected_vocab:
+                raise ValueError(
+                    f"{name}: vocabulary size {base_arr.shape[1]} "
+                    f"differs from earlier {expected_vocab}"
+                )
+            rows_arr = np.asarray(case["rows"])
+            crit_arr = np.asarray(case["critical"])
+            if not set(crit_arr.tolist()).issubset(set(rows_arr.tolist())):
+                raise ValueError(f"{name}: critical rows are not a subset of recorded rows")
+            kl, agree = _kl_rows(base_arr, cand_arr)
+        finally:
+            del base_arr, cand_arr
+        critical = np.isin(rows_arr, crit_arr)
         parts["critical"].append((kl[critical], agree[critical]))
         parts["other"].append((kl[~critical], agree[~critical]))
         by_task.setdefault(case["task_kind"], []).append(kl[critical])
 
-    def summary(pairs: list[tuple[Any, Any]]) -> dict[str, float]:
-        kl = np.concatenate([k for k, _ in pairs])
-        agree = np.concatenate([a for _, a in pairs])
+    def summary(pairs: list[tuple[Any, Any]]) -> dict[str, float | int]:
+        kl = np.concatenate([k for k, _ in pairs]) if pairs else np.empty(0, dtype=np.float64)
+        agree = np.concatenate([a for _, a in pairs]) if pairs else np.empty(0, dtype=np.bool_)
+        if len(kl) == 0:
+            return {
+                "rows": 0,
+                "mean_kl": 0.0,
+                "p95_kl": 0.0,
+                "max_kl": 0.0,
+                "top1_agreement": 1.0,
+            }
         return {
             "rows": len(kl),
             "mean_kl": float(kl.mean()),
@@ -2113,7 +2232,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--out", type=Path, default=None, help="Output JSON path under benchmarks/results/"
     )
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.logits_stride < 1:
+        p.error("--logits-stride must be at least 1")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
