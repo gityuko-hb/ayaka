@@ -172,6 +172,7 @@ struct ArenaHandle {
     uint64_t reg_slab_bytes = 0;
     uint64_t reg_chunk_bytes = kMaxRegBufChunk;
     HANDLE events[kMaxOverlappedBatch]{};
+    std::mutex submit_mu;  // the ring and the events serve one batch at a time
 };
 
 int32_t submit_overlapped_chunk(
@@ -185,8 +186,11 @@ int32_t submit_overlapped_chunk(
     OVERLAPPED ovs[kMaxOverlappedBatch];
     HANDLE wait_handles[kMaxOverlappedBatch];
     uint32_t pending = 0;
+    uint32_t started = 0;
+    int32_t rc = 0;
 
-    for (uint32_t i = 0; i < n; ++i) {
+    for (; started < n; ++started) {
+        const uint32_t i = started;
         const AyakaIoBatchDesc* d = items[i];
         memset(&ovs[i], 0, sizeof(OVERLAPPED));
         ovs[i].Offset = static_cast<DWORD>(d->arena_offset & 0xFFFFFFFFULL);
@@ -204,27 +208,28 @@ int32_t submit_overlapped_chunk(
         if (!ok) {
             DWORD err = GetLastError();
             if (err != ERROR_IO_PENDING) {
-                return -10;
+                rc = -10;
+                break;
             }
             wait_handles[pending++] = h->events[i];
         }
     }
     if (pending > 0) {
         DWORD w = WaitForMultipleObjects(pending, wait_handles, TRUE, INFINITE);
-        if (w == WAIT_FAILED) {
-            return -11;
+        if (w == WAIT_FAILED && rc == 0) {
+            rc = -11;
         }
     }
-    for (uint32_t i = 0; i < n; ++i) {
+    // Whatever went wrong, the system writes to `ovs` and the buffers until each one has ended.
+    for (uint32_t i = 0; i < started; ++i) {
         DWORD xfer = 0;
         if (!GetOverlappedResult(h->file, &ovs[i], &xfer, TRUE)) {
-            return -12;
-        }
-        if (xfer != items[i]->nbytes) {
-            return -13;
+            if (rc == 0) rc = -12;
+        } else if (xfer != items[i]->nbytes && rc == 0) {
+            rc = -13;
         }
     }
-    return 0;
+    return rc;
 }
 
 int32_t submit_ioring_chunk(
@@ -242,6 +247,8 @@ int32_t submit_ioring_chunk(
         href.Handle.Handle = h->file;
     }
 
+    uint32_t built = 0;
+    int32_t rc = 0;
     for (uint32_t i = 0; i < n; ++i) {
         const AyakaIoBatchDesc* d = items[i];
         IORING_BUFFER_REF_DYN bref{};
@@ -274,22 +281,30 @@ int32_t submit_ioring_chunk(
             hr = api.write_fn(h->ring, href, bref, d->nbytes, d->arena_offset, 0u, i + 1u, 0u);
         }
         if (FAILED(hr)) {
-            return -20;
+            rc = -20;
+            break;
         }
+        ++built;
+    }
+    if (built == 0) {
+        return rc;
     }
     uint32_t submitted = 0;
-    HRESULT hr = api.submit_fn(h->ring, n, INFINITE, &submitted);
+    HRESULT hr = api.submit_fn(h->ring, built, INFINITE, &submitted);
     if (FAILED(hr)) {
         return -21;
     }
-    for (uint32_t done = 0; done < n; ++done) {
+    // Every completion is taken, also after a failure: one left here would answer the next batch.
+    for (uint32_t done = 0; done < built; ++done) {
         IORING_CQE_DYN cqe{};
         hr = api.pop_fn(h->ring, &cqe);
-        if (FAILED(hr) || FAILED(cqe.ResultCode)) {
-            return -22;
+        if (hr != S_OK || cqe.UserData == 0 || cqe.UserData > built || FAILED(cqe.ResultCode)) {
+            if (rc == 0) rc = -22;
+        } else if (cqe.Information != items[cqe.UserData - 1u]->nbytes && rc == 0) {
+            rc = -13;
         }
     }
-    return 0;
+    return rc;
 }
 
 }  // namespace
@@ -596,6 +611,7 @@ AYAKA_API int32_t ayaka_arena_submit_batch(
         }
     }
 
+    std::lock_guard<std::mutex> guard(h->submit_mu);
     uint32_t idx = 0;
     while (idx < count) {
         const bool is_read = (ordered[idx]->op == 0u);
@@ -626,12 +642,12 @@ AYAKA_API int32_t ayaka_arena_submit_batch(
 
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
-#include <atomic>
 
 #if defined(__linux__) && defined(__NR_io_uring_setup) && defined(__has_include)
 #if __has_include(<linux/io_uring.h>)
@@ -644,7 +660,34 @@ namespace {
 
 constexpr uint64_t kPageAlign = 4096ULL;
 
+/* Moves what is left of a transfer after its first `done` bytes, with plain calls.
+ *
+ * A read may stop at any byte, but O_DIRECT only starts at a page, so the page that was cut is
+ * moved again. A call that gets no further than `done` means that the file ends there. */
+int32_t finish_transfer(int fd, const AyakaIoBatchDesc& d, uint64_t done) {
+    uint8_t* buf = static_cast<uint8_t*>(d.host_buf);
+    while (done < d.nbytes) {
+        const uint64_t from = done & ~(kPageAlign - 1ULL);
+        const size_t len = static_cast<size_t>(d.nbytes - from);
+        const off_t at = static_cast<off_t>(d.arena_offset + from);
+        const ssize_t n = (d.op == 0u) ? ::pread(fd, buf + from, len, at)
+                                       : ::pwrite(fd, buf + from, len, at);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -10;
+        }
+        if (from + static_cast<uint64_t>(n) <= done) {
+            return -13;
+        }
+        done = from + static_cast<uint64_t>(n);
+    }
+    return 0;
+}
+
 #ifdef AYAKA_HAS_LINUX_IO_URING
+constexpr uint32_t kMaxUringChunk = 128u;
+constexpr uint32_t kMaxRefusedSubmits = 64u;
+
 struct LinuxUringState {
     int ring_fd = -1;
     void* sq_ptr = MAP_FAILED;
@@ -756,6 +799,101 @@ static bool linux_uring_init(LinuxUringState& st, int file_fd, uint32_t queue_de
         st.has_reg_file = true;
     }
     return true;
+}
+
+/* Runs up to kMaxUringChunk transfers on the ring, and returns only when none is left on it.
+ *
+ * The kernel writes to the buffers until a transfer completes, and a completion that is not taken
+ * would be counted for the next batch. So an error ends nothing early: what was submitted is
+ * waited for, what was not is withdrawn. */
+int32_t submit_uring_chunk(
+    LinuxUringState& u,
+    int fd,
+    const AyakaIoBatchDesc* const* items,
+    uint32_t n
+) {
+    const uint32_t mask = *u.sq_ring_mask;
+    const uint32_t cq_mask = *u.cq_ring_mask;
+    uint32_t tail = *u.sq_tail;
+    for (uint32_t i = 0; i < n; ++i) {
+        const AyakaIoBatchDesc* d = items[i];
+        const uint32_t sq_idx = tail & mask;
+        struct io_uring_sqe* sqe = &u.sqes[sq_idx];
+        memset(sqe, 0, sizeof(*sqe));
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(d->host_buf);
+        const bool use_fixed_buf = u.has_reg_buf &&
+            addr >= u.reg_slab_base &&
+            static_cast<uint64_t>(addr - u.reg_slab_base) + d->nbytes <= u.reg_slab_bytes;
+        if (use_fixed_buf) {
+            sqe->opcode = (d->op == 0u) ? IORING_OP_READ_FIXED : IORING_OP_WRITE_FIXED;
+            sqe->buf_index = 0u;
+        } else {
+            sqe->opcode = (d->op == 0u) ? IORING_OP_READ : IORING_OP_WRITE;
+        }
+        sqe->flags = u.has_reg_file ? IOSQE_FIXED_FILE : 0u;
+        sqe->fd = u.has_reg_file ? 0 : fd;
+        sqe->off = d->arena_offset;
+        sqe->addr = reinterpret_cast<uint64_t>(d->host_buf);
+        sqe->len = d->nbytes;
+        sqe->user_data = i;
+        u.sq_array[sq_idx] = sq_idx;
+        ++tail;
+    }
+    __atomic_store_n(u.sq_tail, tail, __ATOMIC_RELEASE);
+
+    int32_t results[kMaxUringChunk];
+    int32_t rc = 0;
+    uint32_t waiting = n;    // in the submission queue
+    uint32_t in_flight = 0;  // with the kernel
+    uint32_t refused = 0;
+    bool only_wait = false;
+    while (waiting + in_flight > 0) {
+        const uint32_t submit = only_wait ? 0u : waiting;
+        const int ret = sys_io_uring_enter(
+            u.ring_fd, submit, only_wait ? 1u : waiting + in_flight, IORING_ENTER_GETEVENTS);
+        const int err = ret < 0 ? errno : 0;
+        only_wait = false;
+        if (ret > 0) {
+            waiting -= static_cast<uint32_t>(ret);
+            in_flight += static_cast<uint32_t>(ret);
+            refused = 0;
+        } else if (submit > 0 && err != EINTR) {
+            // EAGAIN and EBUSY pass once the kernel has finished something.
+            const bool busy = err == EAGAIN || err == EBUSY;
+            if (busy && in_flight > 0) {
+                only_wait = true;
+            } else if (busy && ++refused < kMaxRefusedSubmits) {
+                sched_yield();
+            } else {
+                tail -= waiting;
+                __atomic_store_n(u.sq_tail, tail, __ATOMIC_RELEASE);
+                n -= waiting;
+                waiting = 0;
+                rc = -21;
+            }
+        } else if (err != 0 && err != EINTR) {
+            sched_yield();  // cannot wait in the kernel, and may not leave before it is done
+        }
+        uint32_t head = *u.cq_head;
+        const uint32_t ready = __atomic_load_n(u.cq_tail, __ATOMIC_ACQUIRE);
+        for (; head != ready; ++head) {
+            const struct io_uring_cqe& cqe = u.cqes[head & cq_mask];
+            results[cqe.user_data] = cqe.res;
+            --in_flight;
+        }
+        __atomic_store_n(u.cq_head, head, __ATOMIC_RELEASE);
+    }
+    for (uint32_t i = 0; i < n && rc == 0; ++i) {
+        const int32_t res = results[i];
+        if (res >= 0) {
+            rc = finish_transfer(fd, *items[i], static_cast<uint64_t>(res));
+        } else if (res == -EAGAIN || res == -EINTR) {
+            rc = finish_transfer(fd, *items[i], 0u);
+        } else {
+            rc = -22;
+        }
+    }
+    return rc;
 }
 #endif
 
@@ -966,75 +1104,22 @@ AYAKA_API int32_t ayaka_arena_submit_batch(
 #ifdef AYAKA_HAS_LINUX_IO_URING
     if (h->uring.ring_fd >= 0) {
         std::lock_guard<std::mutex> guard(h->uring_mu);
-        LinuxUringState& u = h->uring;
-        const uint32_t mask = *u.sq_ring_mask;
-        const uint32_t cq_mask = *u.cq_ring_mask;
-        const uint32_t max_chunk = std::min(h->queue_depth, 128u);
-        uint32_t idx = 0;
-        while (idx < count) {
-            const uint32_t n = std::min(max_chunk, count - idx);
-            uint32_t tail = *u.sq_tail;
-            for (uint32_t i = 0; i < n; ++i) {
-                const AyakaIoBatchDesc* d = ordered[idx + i];
-                const uint32_t sq_idx = tail & mask;
-                struct io_uring_sqe* sqe = &u.sqes[sq_idx];
-                memset(sqe, 0, sizeof(*sqe));
-                const uintptr_t addr = reinterpret_cast<uintptr_t>(d->host_buf);
-                const bool use_fixed_buf = u.has_reg_buf &&
-                    addr >= u.reg_slab_base &&
-                    static_cast<uint64_t>(addr - u.reg_slab_base) + d->nbytes <= u.reg_slab_bytes;
-                if (use_fixed_buf) {
-                    sqe->opcode = (d->op == 0u) ? IORING_OP_READ_FIXED : IORING_OP_WRITE_FIXED;
-                    sqe->buf_index = 0u;
-                } else {
-                    sqe->opcode = (d->op == 0u) ? IORING_OP_READ : IORING_OP_WRITE;
-                }
-                sqe->flags = u.has_reg_file ? IOSQE_FIXED_FILE : 0u;
-                sqe->fd = u.has_reg_file ? 0 : h->fd;
-                sqe->off = d->arena_offset;
-                sqe->addr = reinterpret_cast<uint64_t>(d->host_buf);
-                sqe->len = d->nbytes;
-                sqe->user_data = idx + i + 1u;
-                u.sq_array[sq_idx] = sq_idx;
-                ++tail;
+        const uint32_t max_chunk = std::min(h->queue_depth, kMaxUringChunk);
+        for (uint32_t idx = 0; idx < count; idx += max_chunk) {
+            const int32_t rc = submit_uring_chunk(
+                h->uring, h->fd, ordered.data() + idx, std::min(max_chunk, count - idx));
+            if (rc != 0) {
+                return rc;
             }
-            std::atomic_thread_fence(std::memory_order_release);
-            *u.sq_tail = tail;
-            int ret = sys_io_uring_enter(u.ring_fd, n, n, IORING_ENTER_GETEVENTS);
-            if (ret < 0) {
-                return -21;
-            }
-            uint32_t cq_head = *u.cq_head;
-            for (uint32_t done = 0; done < n; ++done) {
-                std::atomic_thread_fence(std::memory_order_acquire);
-                struct io_uring_cqe* cqe = &u.cqes[cq_head & cq_mask];
-                if (cqe->res < 0) {
-                    *u.cq_head = cq_head + 1u;
-                    return -22;
-                }
-                ++cq_head;
-            }
-            std::atomic_thread_fence(std::memory_order_release);
-            *u.cq_head = cq_head;
-            idx += n;
         }
         return 0;
     }
 #endif
 
     for (const AyakaIoBatchDesc* d : ordered) {
-        size_t done = 0;
-        while (done < d->nbytes) {
-            ssize_t n = (d->op == 0u)
-                ? ::pread(h->fd, static_cast<uint8_t*>(d->host_buf) + done,
-                          d->nbytes - done, static_cast<off_t>(d->arena_offset + done))
-                : ::pwrite(h->fd, static_cast<const uint8_t*>(d->host_buf) + done,
-                           d->nbytes - done, static_cast<off_t>(d->arena_offset + done));
-            if (n <= 0) {
-                if (n < 0 && errno == EINTR) continue;
-                return -10;
-            }
-            done += static_cast<size_t>(n);
+        const int32_t rc = finish_transfer(h->fd, *d, 0u);
+        if (rc != 0) {
+            return rc;
         }
     }
     return 0;

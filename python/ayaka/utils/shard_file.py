@@ -19,7 +19,7 @@ from ayaka.utils.math_utils import align_up
 from ayaka.utils.native_lib import load_native_kernels
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Generator
     from pathlib import Path
     from types import TracebackType
 
@@ -135,6 +135,7 @@ class ShardFile:
         self._arena_handle: ctypes.c_void_p | None = None
         self._direct_lib: ctypes.CDLL | None = None
         self._use_direct = False
+        self._direct_readers = 0
         self._path_bytes = os.fsencode(path)
         self._closed = False
         if size is not None and self._identity[0] != size:
@@ -201,20 +202,40 @@ class ShardFile:
         status = os.fstat(self._file.fileno())
         return status.st_size, status.st_mtime_ns
 
+    @contextlib.contextmanager
+    def _direct_handle(self) -> Generator[bool]:
+        """Keep the direct handle open for one read; ``False`` if there is none any more."""
+        with self._lock:
+            held = self._use_direct
+            self._direct_readers += held
+        try:
+            yield held
+        finally:
+            if held:
+                with self._lock:
+                    self._direct_readers -= 1
+                    self._release_direct()
+
+    def _release_direct(self) -> None:
+        """Close the direct handle once nothing reads through it. The caller holds the lock."""
+        if self._use_direct or self._direct_readers:
+            return
+        if self._arena_handle is not None and self._arena_lib is not None:
+            with contextlib.suppress(Exception):
+                self._arena_lib.ayaka_arena_close(self._arena_handle)
+        self._arena_handle = None
+        self._arena_lib = None
+        if self._direct_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(self._direct_fd)
+            self._direct_fd = -1
+        self._direct_lib = None
+
     def _disable_direct_and_fallback(self) -> None:
         with self._lock:
             self._use_direct = False
             self._drop_cache = True
-            if self._arena_handle is not None and self._arena_lib is not None:
-                with contextlib.suppress(Exception):
-                    self._arena_lib.ayaka_arena_close(self._arena_handle)
-                self._arena_handle = None
-                self._arena_lib = None
-            if self._direct_fd >= 0:
-                with contextlib.suppress(OSError):
-                    os.close(self._direct_fd)
-                self._direct_fd = -1
-            self._direct_lib = None
+            self._release_direct()
 
     def read_into(self, view: memoryview, offset: int) -> None:
         """Fill ``view`` from ``offset``; raises ``OSError`` for a short or changed file."""
@@ -253,12 +274,13 @@ class ShardFile:
         if self._direct_fd >= 0:
             done = 0
             while done < nbytes:
-                count = _preadv(self._direct_fd, [view[done:]], offset + done)
+                start = done & ~_PAGE_MASK  # a direct read continues only from a page
+                count = _preadv(self._direct_fd, [view[start:]], offset + start)
                 if count is None:
                     break
-                if count <= 0:
+                if start + count <= done:
                     raise OSError(f"the file ends at byte {offset + done}")
-                done += count
+                done = start + count
             else:
                 return True
         if self._direct_lib is not None:
@@ -295,12 +317,13 @@ class ShardFile:
             direct_len = aligned_end - aligned_start
             req_end = head_pad + nbytes
             if direct_len > 0 and len(aligned_buf) >= max(direct_len, req_end):
-                try:
-                    ok = self._read_direct_aligned_span(
-                        aligned_buf[:direct_len], buf_addr, aligned_start
-                    )
-                except OSError:
-                    ok = False
+                with self._direct_handle() as held:
+                    try:
+                        ok = held and self._read_direct_aligned_span(
+                            aligned_buf[:direct_len], buf_addr, aligned_start
+                        )
+                    except OSError:
+                        ok = False
                 if ok:
                     if aligned_end < offset + nbytes:
                         tail_start = aligned_end - aligned_start
@@ -325,16 +348,9 @@ class ShardFile:
         if self._closed:
             return
         self._closed = True
-        if self._arena_handle is not None and self._arena_lib is not None:
-            with contextlib.suppress(Exception):
-                self._arena_lib.ayaka_arena_close(self._arena_handle)
-            self._arena_handle = None
-            self._arena_lib = None
-        if self._direct_fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(self._direct_fd)
-            self._direct_fd = -1
-        self._direct_lib = None
+        with self._lock:
+            self._use_direct = False
+            self._release_direct()
         self._file.close()
 
     def __enter__(self) -> ShardFile:

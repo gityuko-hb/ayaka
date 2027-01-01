@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import os
 import struct
 from typing import TYPE_CHECKING, Any, cast
 
@@ -24,6 +26,7 @@ from gpt2_support import tiny_config as tiny_gpt2  # noqa: E402
 from placement_support import place, write_random_checkpoint  # noqa: E402
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Generator
     from pathlib import Path
 
 pytestmark = pytest.mark.unit
@@ -456,6 +459,136 @@ def test_arena_open_readonly_preserves_file_and_rejects_writes(tmp_path: Path) -
     assert after_stat.st_size == before_stat.st_size
     assert after_stat.st_mtime_ns == before_stat.st_mtime_ns
     assert hashlib.sha256(path.read_bytes()).hexdigest() == before_sha
+
+
+_PAGE = 4096
+
+
+@contextlib.contextmanager
+def _native_arena(path: Path) -> Generator[Callable[[list[tuple[int, int, int]]], int]]:
+    """``submit([(offset, address, nbytes), ...])`` of one read-only native handle on ``path``."""
+    import ctypes
+
+    from ayaka.utils.shard_file import _AyakaIoBatchDesc, _bind_arena_ro
+
+    lib = _bind_arena_ro()
+    if lib is None:
+        pytest.skip("native ayaka_arena_open_readonly not built in this environment")
+    handle = ctypes.c_void_p()
+    assert lib.ayaka_arena_open_readonly(bytes(path), 64, 1, ctypes.byref(handle)) == 0
+
+    def submit(reads: list[tuple[int, int, int]]) -> int:
+        batch = (_AyakaIoBatchDesc * len(reads))(
+            *(_AyakaIoBatchDesc(at, address, size, 0, 1, 0) for at, address, size in reads)
+        )
+        return int(lib.ayaka_arena_submit_batch(handle, batch, len(reads)))
+
+    try:
+        yield submit
+    finally:
+        lib.ayaka_arena_close(handle)
+
+
+@pytest.mark.parametrize("left", [0, _PAGE, 2 * _PAGE + 100])
+def test_a_native_read_that_ends_early_is_an_error(tmp_path: Path, left: int) -> None:
+    """The kernel reports a short read as a success with fewer bytes, not as an error."""
+    from ayaka.memory.pinned_ring import ZeroBouncePinnedRing
+
+    path = tmp_path / "shrinks.bin"
+    path.write_bytes(bytes(range(1, 65)) * 256)  # four pages without a zero byte
+    with (
+        ZeroBouncePinnedRing(4 * _PAGE, slot_bytes=4 * _PAGE, register_cuda=False) as ring,
+        _native_arena(path) as submit,
+    ):
+        address = ring.buffer.data_ptr()
+        os.truncate(path, left)
+        assert submit([(0, address, 4 * _PAGE)]) != 0
+        if left >= _PAGE:  # the handle still reads what is there
+            ring.buffer.zero_()
+            assert submit([(0, address, _PAGE)]) == 0
+            assert bytes(memoryview(ring.buffer.numpy())[:_PAGE]) == path.read_bytes()[:_PAGE]
+
+
+def test_a_failed_native_read_does_not_answer_for_the_next_one(tmp_path: Path) -> None:
+    """Every completion of a failed batch is taken, or the next batch would be given the rest."""
+    from ayaka.memory.pinned_ring import ZeroBouncePinnedRing
+
+    path = tmp_path / "data.bin"
+    data = bytes(range(256)) * 64
+    path.write_bytes(data)
+    nowhere = _PAGE  # an address that no process maps: reading to it fails in the kernel
+    with (
+        ZeroBouncePinnedRing(4 * _PAGE, slot_bytes=4 * _PAGE, register_cuda=False) as ring,
+        _native_arena(path) as submit,
+    ):
+        address = ring.buffer.data_ptr()
+        good = [(at, address + at, _PAGE) for at in range(0, 4 * _PAGE, _PAGE)]
+        for _ in range(3):
+            assert submit([(0, nowhere, _PAGE), *good[1:]]) != 0
+            assert submit([(0, nowhere, _PAGE)]) != 0
+        ring.buffer.zero_()
+        assert submit(good) == 0
+        assert bytes(memoryview(ring.buffer.numpy())) == data
+
+
+def test_a_direct_handle_is_closed_after_its_last_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One reader gives up on direct reads while another one is still inside the native handle."""
+    import ctypes
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from ayaka.memory.pinned_ring import ZeroBouncePinnedRing
+
+    data = bytes(range(256)) * 32
+    path = tmp_path / "shared.bin"
+    path.write_bytes(data)
+    slow_is_inside, other_gave_up = threading.Event(), threading.Event()
+    inside = 0
+    closed_with: list[int] = []
+
+    class Native:
+        """The first page reads slowly and well, the second one fails at once."""
+
+        def ayaka_arena_submit_batch(self, _handle: Any, desc: Any, _count: Any) -> int:
+            nonlocal inside
+            read = desc._obj
+            if read.arena_offset:
+                assert slow_is_inside.wait(10)
+                return -22
+            inside += 1
+            slow_is_inside.set()
+            assert other_gave_up.wait(10)
+            ctypes.memmove(read.host_buf, data[:_PAGE], _PAGE)
+            inside -= 1
+            return 0
+
+        def ayaka_arena_close(self, _handle: Any) -> int:
+            closed_with.append(inside)
+            return 0
+
+    with (
+        ZeroBouncePinnedRing(2 * _PAGE, slot_bytes=_PAGE, register_cuda=False) as ring,
+        ShardFile(path, size=len(data)) as file,
+    ):
+        monkeypatch.setattr(file, "_arena_lib", Native())
+        monkeypatch.setattr(file, "_arena_handle", ctypes.c_void_p(1))
+        monkeypatch.setattr(file, "_use_direct", True)
+
+        def read(page: int) -> bytes:
+            slot = ring.buffer[page * _PAGE : (page + 1) * _PAGE]
+            view = memoryview(slot.numpy())
+            start, end = file.read_aligned_into(view, slot.data_ptr(), page * _PAGE, _PAGE)
+            if page:
+                other_gave_up.set()
+            return bytes(view[start:end])
+
+        with ThreadPoolExecutor(2) as pool:
+            assert b"".join(pool.map(read, range(2))) == data
+        assert not file.is_direct
+        assert closed_with == [0]
+    assert closed_with == [0]
 
 
 @pytest.mark.gpu
