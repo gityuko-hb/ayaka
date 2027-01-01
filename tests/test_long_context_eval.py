@@ -355,3 +355,263 @@ def test_score_quality_case_is_strict_and_separates_relaxed() -> None:
     assert mod._score_quality_case(c_json, '{"x":true}') == (False, True)
     assert mod._score_quality_case(c_json, '```json\n{"x":1}\n```') == (True, True)
     assert mod._score_quality_case(c_json, '{"x":1}') == (True, True)
+
+
+def test_answer_of_messages_keeps_only_text_messages() -> None:
+    mod = _load_harness()
+    raw = (
+        "<|message_model|><|content_thinking|>maybe ENABLED:12<|end_message|>"
+        "<|message_model|><|content_text|>DISABLED:0<|end_message|><|content_model_end_sampling|>"
+    )
+    assert mod.answer_of_messages(raw) == "DISABLED:0"
+    # Cut off while thinking: no answer, not the thinking.
+    assert mod.answer_of_messages("<|message_model|><|content_thinking|>ENABLED:12") == ""
+    assert mod.answer_of_messages("<|content_text|>ENABLED") == "ENABLED"
+    assert mod.answer_of_messages("ENABLED:12") == "ENABLED:12"
+
+
+def _tiny_run(
+    mod: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *flags: str
+) -> tuple[Any, Any]:
+    """The harness flags for a tiny checkpoint, and a suite of one short case."""
+    from inkling_support import write_text_checkpoint
+    from tiny_model import tiny_tokenizer
+
+    model = tmp_path / "model"
+    if not model.exists():
+        write_text_checkpoint(model)
+    case = mod.QualityCase("short", "multi_needle", 11, 0.5, "the code is 42; the code is ", "42")
+    monkeypatch.setattr(mod, "fit_quality_suite", lambda *_args, **_kwargs: [case])
+    base = ["--model", str(model), "--device", "cpu", "--dtype", "fp32", "--context-len", "256"]
+    args = mod._parse_args([*base, "--chunk-tokens", "16", "--logits-stride", "4", *flags])
+    return args, tiny_tokenizer()
+
+
+def test_logits_of_two_runs_compare_row_by_row(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("torch")
+    mod = _load_harness()
+    dirs = [tmp_path / "a", tmp_path / "b"]
+    report: Any = None
+    for out in dirs:
+        args, tokenizer = _tiny_run(
+            mod, monkeypatch, tmp_path, "--mode", "logits", "--logits-dir", str(out)
+        )
+        report = mod.run_logits_dump(args, tokenizer=tokenizer)
+    [case] = report["cases"]
+    logits = np.load(dirs[0] / "short.npy")
+    assert len(logits) == len(case["rows"])
+    assert set(case["critical"]) <= set(case["rows"])
+
+    same = mod.compare_logit_dumps(*dirs)
+    assert same["critical"]["max_kl"] == pytest.approx(0.0, abs=1e-9)
+    assert same["other"]["top1_agreement"] == 1.0
+    assert same["critical"]["rows"] == len(case["critical"])
+
+    # Spoil only the rows that predict the answer.
+    at = [case["rows"].index(row) for row in case["critical"]]
+    logits[at] = logits[at][:, ::-1]
+    np.save(dirs[1] / "short.npy", logits)
+    spoiled = mod.compare_logit_dumps(*dirs)
+    assert spoiled["critical"]["mean_kl"] > 0.0
+    assert spoiled["other"]["max_kl"] == pytest.approx(0.0, abs=1e-9)
+
+    manifest = dirs[1] / "manifest.json"
+    manifest.write_text(manifest.read_text().replace('"short"', '"other"'))
+    with pytest.raises(ValueError, match="different prompts"):
+        mod.compare_logit_dumps(*dirs)
+
+
+def test_logits_match_the_model_run_alone(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("torch")
+    from ayaka.configs.device import DeviceConfig
+    from ayaka.configs.model_source import ModelSourceConfig
+    from ayaka.model_loader.loader import load_model
+    from ayaka.utils.dtypes import DType
+    from inkling_support import PagedRun
+
+    mod = _load_harness()
+    out = tmp_path / "a"
+    args, tokenizer = _tiny_run(
+        mod, monkeypatch, tmp_path, "--mode", "logits", "--logits-dir", str(out)
+    )
+    encoded: list[tuple[int, ...]] = []  # the prompt, then its answer
+    flags: list[bool] = []
+    encode = mod._text_ids
+
+    def recording(service: Any, text: str, *, add_special_tokens: bool = True) -> tuple[int, ...]:
+        flags.append(add_special_tokens)
+        encoded.append(encode(service, text, add_special_tokens=add_special_tokens))
+        return encoded[-1]
+
+    monkeypatch.setattr(mod, "_text_ids", recording)
+    [case] = mod.run_logits_dump(args, tokenizer=tokenizer)["cases"]
+    model = load_model(ModelSourceConfig(args.model), DeviceConfig(device="cpu", dtype=DType.FP32))
+    question, answer = encoded
+    # Answer continuation must not inject BOS/EOS special tokens.
+    assert flags == [True, False]
+    assert answer == (ord("4"), ord("2"))
+    assert case["critical"] == list(range(len(question) - 1, len(question) + len(answer) - 1))
+    assert len(case["critical"]) == 2
+    ids = [*question, *answer]
+    run = PagedRun(model)
+    run.admit(0, 1)
+    [hidden] = run.step([(0, ids)])
+    want = model.compute_logits(hidden)[case["rows"]].float().numpy()
+    np.testing.assert_allclose(np.load(out / "short.npy"), want, atol=1e-4, rtol=1e-4)
+
+
+def test_quality_mode_asks_a_chat_turn(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    pytest.importorskip("torch")
+    mod = _load_harness()
+    args, tokenizer = _tiny_run(
+        mod, monkeypatch, tmp_path, "--mode", "quality", "--answer-tokens", "3", "--chat-template"
+    )
+    asked: list[str] = []
+    monkeypatch.setattr(mod._Prompts, "ids", lambda self, text: asked.append(text) or (40, 41, 42))
+    report = mod.run_quality_eval(args, tokenizer=tokenizer)
+    assert report["chat_template"] is True
+    [row] = report["cases"]
+    assert row["prompt_tokens"] == 3
+    assert row["output_tokens"] <= 3
+    assert asked == ["the code is 42; the code is "]
+
+    args, tokenizer = _tiny_run(
+        mod, monkeypatch, tmp_path, "--mode", "quality", "--reasoning-effort", "none"
+    )
+    with pytest.raises(ValueError, match="needs --chat-template"):
+        mod.run_quality_eval(args, tokenizer=tokenizer)
+
+
+def test_a_prompt_the_model_cannot_take_still_has_a_length(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sizing the prompts starts with some that are too long, which the renderer refuses."""
+    from ayaka.core.errors import ContextLengthError
+
+    mod = _load_harness()
+
+    def ids(self: Any, text: str) -> tuple[int, ...]:
+        if len(text) > 4000:
+            raise ContextLengthError(
+                prompt_tokens=len(text), output_tokens=1, max_context_tokens=4000
+            )
+        return (0,) * len(text)
+
+    monkeypatch.setattr(mod._Prompts, "ids", ids)
+    prompts = object.__new__(mod._Prompts)
+    cases = mod.fit_quality_suite(3900, prompts.count, seeds=(11,))
+    assert cases
+    assert all(len(case.prompt) <= 3900 for case in cases)
+    assert prompts.count("x" * 5000) == 5000
+
+
+@pytest.mark.parametrize(
+    ("output", "answer"),
+    [
+        ("686963<|im_end|>", "686963"),
+        ("43\n<|im_end|>\n<|endoftext|>", "43"),
+        ("cut off", "cut off"),
+        ("<|im_end|>", ""),
+        ("<|message_model|><|content_text|>7<|end_message|>", "7"),
+    ],
+)
+def test_the_token_that_ends_a_turn_is_no_part_of_the_answer(output: str, answer: str) -> None:
+    """Chat output is decoded with its special tokens, and strict scoring compares all of it."""
+    from types import SimpleNamespace
+
+    mod = _load_harness()
+    prompts = object.__new__(mod._Prompts)
+    prompts._service = SimpleNamespace(
+        tokenizer=SimpleNamespace(all_special_tokens=["", "<|endoftext|>", "<|im_end|>"])
+    )
+    prompts._renderer = object()
+    assert prompts.answer(output) == answer
+    prompts._renderer = None  # bare text is scored as it is
+    assert prompts.answer(output) == output
+
+
+def test_compare_logit_dumps_rejects_bad_shapes_counts_and_non_finite(tmp_path: Path) -> None:
+    import json
+
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("torch")
+    mod = _load_harness()
+
+    def write_pair(
+        base_arr: Any,
+        cand_arr: Any,
+        *,
+        rows: list[int] | None = None,
+        critical: list[int] | None = None,
+    ) -> tuple[Path, Path]:
+        roots = (tmp_path / "base", tmp_path / "cand")
+        manifest = {
+            "kv_dtype": "float16",
+            "sealkv_tiered": False,
+            "context_len": 4,
+            "cases": [
+                {
+                    "case_id": "demo",
+                    "task_kind": "demo",
+                    "rows": rows if rows is not None else [0, 1],
+                    "critical": critical if critical is not None else [0],
+                }
+            ],
+        }
+        for root, arr in zip(roots, (base_arr, cand_arr), strict=True):
+            root.mkdir(exist_ok=True)
+            (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            np.save(root / "demo.npy", arr)
+        return roots
+
+    # Shape mismatch that NumPy/Torch broadcasting would otherwise accept silently.
+    b_dir, c_dir = write_pair(
+        np.array([[1.0, 0.0], [1.0, 0.0]], dtype=np.float32),
+        np.array([[1.0, 0.0]], dtype=np.float32),
+    )
+    with pytest.raises(ValueError, match="shape mismatch"):
+        mod.compare_logit_dumps(b_dir, c_dir)
+
+    # Wrong dimensionality.
+    b_dir, c_dir = write_pair(
+        np.array([1.0, 0.0], dtype=np.float32),
+        np.array([1.0, 0.0], dtype=np.float32),
+    )
+    with pytest.raises(ValueError, match="2D"):
+        mod.compare_logit_dumps(b_dir, c_dir)
+
+    # Array row count disagrees with manifest.
+    b_dir, c_dir = write_pair(
+        np.array([[1.0, 0.0], [0.5, 0.5], [0.2, 0.8]], dtype=np.float32),
+        np.array([[1.0, 0.0], [0.5, 0.5], [0.2, 0.8]], dtype=np.float32),
+        rows=[0, 1],
+    )
+    with pytest.raises(ValueError, match="manifest lists"):
+        mod.compare_logit_dumps(b_dir, c_dir)
+
+    # Non-finite values must not produce silent NaN metrics.
+    b_dir, c_dir = write_pair(
+        np.array([[1.0, 0.0], [0.5, 0.5]], dtype=np.float32),
+        np.array([[float("nan"), 0.0], [0.5, 0.5]], dtype=np.float32),
+    )
+    with pytest.raises(ValueError, match="non-finite"):
+        mod.compare_logit_dumps(b_dir, c_dir)
+
+
+def test_chunked_kl_matches_full_array_and_rejects_bad_stride() -> None:
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("torch")
+    mod = _load_harness()
+
+    rng = np.random.default_rng(7)
+    a = rng.standard_normal((11, 17)).astype(np.float32)
+    b = rng.standard_normal((11, 17)).astype(np.float32)
+    kl_full, agree_full = mod._kl_rows(a, b, chunk_bytes=1024 * 1024)
+    kl_chunked, agree_chunked = mod._kl_rows(a, b, chunk_bytes=256)
+    np.testing.assert_allclose(kl_chunked, kl_full, atol=1e-12, rtol=1e-12)
+    np.testing.assert_array_equal(agree_chunked, agree_full)
+
+    with pytest.raises(SystemExit):
+        mod._parse_args(["--mode", "logits", "--logits-stride", "0"])

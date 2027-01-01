@@ -1,10 +1,14 @@
 """Reproducible long-context evaluation, coding-agent, and competitive benchmark harness.
 
-Supports six deterministic modes:
+Supports these deterministic modes:
 - ``audit-memory``: LC3 KV breakdown + LC5 unified Pareto frontier across GPUs and 128K-1M.
 - ``checkpoint-sweep``: LC4 fixed-stride vs adaptive recurrent state copy traffic & evictions.
 - ``boundary``: LC1/LC2 exact ``T-1``/``T``/``T+1`` + ``T-N`` input / ``N`` output GPU/CPU test.
 - ``quality``: LC9 seeded multi-needle, conflicting-update, and cross-file dependency tasks.
+  ``--chat-template`` asks them as a user turn, which an instruction-tuned model needs to stop after
+  the answer; ``--reasoning-effort`` sets its thinking.
+- ``logits``: teacher-forced full-vocabulary logits of the same prompts with the answer appended,
+  written to ``--logits-dir``; ``compare-logits`` turns two such directories into KL divergences.
 - ``coding-agent``: LC10 multi-turn repo session with 90%, 95%, and 99% prefix reuse.
 - ``compare``: LC11 paired alternating sequential engine benchmark with bootstrap 95% CI.
 
@@ -43,7 +47,7 @@ from ayaka.configs.host_memory import HostMemoryConfig
 from ayaka.configs.model import ModelConfig
 from ayaka.configs.model_source import ModelSourceConfig
 from ayaka.configs.scheduler import SchedulerConfig
-from ayaka.core.errors import InvalidRequestError
+from ayaka.core.errors import ContextLengthError, InvalidRequestError
 from ayaka.core.params import SamplingParams
 from ayaka.core.request import GenerateRequest
 from ayaka.core.types import RequestId
@@ -470,7 +474,8 @@ def build_extended_quality_suite(
                 t_parts.append(filler_line)
         t_parts.append(
             f"\nQuestion: Extract the LEDGER_ROW for period={target_row['quarter']} as compact "
-            'JSON with keys "quarter", "revenue_musd", "margin_bps", "audit_id".\nAnswer:'
+            'JSON with keys "quarter", "revenue_musd", "margin_bps", "audit_id". '
+            "Write revenue_musd as a string and margin_bps as a number.\nAnswer:"
         )
         cases.append(
             QualityCase(
@@ -1104,6 +1109,37 @@ def run_checkpoint_sweep() -> dict[str, Any]:
     }
 
 
+def _quality_engine(args: argparse.Namespace, *, tokenizer: Any = None) -> Any:
+    """The engine of the ``quality`` and ``logits`` modes, as the flags describe it."""
+    scaling = str(args.rope_scaling or "")
+    yarn = scaling.split(":", 1)[1] if scaling.startswith("yarn:") else ""
+    cache: dict[str, Any] = {}
+    if args.sealkv_tiered:
+        cache = {
+            "sealkv_tiered": True,
+            "sealkv_read_mode": args.sealkv_read_mode,
+            "sealkv_group_budget": args.sealkv_group_budget,
+        }
+    return _build_engine_for_eval(
+        args.model,
+        device=args.device,
+        dtype_label=args.dtype,
+        backends=tuple(b.strip() for b in args.backends.split(",") if b.strip()),
+        kv_dtype=args.kv_dtype,
+        max_model_len=int(args.context_len),
+        max_tokens_per_step=args.chunk_tokens,
+        yarn_auto=yarn == "auto",
+        yarn_factor=float(yarn) if yarn and yarn != "auto" else None,
+        paged_expert_slots=args.paged_expert_slots,
+        cuda_graph=args.cuda_graph,
+        prefix_cache=False,
+        state_policy=args.state_checkpoint_policy,
+        memory_ratio=args.memory_ratio,
+        extra_cache=cache,
+        tokenizer=tokenizer,
+    )
+
+
 def _build_engine_for_eval(
     model_path: str,
     *,
@@ -1120,6 +1156,7 @@ def _build_engine_for_eval(
     prefix_cache: bool,
     state_policy: StateCheckpointPolicy,
     memory_ratio: float,
+    extra_cache: dict[str, Any] | None = None,
     tokenizer: Any = None,
 ) -> Any:
     from ayaka.engine.build import build_engine
@@ -1131,6 +1168,7 @@ def _build_engine_for_eval(
         "kv_reserve_tokens": max_model_len,
         "prefix_cache": prefix_cache,
         "kv_dtype": kv_dtype,
+        **(extra_cache or {}),
     }
     if "state_checkpoint_policy" in cache_fields:
         cache_kwargs["state_checkpoint_policy"] = state_policy
@@ -1172,6 +1210,7 @@ def _run_prompt_timed(
     max_tokens: int,
     ignore_eos: bool,
     prefix_cache: bool,
+    skip_special_tokens: bool = True,
 ) -> dict[str, Any]:
     import torch
 
@@ -1182,7 +1221,12 @@ def _run_prompt_timed(
         request_id=RequestId(req_id),
         prompt=prompt,
         prefix_cache=prefix_cache,
-        sampling=SamplingParams(temperature=0.0, max_tokens=max_tokens, ignore_eos=ignore_eos),
+        sampling=SamplingParams(
+            temperature=0.0,
+            max_tokens=max_tokens,
+            ignore_eos=ignore_eos,
+            skip_special_tokens=skip_special_tokens,
+        ),
     )
     t_start = time.perf_counter()
     engine.add_request(req, stream=True)
@@ -1467,6 +1511,84 @@ def run_coding_agent_eval(args: argparse.Namespace, *, tokenizer: Any = None) ->
 _FENCE_RE = re.compile(r"^```(?:json)?\s*\n(.*?)\n```$", re.IGNORECASE | re.DOTALL)
 
 
+#: Inkling 2 writes messages; only those of kind ``content_text`` are the answer.
+_MESSAGE_KINDS = ("<|content_text|>", "<|content_thinking|>", "<|content_invoke_tool_json|>")
+_TEXT_MESSAGE_RE = re.compile(
+    r"<\|content_text\|>(.*?)(?:<\|end_message\|>|<\|content_model_end_sampling\|>|$)", re.DOTALL
+)
+
+
+def answer_of_messages(raw_text: str) -> str:
+    """The answer text of output decoded with its special tokens.
+
+    Output in Inkling 2's message format loses its markers and its reasoning; an output cut off
+    while reasoning has no answer. Any other text is returned as it is.
+    """
+    if not any(kind in raw_text for kind in _MESSAGE_KINDS):
+        return raw_text
+    return "".join(_TEXT_MESSAGE_RE.findall(raw_text))
+
+
+def _text_ids(service: Any, text: str, *, add_special_tokens: bool = True) -> tuple[int, ...]:
+    """Token ids of plain text, which the tokenizer service takes as a :class:`TextInput`."""
+    from ayaka.tokenizers.contracts import TextInput
+
+    return tuple(service.encode(TextInput(text, add_special_tokens=add_special_tokens)).token_ids)
+
+
+class _Prompts:
+    """Turns a case into prompt token ids: the bare text, or one user turn of a chat."""
+
+    def __init__(self, engine: Any, args: argparse.Namespace) -> None:
+        self._service = engine.tokenizer
+        self._effort = args.reasoning_effort
+        self._renderer: Any = None
+        if args.chat_template:
+            from ayaka.entrypoints.render.selection import PromptRenderer
+
+            self._renderer = PromptRenderer(self._service, model_name=Path(args.model).name)
+        elif self._effort is not None:
+            raise ValueError("--reasoning-effort needs --chat-template")
+
+    @property
+    def chat(self) -> bool:
+        return self._renderer is not None
+
+    def ids(self, text: str) -> tuple[int, ...]:
+        if self._renderer is None:
+            return _text_ids(self._service, text)
+        from ayaka.entrypoints.conversation import ConversationBuilder
+        from ayaka.entrypoints.render.reasoning import ThinkingRequest, parse_reasoning_effort
+        from ayaka.entrypoints.render.selection import RenderRequest
+
+        effort = None if self._effort is None else parse_reasoning_effort(self._effort)
+        builder = ConversationBuilder()
+        builder.user(text)
+        request = RenderRequest(builder.build(), thinking=ThinkingRequest(effort=effort))
+        return tuple(self._renderer.render(request, vouch=False).token_ids)
+
+    def answer(self, output: str) -> str:
+        """What the model answered, without the tokens that end its turn or mark its messages."""
+        if self._renderer is None:
+            return output
+        text = answer_of_messages(output).rstrip()
+        ends = tuple(tok for tok in self._service.tokenizer.all_special_tokens if tok)
+        while ends and text.endswith(ends):
+            text = text.removesuffix(next(end for end in ends if text.endswith(end))).rstrip()
+        return text
+
+    def count(self, text: str) -> int:
+        """The length of the prompt for ``text``, also of one that the model cannot take."""
+        try:
+            return len(self.ids(text))
+        except ContextLengthError as exc:
+            return exc.prompt_tokens
+
+
+def _seeds(args: argparse.Namespace) -> tuple[int, ...]:
+    return tuple(int(seed) for seed in str(args.seeds).split(","))
+
+
 def _extract_final_answer(output_text: str) -> str:
     """Strip a completed ``<think>...</think>`` prefix and an optional outer markdown fence."""
     text = output_text.strip()
@@ -1529,52 +1651,35 @@ def score_quality_case_relaxed(case: QualityCase, output_text: str) -> bool:
     return case.expected_answer.strip() in final_text
 
 
-def run_quality_eval(args: argparse.Namespace) -> dict[str, Any]:
+def run_quality_eval(args: argparse.Namespace, *, tokenizer: Any = None) -> dict[str, Any]:
     """Run deterministic long-context quality tasks with Length x Depth stratification."""
     target_len = int(args.context_len)
     suite: QualitySuiteKind = getattr(args, "suite", "core")
-    engine = _build_engine_for_eval(
-        args.model,
-        device=args.device,
-        dtype_label=args.dtype,
-        backends=tuple(b.strip() for b in args.backends.split(",") if b.strip()),
-        kv_dtype=args.kv_dtype,
-        max_model_len=target_len,
-        max_tokens_per_step=args.chunk_tokens,
-        yarn_auto=(args.rope_scaling == "yarn:auto"),
-        yarn_factor=(
-            float(args.rope_scaling.split(":", 1)[1])
-            if args.rope_scaling
-            and args.rope_scaling.startswith("yarn:")
-            and args.rope_scaling != "yarn:auto"
-            else None
-        ),
-        paged_expert_slots=args.paged_expert_slots,
-        cuda_graph=args.cuda_graph,
-        prefix_cache=False,
-        state_policy=args.state_checkpoint_policy,
-        memory_ratio=args.memory_ratio,
-    )
+    engine = _quality_engine(args, tokenizer=tokenizer)
     try:
+        prompts = _Prompts(engine, args)
+        budget = int(args.answer_tokens)
         cases = fit_quality_suite(
-            target_len - 128,
-            lambda text: len(engine.tokenizer.encode(text).token_ids),
-            seeds=tuple(int(seed) for seed in str(args.seeds).split(",")),
+            target_len - max(128, budget),
+            prompts.count,
+            seeds=_seeds(args),
             suite=suite,
         )
         rows: list[dict[str, Any]] = []
         for case in cases:
-            max_out = 96 if case.task_kind == "numeric_table_copy" else 24
+            max_out = budget or (96 if case.task_kind == "numeric_table_copy" else 24)
             res = _run_prompt_timed(
                 engine,
                 case.case_id,
-                prompt=case.prompt,
+                prompt=prompts.ids(case.prompt),
                 max_tokens=max_out,
                 ignore_eos=False,
                 prefix_cache=False,
+                skip_special_tokens=not prompts.chat,
             )
-            hit, json_valid = _score_quality_case(case, res["text"])
-            relaxed_hit = score_quality_case_relaxed(case, res["text"])
+            answer = prompts.answer(res["text"])
+            hit, json_valid = _score_quality_case(case, answer)
+            relaxed_hit = score_quality_case_relaxed(case, answer)
             row: dict[str, Any] = {
                 "case_id": case.case_id,
                 "task_kind": case.task_kind,
@@ -1586,7 +1691,9 @@ def run_quality_eval(args: argparse.Namespace) -> dict[str, Any]:
                 "expected": case.expected_answer,
                 "expected_answer": case.expected_answer,
                 "output_text": res["text"],
-                "output_snippet": res["text"].strip()[:128],
+                "output_snippet": answer.strip()[:128],
+                "output_tokens": res["committed_output_tokens"],
+                "finish_reason": res["finish_reason"],
                 "status": "ok",
                 "exact_match": hit,
                 "relaxed_match": relaxed_hit,
@@ -1608,6 +1715,10 @@ def run_quality_eval(args: argparse.Namespace) -> dict[str, Any]:
             "model": args.model,
             "context_len": target_len,
             "kv_dtype": args.kv_dtype,
+            "sealkv_tiered": args.sealkv_read_mode if args.sealkv_tiered else None,
+            "chat_template": prompts.chat,
+            "reasoning_effort": args.reasoning_effort,
+            "seeds": list(_seeds(args)),
             "overall_accuracy": overall,
             "accuracy_by_task": by_task,
             "length_depth_matrix": summarize_length_depth_matrix(rows),
@@ -1615,6 +1726,272 @@ def run_quality_eval(args: argparse.Namespace) -> dict[str, Any]:
         }
     finally:
         engine.shutdown()
+
+
+def run_logits_dump(args: argparse.Namespace, *, tokenizer: Any = None) -> dict[str, Any]:
+    """Write the teacher-forced logits of the quality prompts, each followed by its answer.
+
+    The answer tokens repeat facts from far back in the prompt, so the rows that predict them are
+    the ones a lossy KV cache can spoil; they are all kept. Of the other rows every
+    ``--logits-stride``-th is kept. One engine fills the card, so two configurations are compared
+    from files (``compare-logits``).
+    """
+    import tempfile
+
+    import numpy as np
+    from numpy.lib.format import open_memmap
+
+    from ayaka.execution import prompt_logprobs
+
+    stride = int(args.logits_stride)
+    if stride < 1:
+        raise ValueError(f"--logits-stride must be at least 1, got {stride}")
+    out_dir: Path = args.logits_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    engine = _quality_engine(args, tokenizer=tokenizer)
+    try:
+        prompts = _Prompts(engine, args)
+        cases = fit_quality_suite(
+            int(args.context_len) - 128,
+            prompts.count,
+            seeds=_seeds(args),
+            suite=args.suite,
+        )
+        prompt_rows = prompt_logprobs._request_logprobs
+        manifest: list[dict[str, Any]] = []
+        with tempfile.TemporaryDirectory(prefix=".logits-stage-", dir=out_dir) as stage_str:
+            stage_dir = Path(stage_str)
+            staged_files: list[str] = []
+            for case in cases:
+                question = prompts.ids(case.prompt)
+                answer = _text_ids(engine.tokenizer, case.expected_answer, add_special_tokens=False)
+                if not question:
+                    raise ValueError(f"{case.case_id}: encoded prompt is empty")
+                if not answer:
+                    raise ValueError(f"{case.case_id}: encoded expected answer is empty")
+                ids = question + answer
+                # Row r predicts token r + 1.
+                critical = set(range(len(question) - 1, len(ids) - 1))
+                keep = sorted(critical | set(range(0, len(ids) - 1, stride)))
+                stage_path = stage_dir / f"{case.case_id}.npy"
+                sink: Any = None
+                written = 0
+                seen = 0
+
+                def recording(
+                    model: Any,
+                    hidden: Any,
+                    keep: list[int] = keep,
+                    stage_path: Path = stage_path,
+                    case_id: str = case.case_id,
+                    **kw: Any,
+                ) -> Any:
+                    """Rows ``seen`` onwards of the prompt; drawn tokens are excluded."""
+                    nonlocal seen, sink, written
+                    offset, count = kw["offset"], len(kw["targets"])
+                    here = [offset + r - seen for r in keep if seen <= r < seen + count]
+                    if here:
+                        vocab_size = int(kw["vocab_size"])
+                        if sink is None:
+                            sink = open_memmap(
+                                stage_path,
+                                mode="w+",
+                                dtype=np.float32,
+                                shape=(len(keep), vocab_size),
+                            )
+                        elif sink.shape[1] != vocab_size:
+                            raise RuntimeError(
+                                f"{case_id}: vocab size changed from {sink.shape[1]} "
+                                f"to {vocab_size}"
+                            )
+                        chunk = (
+                            model.compute_logits(hidden[here])[:, :vocab_size].float().cpu().numpy()
+                        )
+                        end = written + len(chunk)
+                        if end > len(keep):
+                            raise RuntimeError(
+                                f"{case_id}: recorded {end} logit rows, wanted {len(keep)}"
+                            )
+                        sink[written:end] = chunk
+                        written = end
+                    seen += count
+                    return prompt_rows(model, hidden, **kw)
+
+                prompt_logprobs._request_logprobs = recording
+                try:
+                    engine.add_request(
+                        GenerateRequest(
+                            request_id=RequestId(case.case_id),
+                            prompt=ids,
+                            prefix_cache=False,
+                            sampling=SamplingParams(
+                                temperature=0.0, max_tokens=1, prompt_logprobs=0
+                            ),
+                        )
+                    )
+                    while engine.has_unfinished:
+                        for output in engine.step():
+                            if output.error is not None:
+                                raise RuntimeError(f"generation error: {output.error}")
+                finally:
+                    prompt_logprobs._request_logprobs = prompt_rows
+                    if sink is not None:
+                        sink.flush()
+                        del sink
+                if written != len(keep):
+                    raise RuntimeError(f"{case.case_id}: {written} logit rows, wanted {len(keep)}")
+                staged_files.append(f"{case.case_id}.npy")
+                manifest.append(
+                    {
+                        "case_id": case.case_id,
+                        "task_kind": case.task_kind,
+                        "prompt_sha256": hashlib.sha256(np.asarray(ids).tobytes()).hexdigest(),
+                        "rows": keep,
+                        "critical": sorted(critical),
+                    }
+                )
+            report = {
+                "mode": "logits",
+                "environment": _host_env_manifest(),
+                "model": args.model,
+                "context_len": int(args.context_len),
+                "kv_dtype": args.kv_dtype,
+                "sealkv_tiered": args.sealkv_read_mode if args.sealkv_tiered else None,
+                "chat_template": prompts.chat,
+                "cases": manifest,
+            }
+            stage_manifest = stage_dir / "manifest.json"
+            stage_manifest.write_text(json.dumps(report, indent=2), encoding="utf-8")
+            for name in staged_files:
+                (stage_dir / name).replace(out_dir / name)
+            stage_manifest.replace(out_dir / "manifest.json")
+        return report
+    finally:
+        engine.shutdown()
+
+
+def _kl_rows(
+    baseline: Any, candidate: Any, *, chunk_bytes: int = 64 * 1024 * 1024
+) -> tuple[Any, Any]:
+    """Per row, ``KL(baseline || candidate)`` in nats and whether the top token agrees."""
+    import numpy as np
+    import torch
+
+    if baseline.ndim != 2 or candidate.ndim != 2:
+        raise ValueError(
+            f"expected 2D logit arrays, got baseline {baseline.shape} "
+            f"and candidate {candidate.shape}"
+        )
+    if baseline.shape != candidate.shape:
+        raise ValueError(
+            f"logit shape mismatch: baseline {baseline.shape} vs candidate {candidate.shape}"
+        )
+    rows, vocab = baseline.shape
+    if rows == 0 or vocab == 0:
+        raise ValueError(f"logit arrays must be non-empty, got shape {baseline.shape}")
+
+    chunk_rows = max(1, min(rows, chunk_bytes // max(vocab * 8, 1)))
+    kl_out = np.empty(rows, dtype=np.float64)
+    agree_out = np.empty(rows, dtype=np.bool_)
+    for start in range(0, rows, chunk_rows):
+        stop = min(start + chunk_rows, rows)
+        base_raw = torch.from_numpy(np.array(baseline[start:stop], dtype=np.float64, copy=True))
+        cand_raw = torch.from_numpy(np.array(candidate[start:stop], dtype=np.float64, copy=True))
+        if not bool(torch.isfinite(base_raw).all()) or not bool(torch.isfinite(cand_raw).all()):
+            raise ValueError(f"non-finite logits encountered in rows [{start}, {stop})")
+        base = base_raw.log_softmax(-1)
+        cand = cand_raw.log_softmax(-1)
+        kl = (base.exp() * (base - cand)).sum(-1).clamp_min(0.0)
+        kl_out[start:stop] = kl.numpy()
+        agree_out[start:stop] = (base.argmax(-1) == cand.argmax(-1)).numpy()
+    return kl_out, agree_out
+
+
+def compare_logit_dumps(baseline_dir: Path, candidate_dir: Path) -> dict[str, Any]:
+    """Full-vocabulary KL of two ``logits`` directories, for the answer rows and for the others."""
+    import numpy as np
+
+    base, cand = (
+        json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+        for d in (baseline_dir, candidate_dir)
+    )
+    if base["cases"] != cand["cases"]:
+        raise ValueError("the two directories hold different prompts or rows")
+    if not base["cases"]:
+        raise ValueError("manifest contains no cases")
+    parts: dict[str, list[tuple[Any, Any]]] = {"critical": [], "other": []}
+    by_task: dict[str, list[Any]] = {}
+    expected_vocab: int | None = None
+    for case in base["cases"]:
+        name = f"{case['case_id']}.npy"
+        base_arr = np.load(baseline_dir / name, mmap_mode="r")
+        cand_arr = np.load(candidate_dir / name, mmap_mode="r")
+        try:
+            if base_arr.ndim != 2 or cand_arr.ndim != 2:
+                raise ValueError(
+                    f"{name}: expected 2D logit arrays, got {base_arr.shape} and {cand_arr.shape}"
+                )
+            if base_arr.shape != cand_arr.shape:
+                raise ValueError(
+                    f"{name}: shape mismatch baseline {base_arr.shape} "
+                    f"vs candidate {cand_arr.shape}"
+                )
+            if base_arr.shape[0] != len(case["rows"]):
+                raise ValueError(
+                    f"{name}: array has {base_arr.shape[0]} rows, "
+                    f"manifest lists {len(case['rows'])}"
+                )
+            if base_arr.shape[1] == 0:
+                raise ValueError(f"{name}: vocabulary dimension is empty")
+            if expected_vocab is None:
+                expected_vocab = int(base_arr.shape[1])
+            elif int(base_arr.shape[1]) != expected_vocab:
+                raise ValueError(
+                    f"{name}: vocabulary size {base_arr.shape[1]} "
+                    f"differs from earlier {expected_vocab}"
+                )
+            rows_arr = np.asarray(case["rows"])
+            crit_arr = np.asarray(case["critical"])
+            if not set(crit_arr.tolist()).issubset(set(rows_arr.tolist())):
+                raise ValueError(f"{name}: critical rows are not a subset of recorded rows")
+            kl, agree = _kl_rows(base_arr, cand_arr)
+        finally:
+            del base_arr, cand_arr
+        critical = np.isin(rows_arr, crit_arr)
+        parts["critical"].append((kl[critical], agree[critical]))
+        parts["other"].append((kl[~critical], agree[~critical]))
+        by_task.setdefault(case["task_kind"], []).append(kl[critical])
+
+    def summary(pairs: list[tuple[Any, Any]]) -> dict[str, float | int]:
+        kl = np.concatenate([k for k, _ in pairs]) if pairs else np.empty(0, dtype=np.float64)
+        agree = np.concatenate([a for _, a in pairs]) if pairs else np.empty(0, dtype=np.bool_)
+        if len(kl) == 0:
+            return {
+                "rows": 0,
+                "mean_kl": 0.0,
+                "p95_kl": 0.0,
+                "max_kl": 0.0,
+                "top1_agreement": 1.0,
+            }
+        return {
+            "rows": len(kl),
+            "mean_kl": float(kl.mean()),
+            "p95_kl": float(np.quantile(kl, 0.95)),
+            "max_kl": float(kl.max()),
+            "top1_agreement": float(agree.mean()),
+        }
+
+    return {
+        "mode": "compare-logits",
+        "baseline": {k: base[k] for k in ("kv_dtype", "sealkv_tiered", "context_len")},
+        "candidate": {k: cand[k] for k in ("kv_dtype", "sealkv_tiered", "context_len")},
+        "cases": len(base["cases"]),
+        "critical": summary(parts["critical"]),
+        "other": summary(parts["other"]),
+        "critical_mean_kl_by_task": {
+            kind: float(np.concatenate(rows).mean()) for kind, rows in sorted(by_task.items())
+        },
+    }
 
 
 def _http_stream_completion(
@@ -1787,6 +2164,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "coding-agent",
             "quality",
             "compare-quality",
+            "logits",
+            "compare-logits",
             "compare",
         ),
         required=True,
@@ -1806,6 +2185,29 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="core",
         help="Quality task suite for --mode quality (extended adds MRCR/NoLiMa/JSON/negation).",
     )
+    p.add_argument(
+        "--chat-template",
+        action="store_true",
+        help="Ask the quality tasks as a user turn, rendered with the model's chat template.",
+    )
+    p.add_argument(
+        "--reasoning-effort",
+        default=None,
+        help="Effort level for the chat template (none, low, ...); the template's own by default.",
+    )
+    p.add_argument(
+        "--answer-tokens",
+        type=int,
+        default=0,
+        help="Output limit per quality task, thinking included; 0 keeps 24, or 96 for tables.",
+    )
+    p.add_argument("--sealkv-tiered", action="store_true", help="Keep cold SealKV groups in RAM.")
+    p.add_argument("--sealkv-read-mode", choices=("full", "guard", "tail"), default="full")
+    p.add_argument("--sealkv-group-budget", type=int, default=16)
+    p.add_argument("--logits-dir", type=Path, default=None, help="Where --mode logits writes.")
+    p.add_argument("--logits-stride", type=int, default=16, help="Keep every n-th other row.")
+    p.add_argument("--baseline-dir", type=Path, default=None, help="For --mode compare-logits.")
+    p.add_argument("--candidate-dir", type=Path, default=None, help="For --mode compare-logits.")
     p.add_argument("--baseline-report", type=Path, default=None)
     p.add_argument("--candidate-report", type=Path, default=None)
     p.add_argument("--max-drop-pp", type=float, default=1.0)
@@ -1830,7 +2232,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--out", type=Path, default=None, help="Output JSON path under benchmarks/results/"
     )
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.logits_stride < 1:
+        p.error("--logits-stride must be at least 1")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1845,6 +2250,14 @@ def main(argv: list[str] | None = None) -> int:
         report = run_coding_agent_eval(args)
     elif args.mode == "quality":
         report = run_quality_eval(args)
+    elif args.mode == "logits":
+        if args.logits_dir is None:
+            raise ValueError("--logits-dir is required for --mode logits")
+        report = run_logits_dump(args)
+    elif args.mode == "compare-logits":
+        if args.baseline_dir is None or args.candidate_dir is None:
+            raise ValueError("--baseline-dir and --candidate-dir are required for compare-logits")
+        report = compare_logit_dumps(args.baseline_dir, args.candidate_dir)
     elif args.mode == "compare-quality":
         if args.baseline_report is None or args.candidate_report is None:
             raise ValueError(
