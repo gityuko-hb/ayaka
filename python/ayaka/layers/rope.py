@@ -20,6 +20,10 @@ These are the formulas of Hugging Face's ``modeling_rope_utils`` for the same
 names; ``tests/layers`` checks the frequencies against independent copies of
 them and, with ``transformers`` installed, against the library itself.
 
+The table takes ``4 * rotary_dim`` bytes for every position, 512 MiB for a context of one million
+and 128 rotated channels. After :meth:`RotaryEmbedding.drop_table` there is none, and a step
+computes the rows of its own positions. They hold the same bits.
+
 The table is a buffer, not a parameter: no checkpoint stores it. A model built
 on the meta device has no table until :meth:`RotaryEmbedding.reset_cache` runs,
 which ``CausalLM.initialize_buffers`` does after the loader has given the model
@@ -39,6 +43,9 @@ if TYPE_CHECKING:
     from ayaka.ops.backend import OpsBackend
 
 __all__ = ["RotaryEmbedding", "rope_inverse_frequencies"]
+
+type _KnownRows = dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
+"""By embedding and positions: the positions, their rows and the index of each."""
 
 
 def rope_inverse_frequencies(
@@ -186,6 +193,7 @@ class RotaryEmbedding(nn.Module):
         self.attention_factor = attention_factor
         self._inv_freq = inv_freq
         self._ops = ops.rope
+        self.has_table = True
         self.register_buffer(
             "cache",
             torch.empty(max_positions, rotary_dim, dtype=torch.float32, device=device),
@@ -199,15 +207,63 @@ class RotaryEmbedding(nn.Module):
         """Compute the table into the buffer, on whatever device it now lives."""
         inv_freq = torch.tensor(self._inv_freq, dtype=torch.float32, device=self.cache.device)
         self._inv_freq_cache = inv_freq
-        self._ops.build_cache(inv_freq, self.cache, attention_factor=self.attention_factor)
+        if self.has_table:
+            self._ops.build_cache(inv_freq, self.cache, attention_factor=self.attention_factor)
 
-    def forward(self, positions: torch.Tensor, q: torch.Tensor, k: torch.Tensor) -> None:
+    def drop_table(self) -> None:
+        """Do without the table from now on; before the loader gives the model its memory."""
+        self.has_table = False
+        self.cache = self.cache.new_empty((0, self.rotary_dim))
+
+    def rows(
+        self, positions: torch.Tensor, known_rows: _KnownRows | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """A table that holds ``positions``, and the index of each of them in it.
+
+        That is the whole table and ``positions`` themselves, or, without a table, one row for
+        each. ``known_rows``, from :meth:`~ayaka.layers.context.RotaryRows.for_layer`,
+        keeps these for the layers after
+        this one.
+        """
+        if self.has_table:
+            return self.cache, positions
+        key = (id(self), id(positions))
+        known = None if known_rows is None else known_rows.get(key)
+        if known is None:
+            inv_freq = self._inverse_frequencies(positions.device)
+            count = positions.shape[0]
+            rows = torch.empty(
+                (count, self.rotary_dim), dtype=torch.float32, device=positions.device
+            )
+            self._ops.build_rows(positions, inv_freq, rows, attention_factor=self.attention_factor)
+            indices = torch.arange(count, dtype=torch.int32, device=positions.device)
+            known = (positions, rows, indices)  # the positions too, so that no other has their id
+            if known_rows is not None:
+                known_rows[key] = known
+        return known[1], known[2]
+
+    def _inverse_frequencies(self, device: torch.device) -> torch.Tensor:
+        inv_freq = self._inv_freq_cache
+        if inv_freq is None or inv_freq.device != device:
+            inv_freq = torch.tensor(self._inv_freq, dtype=torch.float32, device=device)
+            self._inv_freq_cache = inv_freq
+        return inv_freq
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        known_rows: _KnownRows | None = None,
+    ) -> None:
         """Rotate ``q`` ``[N, heads, head_dim]`` and ``k`` ``[N, kv_heads, head_dim]`` in place.
 
         ``positions`` is the ``[N]`` position of each row; every one must be below
-        ``max_positions`` (the op does not check, a check would read the device).
+        ``max_positions`` (the op does not check, a check would read the device). ``known_rows``
+        is for :meth:`rows`.
         """
-        self._ops.apply(positions, q, k, self.cache, interleaved=self.interleaved)
+        table, indices = self.rows(positions, known_rows)
+        self._ops.apply(indices, q, k, table, interleaved=self.interleaved)
 
     def rotate_tensor(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         """Return a rotated copy of a single ``[N, heads, head_dim]`` tensor without mutating it.
@@ -217,7 +273,8 @@ class RotaryEmbedding(nn.Module):
         """
         out = x.clone().contiguous()
         dummy = torch.empty((x.shape[0], 1, x.shape[2]), dtype=x.dtype, device=x.device)
-        self._ops.apply(positions, out, dummy, self.cache, interleaved=self.interleaved)
+        table, indices = self.rows(positions)
+        self._ops.apply(indices, out, dummy, table, interleaved=self.interleaved)
         return out
 
     def apply_mrope(
@@ -231,10 +288,7 @@ class RotaryEmbedding(nn.Module):
     ) -> None:
         """Apply 3D multimodal RoPE (T, H, W axes) in place to ``q`` and ``k``."""
         half = self.rotary_dim // 2
-        inv = self._inv_freq_cache
-        if inv is None or inv.device != q.device:
-            inv = torch.tensor(self._inv_freq, dtype=torch.float32, device=q.device)
-            self._inv_freq_cache = inv
+        inv = self._inverse_frequencies(q.device)
         angles = positions_3d[..., None].float() * inv
         cos_all = angles.cos() * self.attention_factor
         sin_all = angles.sin() * self.attention_factor

@@ -164,7 +164,7 @@ class _Gemma4Attention(nn.Module):
 
         if self.is_shared:
             dummy_k = torch.zeros((rows, 1, self.head_dim), dtype=q.dtype, device=q.device)
-            self.rotary(meta.positions, q, dummy_k)
+            self.rotary(meta.positions, q, dummy_k, context.rotary_rows.for_layer(self.layer_id))
         else:
             if (
                 self.k_proj is None
@@ -185,7 +185,7 @@ class _Gemma4Attention(nn.Module):
             )
             k = self.k_norm(k_raw)
             v = self.v_norm(v_raw)
-            self.rotary(meta.positions, q, k)
+            self.rotary(meta.positions, q, k, context.rotary_rows.for_layer(self.layer_id))
             self._kvcache.store(k, v, buffers, meta)
 
         if (

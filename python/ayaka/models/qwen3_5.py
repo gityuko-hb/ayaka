@@ -195,7 +195,7 @@ class Qwen35FullAttention(nn.Module):
         elif context.rope_position_offsets is not None:
             self.rotary(meta.positions + context.rope_position_offsets, q, k)
         else:
-            self.rotary(meta.positions, q, k)
+            self.rotary(meta.positions, q, k, context.rotary_rows.for_layer(self.layer_id))
         attended = torch.empty_like(q)
         if context.sealkv is not None and context.sealkv.has_layer(self.layer_id):
             context.sealkv.store_raw(self.layer_id, k, v)

@@ -311,6 +311,12 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         "for a quarter of the head",
     )
     where.add_argument(
+        "--no-rope-table",
+        action="store_true",
+        help="compute the rotary embedding of each step instead of keeping a table of all "
+        "positions; same tokens, saves 512 MiB for 1M positions of 128 channels",
+    )
+    where.add_argument(
         "--graph-buckets",
         default=None,
         metavar="LIST",
