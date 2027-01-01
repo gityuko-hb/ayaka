@@ -73,8 +73,6 @@ _REGISTRY_DTYPE = {
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("use_fp8", [False, True])
 def test_absorbed_mla_matches_uncompressed_mha_oracle(dtype: Any, use_fp8: bool) -> None:
-    if use_fp8 and dtype is torch.float32:
-        return
     torch.manual_seed(17)
     ops = load_backend(["torch"], device="cpu", dtype=_REGISTRY_DTYPE[dtype])
     block_size = 4

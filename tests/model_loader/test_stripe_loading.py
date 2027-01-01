@@ -349,26 +349,31 @@ def test_direct_io_einval_falls_back_to_buffered_and_evicts(
 
     from ayaka.memory.pinned_ring import ZeroBouncePinnedRing
 
-    data = b"Z" * 12288
+    data = bytes(range(256)) * 48
     path = tmp_path / "fallback.bin"
     path.write_bytes(data)
+    attempts: list[tuple[int, int]] = []
     evicted: list[tuple[int, int]] = []
 
     with (
         ZeroBouncePinnedRing(16384, slot_bytes=16384, register_cuda=False) as ring,
-        ShardFile(path, size=len(data), direct=True) as sf,
+        ShardFile(path, size=len(data)) as sf,
     ):
 
-        def fail_direct(*_: object, **__: object) -> bool:
+        def fail_direct(view: memoryview, _addr: int, offset: int) -> bool:
+            attempts.append((offset, len(view)))
             raise OSError(errno.EINVAL, "O_DIRECT unsupported")
 
         def track_evict(offset: int, nbytes: int) -> None:
             evicted.append((offset, nbytes))
 
+        # Simulate an active backend even on hosts without O_DIRECT or a native library.
+        monkeypatch.setattr(sf, "_use_direct", True)
         monkeypatch.setattr(sf, "_read_direct_aligned_span", fail_direct)
         monkeypatch.setattr(sf, "evict_range", track_evict)
         mv = memoryview(ring.buffer.numpy())
         start, end = sf.read_aligned_into(mv, ring.buffer.data_ptr(), 13, 8192)
+        assert attempts == [(0, 12288)]
         assert bytes(mv[start:end]) == data[13 : 13 + 8192]
         assert not sf.is_direct
         assert sf.drop_cache
@@ -381,7 +386,8 @@ def test_drop_cache_calls_posix_fadvise_dontneed(
     """Buffered ShardFile with drop_cache=True advises POSIX_FADV_DONTNEED."""
     import os
 
-    if not hasattr(os, "posix_fadvise") or not hasattr(os, "POSIX_FADV_DONTNEED"):
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if not hasattr(os, "posix_fadvise") or dontneed is None:
         pytest.skip("posix_fadvise unavailable on this OS")
 
     calls: list[tuple[int, int, int]] = []
@@ -396,7 +402,7 @@ def test_drop_cache_calls_posix_fadvise_dontneed(
     with ShardFile(path, size=8192, direct=False, drop_cache=True) as sf:
         sf.read_into(memoryview(buf), 1024)
     assert bytes(buf) == b"A" * 4096
-    assert calls == [(1024, 4096, os.POSIX_FADV_DONTNEED)]
+    assert calls == [(1024, 4096, dontneed)]
 
 
 def test_arena_open_readonly_preserves_file_and_rejects_writes(tmp_path: Path) -> None:

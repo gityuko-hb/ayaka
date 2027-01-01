@@ -106,7 +106,7 @@ def _pack_lut3(indices: torch.Tensor) -> torch.Tensor:
     return stacked.to(torch.uint32).view(torch.int32).contiguous()
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for P1 GPU fused kernels")
+@pytest.mark.gpu
 @pytest.mark.parametrize("with_qknorm", [False, True])
 @pytest.mark.parametrize("interleaved", [False, True])
 def test_p1_fused_qkv_qknorm_rope_store_parity(with_qknorm: bool, interleaved: bool) -> None:
@@ -175,7 +175,7 @@ def test_p1_fused_qkv_qknorm_rope_store_parity(with_qknorm: bool, interleaved: b
     torch.testing.assert_close(flat_v.float(), v_ref.float(), atol=1e-3, rtol=1e-3)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for P1 norm/act/L2")
+@pytest.mark.gpu
 def test_p1_fused_add_rms_norm_silu_mul_and_l2_pin() -> None:
     torch.manual_seed(7)
     device = torch.device("cuda")
@@ -215,6 +215,7 @@ def test_p1_fused_add_rms_norm_silu_mul_and_l2_pin() -> None:
     assert pool.pin_sink_in_l2(hit_ratio=0.5) is True
 
 
+@pytest.mark.unit
 def test_p2_hugepage_ring_registered_ioring_coalesce_and_striping(tmp_path: Path) -> None:
     # 1. Coalescing adjacent 4 KiB items into 64 KiB SQEs
     base_ptr = 0x100000
@@ -305,6 +306,7 @@ def test_p2_hugepage_ring_registered_ioring_coalesce_and_striping(tmp_path: Path
         striped.close()
 
 
+@pytest.mark.unit
 def test_p3_cpu_simd_bf16_lut3_numa_and_scheduler_backend(monkeypatch: pytest.MonkeyPatch) -> None:
     assert physical_core_count() >= 1
     assert cpu_simd_level() >= SIMD_SCALAR
@@ -361,6 +363,7 @@ def test_p3_cpu_simd_bf16_lut3_numa_and_scheduler_backend(monkeypatch: pytest.Mo
     assert info.active in ("python", "rust")
 
 
+@pytest.mark.unit
 def test_p3_sealkv_async_overlap_eligibility_and_double_buffered_staging() -> None:
     pool = SealKVPool(
         SealKVSpec(

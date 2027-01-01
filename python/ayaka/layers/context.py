@@ -33,8 +33,6 @@ if TYPE_CHECKING:
 
 __all__ = ["FeatureSink", "ForwardContext", "RotaryRows", "StateCheckpointCapture"]
 
-_EMPTY_PROXY: Mapping[int, object] = MappingProxyType({})
-
 
 def _empty_attention_map() -> Mapping[int, AttentionMetadata]:
     return {}

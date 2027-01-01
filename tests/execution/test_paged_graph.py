@@ -49,7 +49,8 @@ _TOP_K = 2
 
 def _write_checkpoint(directory: Path, *, fp8: bool) -> None:
     """A random Qwen3.5 mixture-of-experts checkpoint, with block FP8 weights or none."""
-    safetensors: Any = pytest.importorskip("safetensors.torch")
+    from safetensors_files import write_torch_safetensors
+
     raw: dict[str, Any] = {
         "architectures": ["Qwen3_5MoeForConditionalGeneration"],
         "tie_word_embeddings": False,
@@ -108,7 +109,7 @@ def _write_checkpoint(directory: Path, *, fp8: bool) -> None:
             value = value * 0.2
         state[name] = value
     (directory / "config.json").write_text(json.dumps(raw), encoding="utf-8")
-    safetensors.save_file(state, str(directory / "model.safetensors"))
+    write_torch_safetensors(directory / "model.safetensors", state)
 
 
 def _request(name: str, prompt_seed: int, max_tokens: int, **sampling: Any) -> GenerateRequest:

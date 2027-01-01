@@ -1169,7 +1169,6 @@ class SealKVPool:
         self._index_centroids_q4: Tensor | None = None
         self._index_meta_fp16: Tensor | None = None
         self._index_full_centroids_q4: Tensor | None = None
-        self._index_full_meta_fp16: Tensor | None = None
         self._index_per_kv_head: bool = True
         self._index_rope_dim: int = 0
         self._index_populated: bool = False
@@ -1209,7 +1208,6 @@ class SealKVPool:
         # Never allocate permanent full-pool per-head buffers when per_kv_head=False;
         # seal_blocks_all_layers uses a tiny transient batch scratch sized to len(dst32).
         self._index_full_centroids_q4 = None
-        self._index_full_meta_fp16 = None
 
     @property
     def num_index_blocks(self) -> int:

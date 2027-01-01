@@ -368,6 +368,7 @@ class TestFromHfConfig:
         assert caught.value.code == "KV_HEADS_NOT_DIVISOR"
 
 
+@pytest.mark.unit
 class TestSlidingWindow:
     def test_no_window_serves_the_trained_context(self) -> None:
         config = ModelConfig.from_hf_config(LLAMA_JSON)
@@ -418,6 +419,7 @@ class TestSlidingWindow:
             make(sliding_window=0)
 
 
+@pytest.mark.unit
 class TestQwen2Defaults:
     def test_qwen2_without_the_tie_key_or_theta_reads_its_config_class_defaults(self) -> None:
         raw = {

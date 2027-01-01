@@ -32,8 +32,6 @@ from ayaka.engine.llm import LLM
 from ayaka.kvcache.storage.spec import KVSpec, LatentKVGroup
 from ayaka.utils.dtypes import DType
 
-_ITEMSIZE = {"BF16": 2, "F32": 4}
-
 
 def _write_safetensors(path: Path, tensors: dict[str, torch.Tensor]) -> None:
     header: dict[str, object] = {}

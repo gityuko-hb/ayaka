@@ -19,7 +19,6 @@ from ayaka.core.params import SamplingParams
 from ayaka.utils.dtypes import DType
 
 torch: Any = pytest.importorskip("torch")
-safetensors_torch: Any = pytest.importorskip("safetensors.torch")
 
 from ayaka.engine.build import plan_engine  # noqa: E402
 from ayaka.engine.llm import LLM  # noqa: E402
@@ -33,6 +32,7 @@ from ayaka.models.dflash import (  # noqa: E402
 from ayaka.ops.backend import load_backend  # noqa: E402
 from dflash_reference import dflash_reference_draft  # noqa: E402
 from llama_support import llama_config, llama_state, write_llama  # noqa: E402
+from safetensors_files import write_torch_safetensors  # noqa: E402
 from tiny_model import patch_tokenizer_loading, tiny_tokenizer  # noqa: E402
 
 if TYPE_CHECKING:
@@ -96,7 +96,7 @@ def _write_tiny_dflash(
         state[f"{p}mlp.gate_proj.weight"] = w(inner, h)
         state[f"{p}mlp.up_proj.weight"] = w(inner, h)
         state[f"{p}mlp.down_proj.weight"] = w(h, inner)
-    safetensors_torch.save_file(state, str(directory / "model.safetensors"))
+    write_torch_safetensors(directory / "model.safetensors", state)
     return cfg, state
 
 

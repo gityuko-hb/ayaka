@@ -782,9 +782,6 @@ class Qwen3_5ForConditionalGeneration(CausalLM):  # noqa: N801 -- matches Huggin
             return None, None
         return None, torch.tensor(offsets, dtype=torch.int64, device=device)
 
-    def _check_part_pattern(self, name: str) -> bool:
-        return bool(re.fullmatch(r"layers\.\d+\.mlp\.gate_up_proj\.(weight|bias)", name))
-
 
 class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):  # noqa: N801
     """Text-only hybrid decoder supporting both split 2D and stacked 3D expert checkpoints."""

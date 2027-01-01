@@ -233,10 +233,10 @@ def test_engine_build_extends_tiny_qwen3_5_with_yarn_and_rejects_unscaled(tmp_pa
     from ayaka.engine.build import build_engine
     from ayaka.models.qwen3_5 import Qwen3_5ForConditionalGeneration
     from ayaka.ops.backend import load_backend
+    from safetensors_files import write_torch_safetensors
     from tiny_model import tiny_tokenizer
     from tokenizer_fakes import FakeTokenizer
 
-    safetensors: Any = pytest.importorskip("safetensors.torch")
     raw_cfg: dict[str, Any] = {
         "architectures": ["Qwen3_5ForConditionalGeneration"],
         "tie_word_embeddings": False,
@@ -272,7 +272,7 @@ def test_engine_build_extends_tiny_qwen3_5_with_yarn_and_rejects_unscaled(tmp_pa
     for spec in model.checkpoint_specs():
         state[spec.name] = torch.randn(spec.shape, generator=gen) * 0.05
     (tmp_path / "config.json").write_text(json.dumps(raw_cfg), encoding="utf-8")
-    safetensors.save_file(state, str(tmp_path / "model.safetensors"))
+    write_torch_safetensors(tmp_path / "model.safetensors", state)
 
     base_engine_cfg = EngineConfig(
         source=ModelSourceConfig(str(tmp_path), offline=True),

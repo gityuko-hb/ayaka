@@ -761,6 +761,7 @@ def test_engine_core_cycle_overlap_records_prefill_rate(tmp_path: Path) -> None:
         engine.shutdown()
 
 
+@pytest.mark.unit
 def test_the_prefill_rate_covers_the_chunks_that_do_not_wait_for_the_gpu(tmp_path: Path) -> None:
     # Only the last chunk of a prompt samples, so only its step waits for the device. Timing the
     # others on their own made a prefill look so fast that no long prefix was ever restored.
