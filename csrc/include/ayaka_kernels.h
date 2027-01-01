@@ -487,6 +487,51 @@ AYAKA_API int32_t ayaka_paged_ragged_attention_ex(
     void* stream
 );
 
+/* Decode attention, one row per request, for groups of requests whose block tables begin with the same cache blocks:
+ * the tokens in them are read once for all requests of a group that share a tile. BF16 and FP16 queries over blocks of a
+ * multiple of 16 tokens; other inputs return -2. A request is rounded differently than by ayaka_paged_decode_segments.
+ *
+ * groups: [3, batch]. For each place, in this order: the row that is attended there, or -1 for none; the first place of
+ *         its group, whose places follow each other; and how many stages of 16 tokens all of the group have in common,
+ *         which must be cached for each of them. Rows that are in no place are not written. Places without a row come
+ *         last.
+ *
+ * The scratch memory works as for ayaka_paged_ragged_attention_ex. */
+AYAKA_API int64_t ayaka_paged_decode_shared_workspace_bytes(
+    int32_t batch,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t block_size,
+    int32_t dtype,
+    int64_t* counter_bytes
+);
+AYAKA_API int32_t ayaka_paged_decode_shared(
+    const void* q,
+    const void* k_cache,
+    const void* v_cache,
+    const int32_t* block_table,
+    const int32_t* kv_lengths,
+    const int32_t* groups,
+    const float* sinks,
+    void* out,
+    int32_t batch,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t block_size,
+    int32_t max_blocks,
+    int32_t layout,
+    int32_t dtype,
+    int32_t is_fp8_cache,
+    float scale,
+    float k_scale,
+    float v_scale,
+    void* workspace,
+    int64_t workspace_bytes,
+    void* stream
+);
+
 /* Zero-sync on-GPU decode metadata builder: fills positions and slot_mapping. */
 AYAKA_API int32_t ayaka_build_decode_metadata_gpu(
     const int32_t* kv_lengths,

@@ -399,6 +399,10 @@ Flags shared by `run`, `serve`, `plan`, `bench` and `replay`: `--device`, `--dty
 one request with a 4-bit index of the output head instead of reading the whole head. The tokens stay the same. It needs
 `--device cuda` with CUDA graphs, `--dtype bf16`, the native CUDA kernels, a model of the Llama, Qwen, Phi-3, MiMo or
 OLMoE families whose output head is not quantized, and device memory for a little more than a quarter of the head.
+`--share-prefix-reads` (off by default) lets 8 or more decoding requests that begin with the same cached blocks read them
+together, which is faster for long prompts that many requests share. A request is then rounded differently than on its
+own, so a greedy answer can change where two tokens are about equally likely. It needs the `cuda` backend and a raw or
+FP8 KV cache.
 `serve` and `bench` also take `--record DIR` (token ids of every request, owner-only). `ayaka COMMAND --help` lists
 every flag with its default.
 

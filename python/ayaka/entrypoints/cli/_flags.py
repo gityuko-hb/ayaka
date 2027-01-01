@@ -317,6 +317,12 @@ def _engine_flags(command: argparse.ArgumentParser) -> None:
         "positions; same tokens, saves 512 MiB for 1M positions of 128 channels",
     )
     where.add_argument(
+        "--share-prefix-reads",
+        action="store_true",
+        help="let 8 or more decoding requests with the same cached beginning read it together; "
+        "faster for long ones, but rounded differently than a request on its own",
+    )
+    where.add_argument(
         "--graph-buckets",
         default=None,
         metavar="LIST",

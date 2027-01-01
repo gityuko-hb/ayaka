@@ -17,6 +17,10 @@
  * Sealed SealKV blocks hold rotated keys and values with 2 or 4 bits a channel. The kernel for them rotates the queries
  * once, works on rotated numbers, and rotates the outputs back at the end. A stage is one cache block then: its record
  * is decoded, or its raw keys and values are rotated, once for all slots of the tile.
+ *
+ * Requests that start with the same prompt point to the same cache blocks. For decode steps there is a variant that
+ * walks along such tokens once for all requests of the tile that have them, and then along the rest of each request.
+ * A row adds its tokens in the same order as without it.
  */
 
 #include <float.h>
@@ -45,6 +49,7 @@ struct TileArgs {
     const int32_t* kv_lengths;
     const int32_t* request_of_row;
     const int32_t* row_positions;
+    const int32_t* groups;  // [3, rows], only for shared tokens: see paged_ragged_tile_kernel
     const float* sinks;
     void* out;
     float4* sums;       // [tiles, splits, vectors of a thread, threads], only for split tiles
@@ -273,7 +278,11 @@ __device__ __forceinline__ void decode_record(const uint8_t* record, uint8_t (&l
 
 // T is the type of the queries and the output, except for a cache with sealed blocks, which reads it from the arguments.
 // Inside a fragment the channels of E4M3 are ordered by the byte that a register keeps them in; the output undoes that.
-template <typename T, typename Cache, int HEAD_DIM, int WARPS>
+//
+// SHARED: a decode step, one row per request, in which groups of requests begin with the same cache blocks. Three
+// numbers belong to each place in the grid: the row that is worked on there, or -1 for none, the place where its group
+// begins, and the stages that all of the group have in common. The places of a group follow each other.
+template <typename T, typename Cache, int HEAD_DIM, int WARPS, bool SHARED = false>
 __global__ void paged_ragged_tile_kernel(const TileArgs a) {
 #if AYAKA_HAS_SM80
     using M = typename Cache::MmaType;
@@ -299,11 +308,17 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
     __shared__ int s_cached[kSlots];
     __shared__ int s_first[kSlots];
     __shared__ int s_last[kSlots];
-    // Of the rows of one request, at the index of the first of them: the row after the last one, and the first and
-    // last stage any of them sees.
+    // A run is some stages that the rows [from, to) of the tile see. The rows of one request are a run, at the index of
+    // the first of them: the row after the last one, and the first and last stage any of them sees. With shared tokens
+    // row n has two runs: 2n for what its group has in common, if it is the first of them in the tile, and 2n + 1 for
+    // its own tokens.
+    constexpr int kRuns = SHARED ? 2 * kSlots : kSlots;
     __shared__ int s_to[kSlots];
-    __shared__ int s_lowest[kSlots];
-    __shared__ int s_highest[kSlots];
+    __shared__ int s_lowest[kRuns];
+    __shared__ int s_highest[kRuns];
+    const auto row_from = [&](int run) { return SHARED ? run >> 1 : run; };
+    const auto row_to = [&](int run) { return SHARED && (run & 1) ? (run >> 1) + 1 : s_to[row_from(run)]; };
+    const auto run_after = [&](int run) { return SHARED ? run + 1 : s_to[run]; };
     __shared__ int64_t s_at[kSlots];  // where the vector of a slot starts, or -1. Too long-lived for a register
 
     const int tid = threadIdx.x;
@@ -320,9 +335,17 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
     const int kv_h = blockIdx.y / head_tiles;
     const int first_head = kv_h * per_kv + blockIdx.y % head_tiles * a.tile_heads;
     const int heads = min(a.tile_heads, (kv_h + 1) * per_kv - first_head);
+    const auto row_at = [&](int place) { return SHARED ? a.groups[first_row + place] : first_row + place; };
 
     // The tokens every row sees, first to last.
-    if (tid < rows) {
+    if (SHARED && tid < rows) {
+        const int request = row_at(tid);
+        const int cached = request < 0 ? 0 : a.kv_lengths[request];
+        s_request[tid] = request;
+        s_cached[tid] = cached;
+        s_last[tid] = cached - 1;
+        s_first[tid] = 0;
+    } else if (tid < rows) {
         const int request = a.request_of_row[first_row + tid];
         const int cached = a.kv_lengths[request];
         const int last = min(a.row_positions[first_row + tid], cached - 1);
@@ -341,8 +364,8 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
         const int slot = warp * 16 + i * 8 + g;
         const int head = slot % a.tile_heads;
         row_of[i] = slot / a.tile_heads;
-        used[i] = row_of[i] < rows && head < heads;
-        const int64_t row = static_cast<int64_t>(first_row) + row_of[i];
+        used[i] = row_of[i] < rows && head < heads && (!SHARED || row_at(row_of[i]) >= 0);
+        const int64_t row = SHARED && used[i] ? row_at(row_of[i]) : static_cast<int64_t>(first_row) + row_of[i];
         at[i] = used[i] ? (row * a.num_heads + first_head + head) * HEAD_DIM : 0;
         if (c == 0) {
             s_at[slot] = used[i] ? at[i] : -1;
@@ -416,7 +439,22 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
     }
     __syncthreads();
 
-    if (tid < rows && (tid == 0 || s_request[tid] != s_request[tid - 1])) {
+    if (SHARED) {
+        if (tid < rows) {
+            const int first = max(0, a.groups[a.total_rows + first_row + tid] - first_row);  // of the group in the tile
+            int to = tid + 1;
+            #pragma unroll 1
+            while (to < rows && a.groups[a.total_rows + first_row + to] == a.groups[a.total_rows + first_row + tid]) {
+                ++to;
+            }
+            s_to[tid] = to;
+            const int shared = to - first > 1 ? a.groups[2 * a.total_rows + first_row + tid] : 0;
+            s_lowest[2 * tid] = 0;
+            s_highest[2 * tid] = tid == first ? shared - 1 : -1;
+            s_lowest[2 * tid + 1] = shared;
+            s_highest[2 * tid + 1] = s_last[tid] < 0 ? shared - 1 : s_last[tid] / kStageTokens;
+        }
+    } else if (tid < rows && (tid == 0 || s_request[tid] != s_request[tid - 1])) {
         int to = tid + 1;
         int lowest = s_first[tid];
         int highest = s_last[tid];
@@ -435,8 +473,8 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
     // meet costs more than it saves. The blocks of a tile all come to the same number.
     int stages = 0;
     #pragma unroll 1
-    for (int from = 0; from < rows; from = s_to[from]) {
-        stages += s_highest[from] - s_lowest[from] + 1;
+    for (int run = 0; row_from(run) < rows; run = run_after(run)) {
+        stages += s_highest[run] - s_lowest[run] + 1;
     }
     const int splits = max(1, min(a.splits, stages / kSplitStages));
     if (static_cast<int>(blockIdx.z) >= splits) {
@@ -444,9 +482,9 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
     }
     const int per_split = (stages + splits - 1) / splits;
 
-    // The next stage this block copies: one of the request whose rows start at `from`, with `left` stages to go.
+    // The next stage this block copies: one of a run, with `left` stages to go.
     struct Walk {
-        int from;
+        int run;
         int stage;
         int left;
         int highest;  // stage of the request
@@ -462,11 +500,11 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
         #pragma unroll 1
         while (next.left > 0 && next.stage > next.highest) {
             by = next.stage - next.highest - 1;
-            next.from = s_to[next.from];
-            next.stage = s_lowest[next.from] + by;
-            next.highest = s_highest[next.from];
-            next.cached = s_cached[next.from];
-            next.blocks = s_request[next.from] * a.max_blocks;
+            next.run = run_after(next.run);
+            next.stage = s_lowest[next.run] + by;
+            next.highest = s_highest[next.run];
+            next.cached = s_cached[row_from(next.run)];
+            next.blocks = s_request[row_from(next.run)] * a.max_blocks;
         }
     };
 
@@ -486,7 +524,7 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
         if (next.left > 0) {
             const int token = next.stage * kStageTokens;
             const int block = a.block_shift >= 0 ? token >> a.block_shift : token / a.block_size;
-            const int blocks = kReadAgain ? s_request[next.from] * a.max_blocks : next.blocks;
+            const int blocks = kReadAgain ? s_request[row_from(next.run)] * a.max_blocks : next.blocks;
             const int64_t cache_block = a.block_table[blocks + block];
             if constexpr (kSealed) {
                 kind = cache_block > 0 ? kRawStage : cache_block < 0 ? kSealedStage : kNothing;
@@ -518,7 +556,7 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
                 return;
             }
         }
-        const int cached = (kReadAgain ? s_cached[next.from] : next.cached) - next.stage * kStageTokens;
+        const int cached = (kReadAgain ? s_cached[row_from(next.run)] : next.cached) - next.stage * kStageTokens;
         #pragma unroll
         for (int i = 0; i < kCopies; ++i) {
             const int v = tid + i * kThreads;
@@ -543,13 +581,13 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
     next.left = min(next.left, per_split);
     look_up();
     int buf = 0;
-    int seen_from = -1;  // the request see_first and see_last are about
+    int seen_run = -1;  // what see_first and see_last are about
     bool busy = false;
     int see_first[2];
     int see_last[2];
     // The stage that is worked on while the next one is copied.
     bool more = next.left > 0;
-    int from = next.from;
+    int run = next.run;
     int stage = next.stage;
     StageKind now = kind;
     if (more) {
@@ -561,7 +599,7 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
         // One barrier for two things: this stage is visible, and nobody still reads the other buffer.
         __syncthreads();
         more = next.left > 0;
-        const int then_from = next.from;
+        const int then_run = next.run;
         const int then_stage = next.stage;
         const StageKind then = kind;
         if (more) {
@@ -602,9 +640,10 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
             }
             __syncthreads();
         }
-        if (from != seen_from) {
-            seen_from = from;
-            const int to = s_to[from];
+        if (run != seen_run) {
+            seen_run = run;
+            const int from = row_from(run);
+            const int to = row_to(run);
             busy = warp * 16 / a.tile_heads < to && (warp * 16 + 15) / a.tile_heads >= from;
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
@@ -717,7 +756,7 @@ __global__ void paged_ragged_tile_kernel(const TileArgs a) {
                 }
             }
         }
-        from = then_from;
+        run = then_run;
         stage = then_stage;
         now = then;
         buf ^= 1;

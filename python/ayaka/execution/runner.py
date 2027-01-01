@@ -156,6 +156,7 @@ class ModelRunner:
         max_in_flight: int = 1,
         piecewise_graph: bool = False,
         sphere_blocks: int = 0,
+        share_prefixes: bool = False,
     ) -> None:
         self._model = model
         self._sampler = Sampler(model.ops.sampling)
@@ -198,6 +199,7 @@ class ModelRunner:
             max_rows=max_rows,
             device=device,
             has_linear_attention=state_pool is not None,
+            share_prefixes=share_prefixes,
         )
         self._graph: GraphRunner | None = None
         self.piecewise: PiecewiseDecoder | None = None

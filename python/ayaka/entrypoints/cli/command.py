@@ -398,6 +398,7 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
         sphere_blocks=args.sphere_blocks,
         pruned_head=bool(getattr(args, "pruned_head", False)),
         rope_table=not getattr(args, "no_rope_table", False),
+        share_prefix_reads=bool(getattr(args, "share_prefix_reads", False)),
         vision_load=args.vision_load,
         reprofile=bool(getattr(args, "reprofile", False)),
     )

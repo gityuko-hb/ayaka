@@ -44,6 +44,7 @@ from ayaka.engine._plan_helpers import (
     library_versions,
     max_running,
     pruned_head_bytes,
+    reject_shared_prefix_reads,
     release_cached_device_memory,
     resolve_kv_codec,
     resolve_serving_model_config,
@@ -649,6 +650,7 @@ def _plan(config: EngineConfig) -> tuple[EnginePlan, OpsBackend, int, StartupPro
         base_weights = stored[0]
     weights = base_weights + (vision_weights if device.vision_load == "eager" else 0)
     weights += pruned_head_bytes(model, config)
+    reject_shared_prefix_reads(model, config, groups)
     rotary_bytes = rotary_buffer_bytes(model)
     is_sealkv = isinstance(group, KVGroup) and group.spec.is_sealkv
     is_sealkv_tiered = is_sealkv and config.cache.sealkv_tiered
@@ -1467,6 +1469,7 @@ def build_engine(
             sealkv_layer_ids=sealkv_layer_ids,
             piecewise_graph=device.piecewise_graph,
             sphere_blocks=device.sphere_blocks,
+            share_prefixes=device.share_prefix_reads,
             verify_scratch=verify_scratch,
             release_vision_after_prefill=(device.vision_load == "lazy"),
             speculative=spec_cfg,

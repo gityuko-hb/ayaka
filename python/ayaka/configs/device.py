@@ -65,6 +65,11 @@ class DeviceConfig(ConfigMixin):
         rope_table: Keep the cosines and sines of every position the model serves on the device:
             four bytes for each rotated channel, 512 MiB for 1M positions of 128 channels. When
             off, each step computes those of its own positions, with the same bits.
+        share_prefix_reads: Let 8 or more decoding requests that begin with the same cached blocks
+            read them together, which takes less time the longer that beginning is. They are then
+            rounded differently than a request on its own, so a greedy answer can change where two
+            tokens are about equally likely. It needs the ``cuda`` backend and a raw or FP8 KV
+            cache; layers with a sliding window do not use it.
 
     Raises:
         TypeError: If a field has the wrong type (a raw string for ``dtype``, a
@@ -87,6 +92,7 @@ class DeviceConfig(ConfigMixin):
     sphere_blocks: int = 0
     pruned_head: bool = False
     rope_table: bool = True
+    share_prefix_reads: bool = False
 
     def __post_init__(self) -> None:
         require_text(self.device, "device.device")
@@ -138,6 +144,7 @@ class DeviceConfig(ConfigMixin):
             )
         require_bool(self.reprofile, "device.reprofile")
         require_bool(self.pruned_head, "device.pruned_head")
+        require_bool(self.share_prefix_reads, "device.share_prefix_reads")
         require_bool(self.rope_table, "device.rope_table")
         if self.pruned_head and not (self.uses_cuda_graph and 1 in self.graph_buckets):
             raise ConfigError(

@@ -22,7 +22,7 @@ from ayaka.utils.dtypes import DType
 from ayaka.utils.math_utils import div_ceil
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Sequence
 
     from ayaka.configs.device import DeviceConfig
     from ayaka.configs.engine import EngineConfig
@@ -41,6 +41,7 @@ __all__ = [
     "library_versions",
     "max_running",
     "pruned_head_bytes",
+    "reject_shared_prefix_reads",
     "release_cached_device_memory",
     "resolve_kv_codec",
     "resolve_serving_model_config",
@@ -400,6 +401,34 @@ def pruned_head_bytes(model: CausalLM, config: EngineConfig) -> int:
             "`uv run python csrc/build_kernels.py`"
         )
     return PrunedHead.index_bytes(int(weight.shape[0]), int(weight.shape[1]))
+
+
+def reject_shared_prefix_reads(
+    model: CausalLM, config: EngineConfig, groups: Sequence[KVGroup | LatentKVGroup]
+) -> None:
+    """Refuse ``device.share_prefix_reads`` where nothing would read anything together.
+
+    Raises:
+        UnsupportedFeatureError: If no layer keeps raw or FP8 keys and values on the device.
+        BackendError: If the attention ops or the native library cannot do it.
+    """
+    if not config.device.share_prefix_reads:
+        return
+    from ayaka.kvcache.storage.spec import KVGroup as PagedGroup
+
+    if all(not isinstance(group, PagedGroup) or group.spec.is_sealkv for group in groups):
+        raise UnsupportedFeatureError(
+            f"share_prefix_reads needs a raw or FP8 KV cache; {model.config.architecture} has "
+            f"none with kv_dtype={config.cache.kv_dtype!r}",
+            context={"features": ("share_prefix_reads",)},
+        )
+    available = getattr(model.ops.attention, "shares_prefixes", None)
+    if available is None or not available():
+        raise BackendError(
+            "share_prefix_reads needs the attention of the cuda backend with the native kernels of "
+            "this version: put cuda first in --backends and build them with "
+            "`uv run python csrc/build_kernels.py`"
+        )
 
 
 def device_weights_bytes(model: CausalLM, config: EngineConfig) -> int:
