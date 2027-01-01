@@ -56,6 +56,7 @@ from ayaka.execution.state_commit import StateCommitGraph
 from ayaka.layers.context import FeatureSink, ForwardContext
 from ayaka.layers.embedding.token import TokenEmbedding
 from ayaka.layers.ffn.moe import paged_experts
+from ayaka.layers.rope import RotaryEmbedding
 from ayaka.sampling.logits import LogitControls
 from ayaka.sampling.sampler import Sampler
 from ayaka.scheduler.step import placeholder_row
@@ -103,7 +104,7 @@ def make_flashcore_layer_end_hook(
         return None
 
     target_modules: dict[int, tuple[Any, Any]] = {}
-    target_cs: dict[int, torch.Tensor | None] = {}
+    rotaries: dict[int, RotaryEmbedding | None] = {}
     for target in pager.schedule.paged_layers:
         if target < 0 or target >= len(layers):
             return None
@@ -116,7 +117,7 @@ def make_flashcore_layer_end_hook(
         norm = getattr(layer, "input_layernorm", None)
         target_modules[target] = (norm, attn)
         rotary = getattr(attn, "rotary", None)
-        target_cs[target] = getattr(rotary, "cache", None) if rotary is not None else None
+        rotaries[target] = rotary if isinstance(rotary, RotaryEmbedding) else None
 
     idx_bt = (
         sealkv_view.index_block_table
@@ -165,10 +166,16 @@ def make_flashcore_layer_end_hook(
         return idx_bt, hbm_bt, kv_lens
 
     def _cos_sin(target: int) -> torch.Tensor | None:
-        return target_cs.get(target)
+        rotary = rotaries.get(target)
+        return None if rotary is None else rotary.rows(row_positions)[0]
+
+    # Without a table ``_cos_sin`` returns a row for each position, in their order.
+    tables = all(rotary is None or rotary.has_table for rotary in rotaries.values())
 
     def _positions() -> torch.Tensor:
-        return row_positions
+        if tables:
+            return row_positions
+        return torch.arange(row_positions.shape[0], dtype=torch.int32, device=row_positions.device)
 
     return pager.make_layer_end_hook(
         q_estimator_for_layer=_estimate_q,

@@ -397,6 +397,7 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
         piecewise_graph=args.piecewise_graph,
         sphere_blocks=args.sphere_blocks,
         pruned_head=bool(getattr(args, "pruned_head", False)),
+        rope_table=not getattr(args, "no_rope_table", False),
         vision_load=args.vision_load,
         reprofile=bool(getattr(args, "reprofile", False)),
     )

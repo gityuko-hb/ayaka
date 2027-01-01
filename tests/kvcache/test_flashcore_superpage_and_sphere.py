@@ -429,3 +429,135 @@ def test_tiled_sphere_partial_rope_norm_uses_pre_rht_subspaces() -> None:
     torch.cuda.synchronize()
     assert int(out_c[0].item()) == 1
     assert int(out_i[0, 0].item()) == 1  # logical block 1 (phys -2, r_nope=10) wins!
+
+
+def _select_blocks(
+    scores: Any,
+    top_k: int,
+    *,
+    capacity: int | None = None,
+    resident: Any = None,
+    alpha: float = 0.0,
+    sink: int = 0,
+    local: int = 0,
+) -> list[int]:
+    """The blocks ``sphere_select_tiled`` picks when block ``i`` scores ``scores[i]``."""
+    from ayaka.ops.backends.cuda import kernels as cuda_kernels
+
+    width, dim = int(scores.numel()), 64
+    # Blocks of the same score share an index entry. All centroid codes and queries are 1, so that
+    # the score of a block is its scale times the square root of the head width.
+    values, entry = torch.unique(scores, return_inverse=True)
+    meta = torch.zeros((values.numel() + 1, 1, 4), dtype=torch.float16, device="cuda")
+    meta[1:, 0, 0] = values.cuda() / dim**0.5
+    table = -(entry.int().cuda() + 1)[None]
+    table[:, :sink] = 1
+    table[:, width - local :] = 1
+    need = cuda_kernels.sphere_tiled_scratch_elems(1, width, top_k)
+    guard = 64
+    scratch = torch.full((need + guard,), 7.0, device="cuda")
+    scratch_ids = torch.full((need + guard,), 7, dtype=torch.int32, device="cuda")
+    picked = torch.empty(
+        (1, sink + local + top_k if capacity is None else capacity),
+        dtype=torch.int32,
+        device="cuda",
+    )
+    count = torch.empty((1,), dtype=torch.int32, device="cuda")
+    cuda_kernels.sphere_select_tiled(
+        torch.ones((1, 1, dim), device="cuda"),
+        torch.full((values.numel() + 1, 1, dim // 2), 0x99, dtype=torch.uint8, device="cuda"),
+        meta,
+        table.contiguous(),
+        torch.tensor([width], dtype=torch.int32, device="cuda"),
+        scratch,
+        scratch_ids,
+        picked,
+        count,
+        top_k=top_k,
+        sink_blocks=sink,
+        local_blocks=local,
+        cofetch=False,
+        beta=0.0,
+        is_resident=None if resident is None else resident.to(torch.uint8).cuda()[None],
+        d_alpha=torch.tensor([alpha], device="cuda"),
+    )
+    assert bool((scratch[need:] == 7.0).all())
+    assert bool((scratch_ids[need:] == 7).all())
+    return [int(i) for i in picked[0, : int(count)].tolist()]
+
+
+def _best_blocks(scores: Any, top_k: int) -> list[int]:
+    """Every score compared with every other one: the best first, the lowest position on a tie."""
+    order = torch.argsort(scores.double(), descending=True, stable=True)
+    return sorted(int(i) for i in order[:top_k].tolist())
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("width", [8192, 8193, 65536, 262144, 262144 + 300])
+@pytest.mark.parametrize("top_k", [1, 64, 512, 1024])
+def test_the_best_blocks_are_found_wherever_they_are(width: int, top_k: int) -> None:
+    generator = torch.Generator().manual_seed(width + top_k)
+    # 1024 different scores, all of them exact in FP16: with more blocks than that, many are equal.
+    scattered = torch.randint(1, 1025, (width,), generator=generator) / 1024
+    assert _select_blocks(scattered, top_k) == _best_blocks(scattered, top_k)
+    together = scattered / 2
+    start = width // 3
+    together[start : start + top_k] = torch.arange(top_k, 0, -1) / 1024 + 1
+    assert _select_blocks(together, top_k) == list(range(start, start + top_k))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("width", [4096, 16384, 262144])
+def test_a_resident_block_gets_its_bonus_before_any_block_is_dropped(width: int) -> None:
+    top_k = 8
+    scores = torch.full((width,), 0.25)
+    scores[::2] = 0.75
+    start = width // 2
+    scores[start : start + top_k] = 1.0
+    resident = torch.zeros(width, dtype=torch.bool)
+    # Behind eight better blocks of its own tile, by less than one standard deviation (0.25).
+    close = start + top_k + 2
+    scores[close] = 0.875
+    resident[close] = True
+    assert _select_blocks(scores, top_k, resident=resident) == list(range(start, start + top_k))
+    picked = _select_blocks(scores, top_k, resident=resident, alpha=1.0)
+    assert picked == [*range(start, start + top_k - 1), close]
+
+
+@pytest.mark.gpu
+def test_the_first_and_last_blocks_are_kept_on_top_of_the_best() -> None:
+    width = 65536
+    scores = torch.ones(width) / 4
+    scores[40000:40032] = 1.0
+    picked = _select_blocks(scores, 32, sink=4, local=8)
+    assert picked == [*range(4), *range(40000, 40032), *range(width - 8, width)]
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(("top_k", "capacity"), [(1025, 64), (64, 1025)])
+def test_more_blocks_than_the_selection_holds_are_refused(top_k: int, capacity: int) -> None:
+    from ayaka.core.errors import BackendError
+
+    with pytest.raises(BackendError, match="at most 1024"):
+        _select_blocks(torch.ones(64), top_k, capacity=capacity)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(("budget", "kept"), [(1024, 1024), (1025, 1100)])
+def test_a_budget_past_the_selection_reads_every_block(budget: int, kept: int) -> None:
+    spec = SealKVSpec(
+        num_layers=1,
+        num_kv_heads=2,
+        head_dim=64,
+        dtype=DType.BF16,
+        codec=SEALKV_K4V4_CODEC,
+        sink_blocks=1,
+        window_blocks=1,
+    )
+    pool = SealKVPool(spec, num_raw_blocks=8, num_sealed_blocks=8, device="cuda")
+    pool.enable_sphere(budget, per_kv_head=True)
+    table = torch.full((1, 1100), -1, dtype=torch.int32, device="cuda")
+    lengths = torch.tensor([1100 * 16], dtype=torch.int32, device="cuda")
+    query = torch.ones((1, 4, 64), dtype=torch.bfloat16, device="cuda")
+    ranked = pool._rank_sealed(0, pool.buffers(0), query, table, lengths, graph_mode=True)
+    assert int((ranked != 0).sum()) == kept

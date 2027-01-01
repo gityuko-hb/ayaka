@@ -172,6 +172,11 @@ class Attention(nn.Module):
             from ayaka.ops.backends.cuda import kernels as cuda_kernels
             from ayaka.ops.kvcache import FP8_E4M3_CODEC, RAW_CODEC
 
+            rotary_table, rotary_index = (
+                self.rotary.rows(context.positions, context.rotary_rows.for_layer(self.layer_id))
+                if self.rotary is not None
+                else (None, None)
+            )
             sealkv = context.sealkv
             if sealkv is not None and sealkv.has_layer(self.layer_id):
                 raw_target_fn = getattr(sealkv, "raw_store_target", None)
@@ -188,8 +193,8 @@ class Attention(nn.Module):
                             qkv,
                             self.q_norm.weight if self.q_norm is not None else None,
                             self.k_norm.weight if self.k_norm is not None else None,
-                            self.rotary.cache if self.rotary is not None else None,
-                            context.positions if self.rotary is not None else None,
+                            rotary_table,
+                            rotary_index,
                             raw_slots,
                             q,
                             raw_k,
@@ -230,8 +235,8 @@ class Attention(nn.Module):
                             qkv,
                             self.q_norm.weight if self.q_norm is not None else None,
                             self.k_norm.weight if self.k_norm is not None else None,
-                            self.rotary.cache if self.rotary is not None else None,
-                            context.positions if self.rotary is not None else None,
+                            rotary_table,
+                            rotary_index,
                             meta.slot_mapping,
                             q,
                             buffers.k,
@@ -256,8 +261,8 @@ class Attention(nn.Module):
                             qkv,
                             self.q_norm.weight if self.q_norm is not None else None,
                             self.k_norm.weight if self.k_norm is not None else None,
-                            self.rotary.cache if self.rotary is not None else None,
-                            context.positions if self.rotary is not None else None,
+                            rotary_table,
+                            rotary_index,
                             meta.slot_mapping,
                             q,
                             buffers.k,
@@ -299,7 +304,7 @@ class Attention(nn.Module):
             attended = self._forward_dca(q, k, v, context)
             return self.o_proj(attended.reshape(rows, q_width))
         if self.rotary is not None:
-            self.rotary(context.positions, q, k)
+            self.rotary(context.positions, q, k, context.rotary_rows.for_layer(self.layer_id))
 
         attended = torch.empty_like(q)
         if context.sealkv is not None and context.sealkv.has_layer(self.layer_id):

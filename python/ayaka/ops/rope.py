@@ -38,13 +38,23 @@ __all__ = ["RopeOps"]
 
 
 class RopeOps(Protocol):
-    """Building the cosine/sine cache and rotating queries and keys with it."""
+    """Building the cosine/sine cache, or rows of it, and rotating queries and keys with it."""
 
     def build_cache(self, inv_freq: Tensor, out: Tensor, *, attention_factor: float) -> None:
         """Write the cache of the module docstring into ``out``.
 
         ``inv_freq`` is ``[half]`` float32 and ``out`` is ``[max_positions, 2 * half]``
         float32, on one device. Angles are computed in fp32 from the integer position.
+        """
+        ...
+
+    def build_rows(
+        self, positions: Tensor, inv_freq: Tensor, out: Tensor, *, attention_factor: float
+    ) -> None:
+        """Write the cache rows of ``positions`` into ``out`` ``[N, 2 * half]``, without the cache.
+
+        ``positions`` is ``[N]`` int32 or int64. On one device the rows are the ones
+        :meth:`build_cache` computes for these positions, bit for bit.
         """
         ...
 

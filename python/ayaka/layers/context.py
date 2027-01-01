@@ -31,7 +31,7 @@ if TYPE_CHECKING:
         RecurrentStateBuffers,
     )
 
-__all__ = ["FeatureSink", "ForwardContext", "StateCheckpointCapture"]
+__all__ = ["FeatureSink", "ForwardContext", "RotaryRows", "StateCheckpointCapture"]
 
 _EMPTY_PROXY: Mapping[int, object] = MappingProxyType({})
 
@@ -109,6 +109,29 @@ class FeatureSink:
         self.captured.clear()
 
 
+class RotaryRows:
+    """Rows that one pass through the layers has computed, so that only its first layer has to.
+
+    The runner keeps one context for the warm-up, the capture and the replays of a CUDA graph, and
+    writes new positions into the same tensor in between. Rows of an earlier pass would be wrong
+    without a sign, so they are dropped when a pass begins: layers run in ascending order, and a
+    layer that does not come after the last one is the first of the next pass.
+    """
+
+    __slots__ = ("_known", "_layer")
+
+    def __init__(self) -> None:
+        self._known: dict[tuple[int, int], tuple[Tensor, Tensor, Tensor]] = {}
+        self._layer = -1
+
+    def for_layer(self, layer_id: int) -> dict[tuple[int, int], tuple[Tensor, Tensor, Tensor]]:
+        """What the layers before ``layer_id`` have computed in this pass."""
+        if layer_id <= self._layer:
+            self._known = {}
+        self._layer = layer_id
+        return self._known
+
+
 @dataclass(frozen=True, slots=True, eq=False)
 class ForwardContext:
     """An immutable snapshot of one step's metadata and cache tensors.
@@ -136,6 +159,8 @@ class ForwardContext:
         bidirectional_spans: Half-open ``(start, end)`` token intervals in the step batch
             where vision sliding attention uses bidirectional masking.
         feature_sink: Optional collector for intermediate post-layer hidden states.
+        rotary_rows: Rows of the rotary table that a layer has computed, for the layers after it.
+            Empty while the model has a table.
     """
 
     attention: AttentionMetadata
@@ -153,6 +178,7 @@ class ForwardContext:
     sealkv: SealKVStepView | None = None
     linear_verify: LinearVerifyStepView | None = None
     on_layer_end: Callable[[int, Tensor, Tensor | None], None] | None = None
+    rotary_rows: RotaryRows = field(default_factory=RotaryRows)
 
     def __post_init__(self) -> None:
         # Private read-only copies: the runner may keep reusing the dicts it built this from.

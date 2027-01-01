@@ -161,12 +161,15 @@ AYAKA_API int32_t ayaka_sphere_topk_cofetch(
     void* stream
 );
 
-/* FlashCore v2: 2-Stage Tiled Streaming SphereIndex Top-K (scales to 1M-4M+ tokens, fixed ~10 KiB SMEM).
+/* FlashCore v2: SphereIndex Top-K over INT4 centroids, exact at every length.
  * Reads compact INT4 rotated centroids [pool_blocks, idx_heads, head_dim/2] and FP16 meta
  * [pool_blocks, idx_heads, 4] = [m_hat, r_rope, r_nope, pad].
  * Optionally applies scale-normalized resident bonus from device scalar *d_alpha (CUDA-Graph-safe).
- * scratch_scores/scratch_indices hold [batch, num_tiles * tile_k] where tile_k = min(top_k, 64)
- * and num_tiles = (width + 2047) / 2048.
+ * With tiles = ceil(width / 256), scratch_scores and scratch_indices each hold batch * n elements:
+ *   n = 256 * tiles                                       up to 8192 blocks
+ *   n = 258 * tiles + the results of each round           for more; a round keeps top_k of every 8192
+ *                                                         candidates, until at most 8192 are left
+ * Returns -2 if top_k or capacity is larger than 1024.
  */
 AYAKA_API int32_t ayaka_sphere_select_tiled(
     const void* q_rot,
@@ -300,6 +303,47 @@ AYAKA_API int32_t ayaka_paged_decode_splitkv_ex(
     int32_t block_size,
     int32_t max_blocks,
     int32_t num_splits,
+    int32_t layout,
+    int32_t dtype,
+    int32_t is_fp8_cache,
+    float scale,
+    float k_scale,
+    float v_scale,
+    int32_t window_size,
+    void* stream
+);
+
+/* Decode attention whose result does not depend on the batch. The tokens of a request are cut into at most
+ * AYAKA_DECODE_SEGMENTS segments by its own length, and `pieces` blocks for each group of query heads share them.
+ * ayaka_paged_decode_pieces chooses `pieces` for the current GPU and contexts of up to max_tokens.
+ *
+ * More than one piece needs `counters`, batch * num_heads zeros that are zero again afterwards, and `partials`, room
+ * for batch * num_heads * AYAKA_DECODE_SEGMENTS * (head_dim + 2) floats. q is BF16 or FP16 with heads of 64, 128 or 256
+ * channels; both functions return -2 for anything else. */
+#define AYAKA_DECODE_SEGMENTS 32
+
+AYAKA_API int32_t ayaka_paged_decode_pieces(
+    int32_t batch, int32_t num_heads, int32_t num_kv_heads, int32_t head_dim, int32_t dtype, int32_t is_fp8_cache,
+    int64_t max_tokens
+);
+
+AYAKA_API int32_t ayaka_paged_decode_segments(
+    const void* q,
+    const void* k_cache,
+    const void* v_cache,
+    const int32_t* block_table,
+    const int32_t* kv_lengths,
+    const float* sinks,
+    float* partials,
+    int32_t* counters,
+    void* out,
+    int32_t batch,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t block_size,
+    int32_t max_blocks,
+    int32_t pieces,
     int32_t layout,
     int32_t dtype,
     int32_t is_fp8_cache,
@@ -934,6 +978,50 @@ AYAKA_API int32_t ayaka_gdn_conv_commit(
     int32_t conv_dim,
     int32_t taps,
     int32_t max_rows,
+    int32_t dtype,
+    void* stream
+);
+
+/* The causal convolution of a prefill step, with SiLU, and the last inputs of every request to conv_state.
+ * x, weight [conv_dim, taps], bias [conv_dim] (may be NULL), conv_state [slots, conv_dim, taps] and out share dtype
+ * BF16 or FP16; taps is 2 to 4. Returns -2 for anything else. */
+AYAKA_API int32_t ayaka_gdn_conv_prefill(
+    const void* x,
+    const void* weight,
+    const void* bias,
+    void* conv_state,
+    const int32_t* state_slots,
+    const int32_t* cu_seqlens,
+    void* out,
+    int32_t rows,
+    int32_t batch,
+    int32_t conv_dim,
+    int32_t taps,
+    int32_t dtype,
+    void* stream
+);
+
+/* The delta rule over the rows of a prefill step, in order, with the FP32 state in registers.
+ * q and k [rows, num_k_heads, k_dim], v and out [rows, num_v_heads, v_dim] in BF16 or FP16, g (log decay) and beta
+ * [rows, num_v_heads] in FP32, ssm_state [slots, num_v_heads, k_dim, v_dim]. k_dim is 32, 64, 128 or 256 and v_dim a
+ * multiple of 8. Returns -2 for anything else. */
+AYAKA_API int32_t ayaka_gdn_delta_prefill(
+    const void* q,
+    const void* k,
+    const void* v,
+    const float* g,
+    const float* beta,
+    float* ssm_state,
+    const int32_t* state_slots,
+    const int32_t* cu_seqlens,
+    void* out,
+    int32_t batch,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t k_dim,
+    int32_t v_dim,
+    float scale,
+    int32_t use_qk_l2norm,
     int32_t dtype,
     void* stream
 );

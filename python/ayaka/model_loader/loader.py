@@ -41,6 +41,7 @@ import torch
 from ayaka.configs.model import ModelConfig
 from ayaka.configs.model_source import RequestFormat
 from ayaka.core.errors import ModelLoadError
+from ayaka.layers.rope import RotaryEmbedding
 from ayaka.model_loader.aypk_builder import TeePackWriter
 from ayaka.model_loader.packer import (
     aypk_cache_path,
@@ -441,7 +442,7 @@ def load_model(
     )
     target = resolve_device(device.device, capability="model_loader")
 
-    model = _on_meta(directory, model_class, config, quant, backend, device.dtype)
+    model = _on_meta(directory, model_class, config, quant, backend, device)
     loaded_from_pack = False
     pack_path: Path | None = None
     pack_sha: bytes | None = None
@@ -503,7 +504,7 @@ def load_model(
                     str(exc),  # a handler that keeps the record would keep the model through exc
                 )
                 rejected = True
-                model = _on_meta(directory, model_class, config, quant, backend, device.dtype)
+                model = _on_meta(directory, model_class, config, quant, backend, device)
             if rejected:
                 # The slabs of the refused file may be most of the RAM: free them before new ones.
                 slabs = None
@@ -618,7 +619,7 @@ def describe_model(
     backend = ops or load_backend(
         device.backends, device=device.device_type, dtype=device.dtype, head_dim=config.head_dim
     )
-    model = _on_meta(directory, model_class, config, quant, backend, device.dtype)
+    model = _on_meta(directory, model_class, config, quant, backend, device)
     model.tie_weights()
     if quant is not None and device.device_type == "cpu":
         logger.warning(
@@ -751,14 +752,21 @@ def _on_meta(
     config: ModelConfig,
     quant: QuantFormat | None,
     ops: OpsBackend,
-    dtype: DType,
+    device: DeviceConfig,
 ) -> CausalLM:
     """The model without storage, each module with the recipe its checkpoint tensors have."""
     plan = _plan_from_header(directory, model_class, config, quant)
+    dtype = device.dtype
     if plan is None:
-        return model_class(config, ops=ops, dtype=dtype, device="meta", quant=quant)
-    planned = cast("type[Qwen3_5ForConditionalGeneration]", model_class)
-    return planned(config, ops=ops, dtype=dtype, device="meta", quant=quant, quant_plan=plan)
+        model = model_class(config, ops=ops, dtype=dtype, device="meta", quant=quant)
+    else:
+        planned = cast("type[Qwen3_5ForConditionalGeneration]", model_class)
+        model = planned(config, ops=ops, dtype=dtype, device="meta", quant=quant, quant_plan=plan)
+    if not device.rope_table:
+        for module in model.modules():
+            if isinstance(module, RotaryEmbedding):
+                module.drop_table()
+    return model
 
 
 def _plan_from_header(

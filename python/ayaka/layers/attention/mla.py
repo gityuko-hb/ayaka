@@ -145,7 +145,9 @@ class MultiHeadLatentAttention(nn.Module):
 
         meta = context.attention_for(self.layer_id)
         if self.rotary is not None:
-            self.rotary(meta.positions, q_pe, kpe_heads)
+            self.rotary(
+                meta.positions, q_pe, kpe_heads, context.rotary_rows.for_layer(self.layer_id)
+            )
         kpe_flat = kpe_heads.squeeze(1).contiguous()
 
         w_kv_b = self.kv_b_proj.weight.reshape(
