@@ -334,7 +334,10 @@ class AypkFile:
         self._detached = False
         try:
             with self.path.open("rb") as handle:
-                self.size = os.fstat(handle.fileno()).st_size
+                status = os.fstat(handle.fileno())
+                self.size = status.st_size
+                #: With ``size``, what tells this file from one that takes its place later.
+                self.mtime_ns = status.st_mtime_ns
                 if self.size < _HEADER_STRUCT.size:
                     raise _bad(self.path, f"file too small ({self.size} bytes)")
                 raw_header = handle.read(_HEADER_STRUCT.size)
@@ -481,11 +484,12 @@ class AypkFile:
             try:
                 with self.path.open("rb") as handle:
                     mapping = mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)
+                    mtime_ns = os.fstat(handle.fileno()).st_mtime_ns
             except (OSError, ValueError) as exc:
                 raise _bad(self.path, f"cannot map AYPK file: {exc}") from exc
-            if len(mapping) != self.size:
+            if (len(mapping), mtime_ns) != (self.size, self.mtime_ns):
                 mapping.close()
-                raise _bad(self.path, "AYPK file size changed after header was read")
+                raise _bad(self.path, "the AYPK file changed after its header was read")
             if random:
                 advise_random(mapping)
             else:
