@@ -25,7 +25,10 @@ __all__ = [
     "apply_penalties",
     "apply_token_bitmask",
     "argmax",
+    "check_sample",
+    "check_uniform",
     "log_softmax",
+    "ordered_logits",
     "philox_rounds",
     "sample",
     "uniform",
@@ -69,14 +72,15 @@ def _mulhilo(multiplier: int, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tens
     return (high_part >> 16) + (middle >> 32), middle & _WORD
 
 
-def uniform(
+def check_uniform(
     seeds: torch.Tensor,
     positions: torch.Tensor,
     sequences: torch.Tensor,
     out: torch.Tensor,
     *,
     stream: int,
-) -> None:
+) -> int:
+    """Validate the Philox inputs shared by the reference and native backends."""
     op = "sampling.uniform"
     rows = out.shape[0] if out.ndim == 1 else -1
     require_like(op, "out", out, (rows,), torch.float32)
@@ -101,11 +105,23 @@ def uniform(
             raise BackendError(
                 f"{op}: {name} must not be negative", context={"op": op, "argument": name}
             )
-    wide_sequences = sequences.to(torch.int64)
-    if checked and bool((wide_sequences > _WORD).any()):
+    if checked and sequences.dtype == torch.int64 and bool((sequences > _WORD).any()):
         raise BackendError(
             f"{op}: sequences must be below 2**32", context={"op": op, "argument": "sequences"}
         )
+    return stream_word
+
+
+def uniform(
+    seeds: torch.Tensor,
+    positions: torch.Tensor,
+    sequences: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    stream: int,
+) -> None:
+    stream_word = check_uniform(seeds, positions, sequences, out, stream=stream)
+    wide_sequences = sequences.to(torch.int64)
     counter = (
         positions & _WORD,
         positions >> 32,
@@ -132,7 +148,7 @@ def argmax(logits: torch.Tensor, out: torch.Tensor) -> None:
     out.copy_(torch.where(wide == best, ids, wide.shape[-1]).amin(dim=-1))
 
 
-def sample(
+def check_sample(
     logits: torch.Tensor,
     temperature: torch.Tensor,
     top_k: torch.Tensor,
@@ -142,10 +158,11 @@ def sample(
     out: torch.Tensor,
     *,
     kept_logprobs: torch.Tensor | None = None,
-) -> None:
+) -> tuple[int, int]:
+    """Validate sampling inputs shared by the reference and native backends."""
     op = "sampling.sample"
     _check_logits(op, logits)
-    rows, vocab = logits.shape
+    rows, vocab = int(logits.shape[0]), int(logits.shape[1])
     for name, tensor in (
         ("temperature", temperature),
         ("top_p", top_p),
@@ -157,35 +174,75 @@ def sample(
     require_like(op, "out", out, (rows,), torch.int64)
     if kept_logprobs is not None:
         require_like(op, "kept_logprobs", kept_logprobs, (rows, vocab), torch.float32)
+    return rows, vocab
+
+
+def ordered_logits(
+    logits: torch.Tensor,
+    temperature: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    min_p: torch.Tensor,
+    u: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    kept_logprobs: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Validate a draw and return its sorted, temperature-scaled logits and token ids."""
+    check_sample(logits, temperature, top_k, top_p, min_p, u, out, kept_logprobs=kept_logprobs)
 
     greedy = temperature <= 0
-    x = logits.float() / torch.where(greedy, 1.0, temperature)[:, None]
+    scale = torch.where(greedy, 1.0, temperature)[:, None]
+    wide = logits.float()
+    if logits.dtype != torch.float16:
+        # As in kernel-ops, subtract the peak before scaling if it would overflow.
+        # Leave ordinary rows unchanged, including ties after fp32 division.
+        peak = wide.amax(dim=-1, keepdim=True)
+        wide = wide - torch.where(torch.isinf(peak / scale), peak, 0.0)
+    x = wide / scale
     # One stable descending sort gives the canonical order: ties keep the smaller id first.
     # Softmax is monotone, so it is also the order of p except among probabilities that tie
     # after rounding, which are all too small to matter to the inverse CDF.
-    sorted_x, order = torch.sort(x, dim=-1, descending=True, stable=True)
-    rank = torch.arange(vocab, device=x.device)[None, :]
+    return torch.sort(x, dim=-1, descending=True, stable=True)
+
+
+def sample(
+    logits: torch.Tensor,
+    temperature: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    min_p: torch.Tensor,
+    u: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    kept_logprobs: torch.Tensor | None = None,
+) -> None:
+    sorted_x, order = ordered_logits(
+        logits, temperature, top_k, top_p, min_p, u, out, kept_logprobs=kept_logprobs
+    )
+    greedy = temperature <= 0
+    vocab = logits.shape[1]
+    rank = torch.arange(vocab, device=logits.device)[None, :]
 
     keep = (top_k[:, None] == 0) | (rank < top_k[:, None])
     p = torch.softmax(torch.where(keep, sorted_x, -torch.inf), dim=-1)
 
     cumulative = torch.cumsum(p, dim=-1)
-    before = torch.zeros_like(cumulative)
-    before[:, 1:] = cumulative[:, :-1]
-    keep &= (before < top_p[:, None]) | (rank == 0)
+    # At p=1 the filter is disabled, even when the fp32 prefix rounded to 1 early.
+    cutoff = torch.where(top_p >= 1, torch.inf, top_p)
+    keep[:, 1:] &= cumulative[:, :-1] < cutoff[:, None]
     keep &= p >= min_p[:, None] * p[:, :1]
 
-    kept = torch.where(keep, p, 0.0)
-    cdf = torch.cumsum(kept, dim=-1)
-    # The first element whose cumulative probability exceeds u * total. The index is clamped to
-    # the last element with probability, so rounding at the top of the CDF cannot walk off it.
-    first = (cdf <= u[:, None] * cdf[:, -1:]).sum(dim=-1)
-    last = ((kept > 0).sum(dim=-1) - 1).clamp(min=0)
+    # Every filter keeps a prefix. Its CDF is already available up to the last
+    # positive entry, including the crossing token. Clamp draws rounded to the end.
+    last = ((keep & (p > 0)).sum(dim=-1) - 1).clamp(min=0)
+    total = cumulative.gather(1, last[:, None])
+    first = (cumulative <= u[:, None] * total).sum(dim=-1)
     chosen = order.gather(1, torch.minimum(first, last)[:, None])[:, 0]
     out.copy_(torch.where(greedy, order[:, 0], chosen))
     if kept_logprobs is not None:
         # The kept probabilities, renormalised, scattered back from the sorted order.
-        logp = torch.log(kept / cdf[:, -1:])
+        logp = torch.log(torch.where(keep, p, 0.0) / total)
         kept_logprobs.fill_(-torch.inf)
         kept_logprobs.scatter_(1, order, logp)
 
@@ -271,9 +328,9 @@ def _check_logits(op: str, logits: torch.Tensor) -> None:
         )
     if capturing(logits):
         return
-    wide = logits.float()
-    unusable = torch.isnan(wide) | (wide == torch.inf) | ~torch.isfinite(wide).any(dim=-1)[:, None]
-    if bool(unusable.any()):
+    # amax propagates NaN and +inf, and returns -inf iff a row has no finite value;
+    # reducing to [rows] avoids allocating [rows, vocab] boolean temporaries at large B.
+    if bool((~torch.isfinite(logits.amax(dim=-1))).any()):
         raise BackendError(
             f"{op}: every row of logits needs a finite value, and none may be NaN or +inf",
             context={"op": op, "argument": "logits"},

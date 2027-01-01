@@ -77,6 +77,24 @@ other operations. To use SealKV, choose `--kv-dtype sealkv_k4v4`, `sealkv_k4v2` 
 `sealkv_k2v2`. SealKV supports `--host-kv` on CUDA with prefix caching and
 `--host-kv-codec raw`. MTP speculation is unsupported with SealKV.
 
+With `cuda,torch`, the native sampler uses the same Philox counters for plain decoding and
+speculative verification. It builds a per-bin associative histogram directly over the
+unsorted logits and sorts only the boundary bins in shared memory, avoiding a full-vocabulary
+GPU sort across all batch sizes and vocabulary widths. Rebuild older libraries to enable it
+(older libraries without `ayaka_hist_sample` fall back to the sorted scan up to 262,144
+tokens, and libraries without native sampling use Torch). Keep the same backend when
+comparing seeded outputs because floating-point rounding can change a token near a CDF
+boundary.
+
+For dense FP32 models on `cuda,torch`, rebuild the native library to use
+batch-independent dot products. Each warp reduces the input features in the
+same order for prefill, decode and speculative verification. The kernel takes
+contiguous, 16-byte aligned weights with an input width divisible by four.
+Older libraries and other weight layouts use fixed eight-row matrix multiplies.
+Decode uses the same per-query attention reduction as verification. Seeded
+outputs can change across builds. FP16, BF16 and quantized projections keep
+their existing dispatch.
+
 Use `--disk-kv-dir DIR` to persist completed text prefix blocks across restarts. Choose a
 private directory on trusted local storage. The cache contains sensitive model activations
 and is unencrypted. Set `--disk-kv-max-mb` to bound its size. Disk caching requires prefix

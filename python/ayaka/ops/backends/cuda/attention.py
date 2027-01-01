@@ -290,7 +290,7 @@ def attend(
     bt = meta.block_table
     kv_lens = meta.kv_lengths
 
-    if meta.mode is ForwardMode.DECODE:
+    if meta.mode is ForwardMode.DECODE and _uses_decode_splitkv(q_c.dtype):
         batch = int(q_c.shape[0])
         if isinstance(meta.plan, CudaDecodeGraphPlan) or (
             isinstance(meta.plan, CudaAttentionPlan) and meta.plan.num_splits > 0
@@ -346,7 +346,11 @@ def attend(
         return
 
     decodes = 0
-    if meta.mode is ForwardMode.MIXED and isinstance(meta.plan, CudaAttentionPlan):
+    if (
+        meta.mode is ForwardMode.MIXED
+        and _uses_decode_splitkv(q_c.dtype)
+        and isinstance(meta.plan, CudaAttentionPlan)
+    ):
         decodes = decodes_at_the_end(meta.plan.host_rows)
     rows = int(q_c.shape[0]) - decodes
     if decodes:
@@ -379,6 +383,15 @@ def attend(
         window=window,
         sinks=sinks_f32,
     )
+
+
+def _uses_decode_splitkv(dtype: torch.dtype) -> bool:
+    """Whether single-row decode steps may dispatch to Split-KV.
+
+    In FP32 a different reduction order can reverse nearly tied logits, so DECODE, VERIFY, and the
+    single-row tail of MIXED share the same per-query ragged reduction.
+    """
+    return dtype != torch.float32
 
 
 def _attend_decode(

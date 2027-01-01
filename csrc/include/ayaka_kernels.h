@@ -1524,6 +1524,41 @@ AYAKA_API int32_t ayaka_fused_silu_and_mul(
     void* stream
 );
 
+/* Philox-4x32-10, counter (position low, position high, stream_id, sequence).
+ * All arrays are contiguous on the current device. sequences is int32 or int64.
+ * out receives the high 24 bits of word zero scaled by 2^-24. */
+AYAKA_API int32_t ayaka_sampling_uniform(
+    const int64_t* seeds, const int64_t* positions, const void* sequences, float* out,
+    int32_t rows, int32_t sequence_bytes, int32_t stream_id, void* stream
+);
+
+/* Canonically sorted, temperature-scaled float logits and int64 token ids [rows,vocab].
+ * Parameters and out are contiguous [rows]. u is supplied by the caller, in [0,1).
+ * Workspace holds rows * (ceil(vocab/1024) + 2) doubles. Max vocab is 262144.
+ * Optional logprobs is float [rows,vocab] in token order. Buffers must be disjoint. */
+AYAKA_API int32_t ayaka_fused_sample(
+    const float* sorted, const int64_t* ids, const float* temperature, const int32_t* top_k,
+    const float* top_p, const float* min_p, const float* u, int64_t* out, float* logprobs,
+    double* workspace, int32_t rows, int32_t vocab, void* stream
+);
+
+/* Scratch bytes needed by ayaka_hist_sample for (rows, vocab) on the current CUDA device.
+ * Also reports the number of self-resetting int32 counters needed (0 when single-CTA fused). */
+AYAKA_API int64_t ayaka_hist_sample_workspace_bytes(
+    int32_t rows, int32_t vocab, int32_t* counter_count
+);
+
+/* Zero-sort canonical Philox-4x32-10 sampler over unsorted [rows, vocab] logits (BF16/FP16/FP32).
+ * Uses a 1024-bin piecewise Q24-per-bin associative histogram + in-SMEM canonical bitonic sort
+ * (with 256-way radix sub-binning for flat/tied bins). Batch-invariant across split counts,
+ * zero cooperative launch, zero cudaMemsetAsync inside CUDA graphs. */
+AYAKA_API int32_t ayaka_hist_sample(
+    const void* logits, int64_t row_stride, int32_t dtype,
+    const float* temperature, const int32_t* top_k, const float* top_p, const float* min_p,
+    const float* u, int64_t* out, float* logprobs,
+    void* workspace, int32_t* counters, int32_t rows, int32_t vocab, void* stream
+);
+
 AYAKA_API int32_t ayaka_fused_argmax(
     const void* logits,
     int64_t* out,
@@ -1983,6 +2018,19 @@ AYAKA_API int32_t ayaka_nvfp4_indexed_moe(
     int64_t dn_ws0,
     int64_t dn_ss0,
     int32_t dtype_code,
+    void* stream
+);
+
+/* Dense FP32 [M,K] x [N,K]^T + optional [N] bias. X and W must be 16-byte
+ * aligned, K a multiple of four. The reduction order is independent of M. */
+AYAKA_API int32_t ayaka_linear_f32(
+    const float* x,
+    const float* w,
+    const float* bias,
+    float* out,
+    int32_t m_dim,
+    int32_t n_dim,
+    int32_t k_dim,
     void* stream
 );
 

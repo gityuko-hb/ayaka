@@ -236,9 +236,10 @@ class TestSamplerPipeline:
 
         assert out.tolist() == [17] * 4
 
-    def test_the_model_logits_are_not_changed(self) -> None:
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+    def test_the_model_logits_are_not_changed(self, dtype: Any) -> None:
         sampler = Sampler(torch_sampling)  # pyright: ignore[reportArgumentType]
-        logits = torch.randn(1, VOCAB).half()
+        logits = torch.randn(1, VOCAB).to(dtype)
         before = logits.clone()
         params = {"temperature": 0.0, "logit_bias": {3: 50.0}}
 

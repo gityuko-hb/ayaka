@@ -26,6 +26,16 @@ if(AYAKA_CHOOSE_ARCHITECTURES)
 endif()
 set(AYAKA_NVCC_THREADS 4 CACHE STRING "Architectures nvcc compiles at the same time for one file")
 
+# Keep the standard expf and subnormal handling for inverse-CDF draws. A fast
+# exponential can move a prefix across the caller's 24-bit uniform.
+add_library(ayaka_sampling OBJECT ops/fused_sampling.cu)
+target_include_directories(ayaka_sampling PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_definitions(ayaka_sampling PRIVATE AYAKA_BUILD_SHARED=1)
+target_compile_options(ayaka_sampling PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3;--threads=${AYAKA_NVCC_THREADS}>
+)
+set_target_properties(ayaka_sampling PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 add_library(ayaka_cuda_kernels SHARED
     kvcache/wht_int4_kernel.cu
     kvcache/fp8_codec_kernel.cu
@@ -61,6 +71,7 @@ add_library(ayaka_cuda_kernels SHARED
     ops/pruned_head_batched.cu
     ops/pruned_head_build.cu
     ops/vocab_tiled_head.cu
+    $<TARGET_OBJECTS:ayaka_sampling>
     ops/paged_pool_host.cc
     ops/paged_replay.cc
     linear_attn/gdn_conv_verify.cu
@@ -94,7 +105,7 @@ if(MSVC)
     # lends buffers and returns opaque handles freed by the same DLL.
     if(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY AND
        (NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY OR CMAKE_CUDA_RUNTIME_LIBRARY STREQUAL "Static"))
-        set_property(TARGET ayaka_cuda_kernels PROPERTY
+        set_property(TARGET ayaka_cuda_kernels ayaka_sampling PROPERTY
             MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     endif()
     set_source_files_properties(
@@ -144,9 +155,9 @@ set_target_properties(ayaka_cuda_kernels PROPERTIES
 target_compile_options(ayaka_cuda_kernels PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math;-O3;--threads=${AYAKA_NVCC_THREADS}>
 )
-# MXFP4/MXFP8 with UE8M0=0 and FP32 Stage-5 reductions preserve subnormal weights and results.
+# MXFP4/MXFP8 with UE8M0=0, dense FP32 projections, and FP32 Stage-5 reductions preserve subnormals.
 set_source_files_properties(
-    gemm/mxfp4_gemm.cu gemm/mxfp8_gemm.cu ops/pruned_head.cu ops/pruned_head_batched.cu ops/vocab_tiled_head.cu
+    gemm/mxfp4_gemm.cu gemm/mxfp8_gemm.cu gemm/float_gemv.cu ops/pruned_head.cu ops/pruned_head_batched.cu ops/vocab_tiled_head.cu
     PROPERTIES COMPILE_OPTIONS "--ftz=false"
 )
 # SealKV Tiered index builder computes certified conservative upper bounds (round-up FP16/UINT4)
