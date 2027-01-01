@@ -31,7 +31,9 @@ set(AYAKA_NVCC_THREADS 4 CACHE STRING "Architectures nvcc compiles at the same t
 add_library(ayaka_sampling OBJECT ops/fused_sampling.cu)
 target_include_directories(ayaka_sampling PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_definitions(ayaka_sampling PRIVATE AYAKA_BUILD_SHARED=1)
-target_compile_options(ayaka_sampling PRIVATE -O3)
+target_compile_options(ayaka_sampling PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3;--threads=${AYAKA_NVCC_THREADS}>
+)
 set_target_properties(ayaka_sampling PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 add_library(ayaka_cuda_kernels SHARED

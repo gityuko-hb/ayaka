@@ -47,7 +47,8 @@ class CudaSamplingOps:
         buf = self._scratch.get(key)
         if buf is None or buf.numel() < floats:
             buf = torch.empty(floats, dtype=torch.float32, device=device)
-            self._scratch[key] = buf
+            if not torch.cuda.is_current_stream_capturing():
+                self._scratch[key] = buf
         return buf
 
     def _counter_workspace(self, device: torch.device, stream: int, count: int) -> torch.Tensor:
@@ -55,7 +56,8 @@ class CudaSamplingOps:
         buf = self._counters.get(key)
         if buf is None or buf.numel() < count:
             buf = torch.zeros(count, dtype=torch.int32, device=device)
-            self._counters[key] = buf
+            if not torch.cuda.is_current_stream_capturing():
+                self._counters[key] = buf
         return buf
 
     @staticmethod

@@ -591,3 +591,74 @@ def test_hist_sampler_batch_invariance_and_graph_counter_reset(ops: SamplingOps)
                 g.replay()
                 assert torch.equal(bout[:8], single_out)
                 assert torch.equal(bout[-8:], single_out)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("with_mirrors", [True, False])
+def test_fp32_mixed_tail_matches_decode_and_verify_bitwise(
+    ops: SamplingOps, with_mirrors: bool
+) -> None:
+    """Single-row requests at the end of an FP32 MIXED batch must match DECODE and VERIFY."""
+    from ayaka.core.types import ForwardMode, KVLayoutKind
+    from ayaka.ops.backends.cuda import attention as cuda_attn
+    from ayaka.ops.kvcache import RAW_CODEC, KVBuffers
+
+    torch.manual_seed(5)
+    block_size, heads, kv_heads, dim = 16, 8, 2, 128
+    lengths_all = [90, 70, 300]
+    rows_all = [40, 1, 1]
+    blocks_per_req = [(length + block_size - 1) // block_size for length in lengths_all]
+    max_blocks = max(blocks_per_req)
+    total_blocks = sum(blocks_per_req) + 1
+    keys = torch.randn(total_blocks, block_size, kv_heads, dim, device="cuda", dtype=torch.float32)
+    values = torch.randn(
+        total_blocks, block_size, kv_heads, dim, device="cuda", dtype=torch.float32
+    )
+    table = torch.zeros(len(lengths_all), max_blocks, device="cuda", dtype=torch.int32)
+    cursor = 1
+    for i, count in enumerate(blocks_per_req):
+        table[i, :count] = torch.arange(cursor, cursor + count, device="cuda", dtype=torch.int32)
+        cursor += count
+    q = torch.randn(sum(rows_all), heads, dim, device="cuda", dtype=torch.float32)
+    buffers = KVBuffers(k=keys, v=values, layout=KVLayoutKind.NHD, codec=RAW_CODEC)
+    scale = dim**-0.5
+
+    def attend(mode: ForwardMode, rows: list[int], lengths: list[int], bt: Any, query: Any) -> Any:
+        host_r = torch.tensor(rows, dtype=torch.int32)
+        host_l = torch.tensor(lengths, dtype=torch.int32)
+        if with_mirrors:
+            meta = cuda_attn.plan_with_mirrors(
+                mode,
+                host_r.cuda(),
+                host_l.cuda(),
+                bt,
+                block_size,
+                host_inputs=(host_r, host_l, bt.cpu()),
+            )
+        else:
+            meta = cuda_attn.plan(mode, host_r.cuda(), host_l.cuda(), bt, block_size)
+        out = torch.full_like(query, float("nan"))
+        cuda_attn.attend(query, buffers, meta, out, scale=scale, window=None, sinks=None)
+        return out
+
+    mixed_tail = attend(ForwardMode.MIXED, rows_all, lengths_all, table, q)[-2:]
+    decode = attend(ForwardMode.DECODE, [1, 1], [70, 300], table[-2:], q[-2:])
+    verify = attend(ForwardMode.VERIFY, [1, 1], [70, 300], table[-2:], q[-2:])
+    assert torch.equal(mixed_tail.view(torch.int32), decode.view(torch.int32))
+    assert torch.equal(verify.view(torch.int32), decode.view(torch.int32))
+
+    # Project identical attention outputs to logits and confirm identical canonical draws.
+    proj = torch.randn(256, heads * dim, device="cuda", dtype=torch.float32)
+    u = torch.tensor([0.37, 0.73], device="cuda", dtype=torch.float32)
+    t = torch.tensor([0.9, 0.9], device="cuda", dtype=torch.float32)
+    k = torch.tensor([32, 32], device="cuda", dtype=torch.int32)
+    p = torch.tensor([0.95, 0.95], device="cuda", dtype=torch.float32)
+    m = torch.tensor([0.0, 0.0], device="cuda", dtype=torch.float32)
+    draws: list[Any] = []
+    for vec in (mixed_tail, decode, verify):
+        logits = vec.reshape(2, -1) @ proj.t()
+        out_ids = torch.empty(2, device="cuda", dtype=torch.int64)
+        ops.sample(logits, t, k, p, m, u, out_ids)
+        draws.append(out_ids)
+    assert torch.equal(draws[0], draws[1])
+    assert torch.equal(draws[1], draws[2])

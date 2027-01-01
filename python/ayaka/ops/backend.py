@@ -408,7 +408,16 @@ register_backend(
 )
 
 _CUDA_FAMILIES: Final[frozenset[FamilyName]] = frozenset(
-    {"activation", "attention", "kvcache", "linear", "mla", "norm", "relative_attention", "sampling"}
+    {
+        "activation",
+        "attention",
+        "kvcache",
+        "linear",
+        "mla",
+        "norm",
+        "relative_attention",
+        "sampling",
+    }
 )
 
 register_backend(
