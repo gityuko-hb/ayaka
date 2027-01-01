@@ -518,3 +518,94 @@ def test_one_slab_for_every_row_matches_a_slab_per_row(codec: str) -> None:
     assert float(one.l[5].sum()) == 0.0
     with pytest.raises(ValueError, match="one for all of them"):
         decode(slab_k.expand(2, -1, -1, -1), slab_v.expand(2, -1, -1, -1))
+
+
+@pytest.mark.parametrize(("heads", "kv_heads"), [(28, 4), (32, 4), (32, 8)])
+def test_tiered_slab_gqa_tiling_and_host_uva_parity(heads: int, kv_heads: int) -> None:
+    """Large-batch GQA tiling (G_TILE=4/7/8) matches B=1 (G_TILE=1), host UVA, and CUDA Graph."""
+    _require_cuda_v3()
+    torch.manual_seed(11)
+    rows, groups, dim = 16, 2, 128
+    spec = SealKVSpec(1, kv_heads, dim, DType.BF16, codec=SEALKV_K4V2_CODEC)
+    blocks = groups * SEALKV_TIERED_GROUP_BLOCKS
+    pool = SealKVPool(spec, blocks + 2, num_sealed_blocks=blocks + 2, device="cuda")
+    buf = pool.buffers(0)
+    buf.raw_k[1 : blocks + 1].normal_(std=0.5)
+    buf.raw_v[1 : blocks + 1].normal_(std=0.5)
+    ids = torch.arange(1, blocks + 1, device="cuda", dtype=torch.int32)
+    pool.seal_blocks(0, ids, ids)
+    slab_k, slab_v = (
+        t[1 : blocks + 1].transpose(0, 1).reshape(1, kv_heads, groups, -1).contiguous()
+        for t in (buf.sealed_k, buf.sealed_v)
+    )
+    q = torch.randn(rows, heads, dim, device="cuda", dtype=torch.bfloat16) * 0.25
+    counts = torch.randint(1, 129, (rows, kv_heads, groups), device="cuda", dtype=torch.int32)
+    counts[0] = 0  # padding row
+
+    def run(q_t: Any, sk: Any, sv: Any, c_t: Any) -> Any:
+        return kernels.sealkv_tiered_slab_decode_partial(
+            q_t,
+            sk,
+            sv,
+            c_t,
+            buf.signs,
+            num_kv_heads=kv_heads,
+            k_format=spec.native_format(spec.k_bits),
+            v_format=spec.native_format(spec.v_bits),
+            scale=dim**-0.5,
+        )
+
+    gpu_out = run(q, slab_k, slab_v, counts)
+    # Verify C ABI safely avoids cp.async when given pinned host UVA slab pointers.
+    import ctypes
+
+    lib = kernels._load_library()
+    assert lib is not None
+    host_k = slab_k.cpu().pin_memory()
+    host_v = slab_v.cpu().pin_memory()
+    uva_u = torch.empty_like(gpu_out.u)
+    uva_m = torch.empty_like(gpu_out.m)
+    uva_l = torch.empty_like(gpu_out.l)
+    rc = int(
+        lib.ayaka_sealkv_tiered_slab_decode_partial(
+            ctypes.c_void_p(q.data_ptr()),
+            ctypes.c_void_p(host_k.data_ptr()),
+            ctypes.c_void_p(host_v.data_ptr()),
+            ctypes.c_void_p(counts.data_ptr()),
+            ctypes.c_void_p(buf.signs.data_ptr()),
+            ctypes.c_void_p(uva_u.data_ptr()),
+            ctypes.c_void_p(uva_m.data_ptr()),
+            ctypes.c_void_p(uva_l.data_ptr()),
+            rows,
+            heads,
+            kv_heads,
+            dim,
+            groups,
+            1,
+            kernels._dtype_code(q),
+            spec.native_format(spec.k_bits),
+            spec.native_format(spec.v_bits),
+            float(dim**-0.5),
+            ctypes.c_void_p(kernels._current_stream_ptr(q)),
+        )
+    )
+    assert rc == 0
+    torch.testing.assert_close(gpu_out.u, uva_u, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(gpu_out.m, uva_m, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(gpu_out.l, uva_l, rtol=1e-4, atol=1e-4)
+
+    # Row-by-row B=1 (G_TILE=1) must match the batched G_TILE=4/7/8 output.
+    row3 = run(q[3:4], slab_k, slab_v, counts[3:4])
+    torch.testing.assert_close(gpu_out.u[3:4], row3.u, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(gpu_out.m[3:4], row3.m, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(gpu_out.l[3:4], row3.l, rtol=1e-4, atol=1e-4)
+    assert float(gpu_out.l[0].sum()) == 0.0
+
+    # CUDA Graph replay >= 10x must match eager bit-for-bit.
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        g_out = run(q, slab_k, slab_v, counts)
+    for _ in range(10):
+        g.replay()
+        for a, b in zip(g_out, gpu_out, strict=True):
+            assert torch.equal(a, b)

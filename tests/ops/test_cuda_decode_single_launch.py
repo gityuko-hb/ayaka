@@ -328,7 +328,8 @@ def test_paged_decode_single_launch_graph_replay_and_multistream() -> None:
 
 @pytest.mark.gpu
 @pytest.mark.parametrize(
-    ("num_heads", "num_kv_heads", "k_bits", "v_bits"), [(32, 8, 4, 4), (16, 4, 4, 2)]
+    ("num_heads", "num_kv_heads", "k_bits", "v_bits"),
+    [(32, 8, 4, 4), (16, 4, 4, 2), (28, 4, 4, 4)],
 )
 def test_sealkv_decode_single_launch_matches_two_launch_and_graph(
     num_heads: int, num_kv_heads: int, k_bits: int, v_bits: int
