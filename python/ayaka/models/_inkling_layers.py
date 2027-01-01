@@ -24,6 +24,7 @@ the case.
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
@@ -64,7 +65,9 @@ _RESIDUAL_EPS = 1e-6
 
 def fused_layer_ops(ops: OpsBackend) -> bool:
     """Whether the small steps of a layer run as fused kernels: the ``cuda`` backend is in use and
-    its library has them."""
+    its library has them. Set ``AYAKA_INKLING_FUSED_LAYER_OPS=0`` to force the torch path."""
+    if os.environ.get("AYAKA_INKLING_FUSED_LAYER_OPS") == "0":
+        return False
     return "cuda" in ops.providers.values() and cuda_kernels.has_inkling_layer_ops()
 
 

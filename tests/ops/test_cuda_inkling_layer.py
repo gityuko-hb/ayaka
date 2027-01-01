@@ -80,6 +80,29 @@ def _run(
     return SimpleNamespace(conv=state, stash=stash, step=step)
 
 
+def _residual_attention_fp64(query: Any, blocks: list[Any]) -> Any:
+    """Exact float64 reference for :func:`residual_attention` on the given input tensors."""
+    stacked = torch.stack([b.double() for b in blocks], dim=1)
+    rms = torch.rsqrt(stacked.square().mean(-1, keepdim=True) + layers._RESIDUAL_EPS)
+    states = stacked * rms
+    logits = torch.matmul(states, query.double().t()) * (query.shape[-1] ** -0.5)
+    weights = torch.softmax(logits, dim=1)
+    return torch.matmul(weights.transpose(1, 2), states)
+
+
+def _message_gate_fp64(module: Any, x: Any, message: Any) -> Any:
+    """Exact float64 reference for :class:`MessageGate` on float32 inputs/weights."""
+    x64 = x.double()
+    m64 = message.double()
+    nx = x64 * torch.rsqrt(x64.square().mean(-1, keepdim=True) + module.eps)
+    nm = m64 * torch.rsqrt(m64.square().mean(-1, keepdim=True) + module.eps)
+    both = torch.cat((nx, nm), dim=-1)
+    low = torch.nn.functional.linear(both, module.down_weight.double())
+    forget = torch.tanh(torch.nn.functional.linear(low, module.forget_weight.double()))
+    gain = torch.tanh(torch.nn.functional.linear(low, module.gain_weight.double()))
+    return (1.0 - forget) * x64 + gain * m64
+
+
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("queries", [1, 3, 4])
 @pytest.mark.parametrize(("rows", "count", "hidden"), [(1, 1, 64), (5, 3, 200), (70, 5, 2304)])
@@ -88,7 +111,15 @@ def test_residual_attention(dtype: Any, queries: int, rows: int, count: int, hid
     blocks = [torch.randn(rows, hidden, device=DEVICE, dtype=dtype) * 4**i for i in range(count)]
     blocks[-1] = blocks[-1].float()  # the partial block of the expert input is not rounded
     got = layers.residual_attention(query, blocks, fused=True)
-    _close(got, layers.residual_attention(query, blocks))
+    plain = layers.residual_attention(query, blocks)
+    ref64 = _residual_attention_fp64(query, blocks)
+    # Compare against the exact FP64 reference so GPU-architecture-dependent cuBLAS reduction
+    # order in torch.matmul does not cause spurious failures when the fused kernel is closer.
+    _close(got, ref64.float())
+    err_fused = (got.double() - ref64).abs()
+    err_plain = (plain.double() - ref64).abs()
+    scale = ref64.abs().amax(-1, keepdim=True)
+    assert (err_fused <= err_plain.amax() + 2**-19 * scale + 1e-12).all()
 
 
 def test_residual_attention_beyond_the_block_limit_takes_the_torch_form() -> None:
@@ -129,7 +160,17 @@ def test_message_gate(dtype: Any, rows: int, hidden: int, rank: int) -> None:
     )
     merged = kernels.inkling_gate_merge(low, plain.forget_weight, plain.gain_weight, x, message)
     _close(merged, (1 - forget) * x + gain * message)
-    _close(fused(x, message), plain(x, message), rounded=dtype)
+    got_full = fused(x, message)
+    plain_full = plain(x, message)
+    if dtype == torch.float32:
+        ref64 = _message_gate_fp64(plain, x, message)
+        err_fused = (got_full.double() - ref64).abs().amax().item()
+        err_plain = (plain_full.double() - ref64).abs().amax().item()
+        scale = ref64.abs().amax().item()
+        assert torch.isfinite(got_full).all()
+        assert err_fused <= max(err_plain * 2.0, 2**-19 * scale) + 1e-6
+    else:
+        _close(got_full, plain_full, rounded=dtype)
     # Rows that are a view into a wider tensor, as the torch form of residual attention gives them.
     views = [torch.stack((value, value), dim=1)[:, 0] for value in (x, message)]
     assert rows == 1 or not views[0].is_contiguous()
