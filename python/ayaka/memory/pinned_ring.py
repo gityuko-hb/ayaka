@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
-import sys
 import threading
 from bisect import bisect_left
 from dataclasses import dataclass
@@ -95,23 +94,31 @@ class FreeSpanSet:
         """Snapshot of ``(offset, length)`` free spans in ascending offset order."""
         return tuple(zip(self._starts, self._lengths, strict=True))
 
-    def allocate(self, nbytes: int) -> int | None:
-        """Carve the lowest-offset free span of at least ``nbytes`` (aligned up)."""
+    def allocate(self, nbytes: int, *, segment: int | None = None) -> int | None:
+        """Carve the lowest free span of at least ``nbytes`` (aligned up).
+
+        Args:
+            nbytes: Bytes wanted.
+            segment: When given, the span lies inside one of the segments of this many bytes that
+                the slab divides into, and a request larger than one is never served.
+        """
         req = require_int(nbytes, "nbytes", minimum=1)
         aligned = div_ceil(req, self._alignment) * self._alignment
-        if aligned > self._free_bytes:
+        if aligned > self._free_bytes or (segment is not None and aligned > segment):
             return None
         for idx, span_len in enumerate(self._lengths):
-            if span_len >= aligned:
-                offset = self._starts[idx]
-                if span_len == aligned:
-                    del self._starts[idx]
-                    del self._lengths[idx]
-                else:
-                    self._starts[idx] = offset + aligned
-                    self._lengths[idx] = span_len - aligned
-                self._free_bytes -= aligned
-                return offset
+            start = self._starts[idx]
+            offset = start
+            if segment is not None and offset % segment + aligned > segment:
+                offset = div_ceil(offset, segment) * segment
+            left, right = offset - start, start + span_len - (offset + aligned)
+            if right < 0:
+                continue
+            pieces = [(at, n) for at, n in ((start, left), (offset + aligned, right)) if n]
+            self._starts[idx : idx + 1] = [at for at, _ in pieces]
+            self._lengths[idx : idx + 1] = [n for _, n in pieces]
+            self._free_bytes -= aligned
+            return offset
         return None
 
     def free(self, offset: int, length: int) -> None:
@@ -193,28 +200,22 @@ def _bind_pinned_slab() -> ctypes.CDLL | None:
     return lib
 
 
-def _load_cudart() -> ctypes.CDLL | None:
-    """Best-effort handle to the CUDA runtime library for incremental ``cudaHostRegister``."""
-    candidates = (
-        ("cudart64_130.dll", "cudart64_12.dll", "cudart64_110.dll")
-        if sys.platform == "win32"
-        else ("libcudart.so", "libcudart.so.13", "libcudart.so.12")
-    )
-    for name in candidates:
-        try:
-            lib = ctypes.CDLL(name)
-            lib.cudaHostRegister.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint]
-            lib.cudaHostRegister.restype = ctypes.c_int
-            lib.cudaHostUnregister.argtypes = [ctypes.c_void_p]
-            lib.cudaHostUnregister.restype = ctypes.c_int
-            return lib
-        except (OSError, AttributeError):
-            continue
-    return None
+#: Slabs that were given up while something could still copy from or to them. They stay allocated
+#: and page-locked until the process ends: unlocking them would take memory from under the copy.
+_ABANDONED: Final[list[object]] = []
 
 
 class ZeroBouncePinnedRing:
-    """4 KiB-aligned pinned HugePage slab with First-Fit anti-ABA spans and progressive pinning."""
+    """4 KiB-aligned pinned HugePage slab with First-Fit anti-ABA spans and progressive pinning.
+
+    A ring hands out its memory in one of two ways, never both: :meth:`allocate_slice` goes round
+    the slab and does not know what is still in use, :meth:`allocate_span` keeps what it gave out
+    until :meth:`release_span`.
+
+    With ``progressive_pin`` the slab is page-locked one segment after the other, each on its own.
+    CUDA refuses a copy whose host side reaches from one of them into the next, so a span lies
+    inside one segment and cannot be larger than ``pin_segment_bytes``.
+    """
 
     def __init__(
         self,
@@ -262,7 +263,8 @@ class ZeroBouncePinnedRing:
         self._wait_stream_idle = wait_stream_idle
         self._pin_segment_fn = pin_segment_fn
         self._unpin_segment_fn = unpin_segment_fn
-        self._cudart: ctypes.CDLL | None = None
+        self._cudart: Any = None
+        self._hands_out: str | None = None
 
         self._lock = threading.Lock()
         self._closed = False
@@ -440,15 +442,9 @@ class ZeroBouncePinnedRing:
         if not torch.cuda.is_available():
             return False
         if self._cudart is None:
-            self._cudart = _load_cudart()
-        if self._cudart is None:
-            return False
-        rc = int(
-            self._cudart.cudaHostRegister(
-                ctypes.c_void_p(ptr), ctypes.c_size_t(nbytes), _CUDA_HOST_REGISTER_FLAGS
-            )
-        )
-        return rc == 0
+            torch.cuda.init()
+            self._cudart = torch.cuda.cudart()
+        return int(self._cudart.cudaHostRegister(ptr, nbytes, _CUDA_HOST_REGISTER_FLAGS)) == 0
 
     def _unpin_segment(self, ptr: int) -> None:
         if self._unpin_segment_fn is not None:
@@ -456,7 +452,7 @@ class ZeroBouncePinnedRing:
             return
         if self._cudart is not None:
             with contextlib.suppress(Exception):
-                self._cudart.cudaHostUnregister(ctypes.c_void_p(ptr))
+                self._cudart.cudaHostUnregister(ptr)
 
     def _ensure_pinned_through_locked(self, end_offset: int) -> int:
         if not self._progressive_pin or not self._register_cuda:
@@ -471,8 +467,9 @@ class ZeroBouncePinnedRing:
             div_ceil(end_offset, self._pin_segment_bytes) * self._pin_segment_bytes,
         )
         if self._max_pinned_bytes is not None:
-            cap = (self._max_pinned_bytes // _PAGE_ALIGN) * _PAGE_ALIGN
-            target = min(target, cap)
+            # Whole segments only: a span must not begin page-locked and end pageable.
+            whole = self._max_pinned_bytes // self._pin_segment_bytes * self._pin_segment_bytes
+            target = min(target, whole)
 
         if target > self._pinned_limit:
             self._sync_before_pin()
@@ -510,13 +507,24 @@ class ZeroBouncePinnedRing:
             return self._ensure_pinned_through_locked(end)
 
     def allocate_span(self, nbytes: int) -> PinnedAllocation | None:
-        """Allocate a First-Fit 4 KiB-aligned span with a monotonic anti-ABA ``allocation_id``."""
+        """Allocate a First-Fit 4 KiB-aligned span with a monotonic anti-ABA ``allocation_id``.
+
+        Returns ``None`` while no free span is large enough.
+
+        Raises:
+            ValueError: If the ring can never serve ``nbytes``.
+            RuntimeError: If the ring is closed or hands out slices.
+            MemoryError: If the span cannot be page-locked and pageable memory is not allowed.
+        """
         req = require_int(nbytes, "nbytes", minimum=1)
         aligned = div_ceil(req, _PAGE_ALIGN) * _PAGE_ALIGN
+        segment = self._pin_segment_bytes if self._progressive_pin else None
+        largest = self.total_bytes if segment is None else min(segment, self.total_bytes)
+        if aligned > largest:
+            raise ValueError(f"a span of {aligned} bytes exceeds the {largest} this ring can give")
         with self._lock:
-            if self._closed:
-                raise RuntimeError("ZeroBouncePinnedRing is closed")
-            offset = self._free_spans.allocate(aligned)
+            self._hand_out_locked("spans")
+            offset = self._free_spans.allocate(aligned, segment=segment)
             if offset is None:
                 return None
             try:
@@ -537,6 +545,13 @@ class ZeroBouncePinnedRing:
                 view=self._tensor_view[offset : offset + aligned],
             )
 
+    def _hand_out_locked(self, how: str) -> None:
+        if self._closed:
+            raise RuntimeError("ZeroBouncePinnedRing is closed")
+        if self._hands_out not in (None, how):
+            raise RuntimeError(f"this ring hands out {self._hands_out}; {how} would overlap them")
+        self._hands_out = how
+
     def release_span(self, allocation_id: int) -> bool:
         """Release the span owned by ``allocation_id``; returns ``False`` for stale/unknown ids."""
         with self._lock:
@@ -551,37 +566,60 @@ class ZeroBouncePinnedRing:
 
         Retained for backward compatibility with fixed-ring callers such as ``FlashCorePager``
         and ``ArenaSealLog``; new slab consumers should prefer :meth:`allocate_span` /
-        :meth:`release_span`.
+        :meth:`release_span`. Not available with ``progressive_pin``, where a slice could reach
+        from one page-locked segment into the next.
         """
+        if self._progressive_pin:
+            raise RuntimeError("a progressively pinned ring hands out spans, not slices")
         aligned = div_ceil(max(1, nbytes), _PAGE_ALIGN) * _PAGE_ALIGN
         if aligned > self.total_bytes:
             raise ValueError(
                 f"requested {aligned} bytes exceeds pinned ring capacity {self.total_bytes}"
             )
+        with self._lock:
+            self._hand_out_locked("slices")
         if self._cursor + aligned > self.total_bytes:
             self._cursor = 0
         start = self._cursor
         self._cursor = (start + aligned) % self.total_bytes
-        if self._progressive_pin:
-            self.ensure_pinned_through(start + aligned)
         return self._tensor_view[start : start + aligned], start
 
     def __enter__(self) -> ZeroBouncePinnedRing:
         return self
 
-    def __exit__(self, *_: object) -> None:
-        self.close()
+    def __exit__(self, exc_type: type[BaseException] | None, *_: object) -> None:
+        if exc_type is not None and self.live_allocations:
+            self.abandon()
+        else:
+            self.close()
 
-    def close(self) -> None:
+    def abandon(self) -> None:
+        """Give the slab up while copies may still use it.
+
+        It stays allocated and page-locked until the process ends: to unlock or free it would take
+        the memory from under them.
+        """
         with self._lock:
             if self._closed:
                 return
-            self._closed = True
+            _ABANDONED.append((self._tensor_view, self._fallback_buf))
+            self._handle = None
+            self._forget_locked()
+
+    def close(self) -> None:
+        """Unlock and free the slab.
+
+        Raises:
+            RuntimeError: If spans were not released: their copies may still run. Release them, or
+                :meth:`abandon` the ring.
+        """
+        with self._lock:
+            if self._closed:
+                return
+            if self._live_allocs:
+                raise RuntimeError(f"{len(self._live_allocs)} spans of the ring are in use")
             for ptr in reversed(self._registered_segments):
                 self._unpin_segment(ptr)
-            self._registered_segments.clear()
-            self._pinned_limit = 0
-            self._live_allocs.clear()
             if self._handle is not None and self._lib is not None:
                 torch = require_torch(capability="pinned_ring")
                 # Drop tensor reference before freeing backing memory.
@@ -590,8 +628,18 @@ class ZeroBouncePinnedRing:
                 self._handle = None
                 self._host_ptr = 0
                 self._dev_ptr = 0
-            self._fallback_buf = None
+            self._forget_locked()
+
+    def _forget_locked(self) -> None:
+        self._closed = True
+        self._registered_segments.clear()
+        self._pinned_limit = 0
+        self._live_allocs.clear()
+        self._fallback_buf = None
 
     def __del__(self) -> None:
         with contextlib.suppress(Exception):
-            self.close()
+            if self.live_allocations:
+                self.abandon()
+            else:
+                self.close()

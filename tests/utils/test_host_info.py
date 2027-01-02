@@ -124,6 +124,39 @@ class TestCgroup:
         cg_rebooted = host_info.cgroup_memory()
         assert cg_rebooted.scope_key != cg_tight.scope_key
 
+    def test_v2_counts_what_siblings_use_of_a_shared_limit(self, isolated_paths: Path) -> None:
+        """A pod's limit is used up by all its containers, not only by this one."""
+        root = isolated_paths / "cgroup"
+        _write(isolated_paths / "proc_cgroup", "0::/pod/ours\n")
+        _write(isolated_paths / "boot_id", "11111111-2222-3333-4444-555555555555\n")
+        _write(root / "pod" / "memory.max", "32000\n")
+        _write(root / "pod" / "memory.current", "30000\n")
+        _write(root / "pod" / "memory.stat", "inactive_file 1000\nactive_file 500\n")
+        _write(root / "pod" / "ours" / "memory.max", "max\n")
+        _write(root / "pod" / "ours" / "memory.current", "2000\n")
+        _write(root / "pod" / "ours" / "memory.stat", "inactive_file 0\nactive_file 0\n")
+
+        pod = host_info.cgroup_memory()
+        assert (pod.limit_bytes, pod.current_bytes, pod.inactive_file_bytes) == (32000, 30000, 1000)
+        assert pod.headroom_bytes == 3000
+        assert host_info.host_headroom_bytes() == 3500  # active pages can go too
+
+        # A smaller limit of its own that leaves more room does not decide what is left ...
+        _write(root / "pod" / "ours" / "memory.max", "16000\n")
+        both = host_info.cgroup_memory()
+        assert both.headroom_bytes == 3000
+        assert both.scope_key == pod.scope_key
+        # ... but it is still the most this process can ever have.
+        assert both.limit_bytes == 16000
+        _write(isolated_paths / "meminfo", "MemTotal: 64000 kB\n")
+        assert host_info.host_total_ram_bytes() == 16000
+
+        # Once it leaves less, it decides.
+        _write(root / "pod" / "ours" / "memory.current", "15000\n")
+        own = host_info.cgroup_memory()
+        assert own.headroom_bytes == 1000
+        assert own.scope_key != pod.scope_key
+
     def test_v1_reads_total_inactive_file(self, isolated_paths: Path) -> None:
         _write(isolated_paths / "cgroup_v1" / "memory.limit_in_bytes", "10000\n")
         _write(isolated_paths / "cgroup_v1" / "memory.usage_in_bytes", "7000\n")

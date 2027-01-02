@@ -9,11 +9,10 @@ import pytest
 
 from ayaka.memory.pinned_ring import FreeSpanSet, PinnedAllocation, ZeroBouncePinnedRing
 
-pytestmark = pytest.mark.unit
-
 _PAGE = 4096
 
 
+@pytest.mark.unit
 class TestFreeSpanSet:
     def test_first_fit_packs_near_offset_zero_and_coalesces_all_four_cases(self) -> None:
         fs = FreeSpanSet(16 * _PAGE, alignment=_PAGE)
@@ -88,7 +87,35 @@ class TestFreeSpanSet:
         assert fs.spans() == ((0, cap),)
         assert fs.high_water_offset == 0
 
+    def test_a_span_stays_inside_one_segment(self) -> None:
+        fs = FreeSpanSet(8 * _PAGE, alignment=_PAGE)
+        segment = 4 * _PAGE
+        assert fs.allocate(3 * _PAGE, segment=segment) == 0
+        # One page is free before the boundary; two pages would reach across it.
+        assert fs.allocate(2 * _PAGE, segment=segment) == 4 * _PAGE
+        assert fs.spans() == ((3 * _PAGE, _PAGE), (6 * _PAGE, 2 * _PAGE))
+        assert fs.allocate(_PAGE, segment=segment) == 3 * _PAGE
+        assert fs.allocate(5 * _PAGE, segment=segment) is None
 
+        rng = random.Random(7)  # noqa: S311  # a workload, not security
+        fs = FreeSpanSet(64 * _PAGE, alignment=_PAGE)
+        live: dict[int, int] = {}
+        for _ in range(3000):
+            if live and rng.random() < 0.5:
+                offset = rng.choice(list(live))
+                fs.free(offset, live.pop(offset))
+                continue
+            size = rng.randint(1, 4) * _PAGE
+            at = fs.allocate(size, segment=segment)
+            if at is None:
+                continue
+            assert at // segment == (at + size - 1) // segment
+            assert all(at + size <= o or o + n <= at for o, n in live.items())
+            live[at] = size
+            assert fs.allocated_bytes == sum(live.values())
+
+
+@pytest.mark.unit
 class TestZeroBouncePinnedRing:
     def test_allocate_span_anti_aba_and_first_fit_reuse(self) -> None:
         pytest.importorskip("torch")
@@ -188,6 +215,13 @@ class TestZeroBouncePinnedRing:
         assert ring.pin_sync_count == 2
         assert len(pinned_ptrs) == 2
 
+        # Something may still copy from a span that was not released: its pages stay locked.
+        with pytest.raises(RuntimeError, match="in use"):
+            ring.close()
+        assert unpinned_ptrs == []
+        assert ring.is_live(a1.allocation_id)
+        for allocation_id in range(1, a3.allocation_id + 1):
+            ring.release_span(allocation_id)
         ring.close()
         assert unpinned_ptrs == list(reversed(pinned_ptrs))
         assert ring.pinned_bytes == 0
@@ -220,6 +254,8 @@ class TestZeroBouncePinnedRing:
             assert second.pinned is False
             assert ring.pageable_fallback is True
             assert ring.pinned_bytes == seg
+            for span in (first, second):
+                assert ring.release_span(span.allocation_id)
 
         # 2. Pin failure with allow_pageable_fallback=False raises MemoryError and rolls back span.
         with ZeroBouncePinnedRing(
@@ -246,3 +282,94 @@ class TestZeroBouncePinnedRing:
             assert (len(v1), o1) == (_PAGE, 0)
             assert (len(v2), o2) == (2 * _PAGE, _PAGE)
             assert (len(v3), o3) == (2 * _PAGE, 0)
+
+    def test_slices_and_spans_do_not_share_a_ring(self) -> None:
+        """Both would start at offset 0, and neither knows of the other's memory."""
+        pytest.importorskip("torch")
+        with ZeroBouncePinnedRing(4 * _PAGE, register_cuda=False) as ring:
+            ring.allocate_slice(_PAGE)
+            with pytest.raises(RuntimeError, match="overlap"):
+                ring.allocate_span(_PAGE)
+        with ZeroBouncePinnedRing(4 * _PAGE, register_cuda=False) as ring:
+            span = ring.allocate_span(_PAGE)
+            assert span is not None
+            with pytest.raises(RuntimeError, match="overlap"):
+                ring.allocate_slice(_PAGE)
+            ring.release_span(span.allocation_id)
+
+    def test_what_progressive_pinning_cannot_lock_as_one_piece_is_refused(self) -> None:
+        pytest.importorskip("torch")
+        with ZeroBouncePinnedRing(
+            8 * _PAGE,
+            progressive_pin=True,
+            pin_segment_bytes=2 * _PAGE,
+            max_pinned_bytes=3 * _PAGE,
+            wait_stream_idle=lambda: None,
+            pin_segment_fn=lambda _ptr, _n: True,
+            unpin_segment_fn=lambda _ptr: None,
+        ) as ring:
+            with pytest.raises(ValueError, match="exceeds"):
+                ring.allocate_span(3 * _PAGE)
+            with pytest.raises(RuntimeError, match="not slices"):
+                ring.allocate_slice(_PAGE)
+            spans = [ring.allocate_span(2 * _PAGE) for _ in range(2)]
+            # The limit of 3 pages cuts through the second segment, so none of it is locked.
+            assert [span is not None and span.pinned for span in spans] == [True, False]
+            assert ring.pinned_bytes == 2 * _PAGE
+            for span in spans:
+                assert span is not None
+                ring.release_span(span.allocation_id)
+
+    def test_an_abandoned_ring_keeps_its_memory(self) -> None:
+        """An error while copies run must not unlock the pages they use."""
+        pytest.importorskip("torch")
+        unpinned: list[int] = []
+        ring = ZeroBouncePinnedRing(
+            2 * _PAGE,
+            progressive_pin=True,
+            pin_segment_bytes=_PAGE,
+            wait_stream_idle=lambda: None,
+            pin_segment_fn=lambda _ptr, _n: True,
+            unpin_segment_fn=unpinned.append,
+        )
+
+        def use_and_fail() -> None:
+            with ring:
+                span = ring.allocate_span(_PAGE)
+                assert span is not None
+                span.view.fill_(7)
+                spans.append(span)
+                raise KeyError("the copy was never waited for")
+
+        spans: list[PinnedAllocation] = []
+        with pytest.raises(KeyError):
+            use_and_fail()
+        assert unpinned == []
+        assert int(spans[0].view.sum()) == 7 * _PAGE
+        with pytest.raises(RuntimeError, match="closed"):
+            ring.allocate_span(_PAGE)
+
+
+@pytest.mark.gpu
+def test_spans_of_a_progressively_pinned_ring_reach_the_device() -> None:
+    """CUDA refuses a copy from two separately locked segments; no span may need one."""
+    torch = pytest.importorskip("torch")
+    segment = 1 << 20
+    with ZeroBouncePinnedRing(
+        4 * segment, progressive_pin=True, pin_segment_bytes=segment, max_pinned_bytes=3 * segment
+    ) as ring:
+        spans: list[PinnedAllocation] = []
+        while (span := ring.allocate_span(384 * 1024)) is not None:
+            spans.append(span)
+        assert len(spans) == 8  # two in each segment, none across a boundary
+        assert [span.pinned for span in spans] == [True] * 6 + [False] * 2
+        copies = []
+        for index, span in enumerate(spans):
+            span.view.copy_(
+                torch.arange(span.nbytes, dtype=torch.int64).add_(index).to(torch.uint8)
+            )
+            copies.append(span.view.to("cuda", non_blocking=True))
+        torch.cuda.synchronize()
+        for span, copy in zip(spans, copies, strict=True):
+            assert torch.equal(copy.cpu(), span.view)
+            assert ring.release_span(span.allocation_id)
