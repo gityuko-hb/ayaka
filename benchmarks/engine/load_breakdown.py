@@ -1,11 +1,16 @@
 """Where the time and the host RAM of a start-up go, and what the disk alone would take.
 
-Three measurements, each a process of its own::
+Four measurements, each a process of its own::
 
     disk     read the checkpoint with nothing behind it: the least time a cold load can take
     stream   copy some shards into the model from the disk and again from the page cache, where
              the copy costs what it costs without a disk; read other shards for comparison
+    weights  load the weights once, without an engine: what two ways to read a pack differ in
     load     build the engine once, time its phases, sample its host RAM, then serve requests
+
+``weights`` and ``load`` also report which way the weights really came (``weights_from``), how many
+bytes were read, checked and copied, and how long the reader threads spent on each. Those seconds
+are summed over threads that run at the same time: they do not add up to the time that passed.
 
     uv run python -m benchmarks.engine.load_breakdown disk /path/to/snapshot --cold
     uv run python -m benchmarks.engine.load_breakdown stream /path/to/snapshot
@@ -21,15 +26,23 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import itertools
 import mmap
 import os
 import statistics
 import threading
 import time
+import zlib
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
+
+try:
+    import resource
+except ImportError:  # Windows has no POSIX resource module
+    resource = None
 
 import torch
 from benchmarks._machine import machine, write
@@ -130,6 +143,7 @@ class _Phases:
         self.seconds: dict[str, float] = {}
         self.calls: dict[str, int] = {}
         self._undo: list[tuple[Any, str, Any]] = []
+        self._lock = threading.Lock()
 
     def wrap(self, owner: Any, attribute: str, label: str) -> None:
         """Time every call of ``owner.attribute`` until :meth:`restore`."""
@@ -141,8 +155,9 @@ class _Phases:
                 return original(*args, **kwargs)
             finally:
                 elapsed = time.perf_counter() - started
-                self.seconds[label] = self.seconds.get(label, 0.0) + elapsed
-                self.calls[label] = self.calls.get(label, 0) + 1
+                with self._lock:
+                    self.seconds[label] = self.seconds.get(label, 0.0) + elapsed
+                    self.calls[label] = self.calls.get(label, 0) + 1
 
         setattr(owner, attribute, timed)
         self._undo.append((owner, attribute, original))
@@ -151,6 +166,183 @@ class _Phases:
         while self._undo:
             owner, attribute, original = self._undo.pop()
             setattr(owner, attribute, original)
+
+
+class _Transfers:
+    """What the reader threads moved while a model loaded, and where its weights came from.
+
+    It replaces functions of the loader while it is entered, like :class:`_Phases`, so the loader
+    itself carries no counters. Reading a file that a direct handle cannot serve any more falls back
+    to the page cache; ``fallbacks`` tells such a load from a direct one.
+    """
+
+    def __init__(self, requested: str) -> None:
+        self.bytes: Counter[str] = Counter()
+        self.thread_seconds: Counter[str] = Counter()
+        self.backends: Counter[str] = Counter()
+        self.fallbacks = 0
+        self.weights_from = "checkpoint"
+        self.pack = "off" if requested == "off" else "not used with this placement"
+        self._lock = threading.Lock()
+        self._loading_model = 0
+        self._undo: list[Callable[[], None]] = []
+
+    def _replace(self, owner: Any, name: str, make: Callable[[Any], Any]) -> None:
+        own = name in vars(owner)
+        original = getattr(owner, name)
+        setattr(owner, name, make(original))
+        if own:
+            self._undo.append(lambda: setattr(owner, name, original))
+        else:  # inherited: an attribute left behind would hide the one of the base class
+            self._undo.append(lambda: delattr(owner, name))
+
+    def _count(self, owner: Any, name: str, kind: str, size: Callable[..., int]) -> None:
+        """Add the bytes ``size(result, *args)`` and the time of each call to ``kind``."""
+
+        def make(original: Any) -> Any:
+            def counted(*args: Any, **kwargs: Any) -> Any:
+                started = time.perf_counter()
+                result = original(*args, **kwargs)
+                elapsed = time.perf_counter() - started
+                with self._lock:
+                    self.bytes[kind] += size(result, *args)
+                    self.thread_seconds[kind] += elapsed
+                return result
+
+            return counted
+
+        self._replace(owner, name, make)
+
+    def __enter__(self) -> _Transfers:
+        from ayaka.model_loader import loader, packer
+        from ayaka.utils.shard_file import ShardFile
+
+        try:
+            from ayaka.model_loader import aypk_parts as _aypk_parts
+        except ImportError:
+            _aypk_parts = None
+
+        def loading(original: Any) -> Any:
+            def run(*args: Any, **kwargs: Any) -> Any:
+                with self._lock:
+                    self._loading_model += 1
+                try:
+                    return original(*args, **kwargs)
+                finally:
+                    with self._lock:
+                        self._loading_model -= 1
+
+            return run
+
+        def opened(original: Any) -> Any:
+            def init(file: Any, *args: Any, **kwargs: Any) -> None:
+                original(file, *args, **kwargs)
+                with self._lock:
+                    self.backends[file.io_backend] += 1
+
+            return init
+
+        def gave_up(original: Any) -> Any:
+            def disable(file: Any) -> None:
+                with self._lock:
+                    self.fallbacks += file.is_direct
+                original(file)
+
+            return disable
+
+        def looked_up(original: Any) -> Any:
+            def path(*args: Any, **kwargs: Any) -> Any:
+                self.pack = "missing"
+                return original(*args, **kwargs)
+
+            return path
+
+        def filled(original: Any) -> Any:
+            def fill(*args: Any, **kwargs: Any) -> Any:
+                self.pack = "refused"
+                mapped = original(*args, **kwargs)
+                self.pack, self.weights_from = "used", "pack"
+                self.bytes["mapped"] += mapped
+                return mapped
+
+            return fill
+
+        def verified(original: Any) -> Any:
+            def verify(aypk: Any, entries: Any) -> None:
+                original(aypk, entries)
+                if aypk.has_checksums:
+                    self.bytes["read_to_verify"] += sum(entry.nbytes for entry in entries)
+
+            return verify
+
+        self._replace(loader, "load_model", loading)
+        self._replace(ShardFile, "__init__", opened)
+        self._replace(ShardFile, "_disable_direct_and_fallback", gave_up)
+        self._replace(loader, "aypk_cache_path", looked_up)
+        self._replace(packer, "_fill_from_aypk", filled)
+        self._replace(packer, "_verify_mapped_entries", verified)
+        read_modules: list[Any] = [loader, packer]
+        if _aypk_parts is not None and hasattr(_aypk_parts, "read_bytes"):
+            read_modules.append(_aypk_parts)
+        for module in read_modules:  # what was asked for; the rest of what was read is padding
+            self._count(module, "read_bytes", "requested", lambda memory, *_: memory.numel())
+        self._count(
+            ShardFile,
+            "_read_direct_aligned_span",
+            "read_direct",
+            lambda done, _file, view, *_: len(view) if done else 0,
+        )
+        self._count(
+            ShardFile, "read_into", "read_buffered", lambda _none, _file, view, _at: len(view)
+        )
+        self._count(zlib, "crc32", "checksummed", lambda _crc, data, *_: memoryview(data).nbytes)
+        self._count(ctypes, "memmove", "copied_in_ram", lambda _none, _to, _from, size: size)
+
+        def copy_counted(original: Any) -> Any:
+            def run(to: Any, *args: Any, **kwargs: Any) -> Any:
+                if self._loading_model <= 0:
+                    return original(to, *args, **kwargs)
+                started = time.perf_counter()
+                result = original(to, *args, **kwargs)
+                elapsed = time.perf_counter() - started
+                with self._lock:
+                    self.bytes["copied_by_torch"] += to.nbytes
+                    self.thread_seconds["copied_by_torch"] += elapsed
+                return result
+
+            return run
+
+        self._replace(torch.Tensor, "copy_", copy_counted)
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        while self._undo:
+            self._undo.pop()()
+
+    def report(self) -> dict[str, Any]:
+        read = self.bytes["read_direct"] + self.bytes["read_buffered"]
+        return {
+            "weights_from": self.weights_from,
+            "pack": self.pack,
+            "io_backends": dict(self.backends),
+            "direct_fallbacks": self.fallbacks,
+            "bytes": {**self.bytes, "padding": max(0, read - self.bytes["requested"])},
+            "thread_seconds": dict(self.thread_seconds),
+        }
+
+
+def _faults() -> dict[str, int] | None:
+    if resource is None:
+        return None
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    return {"major": usage.ru_majflt, "minor": usage.ru_minflt}
+
+
+def _fault_delta(before: dict[str, int] | None) -> dict[str, int] | None:
+    after = _faults()
+    if before is None or after is None:
+        return None
+    return {kind: count - before[kind] for kind, count in after.items()}
 
 
 def _shards(model: str) -> list[Path]:
@@ -237,7 +429,13 @@ def _load_config(args: argparse.Namespace) -> Any:
     from ayaka.utils.dtypes import DType
 
     return EngineConfig(
-        source=ModelSourceConfig(args.model, offline=True, pack_cache=args.pack_cache),
+        source=ModelSourceConfig(
+            args.model,
+            offline=True,
+            pack_cache=args.pack_cache,
+            pack_verify=args.pack_verify,
+            direct_io=args.direct_io,
+        ),
         device=DeviceConfig(
             device="cuda",
             dtype=DType.BF16,
@@ -247,7 +445,9 @@ def _load_config(args: argparse.Namespace) -> Any:
         cache=CacheConfig(memory_ratio=args.memory_ratio, prefix_cache=False),
         scheduler=SchedulerConfig(max_running=1, max_tokens_per_step=args.chunk),
         host_memory=HostMemoryConfig(
-            paged_expert_slots=args.paged_expert_slots, expert_pin_mode=args.expert_pin_mode
+            paged_expert_slots=args.paged_expert_slots,
+            expert_pin_mode=args.expert_pin_mode,
+            weight_residency=args.weight_residency,
         ),
         max_model_len=args.max_model_len,
     )
@@ -318,6 +518,46 @@ def _stream(args: argparse.Namespace) -> dict[str, Any]:
     return {"stream": passes, "median_mb_per_second": speed}
 
 
+def _weights(args: argparse.Namespace) -> dict[str, Any]:
+    """Load the weights as the engine would, and nothing else."""
+    from ayaka.model_loader import loader
+
+    config = _load_config(args)
+    torch.zeros(1, device="cuda")  # the CUDA context is not part of a load
+    if args.cold:
+        _evict_page_cache()
+    faults, device_bytes = _faults(), _device_read_bytes()
+    with _MemorySampler() as memory, _Transfers(args.pack_cache) as transfers:
+        started = time.perf_counter()
+        model = loader.load_model(
+            config.source,
+            config.device,
+            offload_experts_to_cpu=args.paged_expert_slots > 0,
+            expert_pin_mode=args.expert_pin_mode,
+            weight_residency=args.weight_residency,
+        )
+        torch.cuda.synchronize()
+        seconds = time.perf_counter() - started
+    handle = getattr(model, "_aypk_build_handle", None)
+    result = {
+        "load_seconds": seconds,
+        "device_read_bytes": _device_read_bytes() - device_bytes,
+        "transfers": transfers.report(),
+        "page_faults": _fault_delta(faults),
+        "host_peaks": memory.peaks,
+        "device_allocated_bytes": torch.cuda.memory_allocated(),
+    }
+    print(
+        f"weights from the {transfers.weights_from} in {seconds:.2f} s "
+        f"(pack: {transfers.pack}, io: {dict(transfers.backends)})",
+        flush=True,
+    )
+    if handle is not None:  # the next run needs the whole file
+        handle.wait()
+        result["pack_written_seconds"] = time.perf_counter() - started
+    return result
+
+
 def _load(args: argparse.Namespace) -> dict[str, Any]:
     from benchmarks.e2e.weight_placement_eval import _prompt_ids, _serve
 
@@ -357,10 +597,10 @@ def _load(args: argparse.Namespace) -> dict[str, Any]:
     if args.cold:
         _evict_page_cache()
     before = _status()
-    device_bytes = _device_read_bytes()
+    faults, device_bytes = _faults(), _device_read_bytes()
     started = time.perf_counter()
     try:
-        with _MemorySampler() as memory:
+        with _MemorySampler() as memory, _Transfers(args.pack_cache) as transfers:
             engine = build.build_engine(config)
     finally:
         phases.restore()
@@ -370,13 +610,19 @@ def _load(args: argparse.Namespace) -> dict[str, Any]:
         "device_read_bytes": _device_read_bytes() - device_bytes,
         "phase_seconds": phases.seconds,
         "phase_calls": phases.calls,
+        "transfers": transfers.report(),
+        "page_faults": _fault_delta(faults),
         "host_before": before,
         "host_peaks": memory.peaks,
         "host_at_peak_rss": memory.at_peak,
         "host_ready": _status(),
         "requests": [],
     }
-    print(f"ready in {seconds:.1f} s", flush=True)
+    print(
+        f"ready in {seconds:.1f} s, weights from the {transfers.weights_from} "
+        f"(pack: {transfers.pack}, io: {dict(transfers.backends)})",
+        flush=True,
+    )
     for label, spent in phases.seconds.items():
         print(f"  {label:<40} {spent:7.1f} s  ({phases.calls[label]} call(s))", flush=True)
     for field, peak in memory.peaks.items():
@@ -392,7 +638,10 @@ def _load(args: argparse.Namespace) -> dict[str, Any]:
             prompt_tokens, _, output_tokens = run.partition("+")
             prompt = _prompt_ids(engine.tokenizer.tokenizer, int(prompt_tokens), args.seed)
             for repeat in range(args.repeats):
+                sent = time.perf_counter()
                 served = _serve(engine, f"{run}#{repeat}", prompt, int(output_tokens))
+                if not result["requests"]:
+                    result["start_to_first_token_seconds"] = sent - started + served["ttft_seconds"]
                 result["requests"].append(served)
                 print(
                     f"{served['name']:>14}: ttft {served['ttft_seconds']:.2f} s, "
@@ -407,7 +656,7 @@ def _load(args: argparse.Namespace) -> dict[str, Any]:
 
 def _parse(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
-    parser.add_argument("what", choices=("disk", "stream", "load"))
+    parser.add_argument("what", choices=("disk", "stream", "weights", "load"))
     parser.add_argument("model", help="directory of the snapshot; nothing is downloaded")
     parser.add_argument(
         "--cold", action="store_true", help="empty the page cache first; stream always does"
@@ -420,6 +669,11 @@ def _parse(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--paged-expert-slots", type=int, default=0)
     parser.add_argument("--expert-pin-mode", default="auto", choices=("auto", "staging", "all"))
     parser.add_argument("--pack-cache", default="off", choices=("off", "auto", "require"))
+    parser.add_argument("--pack-verify", default="auto", choices=("auto", "header", "full"))
+    parser.add_argument("--direct-io", default="auto", choices=("auto", "on", "off"))
+    parser.add_argument(
+        "--weight-residency", default="auto", choices=("auto", "resident", "prefetch", "mmap")
+    )
     parser.add_argument("--backends", default="flashinfer,torch")
     parser.add_argument("--chunk", type=int, default=2048)
     parser.add_argument("--memory-ratio", type=float, default=0.95)
@@ -435,12 +689,18 @@ def main(argv: list[str] | None = None) -> None:
     measures: dict[str, Callable[[argparse.Namespace], dict[str, Any]]] = {
         "disk": _disk,
         "stream": _stream,
+        "weights": _weights,
         "load": _load,
     }
     report: dict[str, Any] = {
         "machine": machine(),
         "revision": Path(args.model).resolve().name,
-        "arguments": {name: str(value) for name, value in vars(args).items()},
+        # A result may be shared: the revision names the checkpoint, its path names a user.
+        "arguments": {
+            name: str(value)
+            for name, value in vars(args).items()
+            if name not in ("model", "output")
+        },
     }
     report |= measures[args.what](args)
     with contextlib.suppress(BrokenPipeError):
