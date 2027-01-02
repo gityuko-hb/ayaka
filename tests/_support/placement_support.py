@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from typing import TYPE_CHECKING, Any, Final
 
 import torch
 
 from ayaka.configs.model import ModelConfig
+from ayaka.configs.model_source import ModelSourceConfig
 from ayaka.core.types import ForwardMode
 from ayaka.kvcache.storage.pool import KVPool, LatentKVPool, RecurrentStatePool
 from ayaka.kvcache.storage.spec import LatentKVGroup
@@ -31,6 +33,9 @@ from ayaka.models.registry import resolve_model
 from ayaka.ops.backend import load_backend
 from ayaka.ops.linear_attention import LinearAttentionMetadata
 from ayaka.utils.dtypes import DType
+from ayaka.weights.quant import read_quant_format
+from fp8_support import fp8_data
+from gpt2_support import tensor_data
 from safetensors_files import write_safetensors
 
 if TYPE_CHECKING:
@@ -224,6 +229,53 @@ def write_random_checkpoint(
     raw = tiny_config(name, **overrides)
     state = random_state(raw, stacked=stacked, seed=seed)
     return write_checkpoint(directory, raw, state, dtype=dtype)
+
+
+def write_fp8_experts(directory: Path, *, stacked: bool = False) -> ModelSourceConfig:
+    """A block FP8 MoE with its scales in a shard before the weights, experts stacked on request."""
+    raw: dict[str, Any] = tiny_config(
+        "hybrid_moe",
+        hidden_size=128,
+        moe_intermediate_size=128,
+        shared_expert_intermediate_size=128,
+    )
+    gates = [f"model.language_model.layers.{layer}.mlp.gate" for layer in range(8)]
+    raw["quantization_config"] = {
+        "quant_method": "fp8",
+        "weight_block_size": [128, 128],
+        "modules_to_not_convert": ["lm_head", *gates],
+    }
+    config = ModelConfig.from_hf_config(raw)
+    model: Any = resolve_model(config.architecture)(
+        config,
+        ops=load_backend(["torch"], device="cpu", dtype=DType.FP32),
+        dtype=DType.FP32,
+        device="meta",
+        quant=read_quant_format(raw),
+    )
+    model._stacked_experts = stacked
+    generator = torch.Generator().manual_seed(5)
+    shards: tuple[dict[str, Any], dict[str, Any]] = ({}, {})
+    for spec in model.checkpoint_specs():
+        value = torch.randn(spec.shape, generator=generator)
+        is_scale = spec.name.endswith("_scale")
+        name = re.sub(r"weight_scale$", "weight_scale_inv", spec.name)
+        if spec.dtype is DType.FP8_E4M3:
+            entry = fp8_data(value.to(torch.float8_e4m3fn))
+        else:
+            entry = tensor_data(value.abs() * 0.03 + 1e-3 if is_scale else value * 0.2)
+        shards[0 if is_scale else 1][name] = entry
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "config.json").write_text(json.dumps(raw), encoding="utf-8")
+    weight_map: dict[str, str] = {}
+    for position, entries in enumerate(shards, start=1):
+        filename = f"model-{position:05d}-of-00002.safetensors"
+        write_safetensors(directory / filename, entries)
+        weight_map |= dict.fromkeys(entries, filename)
+    (directory / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": weight_map}), encoding="utf-8"
+    )
+    return ModelSourceConfig(str(directory), offline=True)
 
 
 def run_prompt(

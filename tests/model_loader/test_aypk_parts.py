@@ -28,7 +28,7 @@ from ayaka.model_loader.stream import for_each_with_buffer, read_bytes  # noqa: 
 from ayaka.utils.dtypes import DType  # noqa: E402
 from ayaka.utils.shard_file import ShardFile  # noqa: E402
 from ayaka.weights.aypk import AypkFile, AypkTensorEntry, write_aypk  # noqa: E402
-from placement_support import write_random_checkpoint  # noqa: E402
+from placement_support import write_fp8_experts, write_random_checkpoint  # noqa: E402
 from tiny_model import write_tiny_gpt2  # noqa: E402
 
 if TYPE_CHECKING:
@@ -183,10 +183,8 @@ def test_zero_down_scale_alone_is_refused_in_shared_reads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """All-zero down_scale must still be rejected even when gate_up_scale is non-zero."""
-    from test_expert_slabs import _write_fp8
-
     monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
-    directory = _write_fp8(tmp_path / "ckpt").model
+    directory = write_fp8_experts(tmp_path / "ckpt").model
     path = pack_checkpoint(
         directory, compute_dtype=DType.FP32, fsync=False, offload_experts=False
     ).output_path
