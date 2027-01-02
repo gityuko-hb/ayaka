@@ -1284,9 +1284,11 @@ def build_engine(
             and kv.disk_prefix is None
             and config.scheduler.max_in_flight == 1
             # Its queue knows neither first-token targets nor the measured prefill speed,
-            # and its core does not report preemptions back to the admission gate.
+            # its core does not report preemptions back to the admission gate, and it does
+            # not yet take live MixedBudgetComposer observations or per-request tbt_slo_ms.
             and config.scheduler.policy != "slo_slack"
             and not config.scheduler.slo_admission
+            and config.scheduler.step_composer != "mixed_budget"
             and not any(
                 kv.loop_share_source(i) is not None or kv.coupled_group(i) is not None
                 for i in range(len(kv.groups))
@@ -1313,7 +1315,7 @@ def build_engine(
                 logger.info(
                     "scheduler backend 'rust' requested, falling back to python "
                     "(requires text-only standard KV without speculative/recurrent/sealkv/host_kv/"
-                    "multi-in-flight/slo_slack)"
+                    "multi-in-flight/slo_slack/mixed_budget)"
                 )
             scheduler = Scheduler(
                 config.scheduler,

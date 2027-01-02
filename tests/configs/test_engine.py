@@ -125,3 +125,23 @@ class TestEngineConfig:
             SOURCE, cache=CacheConfig(num_blocks=2), scheduler=SchedulerConfig(max_running=1)
         )
         assert EngineConfig(SOURCE, scheduler=SchedulerConfig(max_running=10**6))
+
+    def test_mixed_budget_on_cuda_requires_piecewise_graph_or_eager(self) -> None:
+        mixed = SchedulerConfig(step_composer="mixed_budget", tpot_slo_ms=60.0)
+        # CPU has no CUDA graphs, so mixed_budget is accepted directly.
+        assert EngineConfig(SOURCE, device=DeviceConfig(device="cpu"), scheduler=mixed)
+        # CUDA with default CUDA graphs and no piecewise_graph is refused explicitly.
+        with pytest.raises(ConfigError) as caught:
+            EngineConfig(SOURCE, device=DeviceConfig(device="cuda"), scheduler=mixed)
+        assert caught.value.code == "MIXED_BUDGET_GRAPH_CONFLICT"
+        # CUDA with piecewise_graph=True or eager (cuda_graph=False) is accepted.
+        assert EngineConfig(
+            SOURCE,
+            device=DeviceConfig(device="cuda", piecewise_graph=True),
+            scheduler=mixed,
+        )
+        assert EngineConfig(
+            SOURCE,
+            device=DeviceConfig(device="cuda", cuda_graph=False),
+            scheduler=mixed,
+        )

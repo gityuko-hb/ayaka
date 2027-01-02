@@ -15,7 +15,7 @@ from __future__ import annotations
 import math
 from abc import ABCMeta
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
 
 from ayaka.core.types import ForwardMode
 from ayaka.kvcache.pressure import PressureLevel, PressureThresholds, evaluate_pressure
@@ -42,12 +42,16 @@ if TYPE_CHECKING:
     from ayaka.scheduler.step import StepInput
 
 __all__ = [
+    "DEFAULT_TPOT_SLO_MS",
     "ComposedStep",
     "MixedBudgetComposer",
     "StepComposer",
     "StepStrategy",
     "StrictSplitComposer",
 ]
+
+#: Default per-step decode latency target (ms) when ``step_composer="mixed_budget"`` omits one.
+DEFAULT_TPOT_SLO_MS: Final[float] = 50.0
 
 type _StepEntry = tuple[Request, int, tuple[TokenId, ...], bool]
 
@@ -497,10 +501,11 @@ class MixedBudgetComposer:
     def __init__(
         self,
         *,
-        tpot_slo_ms: float = 50.0,
+        tpot_slo_ms: float = DEFAULT_TPOT_SLO_MS,
         ewma_alpha: float = 0.2,
         base_decode_ms: float = 5.0,
         decode_per_req_ms: float = 0.25,
+        decode_per_block_ms: float = 0.0,
         prefill_ms_per_token: float = 0.05,
         pressure_thresholds: PressureThresholds | None = None,
         prefix_wait_timeout: float | None = 5.0,
@@ -512,19 +517,28 @@ class MixedBudgetComposer:
         alpha = require_number(ewma_alpha, "ewma_alpha")
         base = require_number(base_decode_ms, "base_decode_ms")
         per_req = require_number(decode_per_req_ms, "decode_per_req_ms")
+        per_block = require_number(decode_per_block_ms, "decode_per_block_ms")
         c_p = require_number(prefill_ms_per_token, "prefill_ms_per_token")
-        if slo <= 0.0:
+        if not 0.0 < slo < math.inf:
             raise ValueError(f"tpot_slo_ms must be > 0, got {slo}")
         if not 0.0 < alpha <= 1.0:
             raise ValueError(f"ewma_alpha must be in (0, 1], got {alpha}")
-        if base < 0.0 or per_req < 0.0:
-            raise ValueError("decode latency parameters must be >= 0")
-        if c_p <= 0.0:
+        if (
+            not math.isfinite(base)
+            or not math.isfinite(per_req)
+            or not math.isfinite(per_block)
+            or base < 0.0
+            or per_req < 0.0
+            or per_block < 0.0
+        ):
+            raise ValueError("decode latency parameters must be finite and >= 0")
+        if not 0.0 < c_p < math.inf:
             raise ValueError(f"prefill_ms_per_token must be > 0, got {c_p}")
         self._tpot_slo_ms = float(slo)
         self._ewma_alpha = float(alpha)
         self._base_decode_ms = float(base)
         self._decode_per_req_ms = float(per_req)
+        self._decode_per_block_ms = float(per_block)
         self._prefill_ms_per_token = float(c_p)
         self._thresholds = pressure_thresholds or PressureThresholds()
         self._prefix_wait_timeout = prefix_wait_timeout
@@ -542,37 +556,55 @@ class MixedBudgetComposer:
         """Current EWMA estimate of marginal prefill cost per token in milliseconds."""
         return self._prefill_ms_per_token
 
-    def estimate_decode_ms(self, decode_batch: int) -> float:
-        """Estimated decode latency ``t_decode(B)`` in milliseconds."""
+    def estimate_decode_ms(self, decode_batch: int, *, kv_blocks: int = 0) -> float:
+        """Estimated decode latency ``t_decode(B, K_blk)`` in milliseconds."""
         if decode_batch <= 0:
             return 0.0
-        return self._base_decode_ms + self._decode_per_req_ms * decode_batch
+        return (
+            self._base_decode_ms
+            + self._decode_per_req_ms * decode_batch
+            + self._decode_per_block_ms * max(0, kv_blocks)
+        )
 
     def prefill_chunk_budget(
-        self, *, decode_batch: int, decode_rows: int, total_budget: int
+        self,
+        *,
+        decode_batch: int,
+        decode_rows: int,
+        total_budget: int,
+        slo_ms: float | None = None,
+        kv_blocks: int = 0,
     ) -> int:
-        """Compute ``clamp(floor((tpot_slo_ms - t_decode(B)) / c_p), 0, budget - B_rows)``."""
+        """Compute ``clamp(floor((slo_ms - t_decode(B, K_blk)) / c_p), 0, budget - B_rows)``."""
         token_cap = max(0, total_budget - decode_rows)
         if token_cap == 0:
             return 0
-        headroom_ms = self._tpot_slo_ms - self.estimate_decode_ms(decode_batch)
+        target_ms = self._tpot_slo_ms if slo_ms is None else slo_ms
+        headroom_ms = target_ms - self.estimate_decode_ms(decode_batch, kv_blocks=kv_blocks)
         if headroom_ms <= 0.0:
             return 0
         slo_tokens = math.floor(headroom_ms / self._prefill_ms_per_token)
         return max(0, min(slo_tokens, token_cap))
 
-    def observe(self, *, decode_batch: int, prefill_tokens: int, step_ms: float) -> None:
+    def observe(
+        self,
+        *,
+        decode_batch: int,
+        prefill_tokens: int,
+        step_ms: float,
+        kv_blocks: int = 0,
+    ) -> None:
         """Update the TPOT EWMA latency estimates from an observed step duration."""
         measured = require_number(step_ms, "step_ms")
-        if measured < 0.0:
-            raise ValueError(f"step_ms must be >= 0, got {measured}")
+        if not 0.0 <= measured < math.inf:
+            raise ValueError(f"step_ms must be finite and >= 0, got {measured}")
         alpha = self._ewma_alpha
         if decode_batch > 0 and prefill_tokens == 0:
-            predicted = self.estimate_decode_ms(decode_batch)
+            predicted = self.estimate_decode_ms(decode_batch, kv_blocks=kv_blocks)
             error = measured - predicted
             self._base_decode_ms = max(0.0, self._base_decode_ms + alpha * error)
         elif prefill_tokens > 0:
-            decode_part = self.estimate_decode_ms(decode_batch)
+            decode_part = self.estimate_decode_ms(decode_batch, kv_blocks=kv_blocks)
             marginal = max(1e-4, (measured - decode_part) / prefill_tokens)
             self._prefill_ms_per_token = (
                 1.0 - alpha
@@ -597,10 +629,23 @@ class MixedBudgetComposer:
         )
         if decode_entries:
             decode_rows = sum(rows for _, rows, _, _ in decode_entries)
+            tbt_targets = [
+                req.tbt_slo_ms for req, _, _, _ in decode_entries if req.tbt_slo_ms is not None
+            ]
+            effective_slo_ms = (
+                min(self._tpot_slo_ms, *tbt_targets) if tbt_targets else self._tpot_slo_ms
+            )
+            kv_blocks = (
+                sum(len(kv.blocks(req.request_id)[0]) for req, _, _, _ in decode_entries)
+                if self._decode_per_block_ms > 0.0
+                else 0
+            )
             chunk_budget = self.prefill_chunk_budget(
                 decode_batch=len(decode_entries),
                 decode_rows=decode_rows,
                 total_budget=budget,
+                slo_ms=effective_slo_ms,
+                kv_blocks=kv_blocks,
             )
             prefill_entries: list[_StepEntry] = []
             admit_delay = 0.0

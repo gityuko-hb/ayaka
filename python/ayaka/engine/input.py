@@ -163,9 +163,16 @@ class InputProcessor:
             images=request.images,
             image_spans=request.image_spans,
         )
-        if request.ttft_slo_ms is not None or request.timeout_s is not None:
+        if (
+            request.ttft_slo_ms is not None
+            or request.tbt_slo_ms is not None
+            or request.timeout_s is not None
+        ):
             tokenized = replace(
-                tokenized, ttft_slo_ms=request.ttft_slo_ms, timeout_s=request.timeout_s
+                tokenized,
+                ttft_slo_ms=request.ttft_slo_ms,
+                tbt_slo_ms=request.tbt_slo_ms,
+                timeout_s=request.timeout_s,
             )
         prediction_ids = self._tokenize_prediction(request.prediction)
         if prediction_ids:

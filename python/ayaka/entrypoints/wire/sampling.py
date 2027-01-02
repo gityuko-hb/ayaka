@@ -173,19 +173,25 @@ class LatencyFields:
     Attributes:
         ttft_slo_ms: Milliseconds to the first token the caller aims for, or ``None``.
         timeout_s: Seconds after which the request ends with a timeout, or ``None``.
+        tbt_slo_ms: Milliseconds between generated tokens the caller aims for, or ``None``.
     """
 
     ttft_slo_ms: float | None = None
     timeout_s: float | None = None
+    tbt_slo_ms: float | None = None
 
 
 def read_latency(body: JsonObject) -> LatencyFields:
-    """The request's first-token target and its time limit; both absent by default.
+    """The request's first-token target, inter-token target, and time limit; all absent by default.
 
     Raises:
         InvalidRequestError: If one is not a number.
     """
-    return LatencyFields(body.number("ttft_slo_ms"), body.number("timeout_s"))
+    return LatencyFields(
+        ttft_slo_ms=body.number("ttft_slo_ms"),
+        timeout_s=body.number("timeout_s"),
+        tbt_slo_ms=body.number("tbt_slo_ms"),
+    )
 
 
 def read_priority(body: JsonObject) -> int:

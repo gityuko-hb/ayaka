@@ -500,6 +500,7 @@ class Serving(PromptPreparation):
             prediction=prediction,
             priority=priority,
             ttft_slo_ms=None if latency is None else latency.ttft_slo_ms,
+            tbt_slo_ms=None if latency is None else latency.tbt_slo_ms,
             timeout_s=None if latency is None else latency.timeout_s,
         )
         try:

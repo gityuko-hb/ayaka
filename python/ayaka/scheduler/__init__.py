@@ -18,6 +18,7 @@ if TYPE_CHECKING:
         resolve_scheduler_backend,
     )
     from ayaka.scheduler.composer import (
+        DEFAULT_TPOT_SLO_MS,
         ComposedStep,
         MixedBudgetComposer,
         StepComposer,
@@ -47,6 +48,7 @@ if TYPE_CHECKING:
     from ayaka.scheduler.step import StepInput, StepOutput
 
 __all__ = [
+    "DEFAULT_TPOT_SLO_MS",
     "ComposedStep",
     "DropRecomputePolicy",
     "ExecutionPath",
@@ -89,6 +91,7 @@ _EXPORTS = {
         "resolve_scheduler_backend",
     ),
     "composer": (
+        "DEFAULT_TPOT_SLO_MS",
         "ComposedStep",
         "MixedBudgetComposer",
         "StepComposer",

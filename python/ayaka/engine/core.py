@@ -834,13 +834,22 @@ class EngineCore:
         self._answered_at = now
         if failed or step.mode in (ForwardMode.DECODE, ForwardMode.VERIFY):
             if not (failed or self._prefill_rows) and step.mode is ForwardMode.DECODE:
-                self._scheduler.latency.observe_decode(now - began)
+                elapsed = now - began
+                self._scheduler.latency.observe_decode(elapsed)
+                self._scheduler.observe_step(
+                    decode_batch=step.num_requests,
+                    prefill_tokens=0,
+                    step_ms=elapsed * 1000.0,
+                )
             self._prefill_rows = 0
             return
         if not self._prefill_rows:
             self._prefill_since = began
             self._prefill_squares = 0
         prefill_limit = step.prefill_count if step.mode is ForwardMode.MIXED else step.num_requests
+        decode_batch = (
+            max(0, step.num_requests - step.prefill_count) if step.mode is ForwardMode.MIXED else 0
+        )
         for index in range(prefill_limit):
             rows = step.rows_per_request[index]
             # ``_plan_mixed`` emits ``ForwardMode.PREFILL`` with 1-row decode entries ahead of
@@ -851,6 +860,7 @@ class EngineCore:
                 and step.output_length(index) > 0
                 and step.need_logits[index]
             ):
+                decode_batch += 1
                 continue
             start = step.start_positions[index]
             self._prefill_rows += rows
@@ -860,6 +870,12 @@ class EngineCore:
             self._scheduler.latency.observe_prefill(
                 PrefillWork(self._prefill_rows, self._prefill_squares), elapsed
             )
+            if self._prefill_rows > 0:
+                self._scheduler.observe_step(
+                    decode_batch=decode_batch,
+                    prefill_tokens=self._prefill_rows,
+                    step_ms=elapsed * 1000.0,
+                )
             disk = self._kv.disk_prefix
             if disk is not None and self._prefill_rows >= 64:
                 disk.record_prefill_rate(self._prefill_rows, elapsed)

@@ -80,6 +80,8 @@ class Bench:
                     device="cuda",
                     dtype=DType.from_str(args.dtype),
                     backends=tuple(args.backends.split(",")),
+                    cuda_graph=False if args.no_cuda_graph else None,
+                    piecewise_graph=args.piecewise_graph,
                 ),
                 cache=CacheConfig(block_size=16, memory_ratio=args.memory_ratio),
                 scheduler=SchedulerConfig(
@@ -88,6 +90,8 @@ class Bench:
                     max_tokens_per_step=args.max_tokens_per_step,
                     slo_admission=True,
                     default_ttft_slo_ms=args.ttft_slo_ms,
+                    step_composer=args.step_composer,
+                    tpot_slo_ms=args.tpot_slo_ms,
                 ),
                 max_model_len=args.max_model_len,
             )
@@ -121,7 +125,14 @@ class Bench:
         return [i for i in ids if tokenizer.decode([i]).strip().isascii()]
 
     async def ask(
-        self, llm: AsyncLLM, kind: str, prompt: tuple[int, ...], *, priority: int, output: int
+        self,
+        llm: AsyncLLM,
+        kind: str,
+        prompt: tuple[int, ...],
+        *,
+        priority: int,
+        output: int,
+        tbt_slo_ms: float | None = None,
     ) -> Served:
         """Send one request and read its stream to the end."""
         self.serial += 1
@@ -135,6 +146,7 @@ class Bench:
                     prompt=prompt,
                     sampling=SamplingParams(temperature=0.0, max_tokens=output, ignore_eos=True),
                     priority=priority,
+                    tbt_slo_ms=tbt_slo_ms,
                     timeout_s=self.args.timeout,
                 )
             )
@@ -171,7 +183,12 @@ class Bench:
             while time.perf_counter() < ends:
                 prompt = self.prompt(rng.randint(*self.args.interactive_prompt))
                 served = await self.ask(
-                    llm, "interactive", prompt, priority=0, output=self.args.interactive_output
+                    llm,
+                    "interactive",
+                    prompt,
+                    priority=0,
+                    output=self.args.interactive_output,
+                    tbt_slo_ms=self.args.interactive_tbt_slo_ms,
                 )
                 records.append(served)
                 await asyncio.sleep(served.retry_after or self.args.think)
@@ -288,6 +305,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--seconds", type=float, default=45.0)
     parser.add_argument("--ttft-slo-ms", type=float, default=3000.0)
+    parser.add_argument(
+        "--step-composer", choices=("strict_split", "mixed_budget"), default="strict_split"
+    )
+    parser.add_argument("--tpot-slo-ms", type=float, default=None)
+    parser.add_argument("--interactive-tbt-slo-ms", type=float, default=None)
+    parser.add_argument("--piecewise-graph", action="store_true")
+    parser.add_argument("--no-cuda-graph", action="store_true")
     parser.add_argument("--timeout", type=float, default=30.0)
     parser.add_argument("--background", type=int, default=4)
     parser.add_argument("--background-prompt", type=_span, default=(4096, 8192))

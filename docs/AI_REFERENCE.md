@@ -103,6 +103,7 @@ ignored with a debug log line. The tables below are generated from the table the
 | `allowed_token_ids` | read | sampling, read by every generation endpoint (send it in extra_body) |
 | `priority` | read | higher first: orders the queue under --scheduling-policy priority, and the lowest priority is preempted first under any policy |
 | `ttft_slo_ms` | read | milliseconds to the first token the caller aims for: orders the queue under --scheduling-policy slo_slack, and with --slo-admission the request is answered 429 when the work ahead of it is predicted to make it late; missing it ends nothing |
+| `tbt_slo_ms` | read | milliseconds between generated tokens the caller aims for: bounds the prefill chunk mixed with decoding steps under --step-composer mixed_budget; missing it ends nothing |
 | `timeout_s` | read | seconds after which the request ends with a timeout, whether it was queued or running |
 | `prompt_logprobs` | read | alternatives per prompt token (0 to 20): adds prompt_logprobs to the answer and skips the prefix cache; refused with stream |
 | `max_tokens` | read | capped by the room the prompt leaves |
@@ -157,6 +158,7 @@ ignored with a debug log line. The tables below are generated from the table the
 | `allowed_token_ids` | read | sampling, read by every generation endpoint (send it in extra_body) |
 | `priority` | read | higher first: orders the queue under --scheduling-policy priority, and the lowest priority is preempted first under any policy |
 | `ttft_slo_ms` | read | milliseconds to the first token the caller aims for: orders the queue under --scheduling-policy slo_slack, and with --slo-admission the request is answered 429 when the work ahead of it is predicted to make it late; missing it ends nothing |
+| `tbt_slo_ms` | read | milliseconds between generated tokens the caller aims for: bounds the prefill chunk mixed with decoding steps under --step-composer mixed_budget; missing it ends nothing |
 | `timeout_s` | read | seconds after which the request ends with a timeout, whether it was queued or running |
 | `prompt_logprobs` | read | alternatives per prompt token (0 to 20): adds prompt_logprobs to the answer and skips the prefix cache; refused with stream |
 | `max_tokens` | read | the output limit (default: 16), capped by the room the prompt leaves; 0 returns no generated text, to score a prompt with echo and logprobs |
@@ -201,6 +203,7 @@ ignored with a debug log line. The tables below are generated from the table the
 | `allowed_token_ids` | read | sampling, read by every generation endpoint (send it in extra_body) |
 | `priority` | read | higher first: orders the queue under --scheduling-policy priority, and the lowest priority is preempted first under any policy |
 | `ttft_slo_ms` | read | milliseconds to the first token the caller aims for: orders the queue under --scheduling-policy slo_slack, and with --slo-admission the request is answered 429 when the work ahead of it is predicted to make it late; missing it ends nothing |
+| `tbt_slo_ms` | read | milliseconds between generated tokens the caller aims for: bounds the prefill chunk mixed with decoding steps under --step-composer mixed_budget; missing it ends nothing |
 | `timeout_s` | read | seconds after which the request ends with a timeout, whether it was queued or running |
 | `top_logprobs` | read | alternatives per token; adds token logprobs to every output_text part |
 | `include` | read | message.output_text.logprobs adds token logprobs; other values have no effect |
@@ -252,6 +255,7 @@ ignored with a debug log line. The tables below are generated from the table the
 | `allowed_token_ids` | read | sampling, read by every generation endpoint (send it in extra_body) |
 | `priority` | read | higher first: orders the queue under --scheduling-policy priority, and the lowest priority is preempted first under any policy |
 | `ttft_slo_ms` | read | milliseconds to the first token the caller aims for: orders the queue under --scheduling-policy slo_slack, and with --slo-admission the request is answered 429 when the work ahead of it is predicted to make it late; missing it ends nothing |
+| `tbt_slo_ms` | read | milliseconds between generated tokens the caller aims for: bounds the prefill chunk mixed with decoding steps under --step-composer mixed_budget; missing it ends nothing |
 | `timeout_s` | read | seconds after which the request ends with a timeout, whether it was queued or running |
 | `stream` | read | answer with server-sent events |
 | `output_format` | read | json_schema output, enforced |
@@ -292,6 +296,7 @@ ignored with a debug log line. The tables below are generated from the table the
 | `allowed_token_ids` | ignore | counting reads only the prompt |
 | `priority` | ignore | counting reads only the prompt |
 | `ttft_slo_ms` | ignore | counting reads only the prompt |
+| `tbt_slo_ms` | ignore | counting reads only the prompt |
 | `timeout_s` | ignore | counting reads only the prompt |
 | `stream` | ignore | counting reads only the prompt |
 | `output_format` | ignore | counting reads only the prompt |
@@ -353,6 +358,7 @@ ignored with a debug log line. The tables below are generated from the table the
 | `allowed_token_ids` | read | sampling, read by every generation endpoint (send it in extra_body) |
 | `priority` | read | higher first: orders the queue under --scheduling-policy priority, and the lowest priority is preempted first under any policy |
 | `ttft_slo_ms` | read | milliseconds to the first token the caller aims for: orders the queue under --scheduling-policy slo_slack, and with --slo-admission the request is answered 429 when the work ahead of it is predicted to make it late; missing it ends nothing |
+| `tbt_slo_ms` | read | milliseconds between generated tokens the caller aims for: bounds the prefill chunk mixed with decoding steps under --step-composer mixed_budget; missing it ends nothing |
 | `timeout_s` | read | seconds after which the request ends with a timeout, whether it was queued or running |
 
 <!-- wire-policy:end -->

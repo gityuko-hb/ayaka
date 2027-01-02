@@ -690,6 +690,23 @@ def _scheduling_flags(command: argparse.ArgumentParser) -> None:
         help="first-token target of requests that send no ttft_slo_ms (none)",
     )
     order.add_argument(
+        "--step-composer",
+        choices=("strict_split", "mixed_budget"),
+        default=None,
+        help="step composition strategy: strict_split (separate prefill and decode steps unless "
+        "--mixed-batches is set) or mixed_budget (reserves decode rows first and budgets mixed "
+        "prefill chunks under --tpot-slo-ms; on CUDA requires --piecewise-graph or "
+        "--no-cuda-graph) (strict_split)",
+    )
+    order.add_argument(
+        "--tpot-slo-ms",
+        type=float,
+        default=None,
+        metavar="MS",
+        help="target per-step decode latency ceiling in milliseconds for "
+        "--step-composer mixed_budget (50 ms default when mixed_budget is active)",
+    )
+    order.add_argument(
         "--preemption-policy",
         choices=("newest", "lowest_progress"),
         default="newest",

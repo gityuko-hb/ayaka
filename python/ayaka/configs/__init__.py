@@ -64,6 +64,7 @@ if TYPE_CHECKING:
         SchedulerBackendName,
         SchedulerConfig,
         SchedulingPolicyName,
+        StepComposerName,
     )
     from ayaka.configs.server import (
         DEFAULT_PORT,
@@ -155,6 +156,7 @@ __all__ = [
     "SpeculativeController",
     "SpeculativeMethod",
     "StateCheckpointPolicy",
+    "StepComposerName",
     "TokenizerConfig",
     "TokenizerMode",
     "TruncationSide",
@@ -221,6 +223,7 @@ _EXPORTS = {
         "SchedulerBackendName",
         "SchedulerConfig",
         "SchedulingPolicyName",
+        "StepComposerName",
     ),
     "server": (
         "DEFAULT_PORT",

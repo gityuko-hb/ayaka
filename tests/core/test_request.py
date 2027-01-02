@@ -287,3 +287,26 @@ class TestTokenizedRequest:
 
 def test_max_cache_salt_len_constant() -> None:
     assert MAX_CACHE_SALT_LEN == 256
+
+
+@pytest.mark.parametrize("bad", [0, -1.0, float("inf")])
+def test_tbt_slo_ms_rejects_non_positive_or_infinite(bad: float) -> None:
+    with pytest.raises(InvalidRequestError, match="tbt_slo_ms must be a positive number"):
+        GenerateRequest(request_id=REQUEST_ID, prompt="hi", tbt_slo_ms=bad)
+    with pytest.raises(InvalidRequestError, match="tbt_slo_ms must be a positive number"):
+        TokenizedRequest(request_id=REQUEST_ID, prompt_token_ids=(1, 2), tbt_slo_ms=bad)
+
+
+def test_tbt_slo_ms_rejects_nan() -> None:
+    with pytest.raises(ValueError, match="tbt_slo_ms must not be NaN"):
+        GenerateRequest(request_id=REQUEST_ID, prompt="hi", tbt_slo_ms=float("nan"))
+    with pytest.raises(ValueError, match="tbt_slo_ms must not be NaN"):
+        TokenizedRequest(request_id=REQUEST_ID, prompt_token_ids=(1, 2), tbt_slo_ms=float("nan"))
+
+
+def test_tbt_slo_ms_accepts_positive_float() -> None:
+    gen = GenerateRequest(request_id=REQUEST_ID, prompt="hi", tbt_slo_ms=42.5)
+    tok = TokenizedRequest(request_id=REQUEST_ID, prompt_token_ids=(1, 2), tbt_slo_ms=42.5)
+
+    assert gen.tbt_slo_ms == 42.5
+    assert tok.tbt_slo_ms == 42.5

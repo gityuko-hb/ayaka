@@ -278,3 +278,75 @@ def test_mixed_budget_composer_guards_verify_state_and_images() -> None:
     assert im1 is not None
     assert im1.mode is ForwardMode.DECODE
     assert im1.request_ids == (RequestId("txt-dec"),)
+
+
+@pytest.mark.unit
+def test_scheduler_config_selects_mixed_budget_composer_and_honors_tbt_slo_ms() -> None:
+    kv = make_kv(num_blocks=32, max_requests=4, max_blocks=16)
+    clock = _Clock()
+    scheduler = Scheduler(
+        SchedulerConfig(
+            max_running=4,
+            max_tokens_per_step=16,
+            step_composer="mixed_budget",
+            tpot_slo_ms=40.0,
+        ),
+        kv,
+        clock=clock,
+    )
+    assert isinstance(scheduler.composer, MixedBudgetComposer)
+    assert scheduler.composer.tpot_slo_ms == 40.0
+
+    # Calibrate decode=10ms at B=1 and prefill=1ms/token -> server headroom at 40ms is 30 tokens.
+    composer = MixedBudgetComposer(
+        tpot_slo_ms=40.0,
+        base_decode_ms=9.0,
+        decode_per_req_ms=1.0,
+        prefill_ms_per_token=1.0,
+    )
+    tight_scheduler = Scheduler(
+        SchedulerConfig(max_running=4, max_tokens_per_step=32, step_composer="mixed_budget"),
+        make_kv(num_blocks=32, max_requests=4, max_blocks=16),
+        clock=clock,
+        composer=composer,
+    )
+    runner = FakeRunner(tight_scheduler._kv)
+
+    # Interactive request asks for tbt_slo_ms=14.0 -> headroom drops from 30 ms to 4 ms (4 tok).
+    interactive = replace(make_request("interactive", 4, max_tokens=4), tbt_slo_ms=14.0)
+    background = make_request("bg", 20, max_tokens=2)
+    tight_scheduler.add_request(interactive)
+    s0 = tight_scheduler.schedule()
+    assert s0 is not None
+    tight_scheduler.update(_execute_mixed_step(runner, s0))
+
+    tight_scheduler.add_request(background)
+    s1 = tight_scheduler.schedule()
+    assert s1 is not None
+    assert s1.mode is ForwardMode.MIXED
+    assert s1.prefill_count == 1
+    assert s1.request_ids == (background.request_id, interactive.request_id)
+    assert s1.rows_per_request[0] == 4
+
+
+@pytest.mark.unit
+def test_mixed_budget_composer_accounts_for_kv_blocks() -> None:
+    composer = MixedBudgetComposer(
+        tpot_slo_ms=30.0,
+        base_decode_ms=4.0,
+        decode_per_req_ms=1.0,
+        decode_per_block_ms=0.5,
+        prefill_ms_per_token=1.0,
+    )
+    # decode_batch=2, kv_blocks=20 -> 4 + 2 + 10 = 16 ms -> headroom 14 ms -> 14 tokens.
+    assert composer.estimate_decode_ms(2, kv_blocks=20) == pytest.approx(16.0)
+    assert (
+        composer.prefill_chunk_budget(decode_batch=2, decode_rows=2, total_budget=64, kv_blocks=20)
+        == 14
+    )
+    assert (
+        composer.prefill_chunk_budget(
+            decode_batch=2, decode_rows=2, total_budget=64, slo_ms=20.0, kv_blocks=20
+        )
+        == 4
+    )

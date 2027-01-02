@@ -154,6 +154,7 @@ class Request:
     arrival: float = 0.0
     deadline: float | None = None
     ttft_target: float | None = None
+    tbt_slo_ms: float | None = None
     prefill_seconds: float | None = None
     output: list[TokenId] = field(default_factory=list[int])
     row: int = -1
@@ -208,6 +209,7 @@ class Request:
             arrival=arrival,
             deadline=deadline,
             ttft_target=None if target is None else sent + target / 1000.0,
+            tbt_slo_ms=request.tbt_slo_ms,
             cache_salt=_with_image_salt(request.cache_salt, request.images),
             prefix_cache=request.prefix_cache,
             sequence_index=request.sequence_index,

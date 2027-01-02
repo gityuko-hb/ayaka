@@ -56,7 +56,12 @@ from ayaka.core.errors import (
 from ayaka.core.types import FinishReason, ForwardMode
 from ayaka.kvcache.inflight import InFlightPrefixTracker
 from ayaka.kvcache.pressure import PressureLevel, PressureThresholds, evaluate_pressure
-from ayaka.scheduler.composer import MixedBudgetComposer, StepComposer, StrictSplitComposer
+from ayaka.scheduler.composer import (
+    DEFAULT_TPOT_SLO_MS,
+    MixedBudgetComposer,
+    StepComposer,
+    StrictSplitComposer,
+)
 from ayaka.scheduler.planning import (
     build_step_input,
     check_context,
@@ -154,7 +159,43 @@ class Scheduler:
             resolve_policy(config.policy),
             max_bypasses=config.max_bypasses if config.policy == "slo_slack" else None,
         )
+        self._use_custom_composer = composer is not None or config.step_composer == "mixed_budget"
+        self._order = StepComposer(config.max_consecutive_prefills)
+        if composer is not None:
+            resolved_composer: StepStrategy = composer
+        elif config.step_composer == "mixed_budget":
+            resolved_composer = MixedBudgetComposer(
+                tpot_slo_ms=(
+                    DEFAULT_TPOT_SLO_MS if config.tpot_slo_ms is None else config.tpot_slo_ms
+                ),
+                pressure_thresholds=self._thresholds,
+                prefix_wait_timeout=config.prefix_wait_timeout,
+                cache_aware=(config.policy == "cache_aware"),
+                cache_aware_window=CACHE_AWARE_WINDOW,
+                cache_aware_max_passes=CACHE_AWARE_MAX_PASSES,
+            )
+        else:
+            resolved_composer = StrictSplitComposer(
+                max_consecutive_prefills=config.max_consecutive_prefills,
+                pressure_thresholds=self._thresholds,
+                prefix_wait_timeout=config.prefix_wait_timeout,
+                mixed_batches=config.mixed_batches,
+                cache_aware=(config.policy == "cache_aware"),
+                cache_aware_window=CACHE_AWARE_WINDOW,
+                cache_aware_max_passes=CACHE_AWARE_MAX_PASSES,
+            )
+        self._composer: StepStrategy = resolved_composer
         self._latency = OnlineLatencyModel()
+        mixed_chunk_cb: Callable[[int], int] | None = None
+        if isinstance(resolved_composer, MixedBudgetComposer):
+            mixed_composer = resolved_composer
+
+            def _mixed_chunk_budget(batch: int) -> int:
+                return mixed_composer.prefill_chunk_budget(
+                    decode_batch=batch, decode_rows=batch, total_budget=budget
+                )
+
+            mixed_chunk_cb = _mixed_chunk_budget
         # Only when requests can be refused: nothing is counted otherwise.
         self._gate = (
             AdmissionGate(
@@ -164,6 +205,7 @@ class Scheduler:
                 max_running=self._max_running,
                 block_size=kv.block_size,
                 clock=clock,
+                mixed_chunk_budget=mixed_chunk_cb,
             )
             if config.slo_admission
             else None
@@ -184,21 +226,6 @@ class Scheduler:
         self._admit_delay = 0.0
         self._oom_recoveries = 0
         self._inflight_prefixes = InFlightPrefixTracker()
-        self._use_custom_composer = composer is not None
-        self._order = StepComposer(config.max_consecutive_prefills)
-        self._composer: StepStrategy = (
-            composer
-            if composer is not None
-            else StrictSplitComposer(
-                max_consecutive_prefills=config.max_consecutive_prefills,
-                pressure_thresholds=self._thresholds,
-                prefix_wait_timeout=config.prefix_wait_timeout,
-                mixed_batches=config.mixed_batches,
-                cache_aware=(config.policy == "cache_aware"),
-                cache_aware_window=CACHE_AWARE_WINDOW,
-                cache_aware_max_passes=CACHE_AWARE_MAX_PASSES,
-            )
-        )
         # The minimal step that ran out of memory once and is retried before it fails.
         self._oom_retried: tuple[RequestId, ...] | None = None
         self._stats: SchedulerStats | None = None
@@ -214,6 +241,20 @@ class Scheduler:
     def latency(self) -> OnlineLatencyModel:
         """The measured step costs; the engine feeds it, and ``slo_slack`` reads it."""
         return self._latency
+
+    @property
+    def composer(self) -> StepStrategy:
+        """Active step composition strategy."""
+        return self._composer
+
+    def observe_step(self, *, decode_batch: int, prefill_tokens: int, step_ms: float) -> None:
+        """Feed a synchronized step duration to the active composer when it adapts online."""
+        if isinstance(self._composer, MixedBudgetComposer):
+            self._composer.observe(
+                decode_batch=decode_batch,
+                prefill_tokens=prefill_tokens,
+                step_ms=step_ms,
+            )
 
     @property
     def token_budget(self) -> int:

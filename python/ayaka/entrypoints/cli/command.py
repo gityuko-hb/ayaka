@@ -47,7 +47,7 @@ from ayaka.configs.model_source import (
     PackCacheMode,
     PackVerifyMode,
 )
-from ayaka.configs.scheduler import SchedulerBackendName, SchedulerConfig
+from ayaka.configs.scheduler import SchedulerBackendName, SchedulerConfig, StepComposerName
 from ayaka.configs.speculative import (
     SpeculativeConfig,
 )
@@ -422,6 +422,17 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
         mtp_vocab_limit=args.spec_mtp_vocab_limit,
         lookup_override_match=args.spec_lookup_override,
     )
+    raw_composer = getattr(args, "step_composer", None)
+    if args.mixed_batches and raw_composer == "strict_split":
+        raise ConfigError(
+            "scheduler.step_composer",
+            "MIXED_COMPOSER_CONFLICT",
+            "--mixed-batches conflicts with --step-composer strict_split; "
+            "drop one or use --step-composer mixed_budget",
+        )
+    step_composer: StepComposerName = (
+        cast("StepComposerName", raw_composer) if raw_composer is not None else "strict_split"
+    )
     return EngineConfig(
         source=ModelSourceConfig(
             args.model,
@@ -444,6 +455,8 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
             max_in_flight=int(getattr(args, "max_in_flight", 1)),
             slo_admission=args.slo_admission,
             default_ttft_slo_ms=args.ttft_slo_ms,
+            step_composer=step_composer,
+            tpot_slo_ms=getattr(args, "tpot_slo_ms", None),
             backend=scheduler_backend,
         ),
         host_memory=HostMemoryConfig(

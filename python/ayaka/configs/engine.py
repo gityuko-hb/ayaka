@@ -229,6 +229,18 @@ class EngineConfig(ConfigMixin):
                     "SEALKV_TIERED_WITH_HOST_KV",
                     "sealkv_tiered owns its own host-RAM cold tier; do not combine with --host-kv",
                 )
+        if (
+            self.scheduler.step_composer == "mixed_budget"
+            and self.device.device_type == "cuda"
+            and self.device.uses_cuda_graph
+            and not self.device.piecewise_graph
+        ):
+            raise ConfigError(
+                "engine.scheduler.step_composer",
+                "MIXED_BUDGET_GRAPH_CONFLICT",
+                "step_composer='mixed_budget' with CUDA graphs requires --piecewise-graph "
+                "(or pass --no-cuda-graph to run eager)",
+            )
         if self.host_memory.places_weights:
             self._check_weight_placement()
 

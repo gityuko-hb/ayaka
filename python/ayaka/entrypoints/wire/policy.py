@@ -132,6 +132,12 @@ _LATENCY: Final = (
     ),
     *_rules(
         Rule.READ,
+        "milliseconds between generated tokens the caller aims for: bounds the prefill chunk "
+        "mixed with decoding steps under --step-composer mixed_budget; missing it ends nothing",
+        "tbt_slo_ms",
+    ),
+    *_rules(
+        Rule.READ,
         "seconds after which the request ends with a timeout, whether it was queued or running",
         "timeout_s",
     ),
@@ -359,6 +365,7 @@ _MESSAGES_ANSWER: Final = (
     *EXTENSION_FIELDS,
     "priority",
     "ttft_slo_ms",
+    "tbt_slo_ms",
     "timeout_s",
     "stream",
     "output_format",

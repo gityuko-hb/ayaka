@@ -162,3 +162,66 @@ def test_verify_does_not_pollute_decode_and_mixed_observes_prefill_only(
     timeline.now = 7.0
     engine._note_step(mixed, 1.0, failed=False)  # pyright: ignore[reportPrivateUsage]
     assert engine.scheduler.latency.prefill_samples == 2
+
+
+def test_engine_feeds_mixed_budget_composer_and_matches_greedy_parity(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from ayaka.scheduler.composer import MixedBudgetComposer
+    from ayaka.scheduler.scheduler import Scheduler
+    from tiny_model import greedy_reference, prompt_ids
+
+    checkpoint = write_tiny_gpt2(tmp_path / "mixed-budget")
+    base = tiny_engine_config(checkpoint.directory)
+    cfg = replace(
+        base,
+        scheduler=replace(
+            base.scheduler,
+            max_tokens_per_step=16,
+            step_composer="mixed_budget",
+            tpot_slo_ms=50.0,
+        ),
+    )
+    core = build_engine(cfg, tokenizer=tiny_tokenizer())
+    try:
+        assert isinstance(core.scheduler, Scheduler)
+        composer = core.scheduler.composer
+        assert isinstance(composer, MixedBudgetComposer)
+        before_decode = composer.estimate_decode_ms(1)
+        before_prefill = composer.prefill_ms_per_token
+
+        short_prompt = "Hi there"
+        long_prompt = "A much longer prompt that takes several prefill chunks to compute."
+        core.add_request(
+            GenerateRequest(
+                request_id=RequestId("short"),
+                prompt=short_prompt,
+                sampling=SamplingParams(max_tokens=12, temperature=0.0, ignore_eos=True),
+                tbt_slo_ms=40.0,
+            ),
+            stream=True,
+        )
+        tokens: dict[str, list[int]] = {}
+        for _ in range(2):
+            for out in core.step():
+                tokens.setdefault(out.request_id, []).extend(out.outputs[0].token_ids)
+        core.add_request(
+            GenerateRequest(
+                request_id=RequestId("long"),
+                prompt=long_prompt,
+                sampling=SamplingParams(max_tokens=6, temperature=0.0, ignore_eos=True),
+            ),
+            stream=True,
+        )
+        while core.has_unfinished:
+            for out in core.step():
+                tokens.setdefault(out.request_id, []).extend(out.outputs[0].token_ids)
+
+        # Online observations updated both decode and prefill EWMA parameters.
+        assert composer.estimate_decode_ms(1) != before_decode
+        assert composer.prefill_ms_per_token != before_prefill
+        for name, text, count in (("short", short_prompt, 12), ("long", long_prompt, 6)):
+            want = greedy_reference(checkpoint.state, checkpoint.config, prompt_ids(text), count)
+            assert tokens[name] == want, name
+    finally:
+        core.shutdown()
