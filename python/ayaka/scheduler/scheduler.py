@@ -57,8 +57,8 @@ from ayaka.core.types import FinishReason, ForwardMode
 from ayaka.kvcache.inflight import InFlightPrefixTracker
 from ayaka.kvcache.pressure import PressureLevel, PressureThresholds, evaluate_pressure
 from ayaka.scheduler.composer import (
-    DEFAULT_TPOT_SLO_MS,
     MixedBudgetComposer,
+    MixedPace,
     StepComposer,
     StrictSplitComposer,
 )
@@ -80,6 +80,7 @@ from ayaka.scheduler.roster import InFlight, Roster, timeout_error
 from ayaka.scheduler.slo_admission import AdmissionGate, OnlineLatencyModel, PrefillWork
 from ayaka.scheduler.stats import SchedulerStats
 from ayaka.scheduler.step import placeholder_token
+from ayaka.scheduler.step_costs import StepCosts
 from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
@@ -165,9 +166,8 @@ class Scheduler:
             resolved_composer: StepStrategy = composer
         elif config.step_composer == "mixed_budget":
             resolved_composer = MixedBudgetComposer(
-                tpot_slo_ms=(
-                    DEFAULT_TPOT_SLO_MS if config.tpot_slo_ms is None else config.tpot_slo_ms
-                ),
+                tpot_slo_ms=config.tpot_slo_ms,
+                max_consecutive_prefills=config.max_consecutive_prefills,
                 pressure_thresholds=self._thresholds,
                 prefix_wait_timeout=config.prefix_wait_timeout,
                 cache_aware=(config.policy == "cache_aware"),
@@ -186,16 +186,11 @@ class Scheduler:
             )
         self._composer: StepStrategy = resolved_composer
         self._latency = OnlineLatencyModel()
-        mixed_chunk_cb: Callable[[int], int] | None = None
-        if isinstance(resolved_composer, MixedBudgetComposer):
-            mixed_composer = resolved_composer
-
-            def _mixed_chunk_budget(batch: int) -> int:
-                return mixed_composer.prefill_chunk_budget(
-                    decode_batch=batch, decode_rows=batch, total_budget=budget
-                )
-
-            mixed_chunk_cb = _mixed_chunk_budget
+        self._step_costs = (
+            resolved_composer.costs
+            if isinstance(resolved_composer, MixedBudgetComposer)
+            else StepCosts()
+        )
         # Only when requests can be refused: nothing is counted otherwise.
         self._gate = (
             AdmissionGate(
@@ -205,7 +200,7 @@ class Scheduler:
                 max_running=self._max_running,
                 block_size=kv.block_size,
                 clock=clock,
-                mixed_chunk_budget=mixed_chunk_cb,
+                mixed_pace=self._mixed_pace,
             )
             if config.slo_admission
             else None
@@ -247,14 +242,15 @@ class Scheduler:
         """Active step composition strategy."""
         return self._composer
 
-    def observe_step(self, *, decode_batch: int, prefill_tokens: int, step_ms: float) -> None:
-        """Feed a synchronized step duration to the active composer when it adapts online."""
-        if isinstance(self._composer, MixedBudgetComposer):
-            self._composer.observe(
-                decode_batch=decode_batch,
-                prefill_tokens=prefill_tokens,
-                step_ms=step_ms,
-            )
+    @property
+    def step_costs(self) -> StepCosts:
+        """What steps cost by their size; the engine feeds it, ``mixed_budget`` reads it."""
+        return self._step_costs
+
+    def _mixed_pace(self) -> MixedPace | None:
+        if not isinstance(self._composer, MixedBudgetComposer):
+            return None
+        return self._composer.pace(self._roster, self._budget, self._max_model_len)
 
     @property
     def token_budget(self) -> int:

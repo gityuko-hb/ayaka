@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 
     from ayaka.configs.scheduler import SchedulerConfig
     from ayaka.core.types import RequestId
+    from ayaka.scheduler.composer import MixedPace
 
 __all__ = [
     "AdmissionGate",
@@ -133,13 +134,14 @@ class OnlineLatencyModel:
         per_token, per_square = self._fit
         return per_token * work.tokens + per_square * work.squares
 
-    def observe_prefill(self, work: PrefillWork, seconds: float) -> None:
+    def observe_prefill(self, work: PrefillWork, seconds: float) -> bool:
         """Record that prefilling ``work`` took ``seconds`` on a device that was waited for.
 
-        Samples too short to tell a rate from are ignored.
+        Returns:
+            Whether it counted. Samples too short to tell a rate from are ignored.
         """
         if work.tokens < _MIN_PREFILL_TOKENS or not (0.0 < seconds < math.inf):
-            return
+            return False
         n, s = float(work.tokens), float(work.squares)
         weight = self._alpha if self._samples else 1.0
         sample = (n, s, s * s / n, seconds, s * seconds / n)
@@ -148,6 +150,7 @@ class OnlineLatencyModel:
         )
         self._samples += 1
         self._fit = self._solve()
+        return True
 
     def _solve(self) -> tuple[float, float]:
         n, s, ss, y, sy = self._sums
@@ -369,6 +372,8 @@ class SloAdmissionPolicy:
         config: The margins, the default target and the background threshold.
         latency: The measured costs.
         token_budget: Most tokens of one prefill step.
+        mixed_pace: How prompts get on while requests with a target between tokens decode, or
+            ``None`` from it while there is no such request.
     """
 
     def __init__(
@@ -377,12 +382,12 @@ class SloAdmissionPolicy:
         latency: OnlineLatencyModel,
         *,
         token_budget: int,
-        mixed_chunk_budget: Callable[[int], int] | None = None,
+        mixed_pace: Callable[[], MixedPace | None] = lambda: None,
     ) -> None:
         self._config = config
         self._latency = latency
         self._token_budget = token_budget
-        self._mixed_chunk_budget = mixed_chunk_budget
+        self._mixed_pace = mixed_pace
         self._refusing = {False: False, True: False}  # background? -> refusing now
 
     def predict(self, load: Load) -> tuple[float, float] | None:
@@ -390,9 +395,10 @@ class SloAdmissionPolicy:
 
         The first counts from when the caller sent the request. Prefill runs the prompts ahead
         and then this one, with a decode step after every ``max_consecutive_prefills`` of them
-        while requests decode. Under ``mixed_budget``, prefill chunks are capped by the composer's
-        current headroom and every mixed step carries a decode step. A request that needs others
-        to end first waits for that instead when it takes longer: both go on at the same time.
+        while requests decode. ``mixed_budget`` decodes in every one of them, and computes few
+        prompt tokens at a time until the last request with a target between tokens is done. A
+        request that needs others to end first waits for that instead when it takes longer: both
+        go on at the same time.
         With ``n`` requests running, one of them ends every ``n``-th part of the time a request
         runs.
 
@@ -406,14 +412,7 @@ class SloAdmissionPolicy:
         if ahead is None or own is None:
             return None
         budget = self._token_budget
-        mixed_budget_active = self._config.step_composer == "mixed_budget" and load.decoding
-        no_mixed_headroom = False
-        if mixed_budget_active and self._mixed_chunk_budget is not None:
-            chunk = self._mixed_chunk_budget(max(1, load.running))
-            if chunk > 0:
-                budget = min(budget, chunk)
-            else:
-                no_mixed_headroom = True
+        mixed = self._config.step_composer == "mixed_budget"
         # Prompts already begun are finished first, in steps that take in no new request.
         begun = math.ceil(load.started.tokens / budget)
         before = math.ceil(load.waiting.tokens / budget)
@@ -424,7 +423,7 @@ class SloAdmissionPolicy:
             own += share * (latency.prefill_seconds(load.behind) or 0.0)
         if load.decoding:
             step = latency.decode_step_seconds or 0.0
-            if mixed_budget_active:
+            if mixed:
                 ahead += (begun + before) * step
                 own += (until - before) * step
             elif not self._config.mixed_batches:
@@ -432,10 +431,18 @@ class SloAdmissionPolicy:
                 decodes_ahead = (begun + before) // every
                 ahead += decodes_ahead * step
                 own += ((begun + until) // every - decodes_ahead) * step
-        ends = load.ends_needed
-        if no_mixed_headroom and ends == 0:
-            ends = 1
-        wait = max(ahead, ends * self._seconds_per_end(load))
+        held_up = 0.0
+        pace = self._mixed_pace() if mixed and load.decoding else None
+        if pace is not None:
+            # Until the last request with a target is done, prompts advance at its pace. The
+            # tokens computed by then are not left for afterwards.
+            tokens = load.started.tokens + load.waiting.tokens + load.own.tokens
+            slow = tokens / pace.tokens if pace.tokens else math.inf
+            if slow <= pace.steps:
+                held_up = slow * pace.seconds - (ahead + own)
+            else:
+                held_up = pace.steps * pace.seconds - pace.steps / slow * (ahead + own)
+        wait = max(ahead + max(0.0, held_up), load.ends_needed * self._seconds_per_end(load))
         return load.waited + wait + own, wait
 
     def _seconds_per_end(self, load: Load) -> float:
@@ -502,7 +509,7 @@ class AdmissionGate:
         max_running: int,
         block_size: int,
         clock: Callable[[], float],
-        mixed_chunk_budget: Callable[[int], int] | None = None,
+        mixed_pace: Callable[[], MixedPace | None] = lambda: None,
     ) -> None:
         self.backlog = PrefillBacklog()
         self._latency = latency
@@ -510,7 +517,7 @@ class AdmissionGate:
         self._since: dict[RequestId, float] = {}  # when the first chunk of each was planned
         self._skip_service: set[RequestId] = set()  # internal requests (e.g. prewarm)
         self.policy = SloAdmissionPolicy(
-            config, latency, token_budget=token_budget, mixed_chunk_budget=mixed_chunk_budget
+            config, latency, token_budget=token_budget, mixed_pace=mixed_pace
         )
         self._by_priority = config.policy in ("priority", "slo_slack")
         self._pressure_high = config.pressure_high

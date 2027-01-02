@@ -18,12 +18,12 @@ import numpy as np
 
 from ayaka.core.errors import EngineError, ErrorInfo, InvalidRequestError, OverloadedError
 from ayaka.core.types import FinishReason, ForwardMode, RequestId
-from ayaka.scheduler.composer import DEFAULT_TPOT_SLO_MS
 from ayaka.scheduler.planning import check_context, check_kv_capacity, prompt_targets
 from ayaka.scheduler.request import Request, RequestEvent
 from ayaka.scheduler.slo_admission import AdmissionGate, OnlineLatencyModel, PrefillWork
 from ayaka.scheduler.stats import SchedulerStats
 from ayaka.scheduler.step import StepInput, StepOutput, placeholder_token
+from ayaka.scheduler.step_costs import StepCosts
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping, Sequence
@@ -244,7 +244,7 @@ class NativeScheduler:
         )
 
         num_blocks_per_group = [int(c) + 1 for c in kv.usable_counts]
-        composer_name = "mixed_budget" if config.uses_mixed_steps else "strict_split"
+        composer_name = "mixed_budget" if config.mixed_batches else "strict_split"
         preempt_name = (
             "lowest_progress" if config.preemption_policy == "lowest_progress" else "newest"
         )
@@ -261,9 +261,7 @@ class NativeScheduler:
             max_bypasses=int(config.max_bypasses),
             composer=composer_name,
             max_consecutive_prefills=int(config.max_consecutive_prefills),
-            tpot_slo_ms=float(
-                DEFAULT_TPOT_SLO_MS if config.tpot_slo_ms is None else config.tpot_slo_ms
-            ),
+            tpot_slo_ms=50.0,
             preemption_policy=preempt_name,
             pressure_high=float(config.pressure_high),
             prefix_model_id="native" if kv.prefix_caching else None,
@@ -280,6 +278,7 @@ class NativeScheduler:
         self._queue_delay = 0.0
         self._deferred: set[RequestId] = set()
         self._latency = OnlineLatencyModel()
+        self._step_costs = StepCosts()
         self._gate = (
             AdmissionGate(
                 config,
@@ -299,9 +298,10 @@ class NativeScheduler:
     def max_running(self) -> int:
         return self._max_running
 
-    def observe_step(self, *, decode_batch: int, prefill_tokens: int, step_ms: float) -> None:
-        """Accept step timing observations to match :meth:`Scheduler.observe_step`."""
-        del decode_batch, prefill_tokens, step_ms
+    @property
+    def step_costs(self) -> StepCosts:
+        """What steps cost by their size; nothing in the native scheduler reads it yet."""
+        return self._step_costs
 
     @property
     def max_in_flight(self) -> int:

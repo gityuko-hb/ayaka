@@ -10,6 +10,7 @@ import pytest
 from ayaka.configs.scheduler import SchedulerConfig
 from ayaka.core.errors import ConfigError, OverloadedError
 from ayaka.core.types import ForwardMode, RequestId
+from ayaka.scheduler.composer import MixedPace
 from ayaka.scheduler.scheduler import Scheduler
 from ayaka.scheduler.slo_admission import (
     AdmissionGate,
@@ -577,43 +578,31 @@ def test_sibling_uses_tail_block_depth_without_rehashing(
     assert _gate(scheduler).backlog.waiting() == (expected_work, 2)
 
 
-def test_mixed_budget_prediction_uses_smaller_chunk_and_per_step_decode() -> None:
+def test_mixed_budget_prediction_follows_the_pace_of_requests_with_a_target() -> None:
     model = OnlineLatencyModel()
     model.observe_prefill(_work(1000), 1.0)  # 1 ms/token
     model.observe_decode(0.05)  # 50 ms per decode step
-    model.observe_service(2.0)
-
     config = SchedulerConfig(
-        slo_admission=True,
-        step_composer="mixed_budget",
-        tpot_slo_ms=100.0,
-        max_tokens_per_step=1024,
+        slo_admission=True, step_composer="mixed_budget", max_tokens_per_step=1024
     )
-    policy = SloAdmissionPolicy(
-        config,
-        model,
-        token_budget=1024,
-        mixed_chunk_budget=lambda _batch: 64,
-    )
-    load = Load(
-        own=_work(128),
-        waiting=_work(128),
-        waiting_requests=1,
-        running=1,
-        decoding=True,
-    )
-    predicted, wait = policy.predict(load) or (0.0, 0.0)
-    # 128 waiting tokens at 64/step -> 2 mixed steps (0.128s prefill + 2*0.05s decode = 0.228s).
-    # 128 own tokens at 64/step -> 2 more mixed steps (0.128s prefill + 2*0.05s decode = 0.228s).
-    assert wait == pytest.approx(0.228)
-    assert predicted == pytest.approx(0.456)
+    load = Load(own=_work(128), waiting=_work(128), waiting_requests=1, running=1, decoding=True)
 
-    # Zero mixed headroom while decoding means prefill must wait at least one service end.
-    zero_headroom = SloAdmissionPolicy(
-        config,
-        model,
-        token_budget=1024,
-        mixed_chunk_budget=lambda _batch: 0,
-    )
-    _, zero_wait = zero_headroom.predict(load) or (0.0, 0.0)
-    assert zero_wait == pytest.approx(2.0)
+    def predict(pace: MixedPace | None) -> tuple[float, float]:
+        policy = SloAdmissionPolicy(config, model, token_budget=1024, mixed_pace=lambda: pace)
+        prediction = policy.predict(load)
+        assert prediction is not None
+        return prediction
+
+    # Nobody has a target: both prompts fit one step, which also decodes.
+    free, _ = predict(None)
+    assert free == pytest.approx(0.256 + 0.05)
+    # 16 tokens go along with every step of 70 ms, as long as the request with a target runs.
+    slow, wait = predict(MixedPace(tokens=16, seconds=0.07, steps=1000))
+    assert slow == pytest.approx(16 * 0.07)
+    assert wait > 0.5  # most of it is for the other request, so asking again later helps
+    # It is done after 4 steps, and with it a quarter of the tokens.
+    part, _ = predict(MixedPace(tokens=16, seconds=0.07, steps=4))
+    assert part == pytest.approx(4 * 0.07 + 0.75 * free)
+    # Nothing at all goes along.
+    stopped, _ = predict(MixedPace(tokens=0, seconds=0.07, steps=10))
+    assert stopped == pytest.approx(10 * 0.07 + free)

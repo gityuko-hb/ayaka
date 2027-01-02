@@ -14,6 +14,7 @@ from ayaka.core.types import ForwardMode, RequestId  # noqa: E402
 from ayaka.engine.build import build_engine  # noqa: E402
 from ayaka.scheduler.slo_admission import PrefillWork  # noqa: E402
 from ayaka.scheduler.step import StepInput  # noqa: E402
+from ayaka.scheduler.step_costs import DecodeWork  # noqa: E402
 from tiny_model import tiny_engine_config, tiny_tokenizer, write_tiny_gpt2  # noqa: E402
 
 if TYPE_CHECKING:
@@ -164,6 +165,28 @@ def test_verify_does_not_pollute_decode_and_mixed_observes_prefill_only(
     assert engine.scheduler.latency.prefill_samples == 2
 
 
+def test_a_shared_step_charges_prefill_only_for_what_it_adds(engine: EngineCore) -> None:
+    """Else prompts look slower the smaller their chunks are, and requests are refused for it."""
+    timeline = _Timeline(engine)
+    timeline.answer(ForwardMode.DECODE, launched=0.0, at=0.061)
+    shared = StepInput(
+        step_id=2,
+        mode=ForwardMode.MIXED,
+        request_ids=(RequestId("prompt"), RequestId("answer")),
+        batch_rows=(0, 1),
+        rows_per_request=(64, 1),
+        start_positions=(0, 0),
+        tokens=((1,) * 64, (1,)),
+        need_logits=(False, True),
+        sampling_params=(SamplingParams(), SamplingParams()),
+        prefill_count=1,
+    )
+    timeline.now = 1.081
+    engine._note_step(shared, 0.081, failed=False)  # pyright: ignore[reportPrivateUsage]
+    latency = engine.scheduler.latency
+    assert latency.prefill_seconds(PrefillWork.between(0, 64)) == pytest.approx(0.020)
+
+
 def test_engine_feeds_mixed_budget_composer_and_matches_greedy_parity(tmp_path: Path) -> None:
     from dataclasses import replace
 
@@ -187,9 +210,6 @@ def test_engine_feeds_mixed_budget_composer_and_matches_greedy_parity(tmp_path: 
         assert isinstance(core.scheduler, Scheduler)
         composer = core.scheduler.composer
         assert isinstance(composer, MixedBudgetComposer)
-        before_decode = composer.estimate_decode_ms(1)
-        before_prefill = composer.prefill_ms_per_token
-
         short_prompt = "Hi there"
         long_prompt = "A much longer prompt that takes several prefill chunks to compute."
         core.add_request(
@@ -217,9 +237,9 @@ def test_engine_feeds_mixed_budget_composer_and_matches_greedy_parity(tmp_path: 
             for out in core.step():
                 tokens.setdefault(out.request_id, []).extend(out.outputs[0].token_ids)
 
-        # Online observations updated both decode and prefill EWMA parameters.
-        assert composer.estimate_decode_ms(1) != before_decode
-        assert composer.prefill_ms_per_token != before_prefill
+        # The engine measured the steps that the composer chooses by.
+        assert composer.costs.decode_seconds(DecodeWork(1, 10)) is not None
+        assert composer.costs.seconds(DecodeWork(1, 10), prompt_tokens=1) is not None
         for name, text, count in (("short", short_prompt, 12), ("long", long_prompt, 6)):
             want = greedy_reference(checkpoint.state, checkpoint.config, prompt_ids(text), count)
             assert tokens[name] == want, name

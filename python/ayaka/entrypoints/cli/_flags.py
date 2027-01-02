@@ -694,17 +694,16 @@ def _scheduling_flags(command: argparse.ArgumentParser) -> None:
         choices=("strict_split", "mixed_budget"),
         default=None,
         help="step composition strategy: strict_split (separate prefill and decode steps unless "
-        "--mixed-batches is set) or mixed_budget (reserves decode rows first and budgets mixed "
-        "prefill chunks under --tpot-slo-ms; on CUDA requires --piecewise-graph or "
-        "--no-cuda-graph) (strict_split)",
+        "--mixed-batches is set) or mixed_budget (computes prompts in the steps that decode, and "
+        "keeps those short while a request with a tbt_slo_ms is decoding; on CUDA requires "
+        "--piecewise-graph or --no-cuda-graph) (strict_split)",
     )
     order.add_argument(
         "--tpot-slo-ms",
         type=float,
         default=None,
         metavar="MS",
-        help="target per-step decode latency ceiling in milliseconds for "
-        "--step-composer mixed_budget (50 ms default when mixed_budget is active)",
+        help="with --step-composer mixed_budget, the tbt_slo_ms of requests that send none (none)",
     )
     order.add_argument(
         "--preemption-policy",

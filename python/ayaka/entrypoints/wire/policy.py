@@ -132,8 +132,9 @@ _LATENCY: Final = (
     ),
     *_rules(
         Rule.READ,
-        "milliseconds between generated tokens the caller aims for: bounds the prefill chunk "
-        "mixed with decoding steps under --step-composer mixed_budget; missing it ends nothing",
+        "milliseconds between generated tokens the caller aims for: with --step-composer "
+        "mixed_budget, steps are kept that short while the request decodes; missing it ends "
+        "nothing",
         "tbt_slo_ms",
     ),
     *_rules(

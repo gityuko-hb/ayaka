@@ -74,13 +74,10 @@ class TestSchedulerConfig:
         default = SchedulerConfig()
         assert default.step_composer == "strict_split"
         assert default.tpot_slo_ms is None
-        assert default.uses_mixed_steps is False
 
         mixed_cfg = SchedulerConfig(step_composer="mixed_budget", tpot_slo_ms=75.0)
         assert mixed_cfg.step_composer == "mixed_budget"
         assert mixed_cfg.tpot_slo_ms == 75.0
-        assert mixed_cfg.uses_mixed_steps is True
-        assert SchedulerConfig(mixed_batches=True).uses_mixed_steps is True
 
         with pytest.raises(ConfigError) as bad_choice:
             SchedulerConfig(step_composer="unknown")  # type: ignore[arg-type]

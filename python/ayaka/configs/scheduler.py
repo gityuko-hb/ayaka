@@ -84,9 +84,11 @@ class SchedulerConfig(ConfigMixin):
             are refused earlier, and whenever the KV use is at ``pressure_high``.
         step_composer: How prefill and decode work are batched into steps: ``"strict_split"``
             (default; separate steps unless ``mixed_batches=True``) or ``"mixed_budget"``
-            (reserves decode rows first and sizes mixed prefill chunks under ``tpot_slo_ms``).
-        tpot_slo_ms: Target per-step decode latency ceiling in milliseconds for
-            ``step_composer="mixed_budget"``, or ``None`` for the composer's default (50 ms).
+            (computes prompts in the steps that decode, and keeps those steps short while a
+            request with a ``tbt_slo_ms`` is decoding).
+        tpot_slo_ms: With ``"mixed_budget"``, the most milliseconds a step should take while
+            anything decodes, as if every request had that target. ``None`` leaves it to the
+            requests' own.
 
     Raises:
         TypeError: If a field has the wrong type.
@@ -223,8 +225,3 @@ class SchedulerConfig(ConfigMixin):
                     f"must be > 0, got {tpot}",
                 )
             object.__setattr__(self, "tpot_slo_ms", tpot)
-
-    @property
-    def uses_mixed_steps(self) -> bool:
-        """Whether prefill chunks may share a step with decoding rows."""
-        return self.mixed_batches or self.step_composer == "mixed_budget"
