@@ -158,7 +158,11 @@ class Bench:
 
     async def run(self, llm: AsyncLLM, mode: str, seed: int) -> dict[str, Any]:
         """One run of ``--seconds``; clients finish the request they are in."""
-        self.scheduler._gate = self.gate if mode == "on" else None
+        gate = self.gate if mode == "on" else None
+        self.scheduler._gate = gate
+        self.scheduler._roster._gate = gate
+        if gate is not None:
+            gate.policy._refusing = {False: False, True: False}
         rng = random.Random(seed)  # noqa: S311  # a workload, not security
         records: list[Served] = []
         ends = time.perf_counter() + self.args.seconds
@@ -219,6 +223,7 @@ class Bench:
     async def warm_up(self, llm: AsyncLLM) -> None:
         """Enough prefills for the estimates, and one of every length the runs use."""
         self.scheduler._gate = None
+        self.scheduler._roster._gate = None
         for tokens in (512, 1024, 2048, 4096, 8192, 512, 1024, 2048, 4096, 8192):
             if tokens < self.args.max_model_len:
                 await self.ask(llm, "warm", self.prompt(tokens), priority=0, output=16)

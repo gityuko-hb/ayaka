@@ -330,10 +330,15 @@ class Scheduler:
         if self._gate is not None or (
             self._config.policy == "slo_slack" and self._latency.prefill_samples
         ):
-            cached = 0
-            if live.prefix_cache:
-                cached = self._kv.cached_prefix_tokens(live.prompt, live.cache_salt)
-            own = PrefillWork.between(cached, live.prompt_length)
+            if blocked_on is not None:
+                # Sibling sequences share the first sibling's prefix; avoid O(n * L) rehashing.
+                tail = min(live.prompt_length, self._kv.block_size)
+                own = PrefillWork.between(live.prompt_length - tail, live.prompt_length)
+            else:
+                cached = 0
+                if live.prefix_cache:
+                    cached = self._kv.cached_prefix_tokens(live.prompt, live.cache_salt)
+                own = PrefillWork.between(cached, live.prompt_length)
             live.prefill_seconds = self._latency.prefill_seconds(own)
             if self._gate is not None:
                 self._gate.admit(
@@ -1033,6 +1038,23 @@ class Scheduler:
                 request = self._requests.get(request_id)
                 if request is not None:
                     self._roster.finish(request, FinishReason.ERROR, error=error, release=True)
+        if self._gate is not None:
+            restored: set[RequestId] = set()
+            for pending in rolled_back:
+                for request_id in pending.request_ids:
+                    if request_id in restored:
+                        continue
+                    restored.add(request_id)
+                    live = self._requests.get(request_id)
+                    if (
+                        live is not None
+                        and live.status is RequestStatus.RUNNING
+                        and live.is_prefilling
+                    ):
+                        self._gate.backlog.start(
+                            request_id,
+                            left=PrefillWork.between(live.computed, live.prefill_target),
+                        )
         self._record_stats(flight, scheduled_tokens=0, emitted=0)
         return recovered
 

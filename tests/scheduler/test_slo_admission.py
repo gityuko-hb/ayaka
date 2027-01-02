@@ -486,3 +486,92 @@ def test_predictions_match_the_schedule_that_follows(
     assert errors[len(errors) // 2] < 0.25
     if policy_name == "fcfs":  # under priority a later urgent request may still go first
         assert errors[int(0.9 * len(errors))] < 0.5
+
+
+def test_ends_needed_never_exceeds_running_plus_ahead() -> None:
+    """One running request with a single block must not predict 64 ends when only 2 exist."""
+    assert (
+        ends_needed(
+            running=1,
+            ahead=1,
+            max_running=4,
+            waiting_tokens=9000,
+            utilization=0.0016,
+            pressure_high=0.8,
+            pool_tokens=10_000,
+        )
+        == 2
+    )
+
+
+def test_recover_from_oom_restores_prefill_backlog() -> None:
+    """Surviving prefill requests rolled back by OOM return to ``backlog.started``."""
+    from ayaka.core.errors import ErrorInfo
+
+    kv = make_kv(num_blocks=129, max_requests=4, max_blocks=32)
+    scheduler = Scheduler(
+        SchedulerConfig(slo_admission=True, max_tokens_per_step=64), kv, clock=lambda: 0.0
+    )
+    scheduler.add_request(make_request("r1", 32))
+    step = scheduler.schedule()
+    assert step is not None
+    # Planning the final chunk dropped r1 from backlog.started; OOM must put it back.
+    assert _gate(scheduler).backlog.started == PrefillWork()
+
+    assert scheduler.recover_from_oom(ErrorInfo(code="out_of_memory", message="oom"))
+    assert _gate(scheduler).backlog.started == PrefillWork.between(0, 32)
+
+
+def test_background_margin_never_exceeds_interactive_margin() -> None:
+    policy = _policy(slo_admit_margin=0.60, slo_reject_margin=0.80)
+    assert not policy.evaluate(_waiting(820), priority=0, ttft_slo_ms=None).admitted
+    assert not policy.evaluate(_waiting(820), priority=-1, ttft_slo_ms=None).admitted
+
+
+def test_aborted_and_non_finite_samples_do_not_poison_estimates() -> None:
+    model = OnlineLatencyModel()
+    model.observe_prefill(PrefillWork.between(0, 128), float("nan"))
+    model.observe_prefill(PrefillWork.between(0, 128), float("inf"))
+    model.observe_decode(float("nan"))
+    model.observe_decode(float("inf"))
+    model.observe_service(float("nan"))
+    model.observe_service(float("inf"))
+    assert model.prefill_samples == 0
+    assert model.decode_step_seconds is None
+    assert model.service_seconds is None
+
+    now = [0.0]
+    kv = make_kv()
+    scheduler = Scheduler(
+        SchedulerConfig(slo_admission=True, max_running=2), kv, clock=lambda: now[0]
+    )
+    loop = StepLoop(scheduler, FakeRunner(), kv)
+    scheduler.add_request(make_request("r1", 4, max_tokens=8))
+    loop.step()
+    now[0] = 0.05
+    scheduler.abort(rid("r1"))
+    assert scheduler.latency.service_seconds is None
+
+
+def test_sibling_uses_tail_block_depth_without_rehashing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kv = make_kv(num_blocks=256, max_requests=4, max_blocks=64, prefix=True)
+    scheduler = Scheduler(SchedulerConfig(slo_admission=True), kv, clock=lambda: 0.0)
+    calls = 0
+    original = kv.cached_prefix_tokens
+
+    def counting(token_ids: tuple[int, ...], salt: str | None = None) -> int:
+        nonlocal calls
+        calls += 1
+        return original(token_ids, salt)
+
+    monkeypatch.setattr(kv, "cached_prefix_tokens", counting)
+    parent = make_request("p:0", 64)
+    sibling = replace(parent, request_id=rid("p:1"), sequence_index=1)
+    scheduler.add_request(parent)
+    scheduler.add_request(sibling, blocked_on=parent.request_id, may_refuse=False)
+
+    assert calls == 1
+    expected_work = PrefillWork.between(0, 64) + PrefillWork.between(64 - BLOCK_SIZE, 64)
+    assert _gate(scheduler).backlog.waiting() == (expected_work, 2)

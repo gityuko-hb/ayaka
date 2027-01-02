@@ -381,7 +381,7 @@ class EngineCore:
         waited: float = 0.0,
     ) -> None:
         if request.sampling.n > 1:
-            self._admit_family(request, stream, waited)
+            self._admit_family(request, stream, waited, may_refuse=may_refuse)
             return
         with self._families_lock:
             if request.request_id in self._families:
@@ -446,7 +446,14 @@ class EngineCore:
             )
             self.runner.reasoning_budgets.admit(request.request_id, controller)
 
-    def _admit_family(self, request: TokenizedRequest, stream: bool, waited: float) -> None:
+    def _admit_family(
+        self,
+        request: TokenizedRequest,
+        stream: bool,
+        waited: float,
+        *,
+        may_refuse: bool = True,
+    ) -> None:
         """Queue the ``n`` sequences of a request as siblings; all of them or none."""
         parent = request.request_id
         with self._families_lock:
@@ -475,7 +482,10 @@ class EngineCore:
             for child in children:
                 blocked_on = children[0].request_id if wait and added else None
                 self._scheduler.add_request(
-                    child, blocked_on=blocked_on, may_refuse=not added, waited=waited
+                    child,
+                    blocked_on=blocked_on,
+                    may_refuse=may_refuse and not added,
+                    waited=waited,
                 )
                 added.append(child.request_id)
             self._register_output(parent, children, stream)
@@ -822,16 +832,28 @@ class EngineCore:
         now = self._clock()
         began = max(now - seconds, self._answered_at)
         self._answered_at = now
-        if failed or step.mode is not ForwardMode.PREFILL:
-            if not (failed or self._prefill_rows) and step.mode is not ForwardMode.MIXED:
+        if failed or step.mode in (ForwardMode.DECODE, ForwardMode.VERIFY):
+            if not (failed or self._prefill_rows) and step.mode is ForwardMode.DECODE:
                 self._scheduler.latency.observe_decode(now - began)
             self._prefill_rows = 0
             return
         if not self._prefill_rows:
             self._prefill_since = began
             self._prefill_squares = 0
-        self._prefill_rows += step.num_rows
-        for start, rows in zip(step.start_positions, step.rows_per_request, strict=True):
+        prefill_limit = step.prefill_count if step.mode is ForwardMode.MIXED else step.num_requests
+        for index in range(prefill_limit):
+            rows = step.rows_per_request[index]
+            # ``_plan_mixed`` emits ``ForwardMode.PREFILL`` with 1-row decode entries ahead of
+            # prefill chunks; skip those decode rows so they do not skew quadratic prefill costs.
+            if (
+                step.mode is ForwardMode.PREFILL
+                and rows == 1
+                and step.output_length(index) > 0
+                and step.need_logits[index]
+            ):
+                continue
+            start = step.start_positions[index]
+            self._prefill_rows += rows
             self._prefill_squares += rows * (2 * start + rows)
         if any(step.need_logits):
             elapsed = now - self._prefill_since

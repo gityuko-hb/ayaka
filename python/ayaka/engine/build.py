@@ -1283,8 +1283,10 @@ def build_engine(
             and kv.host_store is None
             and kv.disk_prefix is None
             and config.scheduler.max_in_flight == 1
-            # Its queue knows neither first-token targets nor the measured prefill speed.
+            # Its queue knows neither first-token targets nor the measured prefill speed,
+            # and its core does not report preemptions back to the admission gate.
             and config.scheduler.policy != "slo_slack"
+            and not config.scheduler.slo_admission
             and not any(
                 kv.loop_share_source(i) is not None or kv.coupled_group(i) is not None
                 for i in range(len(kv.groups))

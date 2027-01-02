@@ -104,3 +104,61 @@ def test_the_chunks_of_one_prompt_give_one_rate(engine: EngineCore) -> None:
     latency = engine.scheduler.latency
     assert latency.prefill_samples == 1
     assert latency.prefill_seconds(PrefillWork.between(0, 200)) == pytest.approx(2.0)
+
+
+def test_verify_does_not_pollute_decode_and_mixed_observes_prefill_only(
+    engine: EngineCore,
+) -> None:
+    timeline = _Timeline(engine)
+    verify = StepInput(
+        step_id=1,
+        mode=ForwardMode.VERIFY,
+        request_ids=(RequestId("r"),),
+        batch_rows=(0,),
+        rows_per_request=(4,),
+        start_positions=(10,),
+        tokens=((1,),),
+        need_logits=(True,),
+        sampling_params=(SamplingParams(),),
+    )
+    timeline.now = 5.0
+    engine._note_step(verify, 0.5, failed=False)  # pyright: ignore[reportPrivateUsage]
+    assert engine.scheduler.latency.decode_step_seconds is None
+
+    # Python ``_plan_mixed`` emits ``PREFILL`` with 1-row decode entries ahead of prefill chunks.
+    plan_mixed = StepInput(
+        step_id=2,
+        mode=ForwardMode.PREFILL,
+        request_ids=(RequestId("dec"), RequestId("pf")),
+        batch_rows=(0, 1),
+        rows_per_request=(1, 128),
+        start_positions=(10_000, 0),
+        tokens=((1,), (1,) * 128),
+        need_logits=(True, True),
+        sampling_params=(SamplingParams(), SamplingParams()),
+        output_lengths=(5, 0),
+    )
+    timeline.now = 6.0
+    engine._note_step(plan_mixed, 1.0, failed=False)  # pyright: ignore[reportPrivateUsage]
+    assert engine.scheduler.latency.prefill_samples == 1
+    # Only the 128 prefill rows at [0, 128) were counted, not the decode row at pos 10_000.
+    assert engine.scheduler.latency.prefill_seconds(PrefillWork.between(0, 128)) == pytest.approx(
+        1.0
+    )
+
+    # ``ForwardMode.MIXED`` puts prefill chunks in ``[:prefill_count]``.
+    mixed = StepInput(
+        step_id=3,
+        mode=ForwardMode.MIXED,
+        request_ids=(RequestId("pf2"), RequestId("dec2")),
+        batch_rows=(0, 1),
+        rows_per_request=(128, 1),
+        start_positions=(0, 10_000),
+        tokens=((1,) * 128, (1,)),
+        need_logits=(True, True),
+        sampling_params=(SamplingParams(), SamplingParams()),
+        prefill_count=1,
+    )
+    timeline.now = 7.0
+    engine._note_step(mixed, 1.0, failed=False)  # pyright: ignore[reportPrivateUsage]
+    assert engine.scheduler.latency.prefill_samples == 2

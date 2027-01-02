@@ -376,7 +376,7 @@ class NativeScheduler:
             self._admit_native(request, live)
         except BaseException:
             if self._gate is not None:
-                self._gate.ended(rid)
+                self._gate.ended(rid, observe=False)
             raise
 
     def _pass_gate(
@@ -388,21 +388,31 @@ class NativeScheduler:
         sibling: bool,
         waited: float,
     ) -> None:
-        cached = 0
-        if live.prefix_cache:
-            cached = self._kv.cached_prefix_tokens(live.prompt, live.cache_salt)
+        if sibling:
+            tail = min(live.prompt_length, self._kv.block_size)
+            own = PrefillWork.between(live.prompt_length - tail, live.prompt_length)
+        else:
+            cached = 0
+            if live.prefix_cache:
+                cached = self._kv.cached_prefix_tokens(live.prompt, live.cache_salt)
+            own = PrefillWork.between(cached, live.prompt_length)
         snap = self._core.snapshot()
         usable = self._kv.usable_counts
         load = gate.load(
             priority=live.priority,
-            own=PrefillWork.between(cached, live.prompt_length),
+            own=own,
             running=snap.num_running,
             preempted=snap.num_preempted,
             decoding=any(m.pending is not None for m in self._meta.values()),
             kv_utilization=max(
-                (total - free) / total for total, free in zip(usable, snap.free_blocks, strict=True)
+                (
+                    (total - free) / total
+                    for total, free in zip(usable, snap.free_blocks, strict=True)
+                    if total > 0
+                ),
+                default=0.0,
             ),
-            pool_tokens=min(usable) * self._kv.block_size,
+            pool_tokens=min(usable, default=0) * self._kv.block_size,
             waited=waited,
         )
         gate.admit(
@@ -416,7 +426,14 @@ class NativeScheduler:
 
     def _unblock(self, rid: RequestId) -> None:
         for child in self._blocked.pop(rid, []):
-            self._admit_native(child, self._meta[child.request_id])
+            child_meta = self._meta[child.request_id]
+            try:
+                self._admit_native(child, child_meta)
+            except BaseException:
+                self._meta.pop(child.request_id, None)
+                if self._gate is not None:
+                    self._gate.ended(child.request_id, observe=False)
+                raise
 
     def _admit_native(self, request: TokenizedRequest, live: Request) -> None:
         rid = request.request_id
@@ -459,7 +476,7 @@ class NativeScheduler:
                     del self._blocked[parent]
                 self._meta.pop(request_id, None)
                 if self._gate is not None:
-                    self._gate.ended(request_id)
+                    self._gate.ended(request_id, observe=False)
                 self._aborted += 1
                 self._unblock(request_id)
                 self._events.append(RequestEvent(request_id=request_id, finish_reason=reason))
@@ -682,7 +699,9 @@ class NativeScheduler:
             if reason is not None:
                 self._meta.pop(rid)
                 if self._gate is not None:
-                    self._gate.ended(rid)
+                    self._gate.ended(
+                        rid, observe=reason in (FinishReason.STOP, FinishReason.LENGTH)
+                    )
                 if reason in (FinishReason.ERROR, FinishReason.TIMEOUT):
                     self._failed += 1
                 elif reason is FinishReason.CANCELLED:

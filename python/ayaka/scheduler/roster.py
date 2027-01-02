@@ -184,7 +184,10 @@ class Roster:
         request.finish_reason = reason
         del self.live[request_id]
         if self._gate is not None:
-            self._gate.ended(request_id)
+            self._gate.ended(
+                request_id,
+                observe=reason in (FinishReason.STOP, FinishReason.LENGTH),
+            )
         self._deadline_requests.pop(request_id, None)
         self.running.pop(request_id, None)
         self.running_prefill.pop(request_id, None)

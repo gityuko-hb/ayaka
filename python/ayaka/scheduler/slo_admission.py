@@ -138,7 +138,7 @@ class OnlineLatencyModel:
 
         Samples too short to tell a rate from are ignored.
         """
-        if work.tokens < _MIN_PREFILL_TOKENS or seconds <= 0.0:
+        if work.tokens < _MIN_PREFILL_TOKENS or not (0.0 < seconds < math.inf):
             return
         n, s = float(work.tokens), float(work.squares)
         weight = self._alpha if self._samples else 1.0
@@ -163,13 +163,15 @@ class OnlineLatencyModel:
 
     def observe_decode(self, seconds: float) -> None:
         """Record the time of one decode step."""
-        if seconds <= 0.0:
+        if not (0.0 < seconds < math.inf):
             return
         self._decode_seconds = self._average(self._decode_seconds, seconds)
 
     def observe_service(self, seconds: float) -> None:
         """Record how long a request that ended had run."""
-        self._service_seconds = self._average(self._service_seconds, max(0.0, seconds))
+        if not (0.0 <= seconds < math.inf):
+            return
+        self._service_seconds = self._average(self._service_seconds, seconds)
 
     def _average(self, previous: float | None, sample: float) -> float:
         return sample if previous is None else previous + self._alpha * (sample - previous)
@@ -308,7 +310,8 @@ def ends_needed(
     if shortage < 0:
         return places
     held = max(1.0, utilization * pool_tokens / running)
-    return max(places, 1 + math.floor(shortage / held))
+    kv_ends = min(running + ahead, 1 + math.floor(shortage / held))
+    return max(places, kv_ends)
 
 
 @dataclass(frozen=True, slots=True)
@@ -437,7 +440,7 @@ class SloAdmissionPolicy:
         mlu = compute_deadline_mlu(predicted, target)
         refuse_above = config.slo_reject_margin
         admit_below = config.slo_admit_margin
-        if background:
+        if background and refuse_above > _BACKGROUND_MARGIN:
             admit_below *= _BACKGROUND_MARGIN / refuse_above
             refuse_above = _BACKGROUND_MARGIN
         limit = admit_below if self._refusing[background] else refuse_above
@@ -481,6 +484,7 @@ class AdmissionGate:
         self._latency = latency
         self._clock = clock
         self._since: dict[RequestId, float] = {}  # when the first chunk of each was planned
+        self._skip_service: set[RequestId] = set()  # internal requests (e.g. prewarm)
         self.policy = SloAdmissionPolicy(config, latency, token_budget=token_budget)
         self._by_priority = config.policy in ("priority", "slo_slack")
         self._pressure_high = config.pressure_high
@@ -557,21 +561,34 @@ class AdmissionGate:
             decision = self.policy.evaluate(load, priority=priority, ttft_slo_ms=ttft_slo_ms)
             if not decision.admitted:
                 raise decision.error()
+        if not may_refuse and not sibling:
+            self._skip_service.add(request_id)
         work = load.own
         if sibling and work.tokens > self._block_size:
-            work = PrefillWork.between(0, self._block_size)
+            # A sibling attaches every full prefix block and computes only the tail block.
+            stop = (work.squares // work.tokens + work.tokens) // 2
+            start = max(0, stop - self._block_size)
+            work = PrefillWork.between(start, stop)
         self.backlog.add(request_id, priority=priority, work=work)
 
     def planned(self, request_id: RequestId, *, left: PrefillWork) -> None:
         """A prefill chunk of the request was planned; ``left`` comes after it."""
-        self._since.setdefault(request_id, self._clock())
+        if request_id not in self._skip_service:
+            self._since.setdefault(request_id, self._clock())
         self.backlog.start(request_id, left=left)
 
-    def ended(self, request_id: RequestId) -> None:
-        """The request ended, in whatever state it was."""
+    def ended(self, request_id: RequestId, *, observe: bool = True) -> None:
+        """The request ended, in whatever state it was.
+
+        Args:
+            request_id: The finished request.
+            observe: Whether its duration should update ``service_seconds`` (``False`` for
+                aborts, errors, or timeouts that cut a request short).
+        """
         self.backlog.drop(request_id)
+        self._skip_service.discard(request_id)
         since = self._since.pop(request_id, None)
-        if since is not None:
+        if observe and since is not None:
             self._latency.observe_service(self._clock() - since)
 
 
