@@ -591,6 +591,55 @@ def test_a_direct_handle_is_closed_after_its_last_reader(
     assert closed_with == [0]
 
 
+def test_close_waits_for_an_in_flight_fallback_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Closing a ShardFile during a direct read that falls back keeps ``_file`` open until done."""
+    import ctypes
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from ayaka.memory.pinned_ring import ZeroBouncePinnedRing
+
+    data = bytes(range(256)) * 16
+    path = tmp_path / "closing.bin"
+    path.write_bytes(data)
+    inside_direct, close_called = threading.Event(), threading.Event()
+
+    class FailingNative:
+        def ayaka_arena_submit_batch(self, _handle: Any, _desc: Any, _count: Any) -> int:
+            inside_direct.set()
+            assert close_called.wait(10)
+            return -22
+
+        def ayaka_arena_close(self, _handle: Any) -> int:
+            return 0
+
+    file = ShardFile(path, size=len(data))
+    monkeypatch.setattr(file, "_arena_lib", FailingNative())
+    monkeypatch.setattr(file, "_arena_handle", ctypes.c_void_p(1))
+    monkeypatch.setattr(file, "_use_direct", True)
+
+    with ZeroBouncePinnedRing(_PAGE, slot_bytes=_PAGE, register_cuda=False) as ring:
+        view = memoryview(ring.buffer.numpy())
+
+        def reader() -> bytes:
+            start, end = file.read_aligned_into(view, ring.buffer.data_ptr(), 0, _PAGE)
+            return bytes(view[start:end])
+
+        def closer() -> None:
+            assert inside_direct.wait(10)
+            file.close()
+            close_called.set()
+
+        with ThreadPoolExecutor(2) as pool:
+            fut_r = pool.submit(reader)
+            fut_c = pool.submit(closer)
+            fut_c.result()
+            assert fut_r.result() == data
+    assert file._file.closed  # pyright: ignore[reportPrivateUsage]
+
+
 @pytest.mark.gpu
 def test_per_layer_finalize_weights_overlap_matches_sequential(
     monkeypatch: pytest.MonkeyPatch,

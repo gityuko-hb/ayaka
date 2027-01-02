@@ -175,6 +175,47 @@ struct ArenaHandle {
     std::mutex submit_mu;  // the ring and the events serve one batch at a time
 };
 
+constexpr uint32_t kMaxIoRingChunk = 128u;
+
+/* Moves what is left of a Windows transfer after its first `done` bytes.
+ *
+ * Caller holds `h->submit_mu` and all earlier chunk ops have completed, so `h->events[0]` is free.
+ * Starts from the page boundary containing `done` so `FILE_FLAG_NO_BUFFERING` accepts the retry. */
+int32_t finish_transfer_win(ArenaHandle* h, const AyakaIoBatchDesc& d, uint64_t done) {
+    uint8_t* buf = static_cast<uint8_t*>(d.host_buf);
+    while (done < d.nbytes) {
+        const uint64_t from = done & ~(kPageAlign - 1ULL);
+        const DWORD len = static_cast<DWORD>(d.nbytes - from);
+        const uint64_t at = d.arena_offset + from;
+        OVERLAPPED ov{};
+        ov.Offset = static_cast<DWORD>(at & 0xFFFFFFFFULL);
+        ov.OffsetHigh = static_cast<DWORD>(at >> 32);
+        ResetEvent(h->events[0]);
+        ov.hEvent = h->events[0];
+        DWORD xfer = 0;
+        BOOL ok = (d.op == 0u)
+            ? ReadFile(h->file, buf + from, len, &xfer, &ov)
+            : WriteFile(h->file, buf + from, len, &xfer, &ov);
+        if (!ok) {
+            DWORD err = GetLastError();
+            if (err == ERROR_HANDLE_EOF) {
+                return -13;
+            }
+            if (err != ERROR_IO_PENDING) {
+                return -10;
+            }
+            if (!GetOverlappedResult(h->file, &ov, &xfer, TRUE)) {
+                return (GetLastError() == ERROR_HANDLE_EOF) ? -13 : -12;
+            }
+        }
+        if (from + static_cast<uint64_t>(xfer) <= done) {
+            return -13;
+        }
+        done = from + static_cast<uint64_t>(xfer);
+    }
+    return 0;
+}
+
 int32_t submit_overlapped_chunk(
     ArenaHandle* h,
     const AyakaIoBatchDesc* const* items,
@@ -185,6 +226,7 @@ int32_t submit_overlapped_chunk(
     }
     OVERLAPPED ovs[kMaxOverlappedBatch];
     HANDLE wait_handles[kMaxOverlappedBatch];
+    DWORD xfers[kMaxOverlappedBatch]{};
     uint32_t pending = 0;
     uint32_t started = 0;
     int32_t rc = 0;
@@ -208,7 +250,7 @@ int32_t submit_overlapped_chunk(
         if (!ok) {
             DWORD err = GetLastError();
             if (err != ERROR_IO_PENDING) {
-                rc = -10;
+                rc = (err == ERROR_HANDLE_EOF) ? -13 : -10;
                 break;
             }
             wait_handles[pending++] = h->events[i];
@@ -224,9 +266,16 @@ int32_t submit_overlapped_chunk(
     for (uint32_t i = 0; i < started; ++i) {
         DWORD xfer = 0;
         if (!GetOverlappedResult(h->file, &ovs[i], &xfer, TRUE)) {
-            if (rc == 0) rc = -12;
-        } else if (xfer != items[i]->nbytes && rc == 0) {
-            rc = -13;
+            if (rc == 0) {
+                rc = (GetLastError() == ERROR_HANDLE_EOF) ? -13 : -12;
+            }
+        } else {
+            xfers[i] = xfer;
+        }
+    }
+    for (uint32_t i = 0; i < started && rc == 0; ++i) {
+        if (xfers[i] < items[i]->nbytes) {
+            rc = finish_transfer_win(h, *items[i], xfers[i]);
         }
     }
     return rc;
@@ -237,6 +286,9 @@ int32_t submit_ioring_chunk(
     const AyakaIoBatchDesc* const* items,
     uint32_t n
 ) {
+    if (n > kMaxIoRingChunk) {
+        return -1;
+    }
     ArenaIoRingApi& api = get_arena_ioring();
     IORING_HANDLE_REF_DYN href{};
     if (h->has_reg_file) {
@@ -295,13 +347,24 @@ int32_t submit_ioring_chunk(
         return -21;
     }
     // Every completion is taken, also after a failure: one left here would answer the next batch.
+    uint64_t xfers[kMaxIoRingChunk]{};
+    bool seen[kMaxIoRingChunk]{};
     for (uint32_t done = 0; done < built; ++done) {
         IORING_CQE_DYN cqe{};
         hr = api.pop_fn(h->ring, &cqe);
         if (hr != S_OK || cqe.UserData == 0 || cqe.UserData > built || FAILED(cqe.ResultCode)) {
             if (rc == 0) rc = -22;
-        } else if (cqe.Information != items[cqe.UserData - 1u]->nbytes && rc == 0) {
-            rc = -13;
+        } else {
+            const uint32_t slot = static_cast<uint32_t>(cqe.UserData - 1u);
+            xfers[slot] = static_cast<uint64_t>(cqe.Information);
+            seen[slot] = true;
+        }
+    }
+    for (uint32_t i = 0; i < built && rc == 0; ++i) {
+        if (!seen[i]) {
+            rc = -22;
+        } else if (xfers[i] < items[i]->nbytes) {
+            rc = finish_transfer_win(h, *items[i], xfers[i]);
         }
     }
     return rc;
@@ -413,12 +476,13 @@ AYAKA_API int32_t ayaka_arena_open_readonly(
     if (queue_depth > 1024u) queue_depth = 1024u;
 
     const DWORD base_flags = FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
+    const DWORD share_mode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     HANDLE fh = INVALID_HANDLE_VALUE;
     if (use_direct != 0) {
         fh = CreateFileA(
             path,
             GENERIC_READ,
-            FILE_SHARE_READ,
+            share_mode,
             nullptr,
             OPEN_EXISTING,
             base_flags | FILE_FLAG_NO_BUFFERING,
@@ -429,7 +493,7 @@ AYAKA_API int32_t ayaka_arena_open_readonly(
         fh = CreateFileA(
             path,
             GENERIC_READ,
-            FILE_SHARE_READ,
+            share_mode,
             nullptr,
             OPEN_EXISTING,
             base_flags,
@@ -498,6 +562,7 @@ AYAKA_API int32_t ayaka_arena_register_buffer(
         return -1;
     }
     ArenaHandle* h = reinterpret_cast<ArenaHandle*>(handle);
+    std::lock_guard<std::mutex> guard(h->submit_mu);
     ArenaIoRingApi& api = get_arena_ioring();
     if (!h->ring || !api.reg_bufs_fn) {
         return 0;  // Graceful no-op when IoRing is unavailable
@@ -554,6 +619,7 @@ AYAKA_API int32_t ayaka_arena_close(void* handle) {
         return 0;
     }
     ArenaHandle* h = reinterpret_cast<ArenaHandle*>(handle);
+    std::lock_guard<std::mutex> guard(h->submit_mu);
     ArenaIoRingApi& api = get_arena_ioring();
     if (h->ring && api.close_fn) {
         api.close_fn(h->ring);
@@ -673,7 +739,7 @@ int32_t finish_transfer(int fd, const AyakaIoBatchDesc& d, uint64_t done) {
         const ssize_t n = (d.op == 0u) ? ::pread(fd, buf + from, len, at)
                                        : ::pwrite(fd, buf + from, len, at);
         if (n < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR || errno == EAGAIN) continue;
             return -10;
         }
         if (from + static_cast<uint64_t>(n) <= done) {
@@ -687,6 +753,7 @@ int32_t finish_transfer(int fd, const AyakaIoBatchDesc& d, uint64_t done) {
 #ifdef AYAKA_HAS_LINUX_IO_URING
 constexpr uint32_t kMaxUringChunk = 128u;
 constexpr uint32_t kMaxRefusedSubmits = 64u;
+constexpr uint32_t kMaxWaitErrors = 64u;
 
 struct LinuxUringState {
     int ring_fd = -1;
@@ -841,11 +908,13 @@ int32_t submit_uring_chunk(
     }
     __atomic_store_n(u.sq_tail, tail, __ATOMIC_RELEASE);
 
-    int32_t results[kMaxUringChunk];
+    int32_t results[kMaxUringChunk]{};
+    bool seen[kMaxUringChunk]{};
     int32_t rc = 0;
     uint32_t waiting = n;    // in the submission queue
     uint32_t in_flight = 0;  // with the kernel
     uint32_t refused = 0;
+    uint32_t wait_errors = 0;
     bool only_wait = false;
     while (waiting + in_flight > 0) {
         const uint32_t submit = only_wait ? 0u : waiting;
@@ -857,6 +926,7 @@ int32_t submit_uring_chunk(
             waiting -= static_cast<uint32_t>(ret);
             in_flight += static_cast<uint32_t>(ret);
             refused = 0;
+            wait_errors = 0;
         } else if (submit > 0 && err != EINTR) {
             // EAGAIN and EBUSY pass once the kernel has finished something.
             const bool busy = err == EAGAIN || err == EBUSY;
@@ -872,18 +942,42 @@ int32_t submit_uring_chunk(
                 rc = -21;
             }
         } else if (err != 0 && err != EINTR) {
-            sched_yield();  // cannot wait in the kernel, and may not leave before it is done
+            const bool fatal = err == EBADF || err == EINVAL || err == EFAULT ||
+                err == ENOSYS || err == EPERM;
+            if (fatal || ++wait_errors >= kMaxWaitErrors) {
+                if (waiting > 0) {
+                    tail -= waiting;
+                    __atomic_store_n(u.sq_tail, tail, __ATOMIC_RELEASE);
+                    n -= waiting;
+                    waiting = 0;
+                }
+                return -23;
+            }
+            sched_yield();
         }
         uint32_t head = *u.cq_head;
         const uint32_t ready = __atomic_load_n(u.cq_tail, __ATOMIC_ACQUIRE);
         for (; head != ready; ++head) {
             const struct io_uring_cqe& cqe = u.cqes[head & cq_mask];
-            results[cqe.user_data] = cqe.res;
-            --in_flight;
+            if (cqe.user_data < n) {
+                results[cqe.user_data] = cqe.res;
+                seen[cqe.user_data] = true;
+            } else if (rc == 0) {
+                rc = -22;
+            }
+            if (in_flight > 0) {
+                --in_flight;
+            } else if (rc == 0) {
+                rc = -22;
+            }
         }
         __atomic_store_n(u.cq_head, head, __ATOMIC_RELEASE);
     }
     for (uint32_t i = 0; i < n && rc == 0; ++i) {
+        if (!seen[i]) {
+            rc = -22;
+            break;
+        }
         const int32_t res = results[i];
         if (res >= 0) {
             rc = finish_transfer(fd, *items[i], static_cast<uint64_t>(res));
@@ -1036,6 +1130,7 @@ AYAKA_API int32_t ayaka_arena_register_buffer(
     }
 #ifdef AYAKA_HAS_LINUX_IO_URING
     ArenaHandle* h = reinterpret_cast<ArenaHandle*>(handle);
+    std::lock_guard<std::mutex> guard(h->uring_mu);
     if (h->uring.ring_fd >= 0) {
         if (h->uring.has_reg_buf) {
             sys_io_uring_register(h->uring.ring_fd, IORING_UNREGISTER_BUFFERS, nullptr, 0u);

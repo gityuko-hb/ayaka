@@ -136,6 +136,7 @@ class ShardFile:
         self._direct_lib: ctypes.CDLL | None = None
         self._use_direct = False
         self._direct_readers = 0
+        self._active_reads = 0
         self._path_bytes = os.fsencode(path)
         self._closed = False
         if size is not None and self._identity[0] != size:
@@ -203,6 +204,26 @@ class ShardFile:
         return status.st_size, status.st_mtime_ns
 
     @contextlib.contextmanager
+    def _read_guard(self) -> Generator[None]:
+        """Keep the underlying buffered file open until an in-flight read returns."""
+        with self._lock:
+            if self._closed:
+                raise OSError("the file is closed")
+            self._active_reads += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._active_reads -= 1
+                self._release_file()
+
+    def _release_file(self) -> None:
+        """Close ``self._file`` once closed and no reader is still inside it."""
+        if not self._closed or self._active_reads or self._file.closed:
+            return
+        self._file.close()
+
+    @contextlib.contextmanager
     def _direct_handle(self) -> Generator[bool]:
         """Keep the direct handle open for one read; ``False`` if there is none any more."""
         with self._lock:
@@ -239,6 +260,10 @@ class ShardFile:
 
     def read_into(self, view: memoryview, offset: int) -> None:
         """Fill ``view`` from ``offset``; raises ``OSError`` for a short or changed file."""
+        with self._read_guard():
+            self._read_into_open(view, offset)
+
+    def _read_into_open(self, view: memoryview, offset: int) -> None:
         if self._state() != self._identity:
             raise OSError("the file changed after it was opened")
         done = 0
@@ -303,35 +328,36 @@ class ShardFile:
         Returns ``(start, end)`` indices inside ``aligned_buf`` holding the requested bytes.
         Automatically handles unaligned safetensors offsets and trailing EOF bytes ``< 4096``.
         """
-        if self._state() != self._identity:
-            raise OSError("the file changed after it was opened")
-        if nbytes == 0:
-            return (0, 0)
-        file_size = self._identity[0]
-        if offset < 0 or offset + nbytes > file_size:
-            raise OSError(f"the file ends before byte {offset + nbytes}")
-        if self._use_direct and (buf_addr & _PAGE_MASK) == 0:
-            aligned_start = offset & ~_PAGE_MASK
-            head_pad = offset - aligned_start
-            aligned_end = min(align_up(offset + nbytes, _PAGE_ALIGN), file_size & ~_PAGE_MASK)
-            direct_len = aligned_end - aligned_start
-            req_end = head_pad + nbytes
-            if direct_len > 0 and len(aligned_buf) >= max(direct_len, req_end):
-                with self._direct_handle() as held:
-                    try:
-                        ok = held and self._read_direct_aligned_span(
-                            aligned_buf[:direct_len], buf_addr, aligned_start
-                        )
-                    except OSError:
-                        ok = False
-                if ok:
-                    if aligned_end < offset + nbytes:
-                        tail_start = aligned_end - aligned_start
-                        self.read_into(aligned_buf[tail_start:req_end], aligned_end)
-                    return (head_pad, req_end)
-                self._disable_direct_and_fallback()
-        self.read_into(aligned_buf[:nbytes], offset)
-        return (0, nbytes)
+        with self._read_guard():
+            if self._state() != self._identity:
+                raise OSError("the file changed after it was opened")
+            if nbytes == 0:
+                return (0, 0)
+            file_size = self._identity[0]
+            if offset < 0 or offset + nbytes > file_size:
+                raise OSError(f"the file ends before byte {offset + nbytes}")
+            if self._use_direct and (buf_addr & _PAGE_MASK) == 0:
+                aligned_start = offset & ~_PAGE_MASK
+                head_pad = offset - aligned_start
+                aligned_end = min(align_up(offset + nbytes, _PAGE_ALIGN), file_size & ~_PAGE_MASK)
+                direct_len = aligned_end - aligned_start
+                req_end = head_pad + nbytes
+                if direct_len > 0 and len(aligned_buf) >= max(direct_len, req_end):
+                    with self._direct_handle() as held:
+                        try:
+                            ok = held and self._read_direct_aligned_span(
+                                aligned_buf[:direct_len], buf_addr, aligned_start
+                            )
+                        except OSError:
+                            ok = False
+                    if ok:
+                        if aligned_end < offset + nbytes:
+                            tail_start = aligned_end - aligned_start
+                            self._read_into_open(aligned_buf[tail_start:req_end], aligned_end)
+                        return (head_pad, req_end)
+                    self._disable_direct_and_fallback()
+            self._read_into_open(aligned_buf[:nbytes], offset)
+            return (0, nbytes)
 
     def evict_range(self, offset: int, nbytes: int) -> None:
         """Advise the OS page cache that ``[offset, offset + nbytes)`` is no longer needed."""
@@ -345,13 +371,13 @@ class ShardFile:
 
     def close(self) -> None:
         """Close the file and any direct/arena handles. Safe to call twice."""
-        if self._closed:
-            return
-        self._closed = True
         with self._lock:
+            if self._closed:
+                return
+            self._closed = True
             self._use_direct = False
             self._release_direct()
-        self._file.close()
+            self._release_file()
 
     def __enter__(self) -> ShardFile:
         return self
