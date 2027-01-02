@@ -19,6 +19,7 @@ safe to call before the fork boundary.
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import re
 import sys
 from dataclasses import dataclass
@@ -39,6 +40,8 @@ __all__ = [
 
 _MEMINFO = Path("/proc/meminfo")
 _PRESSURE_MEMORY = Path("/proc/pressure/memory")
+_PROC_SELF_CGROUP = Path("/proc/self/cgroup")
+_BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 _CGROUP_V2 = Path("/sys/fs/cgroup")
 _CGROUP_V1_MEM = Path("/sys/fs/cgroup/memory")
 _NUMA_BASE = Path("/sys/devices/system/node")
@@ -57,11 +60,36 @@ class CgroupMemory:
     ``flavour`` names which hierarchy answered, because an operator debugging a
     limit needs to know whether ``memory.max`` or ``memory.limit_in_bytes`` was
     the file that produced it.
+
+    Attributes:
+        limit_bytes: Tightest finite memory limit along this cgroup's ancestor chain.
+        current_bytes: Current memory charged to the leaf cgroup.
+        flavour: ``"cgroup-v2"``, ``"cgroup-v1"``, or ``"no-cgroup"``.
+        inactive_file_bytes: Reclaimable ``inactive_file`` page-cache bytes from ``memory.stat``.
+        scope_key: Deterministic BLAKE2b key identifying ``(boot_id, flavour, dev, inode)`` of
+            the limiting cgroup scope, or ``""`` when unavailable.
     """
 
     limit_bytes: int | None = None
     current_bytes: int | None = None
     flavour: str = "no-cgroup"
+    inactive_file_bytes: int = 0
+    scope_key: str = ""
+
+    @property
+    def working_set_bytes(self) -> int | None:
+        """Charged usage minus reclaimable ``inactive_file`` pages."""
+        if self.current_bytes is None:
+            return None
+        return max(0, self.current_bytes - self.inactive_file_bytes)
+
+    @property
+    def headroom_bytes(self) -> int | None:
+        """Remaining bytes under ``limit_bytes`` after discounting ``inactive_file``."""
+        if self.limit_bytes is None:
+            return None
+        working = self.working_set_bytes
+        return self.limit_bytes if working is None else max(0, self.limit_bytes - working)
 
 
 def _read_int(path: Path) -> int | None:
@@ -149,34 +177,132 @@ def host_available_bytes() -> int | None:
     return None if win is None else win[1]
 
 
+def _read_cgroup_stat(stat_path: Path) -> dict[str, int]:
+    values: dict[str, int] = {}
+    try:
+        lines = stat_path.read_text(encoding="ascii").splitlines()
+    except OSError:
+        return values
+    for line in lines:
+        key, _, rest = line.partition(" ")
+        text = rest.strip()
+        if key and text.isdigit():
+            values[key] = int(text)
+    return values
+
+
+def _cgroup_v2_leaf() -> Path:
+    """Resolve this process's cgroup v2 directory under ``_CGROUP_V2``."""
+    try:
+        lines = _PROC_SELF_CGROUP.read_text(encoding="ascii").splitlines()
+    except OSError:
+        return _CGROUP_V2
+    for line in lines:
+        hierarchy, _, rest = line.partition(":")
+        controllers, _, rel = rest.partition(":")
+        if hierarchy == "0" and controllers == "":
+            rel_clean = rel.strip().lstrip("/")
+            if not rel_clean:
+                return _CGROUP_V2
+            candidate = (_CGROUP_V2 / rel_clean).resolve()
+            root = _CGROUP_V2.resolve()
+            try:
+                candidate.relative_to(root)
+            except ValueError:
+                return _CGROUP_V2
+            if candidate.is_dir():
+                return candidate
+            return _CGROUP_V2
+    return _CGROUP_V2
+
+
+def _cgroup_v2_ancestors(leaf: Path) -> tuple[Path, ...]:
+    """Return ``(leaf, ..., _CGROUP_V2)`` from innermost to root."""
+    root = _CGROUP_V2.resolve()
+    cur = leaf.resolve()
+    chain: list[Path] = []
+    while True:
+        chain.append(cur)
+        if cur == root or cur.parent == cur:
+            break
+        try:
+            cur.parent.relative_to(root)
+        except ValueError:
+            break
+        cur = cur.parent
+    return tuple(chain)
+
+
+def _compute_scope_key(flavour: str, directory: Path) -> str:
+    """Compute ``blake2b(boot_id, flavour, dev, inode)`` for shared-budget coordination."""
+    try:
+        boot_id = _BOOT_ID.read_text(encoding="ascii").strip()
+        if not boot_id:
+            return ""
+        st = directory.stat()
+    except OSError:
+        return ""
+    payload = f"{boot_id}:{flavour}:{st.st_dev}:{st.st_ino}".encode("ascii", errors="replace")
+    return hashlib.blake2b(payload, digest_size=16).hexdigest()
+
+
 def cgroup_memory() -> CgroupMemory:
-    """``(limit, current, flavour)`` from cgroup v2, falling back to v1."""
-    limit = _read_int(_CGROUP_V2 / "memory.max")
-    current = _read_int(_CGROUP_V2 / "memory.current")
-    if limit is not None or current is not None:
-        return CgroupMemory(limit, current, "cgroup-v2")
+    """Read cgroup v2 (walking ancestors for tightest limit), falling back to cgroup v1."""
+    leaf = _cgroup_v2_leaf()
+    ancestors = _cgroup_v2_ancestors(leaf)
+    v2_limit: int | None = None
+    v2_limit_dir: Path = leaf
+    v2_current: int | None = None
+    v2_inactive_file: int | None = None
+    saw_v2 = False
+    for directory in ancestors:
+        max_path = directory / "memory.max"
+        cur_path = directory / "memory.current"
+        if max_path.is_file() or cur_path.is_file():
+            saw_v2 = True
+        limit_val = _read_int(max_path)
+        if limit_val is not None and (v2_limit is None or limit_val < v2_limit):
+            v2_limit = limit_val
+            v2_limit_dir = directory
+        if v2_current is None:
+            v2_current = _read_int(cur_path)
+        if v2_inactive_file is None:
+            stat_map = _read_cgroup_stat(directory / "memory.stat")
+            if "inactive_file" in stat_map:
+                v2_inactive_file = stat_map["inactive_file"]
+    if saw_v2 and (v2_limit is not None or v2_current is not None):
+        return CgroupMemory(
+            limit_bytes=v2_limit,
+            current_bytes=v2_current,
+            flavour="cgroup-v2",
+            inactive_file_bytes=v2_inactive_file or 0,
+            scope_key=_compute_scope_key("cgroup-v2", v2_limit_dir),
+        )
+
     limit = _read_int(_CGROUP_V1_MEM / "memory.limit_in_bytes")
     current = _read_int(_CGROUP_V1_MEM / "memory.usage_in_bytes")
     if limit is not None and limit >= _CGROUP_UNLIMITED:
         limit = None
     if limit is not None or current is not None:
-        return CgroupMemory(limit, current, "cgroup-v1")
+        v1_stat = _read_cgroup_stat(_CGROUP_V1_MEM / "memory.stat")
+        v1_inactive = v1_stat.get("total_inactive_file", v1_stat.get("inactive_file", 0))
+        return CgroupMemory(
+            limit_bytes=limit,
+            current_bytes=current,
+            flavour="cgroup-v1",
+            inactive_file_bytes=v1_inactive,
+            scope_key=_compute_scope_key("cgroup-v1", _CGROUP_V1_MEM),
+        )
     return CgroupMemory()
 
 
 def _cgroup_page_cache_bytes(flavour: str) -> int:
     """File pages the container is charged for, which the kernel drops before it kills anything."""
-    path = (_CGROUP_V1_MEM if flavour == "cgroup-v1" else _CGROUP_V2) / "memory.stat"
-    try:
-        lines = path.read_text(encoding="ascii").splitlines()
-    except OSError:
-        return 0
-    total = 0
-    for line in lines:
-        key, _, value = line.partition(" ")
-        if key in ("inactive_file", "active_file") and value.strip().isdigit():
-            total += int(value)
-    return total
+    base = _CGROUP_V1_MEM if flavour == "cgroup-v1" else _cgroup_v2_leaf()
+    stat_map = _read_cgroup_stat(base / "memory.stat")
+    if not stat_map and flavour == "cgroup-v2" and base != _CGROUP_V2:
+        stat_map = _read_cgroup_stat(_CGROUP_V2 / "memory.stat")
+    return stat_map.get("inactive_file", 0) + stat_map.get("active_file", 0)
 
 
 def host_headroom_bytes() -> int | None:

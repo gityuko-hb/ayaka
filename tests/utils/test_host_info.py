@@ -22,10 +22,13 @@ def _write(path: Path, text: str) -> None:
 def isolated_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(host_info, "_MEMINFO", tmp_path / "meminfo")
     monkeypatch.setattr(host_info, "_PRESSURE_MEMORY", tmp_path / "pressure")
+    monkeypatch.setattr(host_info, "_PROC_SELF_CGROUP", tmp_path / "proc_cgroup")
+    monkeypatch.setattr(host_info, "_BOOT_ID", tmp_path / "boot_id")
     monkeypatch.setattr(host_info, "_CGROUP_V2", tmp_path / "cgroup")
     monkeypatch.setattr(host_info, "_CGROUP_V1_MEM", tmp_path / "cgroup_v1")
     monkeypatch.setattr(host_info, "_NUMA_BASE", tmp_path / "node")
     monkeypatch.setattr(host_info, "_PCI_DEVICES", tmp_path / "pci")
+    monkeypatch.setattr(host_info, "_windows_memory_status", lambda: None)
     return tmp_path
 
 
@@ -86,6 +89,53 @@ class TestCgroup:
 
     def test_total_without_any_source(self, isolated_paths: Path) -> None:
         assert host_info.host_total_ram_bytes() is None
+
+    def test_v2_ancestor_walk_picks_tightest_limit_and_inactive_file_and_scope(
+        self, isolated_paths: Path
+    ) -> None:
+        root = isolated_paths / "cgroup"
+        parent = root / "kubepods.slice"
+        leaf = parent / "pod123.slice"
+        _write(isolated_paths / "proc_cgroup", "0::/kubepods.slice/pod123.slice\n")
+        _write(isolated_paths / "boot_id", "11111111-2222-3333-4444-555555555555\n")
+        _write(root / "memory.max", "max\n")
+        _write(parent / "memory.max", "8192\n")
+        _write(leaf / "memory.max", "max\n")
+        _write(leaf / "memory.current", "6000\n")
+        _write(leaf / "memory.stat", "anon 3000\ninactive_file 2000\nactive_file 500\n")
+
+        cg = host_info.cgroup_memory()
+        assert cg.flavour == "cgroup-v2"
+        assert cg.limit_bytes == 8192
+        assert cg.current_bytes == 6000
+        assert cg.inactive_file_bytes == 2000
+        assert cg.working_set_bytes == 4000
+        assert cg.headroom_bytes == 4192
+        assert len(cg.scope_key) == 32
+
+        # Tighter leaf limit overrides parent limit and changes scope_key (different inode).
+        _write(leaf / "memory.max", "4096\n")
+        cg_tight = host_info.cgroup_memory()
+        assert cg_tight.limit_bytes == 4096
+        assert cg_tight.scope_key != cg.scope_key
+
+        # Changing boot_id changes scope_key even for the same cgroup directory.
+        _write(isolated_paths / "boot_id", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n")
+        cg_rebooted = host_info.cgroup_memory()
+        assert cg_rebooted.scope_key != cg_tight.scope_key
+
+    def test_v1_reads_total_inactive_file(self, isolated_paths: Path) -> None:
+        _write(isolated_paths / "cgroup_v1" / "memory.limit_in_bytes", "10000\n")
+        _write(isolated_paths / "cgroup_v1" / "memory.usage_in_bytes", "7000\n")
+        _write(
+            isolated_paths / "cgroup_v1" / "memory.stat",
+            "inactive_file 1000\ntotal_inactive_file 3000\n",
+        )
+        cg = host_info.cgroup_memory()
+        assert cg.flavour == "cgroup-v1"
+        assert cg.inactive_file_bytes == 3000
+        assert cg.working_set_bytes == 4000
+        assert cg.headroom_bytes == 6000
 
 
 class TestNuma:
