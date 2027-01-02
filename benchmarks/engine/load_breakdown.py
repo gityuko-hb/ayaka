@@ -30,7 +30,6 @@ import ctypes
 import itertools
 import mmap
 import os
-import resource
 import statistics
 import threading
 import time
@@ -39,6 +38,11 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
+
+try:
+    import resource
+except ImportError:  # Windows has no POSIX resource module
+    resource = None
 
 import torch
 from benchmarks._machine import machine, write
@@ -180,6 +184,7 @@ class _Transfers:
         self.weights_from = "checkpoint"
         self.pack = "off" if requested == "off" else "not used with this placement"
         self._lock = threading.Lock()
+        self._loading_model = 0
         self._undo: list[Callable[[], None]] = []
 
     def _replace(self, owner: Any, name: str, make: Callable[[Any], Any]) -> None:
@@ -211,6 +216,23 @@ class _Transfers:
     def __enter__(self) -> _Transfers:
         from ayaka.model_loader import loader, packer
         from ayaka.utils.shard_file import ShardFile
+
+        try:
+            from ayaka.model_loader import aypk_parts as _aypk_parts
+        except ImportError:
+            _aypk_parts = None
+
+        def loading(original: Any) -> Any:
+            def run(*args: Any, **kwargs: Any) -> Any:
+                with self._lock:
+                    self._loading_model += 1
+                try:
+                    return original(*args, **kwargs)
+                finally:
+                    with self._lock:
+                        self._loading_model -= 1
+
+            return run
 
         def opened(original: Any) -> Any:
             def init(file: Any, *args: Any, **kwargs: Any) -> None:
@@ -253,12 +275,16 @@ class _Transfers:
 
             return verify
 
+        self._replace(loader, "load_model", loading)
         self._replace(ShardFile, "__init__", opened)
         self._replace(ShardFile, "_disable_direct_and_fallback", gave_up)
         self._replace(loader, "aypk_cache_path", looked_up)
         self._replace(packer, "_fill_from_aypk", filled)
         self._replace(packer, "_verify_mapped_entries", verified)
-        for module in (loader, packer):  # what was asked for; the rest of what was read is padding
+        read_modules: list[Any] = [loader, packer]
+        if _aypk_parts is not None and hasattr(_aypk_parts, "read_bytes"):
+            read_modules.append(_aypk_parts)
+        for module in read_modules:  # what was asked for; the rest of what was read is padding
             self._count(module, "read_bytes", "requested", lambda memory, *_: memory.numel())
         self._count(
             ShardFile,
@@ -271,7 +297,22 @@ class _Transfers:
         )
         self._count(zlib, "crc32", "checksummed", lambda _crc, data, *_: memoryview(data).nbytes)
         self._count(ctypes, "memmove", "copied_in_ram", lambda _none, _to, _from, size: size)
-        self._count(torch.Tensor, "copy_", "copied_by_torch", lambda _none, to, *_: to.nbytes)
+
+        def copy_counted(original: Any) -> Any:
+            def run(to: Any, *args: Any, **kwargs: Any) -> Any:
+                if self._loading_model <= 0:
+                    return original(to, *args, **kwargs)
+                started = time.perf_counter()
+                result = original(to, *args, **kwargs)
+                elapsed = time.perf_counter() - started
+                with self._lock:
+                    self.bytes["copied_by_torch"] += to.nbytes
+                    self.thread_seconds["copied_by_torch"] += elapsed
+                return result
+
+            return run
+
+        self._replace(torch.Tensor, "copy_", copy_counted)
         return self
 
     def __exit__(self, *_: object) -> None:
@@ -285,14 +326,23 @@ class _Transfers:
             "pack": self.pack,
             "io_backends": dict(self.backends),
             "direct_fallbacks": self.fallbacks,
-            "bytes": {**self.bytes, "padding": read - self.bytes["requested"]},
+            "bytes": {**self.bytes, "padding": max(0, read - self.bytes["requested"])},
             "thread_seconds": dict(self.thread_seconds),
         }
 
 
-def _faults() -> dict[str, int]:
+def _faults() -> dict[str, int] | None:
+    if resource is None:
+        return None
     usage = resource.getrusage(resource.RUSAGE_SELF)
     return {"major": usage.ru_majflt, "minor": usage.ru_minflt}
+
+
+def _fault_delta(before: dict[str, int] | None) -> dict[str, int] | None:
+    after = _faults()
+    if before is None or after is None:
+        return None
+    return {kind: count - before[kind] for kind, count in after.items()}
 
 
 def _shards(model: str) -> list[Path]:
@@ -493,7 +543,7 @@ def _weights(args: argparse.Namespace) -> dict[str, Any]:
         "load_seconds": seconds,
         "device_read_bytes": _device_read_bytes() - device_bytes,
         "transfers": transfers.report(),
-        "page_faults": {kind: count - faults[kind] for kind, count in _faults().items()},
+        "page_faults": _fault_delta(faults),
         "host_peaks": memory.peaks,
         "device_allocated_bytes": torch.cuda.memory_allocated(),
     }
@@ -561,7 +611,7 @@ def _load(args: argparse.Namespace) -> dict[str, Any]:
         "phase_seconds": phases.seconds,
         "phase_calls": phases.calls,
         "transfers": transfers.report(),
-        "page_faults": {kind: count - faults[kind] for kind, count in _faults().items()},
+        "page_faults": _fault_delta(faults),
         "host_before": before,
         "host_peaks": memory.peaks,
         "host_at_peak_rss": memory.at_peak,
