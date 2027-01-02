@@ -206,7 +206,9 @@ def infer_shard_spec(
     """Infer a standard Megatron/TP/EP/PP :class:`TensorShardSpec` from a tensor name.
 
     A name does not say how many heads a projection has. Pass the counts of the model's config, or
-    loading separate keys and values over several TP ranks is refused.
+    loading separate keys and values over several TP ranks is refused. A query projection that
+    stores a gate after each head needs ``num_q_heads``: with ``head_dim`` alone its rows look like
+    twice as many heads, and a rank could get a head without its gate.
     """
     match = _LAYER_RE.search(name)
     layer_id = int(match.group(1)) if match is not None else None
@@ -309,8 +311,11 @@ def _column_slices(rows: int, spec: TensorShardSpec, tp: int, rank: int) -> list
         widths = _qkv_widths(rows, spec)
     if sum(widths) != rows or min(widths) <= 0:
         raise ModelLoadError(f"{spec.name}: invalid component widths {widths} for {rows} rows")
-    # Equal parts need no head count: every rank then holds as much of Q as of K and V.
-    uncounted = len(set(widths)) == 1 and spec.num_kv_heads is None and spec.head_dim is None
+    # Three equal parts of which nothing else is known are divided by rows. Once the Q heads are
+    # counted, K and V need their own count: equal widths do not mean equally many heads.
+    uncounted = len(set(widths)) == 1 and (
+        spec.num_q_heads is None and spec.num_kv_heads is None and spec.head_dim is None
+    )
     result: list[tuple[int, int]] = []
     offset = 0
     for i, width in enumerate(widths):

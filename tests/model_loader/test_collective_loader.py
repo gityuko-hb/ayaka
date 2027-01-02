@@ -448,6 +448,7 @@ def test_two_ranks_share_a_key_head_when_there_are_fewer_heads_than_ranks(tmp_pa
         ("k_proj", 64, {}, "needs num_kv_heads or head_dim"),
         ("v_proj", 64, {"num_q_heads": 4}, "needs num_kv_heads or head_dim"),
         ("qkv_proj", 256, {"qkv_widths": (128, 64, 64)}, "needs num_kv_heads or head_dim"),
+        ("qkv_proj", 192, {"num_q_heads": 4}, "needs num_kv_heads or head_dim"),
         # 4 gated query heads and 2 KV heads of 32 rows, or 48 rows for each of 8 plain heads?
         ("qkv_proj", 384, {"num_q_heads": 4, "num_kv_heads": 2}, "need qkv_widths, or head_dim"),
         ("k_proj", 64, {"head_dim": 48}, "whole heads"),
