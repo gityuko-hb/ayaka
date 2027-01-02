@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import random
 from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING
 
 import pytest
 
 from ayaka.configs.scheduler import SchedulerConfig
 from ayaka.core.errors import ConfigError, OverloadedError
 from ayaka.core.types import ForwardMode, RequestId
+from ayaka.scheduler.roofline import HardwareProfile, OnlineRooflineSwitcher, SpilledSegment
 from ayaka.scheduler.scheduler import Scheduler
 from ayaka.scheduler.slo_admission import (
     AdmissionGate,
@@ -22,6 +24,9 @@ from ayaka.scheduler.slo_admission import (
     ends_needed,
 )
 from fake_runner import BLOCK_SIZE, FakeRunner, StepLoop, make_kv, make_request, rid
+
+if TYPE_CHECKING:
+    from ayaka.kvcache.manager import PrefixLookup
 
 pytestmark = pytest.mark.unit
 
@@ -559,14 +564,14 @@ def test_sibling_uses_tail_block_depth_without_rehashing(
     kv = make_kv(num_blocks=256, max_requests=4, max_blocks=64, prefix=True)
     scheduler = Scheduler(SchedulerConfig(slo_admission=True), kv, clock=lambda: 0.0)
     calls = 0
-    original = kv.cached_prefix_tokens
+    original = kv.cached_prefix_lookup
 
-    def counting(token_ids: tuple[int, ...], salt: str | None = None) -> int:
+    def counting(token_ids: tuple[int, ...], salt: str | None = None) -> PrefixLookup:
         nonlocal calls
         calls += 1
         return original(token_ids, salt)
 
-    monkeypatch.setattr(kv, "cached_prefix_tokens", counting)
+    monkeypatch.setattr(kv, "cached_prefix_lookup", counting)
     parent = make_request("p:0", 64)
     sibling = replace(parent, request_id=rid("p:1"), sequence_index=1)
     scheduler.add_request(parent)
@@ -617,3 +622,50 @@ def test_mixed_budget_prediction_uses_smaller_chunk_and_per_step_decode() -> Non
     )
     _, zero_wait = zero_headroom.predict(load) or (0.0, 0.0)
     assert zero_wait == pytest.approx(2.0)
+
+
+def test_promote_cost_from_ram_and_ssd_raises_predicted_ttft_and_rejects_under_load() -> None:
+    latency = _measured(per_token=0.001)
+    latency.observe_transfer("ram", 4_000_000_000, busy_seconds=0.5, total_seconds=1.0)  # 4 GB/s
+    latency.observe_transfer("ssd", 500_000_000, busy_seconds=0.5, total_seconds=1.0)  # 0.5 GB/s
+    policy = _policy(latency, default_ttft_slo_ms=1000.0)
+
+    vram_load = Load(own=_work(100), waiting=_work(400), waiting_requests=1, running=1)
+    assert policy.evaluate(vram_load, priority=0, ttft_slo_ms=None).admitted
+
+    # Same work ahead, but 400 MB on SSD adds 0.8s promote cost -> 1.3s > 1.1s reject margin.
+    ssd_load = replace(vram_load, promote_ssd_bytes=400_000_000)
+    decision = policy.evaluate(ssd_load, priority=0, ttft_slo_ms=None)
+    assert not decision.admitted
+    assert decision.reason == "predicted_ttft_slo_exceeded"
+    assert decision.predicted_ttft_ms == pytest.approx(1300.0)
+
+    # An idle engine still admits even with heavy SSD promote cost.
+    idle_ssd = Load(own=_work(100), promote_ssd_bytes=400_000_000)
+    assert policy.evaluate(idle_ssd, priority=0, ttft_slo_ms=None).admitted
+
+
+def test_roofline_floor_raises_predicted_ttft_when_weights_are_spilled() -> None:
+    latency = _measured(per_token=0.00001, decode=0.005)
+    switcher = OnlineRooflineSwitcher(
+        HardwareProfile(
+            bw_pcie_bps=10e9,
+            bw_cpu_bps=10e9,
+            bw_dram_total_bps=10e9,
+            f_cpu_flops=1e12,
+            t_sync_s=0.0,
+        ),
+        ema_alpha=1.0,
+    )
+    # 500 MB spilled MoE segment -> 50 ms streaming/hybrid floor per step.
+    seg = SpilledSegment(nbytes=500_000_000, bits=16.0, num_sync_points=0, is_moe=True)
+    latency.attach_roofline(switcher, decode_segment=seg, prefill_segment=seg)
+
+    policy = _policy(latency, max_consecutive_prefills=1)
+    # 1000 waiting + 1000 own at budget=1000 -> two prefill steps where the 50 ms floor dominates.
+    load = Load(own=_work(1000), waiting=_work(1000), waiting_requests=1, running=1, decoding=True)
+    predicted, wait = policy.predict(load) or (0.0, 0.0)
+    # 1 waiting prefill step (50 ms) + 1 decode step (50 ms) = 100 ms wait;
+    # 1 own prefill step (50 ms) + 1 decode step (50 ms) = 100 ms own -> 200 ms total.
+    assert wait == pytest.approx(0.10, rel=1e-3)
+    assert predicted == pytest.approx(0.20, rel=1e-3)

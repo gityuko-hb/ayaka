@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 from ayaka.core.errors import EngineError, UnsupportedFeatureError
 from ayaka.kvcache._integrity import (
@@ -29,7 +29,7 @@ from ayaka.utils.math_utils import div_ceil
 from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from ayaka.core.types import RequestId, TokenId
     from ayaka.kvcache.disk_prefix import DiskPrefix
@@ -38,7 +38,32 @@ if TYPE_CHECKING:
     from ayaka.kvcache.sealkv_manager import SealKVSessionManager
     from ayaka.kvcache.storage.pool import KVPool, LatentKVPool
 
-__all__ = ["KVCacheManager", "KVCacheStats", "PrefixTierStats"]
+__all__ = [
+    "KVCacheManager",
+    "KVCacheStats",
+    "PrefixLookup",
+    "PrefixTierStats",
+    "PromoteObserver",
+]
+
+#: Callback invoked after promoting KV blocks from RAM or SSD: ``(tier, nbytes, busy_s, total_s)``.
+type PromoteObserver = Callable[[Literal["ram", "ssd"], int, float, float], None]
+
+
+@dataclass(frozen=True, slots=True)
+class PrefixLookup:
+    """Read-only per-tier coverage of a prompt's cached prefix, without promoting any block."""
+
+    vram_tokens: int = 0
+    ram_tokens: int = 0
+    disk_tokens: int = 0
+    ram_bytes: int = 0
+    disk_bytes: int = 0
+
+    @property
+    def total_tokens(self) -> int:
+        """Total cached prefix tokens across VRAM, Host RAM, and local SSD."""
+        return self.vram_tokens + self.ram_tokens + self.disk_tokens
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,7 +207,12 @@ class KVCacheManager:
         self._promote_ms_total = 0.0
         self._sealkv_snapshot_hits = 0
         self._sealkv_snapshot_blocks = 0
+        self._promote_observer: PromoteObserver | None = None
         self._wire_eviction_hooks()
+
+    def set_promote_observer(self, observer: PromoteObserver | None) -> None:
+        """Register a callback invoked after RAM or SSD prefix promotes with transfer timings."""
+        self._promote_observer = observer
 
     def _wire_eviction_hooks(self) -> None:
         if self._host_store is None or self._storage_pools is None:
@@ -921,6 +951,7 @@ class KVCacheManager:
                     ram_digests.append(d)
                     scan += 1
             if ram_digests and host is not None:
+                t_ram_total = time.perf_counter()
                 batch_ids: list[list[int]] = []
                 # Pin queued digests in host RAM so pool.allocate() evictions never drop them.
                 with host.protect(ram_digests):
@@ -931,6 +962,7 @@ class KVCacheManager:
                             held.append((pool, bid))
                             row_ids.append(bid)
                         batch_ids.append(row_ids)
+                    t_ram_busy = time.perf_counter()
                     if len(ram_digests) >= 2:
                         handle = host.promote_batch_pipelined(ram_digests, batch_ids, storage)
                         if handle is None:
@@ -939,12 +971,29 @@ class KVCacheManager:
                         self._ram_batch_promotes += 1
                     elif not host.promote(ram_digests[0], batch_ids[0], storage):
                         return
+                    ram_busy_s = max(time.perf_counter() - t_ram_busy, 1e-9)
+                promoted_ram = 0
                 for d, row_ids in zip(ram_digests, batch_ids, strict=True):
                     if not self._register_promoted_row(d, row_ids, matched):
+                        if promoted_ram > 0 and self._promote_observer is not None:
+                            self._promote_observer(
+                                "ram",
+                                promoted_ram * bytes_per_block,
+                                ram_busy_s,
+                                max(time.perf_counter() - t_ram_total, ram_busy_s),
+                            )
                         return
                     self._ram_promoted_blocks += 1
                     self._ram_promoted_bytes += bytes_per_block
+                    promoted_ram += 1
                     idx += 1
+                if promoted_ram > 0 and self._promote_observer is not None:
+                    self._promote_observer(
+                        "ram",
+                        promoted_ram * bytes_per_block,
+                        ram_busy_s,
+                        max(time.perf_counter() - t_ram_total, ram_busy_s),
+                    )
                 continue
 
             # 2. Otherwise promote a contiguous SSD run, guarded by T_resume < T_cold.
@@ -969,37 +1018,69 @@ class KVCacheManager:
                 break
             pending_entries: list[tuple[bytes, bytes, list[int]]] = []
             progressed = False
+            t_ssd_total = time.perf_counter()
+            ssd_read_busy = 0.0
             for d in digests[idx:ssd_end]:
+                t_read = time.perf_counter()
                 payload = disk.read(d)
+                read_elapsed = max(time.perf_counter() - t_read, 0.0)
                 if payload is None:
                     if pending_entries:
-                        if not self._flush_disk_batch(disk, storage, pending_entries, matched):
+                        if not self._flush_disk_batch(
+                            disk,
+                            storage,
+                            pending_entries,
+                            matched,
+                            read_busy_s=ssd_read_busy,
+                            total_started=t_ssd_total,
+                        ):
                             return
                         idx += len(pending_entries)
                         pending_entries.clear()
+                        ssd_read_busy = 0.0
+                        t_ssd_total = time.perf_counter()
                         progressed = True
                     # Fallback to lossy host RAM if disk entry was corrupt/missing.
                     if host is not None and host.has(d):
+                        t_fb_total = time.perf_counter()
                         with host.protect((d,)):
                             row_ids = [pool.allocate() for pool in self._pools]
                             for pool, bid in zip(self._pools, row_ids, strict=True):
                                 held.append((pool, bid))
+                            t_fb_busy = time.perf_counter()
                             if not host.promote(d, row_ids, storage):
                                 return
+                            fb_busy_s = max(time.perf_counter() - t_fb_busy, 1e-9)
                         if not self._register_promoted_row(d, row_ids, matched):
                             return
                         self._ram_promoted_blocks += 1
                         self._ram_promoted_bytes += bytes_per_block
+                        if self._promote_observer is not None:
+                            self._promote_observer(
+                                "ram",
+                                bytes_per_block,
+                                fb_busy_s,
+                                max(time.perf_counter() - t_fb_total, fb_busy_s),
+                            )
                         idx += 1
                         progressed = True
+                        t_ssd_total = time.perf_counter()
                         continue
                     return
+                ssd_read_busy += read_elapsed
                 row_ids = [pool.allocate() for pool in self._pools]
                 for pool, bid in zip(self._pools, row_ids, strict=True):
                     held.append((pool, bid))
                 pending_entries.append((d, payload, row_ids))
             if pending_entries:
-                if not self._flush_disk_batch(disk, storage, pending_entries, matched):
+                if not self._flush_disk_batch(
+                    disk,
+                    storage,
+                    pending_entries,
+                    matched,
+                    read_busy_s=ssd_read_busy,
+                    total_started=t_ssd_total,
+                ):
                     return
                 idx += len(pending_entries)
                 progressed = True
@@ -1012,16 +1093,40 @@ class KVCacheManager:
         storage: Sequence[KVPool | LatentKVPool],
         entries: Sequence[tuple[bytes, bytes, list[int]]],
         matched: list[list[int]],
+        *,
+        read_busy_s: float = 0.0,
+        total_started: float | None = None,
     ) -> bool:
         """Copy prefetched disk payloads to VRAM with pinned H2D and register them."""
+        started = time.perf_counter() if total_started is None else total_started
         payloads = [p for _, p, _ in entries]
         targets = [storage[0].block_tensors(rids[0]) for _, _, rids in entries]
+        t_h2d = time.perf_counter()
         restored = disk.restore_batch(payloads, targets)
+        h2d_busy_s = max(time.perf_counter() - t_h2d, 0.0)
+        restored_bytes = 0
         for (d, payload, row_ids), _ in zip(entries[:restored], range(restored), strict=True):
             if not self._register_promoted_row(d, row_ids, matched):
+                if restored_bytes > 0 and self._promote_observer is not None:
+                    busy_s = max(read_busy_s + h2d_busy_s, 1e-9)
+                    self._promote_observer(
+                        "ssd",
+                        restored_bytes,
+                        busy_s,
+                        max(time.perf_counter() - started, busy_s),
+                    )
                 return False
             self._disk_promoted_blocks += 1
             self._disk_promoted_bytes += len(payload)
+            restored_bytes += len(payload)
+        if restored_bytes > 0 and self._promote_observer is not None:
+            busy_s = max(read_busy_s + h2d_busy_s, 1e-9)
+            self._promote_observer(
+                "ssd",
+                restored_bytes,
+                busy_s,
+                max(time.perf_counter() - started, busy_s),
+            )
         return restored == len(entries)
 
     def _prefix_block_ids(
@@ -1049,29 +1154,43 @@ class KVCacheManager:
             return self._external.cached_prefix_blocks(token_ids, salt)
         return len(self._prefix_block_ids(token_ids, salt))
 
-    def cached_prefix_tokens(self, token_ids: Sequence[TokenId], salt: str | None = None) -> int:
-        """Tokens a request with this prompt would not have to compute if it ran now.
+    def cached_prefix_lookup(
+        self, token_ids: Sequence[TokenId], salt: str | None = None
+    ) -> PrefixLookup:
+        """Read-only breakdown of where a prompt's cached prefix lives across VRAM, RAM, and SSD.
 
-        Blocks in VRAM, host RAM and on disk all count, and at least one token is always left to
-        compute. Hashing stops soon after the first block no tier holds, so a prompt nothing
-        shares costs a few hashes whatever its length. With SealKV or recurrent state, whose
-        restores depend on more than the blocks, only what is in VRAM counts.
+        No block is promoted or touched. At least one token is always left to compute, and hashing
+        stops soon after the first block no tier holds. With SealKV or recurrent state, only blocks
+        currently resident in VRAM are counted.
         """
         prefix = self._prefix
         size = self._block_size
         limit = max(len(token_ids) - 1, 0) // size
         if prefix is None or limit == 0:
-            return 0
+            return PrefixLookup()
         if self._external is not None:
-            return min(self._external.cached_prefix_blocks(token_ids, salt), limit) * size
+            vram_blocks = min(self._external.cached_prefix_blocks(token_ids, salt), limit)
+            return PrefixLookup(vram_tokens=vram_blocks * size)
         if self._sealkv is not None or self._state_slots is not None:
             match = self.match_prefix(token_ids, salt)
-            return 0 if match is None else match.num_tokens
-        host = self._host_store if self._storage_pools is not None else None
-        disk = self._disk if self._storage_pools is not None else None
+            return PrefixLookup(vram_tokens=0 if match is None else match.num_tokens)
+        storage = self._storage_pools
+        host = self._host_store if storage is not None else None
+        disk = self._disk if storage is not None else None
+        prefer_disk_over_lossy_host = (
+            disk is not None and host is not None and host.codec_name != "raw"
+        )
+        bytes_per_block = (
+            sum(int(pool.group.spec.bytes_per_block()) for pool in storage)
+            if storage is not None
+            else 0
+        )
         lookups = [pool.lookup for pool in self._pools]
         parent = prefix.root(salt)
         found = 0
+        vram_blocks = 0
+        ram_blocks = 0
+        disk_blocks = 0
         window = 8
         while found < limit:
             stop = min(found + window, limit)
@@ -1081,17 +1200,45 @@ class KVCacheManager:
             if not digests:
                 break
             for digest in digests:
-                for lookup in lookups:
-                    if lookup(digest) is None:
-                        if (host is not None and host.has(digest)) or (
-                            disk is not None and disk.has(digest)
-                        ):
-                            break
-                        return found * size
+                if all(lookup(digest) is not None for lookup in lookups):
+                    vram_blocks += 1
+                else:
+                    in_host = host is not None and host.has(digest)
+                    in_disk = disk is not None and disk.has(digest)
+                    if prefer_disk_over_lossy_host and in_disk:
+                        disk_blocks += 1
+                    elif in_host:
+                        ram_blocks += 1
+                    elif in_disk:
+                        disk_blocks += 1
+                    else:
+                        return PrefixLookup(
+                            vram_tokens=vram_blocks * size,
+                            ram_tokens=ram_blocks * size,
+                            disk_tokens=disk_blocks * size,
+                            ram_bytes=ram_blocks * bytes_per_block,
+                            disk_bytes=disk_blocks * bytes_per_block,
+                        )
                 found += 1
             parent = digests[-1]
             window = min(window * 2, 512)
-        return found * size
+        return PrefixLookup(
+            vram_tokens=vram_blocks * size,
+            ram_tokens=ram_blocks * size,
+            disk_tokens=disk_blocks * size,
+            ram_bytes=ram_blocks * bytes_per_block,
+            disk_bytes=disk_blocks * bytes_per_block,
+        )
+
+    def cached_prefix_tokens(self, token_ids: Sequence[TokenId], salt: str | None = None) -> int:
+        """Tokens a request with this prompt would not have to compute if it ran now.
+
+        Blocks in VRAM, host RAM and on disk all count, and at least one token is always left to
+        compute. Hashing stops soon after the first block no tier holds, so a prompt nothing
+        shares costs a few hashes whatever its length. With SealKV or recurrent state, whose
+        restores depend on more than the blocks, only what is in VRAM counts.
+        """
+        return self.cached_prefix_lookup(token_ids, salt).total_tokens
 
     def pin_prefix(self, token_ids: Sequence[TokenId], salt: str | None = None) -> int:
         """Pin every currently cached prefix block of ``token_ids`` in VRAM."""

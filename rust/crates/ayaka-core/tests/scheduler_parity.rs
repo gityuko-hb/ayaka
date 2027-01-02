@@ -109,6 +109,9 @@ fn run_rust_random_trace(
                 priority,
                 arrival_us: now_us,
                 deadline_us,
+                tbt_slo_ms: None,
+                ttft_target_us: None,
+                est_prefill_us: None,
                 prefix_cache: true,
                 cache_salt: None,
                 ignore_eos: false,
@@ -147,6 +150,9 @@ fn run_rust_random_trace(
                     priority,
                     arrival_us: now_us,
                     deadline_us,
+                    tbt_slo_ms: None,
+                    ttft_target_us: None,
+                    est_prefill_us: None,
                     prefix_cache: true,
                     cache_salt: None,
                     ignore_eos: false,
@@ -439,4 +445,178 @@ fn next_chunk_stays_within_a_sub_block_budget() {
             assert!((1..=budget.min(32 - computed)).contains(&chunk));
         }
     }
+}
+
+#[test]
+fn mixed_budget_respects_per_request_tbt_slo_and_observe() {
+    let cfg = SchedulerCoreConfig {
+        num_groups: 1,
+        num_blocks_per_group: vec![32],
+        block_size: 4,
+        max_running: 4,
+        max_blocks_per_request: 16,
+        max_waiting: 16,
+        max_tokens_per_step: 64,
+        max_model_len: Some(64),
+        policy: QueuePolicy::Fcfs,
+        max_bypasses: None,
+        composer: ComposerConfig::MixedBudget {
+            tpot_slo_ms: 50.0,
+            ewma_alpha: 0.5,
+            base_decode_ms: 5.0,
+            decode_per_req_ms: 0.25,
+            prefill_ms_per_token: 0.5,
+        },
+        preemption_policy: PreemptionPolicy::Newest,
+        pressure_high: 0.90,
+        queue_timeout_us: None,
+        preemption_timeout_us: None,
+        eos_token_ids: vec![999],
+    };
+    let mut sched = SchedulerCore::new(cfg, None, None, None).unwrap();
+    let lookahead = FxHashMap::default();
+
+    // Tight per-request tbt_slo_ms (4ms < 5.25ms decode estimate) blocks mixed prefill chunks.
+    sched
+        .add_request(NewRequest {
+            ext_id: "tight".to_string(),
+            tokens: vec![1, 2, 3, 4],
+            max_tokens: 4,
+            priority: 0,
+            arrival_us: 0,
+            deadline_us: None,
+            tbt_slo_ms: Some(4.0),
+            ttft_target_us: None,
+            est_prefill_us: None,
+            prefix_cache: false,
+            cache_salt: None,
+            ignore_eos: false,
+            min_tokens: 0,
+            stop_token_ids: vec![],
+        })
+        .unwrap();
+    let s1 = sched.schedule_step(0, &lookahead).unwrap().unwrap();
+    sched.update_step(s1.step_id, &[vec![42]], 1_000).unwrap();
+
+    sched
+        .add_request(NewRequest {
+            ext_id: "waiter".to_string(),
+            tokens: vec![10, 11, 12, 13, 14, 15, 16, 17],
+            max_tokens: 2,
+            priority: 0,
+            arrival_us: 1_000,
+            deadline_us: None,
+            tbt_slo_ms: None,
+            ttft_target_us: None,
+            est_prefill_us: None,
+            prefix_cache: false,
+            cache_salt: None,
+            ignore_eos: false,
+            min_tokens: 0,
+            stop_token_ids: vec![],
+        })
+        .unwrap();
+    let s2 = sched.schedule_step(1_000, &lookahead).unwrap().unwrap();
+    assert_eq!(s2.mode, ForwardMode::Decode);
+    assert_eq!(s2.entries.len(), 1);
+    assert_eq!(s2.entries[0].ext_id, "tight");
+
+    // Slow observe() reduces prefill_chunk_budget cleanly; non-finite is ignored.
+    let before = sched.prefill_chunk_budget(1, 1, 64);
+    sched.composer_mut().observe(1, 0, f64::NAN);
+    assert_eq!(sched.prefill_chunk_budget(1, 1, 64), before);
+    for _ in 0..8 {
+        sched.composer_mut().observe(1, 0, 48.0);
+    }
+    assert!(sched.prefill_chunk_budget(1, 1, 64) < before);
+}
+
+#[test]
+fn slo_slack_orders_by_ttft_target_and_est_prefill_and_reports_preemption() {
+    let cfg = SchedulerCoreConfig {
+        num_groups: 1,
+        num_blocks_per_group: vec![5],
+        block_size: 4,
+        max_running: 2,
+        max_blocks_per_request: 16,
+        max_waiting: 16,
+        max_tokens_per_step: 4,
+        max_model_len: Some(64),
+        policy: QueuePolicy::SloSlack,
+        max_bypasses: Some(8),
+        composer: ComposerConfig::StrictSplit {
+            max_consecutive_prefills: 2,
+        },
+        preemption_policy: PreemptionPolicy::Newest,
+        pressure_high: 0.90,
+        queue_timeout_us: None,
+        preemption_timeout_us: None,
+        eos_token_ids: vec![999],
+    };
+    let mut sched = SchedulerCore::new(cfg, None, None, None).unwrap();
+    let lookahead = FxHashMap::default();
+
+    // Order should be: long_tight (300k - 160k = 140k) before short_loose (250k - 40k = 210k).
+    sched
+        .add_request(NewRequest {
+            ext_id: "short_loose".to_string(),
+            tokens: vec![1, 2, 3, 4],
+            max_tokens: 12,
+            priority: 0,
+            arrival_us: 0,
+            deadline_us: None,
+            tbt_slo_ms: None,
+            ttft_target_us: Some(250_000),
+            est_prefill_us: Some(40_000),
+            prefix_cache: false,
+            cache_salt: None,
+            ignore_eos: false,
+            min_tokens: 0,
+            stop_token_ids: vec![],
+        })
+        .unwrap();
+    sched
+        .add_request(NewRequest {
+            ext_id: "long_tight".to_string(),
+            tokens: vec![5, 6, 7, 8],
+            max_tokens: 12,
+            priority: 0,
+            arrival_us: 100,
+            deadline_us: None,
+            tbt_slo_ms: None,
+            ttft_target_us: Some(300_000),
+            est_prefill_us: Some(160_000),
+            prefix_cache: false,
+            cache_salt: None,
+            ignore_eos: false,
+            min_tokens: 0,
+            stop_token_ids: vec![],
+        })
+        .unwrap();
+
+    let s1 = sched.schedule_step(0, &lookahead).unwrap().unwrap();
+    assert_eq!(s1.entries[0].ext_id, "long_tight");
+    sched.update_step(s1.step_id, &[vec![10]], 1_000).unwrap();
+
+    let mut saw_preempted = false;
+    let mut now = 2_000i64;
+    for _ in 0..25 {
+        let Some(plan) = sched.schedule_step(now, &lookahead).unwrap() else {
+            break;
+        };
+        let preempted = sched.take_preempted();
+        if !preempted.is_empty() {
+            saw_preempted = true;
+            assert!(preempted[0].1 >= 4);
+            break;
+        }
+        let outputs: Vec<Vec<u32>> = plan
+            .entries
+            .iter()
+            .map(|e| if e.need_logits { vec![42] } else { vec![] })
+            .collect();
+        now += 1_000;
+        sched.update_step(plan.step_id, &outputs, now).unwrap();
+    }
+    assert!(saw_preempted);
 }

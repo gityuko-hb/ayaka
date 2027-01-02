@@ -45,7 +45,7 @@ from __future__ import annotations
 import time
 from collections import deque
 from dataclasses import replace
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Literal
 
 from ayaka.core.errors import (
     CapacityError,
@@ -210,6 +210,7 @@ class Scheduler:
             if config.slo_admission
             else None
         )
+        kv.set_promote_observer(self._observe_promote)
         self._roster = Roster(kv, self._queue, gate=self._gate)
         # Aliases of the roster's dicts, which it never rebinds.
         self._requests = self._roster.live
@@ -255,6 +256,20 @@ class Scheduler:
                 prefill_tokens=prefill_tokens,
                 step_ms=step_ms,
             )
+
+    def _observe_promote(
+        self,
+        tier: Literal["ram", "ssd"],
+        nbytes: int,
+        busy_seconds: float,
+        total_seconds: float,
+    ) -> None:
+        self._latency.observe_transfer(
+            tier,
+            nbytes,
+            busy_seconds=busy_seconds,
+            total_seconds=total_seconds,
+        )
 
     @property
     def token_budget(self) -> int:
@@ -371,6 +386,8 @@ class Scheduler:
         if self._gate is not None or (
             self._config.policy == "slo_slack" and self._latency.prefill_samples
         ):
+            promote_ram_bytes = 0
+            promote_ssd_bytes = 0
             if blocked_on is not None:
                 # Sibling sequences share the first sibling's prefix; avoid O(n * L) rehashing.
                 tail = min(live.prompt_length, self._kv.block_size)
@@ -378,9 +395,20 @@ class Scheduler:
             else:
                 cached = 0
                 if live.prefix_cache:
-                    cached = self._kv.cached_prefix_tokens(live.prompt, live.cache_salt)
+                    lookup = self._kv.cached_prefix_lookup(live.prompt, live.cache_salt)
+                    cached = lookup.total_tokens
+                    promote_ram_bytes = lookup.ram_bytes
+                    promote_ssd_bytes = lookup.disk_bytes
                 own = PrefillWork.between(cached, live.prompt_length)
-            live.prefill_seconds = self._latency.prefill_seconds(own)
+            prefill_s = self._latency.prefill_seconds(own)
+            live.prefill_seconds = (
+                None
+                if prefill_s is None
+                else prefill_s
+                + self._latency.promote_seconds(
+                    ram_bytes=promote_ram_bytes, ssd_bytes=promote_ssd_bytes
+                )
+            )
             if self._gate is not None:
                 self._gate.admit(
                     request_id,
@@ -393,6 +421,8 @@ class Scheduler:
                         kv_utilization=self._kv.utilization,
                         pool_tokens=min(self._kv.usable_counts) * self._kv.block_size,
                         waited=waited,
+                        promote_ram_bytes=promote_ram_bytes,
+                        promote_ssd_bytes=promote_ssd_bytes,
                     ),
                     priority=live.priority,
                     ttft_slo_ms=request.ttft_slo_ms,

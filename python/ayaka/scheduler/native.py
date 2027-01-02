@@ -12,7 +12,7 @@ from __future__ import annotations
 import importlib
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import numpy as np
 
@@ -133,6 +133,9 @@ class _NativeSchedulerCoreProto(Protocol):
         ignore_eos: bool = False,
         min_tokens: int = 0,
         stop_token_ids: list[int] | None = None,
+        tbt_slo_ms: float | None = None,
+        ttft_target_us: int | None = None,
+        est_prefill_us: int | None = None,
     ) -> None: ...
 
     def abort_with_reason(self, request_id: str, reason: str) -> bool: ...
@@ -280,6 +283,18 @@ class NativeScheduler:
         self._queue_delay = 0.0
         self._deferred: set[RequestId] = set()
         self._latency = OnlineLatencyModel()
+        mixed_chunk_cb: Callable[[int], int] | None = None
+        core_chunk_fn: Callable[[int, int, int], int] | None = getattr(
+            self._core, "prefill_chunk_budget", None
+        )
+        if config.step_composer == "mixed_budget" and callable(core_chunk_fn):
+            budget = self._budget
+            chunk_fn = core_chunk_fn
+
+            def _mixed_chunk_budget(batch: int) -> int:
+                return int(chunk_fn(batch, batch, budget))
+
+            mixed_chunk_cb = _mixed_chunk_budget
         self._gate = (
             AdmissionGate(
                 config,
@@ -288,10 +303,12 @@ class NativeScheduler:
                 max_running=self._max_running,
                 block_size=kv.block_size,
                 clock=clock,
+                mixed_chunk_budget=mixed_chunk_cb,
             )
             if config.slo_admission
             else None
         )
+        kv.set_promote_observer(self._observe_promote)
 
     # -- properties matching Scheduler -----------------------------------------------------
 
@@ -300,8 +317,26 @@ class NativeScheduler:
         return self._max_running
 
     def observe_step(self, *, decode_batch: int, prefill_tokens: int, step_ms: float) -> None:
-        """Accept step timing observations to match :meth:`Scheduler.observe_step`."""
-        del decode_batch, prefill_tokens, step_ms
+        """Forward a synchronized step duration to the native composer when available."""
+        observe_fn: Callable[[int, int, float], None] | None = getattr(
+            self._core, "observe_step", None
+        )
+        if callable(observe_fn):
+            observe_fn(int(decode_batch), int(prefill_tokens), float(step_ms))
+
+    def _observe_promote(
+        self,
+        tier: Literal["ram", "ssd"],
+        nbytes: int,
+        busy_seconds: float,
+        total_seconds: float,
+    ) -> None:
+        self._latency.observe_transfer(
+            tier,
+            nbytes,
+            busy_seconds=busy_seconds,
+            total_seconds=total_seconds,
+        )
 
     @property
     def max_in_flight(self) -> int:
@@ -372,9 +407,15 @@ class NativeScheduler:
         live = Request.from_tokenized(
             request, arrival=self._clock(), deadline=deadline, waited=waited
         )
+        if live.ttft_target is None and self._config.default_ttft_slo_ms is not None:
+            live.ttft_target = live.arrival - waited + self._config.default_ttft_slo_ms / 1000.0
         parent = self._meta.get(blocked_on) if blocked_on is not None else None
-        if self._gate is not None:
-            self._pass_gate(self._gate, request, live, may_refuse, blocked_on is not None, waited)
+        if self._gate is not None or (
+            self._config.policy == "slo_slack" and self._latency.prefill_samples
+        ):
+            self._evaluate_admission(
+                request, live, may_refuse=may_refuse, sibling=blocked_on is not None, waited=waited
+            )
         if parent is not None and parent.is_prefilling:
             self._blocked.setdefault(parent.request_id, []).append(request)
             self._meta[rid] = live
@@ -386,23 +427,40 @@ class NativeScheduler:
                 self._gate.ended(rid, observe=False)
             raise
 
-    def _pass_gate(
+    def _evaluate_admission(
         self,
-        gate: AdmissionGate,
         request: TokenizedRequest,
         live: Request,
+        *,
         may_refuse: bool,
         sibling: bool,
         waited: float,
     ) -> None:
+        promote_ram_bytes = 0
+        promote_ssd_bytes = 0
         if sibling:
             tail = min(live.prompt_length, self._kv.block_size)
             own = PrefillWork.between(live.prompt_length - tail, live.prompt_length)
         else:
             cached = 0
             if live.prefix_cache:
-                cached = self._kv.cached_prefix_tokens(live.prompt, live.cache_salt)
+                lookup = self._kv.cached_prefix_lookup(live.prompt, live.cache_salt)
+                cached = lookup.total_tokens
+                promote_ram_bytes = lookup.ram_bytes
+                promote_ssd_bytes = lookup.disk_bytes
             own = PrefillWork.between(cached, live.prompt_length)
+        prefill_s = self._latency.prefill_seconds(own)
+        live.prefill_seconds = (
+            None
+            if prefill_s is None
+            else prefill_s
+            + self._latency.promote_seconds(
+                ram_bytes=promote_ram_bytes, ssd_bytes=promote_ssd_bytes
+            )
+        )
+        gate = self._gate
+        if gate is None:
+            return
         snap = self._core.snapshot()
         usable = self._kv.usable_counts
         load = gate.load(
@@ -421,6 +479,8 @@ class NativeScheduler:
             ),
             pool_tokens=min(usable, default=0) * self._kv.block_size,
             waited=waited,
+            promote_ram_bytes=promote_ram_bytes,
+            promote_ssd_bytes=promote_ssd_bytes,
         )
         gate.admit(
             live.request_id,
@@ -453,6 +513,10 @@ class NativeScheduler:
                 max_tok = self._kv.max_tokens_per_request
         now_us = int(live.arrival * 1_000_000)
         toks_arr = np.asarray(request.prompt_token_ids, dtype=np.uint32)
+        ttft_target_us = int(live.ttft_target * 1_000_000) if live.ttft_target is not None else None
+        est_prefill_us = (
+            int(live.prefill_seconds * 1_000_000) if live.prefill_seconds is not None else None
+        )
         try:
             self._core.add_request(
                 str(rid),
@@ -466,6 +530,9 @@ class NativeScheduler:
                 bool(params.ignore_eos),
                 params.min_tokens,
                 list(params.stop_token_ids),
+                request.tbt_slo_ms,
+                ttft_target_us,
+                est_prefill_us,
             )
         except (ValueError, RuntimeError) as exc:
             if "waiting queue is full" in str(exc) or "max_waiting" in str(exc):
@@ -582,6 +649,19 @@ class NativeScheduler:
     def schedule(self, lookahead: Mapping[RequestId, int] | None = None) -> StepInput | None:
         la = {str(k): int(v) for k, v in lookahead.items() if v > 0} if lookahead else None
         plan = self._core.schedule_step(self._now_us(), la, self._table_rows)
+        take_preempted: Callable[[], list[tuple[str, int]]] | None = getattr(
+            self._core, "take_preempted", None
+        )
+        if callable(take_preempted):
+            for rid_str, target in take_preempted():
+                rid = RequestId(rid_str)
+                meta = self._meta.get(rid)
+                if meta is not None:
+                    meta.row = -1
+                    meta.computed = 0
+                    meta.pending = None
+                if self._gate is not None:
+                    self._gate.backlog.start(rid, left=PrefillWork.between(0, int(target)))
         self._drain_native_events(self._core.take_events())
         if plan is None:
             return None

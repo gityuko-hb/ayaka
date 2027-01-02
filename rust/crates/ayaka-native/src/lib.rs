@@ -878,7 +878,10 @@ impl NativeSchedulerCore {
         cache_salt = None,
         ignore_eos = false,
         min_tokens = 0,
-        stop_token_ids = None
+        stop_token_ids = None,
+        tbt_slo_ms = None,
+        ttft_target_us = None,
+        est_prefill_us = None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn add_request(
@@ -895,6 +898,9 @@ impl NativeSchedulerCore {
         ignore_eos: bool,
         min_tokens: u32,
         stop_token_ids: Option<Vec<u32>>,
+        tbt_slo_ms: Option<f64>,
+        ttft_target_us: Option<i64>,
+        est_prefill_us: Option<i64>,
     ) -> PyResult<()> {
         let tok_vec: Vec<u32> = tokens.as_array().iter().copied().collect();
         py.allow_threads(|| {
@@ -905,6 +911,9 @@ impl NativeSchedulerCore {
                 priority,
                 arrival_us,
                 deadline_us,
+                tbt_slo_ms,
+                ttft_target_us,
+                est_prefill_us,
                 prefix_cache,
                 cache_salt,
                 ignore_eos,
@@ -914,6 +923,26 @@ impl NativeSchedulerCore {
         })
         .map_err(to_py_err)?;
         Ok(())
+    }
+
+    fn observe_step(&mut self, decode_batch: usize, prefill_tokens: u32, step_ms: f64) {
+        self.inner
+            .composer_mut()
+            .observe(decode_batch, prefill_tokens, step_ms);
+    }
+
+    fn prefill_chunk_budget(
+        &self,
+        decode_batch: usize,
+        decode_rows: u32,
+        total_budget: u32,
+    ) -> u32 {
+        self.inner
+            .prefill_chunk_budget(decode_batch, decode_rows, total_budget)
+    }
+
+    fn take_preempted(&mut self) -> Vec<(String, u32)> {
+        self.inner.take_preempted()
     }
 
     fn abort(&mut self, py: Python<'_>, request_id: &str) -> bool {

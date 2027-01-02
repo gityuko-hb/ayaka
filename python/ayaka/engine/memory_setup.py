@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from ayaka.kvcache.storage.pool import KVPool
     from ayaka.memory.expert_pool import PagedExpertPool
     from ayaka.ops.backend import OpsBackend
+    from ayaka.scheduler.roofline import OnlineRooflineSwitcher
 
 __all__ = [
     "WeightOffloadHandles",
@@ -41,6 +42,8 @@ class WeightOffloadHandles:
     paged_expert_pool: PagedExpertPool | None = None
     paged_moe_layers: int = 0
     split_mlp_layers: int = 0
+    roofline_switcher: OnlineRooflineSwitcher | None = None
+    spilled_mlp_bytes: int = 0
 
 
 def configure_host_kv(
@@ -135,6 +138,8 @@ def configure_weight_offload(
     paged_pool: PagedExpertPool | None = None
     paged_moe_layers = 0
     split_mlp_layers = 0
+    roofline_switcher: OnlineRooflineSwitcher | None = None
+    spilled_mlp_bytes = 0
 
     if host_cfg.paged_expert_slots > 0:
         from ayaka.layers.ffn.moe import MoEBlock, link_expert_hints
@@ -317,6 +322,10 @@ def configure_weight_offload(
             inner = mlp.down_proj.in_features
             vram_ch = round(inner * host_cfg.mlp_vram_fraction)
             vram_ch = max(0, min(inner, vram_ch))
+            host_ch = inner - vram_ch
+            spilled_mlp_bytes += (
+                3 * host_ch * mlp.down_proj.out_features * mlp.down_proj.weight.element_size()
+            )
             split = SplitGatedMLP.from_gated_mlp(
                 mlp,
                 vram_channels=vram_ch,
@@ -329,6 +338,7 @@ def configure_weight_offload(
             split_mlp_layers += 1
 
         if split_mlp_layers > 0:
+            roofline_switcher = switcher
             _LOG.info(
                 "SplitGatedMLP enabled on %d dense layer(s) (vram_fraction=%.2f, chunks=%d)",
                 split_mlp_layers,
@@ -340,4 +350,6 @@ def configure_weight_offload(
         paged_expert_pool=paged_pool,
         paged_moe_layers=paged_moe_layers,
         split_mlp_layers=split_mlp_layers,
+        roofline_switcher=roofline_switcher,
+        spilled_mlp_bytes=spilled_mlp_bytes,
     )

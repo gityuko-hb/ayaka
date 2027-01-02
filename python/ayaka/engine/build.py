@@ -1283,12 +1283,7 @@ def build_engine(
             and kv.host_store is None
             and kv.disk_prefix is None
             and config.scheduler.max_in_flight == 1
-            # Its queue knows neither first-token targets nor the measured prefill speed,
-            # its core does not report preemptions back to the admission gate, and it does
-            # not yet take live MixedBudgetComposer observations or per-request tbt_slo_ms.
-            and config.scheduler.policy != "slo_slack"
-            and not config.scheduler.slo_admission
-            and config.scheduler.step_composer != "mixed_budget"
+            and config.scheduler.policy != "cache_aware"
             and not any(
                 kv.loop_share_source(i) is not None or kv.coupled_group(i) is not None
                 for i in range(len(kv.groups))
@@ -1315,7 +1310,7 @@ def build_engine(
                 logger.info(
                     "scheduler backend 'rust' requested, falling back to python "
                     "(requires text-only standard KV without speculative/recurrent/sealkv/host_kv/"
-                    "multi-in-flight/slo_slack/mixed_budget)"
+                    "multi-in-flight/cache_aware)"
                 )
             scheduler = Scheduler(
                 config.scheduler,
@@ -1323,6 +1318,19 @@ def build_engine(
                 max_model_len=context,
                 max_chunk_tokens=engine_plan.chunk_tokens,
                 eos_token_ids=service.eos_token_ids,
+            )
+        if offload.roofline_switcher is not None and offload.spilled_mlp_bytes > 0:
+            from ayaka.scheduler.roofline import SpilledSegment
+
+            segment = SpilledSegment(
+                nbytes=offload.spilled_mlp_bytes,
+                bits=16.0,
+                num_sync_points=max(1, offload.split_mlp_layers),
+            )
+            scheduler.latency.attach_roofline(
+                offload.roofline_switcher,
+                decode_segment=segment,
+                prefill_segment=segment,
             )
         max_rows = ModelRunner.required_rows(
             token_budget=scheduler.token_budget,

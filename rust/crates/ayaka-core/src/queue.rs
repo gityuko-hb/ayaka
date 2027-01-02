@@ -104,6 +104,19 @@ impl DaryQueue {
         prompt_len: u32,
         deadline_us: Option<i64>,
     ) -> Result<(), CoreError> {
+        self.push_with_slo(req, priority, prompt_len, deadline_us, None, None)
+    }
+
+    /// Push a waiting request with optional TTFT target and measured prefill estimate.
+    pub fn push_with_slo(
+        &mut self,
+        req: ReqKey,
+        priority: i32,
+        prompt_len: u32,
+        deadline_us: Option<i64>,
+        ttft_target_us: Option<i64>,
+        est_prefill_us: Option<i64>,
+    ) -> Result<(), CoreError> {
         if self.live.contains_key(&req) {
             return Err(CoreError::Engine(format!(
                 "request {req:?} is already queued"
@@ -111,7 +124,14 @@ impl DaryQueue {
         }
         self.counter += 1;
         let seq = self.counter;
-        let sort_key = self.compute_key(priority, prompt_len, deadline_us, seq);
+        let sort_key = self.compute_key(
+            priority,
+            prompt_len,
+            deadline_us,
+            ttft_target_us,
+            est_prefill_us,
+            seq,
+        );
         self.live.insert(
             req,
             LiveEntry {
@@ -165,6 +185,8 @@ impl DaryQueue {
         priority: i32,
         prompt_len: u32,
         deadline_us: Option<i64>,
+        ttft_target_us: Option<i64>,
+        est_prefill_us: Option<i64>,
         seq: u64,
     ) -> QueueKey {
         match self.policy {
@@ -182,13 +204,21 @@ impl DaryQueue {
             },
             QueuePolicy::SloSlack => {
                 let lane = -priority;
-                match deadline_us {
-                    Some(dl) => {
-                        let est_prefill = i64::from(prompt_len) * DEFAULT_PREFILL_US_PER_TOKEN;
+                let due_us = match (ttft_target_us, deadline_us) {
+                    (Some(t), Some(d)) => Some(t.min(d)),
+                    (Some(t), None) => Some(t),
+                    (None, Some(d)) => Some(d),
+                    (None, None) => None,
+                };
+                match due_us {
+                    Some(due) => {
+                        let est_prefill = est_prefill_us.unwrap_or_else(|| {
+                            i64::from(prompt_len) * DEFAULT_PREFILL_US_PER_TOKEN
+                        });
                         QueueKey {
                             lane,
                             tier: 0,
-                            metric: dl - est_prefill,
+                            metric: due - est_prefill,
                             seq,
                         }
                     }

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Literal
 
 from ayaka.core.errors import OverloadedError
 from ayaka.utils.validation import require_number
@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 
     from ayaka.configs.scheduler import SchedulerConfig
     from ayaka.core.types import RequestId
+    from ayaka.scheduler.roofline import OnlineRooflineSwitcher, SpilledSegment
 
 __all__ = [
     "AdmissionGate",
@@ -37,9 +38,21 @@ __all__ = [
     "PrefillWork",
     "SloAdmissionDecision",
     "SloAdmissionPolicy",
+    "TransferRates",
+    "TransferTier",
     "compute_deadline_mlu",
     "ends_needed",
 ]
+
+#: KV transfer tier tracked by :class:`OnlineLatencyModel`.
+type TransferTier = Literal["ram", "ssd", "net"]
+
+#: Conservative fallback transfer rates (bytes/s) used before the first tier observation.
+_DEFAULT_TRANSFER_BPS: Final[dict[str, float]] = {
+    "ram": 8e9,
+    "ssd": 1.2e9,
+    "net": 1.0e9,
+}
 
 #: A prefill of fewer tokens says more about the fixed cost of a step than about its speed.
 _MIN_PREFILL_TOKENS: Final = 64
@@ -82,6 +95,26 @@ class PrefillWork:
         return PrefillWork(self.tokens - other.tokens, self.squares - other.squares)
 
 
+@dataclass(frozen=True, slots=True)
+class TransferRates:
+    """Two-chain EWMA transfer throughput estimate for one KV tier.
+
+    ``wire_bps`` tracks pure transfer busy-time rate (excluding queueing);
+    ``effective_bps`` tracks end-to-end throughput including queueing and staging wait.
+    """
+
+    wire_bps: float | None = None
+    effective_bps: float | None = None
+    samples: int = 0
+
+
+@dataclass(slots=True)
+class _TransferState:
+    wire_bps: float | None = None
+    effective_bps: float | None = None
+    samples: int = 0
+
+
 class OnlineLatencyModel:
     """Running estimates of the prefill time per token, of a decode step and of a whole request.
 
@@ -105,6 +138,14 @@ class OnlineLatencyModel:
         self._decode_seconds: float | None = None
         self._samples = 0
         self._service_seconds: float | None = None
+        self._transfers: dict[str, _TransferState] = {
+            "ram": _TransferState(),
+            "ssd": _TransferState(),
+            "net": _TransferState(),
+        }
+        self._roofline: OnlineRooflineSwitcher | None = None
+        self._roofline_decode: SpilledSegment | None = None
+        self._roofline_prefill: SpilledSegment | None = None
 
     @property
     def prefill_samples(self) -> int:
@@ -172,6 +213,108 @@ class OnlineLatencyModel:
         if not (0.0 <= seconds < math.inf):
             return
         self._service_seconds = self._average(self._service_seconds, seconds)
+
+    def observe_transfer(
+        self,
+        tier: TransferTier,
+        nbytes: int,
+        *,
+        busy_seconds: float,
+        total_seconds: float | None = None,
+    ) -> None:
+        """Record a KV transfer observation in both wire-busy and end-to-end EWMA chains.
+
+        Args:
+            tier: Storage or transport tier (``"ram"``, ``"ssd"``, or ``"net"``).
+            nbytes: Transferred payload size in bytes; non-positive values are ignored.
+            busy_seconds: Pure link/device busy duration in seconds.
+            total_seconds: End-to-end duration including queueing/staging; defaults to
+                ``busy_seconds`` and is clamped below by ``busy_seconds``.
+        """
+        state = self._transfers.get(tier)
+        if state is None:
+            raise ValueError(f"unknown transfer tier {tier!r}")
+        if nbytes <= 0 or not (0.0 < busy_seconds < math.inf):
+            return
+        total = busy_seconds if total_seconds is None else total_seconds
+        if not (0.0 < total < math.inf):
+            return
+        total = max(total, busy_seconds)
+        state.wire_bps = self._average(state.wire_bps, nbytes / busy_seconds)
+        state.effective_bps = self._average(state.effective_bps, nbytes / total)
+        state.samples += 1
+
+    def transfer_rates(self, tier: TransferTier) -> TransferRates:
+        """Current two-chain EWMA transfer throughput snapshot for ``tier``."""
+        state = self._transfers.get(tier)
+        if state is None:
+            raise ValueError(f"unknown transfer tier {tier!r}")
+        return TransferRates(
+            wire_bps=state.wire_bps,
+            effective_bps=state.effective_bps,
+            samples=state.samples,
+        )
+
+    def promote_seconds(
+        self,
+        *,
+        ram_bytes: int = 0,
+        ssd_bytes: int = 0,
+        net_bytes: int = 0,
+        use_effective: bool = True,
+    ) -> float:
+        """Estimated seconds to promote cached KV blocks from RAM, SSD, and network tiers."""
+        total = 0.0
+        for tier, nbytes in (("ram", ram_bytes), ("ssd", ssd_bytes), ("net", net_bytes)):
+            if nbytes <= 0:
+                continue
+            state = self._transfers[tier]
+            measured = state.effective_bps if use_effective else state.wire_bps
+            bandwidth = _DEFAULT_TRANSFER_BPS[tier] if measured is None else measured
+            total += nbytes / bandwidth
+        return total
+
+    def attach_roofline(
+        self,
+        switcher: OnlineRooflineSwitcher | None,
+        *,
+        decode_segment: SpilledSegment | None = None,
+        prefill_segment: SpilledSegment | None = None,
+    ) -> None:
+        """Attach an :class:`~ayaka.scheduler.roofline.OnlineRooflineSwitcher` for spilled weights.
+
+        Pass ``None`` to detach. Predictions query the switcher's current EMA profile without
+        mutating its decode hysteresis state.
+        """
+        self._roofline = switcher
+        self._roofline_decode = decode_segment
+        self._roofline_prefill = prefill_segment
+
+    def roofline_decode_floor_seconds(self, *, effective_rows: int = 1) -> float:
+        """Lower bound on one decode step from spilled-weight offload, or ``0.0`` if unattached."""
+        if (
+            self._roofline is None
+            or self._roofline_decode is None
+            or self._roofline_decode.nbytes <= 0
+        ):
+            return 0.0
+        decision = self._roofline.decide(
+            self._roofline_decode, effective_rows=max(1, effective_rows), is_prefill=True
+        )
+        return min(decision.est_cpu_s, decision.est_stream_s, decision.est_hybrid_s)
+
+    def roofline_prefill_step_floor_seconds(self, *, effective_rows: int = 1) -> float:
+        """Lower bound on one prefill step from spilled-weight streaming, or ``0.0``."""
+        if (
+            self._roofline is None
+            or self._roofline_prefill is None
+            or self._roofline_prefill.nbytes <= 0
+        ):
+            return 0.0
+        decision = self._roofline.decide(
+            self._roofline_prefill, effective_rows=max(1, effective_rows), is_prefill=True
+        )
+        return decision.est_stream_s
 
     def _average(self, previous: float | None, sample: float) -> float:
         return sample if previous is None else previous + self._alpha * (sample - previous)
@@ -268,6 +411,9 @@ class Load:
         ends_needed: How many running requests must end before it gets a place and KV.
         kv_utilization: Share of the KV that requests hold, in ``[0, 1]``.
         waited: Seconds since its caller sent it: the engine takes requests between two steps.
+        promote_ram_bytes: Cached prefix bytes that must be promoted from host RAM before prefill.
+        promote_ssd_bytes: Cached prefix bytes that must be restored from local SSD before prefill.
+        promote_net_bytes: Cached prefix bytes that must be transferred over the network fabric.
     """
 
     own: PrefillWork
@@ -280,6 +426,9 @@ class Load:
     ends_needed: int = 0
     kv_utilization: float = 0.0
     waited: float = 0.0
+    promote_ram_bytes: int = 0
+    promote_ssd_bytes: int = 0
+    promote_net_bytes: int = 0
 
 
 def compute_deadline_mlu(predicted_seconds: float, target_seconds: float) -> float:
@@ -422,8 +571,15 @@ class SloAdmissionPolicy:
             spare = until * budget - load.waiting.tokens - load.own.tokens
             share = min(1.0, spare / load.behind.tokens)
             own += share * (latency.prefill_seconds(load.behind) or 0.0)
+        prefill_floor = latency.roofline_prefill_step_floor_seconds(effective_rows=budget)
+        if prefill_floor > 0.0:
+            ahead = max(ahead, (begun + before) * prefill_floor)
+            own = max(own, (until - before) * prefill_floor)
         if load.decoding:
-            step = latency.decode_step_seconds or 0.0
+            step = max(
+                latency.decode_step_seconds or 0.0,
+                latency.roofline_decode_floor_seconds(effective_rows=max(1, load.running)),
+            )
             if mixed_budget_active:
                 ahead += (begun + before) * step
                 own += (until - before) * step
@@ -432,6 +588,11 @@ class SloAdmissionPolicy:
                 decodes_ahead = (begun + before) // every
                 ahead += decodes_ahead * step
                 own += ((begun + until) // every - decodes_ahead) * step
+        own += latency.promote_seconds(
+            ram_bytes=load.promote_ram_bytes,
+            ssd_bytes=load.promote_ssd_bytes,
+            net_bytes=load.promote_net_bytes,
+        )
         ends = load.ends_needed
         if no_mixed_headroom and ends == 0:
             ends = 1
@@ -528,6 +689,9 @@ class AdmissionGate:
         kv_utilization: float,
         pool_tokens: int,
         waited: float = 0.0,
+        promote_ram_bytes: int = 0,
+        promote_ssd_bytes: int = 0,
+        promote_net_bytes: int = 0,
     ) -> Load:
         """What a request of ``priority`` finds in front of it.
 
@@ -557,6 +721,9 @@ class AdmissionGate:
             ),
             kv_utilization=kv_utilization,
             waited=waited,
+            promote_ram_bytes=promote_ram_bytes,
+            promote_ssd_bytes=promote_ssd_bytes,
+            promote_net_bytes=promote_net_bytes,
         )
 
     def admit(

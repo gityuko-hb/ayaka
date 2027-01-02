@@ -44,7 +44,13 @@ if TYPE_CHECKING:
     from ayaka.kvcache.flashcore import FlashCorePager, FlashCoreStats, LookaheadSchedule
     from ayaka.kvcache.host_store import HostKVStats, HostKVStore, LayerPromoteHandle
     from ayaka.kvcache.inflight import InFlightPrefixTracker
-    from ayaka.kvcache.manager import KVCacheManager, KVCacheStats, PrefixTierStats
+    from ayaka.kvcache.manager import (
+        KVCacheManager,
+        KVCacheStats,
+        PrefixLookup,
+        PrefixTierStats,
+        PromoteObserver,
+    )
     from ayaka.kvcache.prefix.base import PrefixCache, PrefixMatch
     from ayaka.kvcache.prefix.hash_cache import HashPrefixCache
     from ayaka.kvcache.pressure import PressureLevel, PressureThresholds, evaluate_pressure
@@ -240,10 +246,12 @@ __all__ = [
     "PendingGDNCommit",
     "PrefixBackend",
     "PrefixCache",
+    "PrefixLookup",
     "PrefixMatch",
     "PrefixTierStats",
     "PressureLevel",
     "PressureThresholds",
+    "PromoteObserver",
     "PythonBlockLedgerBackend",
     "PythonPrefixBackend",
     "RawHostCodec",
@@ -344,7 +352,13 @@ _EXPORTS = {
     "flashcore": ("FlashCorePager", "FlashCoreStats", "LookaheadSchedule"),
     "host_store": ("HostKVStats", "HostKVStore", "LayerPromoteHandle"),
     "inflight": ("InFlightPrefixTracker",),
-    "manager": ("KVCacheManager", "KVCacheStats", "PrefixTierStats"),
+    "manager": (
+        "KVCacheManager",
+        "KVCacheStats",
+        "PrefixLookup",
+        "PrefixTierStats",
+        "PromoteObserver",
+    ),
     "prefix.base": ("PrefixCache", "PrefixMatch"),
     "prefix.hash_cache": ("HashPrefixCache",),
     "pressure": ("PressureLevel", "PressureThresholds", "evaluate_pressure"),
