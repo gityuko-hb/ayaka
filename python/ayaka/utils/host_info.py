@@ -19,9 +19,10 @@ safe to call before the fork boundary.
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 __all__ = [
@@ -39,6 +40,8 @@ __all__ = [
 
 _MEMINFO = Path("/proc/meminfo")
 _PRESSURE_MEMORY = Path("/proc/pressure/memory")
+_PROC_SELF_CGROUP = Path("/proc/self/cgroup")
+_BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 _CGROUP_V2 = Path("/sys/fs/cgroup")
 _CGROUP_V1_MEM = Path("/sys/fs/cgroup/memory")
 _NUMA_BASE = Path("/sys/devices/system/node")
@@ -57,11 +60,42 @@ class CgroupMemory:
     ``flavour`` names which hierarchy answered, because an operator debugging a
     limit needs to know whether ``memory.max`` or ``memory.limit_in_bytes`` was
     the file that produced it.
+
+    Attributes:
+        limit_bytes: Tightest finite memory limit along this cgroup's ancestor chain.
+        current_bytes: Memory charged to the cgroup that sets that limit, which includes what
+            its other members use; without a limit, to this process's own cgroup.
+        flavour: ``"cgroup-v2"``, ``"cgroup-v1"``, or ``"no-cgroup"``.
+        inactive_file_bytes: Reclaimable ``inactive_file`` page cache in ``current_bytes``.
+        scope_key: Deterministic BLAKE2b key identifying ``(boot_id, flavour, dev, inode)`` of
+            the cgroup that leaves the least room, or ``""`` when unavailable.
+        least_room_bytes: The least room any cgroup of the chain leaves, each judged by its own
+            limit and its own usage. ``None`` takes it from the fields above.
     """
 
     limit_bytes: int | None = None
     current_bytes: int | None = None
     flavour: str = "no-cgroup"
+    inactive_file_bytes: int = 0
+    scope_key: str = ""
+    least_room_bytes: int | None = field(default=None, compare=False)
+
+    @property
+    def working_set_bytes(self) -> int | None:
+        """Charged usage minus reclaimable ``inactive_file`` pages."""
+        if self.current_bytes is None:
+            return None
+        return max(0, self.current_bytes - self.inactive_file_bytes)
+
+    @property
+    def headroom_bytes(self) -> int | None:
+        """What can still be allocated under every limit, ``inactive_file`` counted as free."""
+        if self.least_room_bytes is not None:
+            return self.least_room_bytes
+        if self.limit_bytes is None:
+            return None
+        working = self.working_set_bytes
+        return self.limit_bytes if working is None else max(0, self.limit_bytes - working)
 
 
 def _read_int(path: Path) -> int | None:
@@ -149,34 +183,155 @@ def host_available_bytes() -> int | None:
     return None if win is None else win[1]
 
 
+def _read_cgroup_stat(stat_path: Path) -> dict[str, int]:
+    values: dict[str, int] = {}
+    try:
+        lines = stat_path.read_text(encoding="ascii").splitlines()
+    except OSError:
+        return values
+    for line in lines:
+        key, _, rest = line.partition(" ")
+        text = rest.strip()
+        if key and text.isdigit():
+            values[key] = int(text)
+    return values
+
+
+def _cgroup_v2_leaf() -> Path:
+    """Resolve this process's cgroup v2 directory under ``_CGROUP_V2``."""
+    try:
+        lines = _PROC_SELF_CGROUP.read_text(encoding="ascii").splitlines()
+    except OSError:
+        return _CGROUP_V2
+    for line in lines:
+        hierarchy, _, rest = line.partition(":")
+        controllers, _, rel = rest.partition(":")
+        if hierarchy == "0" and controllers == "":
+            rel_clean = rel.strip().lstrip("/")
+            if not rel_clean:
+                return _CGROUP_V2
+            candidate = (_CGROUP_V2 / rel_clean).resolve()
+            root = _CGROUP_V2.resolve()
+            try:
+                candidate.relative_to(root)
+            except ValueError:
+                return _CGROUP_V2
+            if candidate.is_dir():
+                return candidate
+            return _CGROUP_V2
+    return _CGROUP_V2
+
+
+def _cgroup_v2_ancestors(leaf: Path) -> tuple[Path, ...]:
+    """Return ``(leaf, ..., _CGROUP_V2)`` from innermost to root."""
+    root = _CGROUP_V2.resolve()
+    cur = leaf.resolve()
+    chain: list[Path] = []
+    while True:
+        chain.append(cur)
+        if cur == root or cur.parent == cur:
+            break
+        try:
+            cur.parent.relative_to(root)
+        except ValueError:
+            break
+        cur = cur.parent
+    return tuple(chain)
+
+
+def _compute_scope_key(flavour: str, directory: Path) -> str:
+    """Compute ``blake2b(boot_id, flavour, dev, inode)`` for shared-budget coordination."""
+    try:
+        boot_id = _BOOT_ID.read_text(encoding="ascii").strip()
+        if not boot_id:
+            return ""
+        st = directory.stat()
+    except OSError:
+        return ""
+    payload = f"{boot_id}:{flavour}:{st.st_dev}:{st.st_ino}".encode("ascii", errors="replace")
+    return hashlib.blake2b(payload, digest_size=16).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class _CgroupScope:
+    """One cgroup v2 directory with a limit or a usage, and the page cache it is charged for."""
+
+    directory: Path
+    limit: int | None
+    current: int | None
+    inactive_file: int
+    active_file: int
+
+    def room(self, *, active: bool = False) -> int | None:
+        """Bytes below the limit, page cache that can be dropped not counted as used."""
+        if self.limit is None or self.current is None:
+            return self.limit
+        cache = self.inactive_file + (self.active_file if active else 0)
+        return max(0, self.limit - max(0, self.current - cache))
+
+
+def _cgroup_v2_scopes() -> tuple[_CgroupScope, ...]:
+    """The cgroups of this process that account memory, innermost first."""
+    scopes: list[_CgroupScope] = []
+    for directory in _cgroup_v2_ancestors(_cgroup_v2_leaf()):
+        limit = _read_int(directory / "memory.max")
+        current = _read_int(directory / "memory.current")
+        if limit is None and current is None:
+            continue
+        stat = _read_cgroup_stat(directory / "memory.stat")
+        if current is None and scopes:  # no usage of its own to read: at least what we use
+            inner = scopes[-1]
+            current, stat = (
+                inner.current,
+                {"inactive_file": inner.inactive_file, "active_file": inner.active_file},
+            )
+        scopes.append(
+            _CgroupScope(
+                directory,
+                limit,
+                current,
+                inactive_file=stat.get("inactive_file", 0),
+                active_file=stat.get("active_file", 0),
+            )
+        )
+    return tuple(scopes)
+
+
 def cgroup_memory() -> CgroupMemory:
-    """``(limit, current, flavour)`` from cgroup v2, falling back to v1."""
-    limit = _read_int(_CGROUP_V2 / "memory.max")
-    current = _read_int(_CGROUP_V2 / "memory.current")
-    if limit is not None or current is not None:
-        return CgroupMemory(limit, current, "cgroup-v2")
+    """Read cgroup v2 up to its root, falling back to cgroup v1.
+
+    Every ancestor limits this process too, and is charged for all its members. So the room left
+    is judged for each of them by its own numbers, and the least of them counts.
+    """
+    scopes = _cgroup_v2_scopes()
+    if scopes:
+        limited = [scope for scope in scopes if scope.limit is not None]
+        tightest = min(limited, key=lambda scope: scope.limit or 0, default=scopes[0])
+        fullest = min(limited, key=lambda scope: scope.room() or 0, default=scopes[0])
+        return CgroupMemory(
+            limit_bytes=tightest.limit,
+            current_bytes=tightest.current,
+            flavour="cgroup-v2",
+            inactive_file_bytes=tightest.inactive_file,
+            scope_key=_compute_scope_key("cgroup-v2", fullest.directory),
+            least_room_bytes=fullest.room(),
+        )
+
     limit = _read_int(_CGROUP_V1_MEM / "memory.limit_in_bytes")
     current = _read_int(_CGROUP_V1_MEM / "memory.usage_in_bytes")
     if limit is not None and limit >= _CGROUP_UNLIMITED:
         limit = None
     if limit is not None or current is not None:
-        return CgroupMemory(limit, current, "cgroup-v1")
+        v1_stat = _read_cgroup_stat(_CGROUP_V1_MEM / "memory.stat")
+        v1_inactive = v1_stat.get("total_inactive_file", v1_stat.get("inactive_file", 0))
+        return CgroupMemory(
+            limit_bytes=limit,
+            current_bytes=current,
+            flavour="cgroup-v1",
+            inactive_file_bytes=v1_inactive,
+            scope_key=_compute_scope_key("cgroup-v1", _CGROUP_V1_MEM),
+        )
     return CgroupMemory()
-
-
-def _cgroup_page_cache_bytes(flavour: str) -> int:
-    """File pages the container is charged for, which the kernel drops before it kills anything."""
-    path = (_CGROUP_V1_MEM if flavour == "cgroup-v1" else _CGROUP_V2) / "memory.stat"
-    try:
-        lines = path.read_text(encoding="ascii").splitlines()
-    except OSError:
-        return 0
-    total = 0
-    for line in lines:
-        key, _, value = line.partition(" ")
-        if key in ("inactive_file", "active_file") and value.strip().isdigit():
-            total += int(value)
-    return total
 
 
 def host_headroom_bytes() -> int | None:
@@ -186,10 +341,15 @@ def host_headroom_bytes() -> int | None:
     as room here, as they do in ``MemAvailable``. ``None`` when the host does not say.
     """
     rooms = [host_available_bytes()]
-    group = cgroup_memory()
-    if group.limit_bytes is not None and group.current_bytes is not None:
-        held = max(0, group.current_bytes - _cgroup_page_cache_bytes(group.flavour))
-        rooms.append(max(0, group.limit_bytes - held))
+    scopes = _cgroup_v2_scopes()
+    if scopes:
+        rooms += [scope.room(active=True) for scope in scopes if scope.current is not None]
+    else:
+        group = cgroup_memory()
+        if group.limit_bytes is not None and group.current_bytes is not None:
+            stat = _read_cgroup_stat(_CGROUP_V1_MEM / "memory.stat")
+            cache = stat.get("inactive_file", 0) + stat.get("active_file", 0)
+            rooms.append(max(0, group.limit_bytes - max(0, group.current_bytes - cache)))
     known = [room for room in rooms if room is not None]
     return min(known) if known else None
 

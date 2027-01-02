@@ -34,6 +34,12 @@ if TYPE_CHECKING:
     from ayaka.memory.expert_pool import ExpertPool, PagedExpertPool, PagedExpertStats
     from ayaka.memory.host_policy import HostMemoryPlan, plan_host_memory
     from ayaka.memory.host_probe import PinningProbeResult, probe_host_pinning
+    from ayaka.memory.pinned_ring import (
+        DEFAULT_PIN_SEGMENT_BYTES,
+        FreeSpanSet,
+        PinnedAllocation,
+        ZeroBouncePinnedRing,
+    )
     from ayaka.memory.placement import (
         SLICE_ALIGNMENT,
         PlacementLimits,
@@ -50,6 +56,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "BUDGET_OWNERS",
+    "DEFAULT_PIN_SEGMENT_BYTES",
     "SLICE_ALIGNMENT",
     "WORKSPACE_ALIGNMENT",
     "BudgetInputs",
@@ -60,11 +67,13 @@ __all__ = [
     "ExpertPool",
     "ExpertSlabLayout",
     "ExpertWeightFormat",
+    "FreeSpanSet",
     "HostMemoryPlan",
     "KVCost",
     "MemoryBudget",
     "PagedExpertPool",
     "PagedExpertStats",
+    "PinnedAllocation",
     "PinningProbeResult",
     "PlacementLimits",
     "StagingPlan",
@@ -75,6 +84,7 @@ __all__ = [
     "WeightTier",
     "WeightUnit",
     "Workspace",
+    "ZeroBouncePinnedRing",
     "compute_expert_slab_layout",
     "expert_weight_format_from_dtype",
     "expert_weight_format_from_quant",
@@ -106,6 +116,12 @@ _EXPORTS = {
     "expert_pool": ("ExpertPool", "PagedExpertPool", "PagedExpertStats"),
     "host_policy": ("HostMemoryPlan", "plan_host_memory"),
     "host_probe": ("PinningProbeResult", "probe_host_pinning"),
+    "pinned_ring": (
+        "DEFAULT_PIN_SEGMENT_BYTES",
+        "FreeSpanSet",
+        "PinnedAllocation",
+        "ZeroBouncePinnedRing",
+    ),
     "placement": (
         "SLICE_ALIGNMENT",
         "PlacementLimits",
