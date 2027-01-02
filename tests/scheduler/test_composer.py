@@ -288,7 +288,7 @@ def test_scheduler_config_selects_mixed_budget_composer_and_honors_tbt_slo_ms() 
 def _costs(**milliseconds: float) -> StepCosts:
     """Measured sizes: ``d2=10`` is a decode step of 2 rows, ``m8=12`` a shared one of 8 rows."""
     costs = StepCosts()
-    for name, value in milliseconds.items():
+    for name, value in (*milliseconds.items(), *milliseconds.items()):  # the first is not trusted
         rows = int(name[1:])
         if name[0] == "d":
             costs.observe(DecodeWork(rows, 100), value / 1000.0)
@@ -338,6 +338,16 @@ def test_the_largest_measured_size_under_the_target_is_taken() -> None:
     assert _plan_second_step(_costs(**sizes), tbt_slo_ms=None).num_rows > 64 - BLOCK_SIZE
     assert _plan_second_step(_costs(**sizes), tbt_slo_ms=None, tpot_slo_ms=15.0).num_rows == 16
     assert _plan_second_step(_costs(**sizes), tbt_slo_ms=15.0, tpot_slo_ms=13.5).num_rows == 8
+
+
+@pytest.mark.unit
+def test_a_size_gets_a_second_chance() -> None:
+    """Its first step may have captured a graph, and then says nothing about the next."""
+    costs = _costs(d1=10.0, m2=12.0, m4=12.0)
+    costs.observe(DecodeWork(1, 100), 0.300, prompt_tokens=7)
+    assert _plan_second_step(costs, tbt_slo_ms=15.0).num_rows == 8
+    costs.observe(DecodeWork(1, 100), 0.290, prompt_tokens=7)
+    assert _plan_second_step(costs, tbt_slo_ms=15.0).num_rows == 4
 
 
 @pytest.mark.unit

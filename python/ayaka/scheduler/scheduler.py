@@ -43,8 +43,10 @@ sets the reason, frees the KV, releases the batch row and queues the last event.
 from __future__ import annotations
 
 import time
+from bisect import bisect_right
 from collections import deque
 from dataclasses import replace
+from itertools import accumulate
 from typing import TYPE_CHECKING, Final
 
 from ayaka.core.errors import (
@@ -378,6 +380,7 @@ class Scheduler:
                 own = PrefillWork.between(cached, live.prompt_length)
             live.prefill_seconds = self._latency.prefill_seconds(own)
             if self._gate is not None:
+                output_seconds, others_late = self._share_output_time(live)
                 self._gate.admit(
                     request_id,
                     self._gate.load(
@@ -389,6 +392,9 @@ class Scheduler:
                         kv_utilization=self._kv.utilization,
                         pool_tokens=min(self._kv.usable_counts) * self._kv.block_size,
                         waited=waited,
+                        time_left=None if live.deadline is None else live.deadline - live.arrival,
+                        output_seconds=output_seconds,
+                        others_late=others_late,
                     ),
                     priority=live.priority,
                     ttft_slo_ms=request.ttft_slo_ms,
@@ -397,6 +403,52 @@ class Scheduler:
                 )
         self._roster.add(live)
         self._queue.push(live)
+
+    def _share_output_time(self, request: Request) -> tuple[float | None, float]:
+        """What becomes of outputs without a target if ``request`` joins them.
+
+        Requests with a target go first, and the others share what is left. Returns the seconds
+        that the output of ``request`` takes then, and by how many it makes another one miss its
+        time limit that would have kept it. ``(None, 0.0)`` if ``request`` has a target or no
+        token limit, or if nothing held requests like it back lately.
+        """
+        composer = self._composer
+        share = self._latency.output_share
+        if (
+            not isinstance(composer, MixedBudgetComposer)
+            or composer.tpot_slo_ms is not None
+            or request.tbt_slo_ms is not None
+            or request.params.max_tokens is None
+            or share is None
+        ):
+            return None, 0.0
+        others = [
+            (share * other.tokens_left(self._max_model_len), other.deadline)
+            for other in self._requests.values()
+            if other.tbt_slo_ms is None
+        ]
+        before = composer.others_rate(len(others))
+        after = composer.others_rate(len(others) + 1)
+        alone = composer.others_rate(len(others) + 1, context=request.prompt_length)
+        if before is None or after is None or alone is None:
+            return None, 0.0
+        lengths = sorted(left for left, _ in others)
+        totals = (0.0, *accumulate(lengths))
+
+        def until(tokens: float) -> float:
+            """Tokens given out until the one with ``tokens`` is done: each gets one in turn."""
+            shorter = bisect_right(lengths, tokens)
+            return totals[shorter] + tokens * (len(lengths) - shorter)
+
+        own = share * request.params.max_tokens
+        late = 0.0
+        for left, deadline in others:
+            if deadline is None:
+                continue
+            time_left = deadline - request.arrival
+            if until(left) / before <= time_left:
+                late = max(late, (until(left) + min(left, own)) / after - time_left)
+        return (until(own) + own) / alone, late
 
     def abort(self, request_id: RequestId, reason: FinishReason = FinishReason.CANCELLED) -> bool:
         """End a request from outside: a cancel, or a stop the engine decided.

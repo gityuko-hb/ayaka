@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 import math
 from abc import ABCMeta
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
 
 from ayaka.core.types import ForwardMode
@@ -505,11 +505,14 @@ class MixedPace:
         tokens: Prompt tokens that go along with a step.
         seconds: What such a step takes.
         steps: Steps until the last request with a target has reached its token limit.
+        share: Share of the time lately in which there was such a request, which is what to
+            expect after those steps.
     """
 
     tokens: int
     seconds: float
     steps: int
+    share: float = 0.0
 
 
 class MixedBudgetComposer:
@@ -542,10 +545,13 @@ class MixedBudgetComposer:
 
     FLOOR: Final = 1.10
     PATIENCE: Final = 200
-    #: Share of the limit that is used. Steps of one size differ by about a percent.
-    AIM: Final = 0.99
+    #: Share of the limit that steps may use. Between two of them the engine also admits requests
+    #: and hands tokens out, and that is part of the time between tokens too.
+    AIM: Final = 0.97
     #: Prompt tokens of a step that goes to a prompt that was held back.
     OVERDUE_TOKENS: Final = 256
+    #: Seconds over which :meth:`others_rate` looks back.
+    RECENT: Final = 20.0
 
     def __init__(
         self,
@@ -579,6 +585,9 @@ class MixedBudgetComposer:
         self._prompts_first = True
         self._decoded_alone = False
         self._warned = False
+        self._others = _OthersRate(self.RECENT)
+        self._pace: MixedPace | None = None
+        self._last_limited: tuple[DecodeWork, float] | None = None
 
     @property
     def tpot_slo_ms(self) -> float | None:
@@ -623,9 +632,9 @@ class MixedBudgetComposer:
     ) -> int:
         """Rows of the largest step that decodes ``decode`` under ``limit`` with prompt tokens.
 
-        0 if there is none. With ``explore``, a size that nobody has measured is taken when all
-        below it fit, and one that was too slow when a step may take longer and it was not tried
-        for ``PATIENCE`` steps.
+        0 if there is none. With ``explore``, a size is tried once all below it fit: twice at
+        first, since the first step of a size may have to set up things that stay, and then when a
+        step may take longer and it was not tried for ``PATIENCE`` steps.
         """
         best = 0
         size = 1 << decode.rows.bit_length()
@@ -635,8 +644,9 @@ class MixedBudgetComposer:
             if cost is None:
                 return size if explore else best
             if cost > limit:
+                new = self._costs.samples(decode, prompt_tokens=tokens) < 2
                 stale = self._costs.age(decode, prompt_tokens=tokens) >= self.PATIENCE
-                return size if explore and stale and self._may_exceed else best
+                return size if explore and (new or (stale and self._may_exceed)) else best
             best = size
             size *= 2
         return best
@@ -703,23 +713,37 @@ class MixedBudgetComposer:
             return False
         return seconds is not None and seconds <= limit
 
+    def others_rate(self, running: int, *, context: int = 0) -> float | None:
+        """Tokens a second that ``running`` requests without a target can expect together.
+
+        ``None`` if no limit held such requests back lately. A request with more ``context`` than
+        fits into a step under the last limit gets tokens only while there is none.
+        """
+        held = True
+        if context and self._last_limited is not None:
+            limited, limit = self._last_limited
+            seconds = self._costs.decode_seconds(limited + DecodeWork(1, context))
+            held = seconds is None or seconds <= limit
+        return self._others.expect(running, held=held)
+
     def pace(self, roster: Roster, budget: int, max_model_len: int | None) -> MixedPace | None:
-        """How prompts get on while requests with a target decode, or ``None`` without a limit."""
+        """How prompts get on next to requests with a target, or ``None`` if there are none."""
         limited, limit = self._limited(
             [r for r in roster.running_decode.values() if r.pending is not None]
         )
         work = _decode_work(limited)
         alone = self._costs.decode_seconds(work)
-        if limit is None or alone is None:
+        share = self._others.limited_share
+        if limit is not None and alone is not None:
+            size = self._largest(work, limit, budget, explore=False)
+            tokens = max(0, size - work.rows)
+            seconds = self._costs.seconds(work, prompt_tokens=tokens) if tokens else alone
+            steps = max(request.tokens_left(max_model_len) for request in limited)
+            self._pace = MixedPace(tokens, alone if seconds is None else seconds, steps, share)
+            return self._pace
+        if self._pace is None or share < 0.05:
             return None
-        size = self._largest(work, limit, budget, explore=False)
-        tokens = max(0, size - work.rows)
-        seconds = self._costs.seconds(work, prompt_tokens=tokens) if tokens else alone
-        return MixedPace(
-            tokens,
-            alone if seconds is None else seconds,
-            max(request.tokens_left(max_model_len) for request in limited),
-        )
+        return replace(self._pace, steps=0, share=share)  # the next one will not be long
 
     # -- planning --------------------------------------------------------------------------
 
@@ -770,6 +794,7 @@ class MixedBudgetComposer:
         tokens = budget if mixes else 0
         if limit is not None:
             only, tokens = self._select(ready, limited, limit, prompts=mixes, budget=budget)
+            self._last_limited = _decode_work(limited), limit
         else:
             self._held.clear()
             self._prompts_held = 0
@@ -780,6 +805,9 @@ class MixedBudgetComposer:
         )
         if not decode_entries:
             return _prefill_step(prefill(budget, whole_blocks=True), prefill_streak)
+        if self._tpot_slo_ms is None:
+            others = sum(request.tbt_slo_ms is None for request, _, _, _ in decode_entries)
+            self._others.step(now, others, ready=len(ready) - len(limited), limited=bool(limited))
         rows = sum(count for _, count, _, _ in decode_entries)
         tokens = min(tokens, budget - rows)
         chunks: _Chunks = ([], 0.0)
@@ -794,6 +822,55 @@ class MixedBudgetComposer:
             admit_delay=admit_delay,
             next_prefill_streak=0,
         )
+
+
+class _OthersRate:
+    """What requests without a target got lately, next to those that go first.
+
+    Running means over about ``seconds``, by time and not by steps: what prefill takes is time in
+    which nobody decodes.
+    """
+
+    def __init__(self, seconds: float) -> None:
+        self._recent = seconds
+        self._at: float | None = None
+        self._last = (0, 0, False)  # rows decoded, requests ready, whether under a limit
+        self._weight = 0.0
+        self._limited = 0.0  # share of the time under a limit
+        self._held = 0.0  # tokens a second from that time, over all time
+        self._free = 0.0  # and from the rest
+        self._ready = 0.0
+
+    def step(self, now: float, rows: int, *, ready: int, limited: bool) -> None:
+        """A step is planned at ``now``; the one before it ends here."""
+        if self._at is not None and now > self._at:
+            passed = now - self._at
+            last_rows, last_ready, was_limited = self._last
+            weight = -math.expm1(-min(passed, 1.0) / self._recent)  # longer: nothing was running
+            self._weight += weight * (1.0 - self._weight)
+            rate = last_rows / passed
+            self._limited += weight * (was_limited - self._limited)
+            self._held += weight * (rate * was_limited - self._held)
+            self._free += weight * (rate * (not was_limited) - self._free)
+            self._ready += weight * (last_ready - self._ready)
+        self._at = now
+        self._last = (rows, ready, limited)
+
+    @property
+    def limited_share(self) -> float:
+        """Share of the time lately that was under a limit."""
+        return self._limited / self._weight if self._weight else 0.0
+
+    def expect(self, running: int, *, held: bool = True) -> float | None:
+        """Tokens a second for ``running`` requests; ``None`` without a limit lately.
+
+        Without ``held`` only those from the time in which there is no limit.
+        """
+        if self.limited_share < 0.05:
+            return None
+        # Under a limit more requests share the same few rows. Otherwise each brings its own.
+        scale = running * self._weight / max(self._ready, self._weight)
+        return max((self._held * held + self._free * scale) / self._weight, 0.1)
 
 
 def _decode_work(requests: Iterable[Request]) -> DecodeWork:

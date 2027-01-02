@@ -106,6 +106,7 @@ class OnlineLatencyModel:
         self._decode_seconds: float | None = None
         self._samples = 0
         self._service_seconds: float | None = None
+        self._output_share: float | None = None
 
     @property
     def prefill_samples(self) -> int:
@@ -126,6 +127,11 @@ class OnlineLatencyModel:
     def service_seconds(self) -> float | None:
         """Estimated seconds from a request's first chunk to its end, or ``None`` before one."""
         return self._service_seconds
+
+    @property
+    def output_share(self) -> float | None:
+        """Share of their ``max_tokens`` that requests use, or ``None`` before one ended."""
+        return self._output_share
 
     def prefill_seconds(self, work: PrefillWork) -> float | None:
         """Estimated seconds to prefill ``work``, or ``None`` before a measurement."""
@@ -175,6 +181,11 @@ class OnlineLatencyModel:
         if not (0.0 <= seconds < math.inf):
             return
         self._service_seconds = self._average(self._service_seconds, seconds)
+
+    def observe_output(self, tokens: int, max_tokens: int) -> None:
+        """Record how many of the tokens it might have had a request took to its end."""
+        if max_tokens > 0:
+            self._output_share = self._average(self._output_share, min(1.0, tokens / max_tokens))
 
     def _average(self, previous: float | None, sample: float) -> float:
         return sample if previous is None else previous + self._alpha * (sample - previous)
@@ -271,6 +282,11 @@ class Load:
         ends_needed: How many running requests must end before it gets a place and KV.
         kv_utilization: Share of the KV that requests hold, in ``[0, 1]``.
         waited: Seconds since its caller sent it: the engine takes requests between two steps.
+        time_left: Seconds until its own time limit, if it has one.
+        output_seconds: Seconds its output is expected to take next to requests that go first;
+            ``None`` if nobody goes first.
+        others_late: Seconds by which it would make one of the requests that were admitted
+            before run out of time.
     """
 
     own: PrefillWork
@@ -283,6 +299,9 @@ class Load:
     ends_needed: int = 0
     kv_utilization: float = 0.0
     waited: float = 0.0
+    time_left: float | None = None
+    output_seconds: float | None = None
+    others_late: float = 0.0
 
 
 def compute_deadline_mlu(predicted_seconds: float, target_seconds: float) -> float:
@@ -344,6 +363,8 @@ class SloAdmissionDecision:
         """The error a refused request is answered with."""
         if self.reason == "kv_pressure":
             message = "the KV cache is under pressure and background requests have to wait"
+        elif self.reason == "predicted_timeout":
+            message = "the request is predicted to reach its time limit before its output is done"
         else:
             message = (
                 f"the first token is predicted after {self.predicted_ttft_ms:.0f} ms, "
@@ -432,16 +453,19 @@ class SloAdmissionPolicy:
                 ahead += decodes_ahead * step
                 own += ((begun + until) // every - decodes_ahead) * step
         held_up = 0.0
-        pace = self._mixed_pace() if mixed and load.decoding else None
-        if pace is not None:
-            # Until the last request with a target is done, prompts advance at its pace. The
-            # tokens computed by then are not left for afterwards.
-            tokens = load.started.tokens + load.waiting.tokens + load.own.tokens
-            slow = tokens / pace.tokens if pace.tokens else math.inf
-            if slow <= pace.steps:
-                held_up = slow * pace.seconds - (ahead + own)
+        pace = self._mixed_pace() if mixed else None
+        tokens = load.started.tokens + load.waiting.tokens + load.own.tokens
+        if pace is not None and tokens and ahead + own > 0.0:
+            # Until the last request with a target is done, prompts advance at its pace, and
+            # afterwards at that pace for the share of the time in which there is another one.
+            left = tokens - pace.steps * pace.tokens
+            if left <= 0:
+                needed = tokens / pace.tokens * pace.seconds
             else:
-                held_up = pace.steps * pace.seconds - pace.steps / slow * (ahead + own)
+                share = min(pace.share, 0.95)
+                speed = share * pace.tokens / pace.seconds + (1.0 - share) * tokens / (ahead + own)
+                needed = pace.steps * pace.seconds + left / speed
+            held_up = needed - (ahead + own)
         wait = max(ahead + max(0.0, held_up), load.ends_needed * self._seconds_per_end(load))
         return load.waited + wait + own, wait
 
@@ -463,6 +487,20 @@ class SloAdmissionPolicy:
             )
         target_ms = config.default_ttft_slo_ms if ttft_slo_ms is None else ttft_slo_ms
         prediction = self.predict(load)
+        warm = self._latency.prefill_samples >= config.slo_warmup_steps
+        if warm and prediction is not None and load.output_seconds is not None:
+            # To begin and then run out of time would cost everybody else, and give it nothing.
+            late_by = load.others_late
+            if load.time_left is not None:
+                finish = prediction[0] - load.waited + load.output_seconds
+                late_by = max(late_by, finish - load.time_left)
+            if late_by > 0.0:
+                return SloAdmissionDecision(
+                    reason="predicted_timeout",
+                    predicted_ttft_ms=prediction[0] * 1000.0,
+                    slo_ttft_ms=target_ms,
+                    retry_after_s=_whole_seconds(late_by),
+                )
         if target_ms is None or prediction is None:
             return SloAdmissionDecision(slo_ttft_ms=target_ms)
         predicted, wait = prediction
@@ -474,9 +512,7 @@ class SloAdmissionPolicy:
             admit_below *= _BACKGROUND_MARGIN / refuse_above
             refuse_above = _BACKGROUND_MARGIN
         limit = admit_below if self._refusing[background] else refuse_above
-        late = (
-            mlu > limit and wait > 0.0 and self._latency.prefill_samples >= config.slo_warmup_steps
-        )
+        late = mlu > limit and wait > 0.0 and warm
         if ttft_slo_ms is None:
             self._refusing[background] = late
         if not late:
@@ -535,6 +571,9 @@ class AdmissionGate:
         kv_utilization: float,
         pool_tokens: int,
         waited: float = 0.0,
+        time_left: float | None = None,
+        output_seconds: float | None = None,
+        others_late: float = 0.0,
     ) -> Load:
         """What a request of ``priority`` finds in front of it.
 
@@ -564,6 +603,9 @@ class AdmissionGate:
             ),
             kv_utilization=kv_utilization,
             waited=waited,
+            time_left=time_left,
+            output_seconds=output_seconds,
+            others_late=others_late,
         )
 
     def admit(
@@ -610,19 +652,28 @@ class AdmissionGate:
             self._since.setdefault(request_id, self._clock())
         self.backlog.start(request_id, left=left)
 
-    def ended(self, request_id: RequestId, *, observe: bool = True) -> None:
+    def ended(
+        self,
+        request_id: RequestId,
+        *,
+        observe: bool = True,
+        output: tuple[int, int | None] = (0, None),
+    ) -> None:
         """The request ended, in whatever state it was.
 
         Args:
             request_id: The finished request.
             observe: Whether its duration should update ``service_seconds`` (``False`` for
                 aborts, errors, or timeouts that cut a request short).
+            output: The tokens it produced, and the most it was allowed to.
         """
         self.backlog.drop(request_id)
         self._skip_service.discard(request_id)
         since = self._since.pop(request_id, None)
         if observe and since is not None:
             self._latency.observe_service(self._clock() - since)
+            if output[1] is not None:
+                self._latency.observe_output(output[0], output[1])
 
 
 def _whole_seconds(seconds: float) -> int:

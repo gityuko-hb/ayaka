@@ -55,6 +55,24 @@ def test_one_hiccup_is_not_a_cost_and_a_change_is() -> None:
     assert costs.seconds(DecodeWork(1, 10)) == pytest.approx(0.120, rel=0.02)
 
 
+def test_the_first_step_of_a_size_may_have_been_the_hiccup() -> None:
+    """It may capture a graph or start a kernel; the next one of its size is what steps cost."""
+    costs = StepCosts()
+    costs.observe(DecodeWork(1, 10), 0.315, prompt_tokens=1)
+    assert costs.samples(DecodeWork(1, 10), prompt_tokens=1) == 1
+    costs.observe(DecodeWork(1, 10), 0.066, prompt_tokens=1)
+    assert costs.seconds(DecodeWork(1, 10), prompt_tokens=1) == pytest.approx(0.066)
+
+
+def test_hiccups_do_not_bend_the_cost_of_context() -> None:
+    costs = StepCosts()
+    for step in range(60):
+        context = (1000, 7000, 13_000)[step % 3]
+        seconds = 0.0634 + 5.8e-7 * context
+        costs.observe(DecodeWork(2, context), seconds + (0.3 if step % 20 == 7 else 0.0))
+    assert costs.context_seconds == pytest.approx(5.8e-7, rel=0.05)
+
+
 def test_a_step_that_does_not_fill_its_size_says_little_about_it() -> None:
     costs = StepCosts()
     costs.observe(DecodeWork(1, 10), 0.065, prompt_tokens=16)  # 17 rows of up to 32

@@ -109,6 +109,9 @@ logger = logging.getLogger(__name__)
 #: Seconds between two lines of the logging stat logger.
 STATS_LOG_INTERVAL: Final = 10.0
 
+#: Rows up to which the graphs of shared steps are captured at start-up with ``mixed_budget``.
+_MIXED_GRAPH_ROWS: Final = 512
+
 
 @dataclass(frozen=True, slots=True)
 class EnginePlan:
@@ -1555,6 +1558,10 @@ def build_engine(
                 draft_bytes=speculation.draft_bytes,
                 cached_profile=cached_profile,
             )
+            if config.scheduler.step_composer == "mixed_budget" and runner.piecewise is not None:
+                # The sizes that steps with a target are chosen from. Captured by the first step
+                # that needs it, one would hold up the very requests it is meant to keep going.
+                runner.piecewise.capture_up_to(_MIXED_GRAPH_ROWS)
         registered_collectors: list[tuple[Any, Any]] = []
         for stat_logger in stat_loggers:
             if isinstance(stat_logger, PrometheusStatLogger):

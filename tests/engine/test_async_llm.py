@@ -7,6 +7,7 @@ synchronous facade: a greedy request must give the same tokens through either.
 from __future__ import annotations
 
 import asyncio
+import sys
 import threading
 from typing import TYPE_CHECKING, Any
 
@@ -665,3 +666,21 @@ class TestStepGapMetric:
             assert sum_after_second - before_idle_sum == 0.0
 
         _run(checkpoint, body)
+
+
+def test_the_engine_does_not_wait_long_for_the_interpreter(checkpoint: TinyCheckpoint) -> None:
+    """Back from the device, its thread stands still until the other threads let it run."""
+    before = sys.getswitchinterval()
+
+    async def serve() -> float:
+        llm = AsyncLLM(
+            build_engine(tiny_engine_config(checkpoint.directory), tokenizer=tiny_tokenizer())
+        )
+        llm.start()
+        try:
+            return sys.getswitchinterval()
+        finally:
+            await llm.shutdown()
+
+    assert asyncio.run(serve()) <= 0.0005
+    assert sys.getswitchinterval() == before

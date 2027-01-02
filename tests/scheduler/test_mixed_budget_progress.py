@@ -14,8 +14,10 @@ from typing import TYPE_CHECKING
 import pytest
 
 from ayaka.configs.scheduler import SchedulerConfig
-from ayaka.core.types import ForwardMode, RequestId
+from ayaka.core.errors import OverloadedError
+from ayaka.core.types import FinishReason, ForwardMode, RequestId
 from ayaka.kvcache.state_slots import StateSlotPool
+from ayaka.scheduler.composer import MixedBudgetComposer
 from ayaka.scheduler.scheduler import Scheduler
 from ayaka.scheduler.slo_admission import PrefillWork
 from ayaka.scheduler.step_costs import StepMeter
@@ -30,15 +32,17 @@ if TYPE_CHECKING:
 
 pytestmark = pytest.mark.unit
 
-CONTEXT_MS = 0.0006  # per token of KV a decode row reads
+CONTEXT_MS = 0.00058  # per token of KV a decode row reads
 TOKEN_MS = 0.317
 
 
-def _rows_ms(rows: int) -> float:
+def _rows_ms(rows: int, *, shared: bool = False) -> float:
     """What a step takes for its rows: matrix kernels are chosen by their number."""
     if rows == 1:
         return 60.5
-    return 65.0 if rows <= 8 else 67.0 if rows <= 16 else 73.0
+    if rows <= 8:
+        return 65.3 if shared else 63.4
+    return 67.4 if rows <= 16 else 73.0
 
 
 SOLO_MS = _rows_ms(1) + 1000 * CONTEXT_MS
@@ -55,13 +59,16 @@ class _Device:
     token_at: dict[RequestId, list[float]] = field(default_factory=lambda: defaultdict(list))
     runner: FakeRunner = field(default_factory=FakeRunner)
     meter: StepMeter = field(init=False)
+    asked: list[RequestId] = field(default_factory=list)
+    on_end: Callable[[RequestId, FinishReason], None] = lambda _name, _reason: None
 
     def __post_init__(self) -> None:
         self.meter = StepMeter(self.scheduler.latency, self.scheduler.step_costs)
 
     def cost_ms(self, step: StepInput) -> float:
         prompt = 0 if step.mode is ForwardMode.DECODE else step.prefill_count
-        cost = _rows_ms(step.num_rows) + max(0, sum(step.rows_per_request[:prompt]) - 64) * TOKEN_MS
+        tokens = sum(step.rows_per_request[:prompt])
+        cost = _rows_ms(step.num_rows, shared=prompt > 0) + max(0, tokens - 64) * TOKEN_MS
         return cost + CONTEXT_MS * sum(step.start_positions[prompt:])
 
     def step(self) -> StepInput | None:
@@ -75,6 +82,8 @@ class _Device:
         self.scheduler.update(self.runner.execute(step))
         for event in self.scheduler.take_events():
             self.token_at[event.request_id] += [self.now] * len(event.token_ids)
+            if event.finish_reason is not None:
+                self.on_end(event.request_id, event.finish_reason)
         return step
 
     def run(self, until: Callable[[], bool], most: int = 5000) -> None:
@@ -214,3 +223,63 @@ def test_what_cannot_share_a_step_still_gets_steps_of_its_own() -> None:
     device.run(lambda: bool(device.token_at[RequestId("prompt")]))
     assert len(device.token_at[RequestId("chat")]) < 400
     assert all(step.mode is not ForwardMode.MIXED for step in device.steps)
+
+
+@pytest.mark.parametrize("gated", [False, True])
+def test_work_that_would_run_out_of_time_is_refused_before_it_begins(gated: bool) -> None:
+    """Somebody chats all the time, and eight clients want answers within 20 seconds.
+
+    One background row fits beside the chat, so the answers of eight take a minute.
+    """
+    device = _device(slo_admission=gated, default_ttft_slo_ms=60_000.0 if gated else None)
+    for index in range(10):
+        device.scheduler.add_request(_ask(f"warm{index}", 1000, 8))
+        device.run(lambda: not device.scheduler.has_unfinished)
+    target = 1.15 * SOLO_MS
+    ended: dict[RequestId, FinishReason] = {}
+    device.on_end = ended.__setitem__
+    refused: list[str] = []
+    asked = 0
+    chat = ""
+    began = device.now
+    while device.now < began + 60.0:
+        if not chat or RequestId(chat) in ended:
+            chat = f"chat{asked}"
+            device.scheduler.add_request(_ask(chat, 800, 64, tbt=target))
+            asked += 1
+        waiting = sum(name.startswith("bg") and name not in ended for name in device.asked)
+        if waiting < 8 and len(device.steps) % 10 == 0:
+            request = replace(_ask(f"bg{asked}", 3000, 128, priority=-1), timeout_s=20.0)
+            asked += 1
+            try:
+                device.scheduler.add_request(request)
+                device.asked.append(request.request_id)
+            except OverloadedError as exc:
+                refused.append(str(exc.context["reason"]))
+        device.step()
+    reasons = [reason for name, reason in ended.items() if name.startswith("bg")]
+    timeouts = reasons.count(FinishReason.TIMEOUT)
+    if not gated:
+        assert timeouts >= 4  # what happens when everybody is let in
+        return
+    assert "predicted_timeout" in refused
+    assert timeouts == 0
+    assert reasons.count(FinishReason.LENGTH) >= 4
+
+
+def test_a_context_that_never_fits_beside_a_target_is_known_to_be_slow() -> None:
+    device = _device()
+    _warm(device)
+    composer = device.scheduler.composer
+    assert isinstance(composer, MixedBudgetComposer)
+    assert composer.others_rate(1) is None  # nobody had a target yet
+    device.scheduler.add_request(_ask("bg", 5000, 400, priority=-1))
+    device.scheduler.add_request(_ask("chat", 800, 300, tbt=1.15 * SOLO_MS))
+    device.run(lambda: len(device.token_at[RequestId("chat")]) == 300)
+
+    small = composer.others_rate(1, context=5000)
+    large = composer.others_rate(1, context=40_000)
+    assert small is not None
+    assert large is not None
+    assert small > 10.0  # a row in nearly every step
+    assert large < 0.3 * small

@@ -209,6 +209,13 @@ def test_piecewise_decoder_guards() -> None:
     )
     decoder = PiecewiseDecoder(model, max_rows=4, device=torch.device("cuda"))
 
+    # Captured ahead, every size up to the limit is there, and none twice.
+    assert decoder.capture_up_to(64) == 3
+    captures = len(decoder.runner.stats)
+    assert [stat.bucket for stat in decoder.runner.stats] == [1, 2, 4]
+    assert decoder.capture_up_to(4) == 3
+    assert len(decoder.runner.stats) == captures
+
     empty_out = decoder.forward(torch.empty(0, dtype=torch.long, device="cuda"), ctx)
     assert empty_out.shape == (0, 128)
     assert decoder.replays == 0

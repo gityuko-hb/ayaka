@@ -606,3 +606,27 @@ def test_mixed_budget_prediction_follows_the_pace_of_requests_with_a_target() ->
     # Nothing at all goes along.
     stopped, _ = predict(MixedPace(tokens=0, seconds=0.07, steps=10))
     assert stopped == pytest.approx(10 * 0.07 + free)
+
+
+def test_a_request_that_cannot_end_in_time_is_refused_whatever_its_first_token() -> None:
+    policy = _policy(_measured(per_token=0.001))
+    load = Load(own=_work(100), running=1, time_left=10.0)
+    assert policy.evaluate(load, priority=0, ttft_slo_ms=None).admitted  # nobody goes first
+    fits = replace(load, output_seconds=9.0)
+    assert policy.evaluate(fits, priority=0, ttft_slo_ms=None).admitted
+    late = policy.evaluate(replace(load, output_seconds=14.0), priority=0, ttft_slo_ms=None)
+    assert late.reason == "predicted_timeout"
+    assert late.retry_after_s == 5  # 0.1 s of prefill and 14 s of output in 10 s
+    assert "time limit" in str(late.error())
+    # An engine with nothing to do takes it: asking again would not help.
+    idle = Load(own=_work(100), time_left=10.0, output_seconds=14.0)
+    assert policy.evaluate(idle, priority=0, ttft_slo_ms=None).admitted
+
+
+def test_the_share_of_their_limit_that_outputs_use_is_learned() -> None:
+    model = OnlineLatencyModel(alpha=0.5)
+    assert model.output_share is None
+    model.observe_output(10, 100)
+    assert model.output_share == pytest.approx(0.1)
+    model.observe_output(100, 100)
+    assert model.output_share == pytest.approx(0.55)

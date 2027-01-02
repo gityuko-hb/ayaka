@@ -264,6 +264,22 @@ class PiecewiseDecoder:
         self.residual = torch.zeros_like(self.hidden)
         self.replays = 0
 
+    def capture_up_to(self, rows: int) -> int:
+        """Capture every bucket of up to ``rows`` rows now, and return how many there are.
+
+        A bucket is otherwise captured by the first step that needs it, which then takes several
+        times as long as the ones after it.
+        """
+        captured = 0
+        bucket = 1
+        while bucket <= min(rows, self.tokens.numel()):
+            if not self.runner.has_piecewise("mixed", bucket):
+                with torch.inference_mode():
+                    self._capture(bucket)
+            captured += 1
+            bucket *= 2
+        return captured
+
     def _capture(self, bucket: int) -> None:
         h = self.hidden[:bucket]
         r = self.residual[:bucket]

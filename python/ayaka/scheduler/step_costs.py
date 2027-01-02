@@ -24,13 +24,11 @@ if TYPE_CHECKING:
 
 __all__ = ["DecodeWork", "StepCosts", "StepMeter"]
 
-#: Weight of the newest sample of a step size.
-_ALPHA: Final = 0.25
-#: A single sample this many times its size's mean is a hiccup, not a new cost.
-_HICCUP: Final = 1.5
-#: How fast old samples of the cost of context are forgotten.
-_CONTEXT_MEMORY: Final = 0.98
-#: Context must have differed by about this many tokens before its cost is told from noise.
+#: How much a sample of a step size still counts when the next one comes: about 50 do.
+_MEMORY: Final = 0.98
+#: A single sample this many times what its size takes is a hiccup, not a new cost.
+_HICCUP: Final = 1.25
+#: Contexts must have differed by about this many tokens before their cost is told from noise.
 _MIN_CONTEXT_SPREAD: Final = 500.0
 #: How much of its step size a mixed step must fill to say what that size costs.
 _MIN_FILL: Final = 0.75
@@ -54,12 +52,25 @@ class DecodeWork:
 
 @dataclass(slots=True)
 class _Size:
-    """Running means of the steps of one size."""
+    """The steps of one size: their mean, and how their time went with their context."""
 
-    seconds: float
-    context: float
-    seen: int
+    seen: int = 0
+    samples: int = 0
     doubted: bool = False
+    weight: float = 0.0
+    context: float = 0.0
+    seconds: float = 0.0
+    spread: float = 0.0
+    slope: float = 0.0
+
+    def add(self, context: int, seconds: float) -> None:
+        self.samples += 1
+        self.weight = _MEMORY * self.weight + 1.0
+        more, slower = context - self.context, seconds - self.seconds
+        self.context += more / self.weight
+        self.seconds += slower / self.weight
+        self.spread = _MEMORY * self.spread + more * (context - self.context)
+        self.slope = _MEMORY * self.slope + more * (seconds - self.seconds)
 
 
 def _rung(rows: int) -> int:
@@ -79,16 +90,15 @@ class StepCosts:
 
     def __init__(self) -> None:
         self._sizes: dict[tuple[bool, int], _Size] = {}
-        self._spread = 0.0
-        self._slope = 0.0
         self._observed = 0
 
     @property
     def context_seconds(self) -> float:
         """Estimated seconds per cached token that a decode row reads; 0 until it is known."""
-        if self._spread < _MIN_CONTEXT_SPREAD**2:
+        spread = sum(size.spread for size in self._sizes.values())
+        if spread < _MIN_CONTEXT_SPREAD**2:
             return 0.0
-        return max(0.0, self._slope / self._spread)
+        return max(0.0, sum(size.slope for size in self._sizes.values()) / spread)
 
     def observe(self, decode: DecodeWork, seconds: float, *, prompt_tokens: int = 0) -> None:
         """Record a step that the device was waited for.
@@ -110,19 +120,19 @@ class StepCosts:
         key = (prompt_tokens > 0, rung)
         size = self._sizes.get(key)
         if size is None:
-            self._sizes[key] = _Size(seconds, decode.context, self._observed)
-            return
+            size = self._sizes[key] = _Size()
         size.seen = self._observed
-        expected = size.seconds + self.context_seconds * (decode.context - size.context)
-        hiccup = seconds > _HICCUP * expected and not size.doubted
-        size.doubted = hiccup
-        if hiccup:
-            return
-        more, slower = decode.context - size.context, seconds - size.seconds
-        self._spread = _CONTEXT_MEMORY * self._spread + more * more
-        self._slope = _CONTEXT_MEMORY * self._slope + more * slower
-        size.context += _ALPHA * more
-        size.seconds += _ALPHA * slower
+        if size.samples:
+            expected = size.seconds + self.context_seconds * (decode.context - size.context)
+            if seconds > _HICCUP * expected:
+                if not size.doubted:
+                    size.doubted = True
+                    return
+                size = self._sizes[key] = _Size(seen=self._observed)  # twice in a row: it changed
+            elif _HICCUP * seconds < expected and size.samples == 1:
+                size = self._sizes[key] = _Size(seen=self._observed)  # the first was the hiccup
+        size.doubted = False
+        size.add(decode.context, seconds)
 
     def seconds(self, decode: DecodeWork, *, prompt_tokens: int = 0) -> float | None:
         """Estimated seconds of a step of exactly this size, or ``None`` if none was measured."""
@@ -130,6 +140,11 @@ class StepCosts:
         if size is None:
             return None
         return size.seconds + self.context_seconds * (decode.context - size.context)
+
+    def samples(self, decode: DecodeWork, *, prompt_tokens: int = 0) -> int:
+        """Steps of this size that its cost was learned from."""
+        size = self._sizes.get((prompt_tokens > 0, _rung(decode.rows + prompt_tokens)))
+        return 0 if size is None else size.samples
 
     def age(self, decode: DecodeWork, *, prompt_tokens: int = 0) -> int:
         """Steps recorded since the last one of this size; 0 if there was none of it."""

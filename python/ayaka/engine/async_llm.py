@@ -48,6 +48,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import sys
 import threading
 import time
 from collections import deque
@@ -76,6 +77,11 @@ if TYPE_CHECKING:
 __all__ = ["AsyncLLM", "RequestStream", "merge_outputs"]
 
 _LOG = logging.getLogger("ayaka.engine.async")
+
+#: Seconds a thread may keep the interpreter while the engine's waits for it. With Python's own 5 ms
+#: the engine comes back from the device and then stands still that long, in the middle of every
+#: running answer, whenever the event loop or a tokenizer thread is at work.
+_SWITCH_SECONDS = 0.0005
 
 #: Undelivered outputs a stream keeps before it merges new ones into the newest.
 DEFAULT_MAX_PENDING: Final = 64
@@ -299,6 +305,9 @@ type _Command = _Add | _Abort | _AbortAll | _Stop
 class AsyncLLM:
     """Runs an engine on its own thread and serves it to coroutines.
 
+    While it runs, Python switches between threads after half a millisecond instead of five
+    (``sys.setswitchinterval``, which is one setting for the whole process).
+
     Args:
         engine: A built engine; this object owns it from now on and shuts it down.
         max_pending: Undelivered outputs each stream keeps before merging (see
@@ -354,6 +363,7 @@ class AsyncLLM:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._accepting = True
+        self._switch_seconds = sys.getswitchinterval()  # what :meth:`shutdown` goes back to
         self._dead: EngineDeadError | None = None
         self._stopped = threading.Event()
         self._progress_at = time.monotonic()  # written by the engine thread only
@@ -419,6 +429,8 @@ class AsyncLLM:
         if self._thread is not None:
             raise RuntimeError("the engine thread was already started")
         self._loop = asyncio.get_running_loop()
+        self._switch_seconds = sys.getswitchinterval()
+        sys.setswitchinterval(min(self._switch_seconds, _SWITCH_SECONDS))
         if self._use_output_thread:
             self._engine.start_output_thread(self._outputs_made)
         self._thread = threading.Thread(target=self._run, name="ayaka-engine", daemon=True)
@@ -457,6 +469,7 @@ class AsyncLLM:
         await self.drain()
         self._send(_Stop())
         await asyncio.to_thread(thread.join)
+        sys.setswitchinterval(self._switch_seconds)
 
     # -- requests --------------------------------------------------------------------------
 
