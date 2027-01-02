@@ -29,6 +29,7 @@ __all__ = [
     "resolve_policy",
 ]
 
+#: Prefill cost assumed for a request queued before the engine measured its own speed.
 _DEFAULT_PREFILL_US_PER_TOKEN = 100
 
 
@@ -52,19 +53,24 @@ def by_priority(request: Request, /) -> tuple[int, ...]:
 
 
 def by_slo_slack(request: Request, /) -> tuple[int, ...]:
-    """Order by priority lane then tightest deadline slack (earliest deadline minus prefill cost).
+    """Order by priority lane, then by the latest moment the prefill can start and still be on time.
 
-    Since ``now`` is identical across every queued request compared at the same instant,
-    ``(deadline - now - est_prefill_us)`` has the exact same order as
-    ``(deadline - est_prefill_us)``, keeping the heap key invariant over time. Requests without
-    a deadline follow deadline requests inside the same priority lane.
+    That moment is the request's first-token target or its deadline, whichever is earlier, minus
+    the prefill time estimated when it was queued. ``now`` is the same for every request compared
+    at one instant, so leaving it out keeps the order and lets the heap key stay fixed while a
+    request waits. Requests with neither a target nor a deadline follow the others inside the
+    same priority lane.
     """
     lane = -request.priority
-    if request.deadline is None:
+    due = min((t for t in (request.ttft_target, request.deadline) if t is not None), default=None)
+    if due is None:
         return (lane, 1, 0)
-    estimated_prefill_us = request.prompt_length * _DEFAULT_PREFILL_US_PER_TOKEN
-    deadline_us = int(request.deadline * 1_000_000)
-    return (lane, 0, deadline_us - estimated_prefill_us)
+    estimated_prefill_us = (
+        request.prompt_length * _DEFAULT_PREFILL_US_PER_TOKEN
+        if request.prefill_seconds is None
+        else int(request.prefill_seconds * 1_000_000)
+    )
+    return (lane, 0, int(due * 1_000_000) - estimated_prefill_us)
 
 
 # ``cache_aware`` keeps the queue in arrival order; the scheduler picks near its head by the

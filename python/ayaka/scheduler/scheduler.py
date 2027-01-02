@@ -72,6 +72,7 @@ from ayaka.scheduler.preemption import select_victim
 from ayaka.scheduler.queue import RequestQueue, resolve_policy
 from ayaka.scheduler.request import Request, RequestEvent, RequestStatus
 from ayaka.scheduler.roster import InFlight, Roster, timeout_error
+from ayaka.scheduler.slo_admission import AdmissionGate, OnlineLatencyModel, PrefillWork
 from ayaka.scheduler.stats import SchedulerStats
 from ayaka.scheduler.step import placeholder_token
 from ayaka.utils.validation import require_int
@@ -153,7 +154,21 @@ class Scheduler:
             resolve_policy(config.policy),
             max_bypasses=config.max_bypasses if config.policy == "slo_slack" else None,
         )
-        self._roster = Roster(kv, self._queue)
+        self._latency = OnlineLatencyModel()
+        # Only when requests can be refused: nothing is counted otherwise.
+        self._gate = (
+            AdmissionGate(
+                config,
+                self._latency,
+                token_budget=budget,
+                max_running=self._max_running,
+                block_size=kv.block_size,
+                clock=clock,
+            )
+            if config.slo_admission
+            else None
+        )
+        self._roster = Roster(kv, self._queue, gate=self._gate)
         # Aliases of the roster's dicts, which it never rebinds.
         self._requests = self._roster.live
         self._running = self._roster.running
@@ -194,6 +209,11 @@ class Scheduler:
     def max_running(self) -> int:
         """Most requests that run at once: the config limit, capped by the block table rows."""
         return self._max_running
+
+    @property
+    def latency(self) -> OnlineLatencyModel:
+        """The measured step costs; the engine feeds it, and ``slo_slack`` reads it."""
+        return self._latency
 
     @property
     def token_budget(self) -> int:
@@ -266,20 +286,28 @@ class Scheduler:
         *,
         deadline: float | None = None,
         blocked_on: RequestId | None = None,
+        may_refuse: bool = True,
+        waited: float = 0.0,
     ) -> None:
         """Queue a request, after the admission checks, in order, and before it holds anything.
 
         Args:
             request: A validated, tokenized request.
-            deadline: Absolute clock reading after which the request times out, or ``None``.
+            deadline: Absolute clock reading after which the request times out; ``None`` for the
+                request's own ``timeout_s``, if it has one.
             blocked_on: A sibling queued before this request (a sequence of the same ``n > 1``
                 parent); this request is not admitted while that one is waiting or prefilling,
                 so it can attach the shared prompt from the prefix cache.
+            may_refuse: Whether ``slo_admission`` applies. The engine's own requests, and the
+                further sequences of a request whose first one was admitted, are not refused.
+            waited: Seconds since the caller sent the request; its own target and time limit
+                count from then.
 
         Raises:
             InvalidRequestError: If the id is in use, the prompt and ``max_tokens`` exceed the
                 model context, or the prompt exceeds the KV one request can get on this machine.
-            OverloadedError: If the waiting queue is full.
+            OverloadedError: If the waiting queue is full, or with ``slo_admission`` if the first
+                token is predicted to be late.
         """
         request_id = request.request_id
         if request_id in self._requests or request_id in self._awaiting:
@@ -291,8 +319,45 @@ class Scheduler:
                 f"the waiting queue is full ({self._config.max_waiting} requests); retry later"
             )
         live = Request.from_tokenized(
-            request, arrival=self._clock(), deadline=deadline, blocked_on=blocked_on
+            request,
+            arrival=self._clock(),
+            deadline=deadline,
+            blocked_on=blocked_on,
+            waited=waited,
         )
+        if live.ttft_target is None and self._config.default_ttft_slo_ms is not None:
+            live.ttft_target = live.arrival - waited + self._config.default_ttft_slo_ms / 1000.0
+        if self._gate is not None or (
+            self._config.policy == "slo_slack" and self._latency.prefill_samples
+        ):
+            if blocked_on is not None:
+                # Sibling sequences share the first sibling's prefix; avoid O(n * L) rehashing.
+                tail = min(live.prompt_length, self._kv.block_size)
+                own = PrefillWork.between(live.prompt_length - tail, live.prompt_length)
+            else:
+                cached = 0
+                if live.prefix_cache:
+                    cached = self._kv.cached_prefix_tokens(live.prompt, live.cache_salt)
+                own = PrefillWork.between(cached, live.prompt_length)
+            live.prefill_seconds = self._latency.prefill_seconds(own)
+            if self._gate is not None:
+                self._gate.admit(
+                    request_id,
+                    self._gate.load(
+                        priority=live.priority,
+                        own=own,
+                        running=len(self._running),
+                        preempted=len(self._roster.preempted),
+                        decoding=bool(self._running_decode),
+                        kv_utilization=self._kv.utilization,
+                        pool_tokens=min(self._kv.usable_counts) * self._kv.block_size,
+                        waited=waited,
+                    ),
+                    priority=live.priority,
+                    ttft_slo_ms=request.ttft_slo_ms,
+                    may_refuse=may_refuse,
+                    sibling=blocked_on is not None,
+                )
         self._roster.add(live)
         self._queue.push(live)
 
@@ -699,6 +764,15 @@ class Scheduler:
             if need_logits:
                 self._last_flight_slot[req.request_id] = (step.step_id, sampled_cursor)
                 sampled_cursor += rows if mode is ForwardMode.VERIFY else 1
+        if self._gate is not None:
+            for index, (req, _rows, _known, _need_logits) in enumerate(entries):
+                if index < resolved_prefill and req.is_prefilling:
+                    self._gate.planned(
+                        req.request_id,
+                        left=PrefillWork.between(
+                            req.computed + req.inflight_rows, req.prefill_target
+                        ),
+                    )
         self._roster.add_inflight(step.request_ids)
         self._flights.append(
             InFlight(
@@ -964,6 +1038,23 @@ class Scheduler:
                 request = self._requests.get(request_id)
                 if request is not None:
                     self._roster.finish(request, FinishReason.ERROR, error=error, release=True)
+        if self._gate is not None:
+            restored: set[RequestId] = set()
+            for pending in rolled_back:
+                for request_id in pending.request_ids:
+                    if request_id in restored:
+                        continue
+                    restored.add(request_id)
+                    live = self._requests.get(request_id)
+                    if (
+                        live is not None
+                        and live.status is RequestStatus.RUNNING
+                        and live.is_prefilling
+                    ):
+                        self._gate.backlog.start(
+                            request_id,
+                            left=PrefillWork.between(live.computed, live.prefill_target),
+                        )
         self._record_stats(flight, scheduled_tokens=0, emitted=0)
         return recovered
 

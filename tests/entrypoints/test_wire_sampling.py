@@ -98,7 +98,7 @@ def test_the_extension_table_here_covers_every_extension_field() -> None:
 @pytest.mark.parametrize("endpoint", sorted(ENDPOINT_SAMPLING))
 def test_the_policy_reads_every_sampling_field_the_endpoint_takes(endpoint: str) -> None:
     policy = ENDPOINTS[endpoint]
-    for name in (*ENDPOINT_SAMPLING[endpoint], "priority"):
+    for name in (*ENDPOINT_SAMPLING[endpoint], "priority", "ttft_slo_ms", "timeout_s"):
         rule = policy.rule(name)
         assert rule is not None, f"{endpoint} has no rule for {name}"
         assert rule.rule is Rule.READ, f"{endpoint}: {name} is {rule.rule}"
@@ -153,6 +153,8 @@ def test_responses_reads_stop_as_a_string_or_an_array() -> None:
         ("ignore_eos", "yes", "ignore_eos: must be true or false"),
         ("stop", 5, "stop: must be a string or an array of strings"),
         ("priority", 1.5, "priority: must be an integer"),
+        ("ttft_slo_ms", "fast", "ttft_slo_ms: must be a number"),
+        ("timeout_s", True, "timeout_s: must be a number"),
     ],
 )
 def test_a_wrong_type_names_the_field(field: str, value: object, message: str) -> None:

@@ -262,6 +262,8 @@ def encode_generate_request(request: GenerateRequest) -> dict[str, object]:
             if isinstance(request.prediction, tuple)
             else request.prediction
         ),
+        "ttft_slo_ms": request.ttft_slo_ms,
+        "timeout_s": request.timeout_s,
     }
 
 
@@ -310,6 +312,8 @@ def decode_generate_request(data: dict[str, object]) -> GenerateRequest:
         images=images,
         image_spans=image_spans,
         prediction=_decode_prediction(data.get("prediction")),
+        ttft_slo_ms=as_opt_float(data.get("ttft_slo_ms")),
+        timeout_s=as_opt_float(data.get("timeout_s")),
     )
 
 

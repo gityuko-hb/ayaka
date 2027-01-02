@@ -671,8 +671,23 @@ def _scheduling_flags(command: argparse.ArgumentParser) -> None:
         default="fcfs",
         help="queue order: fcfs; priority (a request's priority field, higher first); "
         "cache_aware (of the first waiting requests, the one with the longest prompt prefix "
-        "already in the prefix cache); or slo_slack (priority lane then tightest deadline slack, "
-        "with anti-starvation aging) (fcfs)",
+        "already in the prefix cache); or slo_slack (priority, then the request whose ttft_slo_ms "
+        "or timeout_s leaves the least time after its prefill, with anti-starvation aging; "
+        "always the Python scheduler) (fcfs)",
+    )
+    order.add_argument(
+        "--slo-admission",
+        action="store_true",
+        help="answer 429 with Retry-After when the work ahead of a request is predicted to make "
+        "its first token later than its ttft_slo_ms, and to requests of negative priority while "
+        "the KV cache is under pressure (off)",
+    )
+    order.add_argument(
+        "--ttft-slo-ms",
+        type=float,
+        default=None,
+        metavar="MS",
+        help="first-token target of requests that send no ttft_slo_ms (none)",
     )
     order.add_argument(
         "--preemption-policy",

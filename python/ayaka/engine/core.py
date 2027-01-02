@@ -54,6 +54,7 @@ from ayaka.engine.output_thread import OutputThread
 from ayaka.engine.seam import EngineInfo
 from ayaka.metrics.stats import IterationStats
 from ayaka.sampling.rng import resolve_seed
+from ayaka.scheduler.slo_admission import PrefillWork
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -157,7 +158,10 @@ class EngineCore:
         self._ran_step = False
         # Rows and start of the prefill chunks whose GPU work no step has waited for yet.
         self._prefill_rows = 0
+        self._prefill_squares = 0
         self._prefill_since = 0.0
+        # When the last answer came back: a step launched before then waited for the one ahead.
+        self._answered_at = 0.0
         self._async_scheduling = async_scheduling
         # The decode step launched ahead and not read yet, and when it was launched.
         self._launched: LaunchedStep | None = None
@@ -317,8 +321,16 @@ class EngineCore:
         self._require_running()
         return self._input.process(request)
 
-    def admit(self, request: TokenizedRequest, *, stream: bool = False) -> None:
+    def admit(
+        self, request: TokenizedRequest, *, stream: bool = False, waited: float = 0.0
+    ) -> None:
         """Queue a request :meth:`prepare` made; on the engine's thread.
+
+        Args:
+            request: The prepared request.
+            stream: As in :meth:`add_request`.
+            waited: Seconds since the caller sent it. A step that runs meanwhile delays this
+                call, and the request's first-token target and time limit count that too.
 
         Raises:
             InvalidRequestError: If its id is in use or it does not fit the KV cache.
@@ -327,7 +339,7 @@ class EngineCore:
             EngineError: If the engine is shut down.
         """
         self._require_running()
-        self._admit(request, stream)
+        self._admit(request, stream, waited=waited)
 
     def add_chat(
         self,
@@ -360,16 +372,23 @@ class EngineCore:
         found = [self._scheduler.abort(sibling, FinishReason.CANCELLED) for sibling in siblings]
         return any(found)
 
-    def _admit(self, request: TokenizedRequest, stream: bool) -> None:
+    def _admit(
+        self,
+        request: TokenizedRequest,
+        stream: bool,
+        *,
+        may_refuse: bool = True,
+        waited: float = 0.0,
+    ) -> None:
         if request.sampling.n > 1:
-            self._admit_family(request, stream)
+            self._admit_family(request, stream, waited, may_refuse=may_refuse)
             return
         with self._families_lock:
             if request.request_id in self._families:
                 raise InvalidRequestError(f"request id {request.request_id!r} is already in use")
         # The scheduler checks the id first: registering a duplicate would replace the output
         # state of the request that already has it.
-        self._scheduler.add_request(request)
+        self._scheduler.add_request(request, may_refuse=may_refuse, waited=waited)
         try:
             self._register_output(request.request_id, (request,), stream)
             self.runner.penalties.admit(
@@ -427,7 +446,14 @@ class EngineCore:
             )
             self.runner.reasoning_budgets.admit(request.request_id, controller)
 
-    def _admit_family(self, request: TokenizedRequest, stream: bool) -> None:
+    def _admit_family(
+        self,
+        request: TokenizedRequest,
+        stream: bool,
+        waited: float,
+        *,
+        may_refuse: bool = True,
+    ) -> None:
         """Queue the ``n`` sequences of a request as siblings; all of them or none."""
         parent = request.request_id
         with self._families_lock:
@@ -455,7 +481,12 @@ class EngineCore:
         try:
             for child in children:
                 blocked_on = children[0].request_id if wait and added else None
-                self._scheduler.add_request(child, blocked_on=blocked_on)
+                self._scheduler.add_request(
+                    child,
+                    blocked_on=blocked_on,
+                    may_refuse=may_refuse and not added,
+                    waited=waited,
+                )
                 added.append(child.request_id)
             self._register_output(parent, children, stream)
             for child in children:
@@ -521,7 +552,7 @@ class EngineCore:
             cache_salt=salt,
             prefix_cache=True,
         )
-        self._admit(request, stream=False)
+        self._admit(request, stream=False, may_refuse=False)
         while self._scheduler.get(req_id) is not None:
             self.step()
         if pin:
@@ -638,7 +669,7 @@ class EngineCore:
             return self._overlap(runner.launch(step), started, schedule_seconds, outputs)
         answer = runner.execute(step)
         seconds = self._clock() - started
-        self._note_prefill(step, seconds, failed=answer.error is not None)
+        self._note_step(step, seconds, failed=answer.error is not None)
         if answer.error is not None and answer.error.code == "out_of_memory":
             scheduler.recover_from_oom(answer.error)
             self._record_iteration(scheduler.take_stats(), seconds)
@@ -688,6 +719,7 @@ class EngineCore:
                 ahead = runner.launch(following)
         answer = runner.collect(launched)
         seconds = self._clock() - started
+        self._note_step(launched.step, seconds, failed=answer.error is not None)
         if answer.error is not None:
             if ahead is not None:
                 runner.collect(ahead)
@@ -789,25 +821,48 @@ class EngineCore:
         answer = self.runner.resolve(pending)
         return self._apply_answer(answer, self._clock() - started, step=pending.step)
 
-    def _note_prefill(self, step: StepInput, seconds: float, *, failed: bool) -> None:
-        """Tell the disk cache how fast a prefill is; it restores only what is slower to compute.
+    def _note_step(self, step: StepInput, seconds: float, *, failed: bool) -> None:
+        """Tell the scheduler, and the disk cache if there is one, what a step cost.
 
         A chunk that ends no prompt samples nothing, so its step returns before the GPU is done.
-        The time of a run of chunks is only known at the one that does.
+        The time of a run of chunks is only known at the one that does, and a decode step that
+        follows an unfinished run is not measured: it waited for those chunks too. A step
+        launched behind another one is counted from the answer of that one.
         """
-        disk = self._kv.disk_prefix
-        if disk is None:
-            return
-        if failed or step.mode is not ForwardMode.PREFILL:
+        now = self._clock()
+        began = max(now - seconds, self._answered_at)
+        self._answered_at = now
+        if failed or step.mode in (ForwardMode.DECODE, ForwardMode.VERIFY):
+            if not (failed or self._prefill_rows) and step.mode is ForwardMode.DECODE:
+                self._scheduler.latency.observe_decode(now - began)
             self._prefill_rows = 0
             return
-        now = self._clock()
         if not self._prefill_rows:
-            self._prefill_since = now - seconds
-        self._prefill_rows += step.num_rows
+            self._prefill_since = began
+            self._prefill_squares = 0
+        prefill_limit = step.prefill_count if step.mode is ForwardMode.MIXED else step.num_requests
+        for index in range(prefill_limit):
+            rows = step.rows_per_request[index]
+            # ``_plan_mixed`` emits ``ForwardMode.PREFILL`` with 1-row decode entries ahead of
+            # prefill chunks; skip those decode rows so they do not skew quadratic prefill costs.
+            if (
+                step.mode is ForwardMode.PREFILL
+                and rows == 1
+                and step.output_length(index) > 0
+                and step.need_logits[index]
+            ):
+                continue
+            start = step.start_positions[index]
+            self._prefill_rows += rows
+            self._prefill_squares += rows * (2 * start + rows)
         if any(step.need_logits):
-            if self._prefill_rows >= 64:
-                disk.record_prefill_rate(self._prefill_rows, now - self._prefill_since)
+            elapsed = now - self._prefill_since
+            self._scheduler.latency.observe_prefill(
+                PrefillWork(self._prefill_rows, self._prefill_squares), elapsed
+            )
+            disk = self._kv.disk_prefix
+            if disk is not None and self._prefill_rows >= 64:
+                disk.record_prefill_rate(self._prefill_rows, elapsed)
             self._prefill_rows = 0
 
     def _apply_answer(
@@ -815,7 +870,7 @@ class EngineCore:
     ) -> list[RequestOutput]:
         scheduler = self._scheduler
         if step is not None:
-            self._note_prefill(step, seconds, failed=answer.error is not None)
+            self._note_step(step, seconds, failed=answer.error is not None)
         if answer.error is not None and answer.error.code == "out_of_memory":
             while self._pending:
                 later, _ = self._pending.popleft()

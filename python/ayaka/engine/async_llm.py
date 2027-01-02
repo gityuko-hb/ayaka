@@ -275,6 +275,7 @@ class RequestStream:
 class _Add:
     request: TokenizedRequest
     future: Future[None]
+    sent: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -474,6 +475,7 @@ class AsyncLLM:
             raise EngineError(f"request {request_id!r} is already running")
         stream = RequestStream(request_id, max_pending=self._max_pending)
         self._streams[request_id] = stream
+        sent = time.monotonic()
         try:
             prepared = await asyncio.to_thread(self._engine.prepare, request)
             # Shutdown may have begun while the request was prepared: checked again, in the same
@@ -487,7 +489,7 @@ class AsyncLLM:
             if self._idle.is_set():
                 self._busy_since = time.monotonic()
             self._idle.clear()
-            self._send(_Add(prepared, future))
+            self._send(_Add(prepared, future, sent))
         try:
             await asyncio.wrap_future(future)
         except asyncio.CancelledError:
@@ -640,11 +642,11 @@ class AsyncLLM:
             except Empty:
                 return stop
             match command:
-                case _Add(request, future):
+                case _Add(request, future, sent):
                     if not future.set_running_or_notify_cancel():
                         continue
                     try:
-                        engine.admit(request, stream=True)
+                        engine.admit(request, stream=True, waited=time.monotonic() - sent)
                     except EngineDeadError:
                         future.set_exception(EngineDeadError("the engine died"))
                         raise

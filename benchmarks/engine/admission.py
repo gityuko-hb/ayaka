@@ -10,6 +10,9 @@ repeated to length):
 * with it, a worker thread runs ``prepare`` and the engine thread only ``admit``; the ids come
   from an encode with ``vouch=True``, as the server's do. ``prepare`` is timed too, for the record.
 
+``--slo-admission`` turns that gate on, whose lookup in the prefix cache depends on how much of the
+prompt is cached: ``--cached`` computes each prompt once before its admissions are timed.
+
 Each admitted request is aborted at once and flushed with an idle step, so nothing runs on the
 GPU between two measurements. One run measures whatever ``ayaka`` is importable, so a before and
 after pair runs the same script with ``PYTHONPATH`` pointing at each checkout's ``python/``::
@@ -113,16 +116,21 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Engine-thread admission time against length.")
     parser.add_argument("--model", required=True)
     parser.add_argument("--reps", type=int, default=20)
+    parser.add_argument("--slo-admission", action="store_true")
+    parser.add_argument("--cached", action="store_true")
     parser.add_argument("--label", default="")
     parser.add_argument("--revision", default="")
     parser.add_argument("--out")
     args = parser.parse_args(argv)
 
+    gate: dict[str, Any] = {}  # passed only when asked for: older revisions do not know it
+    if args.slo_admission:
+        gate = {"slo_admission": True, "default_ttft_slo_ms": 1e9}
     config = EngineConfig(
         source=ModelSourceConfig(args.model),
         device=DeviceConfig(device="cuda", dtype=DType.from_str("fp16"), backends=("torch",)),
         cache=CacheConfig(block_size=16, memory_ratio=0.8),
-        scheduler=SchedulerConfig(max_running=4),
+        scheduler=SchedulerConfig(max_running=4, **gate),
     )
     engine = build_engine(config)
     try:
@@ -130,6 +138,8 @@ def main(argv: list[str] | None = None) -> int:
         results: dict[str, Any] = {}
         for length in LENGTHS:
             prompt = ids[:length]
+            if args.cached:
+                engine.prewarm(prompt)
             _admit_once(engine, f"warm-{length}", prompt)
             engine_ms: list[float] = []
             prepare_ms: list[float] = []
@@ -154,6 +164,8 @@ def main(argv: list[str] | None = None) -> int:
             "ayaka_path": str(Path(ayaka.__file__).resolve().parent),
             "model": args.model,
             "reps": args.reps,
+            "slo_admission": args.slo_admission,
+            "cached": args.cached,
             "machine": machine(),
             "results": results,
         },

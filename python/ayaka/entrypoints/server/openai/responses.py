@@ -80,7 +80,12 @@ from ayaka.entrypoints.server.sessions import SessionRecord
 from ayaka.entrypoints.server.stream import KEEPALIVE_COMMENT, sse_json
 from ayaka.entrypoints.wire.policy import apply_policy
 from ayaka.entrypoints.wire.reader import JsonObject, SamplingFields
-from ayaka.entrypoints.wire.sampling import read_priority, read_sampling
+from ayaka.entrypoints.wire.sampling import (
+    LatencyFields,
+    read_latency,
+    read_priority,
+    read_sampling,
+)
 from ayaka.multimodal.png import decode_data_url_image
 
 if TYPE_CHECKING:
@@ -147,6 +152,7 @@ class ResponsesRequest:
     thinking: ThinkingRequest = dataclasses.field(default_factory=ThinkingRequest)
     named_tool_choice: bool = False
     priority: int = 0
+    latency: LatencyFields = dataclasses.field(default_factory=LatencyFields)
     previous_response_id: str | None = None
     store: bool = False
     has_instructions: bool = False
@@ -222,6 +228,7 @@ def parse_responses_request(body: JsonObject) -> ResponsesRequest:
         thinking=thinking,
         named_tool_choice=constrained not in ("auto", "required"),
         priority=read_priority(body),
+        latency=read_latency(body),
         previous_response_id=previous_response_id,
         store=store,
         has_instructions=has_instructions,
@@ -941,6 +948,7 @@ async def create_response(request: web.Request) -> web.StreamResponse:
         rendered=rendered,
         tool_schemas=ToolSchemas.from_tools(conversation.tools) if conversation.tools else None,
         priority=responses.priority,
+        latency=responses.latency,
     )
     created = int(time.time())
     snapshot = _Snapshot(

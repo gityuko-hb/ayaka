@@ -86,3 +86,13 @@ def test_importing_the_table_does_not_load_aiohttp() -> None:
         [sys.executable, "-c", code], capture_output=True, text=True, check=True
     )
     assert result.stdout.strip() == "False"
+
+
+@pytest.mark.parametrize(
+    ("context", "header"),
+    [({"retry_after_s": 12}, "12"), ({}, "1"), ({"retry_after_s": "soon"}, "1")],
+)
+def test_an_overloaded_engine_says_when_to_retry(context: dict[str, object], header: str) -> None:
+    failure = failure_for(errors.OverloadedError("busy", context=context), "r")
+
+    assert (failure.status, failure.headers) == (429, {"Retry-After": header})

@@ -17,6 +17,7 @@ Nothing here imports aiohttp.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, cast
 
 from ayaka.core.errors import InvalidRequestError
@@ -28,6 +29,8 @@ if TYPE_CHECKING:
 __all__ = [
     "ENDPOINT_SAMPLING",
     "EXTENSION_FIELDS",
+    "LatencyFields",
+    "read_latency",
     "read_priority",
     "read_sampling",
 ]
@@ -161,6 +164,28 @@ def read_sampling(
     if prompt_logprobs is not None:
         values["prompt_logprobs"] = prompt_logprobs
     return SamplingFields(values)
+
+
+@dataclass(frozen=True, slots=True)
+class LatencyFields:
+    """When the caller wants an answer; the engine checks the values.
+
+    Attributes:
+        ttft_slo_ms: Milliseconds to the first token the caller aims for, or ``None``.
+        timeout_s: Seconds after which the request ends with a timeout, or ``None``.
+    """
+
+    ttft_slo_ms: float | None = None
+    timeout_s: float | None = None
+
+
+def read_latency(body: JsonObject) -> LatencyFields:
+    """The request's first-token target and its time limit; both absent by default.
+
+    Raises:
+        InvalidRequestError: If one is not a number.
+    """
+    return LatencyFields(body.number("ttft_slo_ms"), body.number("timeout_s"))
 
 
 def read_priority(body: JsonObject) -> int:

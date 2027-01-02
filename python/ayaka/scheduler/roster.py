@@ -17,6 +17,7 @@ from ayaka.core.errors import CapacityError, RequestTimeout
 from ayaka.core.types import FinishReason, ForwardMode
 from ayaka.scheduler.preemption import preempted_timeout_error, select_victim
 from ayaka.scheduler.request import Request, RequestEvent, RequestStatus
+from ayaka.scheduler.slo_admission import PrefillWork
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
     from ayaka.core.types import RequestId, TokenId
     from ayaka.kvcache.manager import KVCacheManager
     from ayaka.scheduler.queue import RequestQueue
+    from ayaka.scheduler.slo_admission import AdmissionGate
 
 
 __all__ = ["InFlight", "Roster", "timeout_error"]
@@ -58,11 +60,16 @@ class Roster:
     It owns the live, running and awaiting-release sets and the pending events, and every end of a
     request goes through :meth:`finish`: reason, KV, batch row, last event. The sets are never
     rebound, so the scheduler may hold references to them.
+
+    ``gate``, when given, is told of every end and every preemption.
     """
 
-    def __init__(self, kv: KVCacheManager, queue: RequestQueue) -> None:
+    def __init__(
+        self, kv: KVCacheManager, queue: RequestQueue, *, gate: AdmissionGate | None = None
+    ) -> None:
         self._kv = kv
         self._queue = queue
+        self._gate = gate
         self.live: dict[RequestId, Request] = {}
         self.running: dict[RequestId, Request] = {}
         self.running_prefill: dict[RequestId, Request] = {}
@@ -176,6 +183,11 @@ class Roster:
         request.move_to(RequestStatus.FINISHED)
         request.finish_reason = reason
         del self.live[request_id]
+        if self._gate is not None:
+            self._gate.ended(
+                request_id,
+                observe=reason in (FinishReason.STOP, FinishReason.LENGTH),
+            )
         self._deadline_requests.pop(request_id, None)
         self.running.pop(request_id, None)
         self.running_prefill.pop(request_id, None)
@@ -223,6 +235,10 @@ class Roster:
         request.preempted_count += 1
         request.preempted_since = now
         self.preempted[request_id] = request
+        if self._gate is not None:
+            self._gate.backlog.start(
+                request_id, left=PrefillWork.between(0, request.prefill_target)
+            )
         self.preempted_step += 1
         self.settled += 1
 

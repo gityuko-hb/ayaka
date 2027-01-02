@@ -442,6 +442,8 @@ def _engine_config(args: argparse.Namespace, *, max_running: int | None = 1) -> 
             mixed_batches=args.mixed_batches,
             async_scheduling=args.async_scheduling,
             max_in_flight=int(getattr(args, "max_in_flight", 1)),
+            slo_admission=args.slo_admission,
+            default_ttft_slo_ms=args.ttft_slo_ms,
             backend=scheduler_backend,
         ),
         host_memory=HostMemoryConfig(
