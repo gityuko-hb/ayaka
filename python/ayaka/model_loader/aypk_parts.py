@@ -35,6 +35,8 @@ __all__ = ["EntryPart", "copy_in_parts", "reader_count", "split_entries"]
 _MAX_READERS: Final = 8
 #: Most of the free host RAM that the buffers of all readers take together.
 _BUFFER_SHARE: Final = 0.5
+#: Extra bytes per slot reserved by ``for_each_with_buffer`` for direct I/O alignment.
+_DIRECT_HEADROOM: Final = 2 * 4096
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,7 +89,7 @@ def reader_count(buffer_bytes: int, *, headroom: int | None) -> int:
             f"{headroom} bytes of RAM left",
             context={"buffer_bytes": buffer_bytes, "headroom_bytes": headroom},
         )
-    return max(1, min(readers, int(headroom * _BUFFER_SHARE) // max(1, buffer_bytes)))
+    return max(1, min(readers, (headroom // 2) // max(1, buffer_bytes)))
 
 
 class _Entry:
@@ -100,7 +102,7 @@ class _Entry:
         self._parts: list[tuple[int, int, int]] = []
 
     def add(self, part: EntryPart, checksum: int) -> bool:
-        """Note a part whose rows were written; whether it was the last one."""
+        """Note a part whose rows were written; whether all expected bytes have arrived."""
         with self._lock:
             self._parts.append((part.start, part.nbytes, checksum))
             self._left -= part.nbytes
@@ -110,15 +112,18 @@ class _Entry:
         """The CRC32 of the entry, from those of its parts.
 
         Raises:
-            ModelLoadError: If the parts leave a gap or overlap.
+            ModelLoadError: If the parts leave a gap, overlap, or are incomplete.
         """
+        with self._lock:
+            parts = sorted(self._parts)
+            left = self._left
         end = total = 0
-        for start, nbytes, checksum in sorted(self._parts):
+        for start, nbytes, checksum in parts:
             if start != end:
                 break
             total = crc32_combine(total, checksum, nbytes)
             end += nbytes
-        if end != self.copy.entry.nbytes or self._left:
+        if end != self.copy.entry.nbytes or left != 0:
             raise ModelLoadError(
                 f"the parts read of {self.copy.entry.name} do not cover it exactly once",
                 context={"parameter": self.copy.entry.name},
@@ -144,8 +149,18 @@ def copy_in_parts(
     """
     parts = split_entries([copy.entry for copy in copies], limit=STRIPE_BYTES)
     largest = max((part.nbytes for part in parts), default=0)
-    readers = reader_count(largest, headroom=host_headroom_bytes())
+    slot_bytes = largest + (_DIRECT_HEADROOM if direct and largest > 0 else 0)
+    readers = reader_count(slot_bytes, headroom=host_headroom_bytes())
     entries = [_Entry(copy) for copy in copies]
+
+    def _check_entry(owner: _Entry) -> None:
+        entry = owner.copy.entry
+        found = owner.checksum()
+        if verify and found != entry.crc32:
+            raise ModelLoadError(
+                f"{path}: the bytes of {entry.name} do not match their checksum",
+                context={"path": str(path), "parameter": entry.name},
+            )
 
     def read(part: EntryPart, buffer: torch.Tensor) -> None:
         owner = entries[part.index]
@@ -153,17 +168,10 @@ def copy_in_parts(
         memory = read_bytes(file, entry.offset + part.start, part.nbytes, buffer)
         checksum = zlib.crc32(memoryview(memory.numpy())) if verify else 0
         owner.copy.write(part.first, memory)
-        if not owner.add(part, checksum):
-            return
-        found = owner.checksum()
-        if verify and found != entry.crc32:
-            raise ModelLoadError(
-                f"{path}: the bytes of {entry.name} do not match their checksum",
-                context={"path": str(path), "parameter": entry.name},
-            )
-        owner.copy.finish()
+        if owner.add(part, checksum):
+            _check_entry(owner)
 
-    return for_each_with_buffer(
+    workers = for_each_with_buffer(
         parts,
         read,
         buffer_bytes=largest,
@@ -171,3 +179,11 @@ def copy_in_parts(
         max_workers=readers,
         direct=direct,
     )
+    # Re-verify every entry once all readers have joined so missing parts cannot pass silently
+    # and ``finish()`` never runs before a duplicate/overlapping part is rejected.
+    for owner in entries:
+        if owner.copy.entry.nbytes == 0:
+            continue
+        _check_entry(owner)
+        owner.copy.finish()
+    return workers

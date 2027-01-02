@@ -33,3 +33,9 @@ def test_lengths_that_readers_use(nbytes: int) -> None:
 def test_a_negative_length_is_refused() -> None:
     with pytest.raises(ValueError, match="negative"):
         crc32_combine(0, 0, -1)
+
+
+def test_zero_inputs_and_32bit_mask() -> None:
+    assert crc32_combine(0x12345678, 0, 0) == 0x12345678
+    assert crc32_combine(0, 0x89ABCDEF, 16_777_216) == 0x89ABCDEF
+    assert crc32_combine(0x1_0000_0000, -1, 0) == 0xFFFFFFFF

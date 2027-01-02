@@ -155,8 +155,10 @@ class WeightStore:
                     self._layer_slabs[group] = memory
                     self._pinned = self._pinned and memory.is_pinned()
                     layer_np = memory.numpy()
-                    self._slabs.update((unit.name, memory[at]) for at, unit in enumerate(units))
+                    # Publish numpy views before ``_slabs`` so lock-free readers never see a key
+                    # in ``_slabs`` before its matching entry in ``_slab_np`` exists.
                     self._slab_np.update((unit.name, layer_np[at]) for at, unit in enumerate(units))
+                    self._slabs.update((unit.name, memory[at]) for at, unit in enumerate(units))
             slab = self._slabs[name]
         return slab
 

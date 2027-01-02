@@ -468,14 +468,15 @@ def _copy_entries(
             row_bytes = entry.nbytes // rows
             step = max(1, buffer.numel() // row_bytes)
             checksum = 0
+            checks = verify and aypk.has_checksums
             for first in range(0, rows, step):
                 count = min(step, rows - first)
                 offset = entry.offset + first * row_bytes
                 memory = read_bytes(file, offset, count * row_bytes, buffer)
-                if verify:
+                if checks:
                     checksum = zlib.crc32(memoryview(memory.numpy()), checksum)
                 copy.write(first, memory)
-            if verify and aypk.has_checksums and (checksum & 0xFFFFFFFF) != entry.crc32:
+            if checks and (checksum & 0xFFFFFFFF) != entry.crc32:
                 raise ModelLoadError(
                     f"{aypk.path}: the bytes of {entry.name} do not match their checksum",
                     context={"path": str(aypk.path), "parameter": entry.name},

@@ -21,6 +21,7 @@ import torch
 
 from ayaka.core.errors import ModelLoadError
 from ayaka.layers.ffn.moe import MoEBlock
+from ayaka.memory.expert_format import ExpertWeightFormat
 from ayaka.memory.expert_pool import alloc_pinned_slab, expert_slab_views
 from ayaka.memory.placement import WeightAccess
 from ayaka.model_loader.aypk_builder import (
@@ -36,6 +37,7 @@ from ayaka.weights.aypk import AYPK_LAYOUT_EXPERT_SLAB, AYPK_LAYOUT_PACKED_INT4
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable, Sequence
+    from pathlib import Path
 
     from ayaka.configs.host_memory import WeightResidencyMode
     from ayaka.layers.ffn.moe import StackedExperts
@@ -122,15 +124,30 @@ class _ExpertCopy(PackCopy):
     """Slab rows into the matrices of experts that are not offloaded, or not in the slab's dtype."""
 
     def __init__(
-        self, entry: AypkTensorEntry, experts: StackedExperts, layout: ExpertSlabLayout
+        self,
+        entry: AypkTensorEntry,
+        experts: StackedExperts,
+        layout: ExpertSlabLayout,
+        *,
+        path: Path | None = None,
     ) -> None:
         super().__init__(entry, experts.gate_up_proj)
         self._matrices = experts.stacked()
         self._layout = layout
-        self._has_scales = layout.gate_up_scale_at < 0
+        self._path = path
+        self._has_gu_scales = layout.gate_up_scale_at < 0
+        self._has_down_scales = layout.down_scale_at < 0
 
     def write(self, first: int, memory: torch.Tensor) -> None:
         count = memory.numel() // self._layout.slab_bytes
+        # Check scales on CPU before transferring to device to avoid per-chunk GPU syncs.
+        if not (self._has_gu_scales and self._has_down_scales):
+            cpu_rows = memory.clone() if memory.storage_offset() else memory
+            _, _, cpu_gu_s, cpu_dn_s, _, _ = expert_slab_views(cpu_rows, count, self._layout)
+            if not self._has_gu_scales and cpu_gu_s is not None and bool(cpu_gu_s.any()):
+                self._has_gu_scales = True
+            if not self._has_down_scales and cpu_dn_s is not None and bool(cpu_dn_s.any()):
+                self._has_down_scales = True
         # The views below count from the start of a storage, so the rows need one of their own.
         rows = memory.to(self._tensor.device, copy=True)
         gate_up, down, gate_up_scale, down_scale, _, _ = expert_slab_views(
@@ -140,17 +157,27 @@ class _ExpertCopy(PackCopy):
             self._matrices, (gate_up, down), (gate_up_scale, down_scale), strict=True
         ):
             if scale is not None:
-                if scale.any():  # only ever set: other threads write other rows meanwhile
-                    self._has_scales = True
-                blocks = scale.repeat_interleave(128, 1).repeat_interleave(128, 2)
-                part = part.to(torch.float32) * blocks
+                if self._layout.format is not ExpertWeightFormat.FP8_BLOCK128:
+                    raise ModelLoadError(
+                        f"unsupported quantized expert slab format {self._layout.format.name} "
+                        f"for resident experts in {self.entry.name}",
+                        context={"parameter": self.entry.name},
+                    )
+                r, c = part.shape[1], part.shape[2]
+                expanded = part.to(torch.float32).view(count, r // 128, 128, c // 128, 128)
+                expanded.mul_(scale[:, :, None, :, None])
+                part = expanded.view(count, r, c)
             matrix[first : first + count].copy_(part)
 
     def finish(self) -> None:
-        if not self._has_scales:  # earlier versions wrote this for FP8 experts on the device
+        if not (self._has_gu_scales and self._has_down_scales):
+            prefix = f"{self._path}: " if self._path is not None else ""
+            context: dict[str, object] = {"parameter": self.entry.name}
+            if self._path is not None:
+                context["path"] = str(self._path)
             raise ModelLoadError(
-                f"every scale of {self.entry.name} is zero; the pack was written wrong",
-                context={"parameter": self.entry.name},
+                f"{prefix}every scale of {self.entry.name} is zero; the file was written wrong",
+                context=context,
             )
 
 
@@ -318,8 +345,21 @@ def bind_pack_targets(
     bound = BoundPack()
     store = model.weight_store
 
-    def mapped(entry: AypkTensorEntry) -> torch.Tensor:
+    # Validate upfront before mutating any model parameters or slabs.
+    if store is not None:
+        for target in targets:
+            if (
+                target.place == "slab"
+                and target.slab is not None
+                and store.layer_slab(WeightAccess.ROUTED, target.slab.layer_idx) is None
+            ):
+                raise ModelLoadError(
+                    f"{aypk.path}: WeightStore has no slab for MoE layer {target.slab.layer_idx}"
+                )
+    if any(target.place in ("mapped", "mapped_slab") for target in targets):
         aypk.map(random=weight_residency != "prefetch")
+
+    def mapped(entry: AypkTensorEntry) -> torch.Tensor:
         bound.mapped.append(entry)
         view = torch.frombuffer(
             aypk.read(entry.name), dtype=cast("torch.dtype", entry.dtype.torch_dtype)
@@ -368,5 +408,5 @@ def bind_pack_targets(
                     )
                     for name, matrix in parameters:
                         _with_memory(experts, name, matrix)
-                    bound.copies.append(_ExpertCopy(entry, experts, info.layout))
+                    bound.copies.append(_ExpertCopy(entry, experts, info.layout, path=aypk.path))
     return bound

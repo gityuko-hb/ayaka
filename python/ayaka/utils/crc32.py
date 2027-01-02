@@ -44,4 +44,8 @@ def crc32_combine(first: int, second: int, second_nbytes: int) -> int:
     """``zlib.crc32(a + b)`` from ``zlib.crc32(a)``, ``zlib.crc32(b)`` and ``len(b)``."""
     if second_nbytes < 0:
         raise ValueError(f"second_nbytes must not be negative, got {second_nbytes}")
-    return _multiply(first, _shift(second_nbytes)) ^ second
+    first &= 0xFFFFFFFF
+    second &= 0xFFFFFFFF
+    if not first or not second_nbytes:
+        return first ^ second
+    return (_multiply(first, _shift(second_nbytes)) ^ second) & 0xFFFFFFFF

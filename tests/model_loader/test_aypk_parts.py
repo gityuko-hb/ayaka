@@ -144,22 +144,71 @@ def test_two_threads_read_one_tensor_at_a_time(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("defect", ["gap", "overlap"])
+@pytest.mark.parametrize("defect", ["missing", "gap", "overlap"])
 def test_parts_that_do_not_cover_an_entry_are_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defect: str
 ) -> None:
-    """Also without checksums: what nobody read must not pass for weights."""
+    """Also without checksums: missing, gapped or overlapping parts must fail before finish()."""
 
     def wrong(entries: Any, *, limit: int) -> Any:
         parts = split_entries(entries, limit=limit)
+        if defect == "missing":
+            return parts[:-1]
         return [parts[0], parts[0], *parts[2:]] if defect == "gap" else [*parts, parts[1]]
 
+    finished: list[str] = []
+
+    class TrackingCopy(PackCopy):
+        def finish(self) -> None:
+            finished.append(self.entry.name)
+
     monkeypatch.setattr(aypk_parts, "STRIPE_BYTES", 1000)
-    monkeypatch.setattr(os, "cpu_count", lambda: 1)
+    monkeypatch.setattr(os, "cpu_count", lambda: 2)
     monkeypatch.setattr(aypk_parts, "split_entries", wrong)
-    _write(tmp_path / "one.ayaka", {"only": torch.zeros((4, 1000), dtype=torch.uint8)})
-    with pytest.raises(ModelLoadError, match="cover it exactly once"):
-        _read(tmp_path / "one.ayaka", verify=False)
+    path = tmp_path / "one.ayaka"
+    _write(path, {"only": torch.zeros((4, 1000), dtype=torch.uint8)})
+    with AypkFile(path) as packed:
+        entry = packed.tensors["only"]
+    target = torch.zeros(entry.shape, dtype=torch.uint8)
+    with (
+        ShardFile(path, direct=False) as file,
+        pytest.raises(ModelLoadError, match="cover it exactly once"),
+    ):
+        copy_in_parts(file, [TrackingCopy(entry, target)], verify=False, direct=False, path=path)
+    assert finished == []
+
+
+@pytest.mark.unit
+def test_zero_down_scale_alone_is_refused_in_shared_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """All-zero down_scale must still be rejected even when gate_up_scale is non-zero."""
+    from test_expert_slabs import _write_fp8
+
+    monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
+    directory = _write_fp8(tmp_path / "ckpt").model
+    path = pack_checkpoint(
+        directory, compute_dtype=DType.FP32, fsync=False, offload_experts=False
+    ).output_path
+    with AypkFile(path) as packed:
+        spec = packed.metadata["expert_slab_spec"]
+        down_at = spec["down_scale_at"]
+        entries: list[Any] = []
+        for entry in packed.tensors.values():
+            payload = bytearray(packed.read(entry.name))
+            if entry.name == "layers.1.mlp.experts.__slab__":
+                for row in range(0, entry.nbytes, spec["slab_bytes"]):
+                    payload[row + down_at : row + down_at + 4] = bytes(4)
+            entries.append((entry.name, entry.dtype, entry.shape, entry.layout, bytes(payload)))
+        metadata, key = dict(packed.metadata), packed.source_sha256
+    write_aypk(path, entries, source_sha256=key, metadata=metadata, fsync=False)
+    monkeypatch.setattr(
+        loader,
+        "load_model_from_aypk",
+        partial(load_model_from_aypk, share_entries=True),
+    )
+    with pytest.raises(ModelLoadError, match=r"every scale of layers\.1\.mlp"):
+        load_model(ModelSourceConfig(directory, offline=True, pack_cache="require"), DeviceConfig())
 
 
 @pytest.mark.unit
