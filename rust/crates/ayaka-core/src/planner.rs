@@ -123,6 +123,17 @@ impl StepComposer {
         decode_rows: u32,
         total_budget: u32,
     ) -> u32 {
+        self.prefill_chunk_budget_for_slo(decode_batch, decode_rows, total_budget, None)
+    }
+
+    /// Compute the prefill chunk budget using the tighter of `tpot_slo_ms` and `slo_ms_override`.
+    pub fn prefill_chunk_budget_for_slo(
+        &self,
+        decode_batch: usize,
+        decode_rows: u32,
+        total_budget: u32,
+        slo_ms_override: Option<f64>,
+    ) -> u32 {
         let token_cap = total_budget.saturating_sub(decode_rows);
         if token_cap == 0 {
             return 0;
@@ -134,7 +145,11 @@ impl StepComposer {
                 prefill_ms_per_token,
                 ..
             } => {
-                let headroom = tpot_slo_ms - self.estimate_decode_ms(decode_batch);
+                let effective_slo_ms = match slo_ms_override {
+                    Some(slo) if slo.is_finite() && slo > 0.0 => tpot_slo_ms.min(slo),
+                    _ => tpot_slo_ms,
+                };
+                let headroom = effective_slo_ms - self.estimate_decode_ms(decode_batch);
                 if headroom <= 0.0 {
                     return 0;
                 }
@@ -146,7 +161,7 @@ impl StepComposer {
 
     /// Update EWMA latency estimates from an observed step duration (for `MixedBudget`).
     pub fn observe(&mut self, decode_batch: usize, prefill_tokens: u32, step_ms: f64) {
-        if step_ms < 0.0 {
+        if !step_ms.is_finite() || step_ms < 0.0 {
             return;
         }
         let decode_est = self.estimate_decode_ms(decode_batch);
@@ -326,6 +341,7 @@ pub struct SchedulerCore {
     steps: u64,
     prefill_streak: u32,
     events: Vec<StepEvent>,
+    preempted_log: Vec<(String, u32)>,
     lookups: u64,
     hit_tokens: u64,
 }
@@ -376,6 +392,7 @@ impl SchedulerCore {
             steps: 0,
             prefill_streak: 0,
             events: Vec::new(),
+            preempted_log: Vec::new(),
             lookups: 0,
             hit_tokens: 0,
         })
@@ -395,6 +412,22 @@ impl SchedulerCore {
 
     pub fn composer_mut(&mut self) -> &mut StepComposer {
         &mut self.composer
+    }
+
+    /// Current prefill chunk budget for `decode_batch` decoding requests under `MixedBudget`.
+    pub fn prefill_chunk_budget(
+        &self,
+        decode_batch: usize,
+        decode_rows: u32,
+        total_budget: u32,
+    ) -> u32 {
+        self.composer
+            .prefill_chunk_budget(decode_batch, decode_rows, total_budget)
+    }
+
+    /// Drain `(request_id, prefill_target)` records of requests preempted since the last call.
+    pub fn take_preempted(&mut self) -> Vec<(String, u32)> {
+        core::mem::take(&mut self.preempted_log)
     }
 
     pub fn in_flight(&self) -> bool {
@@ -446,11 +479,27 @@ impl SchedulerCore {
         if self.queue.len() >= self.config.max_waiting {
             return Err(CoreError::Capacity("waiting queue is full".to_string()));
         }
+        if let Some(tbt) = req.tbt_slo_ms {
+            if !tbt.is_finite() || tbt <= 0.0 {
+                return Err(CoreError::InvalidArgument(
+                    "tbt_slo_ms must be finite and > 0".to_string(),
+                ));
+            }
+        }
         let priority = req.priority;
         let prompt_len = req.tokens.len() as u32;
         let deadline_us = req.deadline_us;
+        let ttft_target_us = req.ttft_target_us;
+        let est_prefill_us = req.est_prefill_us;
         let key = self.roster.insert(req)?;
-        self.queue.push(key, priority, prompt_len, deadline_us)?;
+        self.queue.push_with_slo(
+            key,
+            priority,
+            prompt_len,
+            deadline_us,
+            ttft_target_us,
+            est_prefill_us,
+        )?;
         Ok(key)
     }
 
@@ -491,6 +540,10 @@ impl SchedulerCore {
                 if let Some(victim) = select_victim(&self.roster, self.config.preemption_policy) {
                     self.free_kv(victim);
                     self.roster.preempt(victim, now_us)?;
+                    if let Some(slot) = self.roster.get(victim) {
+                        self.preempted_log
+                            .push((slot.ext_id.clone(), slot.prefill_target));
+                    }
                     continue;
                 }
             } else if self.roster.running_len() == 1 {
@@ -858,10 +911,15 @@ impl SchedulerCore {
                 let (decode_entries, decode_mode) = self.plan_decode_entries(lookahead)?;
                 if !decode_entries.is_empty() {
                     let decode_rows: u32 = decode_entries.iter().map(|e| e.rows).sum();
-                    let chunk_budget = self.composer.prefill_chunk_budget(
+                    let tightest_tbt = decode_entries
+                        .iter()
+                        .filter_map(|e| self.roster.get(e.key).and_then(|s| s.tbt_slo_ms))
+                        .reduce(f64::min);
+                    let chunk_budget = self.composer.prefill_chunk_budget_for_slo(
                         decode_entries.len(),
                         decode_rows,
                         budget,
+                        tightest_tbt,
                     );
                     let prefill_entries = if chunk_budget > 0 {
                         self.plan_prefill_entries(chunk_budget, now_us)?

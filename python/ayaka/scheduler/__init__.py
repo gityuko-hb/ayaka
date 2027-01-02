@@ -44,7 +44,12 @@ if TYPE_CHECKING:
         crossover_batch_size,
     )
     from ayaka.scheduler.scheduler import Scheduler
-    from ayaka.scheduler.slo_admission import OnlineLatencyModel, PrefillWork
+    from ayaka.scheduler.slo_admission import (
+        OnlineLatencyModel,
+        PrefillWork,
+        TransferRates,
+        TransferTier,
+    )
     from ayaka.scheduler.step import StepInput, StepOutput
 
 __all__ = [
@@ -77,6 +82,8 @@ __all__ = [
     "StrictSplitComposer",
     "SwapHandle",
     "SwapToHostPolicy",
+    "TransferRates",
+    "TransferTier",
     "by_slo_slack",
     "crossover_batch_size",
     "native_scheduler_available",
@@ -117,7 +124,7 @@ _EXPORTS = {
         "crossover_batch_size",
     ),
     "scheduler": ("Scheduler",),
-    "slo_admission": ("OnlineLatencyModel", "PrefillWork"),
+    "slo_admission": ("OnlineLatencyModel", "PrefillWork", "TransferRates", "TransferTier"),
     "step": ("StepInput", "StepOutput"),
 }
 

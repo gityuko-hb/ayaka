@@ -10,8 +10,9 @@ from ayaka.configs.scheduler import SchedulerConfig
 from ayaka.core.types import FinishReason
 from ayaka.scheduler.queue import RequestQueue, by_slo_slack
 from ayaka.scheduler.request import Request
+from ayaka.scheduler.roofline import HardwareProfile, OnlineRooflineSwitcher, SpilledSegment
 from ayaka.scheduler.scheduler import Scheduler
-from ayaka.scheduler.slo_admission import OnlineLatencyModel, PrefillWork
+from ayaka.scheduler.slo_admission import OnlineLatencyModel, PrefillWork, TransferRates
 from fake_runner import BLOCK_SIZE, FakeRunner, StepLoop, make_kv, make_request, rid
 
 pytestmark = pytest.mark.unit
@@ -162,3 +163,81 @@ def test_a_time_limit_ends_the_request_and_a_missed_target_does_not() -> None:
         "limited": FinishReason.TIMEOUT,
         "aimed": FinishReason.LENGTH,
     }
+
+
+def test_transfer_two_chain_ewma_tracks_wire_and_effective_rates() -> None:
+    model = OnlineLatencyModel(alpha=0.5)
+    assert model.transfer_rates("ram") == TransferRates()
+    assert model.promote_seconds() == 0.0
+    # Conservative defaults apply only when bytes > 0 before any measurement.
+    assert model.promote_seconds(ram_bytes=8_000_000_000) == pytest.approx(1.0)
+    assert model.promote_seconds(ssd_bytes=1_200_000_000) == pytest.approx(1.0)
+    assert model.promote_seconds(net_bytes=1_000_000_000) == pytest.approx(1.0)
+
+    # First sample sets both chains directly: 10 GB/s wire vs 2 GB/s effective (queueing).
+    model.observe_transfer("ram", 10_000_000, busy_seconds=0.001, total_seconds=0.005)
+    rates = model.transfer_rates("ram")
+    assert rates.samples == 1
+    assert rates.wire_bps == pytest.approx(10e9)
+    assert rates.effective_bps == pytest.approx(2e9)
+
+    # Second sample blends with alpha=0.5: wire -> 15 GB/s, effective -> 3 GB/s.
+    model.observe_transfer("ram", 20_000_000, busy_seconds=0.001, total_seconds=0.005)
+    rates2 = model.transfer_rates("ram")
+    assert rates2.samples == 2
+    assert rates2.wire_bps == pytest.approx(15e9)
+    assert rates2.effective_bps == pytest.approx(3e9)
+
+    # SSD + Net samples combine cleanly in promote_seconds.
+    model.observe_transfer("ssd", 4_000_000, busy_seconds=0.002, total_seconds=0.004)  # eff 1 GB/s
+    model.observe_transfer("net", 2_000_000, busy_seconds=0.001, total_seconds=0.002)  # eff 1 GB/s
+    assert model.promote_seconds(
+        ram_bytes=3_000_000_000, ssd_bytes=1_000_000_000, net_bytes=500_000_000
+    ) == pytest.approx(1.0 + 1.0 + 0.5)
+    assert model.promote_seconds(ram_bytes=15_000_000_000, use_effective=False) == pytest.approx(
+        1.0
+    )
+
+    # Invalid / non-finite / non-positive observations are ignored; unknown tier raises.
+    model.observe_transfer("ram", 0, busy_seconds=0.01)
+    model.observe_transfer("ram", 1024, busy_seconds=0.0)
+    model.observe_transfer("ram", 1024, busy_seconds=float("nan"))
+    model.observe_transfer("ram", 1024, busy_seconds=0.01, total_seconds=float("inf"))
+    assert model.transfer_rates("ram").samples == 2
+    with pytest.raises(ValueError, match="unknown transfer tier"):
+        model.observe_transfer("tape", 1024, busy_seconds=0.01)  # type: ignore[arg-type]
+
+
+def test_roofline_hook_provides_step_floors_without_mutating_hysteresis() -> None:
+    model = OnlineLatencyModel()
+    assert model.roofline_decode_floor_seconds(effective_rows=4) == 0.0
+    assert model.roofline_prefill_step_floor_seconds(effective_rows=64) == 0.0
+
+    profile = HardwareProfile(
+        bw_pcie_bps=20e9,
+        bw_cpu_bps=40e9,
+        bw_dram_total_bps=50e9,
+        f_cpu_flops=1e12,
+        t_sync_s=0.0,
+    )
+    switcher = OnlineRooflineSwitcher(profile, ema_alpha=1.0, hysteresis_steps=3)
+    seg = SpilledSegment(nbytes=100_000_000, bits=16.0, num_sync_points=0, is_moe=True)
+    model.attach_roofline(switcher, decode_segment=seg, prefill_segment=seg)
+
+    before_decode = model.roofline_decode_floor_seconds(effective_rows=1)
+    before_prefill = model.roofline_prefill_step_floor_seconds(effective_rows=64)
+    assert before_prefill == pytest.approx(100_000_000 / 20e9)
+    assert 0.0 < before_decode <= before_prefill
+    # Querying floors must not mutate the switcher's decode hysteresis state.
+    assert switcher._active_path is None  # pyright: ignore[reportPrivateUsage]
+    assert switcher._candidate_streak == 0  # pyright: ignore[reportPrivateUsage]
+
+    # Halving observed PCIe bandwidth doubles the streaming prefill floor.
+    switcher.observe(pcie_bps=10e9)
+    assert model.roofline_prefill_step_floor_seconds(effective_rows=64) == pytest.approx(
+        100_000_000 / 10e9
+    )
+
+    model.attach_roofline(None)
+    assert model.roofline_decode_floor_seconds(effective_rows=1) == 0.0
+    assert model.roofline_prefill_step_floor_seconds(effective_rows=64) == 0.0

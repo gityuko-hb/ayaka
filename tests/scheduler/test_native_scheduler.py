@@ -16,6 +16,7 @@ from ayaka.core.outputs import TokenLogprob
 from ayaka.core.types import FinishReason, ForwardMode, RequestId
 from ayaka.scheduler.native import NativeScheduler
 from ayaka.scheduler.scheduler import Scheduler
+from ayaka.scheduler.slo_admission import PrefillWork
 from ayaka.scheduler.step import StepInput, StepOutput
 from fake_runner import make_kv, make_request
 
@@ -396,3 +397,123 @@ def test_seeded_scheduler_parity(seed: int, blocks: int, budget: int, ahead: boo
     assert _trace(NativeScheduler, seed, blocks, budget, ahead) == _trace(
         Scheduler, seed, blocks, budget, ahead
     )
+
+
+def test_native_mixed_budget_tbt_slo_and_observe_step_parity() -> None:
+    cfg = SchedulerConfig(
+        max_tokens_per_step=64,
+        step_composer="mixed_budget",
+        tpot_slo_ms=50.0,
+        backend="rust",
+    )
+    py_sched = Scheduler(cfg, make_kv(64), eos_token_ids=(999,))
+    rs_sched = NativeScheduler(cfg, make_kv(64), eos_token_ids=(999,))
+
+    for sched in (py_sched, rs_sched):
+        # First request with very tight per-request tbt_slo_ms (4ms < base_decode 5ms).
+        sched.add_request(replace(make_request("tight", 8, max_tokens=4), tbt_slo_ms=4.0))
+        s1 = sched.schedule()
+        assert s1 is not None
+        assert s1.mode is ForwardMode.PREFILL
+        sched.update(StepOutput(step_id=s1.step_id, request_ids=s1.request_ids, tokens=((42,),)))
+        sched.take_events()
+
+        # Enqueue a waiting prefill: tight tbt_slo_ms forces pure DECODE (zero mixed chunk).
+        sched.add_request(make_request("waiter", 16, max_tokens=2))
+        s2 = sched.schedule()
+        assert s2 is not None
+        assert s2.mode is ForwardMode.DECODE
+        assert s2.request_ids == (RequestId("tight"),)
+        sched.update(StepOutput(step_id=s2.step_id, request_ids=s2.request_ids, tokens=((999,),)))
+        sched.take_events()
+
+        # Feed slow decode + slow prefill observations so headroom shrinks below 32 tokens.
+        for _ in range(15):
+            sched.observe_step(decode_batch=1, prefill_tokens=0, step_ms=48.0)
+            sched.observe_step(decode_batch=0, prefill_tokens=10, step_ms=5.0)
+
+    # Both schedulers must adapt identically and stay within the tightened mixed budget (< 32 rows).
+    s4_results: list[StepInput] = []
+    for sched in (py_sched, rs_sched):
+        s3 = sched.schedule()
+        assert s3 is not None
+        assert s3.mode is ForwardMode.PREFILL
+        sched.update(StepOutput(step_id=s3.step_id, request_ids=s3.request_ids, tokens=((43,),)))
+        sched.take_events()
+        sched.add_request(make_request("waiter2", 32, max_tokens=1))
+        s4 = sched.schedule()
+        assert s4 is not None
+        assert s4.mode is ForwardMode.MIXED
+        assert s4.rows_per_request[0] < 32
+        s4_results.append(s4)
+    assert s4_results[0].rows_per_request == s4_results[1].rows_per_request
+
+
+def test_native_slo_slack_orders_by_ttft_target_and_measured_prefill() -> None:
+    cfg = SchedulerConfig(policy="slo_slack", max_tokens_per_step=4, max_running=1, backend="rust")
+    py_sched = Scheduler(cfg, make_kv(64), clock=lambda: 0.0)
+    rs_sched = NativeScheduler(cfg, make_kv(64), clock=lambda: 0.0)
+
+    for sched in (py_sched, rs_sched):
+        for _ in range(4):
+            sched.latency.observe_prefill(PrefillWork.between(0, 100), 1.0)  # 10 ms/tok
+        # long_tight: 300ms target - 160ms prefill = 140ms slack -> MUST go first!
+        # short_loose: 250ms target - 40ms prefill = 210ms slack -> second!
+        # untimed: no target -> third!
+        sched.add_request(make_request("untimed", 4, max_tokens=1))
+        sched.add_request(replace(make_request("short_loose", 4, max_tokens=1), ttft_slo_ms=250.0))
+        sched.add_request(replace(make_request("long_tight", 16, max_tokens=1), ttft_slo_ms=300.0))
+
+    py_order: list[str] = []
+    rs_order: list[str] = []
+    for sched, order in ((py_sched, py_order), (rs_sched, rs_order)):
+        while sched.has_unfinished:
+            step = sched.schedule()
+            assert step is not None
+            if step.request_ids[0] not in order:
+                order.append(str(step.request_ids[0]))
+            sched.update(
+                StepOutput(
+                    step_id=step.step_id,
+                    request_ids=step.request_ids,
+                    tokens=tuple((42,) if emit else () for emit in step.need_logits),
+                )
+            )
+            sched.take_events()
+
+    assert rs_order == ["long_tight", "short_loose", "untimed"]
+    assert rs_order == py_order
+
+
+def test_native_preemption_updates_admission_gate_backlog() -> None:
+    cfg = SchedulerConfig(
+        slo_admission=True,
+        max_tokens_per_step=4,
+        max_running=2,
+        backend="rust",
+    )
+    sched = NativeScheduler(cfg, make_kv(5), eos_token_ids=(999,))
+    gate = sched._gate  # pyright: ignore[reportPrivateUsage]
+    assert gate is not None
+
+    sched.add_request(make_request("a", 4, max_tokens=12))
+    sched.add_request(make_request("b", 4, max_tokens=12))
+    saw_preemption_backlog = False
+    for _ in range(30):
+        step = sched.schedule()
+        if step is None:
+            break
+        if sched.num_preempted > 0:
+            assert gate.backlog.started.tokens > 0
+            saw_preemption_backlog = True
+            break
+        sched.update(
+            StepOutput(
+                step_id=step.step_id,
+                request_ids=step.request_ids,
+                tokens=tuple((44,) if emit else () for emit in step.need_logits),
+            )
+        )
+        sched.take_events()
+
+    assert saw_preemption_backlog
