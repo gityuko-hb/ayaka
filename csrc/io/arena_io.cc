@@ -775,6 +775,9 @@ struct LinuxUringState {
     bool has_reg_buf = false;
     uintptr_t reg_slab_base = 0;
     uint64_t reg_slab_bytes = 0;
+    // Counts the batches. Completions carry it, so those of a batch that was given up do not
+    // answer a later one.
+    uint32_t batch = 0;
 };
 
 static inline int sys_io_uring_setup(uint32_t entries, struct io_uring_params* p) {
@@ -872,7 +875,10 @@ static bool linux_uring_init(LinuxUringState& st, int file_fd, uint32_t queue_de
  *
  * The kernel writes to the buffers until a transfer completes, and a completion that is not taken
  * would be counted for the next batch. So an error ends nothing early: what was submitted is
- * waited for, what was not is withdrawn. */
+ * waited for, what was not is withdrawn.
+ *
+ * -23 is the one exception: the kernel refuses to wait, and nobody can say when it is done with
+ * the buffers. The caller must not give them to anything else. */
 int32_t submit_uring_chunk(
     LinuxUringState& u,
     int fd,
@@ -881,6 +887,7 @@ int32_t submit_uring_chunk(
 ) {
     const uint32_t mask = *u.sq_ring_mask;
     const uint32_t cq_mask = *u.cq_ring_mask;
+    const uint64_t batch = static_cast<uint64_t>(++u.batch) << 32u;
     uint32_t tail = *u.sq_tail;
     for (uint32_t i = 0; i < n; ++i) {
         const AyakaIoBatchDesc* d = items[i];
@@ -902,7 +909,7 @@ int32_t submit_uring_chunk(
         sqe->off = d->arena_offset;
         sqe->addr = reinterpret_cast<uint64_t>(d->host_buf);
         sqe->len = d->nbytes;
-        sqe->user_data = i;
+        sqe->user_data = batch | i;
         u.sq_array[sq_idx] = sq_idx;
         ++tail;
     }
@@ -959,9 +966,13 @@ int32_t submit_uring_chunk(
         const uint32_t ready = __atomic_load_n(u.cq_tail, __ATOMIC_ACQUIRE);
         for (; head != ready; ++head) {
             const struct io_uring_cqe& cqe = u.cqes[head & cq_mask];
-            if (cqe.user_data < n) {
-                results[cqe.user_data] = cqe.res;
-                seen[cqe.user_data] = true;
+            const uint64_t slot = cqe.user_data ^ batch;
+            if (slot >> 32u) {
+                continue;  // from a batch that was given up
+            }
+            if (slot < n) {
+                results[slot] = cqe.res;
+                seen[slot] = true;
             } else if (rc == 0) {
                 rc = -22;
             }
