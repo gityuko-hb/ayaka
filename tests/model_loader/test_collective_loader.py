@@ -10,8 +10,10 @@ import pytest
 torch: Any = pytest.importorskip("torch")
 from torch.nn import functional  # noqa: E402
 
+from ayaka.core.errors import ModelLoadError  # noqa: E402
 from ayaka.distributed.groups import EmulatedFabric, ParallelTopology, TorchProcessGroup  # noqa: E402
 from ayaka.layers.parallel import ColumnParallelLinear, RowParallelLinear  # noqa: E402
+from ayaka.model_loader import collective  # noqa: E402
 from ayaka.model_loader.collective import (  # noqa: E402
     ParallelLoadContext,
     collective_load_aypk_expert_slabs,
@@ -19,7 +21,7 @@ from ayaka.model_loader.collective import (  # noqa: E402
     infer_shard_spec,
 )
 from ayaka.utils.dtypes import DType  # noqa: E402
-from ayaka.weights.aypk import AYPK_LAYOUT_EXPERT_SLAB, write_aypk  # noqa: E402
+from ayaka.weights.aypk import AYPK_LAYOUT_EXPERT_SLAB, AypkFile, write_aypk  # noqa: E402
 from safetensors_files import write_safetensors  # noqa: E402
 
 if TYPE_CHECKING:
@@ -384,3 +386,68 @@ def test_subgroup_uses_group_relative_peers(monkeypatch: pytest.MonkeyPatch) -> 
     buf = wrapper.recv(1, like=tensor)
     send.assert_called_once_with(tensor, group_dst=1, group=group)
     recv.assert_called_once_with(buf, group_src=1, group=group)
+
+
+_SLAB = "layers.0.mlp.experts.__slab__"
+
+
+def _write_slab(path: Path, *, dtype: DType = DType.UINT8, compute_crc: bool = True) -> Any:
+    slab = torch.randint(0, 255, (4, 6000), dtype=torch.uint8)
+    shape = (4, 6000) if dtype is DType.UINT8 else (4, 6000 * 8 // dtype.bits)
+    write_aypk(
+        path,
+        [(_SLAB, dtype, shape, AYPK_LAYOUT_EXPERT_SLAB, memoryview(slab.reshape(-1).numpy()))],
+        source_sha256=b"\x00" * 32,
+        fsync=False,
+        compute_crc=compute_crc,
+    )
+    return slab
+
+
+def _flip(path: Path, at: int) -> None:
+    with AypkFile(path) as packed:
+        offset = packed.tensors[_SLAB].offset + at
+    with path.open("r+b") as handle:
+        handle.seek(offset)
+        byte = handle.read(1)[0]
+        handle.seek(offset)
+        handle.write(bytes([byte ^ 1]))
+
+
+@pytest.mark.parametrize("expert", [0, 3])
+@pytest.mark.parametrize("rank", [0, 1])
+def test_a_changed_byte_anywhere_in_a_slab_stops_every_rank_that_reads_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rank: int, expert: int
+) -> None:
+    """The checksum covers all experts, so a rank also refuses a slab broken outside its slice."""
+    monkeypatch.setattr(collective, "STRIPE_BYTES", 4096)  # several reads for every part
+    path = tmp_path / "slab.ayaka"
+    slab = _write_slab(path)
+    topo = ParallelTopology(tp_size=2, ep_size=2)
+    ctx = ParallelLoadContext(topo, topo.coords_of(rank))
+    own = slab[2 * rank : 2 * rank + 2]
+
+    loaded, stats = collective_load_aypk_expert_slabs(path, ctx, direct_io="off")
+    assert torch.equal(loaded[_SLAB], own)
+    assert (stats.bytes_read, stats.bytes_read_to_verify) == (own.nbytes, slab.nbytes - own.nbytes)
+
+    _flip(path, expert * 6000 + 5999)
+    for verify in ("auto", "full"):
+        with pytest.raises(ModelLoadError, match="do not match their checksum"):
+            collective_load_aypk_expert_slabs(path, ctx, pack_verify=verify, direct_io="off")
+    _, stats = collective_load_aypk_expert_slabs(path, ctx, pack_verify="header", direct_io="off")
+    assert (stats.bytes_read, stats.bytes_read_to_verify) == (own.nbytes, 0)
+
+
+def test_a_slab_without_checksums_is_read_once_and_one_of_floats_is_refused(
+    tmp_path: Path,
+) -> None:
+    topo = ParallelTopology(tp_size=2, ep_size=2)
+    ctx = ParallelLoadContext(topo, topo.coords_of(1))
+    slab = _write_slab(tmp_path / "plain.ayaka", compute_crc=False)
+    loaded, stats = collective_load_aypk_expert_slabs(tmp_path / "plain.ayaka", ctx)
+    assert torch.equal(loaded[_SLAB], slab[2:])
+    assert stats.bytes_read_to_verify == 0
+    _write_slab(tmp_path / "floats.ayaka", dtype=DType.FP32)
+    with pytest.raises(ModelLoadError, match="uint8"):
+        collective_load_aypk_expert_slabs(tmp_path / "floats.ayaka", ctx)

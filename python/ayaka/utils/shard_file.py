@@ -100,6 +100,8 @@ class ShardFile:
     Args:
         path: The file.
         size: The bytes it had when its header was read, if that was before now.
+        mtime_ns: The time of its last change as it was then. A file that was replaced since by
+            one of the same size is refused too.
         direct: Request 4 KiB-aligned direct reads (``O_DIRECT`` / read-only arena I/O),
             falling back cleanly to buffered reads on unsupported filesystems or ``EINVAL``.
         drop_cache: Advise the kernel to drop read ranges via ``POSIX_FADV_DONTNEED`` on
@@ -108,7 +110,8 @@ class ShardFile:
             the native kernel library exposes it.
 
     Raises:
-        ModelLoadError: If the file cannot be opened or no longer has ``size`` bytes.
+        ModelLoadError: If the file cannot be opened, or is no longer the one that ``size`` and
+            ``mtime_ns`` describe.
     """
 
     def __init__(
@@ -116,6 +119,7 @@ class ShardFile:
         path: Path,
         *,
         size: int | None = None,
+        mtime_ns: int | None = None,
         direct: bool = False,
         drop_cache: bool = False,
         use_arena: bool = True,
@@ -144,8 +148,15 @@ class ShardFile:
                 f"{size}; it changed after it was opened",
                 context={"path": str(path)},
             )
+        if mtime_ns is not None and self._identity[1] != mtime_ns:
+            self.close()
+            raise self._changed()
         if direct:
             self._open_direct(use_arena=use_arena)
+            # Direct reads open the path again, so it must still name the file opened above.
+            if self._use_direct and self._path_state() != self._identity:
+                self.close()
+                raise self._changed()
 
     def _open_direct(self, *, use_arena: bool) -> None:
         if use_arena:
@@ -200,6 +211,19 @@ class ShardFile:
     def _state(self) -> tuple[int, int]:
         status = os.fstat(self._file.fileno())
         return status.st_size, status.st_mtime_ns
+
+    def _path_state(self) -> tuple[int, int] | None:
+        try:
+            status = self.path.stat()
+        except OSError:
+            return None
+        return status.st_size, status.st_mtime_ns
+
+    def _changed(self) -> ModelLoadError:
+        return ModelLoadError(
+            f"{self.path}: the file changed after its header was read",
+            context={"path": str(self.path)},
+        )
 
     def _disable_direct_and_fallback(self) -> None:
         with self._lock:

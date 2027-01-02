@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import json
 import os
-import re
 import weakref
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -18,24 +16,18 @@ from ayaka.configs.model_source import ModelSourceConfig  # noqa: E402
 from ayaka.core.errors import ModelLoadError  # noqa: E402
 from ayaka.layers.ffn.moe import MoEBlock  # noqa: E402
 from ayaka.memory.expert_pool import PagedExpertPool  # noqa: E402
-from ayaka.model_loader import loader  # noqa: E402
+from ayaka.model_loader import loader, packer  # noqa: E402
 from ayaka.model_loader.loader import describe_model, load_model  # noqa: E402
 from ayaka.model_loader.packer import load_model_from_aypk, pack_checkpoint  # noqa: E402
 from ayaka.model_loader.placed import ExpertSlabs  # noqa: E402
 from ayaka.model_loader.source import resolve_source  # noqa: E402
-from ayaka.models.registry import resolve_model  # noqa: E402
-from ayaka.ops.backend import load_backend  # noqa: E402
 from ayaka.utils.dtypes import DType  # noqa: E402
 from ayaka.weights.aypk import (  # noqa: E402
     AypkFile,
     compute_source_fingerprint,
     write_aypk,
 )
-from ayaka.weights.quant import read_quant_format  # noqa: E402
-from fp8_support import fp8_data  # noqa: E402
-from gpt2_support import tensor_data  # noqa: E402
-from placement_support import tiny_config, write_random_checkpoint  # noqa: E402
-from safetensors_files import write_safetensors  # noqa: E402
+from placement_support import write_fp8_experts, write_random_checkpoint  # noqa: E402
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -57,55 +49,6 @@ def _fp8_pool(blocks: list[MoEBlock], device: str, dtype: Any) -> PagedExpertPoo
     return PagedExpertPool(
         4, len(blocks), experts.num_experts, 128, 128, dtype=dtype, device=device, fp8=True
     )
-
-
-def _write_fp8(directory: Path, *, stacked: bool = False) -> ModelSourceConfig:
-    """Block FP8 with the scales in a shard before the weights, experts stacked on request."""
-    from ayaka.configs.model import ModelConfig
-
-    raw: dict[str, Any] = tiny_config(
-        "hybrid_moe",
-        hidden_size=128,
-        moe_intermediate_size=128,
-        shared_expert_intermediate_size=128,
-    )
-    gates = [f"model.language_model.layers.{layer}.mlp.gate" for layer in range(8)]
-    raw["quantization_config"] = {
-        "quant_method": "fp8",
-        "weight_block_size": [128, 128],
-        "modules_to_not_convert": ["lm_head", *gates],
-    }
-    config = ModelConfig.from_hf_config(raw)
-    model: Any = resolve_model(config.architecture)(
-        config,
-        ops=load_backend(["torch"], device="cpu", dtype=DType.FP32),
-        dtype=DType.FP32,
-        device="meta",
-        quant=read_quant_format(raw),
-    )
-    model._stacked_experts = stacked
-    generator = torch.Generator().manual_seed(5)
-    shards: tuple[dict[str, Any], dict[str, Any]] = ({}, {})
-    for spec in model.checkpoint_specs():
-        value = torch.randn(spec.shape, generator=generator)
-        is_scale = spec.name.endswith("_scale")
-        name = re.sub(r"weight_scale$", "weight_scale_inv", spec.name)
-        if spec.dtype is DType.FP8_E4M3:
-            entry = fp8_data(value.to(torch.float8_e4m3fn))
-        else:
-            entry = tensor_data(value.abs() * 0.03 + 1e-3 if is_scale else value * 0.2)
-        shards[0 if is_scale else 1][name] = entry
-    directory.mkdir(parents=True, exist_ok=True)
-    (directory / "config.json").write_text(json.dumps(raw), encoding="utf-8")
-    weight_map: dict[str, str] = {}
-    for position, entries in enumerate(shards, start=1):
-        filename = f"model-{position:05d}-of-00002.safetensors"
-        write_safetensors(directory / filename, entries)
-        weight_map |= dict.fromkeys(entries, filename)
-    (directory / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": weight_map}), encoding="utf-8"
-    )
-    return ModelSourceConfig(str(directory), offline=True)
 
 
 def _materialize_others(model: Any, store: Any) -> None:
@@ -159,7 +102,7 @@ def test_fp8_experts_and_scales_equal_a_second_copy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stacked: bool
 ) -> None:
     """What the loader leaves in the slab is what the pool would have packed after the load."""
-    source, device = _write_fp8(tmp_path, stacked=stacked), DeviceConfig()
+    source, device = write_fp8_experts(tmp_path, stacked=stacked), DeviceConfig()
     separate = load_model(source, device, offload_experts_to_cpu=True)
     monkeypatch.setattr(loader, "should_pin_host_experts", lambda *_: True)
     model = load_model(source, device, offload_experts_to_cpu=True)
@@ -187,7 +130,7 @@ def test_a_pack_written_from_slabs_is_the_one_written_from_matrices(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``pack_cache="auto"`` packs after the load, when the experts are only in their slabs."""
-    source = _write_fp8(tmp_path / "ckpt")
+    source = write_fp8_experts(tmp_path / "ckpt")
     files: list[Path] = []
     for pinned in (False, True):
         cache = tmp_path / f"cache-{pinned}"
@@ -223,7 +166,7 @@ def test_slabs_of_another_size_are_refused(tmp_path: Path) -> None:
 @pytest.mark.gpu
 def test_the_pool_takes_the_slab_as_it_is(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """No second copy: the pool never packs, and pages the very memory the loader filled."""
-    source = _write_fp8(tmp_path)
+    source = write_fp8_experts(tmp_path)
     device = DeviceConfig(device="cuda", dtype=DType.BF16, backends=("torch",))
     model = load_model(source, device, offload_experts_to_cpu=True, expert_pin_mode="all")
 
@@ -298,7 +241,7 @@ def _packed_source(
 ) -> tuple[ModelSourceConfig, Path]:
     """An FP8 checkpoint with its packed file, on a machine that page-locks the experts."""
     monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
-    source = _write_fp8(tmp_path / "ckpt")
+    source = write_fp8_experts(tmp_path / "ckpt")
     path = pack_checkpoint(
         source.model, compute_dtype=DType.FP32, fsync=False, expert_slab=expert_slab
     ).output_path
@@ -424,7 +367,7 @@ def test_a_pack_without_the_scales_is_refused(
 @pytest.mark.unit
 def test_a_changed_header_changes_the_key_of_the_pack(tmp_path: Path) -> None:
     """Even when the size and the time of the shard are what they were."""
-    source = _write_fp8(tmp_path)
+    source = write_fp8_experts(tmp_path)
     shard = next(iter(sorted(tmp_path.glob("*.safetensors"))))
     before, status = compute_source_fingerprint(tmp_path, compute_dtype="bf16"), shard.stat()
     raw = bytearray(shard.read_bytes())
@@ -569,7 +512,7 @@ def test_expert_slab_roundtrip_and_spec_mismatch(
     from ayaka.weights.aypk import AYPK_LAYOUT_EXPERT_SLAB, EXPERT_SLAB_SUFFIX
 
     monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
-    source = _write_fp8(tmp_path / "ckpt")
+    source = write_fp8_experts(tmp_path / "ckpt")
     report = pack_checkpoint(source.model, compute_dtype=DType.FP32, fsync=False, expert_slab=True)
     with AypkFile(report.output_path) as packed:
         slab_entries = [e for e in packed.tensors.values() if e.name.endswith(EXPERT_SLAB_SUFFIX)]
@@ -628,6 +571,140 @@ def test_expert_slab_roundtrip_and_spec_mismatch(
         load_model_from_aypk(model, bad_path)
 
 
+def _assert_computes_as(loaded: Any, expected: Any) -> None:
+    """The experts are the same matrices in the same place, and a block gives the same output."""
+    for ours, reference in zip(_blocks(loaded), _blocks(expected), strict=True):
+        like = reference.experts.stacked()[0]
+        for left, right in zip(ours.experts.stacked(), reference.experts.stacked(), strict=True):
+            assert (left.dtype, left.device) == (right.dtype, right.device)
+            assert torch.equal(left, right)
+        rows = torch.randn(5, ours.experts.hidden_size, dtype=like.dtype, device=like.device)
+        assert torch.equal(ours(rows), reference(rows))
+
+
+def _check_resident_experts(tmp_path: Path, device: DeviceConfig, kind: str, tee: bool) -> None:
+    """Experts that are not offloaded belong to the device, also when they come out of a pack."""
+    if kind == "fp8":
+        directory = write_fp8_experts(tmp_path / "ckpt").model
+    else:
+        directory = str(write_random_checkpoint(tmp_path / "ckpt", kind, dtype=torch.bfloat16))
+    expected = load_model(ModelSourceConfig(directory, offline=True), device)
+    if tee:
+        source = ModelSourceConfig(directory, offline=True, pack_cache="auto")
+        cast("Any", load_model(source, device))._aypk_build_handle.wait()
+    else:
+        pack_checkpoint(directory, compute_dtype=device.dtype, fsync=False, offload_experts=False)
+    source = ModelSourceConfig(directory, offline=True, pack_cache="require")
+    for residency in ("auto", "mmap"):
+        loaded = load_model(source, device, weight_residency=cast("Any", residency))
+        _assert_computes_as(loaded, expected)
+
+
+_RESIDENT = pytest.mark.parametrize(
+    ("kind", "tee"), [("hybrid_moe", False), ("hybrid_moe", True), ("fp8", False)]
+)
+
+
+@pytest.mark.unit
+@_RESIDENT
+def test_resident_experts_come_out_of_a_pack_as_out_of_the_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, tee: bool
+) -> None:
+    monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
+    _check_resident_experts(tmp_path, DeviceConfig(), kind, tee)
+
+
+@pytest.mark.gpu
+@_RESIDENT
+def test_resident_experts_come_out_of_a_pack_onto_the_gpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, tee: bool
+) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setattr(packer, "STRIPE_BYTES", 300_000)  # a few experts at a time
+    device = DeviceConfig(device="cuda", dtype=DType.BF16, backends=("torch",))
+    _check_resident_experts(tmp_path, device, kind, tee)
+
+
+@pytest.mark.unit
+def test_expanded_experts_are_not_packed_and_a_pack_of_them_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Once multiplied by their scales, 8-bit experts cannot be written back to a pack.
+
+    Such packs were written with scales of zero and valid checksums; they still lie in caches.
+    """
+    monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
+    directory = write_fp8_experts(tmp_path / "ckpt").model
+    auto = ModelSourceConfig(directory, offline=True, pack_cache="auto")
+    expected = load_model(auto, DeviceConfig())
+    assert not hasattr(expected, "_aypk_build_handle")
+    assert not list((tmp_path / "cache").rglob("*.ayaka"))
+
+    path = pack_checkpoint(
+        directory, compute_dtype=DType.FP32, fsync=False, offload_experts=False
+    ).output_path
+    with AypkFile(path) as packed:
+        spec = packed.metadata["expert_slab_spec"]
+        scales = ((spec["gate_up_scale_at"], 8), (spec["down_scale_at"], 4))
+        entries: list[Any] = []
+        for entry in packed.tensors.values():
+            payload = bytearray(packed.read(entry.name))
+            if entry.name == "layers.1.mlp.experts.__slab__":
+                for row in range(0, entry.nbytes, spec["slab_bytes"]):
+                    for first, size in scales:
+                        payload[row + first : row + first + size] = bytes(size)
+            entries.append((entry.name, entry.dtype, entry.shape, entry.layout, bytes(payload)))
+        metadata, key = dict(packed.metadata), packed.source_sha256
+    write_aypk(path, entries, source_sha256=key, metadata=metadata, fsync=False)
+    with pytest.raises(ModelLoadError, match=r"every scale of layers\.1\.mlp"):
+        load_model(ModelSourceConfig(directory, offline=True, pack_cache="require"), DeviceConfig())
+    _assert_computes_as(load_model(auto, DeviceConfig()), expected)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("defect", ["shape", "missing", "slab"])
+def test_a_refused_pack_leaves_the_model_as_it_was(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defect: str
+) -> None:
+    """Everything in the table is checked first, so the last entry can still refuse the file."""
+    monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
+    directory = write_random_checkpoint(tmp_path / "ckpt", "hybrid_moe", dtype=torch.bfloat16)
+    source = ModelSourceConfig(str(directory), offline=True)
+    path = pack_checkpoint(directory, compute_dtype=DType.FP32, fsync=False).output_path
+    with AypkFile(path) as packed:
+        entries: list[Any] = [
+            (e.name, e.dtype, e.shape, e.layout, bytes(packed.read(e.name)))
+            for e in sorted(packed.tensors.values(), key=lambda e: e.offset)
+        ]
+        metadata, key = dict(packed.metadata), packed.source_sha256
+    # The slabs come first in the file, and the tensors after them are what a defect is put in.
+    last = next(i for i in reversed(range(len(entries))) if len(entries[i][2]) == 2)
+    name, dtype, shape, layout, payload = entries[last]
+    if defect == "missing":
+        del entries[last]
+    elif defect == "shape":
+        entries[last] = (name, dtype, shape[::-1], layout, payload)
+        assert shape[0] != shape[1]
+    else:
+        last = max(i for i, entry in enumerate(entries) if entry[0].endswith("__slab__"))
+        slab, dtype, shape, layout, payload = entries[last]
+        entries[last] = (slab, dtype, (shape[0] // 2, shape[1] * 2), layout, payload)
+    write_aypk(path, entries, source_sha256=key, metadata=metadata, fsync=False)
+
+    model = load_model(source, DeviceConfig())
+    before = {name: (id(p), p.clone()) for name, p in model.named_parameters()}
+    with pytest.raises(ModelLoadError):
+        load_model_from_aypk(model, path, zero_copy_host_params=before.keys())
+    after = dict(model.named_parameters())
+    assert after.keys() == before.keys()
+    for name, (identity, value) in before.items():
+        assert id(after[name]) == identity
+        assert torch.equal(after[name], value)
+    assert all(block.experts.host_slab is None for block in _blocks(model))
+
+
 @pytest.mark.unit
 def test_aypk_build_handle_progress_and_cancel(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -637,7 +714,7 @@ def test_aypk_build_handle_progress_and_cancel(
     from ayaka.model_loader.aypk_builder import start_aypk_build
 
     monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
-    source = _write_fp8(tmp_path / "ckpt")
+    source = write_fp8_experts(tmp_path / "ckpt")
     out = tmp_path / "out.ayaka"
     handle = start_aypk_build(source.model, out, compute_dtype=DType.FP32, fsync=False)
     report = handle.wait()
@@ -663,7 +740,7 @@ def test_streaming_tee_pack_matches_standalone(
 ) -> None:
     """Streaming Tee-Pack produces a valid cache readable by pack_cache='require'."""
     monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
-    source = _write_fp8(tmp_path / "ckpt")
+    source = write_fp8_experts(tmp_path / "ckpt")
     auto_src = ModelSourceConfig(source.model, offline=True, pack_cache="auto")
     first = load_model(auto_src, DeviceConfig(), offload_experts_to_cpu=True)
     handle = getattr(first, "_aypk_build_handle", None)
@@ -691,7 +768,7 @@ def test_tee_pack_finalize_is_non_blocking_with_sliced_pieces(
 
     monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setattr(loader, "STRIPE_BYTES", 2048)
-    source = _write_fp8(tmp_path / "ckpt")
+    source = write_fp8_experts(tmp_path / "ckpt")
     gate = threading.Event()
     orig_pwrite = aypk_builder._pwrite_all  # pyright: ignore[reportPrivateUsage]
     blocked_once = False
@@ -734,7 +811,7 @@ def test_tee_pack_pause_resume_and_error_unblocks_enqueue(
     from ayaka.model_loader import aypk_builder
 
     monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
-    source = _write_fp8(tmp_path / "ckpt")
+    source = write_fp8_experts(tmp_path / "ckpt")
     auto_src = ModelSourceConfig(source.model, offline=True, pack_cache="auto")
 
     # 1. Writer error during streaming unblocks _enqueue() and leaves no corrupt cache file.
@@ -771,7 +848,7 @@ def test_expert_dma_bounce_buffer_unpinned_mmap_slab(
     if not torch.cuda.is_available() or not native_pool.replay_available():
         pytest.skip("CUDA or native replay library unavailable")
     monkeypatch.setenv("AYAKA_CACHE_DIR", str(tmp_path / "cache"))
-    source = _write_fp8(tmp_path / "ckpt")
+    source = write_fp8_experts(tmp_path / "ckpt")
     pack_checkpoint(source.model, compute_dtype=DType.BF16, fsync=False, expert_slab=True)
     dev = DeviceConfig(device="cuda", dtype=DType.BF16, backends=("torch",))
     mmap_model = load_model(
