@@ -153,6 +153,8 @@ message GenerateRequest {
   optional double ttft_slo_ms = 14;
   // Seconds after which the request ends with a timeout.
   optional double timeout_s = 15;
+  // Target time between output tokens, in milliseconds; missing it ends nothing.
+  optional double tbt_slo_ms = 16;
 }
 
 message TokenLogprob {

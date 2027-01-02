@@ -68,11 +68,37 @@ def test_every_engine_command_takes_the_scheduling_flags(command: str) -> None:
 def test_the_admission_flags_reach_the_scheduler_config() -> None:
     from ayaka.entrypoints.cli.command import _engine_config  # pyright: ignore[reportPrivateUsage]
 
-    args = build_parser().parse_args(["serve", "m", "--slo-admission", "--ttft-slo-ms", "2500"])
+    args = build_parser().parse_args(
+        [
+            "serve",
+            "m",
+            "--slo-admission",
+            "--ttft-slo-ms",
+            "2500",
+            "--step-composer",
+            "mixed_budget",
+            "--tpot-slo-ms",
+            "75",
+        ]
+    )
     config = _engine_config(args)
 
     assert config.scheduler.slo_admission is True
     assert config.scheduler.default_ttft_slo_ms == 2500.0
+    assert config.scheduler.step_composer == "mixed_budget"
+    assert config.scheduler.tpot_slo_ms == 75.0
+
+
+def test_mixed_batches_conflicts_with_explicit_strict_split() -> None:
+    from ayaka.core.errors import ConfigError
+    from ayaka.entrypoints.cli.command import _engine_config  # pyright: ignore[reportPrivateUsage]
+
+    args = build_parser().parse_args(
+        ["serve", "m", "--mixed-batches", "--step-composer", "strict_split"]
+    )
+    with pytest.raises(ConfigError) as caught:
+        _engine_config(args)
+    assert caught.value.code == "MIXED_COMPOSER_CONFLICT"
 
 
 def test_the_scheduling_defaults_are_the_config_defaults() -> None:
@@ -85,7 +111,7 @@ def test_the_scheduling_defaults_are_the_config_defaults() -> None:
     assert config.scheduler == SchedulerConfig()
 
 
-@pytest.mark.parametrize("flag", ["--scheduling-policy", "--preemption-policy"])
+@pytest.mark.parametrize("flag", ["--scheduling-policy", "--preemption-policy", "--step-composer"])
 def test_an_unknown_policy_is_a_usage_error(flag: str) -> None:
     with pytest.raises(SystemExit):
         build_parser().parse_args(["serve", "m", flag, "random"])

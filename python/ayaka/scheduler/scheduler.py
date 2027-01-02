@@ -43,8 +43,10 @@ sets the reason, frees the KV, releases the batch row and queues the last event.
 from __future__ import annotations
 
 import time
+from bisect import bisect_right
 from collections import deque
 from dataclasses import replace
+from itertools import accumulate
 from typing import TYPE_CHECKING, Final
 
 from ayaka.core.errors import (
@@ -56,7 +58,12 @@ from ayaka.core.errors import (
 from ayaka.core.types import FinishReason, ForwardMode
 from ayaka.kvcache.inflight import InFlightPrefixTracker
 from ayaka.kvcache.pressure import PressureLevel, PressureThresholds, evaluate_pressure
-from ayaka.scheduler.composer import MixedBudgetComposer, StepComposer, StrictSplitComposer
+from ayaka.scheduler.composer import (
+    MixedBudgetComposer,
+    MixedPace,
+    StepComposer,
+    StrictSplitComposer,
+)
 from ayaka.scheduler.planning import (
     build_step_input,
     check_context,
@@ -75,6 +82,7 @@ from ayaka.scheduler.roster import InFlight, Roster, timeout_error
 from ayaka.scheduler.slo_admission import AdmissionGate, OnlineLatencyModel, PrefillWork
 from ayaka.scheduler.stats import SchedulerStats
 from ayaka.scheduler.step import placeholder_token
+from ayaka.scheduler.step_costs import StepCosts
 from ayaka.utils.validation import require_int
 
 if TYPE_CHECKING:
@@ -154,7 +162,37 @@ class Scheduler:
             resolve_policy(config.policy),
             max_bypasses=config.max_bypasses if config.policy == "slo_slack" else None,
         )
+        self._use_custom_composer = composer is not None or config.step_composer == "mixed_budget"
+        self._order = StepComposer(config.max_consecutive_prefills)
+        if composer is not None:
+            resolved_composer: StepStrategy = composer
+        elif config.step_composer == "mixed_budget":
+            resolved_composer = MixedBudgetComposer(
+                tpot_slo_ms=config.tpot_slo_ms,
+                max_consecutive_prefills=config.max_consecutive_prefills,
+                pressure_thresholds=self._thresholds,
+                prefix_wait_timeout=config.prefix_wait_timeout,
+                cache_aware=(config.policy == "cache_aware"),
+                cache_aware_window=CACHE_AWARE_WINDOW,
+                cache_aware_max_passes=CACHE_AWARE_MAX_PASSES,
+            )
+        else:
+            resolved_composer = StrictSplitComposer(
+                max_consecutive_prefills=config.max_consecutive_prefills,
+                pressure_thresholds=self._thresholds,
+                prefix_wait_timeout=config.prefix_wait_timeout,
+                mixed_batches=config.mixed_batches,
+                cache_aware=(config.policy == "cache_aware"),
+                cache_aware_window=CACHE_AWARE_WINDOW,
+                cache_aware_max_passes=CACHE_AWARE_MAX_PASSES,
+            )
+        self._composer: StepStrategy = resolved_composer
         self._latency = OnlineLatencyModel()
+        self._step_costs = (
+            resolved_composer.costs
+            if isinstance(resolved_composer, MixedBudgetComposer)
+            else StepCosts()
+        )
         # Only when requests can be refused: nothing is counted otherwise.
         self._gate = (
             AdmissionGate(
@@ -164,6 +202,7 @@ class Scheduler:
                 max_running=self._max_running,
                 block_size=kv.block_size,
                 clock=clock,
+                mixed_pace=self._mixed_pace,
             )
             if config.slo_admission
             else None
@@ -184,21 +223,6 @@ class Scheduler:
         self._admit_delay = 0.0
         self._oom_recoveries = 0
         self._inflight_prefixes = InFlightPrefixTracker()
-        self._use_custom_composer = composer is not None
-        self._order = StepComposer(config.max_consecutive_prefills)
-        self._composer: StepStrategy = (
-            composer
-            if composer is not None
-            else StrictSplitComposer(
-                max_consecutive_prefills=config.max_consecutive_prefills,
-                pressure_thresholds=self._thresholds,
-                prefix_wait_timeout=config.prefix_wait_timeout,
-                mixed_batches=config.mixed_batches,
-                cache_aware=(config.policy == "cache_aware"),
-                cache_aware_window=CACHE_AWARE_WINDOW,
-                cache_aware_max_passes=CACHE_AWARE_MAX_PASSES,
-            )
-        )
         # The minimal step that ran out of memory once and is retried before it fails.
         self._oom_retried: tuple[RequestId, ...] | None = None
         self._stats: SchedulerStats | None = None
@@ -214,6 +238,21 @@ class Scheduler:
     def latency(self) -> OnlineLatencyModel:
         """The measured step costs; the engine feeds it, and ``slo_slack`` reads it."""
         return self._latency
+
+    @property
+    def composer(self) -> StepStrategy:
+        """Active step composition strategy."""
+        return self._composer
+
+    @property
+    def step_costs(self) -> StepCosts:
+        """What steps cost by their size; the engine feeds it, ``mixed_budget`` reads it."""
+        return self._step_costs
+
+    def _mixed_pace(self) -> MixedPace | None:
+        if not isinstance(self._composer, MixedBudgetComposer):
+            return None
+        return self._composer.pace(self._roster, self._budget, self._max_model_len)
 
     @property
     def token_budget(self) -> int:
@@ -341,6 +380,7 @@ class Scheduler:
                 own = PrefillWork.between(cached, live.prompt_length)
             live.prefill_seconds = self._latency.prefill_seconds(own)
             if self._gate is not None:
+                output_seconds, others_late = self._share_output_time(live)
                 self._gate.admit(
                     request_id,
                     self._gate.load(
@@ -352,6 +392,9 @@ class Scheduler:
                         kv_utilization=self._kv.utilization,
                         pool_tokens=min(self._kv.usable_counts) * self._kv.block_size,
                         waited=waited,
+                        time_left=None if live.deadline is None else live.deadline - live.arrival,
+                        output_seconds=output_seconds,
+                        others_late=others_late,
                     ),
                     priority=live.priority,
                     ttft_slo_ms=request.ttft_slo_ms,
@@ -360,6 +403,52 @@ class Scheduler:
                 )
         self._roster.add(live)
         self._queue.push(live)
+
+    def _share_output_time(self, request: Request) -> tuple[float | None, float]:
+        """What becomes of outputs without a target if ``request`` joins them.
+
+        Requests with a target go first, and the others share what is left. Returns the seconds
+        that the output of ``request`` takes then, and by how many it makes another one miss its
+        time limit that would have kept it. ``(None, 0.0)`` if ``request`` has a target or no
+        token limit, or if nothing held requests like it back lately.
+        """
+        composer = self._composer
+        share = self._latency.output_share
+        if (
+            not isinstance(composer, MixedBudgetComposer)
+            or composer.tpot_slo_ms is not None
+            or request.tbt_slo_ms is not None
+            or request.params.max_tokens is None
+            or share is None
+        ):
+            return None, 0.0
+        others = [
+            (share * other.tokens_left(self._max_model_len), other.deadline)
+            for other in self._requests.values()
+            if other.tbt_slo_ms is None
+        ]
+        before = composer.others_rate(len(others))
+        after = composer.others_rate(len(others) + 1)
+        alone = composer.others_rate(len(others) + 1, context=request.prompt_length)
+        if before is None or after is None or alone is None:
+            return None, 0.0
+        lengths = sorted(left for left, _ in others)
+        totals = (0.0, *accumulate(lengths))
+
+        def until(tokens: float) -> float:
+            """Tokens given out until the one with ``tokens`` is done: each gets one in turn."""
+            shorter = bisect_right(lengths, tokens)
+            return totals[shorter] + tokens * (len(lengths) - shorter)
+
+        own = share * request.params.max_tokens
+        late = 0.0
+        for left, deadline in others:
+            if deadline is None:
+                continue
+            time_left = deadline - request.arrival
+            if until(left) / before <= time_left:
+                late = max(late, (until(left) + min(left, own)) / after - time_left)
+        return (until(own) + own) / alone, late
 
     def abort(self, request_id: RequestId, reason: FinishReason = FinishReason.CANCELLED) -> bool:
         """End a request from outside: a cancel, or a stop the engine decided.

@@ -22,6 +22,7 @@ __all__ = [
     "SchedulerBackendName",
     "SchedulerConfig",
     "SchedulingPolicyName",
+    "StepComposerName",
 ]
 
 SchedulingPolicyName = Literal[
@@ -42,6 +43,8 @@ _POLICIES: tuple[str, ...] = ("fcfs", "priority", "cache_aware", "slo_slack")
 _PREEMPTION_POLICIES: tuple[str, ...] = ("newest", "lowest_progress")
 SchedulerBackendName = Literal["auto", "python", "rust"]
 _SCHEDULER_BACKENDS: tuple[str, ...] = ("auto", "python", "rust")
+StepComposerName = Literal["strict_split", "mixed_budget"]
+_STEP_COMPOSERS: tuple[str, ...] = ("strict_split", "mixed_budget")
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +82,13 @@ class SchedulerConfig(ConfigMixin):
         slo_warmup_steps: Prefill measurements needed before a prediction refuses anything.
         background_priority_threshold: Requests below this priority are background work. They
             are refused earlier, and whenever the KV use is at ``pressure_high``.
+        step_composer: How prefill and decode work are batched into steps: ``"strict_split"``
+            (default; separate steps unless ``mixed_batches=True``) or ``"mixed_budget"``
+            (computes prompts in the steps that decode, and keeps those steps short while a
+            request with a ``tbt_slo_ms`` is decoding).
+        tpot_slo_ms: With ``"mixed_budget"``, the most milliseconds a step should take while
+            anything decodes, as if every request had that target. ``None`` leaves it to the
+            requests' own.
 
     Raises:
         TypeError: If a field has the wrong type.
@@ -107,6 +117,8 @@ class SchedulerConfig(ConfigMixin):
     slo_admit_margin: float = 0.90
     slo_warmup_steps: int = 8
     background_priority_threshold: int = 0
+    step_composer: StepComposerName = "strict_split"
+    tpot_slo_ms: float | None = None
 
     def __post_init__(self) -> None:
         if self.max_running is not None:
@@ -198,3 +210,18 @@ class SchedulerConfig(ConfigMixin):
                     f"must be > 0, got {target}",
                 )
             object.__setattr__(self, "default_ttft_slo_ms", target)
+        if cast("object", self.step_composer) not in _STEP_COMPOSERS:
+            raise ConfigError(
+                "scheduler.step_composer",
+                "INVALID_CHOICE",
+                f"must be one of {_STEP_COMPOSERS}",
+            )
+        if self.tpot_slo_ms is not None:
+            tpot = require_number(self.tpot_slo_ms, "scheduler.tpot_slo_ms")
+            if not 0.0 < tpot < math.inf:
+                raise ConfigError(
+                    "scheduler.tpot_slo_ms",
+                    "INVALID_RANGE",
+                    f"must be > 0, got {tpot}",
+                )
+            object.__setattr__(self, "tpot_slo_ms", tpot)

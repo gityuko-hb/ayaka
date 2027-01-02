@@ -98,7 +98,13 @@ def test_the_extension_table_here_covers_every_extension_field() -> None:
 @pytest.mark.parametrize("endpoint", sorted(ENDPOINT_SAMPLING))
 def test_the_policy_reads_every_sampling_field_the_endpoint_takes(endpoint: str) -> None:
     policy = ENDPOINTS[endpoint]
-    for name in (*ENDPOINT_SAMPLING[endpoint], "priority", "ttft_slo_ms", "timeout_s"):
+    for name in (
+        *ENDPOINT_SAMPLING[endpoint],
+        "priority",
+        "ttft_slo_ms",
+        "tbt_slo_ms",
+        "timeout_s",
+    ):
         rule = policy.rule(name)
         assert rule is not None, f"{endpoint} has no rule for {name}"
         assert rule.rule is Rule.READ, f"{endpoint}: {name} is {rule.rule}"
@@ -154,6 +160,7 @@ def test_responses_reads_stop_as_a_string_or_an_array() -> None:
         ("stop", 5, "stop: must be a string or an array of strings"),
         ("priority", 1.5, "priority: must be an integer"),
         ("ttft_slo_ms", "fast", "ttft_slo_ms: must be a number"),
+        ("tbt_slo_ms", "smooth", "tbt_slo_ms: must be a number"),
         ("timeout_s", True, "timeout_s: must be a number"),
     ],
 )
@@ -167,6 +174,15 @@ def test_a_value_out_of_range_is_an_invalid_request() -> None:
 
     with pytest.raises(InvalidRequestError, match="min_p"):
         sampling.build(max_tokens=8)
+
+
+def test_latency_fields_read_tbt_slo_ms() -> None:
+    from ayaka.entrypoints.wire.sampling import read_latency
+
+    latency = read_latency(JsonObject({"ttft_slo_ms": 500, "tbt_slo_ms": 40.5, "timeout_s": 10}))
+    assert (latency.ttft_slo_ms, latency.tbt_slo_ms, latency.timeout_s) == (500.0, 40.5, 10.0)
+    chat = parse_chat_request(JsonObject({"messages": _USER, "tbt_slo_ms": 35}))
+    assert chat.latency.tbt_slo_ms == 35.0
 
 
 class TestResponsesLogprobs:

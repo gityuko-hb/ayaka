@@ -69,3 +69,25 @@ class TestSchedulerConfig:
     def test_limits_must_be_integers(self, field: str, value: object) -> None:
         with pytest.raises(TypeError, match=rf"scheduler\.{field} must be an integer"):
             SchedulerConfig(**{field: value})  # type: ignore[arg-type]  # keyword names are fields
+
+    def test_step_composer_and_tpot_slo_defaults_and_validation(self) -> None:
+        default = SchedulerConfig()
+        assert default.step_composer == "strict_split"
+        assert default.tpot_slo_ms is None
+
+        mixed_cfg = SchedulerConfig(step_composer="mixed_budget", tpot_slo_ms=75.0)
+        assert mixed_cfg.step_composer == "mixed_budget"
+        assert mixed_cfg.tpot_slo_ms == 75.0
+
+        with pytest.raises(ConfigError) as bad_choice:
+            SchedulerConfig(step_composer="unknown")  # type: ignore[arg-type]
+        assert bad_choice.value.code == "INVALID_CHOICE"
+        assert bad_choice.value.path == "scheduler.step_composer"
+
+        for bad_tpot in (0.0, -5.0, float("inf")):
+            with pytest.raises(ConfigError) as bad_range:
+                SchedulerConfig(tpot_slo_ms=bad_tpot)
+            assert bad_range.value.code == "INVALID_RANGE"
+            assert bad_range.value.path == "scheduler.tpot_slo_ms"
+        with pytest.raises(ValueError, match=r"scheduler\.tpot_slo_ms must not be NaN"):
+            SchedulerConfig(tpot_slo_ms=float("nan"))

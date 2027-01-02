@@ -23,6 +23,7 @@ from ayaka.scheduler.request import Request, RequestEvent
 from ayaka.scheduler.slo_admission import AdmissionGate, OnlineLatencyModel, PrefillWork
 from ayaka.scheduler.stats import SchedulerStats
 from ayaka.scheduler.step import StepInput, StepOutput, placeholder_token
+from ayaka.scheduler.step_costs import StepCosts
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping, Sequence
@@ -277,6 +278,7 @@ class NativeScheduler:
         self._queue_delay = 0.0
         self._deferred: set[RequestId] = set()
         self._latency = OnlineLatencyModel()
+        self._step_costs = StepCosts()
         self._gate = (
             AdmissionGate(
                 config,
@@ -295,6 +297,11 @@ class NativeScheduler:
     @property
     def max_running(self) -> int:
         return self._max_running
+
+    @property
+    def step_costs(self) -> StepCosts:
+        """What steps cost by their size; nothing in the native scheduler reads it yet."""
+        return self._step_costs
 
     @property
     def max_in_flight(self) -> int:

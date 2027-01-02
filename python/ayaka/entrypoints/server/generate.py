@@ -9,7 +9,7 @@ no reasoning block, no tool calls.
 The request takes the sampling fields every generation endpoint reads (``n``, ``temperature``,
 ``top_p``, ``stop`` and the extensions), ``max_tokens`` (default: what the context leaves),
 ``logprobs`` (alternatives per token), ``prompt_logprobs``, ``priority``, ``ttft_slo_ms``,
-``timeout_s`` and ``stream``.
+``tbt_slo_ms``, ``timeout_s`` and ``stream``.
 
 A whole answer::
 

@@ -16,6 +16,7 @@ from ayaka.kvcache.storage.spec import KVGroup, KVSpec
 from ayaka.scheduler.composer import MixedBudgetComposer, StepComposer, StrictSplitComposer
 from ayaka.scheduler.scheduler import Scheduler
 from ayaka.scheduler.step import StepInput, StepOutput
+from ayaka.scheduler.step_costs import DecodeWork, StepCosts
 from ayaka.utils.dtypes import DType
 from fake_runner import BLOCK_SIZE, FakeRunner, expected_tokens, make_kv, make_request, token_at
 
@@ -97,44 +98,10 @@ def test_strict_split_composer_never_mixes_and_enforces_prefill_streak() -> None
 
 
 @pytest.mark.unit
-def test_mixed_budget_composer_ewma_formula_and_tpot_slo_clamping() -> None:
-    composer = MixedBudgetComposer(
-        tpot_slo_ms=20.0,
-        ewma_alpha=0.5,
-        base_decode_ms=4.0,
-        decode_per_req_ms=1.0,
-        prefill_ms_per_token=0.5,
-    )
-    assert isinstance(composer, StepComposer)
-
-    # decode_batch=2 -> t_decode = 6.0 ms -> headroom = 14.0 ms -> floor(14 / 0.5) = 28 tokens.
-    assert composer.estimate_decode_ms(2) == pytest.approx(6.0)
-    assert composer.prefill_chunk_budget(decode_batch=2, decode_rows=2, total_budget=64) == 28
-    # Capped by total_budget - decode_rows = 10.
-    assert composer.prefill_chunk_budget(decode_batch=2, decode_rows=2, total_budget=12) == 10
-
-    # Observe slower prefill cost (c_p jumps): headroom in tokens shrinks accordingly.
-    # step_ms = 6.0 + 10 * 2.0 = 26.0 -> marginal = 2.0 -> new c_p = 0.5*0.5 + 0.5*2.0 = 1.25.
-    composer.observe(decode_batch=2, prefill_tokens=10, step_ms=26.0)
-    assert composer.prefill_ms_per_token == pytest.approx(1.25)
-    assert composer.prefill_chunk_budget(decode_batch=2, decode_rows=2, total_budget=64) == 11
-
-    # Observe heavy decode step that exceeds SLO -> chunk budget clamps cleanly to 0.
-    composer.observe(decode_batch=2, prefill_tokens=0, step_ms=40.0)
-    assert composer.estimate_decode_ms(2) > composer.tpot_slo_ms
-    assert composer.prefill_chunk_budget(decode_batch=2, decode_rows=2, total_budget=64) == 0
-
-
-@pytest.mark.unit
 def test_mixed_budget_composer_schedules_and_commits_mixed_steps_end_to_end() -> None:
     kv = make_kv(num_blocks=32, max_requests=4, max_blocks=16)
     clock = _Clock()
-    composer = MixedBudgetComposer(
-        tpot_slo_ms=20.0,
-        base_decode_ms=4.0,
-        decode_per_req_ms=1.0,
-        prefill_ms_per_token=1.0,  # headroom at B=1 is 15 ms -> 15 tokens
-    )
+    composer = MixedBudgetComposer()
     scheduler = Scheduler(
         SchedulerConfig(max_running=4, max_tokens_per_step=16),
         kv,
@@ -156,8 +123,14 @@ def test_mixed_budget_composer_schedules_and_commits_mixed_steps_end_to_end() ->
     for ev in scheduler.take_events():
         emitted[ev.request_id].extend(ev.token_ids)
 
-    # Add r_prefill while r_decode is decoding -> composer emits a MIXED step!
+    # The first decode step goes alone, so that what it takes is known. Then they share steps.
     scheduler.add_request(r_prefill)
+    alone = scheduler.schedule()
+    assert alone is not None
+    assert (alone.mode, alone.request_ids) == (ForwardMode.DECODE, (r_decode.request_id,))
+    scheduler.update(_execute_mixed_step(runner, alone))
+    for ev in scheduler.take_events():
+        emitted[ev.request_id].extend(ev.token_ids)
     step2 = scheduler.schedule()
     assert step2 is not None
     assert step2.mode is ForwardMode.MIXED
@@ -194,12 +167,7 @@ def test_custom_composer_is_recognized_without_registration() -> None:
 @pytest.mark.unit
 def test_mixed_budget_composer_guards_verify_state_and_images() -> None:
     clock = _Clock()
-    composer = MixedBudgetComposer(
-        tpot_slo_ms=50.0,
-        base_decode_ms=4.0,
-        decode_per_req_ms=0.5,
-        prefill_ms_per_token=0.5,
-    )
+    composer = MixedBudgetComposer(max_consecutive_prefills=1)
 
     # 1. Never mix prefill into a VERIFY decode step (lookahead > 0).
     kv_verify = make_kv(num_blocks=32, max_requests=4, max_blocks=16)
@@ -222,7 +190,7 @@ def test_mixed_budget_composer_guards_verify_state_and_images() -> None:
     assert s_verify.prefill_count == 0
     assert s_verify.request_ids == (r_dec.request_id,)
 
-    # 2. Never mix when recurrent state_slots are present.
+    # 2. Never mix when recurrent state_slots are present: the prompt gets a step of its own.
     spec = KVSpec(
         num_layers=2,
         num_kv_heads=2,
@@ -254,6 +222,10 @@ def test_mixed_budget_composer_guards_verify_state_and_images() -> None:
     assert st1 is not None
     assert st1.mode is ForwardMode.DECODE
     assert st1.request_ids == (RequestId("s-dec"),)
+    sched_state.update(runner_state.execute(st1))
+    st2 = sched_state.schedule()
+    assert st2 is not None
+    assert (st2.mode, st2.request_ids) == (ForwardMode.PREFILL, (RequestId("s-wait"),))
 
     # 3. Never mix when either running decode request or waiting prefill carries images.
     kv_img = make_kv(num_blocks=32, max_requests=4, max_blocks=16)
@@ -261,7 +233,9 @@ def test_mixed_budget_composer_guards_verify_state_and_images() -> None:
         SchedulerConfig(max_running=4, max_tokens_per_step=16),
         kv_img,
         clock=clock,
-        composer=MixedBudgetComposer(pressure_thresholds=PressureThresholds()),
+        composer=MixedBudgetComposer(
+            max_consecutive_prefills=1, pressure_thresholds=PressureThresholds()
+        ),
     )
     runner_img = FakeRunner(kv_img)
     sched_img.add_request(make_request("txt-dec", 4, max_tokens=6))
@@ -278,3 +252,123 @@ def test_mixed_budget_composer_guards_verify_state_and_images() -> None:
     assert im1 is not None
     assert im1.mode is ForwardMode.DECODE
     assert im1.request_ids == (RequestId("txt-dec"),)
+    sched_img.update(runner_img.execute(im1))
+    im2 = sched_img.schedule()
+    assert im2 is not None
+    assert (im2.mode, im2.request_ids) == (ForwardMode.PREFILL, (RequestId("img-wait"),))
+
+
+@pytest.mark.unit
+def test_scheduler_config_selects_mixed_budget_composer_and_honors_tbt_slo_ms() -> None:
+    kv = make_kv(num_blocks=32, max_requests=4, max_blocks=16)
+    clock = _Clock()
+    scheduler = Scheduler(
+        SchedulerConfig(
+            max_running=4,
+            max_tokens_per_step=16,
+            step_composer="mixed_budget",
+            tpot_slo_ms=40.0,
+        ),
+        kv,
+        clock=clock,
+    )
+    assert isinstance(scheduler.composer, MixedBudgetComposer)
+    assert scheduler.composer.tpot_slo_ms == 40.0
+
+    scheduler = Scheduler(
+        SchedulerConfig(max_running=4, max_tokens_per_step=32, step_composer="mixed_budget"),
+        make_kv(num_blocks=32, max_requests=4, max_blocks=16),
+        clock=clock,
+    )
+    assert isinstance(scheduler.composer, MixedBudgetComposer)
+    assert scheduler.composer.tpot_slo_ms is None
+    assert scheduler.composer.costs is scheduler.step_costs
+
+
+def _costs(**milliseconds: float) -> StepCosts:
+    """Measured sizes: ``d2=10`` is a decode step of 2 rows, ``m8=12`` a shared one of 8 rows."""
+    costs = StepCosts()
+    for name, value in (*milliseconds.items(), *milliseconds.items()):  # the first is not trusted
+        rows = int(name[1:])
+        if name[0] == "d":
+            costs.observe(DecodeWork(rows, 100), value / 1000.0)
+        else:
+            costs.observe(DecodeWork(1, 100), value / 1000.0, prompt_tokens=rows - 1)
+    return costs
+
+
+def _plan_second_step(
+    costs: StepCosts, *, tbt_slo_ms: float | None, tpot_slo_ms: float | None = None, others: int = 0
+) -> StepInput:
+    """The step after one request with the target, and ``others`` without, began to decode."""
+    kv = make_kv(num_blocks=200, max_requests=8, max_blocks=64)
+    scheduler = Scheduler(
+        SchedulerConfig(max_running=8, max_tokens_per_step=64),
+        kv,
+        composer=MixedBudgetComposer(tpot_slo_ms=tpot_slo_ms, costs=costs),
+    )
+    runner = FakeRunner(kv)
+    asks = [replace(make_request("chat", 4, max_tokens=9), tbt_slo_ms=tbt_slo_ms)]
+    asks += [make_request(f"other{index}", 4, max_tokens=9) for index in range(others)]
+    for ask in asks:
+        scheduler.add_request(ask)
+    first = scheduler.schedule()
+    assert first is not None
+    scheduler.update(runner.execute(first))
+    scheduler.add_request(make_request("prompt", 200, max_tokens=2))
+    if tbt_slo_ms is None and tpot_slo_ms is None:
+        alone = scheduler.schedule()
+        assert alone is not None
+        scheduler.update(runner.execute(alone))
+    step = scheduler.schedule()
+    assert step is not None
+    return step
+
+
+@pytest.mark.unit
+def test_the_largest_measured_size_under_the_target_is_taken() -> None:
+    sizes = {"d1": 10.0, "m2": 12.0, "m4": 12.0, "m8": 13.0, "m16": 14.0, "m32": 20.0}
+    step = _plan_second_step(_costs(**sizes), tbt_slo_ms=15.0)
+    assert (step.mode, step.num_rows) == (ForwardMode.MIXED, 16)
+    # Exactly that many rows: whole blocks would leave part of the step unused.
+    assert step.rows_per_request == (15, 1)
+    assert _plan_second_step(_costs(**sizes), tbt_slo_ms=25.0).num_rows == 64  # unknown, so tried
+    assert _plan_second_step(_costs(**sizes), tbt_slo_ms=11.9).num_rows == 1  # 11.8 at most
+    # Without a target the token budget is the only limit, and the server's applies to everybody.
+    assert _plan_second_step(_costs(**sizes), tbt_slo_ms=None).num_rows > 64 - BLOCK_SIZE
+    assert _plan_second_step(_costs(**sizes), tbt_slo_ms=None, tpot_slo_ms=15.0).num_rows == 16
+    assert _plan_second_step(_costs(**sizes), tbt_slo_ms=15.0, tpot_slo_ms=13.5).num_rows == 8
+
+
+@pytest.mark.unit
+def test_a_size_gets_a_second_chance() -> None:
+    """Its first step may have captured a graph, and then says nothing about the next."""
+    costs = _costs(d1=10.0, m2=12.0, m4=12.0)
+    costs.observe(DecodeWork(1, 100), 0.300, prompt_tokens=7)
+    assert _plan_second_step(costs, tbt_slo_ms=15.0).num_rows == 8
+    costs.observe(DecodeWork(1, 100), 0.290, prompt_tokens=7)
+    assert _plan_second_step(costs, tbt_slo_ms=15.0).num_rows == 4
+
+
+@pytest.mark.unit
+def test_a_target_out_of_reach_counts_as_the_nearest_that_is_not(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Holding prompts back cannot make a decode step faster than it is."""
+    costs = _costs(d1=10.0, m2=10.5, m4=10.5, m8=10.9, m16=12.0)
+    with caplog.at_level("WARNING", logger="ayaka.scheduler.composer"):
+        step = _plan_second_step(costs, tbt_slo_ms=5.0)
+    assert (step.mode, step.num_rows) == (ForwardMode.MIXED, 8)
+    assert "decoding alone takes 10.0 ms" in caplog.text
+
+
+@pytest.mark.unit
+def test_requests_without_a_target_wait_when_their_rows_do_not_fit() -> None:
+    # Two rows are over the target, with prompt tokens or without.
+    costs = _costs(d1=10.0, d2=20.0, d4=20.0, m2=20.0, m4=20.0)
+    step = _plan_second_step(costs, tbt_slo_ms=12.0, others=3)
+    assert step.request_ids == (RequestId("chat"),)
+    costs = _costs(d1=10.0, d2=20.0, d4=20.0, m2=20.0, m4=20.0, m8=20.0, m16=40.0)
+    step = _plan_second_step(costs, tbt_slo_ms=30.0, others=3)
+    assert set(step.request_ids) == {"chat", "other0", "other1", "other2", "prompt"}
+    assert step.num_rows == 8

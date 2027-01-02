@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from collections.abc import Collection, Mapping
 
     from ayaka.core.types import TokenId
+    from ayaka.kvcache.state_slots import StateSlotPool
     from ayaka.scheduler.request import RequestEvent
     from ayaka.scheduler.scheduler import Scheduler
 
@@ -62,10 +63,12 @@ def make_kv(
     max_blocks: int = 16,
     groups: int = 1,
     prefix: bool = False,
+    state_slots: StateSlotPool | None = None,
 ) -> KVCacheManager:
     """A real :class:`KVCacheManager` over ``groups`` tiny groups of ``BLOCK_SIZE``-token blocks.
 
-    ``prefix`` gives it a hash prefix cache, so full blocks are shared between requests.
+    ``prefix`` gives it a hash prefix cache, so full blocks are shared between requests, and
+    ``state_slots`` the recurrent state of a hybrid model.
     """
     kv_groups = [
         KVGroup(
@@ -93,6 +96,7 @@ def make_kv(
             if prefix
             else None
         ),
+        state_slots=state_slots,
     )
 
 
@@ -198,7 +202,7 @@ class FakeRunner:
     def _produce(self, step: StepInput, index: int) -> tuple[TokenId, ...]:
         request_id = step.request_ids[index]
         start, rows = step.start_positions[index], step.rows_per_request[index]
-        if step.mode is ForwardMode.PREFILL:
+        if step.mode is ForwardMode.PREFILL or index < step.prefill_count:
             return (token_at(request_id, start + rows),) if step.need_logits[index] else ()
         drafts = step.draft_slots[index]
         rng = random.Random(f"{self.seed}:{request_id}:{start}")  # noqa: S311  # not security

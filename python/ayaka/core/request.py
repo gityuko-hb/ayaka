@@ -83,6 +83,8 @@ class GenerateRequest:
         ttft_slo_ms: When the caller wants the first token, in milliseconds after the engine got
             the request. It orders the queue, and with ``slo_admission`` the request is refused
             when the work ahead of it is predicted to make it late; missing it ends nothing.
+        tbt_slo_ms: Target time between generated tokens, in milliseconds; bounds the prefill
+            chunk mixed with decoding steps under ``mixed_budget``; missing it ends nothing.
         timeout_s: Seconds after which the request ends with a timeout, finished or not.
     """
 
@@ -99,6 +101,7 @@ class GenerateRequest:
     image_spans: tuple[ImageSpan, ...] = ()
     prediction: str | tuple[int, ...] | None = None
     ttft_slo_ms: float | None = None
+    tbt_slo_ms: float | None = None
     timeout_s: float | None = None
 
     def __post_init__(self) -> None:
@@ -110,6 +113,7 @@ class GenerateRequest:
             self.prefix_cache,
         )
         _validate_time(self.ttft_slo_ms, "ttft_slo_ms")
+        _validate_time(self.tbt_slo_ms, "tbt_slo_ms")
         _validate_time(self.timeout_s, "timeout_s")
         if type(self.images) is not tuple or any(
             not isinstance(img, ImageInput)  # pyright: ignore[reportUnnecessaryIsInstance]
@@ -164,6 +168,7 @@ class TokenizedRequest:
         constraint_id: The key under which the engine compiled ``structured``; the compiled
             grammar lives in the engine, never in the request.
         ttft_slo_ms: As in :class:`GenerateRequest`.
+        tbt_slo_ms: As in :class:`GenerateRequest`.
         timeout_s: As in :class:`GenerateRequest`.
     """
 
@@ -182,6 +187,7 @@ class TokenizedRequest:
     image_spans: tuple[ImageSpan, ...] = ()
     prediction_token_ids: tuple[TokenId, ...] = ()
     ttft_slo_ms: float | None = None
+    tbt_slo_ms: float | None = None
     timeout_s: float | None = None
 
     def __post_init__(self) -> None:
@@ -193,6 +199,7 @@ class TokenizedRequest:
             self.prefix_cache,
         )
         _validate_time(self.ttft_slo_ms, "ttft_slo_ms")
+        _validate_time(self.tbt_slo_ms, "tbt_slo_ms")
         _validate_time(self.timeout_s, "timeout_s")
         _validate_token_ids(self.prompt_token_ids, "prompt_token_id")
         require_int(self.sequence_index, "sequence_index")

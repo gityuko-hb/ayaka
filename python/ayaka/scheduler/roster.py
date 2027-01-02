@@ -187,6 +187,7 @@ class Roster:
             self._gate.ended(
                 request_id,
                 observe=reason in (FinishReason.STOP, FinishReason.LENGTH),
+                output=(len(request.output), request.params.max_tokens),
             )
         self._deadline_requests.pop(request_id, None)
         self.running.pop(request_id, None)

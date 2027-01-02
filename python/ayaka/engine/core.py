@@ -49,12 +49,12 @@ from typing import TYPE_CHECKING, Any, Final
 from ayaka.core.errors import EngineDeadError, EngineError, InvalidRequestError
 from ayaka.core.params import SamplingParams
 from ayaka.core.request import TokenizedRequest
-from ayaka.core.types import FinishReason, ForwardMode, RequestId
+from ayaka.core.types import FinishReason, RequestId
 from ayaka.engine.output_thread import OutputThread
 from ayaka.engine.seam import EngineInfo
 from ayaka.metrics.stats import IterationStats
 from ayaka.sampling.rng import resolve_seed
-from ayaka.scheduler.slo_admission import PrefillWork
+from ayaka.scheduler.step_costs import StepMeter
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -156,12 +156,9 @@ class EngineCore:
         self._dead: EngineDeadError | None = None
         self._closed = False
         self._ran_step = False
-        # Rows and start of the prefill chunks whose GPU work no step has waited for yet.
-        self._prefill_rows = 0
-        self._prefill_squares = 0
-        self._prefill_since = 0.0
-        # When the last answer came back: a step launched before then waited for the one ahead.
-        self._answered_at = 0.0
+        self._meter = StepMeter(
+            scheduler.latency, scheduler.step_costs, on_prefill=self._note_prefill
+        )
         self._async_scheduling = async_scheduling
         # The decode step launched ahead and not read yet, and when it was launched.
         self._launched: LaunchedStep | None = None
@@ -822,48 +819,14 @@ class EngineCore:
         return self._apply_answer(answer, self._clock() - started, step=pending.step)
 
     def _note_step(self, step: StepInput, seconds: float, *, failed: bool) -> None:
-        """Tell the scheduler, and the disk cache if there is one, what a step cost.
-
-        A chunk that ends no prompt samples nothing, so its step returns before the GPU is done.
-        The time of a run of chunks is only known at the one that does, and a decode step that
-        follows an unfinished run is not measured: it waited for those chunks too. A step
-        launched behind another one is counted from the answer of that one.
-        """
+        """Account for what a step cost that was answered now, ``seconds`` after its launch."""
         now = self._clock()
-        began = max(now - seconds, self._answered_at)
-        self._answered_at = now
-        if failed or step.mode in (ForwardMode.DECODE, ForwardMode.VERIFY):
-            if not (failed or self._prefill_rows) and step.mode is ForwardMode.DECODE:
-                self._scheduler.latency.observe_decode(now - began)
-            self._prefill_rows = 0
-            return
-        if not self._prefill_rows:
-            self._prefill_since = began
-            self._prefill_squares = 0
-        prefill_limit = step.prefill_count if step.mode is ForwardMode.MIXED else step.num_requests
-        for index in range(prefill_limit):
-            rows = step.rows_per_request[index]
-            # ``_plan_mixed`` emits ``ForwardMode.PREFILL`` with 1-row decode entries ahead of
-            # prefill chunks; skip those decode rows so they do not skew quadratic prefill costs.
-            if (
-                step.mode is ForwardMode.PREFILL
-                and rows == 1
-                and step.output_length(index) > 0
-                and step.need_logits[index]
-            ):
-                continue
-            start = step.start_positions[index]
-            self._prefill_rows += rows
-            self._prefill_squares += rows * (2 * start + rows)
-        if any(step.need_logits):
-            elapsed = now - self._prefill_since
-            self._scheduler.latency.observe_prefill(
-                PrefillWork(self._prefill_rows, self._prefill_squares), elapsed
-            )
-            disk = self._kv.disk_prefix
-            if disk is not None and self._prefill_rows >= 64:
-                disk.record_prefill_rate(self._prefill_rows, elapsed)
-            self._prefill_rows = 0
+        self._meter.note(step, began=now - seconds, ended=now, failed=failed)
+
+    def _note_prefill(self, tokens: int, seconds: float) -> None:
+        disk = self._kv.disk_prefix
+        if disk is not None:
+            disk.record_prefill_rate(tokens, seconds)
 
     def _apply_answer(
         self, answer: StepOutput, seconds: float, *, step: StepInput | None = None

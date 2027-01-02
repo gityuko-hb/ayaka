@@ -10,6 +10,7 @@ import pytest
 from ayaka.configs.scheduler import SchedulerConfig
 from ayaka.core.errors import ConfigError, OverloadedError
 from ayaka.core.types import ForwardMode, RequestId
+from ayaka.scheduler.composer import MixedPace
 from ayaka.scheduler.scheduler import Scheduler
 from ayaka.scheduler.slo_admission import (
     AdmissionGate,
@@ -575,3 +576,57 @@ def test_sibling_uses_tail_block_depth_without_rehashing(
     assert calls == 1
     expected_work = PrefillWork.between(0, 64) + PrefillWork.between(64 - BLOCK_SIZE, 64)
     assert _gate(scheduler).backlog.waiting() == (expected_work, 2)
+
+
+def test_mixed_budget_prediction_follows_the_pace_of_requests_with_a_target() -> None:
+    model = OnlineLatencyModel()
+    model.observe_prefill(_work(1000), 1.0)  # 1 ms/token
+    model.observe_decode(0.05)  # 50 ms per decode step
+    config = SchedulerConfig(
+        slo_admission=True, step_composer="mixed_budget", max_tokens_per_step=1024
+    )
+    load = Load(own=_work(128), waiting=_work(128), waiting_requests=1, running=1, decoding=True)
+
+    def predict(pace: MixedPace | None) -> tuple[float, float]:
+        policy = SloAdmissionPolicy(config, model, token_budget=1024, mixed_pace=lambda: pace)
+        prediction = policy.predict(load)
+        assert prediction is not None
+        return prediction
+
+    # Nobody has a target: both prompts fit one step, which also decodes.
+    free, _ = predict(None)
+    assert free == pytest.approx(0.256 + 0.05)
+    # 16 tokens go along with every step of 70 ms, as long as the request with a target runs.
+    slow, wait = predict(MixedPace(tokens=16, seconds=0.07, steps=1000))
+    assert slow == pytest.approx(16 * 0.07)
+    assert wait > 0.5  # most of it is for the other request, so asking again later helps
+    # It is done after 4 steps, and with it a quarter of the tokens.
+    part, _ = predict(MixedPace(tokens=16, seconds=0.07, steps=4))
+    assert part == pytest.approx(4 * 0.07 + 0.75 * free)
+    # Nothing at all goes along.
+    stopped, _ = predict(MixedPace(tokens=0, seconds=0.07, steps=10))
+    assert stopped == pytest.approx(10 * 0.07 + free)
+
+
+def test_a_request_that_cannot_end_in_time_is_refused_whatever_its_first_token() -> None:
+    policy = _policy(_measured(per_token=0.001))
+    load = Load(own=_work(100), running=1, time_left=10.0)
+    assert policy.evaluate(load, priority=0, ttft_slo_ms=None).admitted  # nobody goes first
+    fits = replace(load, output_seconds=9.0)
+    assert policy.evaluate(fits, priority=0, ttft_slo_ms=None).admitted
+    late = policy.evaluate(replace(load, output_seconds=14.0), priority=0, ttft_slo_ms=None)
+    assert late.reason == "predicted_timeout"
+    assert late.retry_after_s == 5  # 0.1 s of prefill and 14 s of output in 10 s
+    assert "time limit" in str(late.error())
+    # An engine with nothing to do takes it: asking again would not help.
+    idle = Load(own=_work(100), time_left=10.0, output_seconds=14.0)
+    assert policy.evaluate(idle, priority=0, ttft_slo_ms=None).admitted
+
+
+def test_the_share_of_their_limit_that_outputs_use_is_learned() -> None:
+    model = OnlineLatencyModel(alpha=0.5)
+    assert model.output_share is None
+    model.observe_output(10, 100)
+    assert model.output_share == pytest.approx(0.1)
+    model.observe_output(100, 100)
+    assert model.output_share == pytest.approx(0.55)
